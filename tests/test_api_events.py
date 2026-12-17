@@ -23,6 +23,7 @@ import itertools
 import json
 import pathlib
 import queue
+import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -38,7 +39,15 @@ from sortyard.api import auth, events, permissions, store
 from sortyard.console import views
 from sortyard.kernel.ledger import Ledger
 from sortyard.secrets import slots
-from tests.api_harness import ITEM, OTHER_WS, WS, Api, role_binding, running_api
+from tests.api_harness import (
+    ITEM,
+    OPERATOR_BINDINGS,
+    OTHER_WS,
+    WS,
+    Api,
+    role_binding,
+    running_api,
+)
 from tests.kernel_db import enter
 from tests.pg import requires_postgres
 
@@ -566,3 +575,127 @@ def test_a_stream_is_never_a_views_json_binding() -> None:
         binding = {"path": "/d", "operation": name, "params": {}}
         assert views._binding_errors(0, binding, set()), name
     assert views._binding_errors(0, {"path": "/d", "operation": "listEvents"}, set()) == []
+
+
+# --- Fix round 3: one test per finding --------------------------------------------------------
+
+
+def test_ownership_is_the_ids_owner_field_and_a_hidden_id_filters_like_an_unknown_one(
+    api: Api, streams: list[Stream]
+) -> None:
+    """personal-credential-identifiers-exposed: a foreign personal credential whose name holds
+    the caller's own owner marker stays withheld (ownership is the id's owner field), and a
+    filter naming a hidden id (object_id, actor_id) keeps nothing, as an unknown id does; the
+    owner's own id filters as any id."""
+    with api.db() as conn:
+        admin = auth.authenticate(conn, api.tokens["admin"])
+    assert admin is not None
+    own = personal(WS, str(admin.actor["id"]), "own")
+    marker = own.split("/")[-1].split("-")[1]
+    theirs = personal(WS, "someone-else", f"p-{marker}-x")
+    assert theirs.split("/")[-1].split("-")[1] != marker and f"p-{marker}-" in theirs
+    before = ledger_of(api)[-1]["seq"]
+    append(api, "credential", theirs, "add", {"note": f"pin {theirs}"})
+    append(api, "credential", own, "add", {})
+    served = list_all(api, f"after_seq={before}")
+    assert [e["object"]["id"] for e in served] == [events.WITHHELD_ID, own]
+    assert theirs not in json.dumps(served) and marker + "-x" not in json.dumps(served)
+    s = Stream(api, f"after_seq={before}")
+    streams.append(s)
+    assert [d["object"]["id"] for _, d in s.events(2)] == [events.WITHHELD_ID, own]
+    for name in ("object_id", "actor_id"):
+        for hidden in (theirs, "byos/claude/p-0123abcd-unknown"):
+            q = f"after_seq={before}&{name}={hidden}"
+            assert list_all(api, q) == [], (name, hidden)
+    assert list_all(api, f"after_seq={before}&object_id={theirs}") == list_all(
+        api, f"after_seq={before}&object_id=byos/claude/p-0123abcd-unknown"
+    )
+    filtered = Stream(api, f"after_seq={before - 1}&object_id={theirs}")
+    streams.append(filtered)
+    filtered.no_event(1.0)
+    assert [e["object"]["id"] for e in list_all(api, f"object_id={own}")] == [own]
+
+
+def test_a_slow_reader_never_holds_a_write_past_the_tokens_expiry(api: Api) -> None:
+    """stream-outlives-authorization: a reader that stops reading leaves the stream's write
+    pending; the write's deadline is the token's expiry, so the stream ends then rather than
+    sending the rest when the reader resumes."""
+    before = ledger_of(api)[-1]["seq"]
+    count, size = 200, 64 * 1024
+    with api.db() as conn:
+        for n in range(count):
+            store.append_event(
+                conn, WS, ACTOR, "item", "item-2", "bulk", facts={"note": f"{n}:" + "x" * size}
+            )
+        rb = OPERATOR_BINDINGS["viewer"]["id"]
+        token = auth.issue_operator_token(conn, rb, on_behalf_of="test-operator").token
+    host, port = api.base.removeprefix("http://").split(":")
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    serving = {t for t in threading.enumerate() if "process_request" in t.name}
+    sock.connect((host, int(port)))
+    try:
+        sock.sendall(
+            f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
+            f"Authorization: Bearer {token}\r\n\r\n".encode()
+        )
+        sock.settimeout(60)
+        got = b""
+        while b"data: " not in got:  # the stream is writing; then it is never read
+            got += sock.recv(4096)
+        with api.db() as conn:
+            conn.execute(
+                "UPDATE sortyard.api_token SET expires_at = now() + interval '2 seconds'"
+                " WHERE token_sha256 = %s",
+                [auth.hash_token(token)],
+            )
+        # Never reading: the stream ends at its write's deadline (the token's expiry), before
+        # the reader reads on; the thread that served it is gone.
+        until = time.monotonic() + 30.0
+        while {t for t in threading.enumerate() if "process_request" in t.name} - serving:
+            assert time.monotonic() < until, "the stream's write outlived the token"
+            time.sleep(0.2)
+        sock.settimeout(20)
+        while chunk := sock.recv(1 << 20):
+            got += chunk
+    finally:
+        sock.close()
+    assert got.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
+    assert 0 < got.count(b"data: ") < count, "the stream wrote on past the token's expiry"
+
+
+def test_a_stream_is_refused_where_postgres_allows_prepared_transactions(
+    api: Api, monkeypatch: pytest.MonkeyPatch, streams: list[Stream]
+) -> None:
+    """resume-skips-late-commits, fresh-stream-skips-late-commits: a prepared transaction holds
+    no virtual transaction lock, so the stream refuses (503) to start on a Postgres whose
+    max_prepared_transactions is not 0; on Sortyard's (0, as here) it serves."""
+    with api.db() as conn:
+        found = conn.execute("SHOW max_prepared_transactions").fetchone()
+    assert found is not None and found[0] == "0"
+    ok = Stream(api)
+    streams.append(ok)
+    assert ok.response.status == 200
+    monkeypatch.setattr(events, "PREPARED_SETTING", "SELECT '10'")
+    for headers in ({}, {"Last-Event-ID": "1"}):
+        refused = Stream(api, **headers)
+        streams.append(refused)
+        assert refused.response.status == 503, headers
+        problem = json.loads(refused.response.read())
+        assert problem["reason_code"] == "prepared_transactions"
+        assert "max_prepared_transactions = 0" in problem["detail"]
+
+
+def test_last_event_id_is_at_most_19_digits(api: Api, streams: list[Stream]) -> None:
+    """last-event-id-pattern-mismatch: the spec's pattern is 1 to 19 digits; a longer one (and
+    after_seq or a cursor past it) is refused 400."""
+    ok = Stream(api, **{"Last-Event-ID": "9" * 19})
+    streams.append(ok)
+    assert ok.response.status == 200
+    for bad in ("1" * 20, "0" * 20, "9" * 40):
+        b = Stream(api, **{"Last-Event-ID": bad})
+        streams.append(b)
+        assert b.response.status == 400, bad
+        assert api.call("GET", f"{EVENTS}?after_seq={bad}", "admin").status == 400
+        assert Stream(api, f"after_seq={bad}").response.status == 400
+    assert api.call("GET", f"{EVENTS}?after_seq={'9' * 19}", "admin").status == 200

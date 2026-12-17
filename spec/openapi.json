@@ -7352,7 +7352,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^[0-9]+$",
+              "pattern": "^[0-9]{1,19}$",
               "x-sortyard-api-defined": true
             },
             "description": "The `id` of the last frame the client received: the stream resumes after it. Wins over `after_seq`."
@@ -7381,6 +7381,16 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "The database allows prepared transactions (max_prepared_transactions is not 0), which a stream cannot follow without skipping an Event; or the database is unavailable. No stream is opened.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "security": [

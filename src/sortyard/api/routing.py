@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -268,13 +269,16 @@ def _authorized(
         # actor is the one the stream opened for.
         actor = principal.actor
 
-        def authorized(again: Conn) -> bool:
+        def authorized(again: Conn) -> float | None:
             try:
                 now = _caller(again, op, workspace_id, token, headers, console)
                 handlers.workspace_wide(now, "the Event Ledger")
             except ApiError:
-                return False
-            return now.actor == actor
+                return None
+            if now.actor != actor:
+                return None
+            # When the token expires (as time.time() counts): no write may outlast it.
+            return now.expires_at.timestamp() if now.expires_at is not None else math.inf
 
         reply.body.authorized = authorized
         return Answer(reply.status, reply.body, events.EVENT_STREAM)

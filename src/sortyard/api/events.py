@@ -30,7 +30,9 @@ only on a read whose snapshot is taken after all of them have ended, so the Even
 commits, is in that read. A client that resumes from the last id it received thus misses
 nothing and is sent nothing twice. A stream opened at the ledger's end notes the same, with the
 snapshot it opened at: an Event below that end that commits afterwards is sent first, once
-every transaction that could hold one has ended.
+every transaction that could hold one has ended. This holds only where no transaction can be
+prepared (a prepared one holds no virtual transaction lock): a stream is refused (503) on a
+Postgres whose `max_prepared_transactions` is not 0.
 """
 
 from __future__ import annotations
@@ -55,6 +57,9 @@ KEEPALIVE_SECONDS = 15.0
 POLL_SECONDS = 0.25
 #: Seconds between two checks that the stream's caller may still read the ledger.
 RECHECK_SECONDS = 1.0
+#: Seconds a stream's write may take at most (and never past its token's expiry): a reader
+#: that takes longer ends its stream.
+WRITE_SECONDS = 10.0
 #: Rows read per look at the ledger.
 BATCH = 500
 
@@ -67,29 +72,50 @@ _FILTERS = {
 }
 
 
-#: A ledger position as the spec declares one (`after_seq`, `Last-Event-ID`): ASCII digits,
-#: leading zeros allowed (`0012` is 12).
-DIGITS = re.compile(r"[0-9]+")
+#: A ledger position as the spec declares one (`after_seq`, `Last-Event-ID`, a cursor's): 1 to
+#: 19 ASCII digits (the spec's pattern), leading zeros allowed (`0012` is 12); anything else
+#: is refused 400.
+DIGITS = re.compile(r"[0-9]{1,19}")
 
 
 def _position(raw: str, name: str) -> int:
     if DIGITS.fullmatch(raw) is None:
-        raise store.bad_request(f"{name} must be ASCII digits, not {raw!r}")
+        raise store.bad_request(f"{name} must be 1 to 19 ASCII digits, not {raw!r}")
     return int(raw)
 
 
-def _filters(req: Request) -> tuple[str, list[Any]]:
+def _filters(req: Request, own: str | None) -> tuple[str, list[Any]]:
+    """The SQL the declared filters keep. A filter value that names a personal credential the
+    caller does not own (`own`, see `_owner`) keeps nothing, as an unknown id does: an Event
+    that would match it is served with that id withheld, so it is never a match, and whether
+    the ledger holds such an id is not told by what a filter returns."""
     clauses, args = [], []
     for name, clause in _FILTERS.items():
         value = req.query.get(name)
         if value is not None:
+            if _withheld(value, own, WITHHELD_ID) != value:
+                return "FALSE", []
             clauses.append(clause)
             args.append(value)
     return " AND ".join(clauses) or "TRUE", args
 
 
-#: A personal credential's id in a text, as `slots.withhold_personal` finds one.
-_PERSONAL = slots._PERSONAL_IN_TEXT
+#: A personal credential's id in a text, as `slots.withhold_personal` finds one
+#: (`slots._PERSONAL_IN_TEXT`), with its owner field: the 8 hex right after its store name's
+#: `p-`. Ownership is read from that field only, never from the rest of the id (a name may
+#: itself hold `p-<hex>-`).
+_PERSONAL = re.compile(r"'?\b(?:[a-z]+/[a-z0-9-]+/)?p-(?P<owner>[0-9a-f]{8})-[a-z0-9-]*'?")
+assert _PERSONAL.pattern.replace("(?P<owner>[0-9a-f]{8})", "[0-9a-f]{8}") == (
+    slots._PERSONAL_IN_TEXT.pattern
+)
+
+
+def _owner(workspace_id: str, actor: Doc) -> str | None:
+    """The owner field `actor`'s personal credentials carry in `workspace_id`
+    (`slots.personal_name`), or None when it owns none (not an operator)."""
+    if actor.get("kind") == "operator" and actor.get("id"):
+        return hashlib.sha256(f"{workspace_id}\0{actor['id']}".encode()).hexdigest()[:8]
+    return None
 
 
 #: A withheld personal credential's id where the Event's envelope (its object's id) must stay
@@ -106,7 +132,8 @@ def _withheld(value: Any, own: str | None, instead: str) -> Any:
         return [_withheld(inner, own, instead) for inner in value]
     if isinstance(value, str):
         return _PERSONAL.sub(
-            lambda m: m.group(0) if own and f"p-{own}-" in m.group(0) else instead, value
+            lambda m: m.group(0) if own is not None and m.group("owner") == own else instead,
+            value,
         )
     return value
 
@@ -117,9 +144,7 @@ def shown_as(workspace_id: str, actor: Doc) -> Callable[[Doc], Doc]:
     text masked); its envelope (ids, parties, object, transition, refs, seq) is the ledger's
     own, which holds ids only, so it stays valid against event.schema.json. Every personal
     credential's id in either is withheld but the actor's own."""
-    own = None
-    if actor.get("kind") == "operator" and actor.get("id"):
-        own = hashlib.sha256(f"{workspace_id}\0{actor['id']}".encode()).hexdigest()[:8]
+    own = _owner(workspace_id, actor)
 
     def shown(doc: Doc) -> Doc:
         stored = dict(doc)
@@ -163,7 +188,7 @@ def list_events(req: Request) -> Reply:
         after = _position(req.query["after_seq"], "after_seq")
     if "cursor" in req.query:
         after = max(after, _after_cursor(req.query["cursor"]))
-    where, args = _filters(req)
+    where, args = _filters(req, _owner(req.workspace_id, req.actor))
     rows = req.conn.execute(
         "SELECT e.seq, e.doc FROM sortyard.event AS e"
         f" WHERE e.workspace_id = %s AND e.seq > %s AND {where}"
@@ -230,14 +255,39 @@ class EventStream:
     #: For a stream opened at the ledger's end: the Events below it still to come.
     late: Late | None = None
     #: Whether the caller may still read the ledger (set by sortyard.api.routing: the token
-    #: and its role, workspace and scope are checked again as the request's were).
-    authorized: Callable[[Conn], bool] | None = None
+    #: and its role, workspace and scope are checked again as the request's were): when its
+    #: token expires (`time.time()` seconds), which no write of the stream may outlast, or None
+    #: when it may no longer read.
+    authorized: Callable[[Conn], float | None] | None = None
+
+
+#: The setting `prepared_transactions_off` reads.
+PREPARED_SETTING = "SELECT current_setting('max_prepared_transactions')"
+
+
+def prepared_transactions_off(conn: Conn) -> None:
+    """Refuses (503 prepared_transactions) to serve a stream on a Postgres that allows
+    prepared transactions. A prepared transaction holds no virtual transaction lock, so
+    `running` cannot see it: a stream could step past a position it holds and never send the
+    Event if it commits. Sortyard's Postgres runs with `max_prepared_transactions = 0` (the
+    default), where no transaction can be prepared."""
+    found = conn.execute(PREPARED_SETTING).fetchone()
+    if found is None or str(found[0]).strip() != "0":
+        raise store.ApiError(
+            503,
+            "Service Unavailable",
+            "the event stream needs Postgres with max_prepared_transactions = 0 (it is"
+            f" {found[0] if found else 'unknown'}): a prepared transaction could commit an"
+            " Event the stream has already stepped past",
+            "prepared_transactions",
+        )
 
 
 @handles("streamEvents")
 def stream_events(req: Request) -> Reply:
     """Checks the request and fixes the stream's start; the service writes the stream."""
     workspace_wide(req.principal, "the Event Ledger")
+    prepared_transactions_off(req.conn)
     last_id = next((v for k, v in req.headers.items() if k.lower() == "last-event-id"), None)
     late = None
     if last_id is not None and last_id.strip():
@@ -259,7 +309,7 @@ def stream_events(req: Request) -> Reply:
         assert row is not None
         after = int(row[0])
         late = Late(after, int(row[1]), frozenset(row[2]), running(req.conn))
-    where, args = _filters(req)
+    where, args = _filters(req, _owner(req.workspace_id, req.actor))
     shown = shown_as(req.workspace_id, req.actor)
     return Reply(200, EventStream(req.workspace_id, after, where, args, shown, late))
 

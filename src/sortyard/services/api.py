@@ -504,8 +504,11 @@ class Handler(BaseHTTPRequestHandler):
         `data:` the Event JSON, following the ledger as Events commit, with a keep-alive comment
         when idle. Each read is its own autocommit statement on the stream's one connection;
         the stream ends when the client goes, the database fails, the service closes or its
-        caller may no longer read the ledger (checked before Events are sent and at least
-        every `events.RECHECK_SECONDS`)."""
+        caller may no longer read the ledger. The caller is checked again before every frame
+        (and at least every `events.RECHECK_SECONDS` while idle), and every write has a
+        deadline no later than the token's expiry (nor `events.WRITE_SECONDS` away): a write
+        that misses it ends the stream, so a slow reader never receives a frame past the
+        token's expiry or revocation."""
         self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", events.EVENT_STREAM)
@@ -518,31 +521,44 @@ class Handler(BaseHTTPRequestHandler):
         except psycopg.Error as exc:
             log.warning("event stream: database unavailable: %s", exc)
             return
+        sock = self.connection
+
+        def send(conn: Any, frame: bytes) -> bool:
+            """Writes `frame` if the caller may still read it, within its deadline; False when
+            the stream must end (the caller may not, or the write missed its deadline)."""
+            expires = stream.authorized(conn) if stream.authorized is not None else math.inf
+            if expires is None:
+                return False
+            limit = min(expires - time.time(), events.WRITE_SECONDS)
+            if limit <= 0:
+                return False
+            sock.settimeout(limit)
+            self.wfile.write(frame)
+            self.wfile.flush()
+            return True
+
         try:
             conn.autocommit = True
             self.wfile.flush()
             quiet_since = checked = time.monotonic()
             while not closing.is_set():
                 found, more = follower.read(conn)
-                if found or time.monotonic() - checked >= events.RECHECK_SECONDS:
-                    # Before any Event is sent, and at least every RECHECK_SECONDS: the token
-                    # expired or was revoked, or the member was confined to a project or lost
-                    # the role, and the stream ends, sending nothing more.
-                    if stream.authorized is not None and not stream.authorized(conn):
+                for seq, doc in found:
+                    data = json.dumps(doc, separators=(",", ":"))
+                    if not send(conn, f"id: {seq}\ndata: {data}\n\n".encode()):
+                        return
+                if found:
+                    quiet_since = checked = time.monotonic()
+                elif time.monotonic() - quiet_since >= events.KEEPALIVE_SECONDS:
+                    if not send(conn, b": keep-alive\n\n"):
+                        return
+                    quiet_since = checked = time.monotonic()
+                elif time.monotonic() - checked >= events.RECHECK_SECONDS:
+                    # While idle: the token expired or was revoked, or the member was confined
+                    # to a project or lost the role, and the stream ends.
+                    if stream.authorized is not None and stream.authorized(conn) is None:
                         return
                     checked = time.monotonic()
-                if found:
-                    frames = "".join(
-                        f"id: {seq}\ndata: {json.dumps(doc, separators=(',', ':'))}\n\n"
-                        for seq, doc in found
-                    )
-                    self.wfile.write(frames.encode())
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
-                elif time.monotonic() - quiet_since >= events.KEEPALIVE_SECONDS:
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
-                    quiet_since = time.monotonic()
                 if not more:
                     closing.wait(events.POLL_SECONDS)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
