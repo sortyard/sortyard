@@ -80,6 +80,7 @@ token = "sortyard.auth.token:from_settings"
 # names the enabled ones.
 [project.entry-points."sortyard.notify_channels"]
 telegram = "sortyard.notify.adapters.telegram:TelegramChannel"
+slack = "sortyard.notify.adapters.slack:SlackChannel"
 webpush = "sortyard.notify.adapters.webpush:WebPush"
 
 [tool.setuptools.packages.find]
