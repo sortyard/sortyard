@@ -79,6 +79,7 @@ token = "sortyard.auth.token:from_settings"
 # Notification channel adapters (sortyard.notify.loader, SY-DEC-042 (1)): SORTYARD_NOTIFY_CHANNELS
 # names the enabled ones.
 [project.entry-points."sortyard.notify_channels"]
+email = "sortyard.notify.adapters.email:EmailChannel"
 telegram = "sortyard.notify.adapters.telegram:TelegramChannel"
 slack = "sortyard.notify.adapters.slack:SlackChannel"
 webpush = "sortyard.notify.adapters.webpush:WebPush"
