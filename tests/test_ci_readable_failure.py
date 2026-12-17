@@ -295,3 +295,77 @@ def test_finding_case_1_indented_rules_counts_and_tabs_continue_an_entry() -> No
         red = look(ci_on(w, Looks()))
         assert red.outcome == "red", red.detail
         assert read(red)["tests"] == [ONE, TWO] and not read(red).get("summary_line")
+
+
+# sy-ci-node-test-failing-names: node:test's spec reporter ends a failed run with a block naming
+# each failed test, where it is declared and its error (as in noncelogic/rove run 49877697169,
+# whose api-tests failure stopped rove-1981 as stuck with failed_tests empty).
+VIEWER = "the viewer recovers after the socket drops"
+SECOND = "a second suite > the label is kept"
+NODE = (
+    "\u2139 tests 42",
+    "\u2139 suites 6",
+    "\u2139 pass 40",
+    "\u2139 fail 2",
+    "\u2139 duration_ms 91234.5",
+    "",
+    "✖ failing tests:",
+    "",
+    "test at test/a.test.ts:77:1",
+    f"✖ {VIEWER} (83058ms)",
+    "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+    "  ",
+    "  'stale' !== 'fresh'",
+    "      at TestContext.<anonymous> (test/a.test.ts:91:12)",
+    "",
+    "test at test/b.test.ts:12:3",
+    f"✖ {SECOND} (4.25ms)",
+    "  TypeError: Cannot read properties of undefined (reading 'label')",
+    "##[error]Process completed with exit code 1.",
+    "✖ not a test: printed by a later step",
+)
+
+
+def node_red(lines: tuple[str, ...]) -> Any:
+    with world() as w:
+        red_world(w, ["api-tests"], output={"title": "", "summary": ""}, log=actions_log(*lines))
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        fakes = OnGitHub(
+            script={"fixing-checks": [{"outcome": "stuck", "detail": {"reason": "stop here"}}]},
+            ci=ci_on(w, Looks()),
+        )
+        assert stopped_or_merged(fakes, TABLE) == "escalated"
+        assert OUTPUT_UNAVAILABLE not in [e.get("outcome") for e in fakes.events]
+        (fix,) = fakes.calls_for("fixing-checks")
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        made = brief(FIX, Work(LANE, REPO, {"outcome": "o"}), dict(fix), config)
+        return read(red, "api-tests"), made["text"]
+
+
+def test_node_case_1_a_node_test_failing_block_names_its_test_with_file_and_line() -> None:
+    one = (*NODE[:15], *NODE[-2:])  # the first test only, then the marker
+    said, text = node_red(one)
+    assert said["tests"] == [f"test/a.test.ts:77 {VIEWER}"]
+    assert said["failed_tests"][0]["error"].startswith("AssertionError [ERR_ASSERTION]")
+    assert said["summary_line"].startswith("tests 42")
+    assert f"test/a.test.ts:77 {VIEWER}" in text  # the fix round receives it
+
+
+def test_node_case_2_two_failing_tests_in_the_block_are_both_named() -> None:
+    said, text = node_red(NODE)
+    assert said["tests"] == [f"test/a.test.ts:77 {VIEWER}", f"test/b.test.ts:12 {SECOND}"]
+    assert said["failed_tests"][1]["error"].startswith("TypeError: Cannot read")
+    assert all(t in text for t in said["tests"])
+
+
+def test_node_case_3_a_pytest_log_names_the_same_tests_as_before() -> None:
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*PYTEST))
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert read(red)["failed_tests"] == [
+            {"test": ONE, "error": "AssertionError: assert 'refused' == 'waived'"},
+            {"test": TWO, "error": "KeyError: 'findings'"},
+        ]
+        assert read(red)["summary_line"] == TOTAL

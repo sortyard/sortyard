@@ -68,12 +68,13 @@ ENTRY = (CAP - WRAP) // ENTRIES  # bytes of one entry, as JSON, when the names l
 FRAME, NAME, CONCLUSION, TITLE, SUMMARY, FAILURE = 400, 1_000, 100, 1_000, 2_400, 12_000
 LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # What an entry's `failure` names (sy-fix-finding-failing-tests): the steps its job's steps say
-# failed, and the `FAILED <id> - <error>` lines of pytest's short test summary in its log, at most
-# `TESTS` of them, each line at most `LINE` characters, with ANSI sequences and C0 and C1 control
-# characters removed. A failure a share cannot hold whole loses its last tests. A check run's
-# reads are kept (the last `READS` runs here; every run in the database, migration 0016, when the
-# client has one), so a run seen again, by this kernel or a restarted one, is not read again; a
-# read that failed is not kept, so the run seen again is read again.
+# failed, and the `FAILED <id> - <error>` lines of pytest's short test summary in its log (and the
+# tests of node:test's failing-tests block, `NODE_HEAD`), at most `TESTS` of them, each line at most
+# `LINE` characters, with ANSI sequences and C0 and C1 control characters removed. A failure a share
+# cannot hold whole loses its last tests. A check run's reads are kept (the last `READS` runs here;
+# every run in the database, migration 0016, when the client has one), so a run seen again, by this
+# kernel or a restarted one, is not read again; a read that failed is not kept, so the run seen
+# again is read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
 LINE_HEAD = 16_384  # bytes of a log line `Summaries` reads it by
 Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
@@ -101,6 +102,15 @@ PYTEST_TOTAL = re.compile(OUTCOME + r"(?:, " + OUTCOME + r")* in [\d.]+s(?: \([\
 # inside it: an indented line (`  === actual report ===`) is a continuation, never the end.
 SUMMARY_END = re.compile(r"^(?:={3}|##\[)")
 NODE_COUNT = re.compile("^(?:#|\u2139) (tests|suites|pass|fail|cancelled|skipped|todo) (\\d+)$")
+# node:test's failing-tests block (sy-ci-node-test-failing-names), the spec reporter's last words:
+# its head (`\u2716 failing tests:`), then for each failed test the place it is declared
+# (`test at test/a.test.ts:77:1`, when given) and its name (`\u2716 <name> (83058ms)`), then its
+# error, indented. Each test is read as `<file>:<line> <name>` (the name alone when no place is
+# given) with its error's first line. The block ends at an Actions marker (`##[`), a count, a
+# pytest summary or the log's end.
+NODE_HEAD = re.compile("^\u2716 failing tests:$")
+NODE_AT = re.compile(r"^test at (?:file://)?(.+?):(\d+)(?::\d+)?$")
+NODE_MARK = "\u2716 "
 STEP_FAILED = ("failure", "timed_out")
 LEAST = 1_000
 NO_ROOM = "check output left out: the failed checks' names leave it no room under the cap"
@@ -329,8 +339,9 @@ def clean(text: object) -> str:
 
 
 def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
-    """The failed `steps` (by name) and pytest's failed tests (id, first error line) in the
-    short test summary of a job's `log`, read by `Summaries`."""
+    """The failed `steps` (by name) and the failed tests (id or name, first error line) of a
+    job's `log`: pytest's short test summary and node:test's failing-tests block, read by
+    `Summaries`."""
     summaries = Summaries()
     summaries.feed(log.encode(errors="replace"))
     tests = summaries.close()
@@ -339,7 +350,8 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
 
 
 class Summaries:
-    """The failed tests of pytest's short test summaries in a log read as a stream, chunk by
+    """The failed tests of pytest's short test summaries and node:test's failing-tests blocks
+    (`_failing`) in a log read as a stream, chunk by
     chunk, so they are found wherever the summary is in the log, not
     only in the tail `_log` keeps: a job's post-run steps (a service container's log printed at
     cleanup, say) can push the summary out of that tail. Bounded: the first `LINE_HEAD` bytes of
@@ -351,6 +363,11 @@ class Summaries:
         self.tests: list[dict[str, str]] = []
         self.total = ""  # the last pytest summary line, or node:test's counts
         self._node: dict[str, str] = {}
+        # node:test's failing-tests block: inside it; the place a `test at` line gave; the test
+        # whose error is still to be read, and its name line's indentation.
+        self._fails, self._at = False, ""
+        self._open: dict[str, str] | None = None
+        self._depth = 0
 
     def feed(self, chunk: bytes) -> None:
         *ended, rest = chunk.split(b"\n")
@@ -385,11 +402,50 @@ class Summaries:
         found = FAILED_TEST.match(line) if flush else None
         if self._in and len(self.tests) < TESTS and found:
             self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
+        self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
         if total:
             self.total, self._node = inner[:LINE], {}
         elif count := NODE_COUNT.match(line):
             self._node[count[1]] = count[2]
             self.total = ", ".join(f"{k} {v}" for k, v in self._node.items())[:LINE]
+
+    def _failing(self, bare: str, line: str, ended: bool) -> None:
+        """One line read for node:test's failing-tests block: its tests and their errors."""
+        depth = len(bare) - len(bare.lstrip(" \t"))
+        if NODE_HEAD.match(line) and not depth:
+            self._fails, self._at, self._open = True, "", None
+            return
+        if not self._fails:
+            return
+        if ended or (not depth and NODE_COUNT.match(line)):
+            self._fails, self._at, self._open = False, "", None
+            return
+        if not line:
+            return
+        if at := NODE_AT.match(line):
+            self._at, self._open = f"{at[1]}:{at[2]}", None
+            return
+        if line.startswith(NODE_MARK) and (self._at or not depth):
+            name = node_name(line[len(NODE_MARK) :])
+            test = f"{self._at} {name}" if self._at else name
+            self._at, self._open, self._depth = "", None, depth
+            if len(self.tests) < TESTS:
+                self._open = {"test": test[:LINE], "error": ""}
+                self.tests.append(self._open)
+            return
+        self._at = ""
+        if self._open is not None and depth > self._depth:
+            self._open["error"] = line[:LINE]
+        self._open = None
+
+
+def node_name(said: str) -> str:
+    """A node:test name line's name, without the duration the reporter adds (`(83058ms)`)."""
+    name, _, took = said.rpartition(" (")
+    took = took.removesuffix(")").removesuffix("ms").removesuffix("s")
+    if name and said.endswith(")") and took and took.replace(".", "").isdigit():
+        return name
+    return said
 
 
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
