@@ -304,6 +304,12 @@ _OPERATIONS = [
         "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
         "admin operator",
     ),
+    # The workspace's members (SY-DEC-028 (2).3): any person role lists them; a change of role
+    # or a removal is an admin's (an owner or admin session), under the rules
+    # sortyard.principals holds (never above the changer's role, never the last owner).
+    _op("listMembers", "GET", "/members", "admin operator viewer"),
+    _op("changeMemberRole", "PATCH", "/members/{principal_id}", "admin"),
+    _op("removeMember", "DELETE", "/members/{principal_id}", "admin"),
     # credential_pin and credential_kind (SY-DEC-028 (3)): a stage's is an admin's, as its
     # provider configuration is; an item's is whoever changes the item's work.
     _op("updateStageCredentialSetting", "PUT", "/credential-settings/{stage}", "admin"),

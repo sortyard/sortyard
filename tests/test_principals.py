@@ -986,3 +986,171 @@ def test_a_waived_session_is_never_stepped_up(conn: psycopg.Connection[Any]) -> 
         assert (found.second_factor_at, found.second_factor_at_source) == (None, None)
         with refused("step_up_required"):
             stepup.check(found, FakeProvider(), STEP_UP_AGE, now)
+
+
+# --- the members through the API (sy-api-members-v2) ---------------------------------------
+#
+# CASES 1 to 3: a signed-in person lists the workspace's members, and an admin changes a
+# member's role or removes a member, through the real API service over HTTP on a migrated
+# Postgres; the rules are the store's (change_role, remove_member) and every change is audited.
+
+
+@pytest.fixture(scope="module")
+def members_api() -> Iterator[Any]:
+    from tests.api_harness import running_api
+
+    yield from running_api()
+
+
+def _sign_in(api: Any, subject: str, role: str, project: str | None = None) -> tuple[str, str]:
+    """A member of the API's workspace signed in with a second factor: (principal, token)."""
+    from tests.api_harness import WS as API_WS
+
+    with api.db() as c:
+        pid = p.ensure_principal(c, "https://idp.test/", subject)
+        p.add_member(
+            c, API_WS, pid, role, actor={"kind": "system", "id": "boot"}, project_scope=project
+        )
+        return pid, p.start_session(c, API_WS, assertion(subject)).token
+
+
+def _members_path(principal_id: str = "") -> str:
+    from tests.api_harness import WS as API_WS
+
+    return f"/v1/workspaces/{API_WS}/members" + (f"/{principal_id}" if principal_id else "")
+
+
+def _audit(api: Any, principal_id: str) -> list[dict[str, Any]]:
+    with api.db() as c:
+        rows = c.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc->'object'->>'kind' = 'workspace_member'"
+            " AND doc->'object'->>'id' = %s ORDER BY doc->>'ts'",
+            [principal_id],
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+@pytest.fixture(scope="module")
+def people(members_api: Any) -> dict[str, tuple[str, str]]:
+    """The workspace's one owner, an admin, a member, a viewer and a project-confined member."""
+    return {
+        "owner": _sign_in(members_api, "m-owner", "owner"),
+        "admin": _sign_in(members_api, "m-admin", "admin"),
+        "member": _sign_in(members_api, "m-member", "member"),
+        "viewer": _sign_in(members_api, "m-viewer", "viewer"),
+        "scoped": _sign_in(members_api, "m-scoped", "member", "proj-a"),
+    }
+
+
+@requires_postgres
+def test_case_1_admin_operator_and_viewer_list_the_members(
+    members_api: Any, people: dict[str, tuple[str, str]]
+) -> None:
+    from tests.api_harness import WS as API_WS
+
+    expected = {
+        people["owner"][0]: ("owner", None),
+        people["admin"][0]: ("admin", None),
+        people["member"][0]: ("member", None),
+        people["viewer"][0]: ("viewer", None),
+        people["scoped"][0]: ("member", "proj-a"),
+    }
+    # An owner answers role admin, a member operator, a viewer viewer.
+    for who, token_role in (("admin", "admin"), ("member", "operator"), ("viewer", "viewer")):
+        token = people[who][1]
+        assert members_api.call("GET", "/v1/session", token=token).body["role"] == token_role
+        r = members_api.call("GET", _members_path(), token=token)
+        assert r.status == 200, (who, r.body)
+        listed = {
+            m["principal_id"]: (m["role"], m["project_scope"])
+            for m in r.body["items"]
+            if m["principal_id"] in expected
+        }
+        assert listed == expected, who
+        assert all(m["workspace_id"] == API_WS for m in r.body["items"])
+    assert members_api.call("GET", _members_path()).status == 401
+
+
+@requires_postgres
+def test_case_2_an_admin_changes_a_role_and_removes_a_member(
+    members_api: Any, people: dict[str, tuple[str, str]]
+) -> None:
+    admin = people["admin"][1]
+    changed, changed_token = _sign_in(members_api, "m-changed", "member")
+    removed, removed_token = _sign_in(members_api, "m-removed", "viewer")
+    session = members_api.call("GET", "/v1/session", token=changed_token)
+    assert session.body["role"] == "operator"
+    assert members_api.call("GET", _members_path(), token=removed_token).status == 200
+
+    r = members_api.call("PATCH", _members_path(changed), body={"role": "viewer"}, token=admin)
+    assert r.status == 200, r.body
+    assert r.body == {
+        "workspace_id": r.body["workspace_id"],
+        "principal_id": changed,
+        "role": "viewer",
+        "project_scope": None,
+    }
+    # The changed member's next request is served under the new role.
+    assert members_api.call("GET", "/v1/session", token=changed_token).body["role"] == "viewer"
+    entries = _audit(members_api, changed)
+    assert [(e["action"], e["before"]["role"], e["after"]["role"]) for e in entries[-1:]] == [
+        ("update", "member", "viewer")
+    ]
+    assert entries[-1]["actor"]["id"] == people["admin"][0]
+
+    r = members_api.call("DELETE", _members_path(removed), token=admin)
+    assert r.status == 204, r.body
+    # The removed member's next request is refused.
+    assert members_api.call("GET", _members_path(), token=removed_token).status == 401
+    assert members_api.call("GET", "/v1/session", token=removed_token).status == 401
+    entries = _audit(members_api, removed)
+    assert [(e["action"], e["before"]["role"], e["after"]) for e in entries[-1:]] == [
+        ("delete", "viewer", None)
+    ]
+    listed = members_api.call("GET", _members_path(), token=admin).body["items"]
+    assert removed not in {m["principal_id"] for m in listed}
+    assert {m["principal_id"]: m["role"] for m in listed}[changed] == "viewer"
+
+
+@requires_postgres
+def test_case_3_a_refused_change_answers_its_reason_and_changes_nothing(
+    members_api: Any, people: dict[str, tuple[str, str]]
+) -> None:
+    owner_id, owner = people["owner"]
+    admin_id, admin = people["admin"]
+    target, _ = _sign_in(members_api, "m-target", "member")
+
+    def state() -> tuple[Any, ...]:
+        listed = members_api.call("GET", _members_path(), token=admin).body["items"]
+        audits = tuple(len(_audit(members_api, pid)) for pid in (owner_id, admin_id, target))
+        return tuple(sorted((m["principal_id"], m["role"]) for m in listed)), audits
+
+    with members_api.db() as c:
+        owners = c.execute(
+            "SELECT count(*) FROM sortyard.workspace_member WHERE role = 'owner'"
+            " AND workspace_id = %s",
+            [_members_path().split("/")[3]],
+        ).fetchone()
+    assert owners == (1,)
+    before = state()
+    refusals = [
+        # Above the caller's own role: an admin moves no one to or from admin or owner.
+        (admin, "PATCH", owner_id, {"role": "viewer"}, 403, "above_changer"),
+        (admin, "PATCH", target, {"role": "admin"}, 403, "above_changer"),
+        (admin, "PATCH", target, {"role": "owner"}, 403, "above_changer"),
+        (admin, "DELETE", owner_id, None, 403, "above_changer"),
+        # The last owner is kept.
+        (owner, "PATCH", owner_id, {"role": "admin"}, 409, "last_owner"),
+        (owner, "DELETE", owner_id, None, 409, "last_owner"),
+    ]
+    for token, method, pid, body, status, reason in refusals:
+        r = members_api.call(method, _members_path(pid), body=body, token=token)
+        assert (r.status, r.body.get("reason_code")) == (status, reason), (method, pid, r.body)
+        assert r.body.get("detail"), r.body
+    # A non-admin is refused before anything is read.
+    for who in ("member", "viewer"):
+        token = people[who][1]
+        r = members_api.call("PATCH", _members_path(target), body={"role": "viewer"}, token=token)
+        assert r.status == 403, (who, r.body)
+        assert members_api.call("DELETE", _members_path(target), token=token).status == 403
+    assert state() == before

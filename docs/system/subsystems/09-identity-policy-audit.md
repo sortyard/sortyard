@@ -1,7 +1,7 @@
 # Identity, policy and audit
 
 **Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [13. Policy and identity](../components/13-policy-and-identity.md), [9. API control plane](../components/09-api-control-plane.md) (its audit)
-**State:** partial. Built: principals, sessions with a required second factor, two role systems, two-party audit, break-glass operator tokens, first-owner bootstrap. Designed only: an automation principal, standing start authorization, session cutover, member and identity APIs, reading the audit log.
+**State:** partial. Built: principals, sessions with a required second factor, two role systems, two-party audit, break-glass operator tokens, first-owner bootstrap. Designed only: an automation principal, standing start authorization, session cutover, invite and identity APIs, reading the audit log.
 
 Who is calling, what they may do, and on whose behalf; and the paper trail every write leaves.
 A request carries a bearer token or a session cookie. The API turns it into a caller with a
@@ -313,7 +313,9 @@ its bound principal (`run_id`).
 roles; acting identities (by header); two-party audit with `break_glass`; filer renewal;
 bootstrap; first owner (SORTYARD-317, In Progress: the code is on main, see
 [component 13](../components/13-policy-and-identity.md); **Not verified** whether it is
-installed).
+installed). The member operations over the API (sy-api-members-v2): listMembers,
+changeMemberRole and removeMember (`src/sortyard/api/members.py`), under the principals store's
+rules.
 
 **Not built or not served:**
 
@@ -321,9 +323,7 @@ installed).
   [getAuditLogEntry](../../../spec/openapi.json#L7869), [listEvents](../../../spec/openapi.json#L7127),
   [getEvent](../../../spec/openapi.json#L7411), [streamEvents](../../../spec/openapi.json#L7274)
   (design, not served).
-- **Members, invites, acting identities over the API:** [listMembers](../../../spec/openapi.json#L21627),
-  [changeMemberRole](../../../spec/openapi.json#L21703), [removeMember](../../../spec/openapi.json#L21770),
-  [createInvite](../../../spec/openapi.json#L21813), [acceptInvite](../../../spec/openapi.json#L21896),
+- **Invites and acting identities over the API:** [createInvite](../../../spec/openapi.json#L21813), [acceptInvite](../../../spec/openapi.json#L21896),
   [listActingIdentities](../../../spec/openapi.json#L21973),
   [createActingIdentity](../../../spec/openapi.json#L22034),
   [revokeActingIdentity](../../../spec/openapi.json#L22145) (design, not served). The store

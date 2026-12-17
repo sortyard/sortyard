@@ -27,6 +27,7 @@ from sortyard.api import connections as _connections  # noqa: F401  (registers i
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
 from sortyard.api import drain as _drain  # noqa: F401  (registers its handlers)
 from sortyard.api import evals as _evals  # noqa: F401  (registers its handlers)
+from sortyard.api import members as _members  # noqa: F401  (registers its handlers)
 from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
 from sortyard.api import notify as _notify  # noqa: F401  (registers its handlers)
 from sortyard.api import requests as _requests  # noqa: F401  (registers its handlers)
@@ -321,7 +322,7 @@ _BODY_REQUIRED = {
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
     "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
     "createEval", "proposeEvalVersion", "createEvalRun", "saveView", "putConnection",
-    "putBudget",
+    "putBudget", "changeMemberRole",
     "startAddressBinding", "setNotifyPreferences", "recordDeliveryOutcome",
     "submitNotificationAnswer",
 }  # fmt: skip

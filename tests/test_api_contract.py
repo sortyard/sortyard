@@ -266,6 +266,16 @@ def api() -> Iterator[Api]:
                         expires_at=now + dt.timedelta(hours=4),
                     ),
                 ).token
+            # A member the scenario's admin changes the role of, then removes.
+            conn.execute(
+                "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
+                ["op-member-target", "https://idp.test/", "op-member-target"],
+            )
+            conn.execute(
+                "INSERT INTO sortyard.workspace_member (workspace_id, principal_id, role)"
+                " VALUES (%s, %s, 'viewer')",
+                [WS, "op-member-target"],
+            )
         # An eval and a recorded run of it, for the eval reads (sy-eval-runner-v2): a run is
         # recorded by the Eval Runner, never through the API.
         running.insert("eval", {**BODIES["createEval"], "id": "eval-1"})
@@ -323,6 +333,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
     if "{principal_id}" in path:
         # A member's own personal credential: a Claude API key.
         ids = {**ids, "principal_id": f"op-{role}", "provider": "claude", "kind": "key"}
+    if op_id in ("changeMemberRole", "removeMember"):
+        # A viewer member of its own, whom an admin moves to member and then removes.
+        ids = {**ids, "principal_id": "op-member-target"}
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
         ids = {**ids, "source": "byos", "provider": "claude"}
@@ -419,6 +432,7 @@ BODIES: dict[str, Any] = {
     "startCodexSignIn": {"name": "contract"},
     "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
     "setPersonalCredential": {"files": {"ANTHROPIC_API_KEY": "contract-personal-key"}},
+    "changeMemberRole": {"role": "member"},
     "updateStageCredentialSetting": {"credential_pin": None, "credential_kind": "key"},
     "updateItemCredentialSetting": {"credential_pin": "byos/claude/team", "credential_kind": None},
     "startClaudeSignIn": {"name": "contract"},
@@ -597,6 +611,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("setPersonalCredential", "operator", 201),
     ("listPersonalCredentials", "operator", 200),
     ("removePersonalCredential", "operator", 204),
+    ("listMembers", "viewer", 200),
+    ("changeMemberRole", "admin", 200),
+    ("removeMember", "admin", 204),
     ("updateStageCredentialSetting", "admin", 200),
     ("updateItemCredentialSetting", "operator", 200),
     ("startClaudeSignIn", "admin", 201),
