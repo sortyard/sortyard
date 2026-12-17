@@ -275,6 +275,7 @@
    "limit",
    "project_id"
   ],
+  "listRoleBindingTokens": [],
   "listRoleBindings": [
    "cursor",
    "limit"
@@ -4803,6 +4804,86 @@
        "grooming-agent",
        "notifier"
       ]
+     },
+     "ApiToken": {
+      "description": "A live token of a RoleBinding, as listed to an admin: never the token or its SHA-256.",
+      "properties": {
+       "break_glass": {
+        "type": "boolean"
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "issued_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "kind": {
+        "description": "A service-account token (issueServiceAccountToken) or an operator token (break-glass, `sortyard-api --issue-operator-token`).",
+        "enum": [
+         "service-account",
+         "operator"
+        ],
+        "type": "string"
+       },
+       "on_behalf_of": {
+        "anyOf": [
+         {
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "The accountable party an operator token is issued for; null on a service-account token."
+       },
+       "project_id": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/ref"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "revoked_at": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/timestamp"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "role": {
+        "description": "The role the token was issued with: an agent role, or the binding's operator role.",
+        "type": "string"
+       },
+       "stage_run_id": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/ref"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "kind",
+       "role",
+       "issued_at",
+       "expires_at",
+       "break_glass",
+       "on_behalf_of"
+      ],
+      "type": "object"
      },
      "BacklogEntry": {
       "additionalProperties": false,
@@ -11269,6 +11350,34 @@
          "application/json": {
           "schema": {
            "$ref": "role-binding.schema.json"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens": {
+     "get": {
+      "operationId": "listRoleBindingTokens",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "properties": {
+            "items": {
+             "items": {
+              "$ref": "#/components/schemas/ApiToken"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
           }
          }
         },

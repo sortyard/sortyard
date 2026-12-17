@@ -15,6 +15,7 @@ Every request goes through the real API service over HTTP, on a real Postgres.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -270,3 +271,203 @@ def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
             [auth.hash_token(issued.body["token"])],
         )
     assert api.call("GET", "/v1/session", token=issued.body["token"]).status == 401
+
+
+# --- access management: list role bindings, list a binding's tokens, revoke one (sy-api-tokens-v2)
+
+TOKEN_FIELDS = {"id", "kind", "issued_at", "expires_at", "break_glass", "on_behalf_of"}
+
+
+def tokens_of(api: Api, rbid: str, role: str | None = "admin", token: str | None = None) -> Any:
+    return api.call("GET", f"/v1/workspaces/{WS}/role-bindings/{rbid}/tokens", role, token=token)
+
+
+def revoke(
+    api: Api, rbid: str, tid: str, role: str | None = "admin", token: str | None = None
+) -> Any:
+    return api.call(
+        "DELETE", f"/v1/workspaces/{WS}/role-bindings/{rbid}/tokens/{tid}", role, token=token
+    )
+
+
+def token_id(api: Api, token: str) -> str:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT id FROM sortyard.api_token WHERE token_sha256 = %s", [auth.hash_token(token)]
+        ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def secrets_held(api: Api) -> set[str]:
+    """Every token value the test knows of and every stored SHA-256."""
+    with api.db() as conn:
+        hashes = {r[0] for r in conn.execute("SELECT token_sha256 FROM sortyard.api_token")}
+    return hashes | set(api.tokens.values())
+
+
+def holds_no_secret(api: Api, body: Any, extra: tuple[str, ...] = ()) -> None:
+    text = json.dumps(body)
+    for secret in secrets_held(api) | set(extra) | {auth.hash_token(t) for t in extra}:
+        assert secret not in text
+
+
+def project_admin(api: Api, rbid: str, project_id: str) -> str:
+    """A break-glass admin token confined to one project."""
+    oid = f"op-{rbid}"
+    api.insert("operator", operator(oid))
+    api.insert(
+        "role_binding",
+        {
+            **role_binding(rbid, "operator", oid, "admin"),
+            "scope": {"kind": "project", "ref": project_id},
+        },
+    )
+    with api.db() as conn:
+        return auth.issue_operator_token(conn, rbid, on_behalf_of="test-operator").token
+
+
+@requires_postgres
+def test_case_1_bindings_and_their_tokens_are_listed_and_no_response_holds_a_token(
+    api: Api,
+) -> None:
+    """CASE 1: listRoleBindings is served to its spec roles; an admin lists a binding's tokens
+    with id, issued, expires, break_glass and on_behalf_of, never a token or its SHA-256."""
+    for role in ("admin", "operator", "viewer"):
+        listed = api.ws("GET", "/role-bindings", role)
+        assert listed.status == 200, (role, listed.body)
+        assert {"rb-admin", "rb-groomer"} <= {b["id"] for b in listed.body["items"]}
+        holds_no_secret(api, listed.body)
+    for role in ("conductor", "sensor", "grooming-agent", "build-worker", "filer"):
+        assert api.ws("GET", "/role-bindings", role).status == 403, role
+
+    api.insert(
+        "role_binding", role_binding("rb-sa-list", "agent", "sa-list", "agent-service-account")
+    )
+    one = api.issue("grooming-agent", "rb-sa-list", project_id="proj-a")
+    two = api.issue("grooming-agent", "rb-sa-list", project_id="proj-b")
+    assert one.status == two.status == 201
+    listed = tokens_of(api, "rb-sa-list")
+    assert listed.status == 200, listed.body
+    items = listed.body["items"]
+    assert {t["id"] for t in items} == {
+        token_id(api, one.body["token"]),
+        token_id(api, two.body["token"]),
+    }
+    for t in items:
+        assert set(t) >= TOKEN_FIELDS, t
+        assert t["kind"] == "service-account"
+        assert t["break_glass"] is False and t["on_behalf_of"] is None
+        assert t["issued_at"] and t["expires_at"]
+    holds_no_secret(api, listed.body, (one.body["token"], two.body["token"]))
+
+    # An operator token: break-glass, on whose behalf.
+    ops = tokens_of(api, "rb-admin")
+    assert ops.status == 200, ops.body
+    mine = [t for t in ops.body["items"] if t["id"] == token_id(api, api.tokens["admin"])]
+    assert len(mine) == 1
+    assert mine[0]["kind"] == "operator" and mine[0]["break_glass"] is True
+    assert mine[0]["on_behalf_of"]
+    holds_no_secret(api, ops.body)
+
+    assert tokens_of(api, "rb-nowhere").status == 404
+
+
+@requires_postgres
+def test_case_2_a_revoked_token_is_refused_the_others_work_and_the_revoke_is_audited(
+    api: Api,
+) -> None:
+    """CASE 2: an admin revokes a token; its next request is 401, the binding's other tokens
+    still work, the revoke is audited; an unknown or already revoked token changes nothing."""
+    api.insert(
+        "role_binding", role_binding("rb-sa-rev", "agent", "sa-rev", "agent-service-account")
+    )
+    gone = api.issue("grooming-agent", "rb-sa-rev", project_id="proj-a").body["token"]
+    kept = api.issue("grooming-agent", "rb-sa-rev", project_id="proj-a").body["token"]
+    gone_id = token_id(api, gone)
+    tasks = f"/v1/workspaces/{WS}/tasks"
+    assert api.call("GET", tasks, token=gone).status == 200
+
+    revoked = revoke(api, "rb-sa-rev", gone_id)
+    assert revoked.status == 200, revoked.body
+    assert revoked.body["id"] == gone_id and revoked.body["revoked_at"]
+    holds_no_secret(api, revoked.body, (gone, kept))
+    assert api.call("GET", tasks, token=gone).status == 401
+    assert api.call("GET", "/v1/session", token=gone).status == 401
+    assert api.call("GET", tasks, token=kept).status == 200
+    assert gone_id not in {t["id"] for t in tokens_of(api, "rb-sa-rev").body["items"]}
+    with api.db() as conn:
+        audited = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = 'api_token'"
+            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = 'update'",
+            [gone_id],
+        ).fetchall()
+    assert len(audited) == 1
+    entry = audited[0][0]
+    assert entry["actor"]["id"] == "op-admin"
+    assert entry["after"]["revoked_at"] and entry["before"]["revoked_at"] is None
+    holds_no_secret(api, entry, (gone, kept))
+
+    def state() -> Any:
+        with api.db() as conn:
+            return conn.execute(
+                "SELECT id, revoked_at FROM sortyard.api_token ORDER BY id"
+            ).fetchall(), conn.execute("SELECT count(*) FROM sortyard.audit_log").fetchone()
+
+    before = state()
+    again = revoke(api, "rb-sa-rev", gone_id)
+    assert again.status == 409 and again.body["reason_code"] == "already_revoked", again.body
+    unknown = revoke(api, "rb-sa-rev", "tok-unknown")
+    assert unknown.status == 404 and "tok-unknown" in unknown.body["detail"], unknown.body
+    # Another binding's token is unknown to this one.
+    other = revoke(api, "rb-sa-rev", token_id(api, api.tokens["conductor"]))
+    assert other.status == 404, other.body
+    assert state() == before
+    assert api.call("GET", tasks, token=kept).status == 200
+
+
+@requires_postgres
+def test_case_3_tokens_are_an_admins_and_a_project_admin_reaches_only_its_project(
+    api: Api,
+) -> None:
+    """CASE 3: listing tokens and revoking are admin only (403 otherwise); a project-scoped
+    admin sees and revokes only its project's."""
+    api.insert("role_binding", role_binding("rb-sa-p", "agent", "sa-p", "agent-service-account"))
+    in_a = api.issue("grooming-agent", "rb-sa-p", project_id="proj-a").body["token"]
+    in_b = api.issue("grooming-agent", "rb-sa-p", project_id="proj-b").body["token"]
+    a_id, b_id = token_id(api, in_a), token_id(api, in_b)
+    tasks = f"/v1/workspaces/{WS}/tasks"
+
+    for role in ("operator", "viewer", "filer", "conductor", "grooming-agent", "sensor"):
+        assert tokens_of(api, "rb-sa-p", role).status == 403, role
+        assert revoke(api, "rb-sa-p", a_id, role).status == 403, role
+    assert api.call("GET", tasks, token=in_a).status == 200
+
+    # A project-scoped admin: proj-a's bindings and tokens only.
+    padmin = project_admin(api, "rb-padmin", "proj-a")
+    api.insert(
+        "role_binding",
+        {
+            **role_binding("rb-sa-only-b", "agent", "sa-only-b", "agent-service-account"),
+            "scope": {"kind": "project", "ref": "proj-b"},
+        },
+    )
+    only_b = api.issue("grooming-agent", "rb-sa-only-b", project_id="proj-b").body["token"]
+    listed = api.call("GET", f"/v1/workspaces/{WS}/role-bindings", token=padmin)
+    assert listed.status == 200, listed.body
+    ids = {b["id"] for b in listed.body["items"]}
+    assert "rb-padmin" in ids
+    assert not ids & {"rb-sa-only-b", "rb-sa-p", "rb-admin"}
+
+    seen = tokens_of(api, "rb-sa-p", None, padmin)
+    assert seen.status == 200, seen.body
+    assert {t["id"] for t in seen.body["items"]} == {a_id}
+    assert tokens_of(api, "rb-sa-only-b", None, padmin).status == 403
+    assert revoke(api, "rb-sa-only-b", token_id(api, only_b), None, padmin).status == 403
+    assert revoke(api, "rb-sa-p", b_id, None, padmin).status == 403
+    assert api.call("GET", tasks, token=only_b).status == 200
+    assert api.call("GET", tasks, token=in_b).status == 200
+
+    assert revoke(api, "rb-sa-p", a_id, None, padmin).status == 200
+    assert api.call("GET", tasks, token=in_a).status == 401
+    assert api.call("GET", tasks, token=in_b).status == 200
