@@ -1,0 +1,294 @@
+{
+  "getItem": {
+    "id": "SY-7",
+    "project_id": "p1",
+    "milestone_id": null,
+    "title": "Ship the chain view",
+    "risk_tier": "low",
+    "lane": "python",
+    "repository": "sortyard/sortyard",
+    "base": "main",
+    "needs": [],
+    "spec": {},
+    "blocked_by": [
+      "SY-3",
+      "SY-4"
+    ],
+    "blocks": [
+      "SY-9"
+    ],
+    "state": "fixing",
+    "state_kind": "work",
+    "owner": "executor",
+    "limit": "by risk tier: low 30m, medium 1h, high 2h",
+    "reason": "fix-in-progress",
+    "entered_at": "2026-12-17T01:50:00Z",
+    "detail": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "dropped": 0,
+      "finding": "withheld (not a form the CI adapter writes)",
+      "findings": [
+        {
+          "kind": "security"
+        }
+      ],
+      "outcomes": [
+        "capacity",
+        "checks-green",
+        "fixed",
+        "missing-dependency",
+        "no-change",
+        "replied",
+        "stuck",
+        "unrelated-failure",
+        "unresolved",
+        "unrunnable"
+      ]
+    },
+    "workflow_id": "wf-7",
+    "definitions": {
+      "state-table": {
+        "kind": "state-table",
+        "scope": "default",
+        "project_id": null,
+        "version": null
+      },
+      "decision-policy": {
+        "kind": "decision-policy",
+        "scope": "default",
+        "project_id": null,
+        "version": null
+      },
+      "dependency-set": {
+        "kind": "dependency-set",
+        "scope": "default",
+        "project_id": null,
+        "version": null
+      },
+      "layer-stack": {
+        "kind": "layer-stack",
+        "scope": "default",
+        "project_id": null,
+        "version": null
+      }
+    },
+    "stop": null,
+    "trace_id": "0123456789abcdef0123456789abcdef"
+  },
+  "listItemRuns": {
+    "items": [
+      {
+        "sequence": 1,
+        "state": "planning",
+        "state_kind": "work",
+        "owner": "dependency-planner",
+        "limit": "10m",
+        "reason": "planning-dependencies",
+        "from_state": null,
+        "cause": "start",
+        "entered_at": "2026-12-17T01:00:00Z",
+        "left_at": "2026-12-17T01:10:00Z",
+        "dispatch": 1,
+        "attempt": 1,
+        "action": null,
+        "deadline": "2026-12-17T01:30:00Z",
+        "detail": {},
+        "verdict": null
+      },
+      {
+        "sequence": 2,
+        "state": "admitted",
+        "state_kind": "queue",
+        "owner": "scheduler",
+        "limit": "none",
+        "reason": "queued",
+        "from_state": "planning",
+        "cause": "outcome",
+        "entered_at": "2026-12-17T01:10:00Z",
+        "left_at": "2026-12-17T01:20:00Z",
+        "dispatch": 2,
+        "attempt": 1,
+        "action": null,
+        "deadline": null,
+        "detail": {},
+        "verdict": null
+      },
+      {
+        "sequence": 3,
+        "state": "building",
+        "state_kind": "work",
+        "owner": "executor",
+        "limit": "by risk tier: low 30m, medium 1h, high 2h",
+        "reason": "build-in-progress",
+        "from_state": "admitted",
+        "cause": "outcome",
+        "entered_at": "2026-12-17T01:20:00Z",
+        "left_at": "2026-12-17T01:30:00Z",
+        "dispatch": 3,
+        "attempt": 1,
+        "action": null,
+        "deadline": "2026-12-17T01:50:00Z",
+        "detail": {
+          "outcomes": [
+            "built",
+            "capacity",
+            "missing-dependency",
+            "no-change",
+            "unrunnable"
+          ]
+        },
+        "verdict": null
+      },
+      {
+        "sequence": 4,
+        "state": "checking",
+        "state_kind": "work",
+        "owner": "ci-adapter",
+        "limit": "10m",
+        "reason": "checks-running",
+        "from_state": "building",
+        "cause": "outcome",
+        "entered_at": "2026-12-17T01:30:00Z",
+        "left_at": "2026-12-17T01:40:00Z",
+        "dispatch": 4,
+        "attempt": 1,
+        "action": null,
+        "deadline": "2026-12-17T02:00:00Z",
+        "detail": {
+          "outcomes": [
+            "dependency-unavailable",
+            "green",
+            "output-unavailable",
+            "red",
+            "red-on-base"
+          ]
+        },
+        "verdict": null
+      },
+      {
+        "sequence": 5,
+        "state": "reviewing",
+        "state_kind": "work",
+        "owner": "reviewer",
+        "limit": "30m",
+        "reason": "review-in-progress",
+        "from_state": "checking",
+        "cause": "outcome",
+        "entered_at": "2026-12-17T01:40:00Z",
+        "left_at": "2026-12-17T01:50:00Z",
+        "dispatch": 5,
+        "attempt": 1,
+        "action": null,
+        "deadline": "2026-12-17T02:10:00Z",
+        "detail": {
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "pull": 12,
+          "checks": [
+            "test",
+            "lint"
+          ],
+          "blocking": [
+            "security",
+            "data-loss"
+          ],
+          "outcomes": [
+            "approved",
+            "capacity",
+            "findings",
+            "moved",
+            "refused",
+            "repeat-finding",
+            "result-unreadable",
+            "unanswered-after-fix",
+            "unrunnable"
+          ],
+          "recorded": [],
+          "checks_configured": true
+        },
+        "verdict": "findings"
+      },
+      {
+        "sequence": 6,
+        "state": "fixing",
+        "state_kind": "work",
+        "owner": "executor",
+        "limit": "by risk tier: low 30m, medium 1h, high 2h",
+        "reason": "fix-in-progress",
+        "from_state": "reviewing",
+        "cause": "outcome",
+        "entered_at": "2026-12-17T01:50:00Z",
+        "left_at": null,
+        "dispatch": 6,
+        "attempt": 1,
+        "action": null,
+        "deadline": "2026-12-17T02:20:00Z",
+        "detail": {
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dropped": 0,
+          "finding": "withheld (not a form the CI adapter writes)",
+          "findings": [
+            {
+              "kind": "security"
+            }
+          ],
+          "outcomes": [
+            "capacity",
+            "checks-green",
+            "fixed",
+            "missing-dependency",
+            "no-change",
+            "replied",
+            "stuck",
+            "unrelated-failure",
+            "unresolved",
+            "unrunnable"
+          ]
+        },
+        "verdict": null
+      }
+    ]
+  },
+  "getItemFindings": {
+    "item_id": "SY-7",
+    "open": 1,
+    "rounds": [
+      {
+        "round": 1,
+        "kind": "review",
+        "sequence": 5,
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "at": "2026-12-17T01:50:00Z",
+        "verdict": "findings",
+        "findings": [
+          {
+            "index": 0,
+            "kind": "security"
+          }
+        ],
+        "open": 1
+      }
+    ]
+  },
+  "listEvalRuns": {
+    "items": [
+      {
+        "id": "er-1",
+        "workspace_id": "ws-1",
+        "eval": {
+          "id": "eval-tone",
+          "version": "1.0.0"
+        },
+        "subject_ref": "SY-7",
+        "verdict": "pass",
+        "evidence": [
+          {
+            "kind": "observation",
+            "ref": "event:evt-991"
+          }
+        ],
+        "ran_at": "2026-12-17T01:40:00Z"
+      }
+    ],
+    "next_cursor": null
+  }
+}

@@ -196,12 +196,16 @@ def test_a_list_kind_field_may_name_a_list_and_a_text_field_may_not() -> None:
     component's repository, which must be a field of its read too."""
     fields = [
         {"label": "Checks", "key": "detail/checks", "kind": "list"},
-        {"label": "Pull request", "key": "detail/pull_request", "kind": "pull_request"},
-        {"label": "Verdict", "key": "detail/verdict"},
+        {"label": "Pull request", "key": "detail/pull", "kind": "pull_request"},
+        {"label": "Verdict", "key": "verdict"},
     ]
     doc = chain_spec(row={**copy.deepcopy(ROW), "fields": fields})
     assert views.errors(doc) == []
     assert view_fields.unbound_values(doc) == []
+    # Keys listItemRuns does not serve (the PR is `detail.pull`; a verdict is the stay's own).
+    for key in ("detail/pull_request", "detail/verdict"):
+        stale = chain_spec(row={**copy.deepcopy(ROW), "fields": [{"label": "X", "key": key}]})
+        assert view_fields.unbound_values(stale) != [], key
 
     plain = chain_spec(row={**copy.deepcopy(ROW), "fields": [{**fields[0], "kind": "text"}]})
     assert view_fields.unbound_values(plain) == [
