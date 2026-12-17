@@ -92,29 +92,45 @@ def _filters(req: Request) -> tuple[str, list[Any]]:
 _PERSONAL = slots._PERSONAL_IN_TEXT
 
 
-def _withheld(value: Any, own: str | None) -> Any:
-    """`value` with every personal credential's id in it withheld (`slots.withhold_personal`),
-    at any depth, but the caller's own (`own`: the owner hash its personal names carry)."""
+#: A withheld personal credential's id where the Event's envelope (its object's id) must stay
+#: a common id (event.schema.json).
+WITHHELD_ID = "withheld-personal-credential"
+
+
+def _withheld(value: Any, own: str | None, instead: str) -> Any:
+    """`value` with every personal credential's id in it replaced by `instead`, at any depth,
+    but the caller's own (`own`: the owner hash its personal names carry)."""
     if isinstance(value, dict):
-        return {key: _withheld(inner, own) for key, inner in value.items()}
+        return {key: _withheld(inner, own, instead) for key, inner in value.items()}
     if isinstance(value, list):
-        return [_withheld(inner, own) for inner in value]
+        return [_withheld(inner, own, instead) for inner in value]
     if isinstance(value, str):
         return _PERSONAL.sub(
-            lambda m: m.group(0) if own and f"p-{own}-" in m.group(0) else "a personal credential",
-            value,
+            lambda m: m.group(0) if own and f"p-{own}-" in m.group(0) else instead, value
         )
     return value
 
 
 def shown_as(workspace_id: str, actor: Doc) -> Callable[[Doc], Doc]:
-    """How an Event is served to `actor`: as the item's timeline serves it (`_served`: what a
-    check printed or a reviewer wrote withheld, R7), and with every personal credential's id
-    withheld but the actor's own."""
+    """How an Event is served to `actor`. Its facts are served as the item's timeline serves
+    them (`_served`: what a check printed or a reviewer wrote withheld, R7; credential-shaped
+    text masked); its envelope (ids, parties, object, transition, refs, seq) is the ledger's
+    own, which holds ids only, so it stays valid against event.schema.json. Every personal
+    credential's id in either is withheld but the actor's own."""
     own = None
     if actor.get("kind") == "operator" and actor.get("id"):
         own = hashlib.sha256(f"{workspace_id}\0{actor['id']}".encode()).hexdigest()[:8]
-    return lambda doc: _withheld(_served(dict(doc)), own)
+
+    def shown(doc: Doc) -> Doc:
+        stored = dict(doc)
+        envelope = {key: value for key, value in stored.items() if key != "facts"}
+        out = _withheld(envelope, own, WITHHELD_ID)
+        if "facts" in stored:
+            facts = _served(stored).get("facts")
+            out["facts"] = _withheld(facts, own, "a personal credential")
+        return out
+
+    return shown
 
 
 def _cursor(seq: int) -> str:

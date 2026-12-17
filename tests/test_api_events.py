@@ -462,7 +462,9 @@ def test_a_personal_credential_id_is_its_owners_alone(api: Api, streams: list[St
             assert len(served) == 4
             text = json.dumps(served)
             assert "p-" + theirs.split("/p-")[1].split("-")[0] not in text, role
-            assert served[0]["object"]["id"] == "a personal credential"
+            assert served[0]["object"]["id"] == events.WITHHELD_ID
+            for event in served:
+                EVENT_SCHEMA.validate(event)
             # A credential's id under its own key is masked for everyone, as in every read.
             assert served[1]["facts"]["credential_id"] in ("***", "a personal credential")
             assert served[1]["facts"]["note"] == "pin a personal credential"
