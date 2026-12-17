@@ -2,7 +2,8 @@
 
 `as_started` takes a workload of a `helm template` render and gives the environment its
 container starts with, with every mounted ConfigMap and Secret written under a directory of the
-test's and every path in the environment pointing there. A service's own settings loader can
+test's and every path in the environment pointing there (a path that mounts are under points to a
+directory of links to them). A service's own settings loader can
 then read exactly what the chart would hand it. Secrets are not in a render: the test supplies
 the content of each one the workload refers to, and a reference to one it did not supply fails.
 """
@@ -68,8 +69,19 @@ def as_started(
             continue
         value = str(entry["value"])
         under = [path for path in at if value == path or value.startswith(path + "/")]
+        inside = [path for path in at if path.startswith(value.rstrip("/") + "/")]
         if under:
             path = max(under, key=len)
             value = str(at[path]) + value[len(path) :]
+        elif inside:
+            # A directory the mounts are under (each one's own directory inside it): made of
+            # links to theirs.
+            parent = root / container / ("parent-" + entry["name"])
+            for path in inside:
+                link = parent / path[len(value.rstrip("/")) + 1 :]
+                link.parent.mkdir(parents=True, exist_ok=True)
+                if not link.exists():
+                    link.symlink_to(at[path], target_is_directory=True)
+            value = str(parent)
         env[entry["name"]] = value
     return env

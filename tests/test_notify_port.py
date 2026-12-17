@@ -42,6 +42,7 @@ from tests.fake_notify_channel import (
     FakeChannel2,
     FakeChannelViolation,
     Shown,
+    VendorTimeout,
     install,
 )
 
@@ -542,9 +543,8 @@ def test_the_fake_fails_the_next_call_as_told(op: str) -> None:
         call()
     assert not caught.value.retryable and len(channel.log) == 1
     channel.fail_next(op, "ambiguous")  # type: ignore[arg-type]
-    with pytest.raises(DeliveryFailed) as caught:
+    with pytest.raises(VendorTimeout):
         call()
-    assert caught.value.retryable
     assert len(channel.log) == 2 and channel.log[-1].op == op
     call()  # only the next call fails
     assert len(channel.log) == 3

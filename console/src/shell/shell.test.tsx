@@ -389,3 +389,46 @@ test("a Table row link under /overview keeps the Overview, not an item destinati
   expect(screen.queryByRole("status")).toBeNull();
   window.location.hash = "";
 });
+
+test("a bind link's fragment is never routed: no API GET holds its notification id", async () => {
+  // A one-segment parameterized saved view (/{page_id}) whose binding puts the parameter in a GET's
+  // path and another's query, and one whose route matches the bind link's own path: neither opens.
+  const NID = "nid-secret-4f2a";
+  const create = { version: "1.0", createSurface: { surfaceId: "page", catalogId: CATALOG_ID } };
+  const components = {
+    version: "1.0",
+    updateComponents: { surfaceId: "page", components: [{ id: "root", component: "Heading", text: "Page view body", level: 1 }] },
+  };
+  const bindings = [
+    { path: "/a", operation: "getDecision", params: { decision_id: "{page_id}" } },
+    { path: "/b", operation: "getDrain", params: { probe: "{page_id}" } },
+  ];
+  const page = { id: "page", title: "Page", spec: { route: "/{page_id}", a2ui: [create, components], bindings } };
+  const links = { id: "links", title: "Links", spec: { route: "/workspaces/{w}/notify/{n}", a2ui: [create, components], bindings } };
+  const f = mockApi();
+  const inner = f.getMockImplementation()!;
+  f.mockImplementation(async (url: string, init?: RequestInit) => {
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views") return Response.json({ items: [page, links] });
+    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views/page") return Response.json(page);
+    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views/links") return Response.json(links);
+    return inner(url, init);
+  });
+  history.pushState(null, "", `/console/workspaces/ws-1/notify/links#${NID}`);
+  try {
+    render(<App />);
+    await signIn();
+    await screen.findByText("operator");
+    await waitFor(() => expect(f.mock.calls.some(([u]) => String(u) === "/v1/workspaces/ws-1/views")).toBe(true));
+    expect((await screen.findByRole("status")).textContent).toContain("confirms a notification address");
+    // A late hashchange (the fragment as typed) changes nothing.
+    fireEvent(window, new HashChangeEvent("hashchange"));
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(screen.queryByRole("heading", { name: "Page view body" })).toBeNull();
+    expect(document.body.textContent).not.toContain(NID);
+    for (const [url] of f.mock.calls) expect(String(url)).not.toContain(NID);
+    expect(f.mock.calls.some(([u]) => String(u).includes("/views/"))).toBe(false);
+  } finally {
+    history.pushState(null, "", "/");
+  }
+});
