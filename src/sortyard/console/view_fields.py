@@ -6,7 +6,8 @@ one the schema declares directly or through any part of an "allOf". The check wa
 of the view's a2ui list that carries components (createSurface and updateComponents), not only
 the first: each "@path" at any depth of any component (headers, empty messages, labels, rows,
 data), and the row-relative selectors over a bound list (a Table's column keys and link fields, a
-Chart's x and y of each point, a Board's card fields: id, title, state and its group_by field).
+Chart's x and y of each point, a Board's card fields: id, title, state and its group_by field, a
+bound Timeline's row fields: title, started_at, ended_at and each field's key).
 Every view test uses this one walker, so no two walkers disagree.
 """
 
@@ -278,6 +279,22 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 for name, key in (("columns", "key"), ("linkFields", "field"))
                 for i, entry in enumerate(_listed(c.get(name)))
                 if isinstance(entry, dict) and isinstance(entry.get(key), str)
+            ]
+            check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True)
+        elif c.get("component") == "Timeline" and isinstance(c.get("rows"), dict):
+            # A bound Timeline reads each entry's title, times and labelled fields from the row
+            # fields `row` names, a "/" key as a nested field, as a Table's column keys.
+            named = c.get("row")
+            row: dict[str, Any] = named if isinstance(named, dict) else {}
+            sels = [
+                (f"{cid}/row/{name}", row[name])
+                for name in ("title", "started_at", "ended_at")
+                if isinstance(row.get(name), str)
+            ]
+            sels += [
+                (f"{cid}/row/fields/{i}/key", entry["key"])
+                for i, entry in enumerate(_listed(row.get("fields")))
+                if isinstance(entry, dict) and isinstance(entry.get("key"), str)
             ]
             check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True)
         elif c.get("component") == "Chart" and isinstance(c.get("data"), dict):

@@ -220,3 +220,98 @@ test("a component asking for another catalog keeps its @catalogId and is not ren
   );
   expect(container.textContent).not.toContain("foreign");
 });
+
+// --- A Timeline bound to a data-model list (sy-console-timeline-rows-v2) ---
+
+const STAY_ROW = { title: "state", started_at: "entered_at", ended_at: "left_at", fields: [{ label: "Owner", key: "owner" }, { label: "Cost", key: "run/cost" }] };
+
+function showBound(timeline: Record<string, unknown>, data: unknown) {
+  const V = "1.0";
+  return render(
+    <Surfaces
+      messages={[
+        { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+        { version: V, updateComponents: { surfaceId: "s", components: [{ id: "root", component: "Timeline", ...timeline }] } },
+        { version: V, updateDataModel: { surfaceId: "s", path: "/", value: data } },
+      ]}
+    />,
+  );
+}
+
+const meta = (e: HTMLElement) => e.textContent!;
+
+test("CASE 1: a bound Timeline renders one entry per row, in row order, from the row fields it names", () => {
+  const stays = [
+    { state: "building", entered_at: "2026-01-01T00:00:00Z", left_at: "2026-01-01T00:01:05Z", owner: "worker", run: { cost: "$1" } },
+    { state: "reviewing", entered_at: "2026-01-01T00:02:00Z", left_at: "2026-01-01T00:03:00Z", owner: "reviewer", run: { cost: "$2" } },
+    { state: "checking", entered_at: "2026-01-01T00:04:00Z", left_at: null, owner: "ci", run: { cost: "$3" } },
+  ];
+  const { container } = showBound({ rows: { "@path": "/chain/stays" }, row: STAY_ROW }, { chain: { stays } });
+  expect(titles(container)).toEqual(["building", "reviewing", "checking"]);
+  const [first, second, third] = entriesOf(container);
+  expect(meta(first)).toContain("started: 2026-01-01T00:00:00Z");
+  expect(meta(first)).toContain("ended: 2026-01-01T00:01:05Z");
+  expect(first.querySelector("[data-slot=trace-line]")!.textContent).toContain("1m 05s");
+  const fields = (e: HTMLElement) => Array.from(e.querySelectorAll("dl > div")).map((d) => [d.querySelector("dt")!.textContent, d.querySelector("dd")!.textContent]);
+  expect(fields(first)).toEqual([["Owner", "worker"], ["Cost", "$1"]]);
+  expect(fields(second)).toEqual([["Owner", "reviewer"], ["Cost", "$2"]]);
+  expect(fields(third)).toEqual([["Owner", "ci"], ["Cost", "$3"]]);
+  expect(meta(third)).toContain("started: 2026-01-01T00:04:00Z");
+});
+
+test("CASE 1: a literal entries list renders as before beside a bound one", () => {
+  const { container } = show([{ title: "literal", status: "error" }]);
+  expect(titles(container)).toEqual(["literal"]);
+  expect(container.querySelector("[data-slot=trace-line]")!.textContent).toContain("error");
+});
+
+test("CASE 2: a row with no end is running, one with an end done; a missing named field is not recorded", () => {
+  const { container } = showBound(
+    { rows: { "@path": "/stays" }, row: STAY_ROW },
+    { stays: [{ state: "built", entered_at: "2026-01-01T00:00:00Z", left_at: "2026-01-01T00:01:00Z" }, { state: "open", entered_at: "2026-01-01T00:02:00Z" }] },
+  );
+  const [done, running] = entriesOf(container);
+  const line = (e: HTMLElement) => e.querySelector("[data-slot=trace-line]")!.textContent!;
+  expect(line(done)).toContain("done");
+  expect(line(running)).toContain("running");
+  // Owner and Cost are not in either row; the open row has no end either.
+  expect(meta(done).match(/not recorded/g)!.length).toBe(3); // two fields, body
+  expect(meta(running).match(/not recorded/g)!.length).toBe(4); // end, two fields, body
+  expect(container.textContent).not.toMatch(/error|failed/i);
+});
+
+test.each([
+  ["an empty list", { stays: [] }],
+  ["an absent list", {}],
+  ["a list path that holds no list", { stays: "nope" }],
+])("CASE 2: %s renders the empty note, not an error", (_name, data) => {
+  const { container } = showBound({ rows: { "@path": "/stays" }, row: STAY_ROW, empty: "No stays yet" }, data);
+  expect(entriesOf(container)).toEqual([]);
+  expect(container.textContent).toContain("No stays yet");
+  expect(container.textContent).not.toMatch(/error|failed/i);
+  cleanup();
+  const plain = showBound({ rows: { "@path": "/stays" }, row: STAY_ROW }, data);
+  expect(plain.container.textContent).toContain("No entries");
+});
+
+test.each(HOSTILE)("a bound row's values and the field labels are inert text: %s", (h) => {
+  const { container } = showBound(
+    { rows: { "@path": "/stays" }, row: { ...STAY_ROW, fields: [{ label: h, key: "owner" }] } },
+    { stays: [{ state: h, entered_at: h, left_at: h, owner: h }] },
+  );
+  expect(container.querySelector("a, script, img, b, strong, em")).toBeNull();
+  expect(container.textContent!.split(h).length - 1).toBe(5);
+});
+
+test("a bound Timeline that also carries entries, or names no row fields, is refused by the schema", () => {
+  for (const bad of [
+    { entries: [], rows: { "@path": "/stays" }, row: STAY_ROW },
+    { rows: { "@path": "/stays" } },
+    { row: STAY_ROW },
+    { rows: { "@path": "/stays" }, row: { title: "state" } },
+  ]) {
+    const { container } = showBound(bad, { stays: [{ state: "x", entered_at: "a", left_at: "b" }] });
+    expect(entriesOf(container), JSON.stringify(bad)).toEqual([]);
+    cleanup();
+  }
+});
