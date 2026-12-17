@@ -4096,10 +4096,12 @@ _BACKLOG_ROW = (
     "SELECT b.id, b.project_id, b.title, b.spec, b.lane, b.repository, b.base, b.risk_tier,"
     "       b.blocked_by, b.needs, b.milestone, b.rank, b.state, b.drop_reason, b.source,"
     "       b.created_at, b.updated_at,"
-    "       CASE WHEN b.state = 'admitted' THEN b.id END AS item_id,"
+    "       CASE WHEN b.state = 'admitted' THEN a.item_id END AS item_id,"
     "       i.state AS item_state, i.state_kind AS item_state_kind"
-    " FROM sortyard.backlog_entry AS b LEFT JOIN sortyard.item AS i"
-    "   ON (i.workspace_id, i.id) = (b.workspace_id, b.id) AND b.state = 'admitted'"
+    " FROM sortyard.backlog_entry AS b"
+    f" CROSS JOIN LATERAL (SELECT {admission.entry_item('b.workspace_id', 'b.id')} AS item_id) AS a"
+    " LEFT JOIN sortyard.item AS i"
+    "   ON (i.workspace_id, i.id) = (b.workspace_id, a.item_id) AND b.state = 'admitted'"
 )
 
 
@@ -4463,7 +4465,8 @@ _ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs", "scope")
 
 @handles("admitBacklogEntry")
 def admit_backlog_entry(req: Request) -> Reply:
-    """Admit an open entry as the item of the same id, through admitItem's admission: the
+    """Admit an open entry as the item of the same id (or, when that id names an item that
+    ended without merging, of a fresh id: `admission.fresh_id`), through admitItem's admission: the
     entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
     The body may give the item's `scope` too (plan item X1). A refusal leaves the entry open.
     The item as admitted is kept on the entry's `admit` ledger Event, and an admitted entry
@@ -4488,11 +4491,22 @@ def admit_backlog_entry(req: Request) -> Reply:
         raise conflict("a dropped entry is not admitted", "state")
     if entry["state"] == "admitted":
         return Reply(200, {"item": admitted_item(req, entry["id"]), "entry": entry})
-    fields = ("id", "project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
+    fields = ("project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
+    # An entry whose id names an item that ended without merging starts a new item under a
+    # fresh id; the entry keeps its own, so what lists it in blocked_by waits on the new item.
+    item_id = admission.fresh_id(req.conn, req.workspace_id, entry["id"])
+    # Each blocker an admitted entry names is the item it was admitted as.
+    blockers = [
+        row[0]
+        for row in req.conn.execute(
+            f"SELECT {admission.entry_item('%s', 'b.id')} FROM unnest(%s::text[]) AS b(id)",
+            (req.workspace_id, entry["blocked_by"]),
+        ).fetchall()
+    ]
     # The entry's declared needs, unless the body names others: an admission with no body (the
     # feeder's, a person's plain admit) starts the item the entry describes, needs included.
-    kept = {"blocked_by": entry["blocked_by"], "needs": entry["needs"]}
-    asked = {**{key: entry[key] for key in fields}, **kept, **body}
+    kept = {"blocked_by": blockers, "needs": entry["needs"]}
+    asked = {"id": item_id, **{key: entry[key] for key in fields}, **kept, **body}
     # The entry's milestone is its item's (sy-backlog-milestones): a label, not a record of the
     # legacy milestone table, so admission does not look it up there.
     asked["milestone_id"] = entry["milestone"]
@@ -4501,7 +4515,7 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    facts = {"item_id": entry["id"], "item": item}
+    facts = {"item_id": item_id, "item": item}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", facts=facts)
     return Reply(201, {"item": item, "entry": after})
 

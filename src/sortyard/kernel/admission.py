@@ -117,6 +117,53 @@ def _replaced(merged: str) -> str:
     )
 
 
+def entry_item(workspace: str, entry: str) -> str:
+    """The SQL for the id of the item the backlog entry `entry` (an SQL expression) was admitted
+    as, in workspace `workspace` (one too), else `entry` itself: the item id its latest `admit`
+    ledger Event records (sy-feeder-admit-ended-id-under-new-id). An entry admitted under a
+    fresh id (`fresh_id`) keeps its own, so a `blocked_by` naming it waits on that item."""
+    return (
+        "COALESCE((SELECT ev.doc -> 'facts' ->> 'item_id' FROM sortyard.event AS ev"
+        f" WHERE ev.object_kind = 'backlog_entry' AND ev.object_id = {entry}"
+        f" AND ev.transition = 'admit' AND ev.workspace_id = {workspace}"
+        f" ORDER BY ev.seq DESC LIMIT 1), {entry})"
+    )
+
+
+#: The longest id (sortyard.api.store.ID_PATTERN).
+_ID_MAX = 200
+
+
+def fresh_id(conn: Conn, tenant: str, entry: str) -> str:
+    """The id a backlog entry named `entry` is admitted as: `entry` itself, unless an item of
+    that id ended without merging (which admission refuses: ended-item); then the first
+    `<entry>-vN`, N from 2, that no item or backlog entry of the workspace has. The entry keeps
+    its own id (sy-feeder-admit-ended-id-under-new-id)."""
+    merged = merged_of("s", pins_ready(conn))
+    ended = conn.execute(
+        f"SELECT i.state_kind = 'terminal' AND NOT i.state = ANY({merged})"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE (i.workspace_id, i.id) = (%s, %s)",
+        (merged_states(), tenant, entry),
+    ).fetchone()
+    if ended is None or not ended[0]:
+        return entry
+    n = 2
+    while True:
+        suffix = f"-v{n}"
+        candidate = entry[: _ID_MAX - len(suffix)] + suffix
+        taken = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s)"
+            " OR EXISTS (SELECT 1 FROM sortyard.backlog_entry"
+            "            WHERE workspace_id = %s AND id = %s)",
+            (tenant, candidate, tenant, candidate),
+        ).fetchone()
+        if not (taken and taken[0]):
+            return candidate
+        n += 1
+
+
 _REF_BAD = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 
 

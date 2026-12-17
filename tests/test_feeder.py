@@ -347,3 +347,71 @@ def test_a_feeder_whose_binding_cannot_admit_says_so_and_exits(
     monkeypatch.setattr(feeder, "build", lambda env: (_fed(api, "rb-never"), 60.0))
     assert feeder.main(["--once"]) == 2
     assert "rb-never" in capsys.readouterr().err
+
+
+def withdrawn_item(api: Api, iid: str) -> None:
+    """An item `iid` admitted through admitItem, then withdrawn: an ended, unmerged item."""
+    body = {
+        "id": iid,
+        "project_id": "proj-b",
+        "title": f"Item {iid}",
+        "lane": LANE.name,
+        "repository": "example/app",
+        "spec": SPEC,
+    }
+    admitted = api.ws("POST", "/items", "operator", body)
+    assert admitted.status == 201, admitted.body
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    now = datetime.now(UTC)
+    enter(ledger, iid, 1, "admitted", now)
+    enter(ledger, iid, 2, "withdrawn", now)
+
+
+def item_ids(api: Api) -> set[str]:
+    with api.db() as conn:
+        rows = conn.execute("SELECT id FROM sortyard.item WHERE workspace_id = %s", [WS])
+        return {row[0] for row in rows.fetchall()}
+
+
+@requires_postgres
+def test_case_1_2_an_entry_naming_a_withdrawn_item_is_admitted_under_a_fresh_id(api: Api) -> None:
+    """sy-feeder-admit-ended-id-under-new-id: CASE 1, an open entry X whose id names a withdrawn
+    item is admitted as a new item whose id differs from X and every other item's; CASE 2, an
+    entry Y blocked by [X] waits while that new item is open and readies when it merges."""
+    withdrawn_item(api, "fd-redo")
+    withdrawn_item(api, "fd-redo-v2")  # the first fresh id is taken too: the next is used
+    before = item_ids(api)
+    entry(api, "fd-redo", 1.0)
+    entry(api, "fd-after", 2.0, blocked_by=["fd-redo"])
+    fed = make(api)
+    done = fed.run_once()
+    assert [(a.entry, a.status) for a in done] == [("fd-redo", 201)], done
+    assert states(api, "fd-redo", "fd-after") == {"fd-redo": "admitted", "fd-after": "open"}
+    new = item_ids(api) - before
+    assert len(new) == 1, new
+    (fresh,) = new
+    assert fresh != "fd-redo" and fresh not in before
+    assert fresh.startswith("fd-redo")
+    seen = api.ws("GET", "/backlog/fd-redo", "operator")
+    assert seen.status == 200 and seen.body["item_id"] == fresh, seen.body
+    # CASE 2: the new item is open, so Y stays blocked (one slot is still free).
+    assert fed.run_once() == []
+    assert states(api, "fd-after") == {"fd-after": "open"}
+    merge(api, fresh)
+    assert [(a.entry, a.status) for a in fed.run_once()] == [("fd-after", 201)]
+    with api.db() as conn:
+        links = conn.execute(
+            "SELECT blocked_by FROM sortyard.item_link WHERE workspace_id = %s"
+            " AND item_id = 'fd-after'",
+            [WS],
+        ).fetchall()
+    assert links == [(fresh,)], "Y's item waits on the new item, not the withdrawn one"
+
+
+@requires_postgres
+def test_case_3_an_entry_naming_no_item_is_admitted_under_its_own_id(api: Api) -> None:
+    entry(api, "fd-own", 1.0)
+    assert [(a.entry, a.status) for a in make(api).run_once()] == [("fd-own", 201)]
+    assert "fd-own" in item_ids(api)
+    seen = api.ws("GET", "/backlog/fd-own", "operator")
+    assert seen.status == 200 and seen.body["item_id"] == "fd-own", seen.body
