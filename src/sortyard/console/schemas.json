@@ -1849,10 +1849,24 @@
     },
     "Timeline": {
      "additionalProperties": false,
-     "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+     "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. The entries are either `entries`, a literal list, or bound: `rows`, a path to a data-model list of objects, with `row` naming the row fields each entry reads (`title`, `started_at`, `ended_at`, each `fields` item's `key`; a key the row does not hold that has '/' in it names a nested field, as Table's columns do), one entry per row in row order, done when its end is recorded and running when not. A bound component never has `entries`, and a literal one never has `rows` or `row`. A list with no entries (empty or absent) shows `empty` (default 'No entries'), never an error. An absent value (no start, no end, no field value, no body, status absent, a named field the row does not hold), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+     "else": {
+      "required": [
+       "rows",
+       "row"
+      ]
+     },
+     "if": {
+      "required": [
+       "entries"
+      ]
+     },
      "properties": {
       "component": {
        "const": "Timeline"
+      },
+      "empty": {
+       "$ref": "#/$defs/TextValue"
       },
       "entries": {
        "items": {
@@ -1950,13 +1964,88 @@
       },
       "id": {
        "$ref": "#/$defs/ComponentId"
+      },
+      "row": {
+       "additionalProperties": false,
+       "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
+       "properties": {
+        "ended_at": {
+         "minLength": 1,
+         "not": {
+          "const": "__proto__"
+         },
+         "type": "string"
+        },
+        "fields": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "key": {
+            "minLength": 1,
+            "not": {
+             "const": "__proto__"
+            },
+            "type": "string"
+           },
+           "label": {
+            "description": "The field's label as written in the view, shown as inert text.",
+            "type": "string"
+           }
+          },
+          "required": [
+           "label",
+           "key"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "started_at": {
+         "minLength": 1,
+         "not": {
+          "const": "__proto__"
+         },
+         "type": "string"
+        },
+        "title": {
+         "minLength": 1,
+         "not": {
+          "const": "__proto__"
+         },
+         "type": "string"
+        }
+       },
+       "required": [
+        "title",
+        "started_at",
+        "ended_at"
+       ],
+       "type": "object"
+      },
+      "rows": {
+       "$ref": "#/$defs/PathBinding"
       }
      },
      "required": [
       "id",
-      "component",
-      "entries"
+      "component"
      ],
+     "then": {
+      "not": {
+       "anyOf": [
+        {
+         "required": [
+          "rows"
+         ]
+        },
+        {
+         "required": [
+          "row"
+         ]
+        }
+       ]
+      }
+     },
      "type": "object"
     },
     "Tone": {
@@ -16206,10 +16295,24 @@
     },
     "Timeline": {
      "additionalProperties": false,
-     "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+     "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. The entries are either `entries`, a literal list, or bound: `rows`, a path to a data-model list of objects, with `row` naming the row fields each entry reads (`title`, `started_at`, `ended_at`, each `fields` item's `key`; a key the row does not hold that has '/' in it names a nested field, as Table's columns do), one entry per row in row order, done when its end is recorded and running when not. A bound component never has `entries`, and a literal one never has `rows` or `row`. A list with no entries (empty or absent) shows `empty` (default 'No entries'), never an error. An absent value (no start, no end, no field value, no body, status absent, a named field the row does not hold), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+     "else": {
+      "required": [
+       "rows",
+       "row"
+      ]
+     },
+     "if": {
+      "required": [
+       "entries"
+      ]
+     },
      "properties": {
       "component": {
        "const": "Timeline"
+      },
+      "empty": {
+       "$ref": "#/$defs/TextValue"
       },
       "entries": {
        "items": {
@@ -16307,13 +16410,88 @@
       },
       "id": {
        "$ref": "#/$defs/ComponentId"
+      },
+      "row": {
+       "additionalProperties": false,
+       "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
+       "properties": {
+        "ended_at": {
+         "minLength": 1,
+         "not": {
+          "const": "__proto__"
+         },
+         "type": "string"
+        },
+        "fields": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "key": {
+            "minLength": 1,
+            "not": {
+             "const": "__proto__"
+            },
+            "type": "string"
+           },
+           "label": {
+            "description": "The field's label as written in the view, shown as inert text.",
+            "type": "string"
+           }
+          },
+          "required": [
+           "label",
+           "key"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "started_at": {
+         "minLength": 1,
+         "not": {
+          "const": "__proto__"
+         },
+         "type": "string"
+        },
+        "title": {
+         "minLength": 1,
+         "not": {
+          "const": "__proto__"
+         },
+         "type": "string"
+        }
+       },
+       "required": [
+        "title",
+        "started_at",
+        "ended_at"
+       ],
+       "type": "object"
+      },
+      "rows": {
+       "$ref": "#/$defs/PathBinding"
       }
      },
      "required": [
       "id",
-      "component",
-      "entries"
+      "component"
      ],
+     "then": {
+      "not": {
+       "anyOf": [
+        {
+         "required": [
+          "rows"
+         ]
+        },
+        {
+         "required": [
+          "row"
+         ]
+        }
+       ]
+      }
+     },
      "type": "object"
     },
     "Tone": {
