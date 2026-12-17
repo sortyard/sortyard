@@ -462,46 +462,6 @@ def register(api: Api, owner: str, name: str) -> str:
     return slot
 
 
-def test_a_personal_credential_id_is_its_owners_alone(api: Api, streams: list[Stream]) -> None:
-    """A personal credential's id (in an add's object.id, a use's facts, or any text) is
-    withheld from every caller but its owner, on both routes."""
-    with api.db() as conn:
-        admin = auth.authenticate(conn, api.tokens["admin"])
-    assert admin is not None
-    theirs = register(api, "someone-else", "mine")
-    own = register(api, str(admin.actor["id"]), "mine")
-    before = ledger_of(api)[-1]["seq"]
-    for slot in (theirs, own):
-        append(api, "credential", slot, "add", {})
-        append(
-            api,
-            "credential",
-            slot,
-            "use",
-            {"credential_id": slot, "credential_scope": "personal", "note": f"pin {slot!r}"},
-        )
-    for role in ("viewer", "notifier", "conductor", "admin"):
-        listed = list_all(api, f"after_seq={before}", role)
-        s = Stream(api, f"after_seq={before}", role=role)
-        streams.append(s)
-        streamed = [d for _, d in s.events(4)]
-        for served in (listed, streamed):
-            assert len(served) == 4
-            text = json.dumps(served)
-            assert "p-" + theirs.split("/p-")[1].split("-")[0] not in text, role
-            assert served[0]["object"]["id"] == events.WITHHELD_ID
-            for event in served:
-                EVENT_SCHEMA.validate(event)
-            # A credential's id under its own key is masked for everyone, as in every read.
-            assert served[1]["facts"]["credential_id"] in ("***", "a personal credential")
-            assert served[1]["facts"]["note"] == "pin a personal credential"
-            if role == "admin":  # the owner sees their own
-                assert served[2]["object"]["id"] == own
-                assert served[3]["facts"]["note"] == f"pin {own!r}"
-            else:
-                assert own not in text, role
-
-
 def test_a_stream_ends_when_its_caller_may_no_longer_read(
     api: Api, streams: list[Stream], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,42 +558,6 @@ def test_a_stream_is_never_a_views_json_binding() -> None:
 # --- Fix round 3: one test per finding --------------------------------------------------------
 
 
-def test_ownership_is_the_ids_owner_field_and_a_hidden_id_filters_like_an_unknown_one(
-    api: Api, streams: list[Stream]
-) -> None:
-    """personal-credential-identifiers-exposed: a foreign personal credential whose name holds
-    the caller's own owner marker stays withheld (ownership is the id's owner field), and a
-    filter naming a hidden id (object_id, actor_id) keeps nothing, as an unknown id does; the
-    owner's own id filters as any id."""
-    with api.db() as conn:
-        admin = auth.authenticate(conn, api.tokens["admin"])
-    assert admin is not None
-    own = register(api, str(admin.actor["id"]), "own")
-    marker = own.split("/")[-1].split("-")[1]
-    theirs = register(api, "someone-else", f"p-{marker}-x")
-    assert theirs.split("/")[-1].split("-")[1] != marker and f"p-{marker}-" in theirs
-    before = ledger_of(api)[-1]["seq"]
-    append(api, "credential", theirs, "add", {"note": f"pin {theirs}"})
-    append(api, "credential", own, "add", {})
-    served = list_all(api, f"after_seq={before}")
-    assert [e["object"]["id"] for e in served] == [events.WITHHELD_ID, own]
-    assert theirs not in json.dumps(served) and marker + "-x" not in json.dumps(served)
-    s = Stream(api, f"after_seq={before}")
-    streams.append(s)
-    assert [d["object"]["id"] for _, d in s.events(2)] == [events.WITHHELD_ID, own]
-    for name in ("object_id", "actor_id"):
-        for hidden in (theirs, "byos/claude/p-0123abcd-unknown"):
-            q = f"after_seq={before}&{name}={hidden}"
-            assert list_all(api, q) == [], (name, hidden)
-    assert list_all(api, f"after_seq={before}&object_id={theirs}") == list_all(
-        api, f"after_seq={before}&object_id=byos/claude/p-0123abcd-unknown"
-    )
-    filtered = Stream(api, f"after_seq={before - 1}&object_id={theirs}")
-    streams.append(filtered)
-    filtered.no_event(1.0)
-    assert [e["object"]["id"] for e in list_all(api, f"object_id={own}")] == [own]
-
-
 def viewer_token(api: Api, operator_id: str) -> str:
     """A viewer token of a new operator `operator_id` of WS."""
     api.insert(
@@ -711,56 +635,6 @@ def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
         # The first frame was cut where its authorization was lost: the rest never sent.
         assert body.count(b"data: ") < count, loss
         assert not body.endswith(b"\n\n") and len(body) < count * size, (loss, len(body))
-
-
-def test_ownership_is_the_full_principal_id_the_registry_records(
-    api: Api, streams: list[Stream]
-) -> None:
-    """personal-credential-identifiers-exposed: two principals whose personal credential ids
-    share the 8-hex owner prefix (a SHA-256 prefix collision) cannot see each other's ids on
-    either route, by full id or by store name alone, nor confirm one through object_id; each
-    sees its own. An id the registry does not record as the caller's (removed, or never
-    registered) is withheld from it too."""
-    prefixes: dict[str, str] = {}
-    for n in itertools.count():
-        pid = f"op-prefix-{n}"
-        prefix = personal(WS, pid, "x").split("/p-")[1][:8]
-        if prefix in prefixes:
-            first, second = prefixes[prefix], pid
-            break
-        prefixes[prefix] = pid
-    tokens = {pid: viewer_token(api, pid) for pid in (first, second)}
-    ids = {first: register(api, first, "shared-a"), second: register(api, second, "shared-b")}
-    unregistered = personal(WS, first, "gone")
-    assert ids[first].split("/p-")[1][:8] == ids[second].split("/p-")[1][:8]
-    before = ledger_of(api)[-1]["seq"]
-    for pid in (first, second):
-        slot = ids[pid]
-        append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
-    append(api, "credential", unregistered, "add", {})
-    for me, other in ((first, second), (second, first)):
-        api.tokens[me] = tokens[me]
-        listed = list_all(api, f"after_seq={before}", me)
-        s = Stream(api, f"after_seq={before}", role=me)
-        streams.append(s)
-        streamed = [d for _, d in s.events(3)]
-        for served in (listed, streamed):
-            mine, theirs = (served[0], served[1]) if me == first else (served[1], served[0])
-            assert mine["object"]["id"] == ids[me]
-            assert mine["facts"]["note"] == f"pin {ids[me].split('/')[-1]!r}"
-            assert theirs["object"]["id"] == events.WITHHELD_ID
-            assert theirs["facts"]["note"] == "pin a personal credential"
-            assert served[2]["object"]["id"] == events.WITHHELD_ID
-            text = json.dumps(served)
-            assert ids[other].split("/")[-1] not in text and "gone" not in text, me
-        for hidden in (ids[other], ids[other].split("/")[-1], unregistered):
-            assert list_all(api, f"after_seq={before}&object_id={hidden}", me) == [], hidden
-            filtered = Stream(api, f"after_seq={before}&object_id={hidden}", role=me)
-            streams.append(filtered)
-            filtered.no_event(0.5)
-        assert [
-            e["object"]["id"] for e in list_all(api, f"after_seq={before}&object_id={ids[me]}", me)
-        ] == [ids[me]]
 
 
 def test_a_stream_is_refused_where_postgres_allows_prepared_transactions(
@@ -893,16 +767,15 @@ def test_a_revocation_during_the_writability_wait_sends_nothing_more(
         assert len(body) == at_loss and body.count(b"data: ") < 20, loss
 
 
-def test_a_reclaimed_slot_keeps_each_events_recorded_owner(api: Api, streams: list[Stream]) -> None:
-    """personal-credential-identifiers-exposed: one principal's personal slot is removed and
-    claimed again, under the very same id, by another principal whose owner prefix is the
-    same. Each Event shows the id only to the principal that owned it when the Event was
-    recorded (full id, never the registry as it is now): neither sees the other's identifiers
-    on old or new Events, nor confirms them through object_id, and a stream opened before the
-    reclaim applies this to each Event it is sent."""
+# --- Fix round 6: a personal credential's id is never served through the ledger -----------
+
+
+def colliding(api: Api, stem: str) -> tuple[str, str]:
+    """Two new principals of WS whose personal credential ids share the 8-hex owner prefix, each
+    with a viewer token (`api.tokens[pid]`)."""
     prefixes: dict[str, str] = {}
     for n in itertools.count():
-        pid = f"op-reclaim-{n}"
+        pid = f"op-{stem}-{n}"
         prefix = personal(WS, pid, "x").split("/p-")[1][:8]
         if prefix in prefixes:
             first, second = prefixes[prefix], pid
@@ -910,38 +783,136 @@ def test_a_reclaimed_slot_keeps_each_events_recorded_owner(api: Api, streams: li
         prefixes[prefix] = pid
     for pid in (first, second):
         api.tokens[pid] = viewer_token(api, pid)
+    return first, second
+
+
+def served_both_ways(api: Api, streams: list[Stream], query: str, role: str, count: int) -> Any:
+    """What listEvents and streamEvents serve `role` for `query`, `count` Events each."""
+    listed = list_all(api, query, role)
+    s = Stream(api, query, role=role)
+    streams.append(s)
+    return listed, [d for _, d in s.events(count)]
+
+
+def assert_filters_nothing(
+    api: Api, streams: list[Stream], before: int, role: str, ids: list[str]
+) -> None:
+    """A filter naming any of `ids` (personal credential ids, full or store name alone) keeps
+    no Event on either route."""
+    for hidden in ids:
+        for name in ("object_id", "actor_id"):
+            q = f"after_seq={before}&{name}={hidden}"
+            assert list_all(api, q, role) == [], (role, name, hidden)
+        filtered = Stream(api, f"after_seq={before}&object_id={hidden}", role=role)
+        streams.append(filtered)
+        filtered.no_event(0.5)
+
+
+def test_a_personal_credential_id_is_withheld_from_everyone(
+    api: Api, streams: list[Stream]
+) -> None:
+    """personal-credential-identifiers-exposed (lead decision): a personal credential's id, in
+    an Event's envelope (object.id) or its facts, at any depth, is replaced by a fixed marker
+    for every caller on both routes, its owner included, whatever its role; a workspace
+    credential's id is served as stored."""
+    with api.db() as conn:
+        admin = auth.authenticate(conn, api.tokens["admin"])
+    assert admin is not None
+    theirs = register(api, "someone-else", "mine")
+    own = register(api, str(admin.actor["id"]), "mine")
+    shared = "byos/claude/team-key"
+    before = ledger_of(api)[-1]["seq"]
+    for slot in (theirs, own):
+        append(api, "credential", slot, "add", {})
+        append(
+            api,
+            "credential",
+            slot,
+            "use",
+            {
+                "credential_id": slot,
+                "credential_scope": "personal",
+                "note": f"pin {slot!r}",
+                "nested": [{"named": slot.split("/")[-1]}],
+            },
+        )
+    append(api, "credential", shared, "add", {"note": f"pin {shared}"})
+    for role in ("viewer", "notifier", "conductor", "admin"):
+        for served in served_both_ways(api, streams, f"after_seq={before}", role, 5):
+            assert len(served) == 5
+            text = json.dumps(served)
+            for slot in (theirs, own):
+                assert slot.split("/")[-1] not in text, role
+            for event in served:
+                EVENT_SCHEMA.validate(event)
+            for at in (0, 2):
+                assert served[at]["object"]["id"] == events.WITHHELD_ID, role
+            for at in (1, 3):
+                assert served[at]["facts"]["credential_id"] in ("***", "a personal credential")
+                assert served[at]["facts"]["note"] == "pin a personal credential"
+                assert served[at]["facts"]["nested"] == [{"named": "a personal credential"}]
+            assert served[4]["object"]["id"] == shared
+            assert served[4]["facts"]["note"] == f"pin {shared}"
+    assert_filters_nothing(api, streams, before, "admin", [own, theirs, own.split("/")[-1]])
+    assert [e["object"]["id"] for e in list_all(api, f"after_seq={before}&object_id={shared}")] == [
+        shared
+    ]
+
+
+def test_a_personal_id_filters_like_an_unknown_one_for_its_owner_and_others(
+    api: Api, streams: list[Stream]
+) -> None:
+    """personal-credential-identifiers-exposed: two principals whose personal credential ids
+    share the 8-hex owner prefix each see the marker for their own id and the other's, and a
+    filter naming either (or one never registered) keeps nothing for either of them."""
+    first, second = colliding(api, "prefix")
+    ids = {first: register(api, first, "shared-a"), second: register(api, second, "shared-b")}
+    unregistered = personal(WS, first, "gone")
+    before = ledger_of(api)[-1]["seq"]
+    for slot in (*ids.values(), unregistered):
+        append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
+    for me in (first, second):
+        for served in served_both_ways(api, streams, f"after_seq={before}", me, 3):
+            assert [e["object"]["id"] for e in served] == [events.WITHHELD_ID] * 3, me
+            assert [e["facts"]["note"] for e in served] == ["pin a personal credential"] * 3
+            text = json.dumps(served)
+            assert "shared-" not in text and "gone" not in text, me
+        hidden = [*ids.values(), unregistered, *(i.split("/")[-1] for i in ids.values())]
+        assert_filters_nothing(api, streams, before, me, hidden)
+
+
+def test_a_reclaimed_slot_is_withheld_on_old_and_new_events(
+    api: Api, streams: list[Stream]
+) -> None:
+    """personal-credential-identifiers-exposed (lead decision): one principal's personal slot
+    is removed and claimed again, under the very same id, by another principal; a sealed use
+    of the first principal's is recorded after the reclaim. The former owner, the new owner and
+    an admin all see the marker on every Event, old and new, on both routes, including a
+    stream opened before the reclaim; object_id naming the slot keeps nothing on either route,
+    an already-open filtered stream included."""
+    first, second = colliding(api, "reclaim")
     slot = register(api, first, "reused")
     assert personal(WS, second, "reused") == slot
     before = ledger_of(api)[-1]["seq"]
     old = append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
-    watching = {pid: Stream(api, f"after_seq={before}", role=pid) for pid in (first, second)}
-    streams.extend(watching.values())
-    filtered = {
-        pid: Stream(api, f"after_seq={before}&object_id={slot}", role=pid)
-        for pid in (first, second)
-    }
-    streams.extend(filtered.values())
-    with api.db() as conn:  # removed: the Event recorded while the row stands
-        store.append_event(conn, WS, ACTOR, "credential", slot, "credential.removed", facts={})
+    readers = (first, second, "admin")
+    watching = {r: Stream(api, f"after_seq={before}", role=r) for r in readers}
+    filtered = {r: Stream(api, f"after_seq={before}&object_id={slot}", role=r) for r in readers}
+    streams.extend([*watching.values(), *filtered.values()])
+    with api.db() as conn:
         conn.execute("DELETE FROM sortyard.model_credential WHERE id = %s", [slot])
-    removed = old + 1
+        store.append_event(conn, WS, ACTOR, "credential", slot, "credential.removed", facts={})
     assert register(api, second, "reused") == slot
     new = append(api, "credential", slot, "add", {"note": f"pin {slot.split('/')[-1]!r}"})
-    owner_of = {old: first, removed: first, new: second}
-    for me in (first, second):
-        listed = list_all(api, f"after_seq={before}", me)
-        streamed = [d for _, d in watching[me].events(3)]
+    late_use = append(
+        api, "credential", slot, "use", {"credential_id": slot, "note": f"used {slot}"}
+    )
+    for r in readers:
+        listed = list_all(api, f"after_seq={before}", r)
+        streamed = [d for _, d in watching[r].events(4)]
         for served in (listed, streamed):
-            assert [e["seq"] for e in served] == [old, removed, new]
-            for event in served:
-                if owner_of[event["seq"]] == me:
-                    assert event["object"]["id"] == slot, (me, event["seq"])
-                else:
-                    assert event["object"]["id"] == events.WITHHELD_ID, (me, event["seq"])
-                    assert slot.split("/")[-1] not in json.dumps(event), (me, event["seq"])
-        mine = [s for s, o in owner_of.items() if o == me]
-        for hidden in (slot, slot.split("/")[-1]):
-            got = [e["seq"] for e in list_all(api, f"after_seq={before}&object_id={hidden}", me)]
-            assert got == (mine if hidden == slot else []), (me, hidden)
-        assert [s for s, _ in filtered[me].events(len(mine))] == mine
-        filtered[me].no_event(0.5)
+            assert [e["seq"] for e in served] == [old, old + 1, new, late_use], r
+            assert [e["object"]["id"] for e in served] == [events.WITHHELD_ID] * 4, r
+            assert slot.split("/")[-1] not in json.dumps(served), r
+        filtered[r].no_event(0.5)
+        assert_filters_nothing(api, streams, before, r, [slot, slot.split("/")[-1]])

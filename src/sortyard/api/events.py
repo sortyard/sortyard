@@ -18,10 +18,12 @@ transaction is held open between reads), and writes one frame per Event, `id:` i
 Every Event is served as an item read serves its timeline (`handlers._served`, audit S1): what
 a check printed or a reviewer wrote (an escalation's copy of the stay's detail, a question's
 detail) is withheld, never read through the ledger (R7), and credential-shaped text is masked.
-A personal credential's id (SY-DEC-028 (3)) is its owner's alone: every one in an Event (a
-credential's add, remove or use, wherever it stands) is withheld, and matches no filter, unless
-that Event recorded the caller's full principal id as its owner when it was appended
-(`sortyard.event.credential_owners`, migration 0051).
+A personal credential's id (SY-DEC-028 (3)) is never served through the ledger, to anyone, its
+owner included: every one in an Event (a credential's add, remove or use, wherever it stands)
+is replaced by a fixed marker, and a filter value that names one matches no Event. Whether an
+Event's personal credential is the caller's is not decided per Event (who owned a slot when an
+Event was recorded, or when a sealed use collected later was made, is not something the ledger
+can establish). A workspace credential's id is served as stored.
 
 Ledger positions come from an identity column: they are not gapless (an aborted or
 conflicting append consumes one) and a lower seq can commit after a higher one. The follower
@@ -90,23 +92,18 @@ def _position(raw: str, name: str) -> int:
     return int(raw)
 
 
-def _filters(req: Request, principal: str | None) -> tuple[str, list[Any]]:
-    """The SQL the declared filters keep. A filter value that names a personal credential keeps
-    only Events that record `principal` as that credential's owner when they were appended
-    (`e.credential_owners`, see `recorded_owner`); for any other Event the id is served withheld,
-    so it is never a match, and whether the ledger holds such an id is not told by what a filter
-    returns. Decided per Event, in the read itself, so an open stream applies it to each."""
+def _filters(req: Request) -> tuple[str, list[Any]]:
+    """The SQL the declared filters keep. A filter value that names a personal credential
+    matches no Event, for every caller: such an id is always served withheld, so it is never a
+    match, and whether the ledger holds one is not told by what a filter returns."""
     clauses, args = [], []
     for name, clause in _FILTERS.items():
         value = req.query.get(name)
         if value is not None:
+            if _PERSONAL.search(value) is not None:
+                return "FALSE", []
             clauses.append(clause)
             args.append(value)
-            for found in {m.group(0).strip("'") for m in _PERSONAL.finditer(value)}:
-                if principal is None:
-                    return "FALSE", []
-                clauses.append("e.credential_owners ->> %s = %s")
-                args.extend([found, principal])
     return " AND ".join(clauses) or "TRUE", args
 
 
@@ -116,57 +113,37 @@ def _filters(req: Request, principal: str | None) -> tuple[str, list[Any]]:
 _PERSONAL = slots._PERSONAL_IN_TEXT
 
 
-def principal_of(actor: Doc) -> str | None:
-    """The full principal id a personal credential of `actor`'s would be recorded as owned by
-    (none when it is no operator: only a person owns one)."""
-    principal = actor.get("id") if actor.get("kind") == "operator" else None
-    return principal if isinstance(principal, str) and principal else None
-
-
 #: A withheld personal credential's id where the Event's envelope (its object's id) must stay
 #: a common id (event.schema.json).
 WITHHELD_ID = "withheld-personal-credential"
 
 
-def _withheld(value: Any, mine: Callable[[str], bool], instead: str) -> Any:
-    """`value` with every personal credential's id in it replaced by `instead`, at any depth,
-    but those `mine` keeps."""
+def _withheld(value: Any, instead: str) -> Any:
+    """`value` with every personal credential's id in it replaced by `instead`, at any depth
+    (keys included)."""
     if isinstance(value, dict):
-        return {key: _withheld(inner, mine, instead) for key, inner in value.items()}
+        return {
+            _PERSONAL.sub(instead, key): _withheld(inner, instead) for key, inner in value.items()
+        }
     if isinstance(value, list):
-        return [_withheld(inner, mine, instead) for inner in value]
+        return [_withheld(inner, instead) for inner in value]
     if isinstance(value, str):
-        return _PERSONAL.sub(
-            lambda m: m.group(0) if mine(m.group(0).strip("'")) else instead, value
-        )
+        return _PERSONAL.sub(instead, value)
     return value
 
 
-def shown_as(principal: str | None) -> Callable[[Doc, Any], Doc]:
-    """How an Event is served to the caller whose full principal id is `principal`. Its facts
-    are served as the item's timeline serves them (`_served`: what a check printed or a reviewer
-    wrote withheld, R7; credential-shaped text masked); its envelope (ids, parties, object,
-    transition, refs, seq) is the ledger's own, which holds ids only, so it stays valid against
-    event.schema.json. Every personal credential's id in either is withheld but those the
-    Event's `owners` (`sortyard.event.credential_owners`: each id's owner as the registry
-    recorded it when the Event was appended, migration 0051) record as `principal`'s, compared
-    as full ids: never by an id's shape, a prefix, or the registry as it is now."""
-
-    def shown(doc: Doc, owners: Any) -> Doc:
-        recorded = owners if isinstance(owners, dict) else {}
-
-        def mine(found: str) -> bool:
-            return principal is not None and recorded.get(found) == principal
-
-        stored = dict(doc)
-        envelope = {key: value for key, value in stored.items() if key != "facts"}
-        out: Doc = _withheld(envelope, mine, WITHHELD_ID)
-        if "facts" in stored:
-            facts = _served(stored).get("facts")
-            out["facts"] = _withheld(facts, mine, "a personal credential")
-        return out
-
-    return shown
+def shown(doc: Doc) -> Doc:
+    """An Event as it is served, to every caller alike. Its facts are served as the item's
+    timeline serves them (`_served`: what a check printed or a reviewer wrote withheld, R7;
+    credential-shaped text masked); its envelope (ids, parties, object, transition, refs, seq)
+    is the ledger's own, which holds ids only, so it stays valid against event.schema.json.
+    Every personal credential's id in either is withheld."""
+    stored = dict(doc)
+    envelope = {key: value for key, value in stored.items() if key != "facts"}
+    out: Doc = _withheld(envelope, WITHHELD_ID)
+    if "facts" in stored:
+        out["facts"] = _withheld(_served(stored).get("facts"), "a personal credential")
+    return out
 
 
 def _cursor(seq: int) -> str:
@@ -199,16 +176,14 @@ def list_events(req: Request) -> Reply:
         after = _position(req.query["after_seq"], "after_seq")
     if "cursor" in req.query:
         after = max(after, _after_cursor(req.query["cursor"]))
-    principal = principal_of(req.actor)
-    where, args = _filters(req, principal)
+    where, args = _filters(req)
     rows = req.conn.execute(
-        "SELECT e.seq, e.doc, e.credential_owners FROM sortyard.event AS e"
+        "SELECT e.seq, e.doc FROM sortyard.event AS e"
         f" WHERE e.workspace_id = %s AND e.seq > %s AND {where}"
         " ORDER BY e.seq LIMIT %s",
         [req.workspace_id, after, *args, limit + 1],
     ).fetchall()
-    shown = shown_as(principal)
-    items = [shown(doc, owners) for _, doc, owners in rows[:limit]]
+    items = [shown(doc) for _, doc in rows[:limit]]
     more = len(rows) > limit
     return Reply(
         200, {"items": items, "next_cursor": _cursor(rows[limit - 1][0]) if more else None}
@@ -262,8 +237,7 @@ class EventStream:
     #: The SQL condition and its arguments the filters keep.
     where: str
     args: list[Any]
-    #: The caller: each Event is served as `shown_as` serves it, by the owners that Event
-    #: recorded for the personal credentials it names.
+    #: The caller.
     actor: Doc = field(default_factory=dict)
     #: For a stream opened at the ledger's end: the Events below it still to come.
     late: Late | None = None
@@ -322,7 +296,7 @@ def stream_events(req: Request) -> Reply:
         assert row is not None
         after = int(row[0])
         late = Late(after, int(row[1]), frozenset(row[2]), running(req.conn))
-    where, args = _filters(req, principal_of(req.actor))
+    where, args = _filters(req)
     return Reply(200, EventStream(req.workspace_id, after, where, args, dict(req.actor), late))
 
 
@@ -343,7 +317,6 @@ class Follower:
         """The next Events of the stream, in `seq` order, and whether more may be read now.
         `conn` is in autocommit: every statement is its own transaction."""
         s = self.stream
-        shown = shown_as(principal_of(s.actor))
         # In progress before this read's snapshot: a noted transaction absent here has ended,
         # so what it committed is in the read.
         before = running(conn)
@@ -355,25 +328,23 @@ class Follower:
             # seq order, before anything above the end.
             late, self.late = self.late, None
             rows = conn.execute(
-                "SELECT e.seq, e.doc, e.credential_owners FROM sortyard.event AS e"
+                "SELECT e.seq, e.doc FROM sortyard.event AS e"
                 f" WHERE e.workspace_id = %s AND {s.where} AND e.seq <= %s AND "
                 + _NO_OLDER.replace("%", "%%").format(xmin="%s")
                 + " ORDER BY e.seq",
                 [s.workspace_id, *s.args, late.upto, late.xmin],
             ).fetchall()
-            out.extend(
-                (int(seq), shown(doc, owners)) for seq, doc, owners in rows if seq not in late.seen
-            )
+            out.extend((int(seq), shown(doc)) for seq, doc in rows if seq not in late.seen)
         rows = conn.execute(
             "SELECT e.seq, CASE WHEN e.workspace_id = %s AND "
-            f"{s.where} THEN e.doc END, e.credential_owners FROM sortyard.event AS e"
+            f"{s.where} THEN e.doc END FROM sortyard.event AS e"
             " WHERE e.seq > %s ORDER BY e.seq LIMIT %s",
             [s.workspace_id, *s.args, s.after, BATCH],
         ).fetchall()
         if not rows:
             self.gap = None
             return out, False
-        for seq, doc, owners in rows:
+        for seq, doc in rows:
             start = s.after + 1
             if seq > start:
                 if self.gap is None or self.gap[0] != start:
@@ -386,6 +357,6 @@ class Follower:
                 # Every transaction that could hold it ended before this read: never coming.
                 self.gap = None
             if doc is not None:
-                out.append((int(seq), shown(doc, owners)))
+                out.append((int(seq), shown(doc)))
             s.after = int(seq)
         return out, len(rows) == BATCH
