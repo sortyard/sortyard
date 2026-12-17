@@ -2914,27 +2914,12 @@ def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_50
 # view" block of console/src/views/runtime.test.tsx), held here to listEvalRuns' 200 contract.
 
 EVALS_FIXTURE = ROOT / "console" / "src" / "views" / "evals-view.fixture.json"
-EVALS_COLUMNS = [
-    ("eval/id", "Eval"),
-    ("eval/version", "Version"),
-    ("subject_ref", "Subject"),
-    ("verdict", "Verdict"),
-    ("score", "Score"),
-    ("absent_reason", "Absent reason"),
-    ("ran_at", "Ran"),
-]
+EVALS_VITEST = "src/views/runtime.test.tsx"
+EVALS_BLOCK = "the built-in evals view"
 
 
-def _evals_table() -> dict[str, Any]:
-    spec_ = views.builtin_views()["evals"]["spec"]
-    tables = [c for c in every_component(spec_) if c["component"] == "Table"]
-    assert len(tables) == 1, tables
-    return tables[0]
-
-
-def _evals_answer(answer: dict[str, Any]) -> list[dict[str, Any]]:
-    """listEvalRuns' answer, held to its 200 contract, shown as the view's table shows it: one
-    row per run, each column's value (None where the run has no such field) and its link."""
+def _held_to_list_eval_runs(answer: dict[str, Any]) -> None:
+    """The fake answer the console is shown is one listEvalRuns may give: its 200 contract."""
     from tests.fake_kernel_api import Contract
 
     contract = Contract()
@@ -2942,63 +2927,88 @@ def _evals_answer(answer: dict[str, Any]) -> list[dict[str, Any]]:
         contract.operation("listEvalRuns"), 200, "application/json", answer
     )
     assert errors == [], errors
-    table = _evals_table()
-    data = {"runs": answer}
-    shown = []
-    for run in _resolve(data, table["rows"]["@path"]):
-        row: dict[str, Any] = {}
-        for col in table["columns"]:
-            try:
-                row[col["header"]] = _row_value(run, col["key"])
-            except KeyError:
-                row[col["header"]] = None
-        href = table["route"]
-        for link in table["linkFields"]:
-            href = href.replace("{" + link["name"] + "}", urllib.parse.quote(run[link["field"]]))
-        row["link"] = href
-        shown.append(row)
+
+
+@functools.cache
+def _console_evals_report(report_dir: str) -> dict[str, str]:
+    """The console itself (its App, at /console/evals) rendered against the fake listEvalRuns
+    answers: the evals block of runtime.test.tsx run by Vitest, each test's title and status.
+    Where the console is not installed it skips, and fails under SORTYARD_REQUIRE_CONSOLE=1."""
+    import os
+    import subprocess
+
+    console = ROOT / "console"
+    if not (console / "node_modules").is_dir():
+        why = "the console is not installed: run `npm ci` in console/"
+        if os.environ.get("SORTYARD_REQUIRE_CONSOLE") == "1":
+            pytest.fail(f"{why}; SORTYARD_REQUIRE_CONSOLE=1 requires it")
+        pytest.skip(why)
+    report = pathlib.Path(report_dir) / "evals-vitest.json"
+    argv = ["npx", "vitest", "run", EVALS_VITEST, "-t", EVALS_BLOCK]
+    argv += ["--reporter=json", f"--outputFile.json={report}"]
+    done = subprocess.run(argv, cwd=console, capture_output=True, text=True, timeout=600)
+    assert report.is_file(), done.stdout + done.stderr
+    results = json.loads(report.read_text())
+    shown = {
+        t["title"]: t["status"]
+        for suite in results.get("testResults", [])
+        for t in suite.get("assertionResults", [])
+        if t.get("ancestorTitles", [None])[0] == EVALS_BLOCK
+    }
+    failed = [
+        f"{t['title']}: {' '.join(t.get('failureMessages', []))[:2000]}"
+        for suite in results.get("testResults", [])
+        for t in suite.get("assertionResults", [])
+        if t.get("status") == "failed"
+    ]
+    loading = [s.get("message") for s in results.get("testResults", []) if s.get("message")]
+    assert not failed and not loading, (failed, loading)
     return shown
 
 
-def test_evals_case_1_one_row_per_run_with_its_fields_and_the_subject_links_to_its_item() -> None:
-    """CASE 1: against a contract-level fake of listEvalRuns the view shows one row per run:
-    eval and version, subject (linking to /items/<subject>), verdict, score, absent reason, when
-    it ran."""
-    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
-    table = _evals_table()
-    assert [(c["key"], c["header"]) for c in table["columns"]] == EVALS_COLUMNS
-    subject = next(c for c in table["columns"] if c["key"] == "subject_ref")
-    assert subject["kind"] == "link"
-    rows = _evals_answer(answer)
-    assert len(rows) == len(answer["items"]) == 3
-    assert rows[0] == {
-        "Eval": "eval-review-green",
-        "Version": "1.2.0",
-        "Subject": "ITEM-7",
-        "Verdict": "pass",
-        "Score": 0.92,
-        "Absent reason": None,
-        "Ran": "2026-12-17T10:00:00Z",
-        "link": "/items/ITEM-7",
-    }
-    assert [r["link"] for r in rows] == ["/items/ITEM-7", "/items/ITEM-8", "/items/ITEM-9"]
+def _the_console_shows(tmp_path_factory: pytest.TempPathFactory, *titles: str) -> None:
+    shown = _console_evals_report(str(tmp_path_factory.getbasetemp()))
+    for title in titles:
+        assert shown.get(title) == "passed", (title, shown)
 
 
-def test_evals_case_2_absent_reason_shown_missing_score_empty_and_no_runs_an_empty_note() -> None:
-    """CASE 2: a run whose verdict is absent shows its absent reason; a run without a score shows
-    the score empty; no runs at all shows the table's empty note, not an error."""
+def test_evals_case_1_one_row_per_run_with_its_fields_and_the_subject_links_to_its_item(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """CASE 1: the console at /console/evals, its API a contract-level fake of listEvalRuns,
+    shows one row per run once the answer arrives: eval and version, subject (a link to
+    /items/<subject>), verdict, score, absent reason, when it ran."""
     answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
-    rows = {r["Subject"]: r for r in _evals_answer(answer)}
-    absent = rows["ITEM-8"]
-    assert (absent["Verdict"], absent["Absent reason"]) == ("absent", "no deploy observed")
-    assert absent["Score"] is None
-    assert rows["ITEM-9"]["Score"] is None and rows["ITEM-9"]["Verdict"] == "fail"
-    assert _evals_answer({"items": [], "next_cursor": None}) == []
-    assert _evals_table()["empty"] == "No eval runs in this workspace"
+    _held_to_list_eval_runs(answer)
+    assert len(answer["items"]) == 3
+    _the_console_shows(
+        tmp_path_factory, "CASE 1: /evals shows one row per run, each subject linking to its item"
+    )
+
+
+def test_evals_case_2_absent_reason_shown_missing_score_empty_and_no_runs_an_empty_note(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """CASE 2: in the console, a run whose verdict is absent shows its absent reason; a run
+    without a score shows the score empty; no runs at all shows the empty note, not an error."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    _held_to_list_eval_runs(answer)
+    absent = [r for r in answer["items"] if r["verdict"] == "absent"]
+    assert absent and all(r.get("absent_reason") for r in absent)
+    assert any("score" not in r for r in answer["items"])
+    _held_to_list_eval_runs({"items": [], "next_cursor": None})
+    _the_console_shows(
+        tmp_path_factory,
+        "CASE 2: a run with verdict absent shows its absent reason; "
+        "a run without a score shows it empty",
+        "CASE 2: no runs shows the empty note, not an error",
+    )
 
 
 @requires_postgres
-def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(api: Api) -> None:
+def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(
+    api: Api, tmp_path_factory: pytest.TempPathFactory
+) -> None:
     """CASE 3: the evals view keeps the built-in view rules (every binding a GET a viewer may
     call, every shown value a field of listEvalRuns' response), and a viewer's listViews names it
     with a title and a route that needs no parameter, so the navigation opens it at /evals."""
@@ -3030,3 +3040,7 @@ def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(api: A
         reply = api.call("GET", request, token=api.tokens["viewer"])
         assert reply.status == 200, (request, reply.body)
         assert reply.body["items"] == [] and path == "/runs"
+    # The console's navigation carries its entry, and the entry opens the view with its runs.
+    _the_console_shows(
+        tmp_path_factory, "CASE 3: it keeps the console's rules and has its own navigation entry"
+    )

@@ -1909,11 +1909,24 @@ describe("the built-in evals view", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  test("CASE 2: a run with verdict absent shows its absent reason; a run without a score shows it empty", async () => {
+    mockEvals(RUNS);
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    const bySubject = Object.fromEntries(cells().map((r) => [r[2], r]));
+    expect(bySubject["ITEM-8"]).toEqual(["eval-deploy-green", "2.0.0", "ITEM-8", "absent", "", "no deploy observed", "2026-12-17T09:00:00Z"]);
+    expect(bySubject["ITEM-9"][4]).toBe("");
+    expect(bySubject["ITEM-7"][4]).toBe("0.92");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   test("CASE 2: no runs shows the empty note, not an error", async () => {
     mockEvals([]);
     history.replaceState(null, "", "/console/evals");
     render(<App />);
     expect(await screen.findByText("No eval runs in this workspace")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Eval runs" })).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
