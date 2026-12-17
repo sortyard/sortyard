@@ -1236,12 +1236,19 @@ def readable(output: Any) -> bool:
 
 
 def tests_named(entry: Any) -> set[str]:
-    """The failed tests one entry of a read `output` names (none when its log was not read)."""
+    """The failed tests one entry of a read `output` names (none when its log was not read). A
+    test read from another job of the check's run (an aggregate check's, which names the job,
+    sy-ci-read-jobs-behind-aggregate-check) is that job's: the same test failing in another job
+    (another Node version, say) is another failure."""
     failure = entry.get("failure") if isinstance(entry, Mapping) else None
     tests = failure.get("failed_tests") if isinstance(failure, Mapping) else None
     if not isinstance(tests, list):
         return set()
-    return {str(t.get("test")) for t in tests if isinstance(t, Mapping) and t.get("test")}
+    return {
+        json.dumps([str(t["job"]), str(t["test"])]) if "job" in t else str(t["test"])
+        for t in tests
+        if isinstance(t, Mapping) and t.get("test")
+    }
 
 
 def failed_tests(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:

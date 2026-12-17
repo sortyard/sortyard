@@ -102,6 +102,13 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     assert attempt is not None and (attempt.run, attempt.run_head) == (ran, head)
     assert attempt.steps == (("Tests", "failure"),)
     assert attempt.workflow == {"name": "CI", "jobs": {}}
+    # A failed check whose log names no test has the run's other failed jobs read: the jobs of
+    # its workflow run's attempt are listed (sy-ci-read-jobs-behind-aggregate-check).
+    fake.check(repo, head, "result", "failure", log=b"test: failure\n", workflow_run=ran)
+    out = port.failed_output(token, REPO, head, ["result"], {"begun": time.monotonic()})
+    assert isinstance(out, dict) and out["checks"][0]["failure"]["failed_tests"] == []
+    listed = [r for r in fake.replies if r[0] == "actions/list-jobs-for-workflow-run-attempt"]
+    assert [job["name"] for job in listed[-1][2]["jobs"]] == ["test", "result"]
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (
@@ -310,6 +317,12 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
             f"/app/installations/{installation}/access_tokens",
             None,
             {"repositories": ["app"], "permissions": {"actions": "read", "contents": "read"}},
+        ),
+        (  # the read of a failed check's jobs behind it, on one token that reads Actions
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            None,
+            {"repositories": ["app"], "permissions": {"actions": "read"}},
         ),
     ]
     rerun = sent("actions/re-run-job-for-workflow-run")[0]

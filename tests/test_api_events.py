@@ -674,20 +674,29 @@ def test_last_event_id_is_at_most_19_digits(api: Api, streams: list[Stream]) -> 
     assert api.call("GET", f"{EVENTS}?after_seq={'9' * 19}", "admin").status == 200
 
 
+#: How long the test waits on an event the stream sets before it calls the stream stuck. A
+#: bound on a hang, never the synchronisation: every step waits for the event that says the
+#: stream reached it, however slowly the machine runs.
+HANG_SECONDS = 600.0
+
+
+@pytest.mark.parametrize("loss", list(LOSSES))
 def test_a_revocation_during_the_writability_wait_sends_nothing_more(
-    api: Api, monkeypatch: pytest.MonkeyPatch
+    api: Api, monkeypatch: pytest.MonkeyPatch, loss: str
 ) -> None:
     """stream-outlives-authorization: a reader that stops reading leaves the stream waiting for
     its socket to take bytes; the token is revoked, expired or confined to a project during
     that one wait, then the reader drains the socket so it is writable again. Authorization is
-    read again after the wait and before the nonblocking send: not one byte more is sent."""
-    monkeypatch.setattr(events, "WRITE_SECONDS", 600.0)
-    monkeypatch.setattr(events, "CHUNK_SECONDS", 300.0)  # one wait outlasts the loss
-    sent: dict[int, int] = {}
+    read again after the wait and before the nonblocking send: not one byte more is sent.
+
+    Synchronised by events alone: the stream is parked inside the wait until the loss has
+    committed, and the bytes are counted once the stream's handler has returned."""
+    monkeypatch.setattr(events, "WRITE_SECONDS", 3600.0)
+    monkeypatch.setattr(events, "CHUNK_SECONDS", 3600.0)  # one wait outlasts the loss
+    sent = [0]
     lock = threading.Lock()
-    send = socket.socket.send
-    # Only this test's own connection is counted and held (streams other tests left open
-    # follow the workspace too).
+    # Only this test's own connection is counted, held and watched (streams other tests left
+    # open follow the workspace too).
     client: list[Any] = [None]
 
     def ours(sock: socket.socket) -> bool:
@@ -696,28 +705,40 @@ def test_a_revocation_during_the_writability_wait_sends_nothing_more(
         except OSError:
             return False
 
+    send = socket.socket.send
+
     def counted(self: socket.socket, data: Any, *flags: int) -> int:
         n = send(self, data, *flags)
         if ours(self):
             with lock:
-                sent[0] = sent.get(0, 0) + n
+                sent[0] += n
         return n
 
     monkeypatch.setattr(socket.socket, "send", counted)
-    waiting, resume = threading.Event(), threading.Event()
+    held, resume, ended = threading.Event(), threading.Event(), threading.Event()
     wait = api_service.writable
 
     def watched(sock: socket.socket, timeout: float) -> bool:
         if wait(sock, 0):
             return True
-        if ours(sock) and not waiting.is_set():
-            # The socket takes no more bytes: the stream is held inside this one wait until
+        if ours(sock) and not held.is_set():
+            # The socket takes no more bytes: the stream is parked inside this one wait until
             # the test has taken its authorization away, then waits for real.
-            waiting.set()
-            assert resume.wait(60)
+            held.set()
+            resume.wait()
         return wait(sock, timeout)
 
     monkeypatch.setattr(api_service, "writable", watched)
+    stream = api_service.Handler._event_stream
+
+    def finished(self: api_service.Handler, *args: Any) -> None:
+        try:
+            stream(self, *args)
+        finally:
+            if ours(self.connection):
+                ended.set()
+
+    monkeypatch.setattr(api_service.Handler, "_event_stream", finished)
     before = ledger_of(api)[-1]["seq"]
     with api.db() as conn:
         for n in range(20):
@@ -725,46 +746,48 @@ def test_a_revocation_during_the_writability_wait_sends_nothing_more(
                 conn, WS, ACTOR, "item", "item-2", "bulk", facts={"note": f"{n}:" + "y" * (1 << 20)}
             )
     host, port = api.base.removeprefix("http://").split(":")
-    for loss, sql in LOSSES.items():
-        token = viewer_token(api, f"op-wait-{loss}")
-        sock = socket.socket()
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        serving = {t for t in threading.enumerate() if "process_request" in t.name}
-        waiting.clear()
-        resume.clear()
+    token = viewer_token(api, f"op-wait-{loss}")
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.connect((host, int(port)))
+    client[0] = sock.getsockname()
+    got = b""
+    try:
+        sock.sendall(
+            f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
+            f"Authorization: Bearer {token}\r\n\r\n".encode()
+        )
+        # Never read: the stream fills the socket and is parked in the writability wait.
+        assert held.wait(HANG_SECONDS), "the stream never blocked at the writability wait"
+        assert not ended.is_set()
         with lock:
-            sent.clear()
-        sock.connect((host, int(port)))
-        client[0] = sock.getsockname()
-        try:
-            sock.sendall(
-                f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
-                f"Authorization: Bearer {token}\r\n\r\n".encode()
-            )
-            assert waiting.wait(30), loss  # blocked: the socket takes no more bytes
+            at_loss = sent[0]
+        with api.db() as conn:
+            conn.execute(LOSSES[loss], [auth.hash_token(token)])
+        resume.set()
+        # Now writable again: the reader drains everything the server sends until it closes
+        # the connection after the stream's handler returns. The first byte past the count at
+        # the loss fails the test there, whether or not the stream would ever end (a stream
+        # that kept sending keep-alives would otherwise hold this loop open for good).
+        sock.settimeout(HANG_SECONDS)
+        while chunk := sock.recv(1 << 20):
+            got += chunk
             with lock:
-                at_loss = sum(sent.values())
-            with api.db() as conn:
-                conn.execute(sql, [auth.hash_token(token)])
-            resume.set()
-            # Now writable again: the reader drains everything the server will ever send.
-            sock.settimeout(20)
-            got = b""
-            while chunk := sock.recv(1 << 20):
-                got += chunk
-            deadline = time.monotonic() + 10
-            while {t for t in threading.enumerate() if "process_request" in t.name} - serving:
-                assert time.monotonic() < deadline, loss
-                time.sleep(0.1)
-        finally:
-            sock.close()
-        with lock:
-            total = sum(sent.values())
-        assert total == at_loss, (loss, total - at_loss)
-        head, _, body = got.partition(b"\r\n\r\n")
-        assert head.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
-        # What reached the reader is exactly what was sent before the loss: the rest never.
-        assert len(body) == at_loss and body.count(b"data: ") < 20, loss
+                total = sent[0]
+            assert total == at_loss, (loss, "sent after the loss", total - at_loss)
+            head, sep, body = got.partition(b"\r\n\r\n")
+            assert not sep or len(body) <= at_loss, (loss, "read after the loss", len(body))
+        assert ended.wait(HANG_SECONDS), "the stream never ended"
+    finally:
+        resume.set()  # never leave the server's thread parked
+        sock.close()
+    with lock:
+        total = sent[0]
+    assert total == at_loss, (loss, total - at_loss)
+    head, _, body = got.partition(b"\r\n\r\n")
+    assert head.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
+    # What reached the reader is exactly what was sent before the loss: the rest never.
+    assert len(body) == at_loss and body.count(b"data: ") < 20, loss
 
 
 # --- Fix round 6: a personal credential's id is never served through the ledger -----------
