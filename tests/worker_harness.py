@@ -230,6 +230,18 @@ elif action == "commit-retry-each-round" or action.startswith("commit-retry-roun
         git("add", str(code))
     git("commit", "-q", "-m", f"retry write_{n}")
     answer_the_brief()
+elif action.startswith("merge-main-files:"):
+    # merge-main-files:<json>: a fix that merges the base branch (main) as the clone saw it,
+    # then adds the files the json maps to their text (sy-scope-scan-branch-changes-only), and
+    # answers the findings.
+    git("merge", "-q", "--no-edit", "origin/main")
+    for name, text in json.loads(action.split(":", 1)[1]).items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git("add", str(path))
+    git("commit", "-q", "-m", "the fix's files")
+    answer_the_brief()
 elif action.startswith("commit-files:"):
     # commit-files:<json>: a fix that adds the files the json maps to their text (what a fix's
     # diff may grow the item by), then answers the findings.

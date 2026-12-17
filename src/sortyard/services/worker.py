@@ -2320,7 +2320,8 @@ def _report(
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
         return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
-    grown = scope_growth(origin, before, head, brief.get("spec"))
+    base = f"refs/heads/{brief['base']}" if brief.get("base") else None
+    grown = scope_growth(origin, before, head, brief.get("spec"), base)
     return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
 
 
@@ -2398,7 +2399,7 @@ def _names(phrase: str, spec: str) -> bool:
 
 
 def scope_growth(
-    origin: pathlib.Path, before: str, head: str, spec: object
+    origin: pathlib.Path, before: str, head: str, spec: object, base: str | None = None
 ) -> list[dict[str, str]]:
     """What the fix's diff (`before`..`head`, read in the trusted bare clone, never the agent's
     workspace) adds of `GROWTH_KINDS` that the item's `spec` does not name: one entry per kind
@@ -2407,6 +2408,10 @@ def scope_growth(
     What a kind the spec names matches in a line is the item's, so it is cut from the line
     before the other kinds read it (a named new table's CREATE TABLE is no migration either),
     and a path is growth only when what it adds is not all the item's.
+    With `base` (the base branch's ref), only paths the branch changes relative to its merge
+    base with it are read (sy-scope-scan-branch-changes-only): a file the fix's diff carries
+    only because the branch merged the base (a test main gained since) is never growth, and
+    never needs a person. When the merge base cannot be read, every path is read, as before.
     Empty when none, or when the diff cannot be read (the review then reads the diff as it
     always did)."""
     named = json.dumps(spec if isinstance(spec, Mapping) else {}).lower()
@@ -2414,6 +2419,7 @@ def scope_growth(
         diff = git("diff", "--no-color", "--unified=0", f"{before}..{head}", cwd=origin)
     except WorkerError:
         return []
+    changed = _branch_changes(origin, base, head) if base else None
     kinds = [k for k in GROWTH_KINDS if not _names(k[1], named)]
     named_by = [k[3] for k in GROWTH_KINDS if k not in kinds and k[3]]
     found: dict[tuple[str, str], dict[str, str]] = {}
@@ -2440,6 +2446,8 @@ def scope_growth(
             read_hunk()
         if line.startswith("+++ "):
             path = line[6:] if line.startswith("+++ b/") else ""
+            if changed is not None and path not in changed:
+                path = ""  # the branch does not change it: what the base brought, not growth
             for kind, _, by_path, _, _ in kinds:
                 if by_path and path and re.search(by_path, path, re.IGNORECASE):
                     found.setdefault((kind, path), {"kind": kind, "path": path, "added": ""})
@@ -2479,6 +2487,17 @@ def scope_growth(
             }
         )
     return listed
+
+
+def _branch_changes(origin: pathlib.Path, base: str, head: str) -> set[str] | None:
+    """The paths `head` changes relative to its merge base with `base`, read in the bare clone;
+    None when that cannot be read (no such base ref, no common history)."""
+    try:
+        fork = git("merge-base", base, head, cwd=origin).strip()
+        names = git("diff", "--no-color", "--name-only", "-z", f"{fork}..{head}", cwd=origin)
+    except WorkerError:
+        return None
+    return {name for name in names.split("\0") if name}
 
 
 def _accepted_growth(answer: str) -> list[str] | None:
