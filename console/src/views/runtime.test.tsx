@@ -14,6 +14,8 @@ import REQUESTS from "../../../src/sortyard/console/views/requests.json";
 import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import OVERVIEW from "../../../src/sortyard/console/views/overview.json";
+import ITEM from "../../../src/sortyard/console/views/item.json";
+import EVAL_RUN from "../../../spec/eval-run.schema.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -1740,5 +1742,175 @@ describe("the built-in requests view", () => {
 
   test("its spec keeps the console's rules", () => {
     expect(viewErrors(REQUESTS.spec)).toEqual([]);
+  });
+});
+
+// The built-in item view (src/sortyard/console/views/item.json, sy-console-view-chain-v2), as the
+// API serves it: opened at /items/<id>, where Board cards link, its getItem, listItemRuns,
+// getItemFindings and listEvalRuns bindings show the item's chain. The fake API is held to the
+// contract: every answer has each field its read's 200 response requires and none it does not
+// declare (spec/openapi.json, eval-run.schema.json for an eval run).
+describe("the built-in item view", () => {
+  const ITEM_VIEW = { ...ITEM, builtin: true };
+  type Schema = { $ref?: string; type?: unknown; required?: string[]; properties?: Record<string, Schema>; additionalProperties?: unknown; items?: Schema };
+  const SCHEMAS: Record<string, Schema> = { "eval-run.schema.json": EVAL_RUN as Schema };
+  const deref = (s: Schema): Schema | null => {
+    if (s.$ref === undefined) return s;
+    return Object.hasOwn(SCHEMAS, s.$ref) ? SCHEMAS[s.$ref] : null; // other documents' shapes are not walked
+  };
+  // Every way `value` breaks `schema` in its declared fields (required, undeclared, list or object).
+  function contractErrors(value: unknown, schema: Schema, where = ""): string[] {
+    const s = deref(schema);
+    if (s === null || value === null) return [];
+    if (s.type === "array" || s.items !== undefined) {
+      if (!Array.isArray(value)) return [`${where}: not a list`];
+      return s.items ? value.flatMap((v, i) => contractErrors(v, s.items!, `${where}/${i}`)) : [];
+    }
+    if (s.properties === undefined && s.required === undefined) return [];
+    if (typeof value !== "object" || Array.isArray(value)) return [`${where}: not an object`];
+    const v = value as Record<string, unknown>;
+    const out = (s.required ?? []).filter((k) => !Object.hasOwn(v, k)).map((k) => `${where}/${k}: required`);
+    for (const [k, inner] of Object.entries(v)) {
+      const declared = s.properties?.[k];
+      if (declared) out.push(...contractErrors(inner, declared, `${where}/${k}`));
+      else if (s.additionalProperties === false) out.push(`${where}/${k}: not declared`);
+    }
+    return out;
+  }
+  const response = (operationId: string): Schema => {
+    for (const ops of Object.values(openapi.paths as Record<string, Record<string, { operationId?: string; responses?: Record<string, { content?: Record<string, { schema: Schema }> }> }>>))
+      for (const op of Object.values(ops)) if (op?.operationId === operationId) return op.responses!["200"].content!["application/json"].schema;
+    throw new Error(operationId);
+  };
+  const answer = (operationId: string, body: unknown) => {
+    const errors = contractErrors(body, response(operationId));
+    expect(errors, operationId).toEqual([]);
+    return Response.json(body);
+  };
+
+  const ITEM_DOC = {
+    id: "SY-7", project_id: "p1", milestone_id: null, title: "Ship the chain view", risk_tier: "low", lane: "python",
+    repository: "sortyard/sortyard", base: "main", needs: [], spec: {}, blocked_by: ["SY-3", "SY-4"], blocks: ["SY-9"],
+    state: "reviewing", state_kind: "work", owner: "reviewer", limit: "2h", reason: "under-review",
+    entered_at: "2026-12-17T03:00:00Z", detail: {}, workflow_id: "wf-7", definitions: {}, stop: null, trace_id: null,
+  };
+  const stay = (sequence: number, extra: Record<string, unknown>) => ({
+    sequence, state: "admitted", state_kind: "queue", owner: "kernel", limit: null, reason: null, from_state: null, cause: null,
+    entered_at: null, left_at: null, dispatch: null, attempt: null, action: null, deadline: null, detail: {}, ...extra,
+  });
+  const STAYS = [
+    stay(1, { cause: "admitted", entered_at: "2026-12-17T01:00:00Z", left_at: "2026-12-17T01:05:00Z" }),
+    stay(2, {
+      state: "building", state_kind: "work", owner: "worker", from_state: "admitted", cause: "claimed", dispatch: 4, attempt: 2,
+      entered_at: "2026-12-17T01:05:00Z", left_at: "2026-12-17T02:00:00Z", detail: { pull_request: 12, checks: ["test", "lint"], verdict: null },
+    }),
+    stay(3, {
+      state: "reviewing", state_kind: "work", owner: "reviewer", from_state: "building", cause: "pushed", dispatch: 5, attempt: 1,
+      entered_at: "2026-12-17T03:00:00Z", left_at: null, detail: { verdict: "findings" },
+    }),
+  ];
+  const FINDINGS = {
+    item_id: "SY-7",
+    open: 2,
+    rounds: [
+      { round: 1, kind: "review", sequence: 3, head: "a".repeat(40), at: "2026-12-17T02:30:00Z", verdict: "findings", findings: [{ index: 0, kind: "security" }, { index: 1, kind: null }], open: 2 },
+      { round: 2, kind: "fix", sequence: 4, head: "b".repeat(40), at: "2026-12-17T02:50:00Z", committed: true, to: "checking", findings: [], open: 1 },
+    ],
+  };
+  const EVALS = [{ eval: { id: "eval-tone", version: 3 }, subject_ref: "SY-7", verdict: "pass", evidence: [], ran_at: "2026-12-17T02:40:00Z" }];
+
+  function mockItem(o: { stays?: unknown[]; findings?: unknown; evals?: unknown[] } = {}) {
+    return mockApi(ITEM_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/item") return Response.json(ITEM_VIEW);
+      if (u === "/v1/workspaces/ws-1/items/SY-7") return answer("getItem", ITEM_DOC);
+      if (u === "/v1/workspaces/ws-1/items/SY-7/runs") return answer("listItemRuns", { items: o.stays ?? STAYS });
+      if (u === "/v1/workspaces/ws-1/items/SY-7/findings") return answer("getItemFindings", o.findings ?? FINDINGS);
+      if (u === "/v1/workspaces/ws-1/eval-runs?subject_ref=SY-7") return answer("listEvalRuns", { items: o.evals ?? EVALS, next_cursor: null });
+      return undefined;
+    });
+  }
+  // The chain: the Timeline the view renders.
+  const chainOf = () => document.querySelector("sortyard-console-timeline") as HTMLElement;
+
+  test("CASE 1: /items/<id> shows the item's header and one Timeline entry per stay, the current one running", async () => {
+    mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Ship the chain view" })).toBeTruthy();
+    await waitFor(() => expect(screen.getAllByText("Owner").length).toBeGreaterThan(1));
+    const stat = (label: string) => screen.getAllByText(label, { selector: "span" })[0].parentElement?.textContent;
+    expect(stat("Item")).toBe("ItemSY-7");
+    expect(stat("Project")).toBe("Projectp1");
+    expect(stat("State")).toBe("Statereviewing");
+    expect(stat("Reason")).toBe("Reasonunder-review");
+    expect(stat("Blocked by")).toBe("Blocked bySY-3, SY-4");
+    expect(stat("Blocks")).toBe("BlocksSY-9");
+    // One entry per stay, in sequence order: its state, times, owner, cause, dispatch and attempt.
+    const chain = chainOf();
+    const text = chain.textContent ?? "";
+    const at = ["admitted", "building", "reviewing"].map((s) => text.indexOf(s));
+    expect(at.every((i, k) => i >= 0 && (k === 0 || i > at[k - 1]))).toBe(true);
+    for (const s of ["started: 2026-12-17T01:05:00Z", "ended: 2026-12-17T02:00:00Z", "claimed", "worker", "pushed"]) expect(text).toContain(s);
+    const field = (label: string) => within(chain).getAllByText(label, { selector: "dt" }).map((dt) => dt.nextElementSibling?.textContent);
+    expect(field("Stay")).toEqual(["1", "2", "3"]);
+    expect(field("Owner")).toEqual(["kernel", "worker", "reviewer"]);
+    expect(field("Cause")).toEqual(["admitted", "claimed", "pushed"]);
+    expect(field("Dispatch")).toEqual(["not recorded", "4", "5"]);
+    expect(field("Attempt")).toEqual(["not recorded", "2", "1"]);
+    // Done where the stay has left, running where it has not (the current stay).
+    expect(within(chain).getAllByText(/^(done|running)$/).map((b) => b.textContent)).toEqual(["done", "done", "running"]);
+    expect(text).toContain("ended: not recorded");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: a stay's pull request is a link with its checks and verdict; a stay without them shows not recorded", async () => {
+    mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    const chain = await waitFor(() => {
+      const c = chainOf();
+      expect(within(c).getAllByText("Pull request", { selector: "dt" })).toHaveLength(3);
+      return c;
+    });
+    const values = (label: string) => within(chain).getAllByText(label, { selector: "dt" }).map((dt) => dt.nextElementSibling as HTMLElement);
+    const pulls = values("Pull request");
+    expect(pulls.map((d) => d.textContent)).toEqual(["not recorded", "#12", "not recorded"]);
+    expect(pulls[1].querySelector("a")?.getAttribute("href")).toBe("https://github.com/sortyard/sortyard/pull/12");
+    expect(pulls[0].querySelector("a")).toBeNull();
+    expect(values("Checks").map((d) => d.textContent)).toEqual(["not recorded", "test, lint", "not recorded"]);
+    expect(values("Verdict").map((d) => d.textContent)).toEqual(["not recorded", "not recorded", "findings"]);
+  });
+
+  test("CASE 3: the review rounds and the item's eval runs; an item with none shows the empty notes, not an error", async () => {
+    const fn = mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[1]).getByText("eval-tone")).toBeTruthy();
+      return t;
+    });
+    const rounds = within(tables[0]).getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(rounds).toEqual([
+      ["1", "review", "findings", "2", "2026-12-17T02:30:00Z"],
+      ["2", "fix", "", "1", "2026-12-17T02:50:00Z"],
+    ]);
+    const evals = within(tables[1]).getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(evals).toEqual([["eval-tone", "3", "pass", "2026-12-17T02:40:00Z"]]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/eval-runs?subject_ref=SY-7");
+    cleanup();
+
+    mockItem({ stays: [], findings: { item_id: "SY-7", open: null, rounds: [] }, evals: [] });
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    expect(await screen.findByText("No review rounds for this item")).toBeTruthy();
+    expect(await screen.findByText("No eval runs for this item")).toBeTruthy();
+    expect(await screen.findByText("No stays recorded for this item")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(ITEM.spec)).toEqual([]);
   });
 });

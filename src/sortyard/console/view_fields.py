@@ -267,11 +267,13 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
         selectors: list[tuple[str, Any]],
         nested: bool = False,
         scalar: bool = False,
+        lists: frozenset[str] = frozenset(),
     ) -> None:
         """Each selector a row field of the list at pointer. nested: a "/" key the row does not
         hold names a nested field, read as the console's `own` reads it: each
         step an own field of an object, never an index into a list. scalar: the field must be
-        one the console shows as a value (not a list or object, which it shows 'not recorded')."""
+        one the console shows as a value (not a list or object, which it shows 'not recorded'),
+        except the selectors in lists (where they sit), which the console shows joined as a list."""
         rows = check(where, pointer)
         if rows is None:
             return
@@ -298,7 +300,7 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                         break
                 else:
                     found = check(sel_where, pointer, ["0", *steps])
-            if found is not None and scalar and not is_scalar(found):
+            if found is not None and scalar and sel_where not in lists and not is_scalar(found):
                 problems.append(f"{sel_where}: {key}: is a list or object, not a shown value")
 
     for c in view_components(spec):
@@ -328,7 +330,15 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 for i, entry in enumerate(_listed(row.get("fields")))
                 if isinstance(entry, dict) and isinstance(entry.get("key"), str)
             ]
-            check_list(f"{cid}/rows", c["rows"].get("@path"), sels, nested=True, scalar=True)
+            # A field of kind list is shown joined: it may be a list (of scalars).
+            listed = frozenset(
+                f"{cid}/row/fields/{i}/key"
+                for i, entry in enumerate(_listed(row.get("fields")))
+                if isinstance(entry, dict) and entry.get("kind") == "list"
+            )
+            check_list(
+                f"{cid}/rows", c["rows"].get("@path"), sels, nested=True, scalar=True, lists=listed
+            )
         elif c.get("component") == "Chart" and isinstance(c.get("data"), dict):
             sels = [
                 (f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if isinstance(c.get(axis), str)

@@ -1963,6 +1963,10 @@
       "id": {
        "$ref": "#/$defs/ComponentId"
       },
+      "repository": {
+       "$ref": "#/$defs/TextValue",
+       "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
+      },
       "row": {
        "additionalProperties": false,
        "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
@@ -1983,6 +1987,15 @@
             "not": {
              "const": "__proto__"
             },
+            "type": "string"
+           },
+           "kind": {
+            "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise.",
+            "enum": [
+             "text",
+             "list",
+             "pull_request"
+            ],
             "type": "string"
            },
            "label": {
@@ -9620,6 +9633,29 @@
                },
                "detail": {
                 "description": "What the lane runtime recorded on the stay, as stored: `pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                "properties": {
+                 "checks": {
+                  "description": "The names of the checks the stay saw pass, where they are configured (see above).",
+                  "items": {
+                   "type": "string"
+                  },
+                  "type": "array"
+                 },
+                 "pull_request": {
+                  "description": "The number of the pull request the stay's work is on, where the lane recorded one.",
+                  "type": [
+                   "integer",
+                   "null"
+                  ]
+                 },
+                 "verdict": {
+                  "description": "A review stay's verdict, where the lane recorded one.",
+                  "type": [
+                   "string",
+                   "null"
+                  ]
+                 }
+                },
                 "type": "object"
                },
                "dispatch": {
@@ -16277,6 +16313,10 @@
       "id": {
        "$ref": "#/$defs/ComponentId"
       },
+      "repository": {
+       "$ref": "#/$defs/TextValue",
+       "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
+      },
       "row": {
        "additionalProperties": false,
        "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
@@ -16297,6 +16337,15 @@
             "not": {
              "const": "__proto__"
             },
+            "type": "string"
+           },
+           "kind": {
+            "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise.",
+            "enum": [
+             "text",
+             "list",
+             "pull_request"
+            ],
             "type": "string"
            },
            "label": {
