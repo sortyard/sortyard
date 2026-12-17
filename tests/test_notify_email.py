@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import smtplib
+import ssl
 from collections.abc import Iterator
 from urllib.parse import parse_qs, urlsplit
 
@@ -201,3 +203,90 @@ def test_case_8_loaded_by_its_entry_point(fake: FakeSMTP) -> None:
         ),
     )
     assert len(fake.messages) == 1
+
+
+@pytest.mark.parametrize(
+    ("setup", "retryable"),
+    [
+        (lambda f: setattr(f, "ehlo_reply", "421 4.3.2 service not available"), True),
+        (lambda f: setattr(f, "ehlo_reply", "554 5.7.1 go away"), False),
+        (lambda f: setattr(f, "auth_reply", "454 4.7.0 temporary authentication failure"), True),
+        (lambda f: setattr(f, "auth_reply", "535 5.7.8 authentication credentials invalid"), False),
+    ],
+    ids=["421-ehlo", "554-ehlo", "454-auth", "535-auth"],
+)
+def test_case_6_transient_replies_stay_retryable(
+    fake: FakeSMTP, setup: object, retryable: bool
+) -> None:
+    setup(fake)  # type: ignore[operator]
+    with pytest.raises(DeliveryFailed) as failed:
+        EmailChannel(settings(fake), secret).send(TO, notification())
+    assert failed.value.retryable is retryable
+    assert PASSWORD not in str(failed.value)
+
+
+def test_case_1_utf8_password_authenticates_and_a_wrong_one_is_permanent() -> None:
+    password = "pässwörd-☃"
+    with FakeSMTP(password=password, sender=SENDER) as server:
+        EmailChannel(settings(server), lambda name: password.encode()).send(TO, notification())
+        assert server.messages[0].authenticated_as == "sortyard"
+        with pytest.raises(DeliveryFailed) as failed:
+            EmailChannel(settings(server), lambda name: "wröng".encode()).send(TO, notification())
+        assert failed.value.retryable is False and "wröng" not in str(failed.value)
+        with pytest.raises(DeliveryFailed) as failed:
+            EmailChannel(settings(server), lambda name: b"\xff\xfe").send(TO, notification())
+        assert failed.value.retryable is False
+
+
+def test_case_4_non_ascii_workspace_goes_7bit_without_8bitmime(fake: FakeSMTP) -> None:
+    fake.eightbitmime = False
+    EmailChannel(settings(fake), secret).send(
+        TO, notification(item=NotificationItem(workspace="Café ☕"))
+    )
+    (received,) = fake.messages
+    assert received.data.isascii()
+    assert "Workspace: Café ☕" in body(fake)
+    assert "Café ☕" in str(received.message["Subject"])
+
+
+def test_case_1_long_preferences_url_is_literal_on_the_wire(fake: FakeSMTP) -> None:
+    long_url = PREFERENCES + "?" + "&".join(f"k{i}=v{i}" for i in range(60))
+    assert len(long_url) > 300
+    EmailChannel({**settings(fake), "PREFERENCES_URL": long_url}, secret).send(TO, notification())
+    (received,) = fake.messages
+    assert f"\r\nList-Unsubscribe: <{long_url}>\r\n".encode() in received.data
+    assert b"=?" not in received.data
+
+
+def test_case_3_a_link_with_an_answer_gets_exactly_one(fake: FakeSMTP) -> None:
+    EmailChannel(settings(fake), secret).send(TO, notification(link=LINK + "&answer=approve"))
+    urls = URL.findall(body(fake))
+    for url, answer in zip(urls, ("approve", "reject", "later"), strict=True):
+        assert parse_qs(urlsplit(url).query) == {"n": ["n-1"], "answer": [answer]}
+
+
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        ("MAIL WRONG:<notify@example.org>", 501),
+        ("MAIL <notify@example.org>", 501),
+        ("MAIL FROM:notify@example.org", 501),
+        ("RCPT WRONG:<owner@example.com>", 501),
+        ("RCPT owner@example.com", 501),
+    ],
+)
+def test_the_fake_refuses_a_malformed_envelope(fake: FakeSMTP, command: str, code: int) -> None:
+    client = smtplib.SMTP("localhost", fake.port, timeout=5)
+    try:
+        client.ehlo()
+        client.starttls(context=ssl.create_default_context(cafile=fake.cafile))
+        client.ehlo()
+        client.login("sortyard", PASSWORD)
+        if command.startswith("RCPT"):
+            assert client.docmd("MAIL", "FROM:<notify@example.org>")[0] == 250
+        verb, _, arg = command.partition(" ")
+        assert client.docmd(verb, arg)[0] == code
+        assert client.noop()[0] == 250
+    finally:
+        client.close()
+    assert not fake.messages

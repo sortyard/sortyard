@@ -5,6 +5,8 @@ certificate made with `cryptography` (`cafile` is the file a client trusts). It 
 STARTTLS (security `starttls`: required before AUTH) or implicit TLS (security `tls`), AUTH
 PLAIN and LOGIN (required before MAIL), MAIL, RCPT, DATA, RSET, NOOP and QUIT. A message is
 refused (554) without a Message-ID, a Date, a From equal to `sender`, or a List-Unsubscribe.
+A MAIL or RCPT without its `FROM:<...>` or `TO:<...>` gets 501, and 8-bit data without
+BODY=8BITMIME is refused (RFC 6152); `eightbitmime` False stops advertising it. `ehlo_reply`,
 `rcpt_reply` and `auth_reply` override those replies; `drop_in_data` closes the connection
 mid-DATA. Accepted messages are in `messages`.
 """
@@ -17,6 +19,7 @@ import email
 import email.policy
 import ipaddress
 import pathlib
+import re
 import socketserver
 import ssl
 import tempfile
@@ -31,6 +34,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 REQUIRED_HEADERS = ("Message-ID", "Date", "From", "List-Unsubscribe")
+# RFC 5321 4.1.1.2-3: "MAIL FROM:<path> [params]" and "RCPT TO:<path> [params]".
+MAIL_SYNTAX = re.compile(r"FROM:<([^<>\s]*)>((?: [A-Za-z0-9-]+(?:=\S+)?)*)", re.IGNORECASE)
+RCPT_SYNTAX = re.compile(r"TO:<([^<>\s]+)>((?: [A-Za-z0-9-]+(?:=\S+)?)*)", re.IGNORECASE)
+LIST_UNSUBSCRIBE = re.compile(rb"^List-Unsubscribe: <[^<>\s]+>\r?$", re.IGNORECASE | re.MULTILINE)
 
 
 @dataclass
@@ -110,6 +117,7 @@ class _Handler(socketserver.StreamRequestHandler):
         greeted = False
         authed = ""
         mail_from: str | None = None
+        body_8bit = False
         rcpts: list[str] = []
         while True:
             line = self._readline()
@@ -118,9 +126,14 @@ class _Handler(socketserver.StreamRequestHandler):
             verb, _, arg = line.partition(" ")
             verb = verb.upper()
             if verb in ("EHLO", "HELO"):
+                if fake.ehlo_reply:
+                    self._reply(fake.ehlo_reply)
+                    continue
                 greeted = True
                 mail_from, rcpts = None, []
-                extensions = ["250-localhost", "250-8BITMIME", "250-SIZE 10485760"]
+                extensions = ["250-localhost", "250-SIZE 10485760"]
+                if fake.eightbitmime:
+                    extensions.append("250-8BITMIME")
                 if fake.security == "starttls" and not self.tls:
                     extensions.append("250-STARTTLS")
                 if self.tls:
@@ -154,7 +167,16 @@ class _Handler(socketserver.StreamRequestHandler):
                 if not authed:
                     self._reply("530 authentication required")
                     continue
-                mail_from, rcpts = arg.split(":", 1)[1].split()[0].strip("<>"), []
+                mail = MAIL_SYNTAX.fullmatch(arg)
+                if mail is None:
+                    self._reply("501 5.5.4 syntax: MAIL FROM:<address>")
+                    continue
+                params = mail.group(2).upper().split()
+                body_8bit = "BODY=8BITMIME" in params
+                if body_8bit and not fake.eightbitmime:
+                    self._reply("555 5.5.4 BODY=8BITMIME not supported")
+                    continue
+                mail_from, rcpts = mail.group(1), []
                 self._reply("250 ok")
             elif verb == "RCPT":
                 if mail_from is None:
@@ -163,7 +185,11 @@ class _Handler(socketserver.StreamRequestHandler):
                 if fake.rcpt_reply:
                     self._reply(fake.rcpt_reply)
                     continue
-                rcpts.append(arg.split(":", 1)[1].strip().strip("<>"))
+                rcpt = RCPT_SYNTAX.fullmatch(arg)
+                if rcpt is None:
+                    self._reply("501 5.5.4 syntax: RCPT TO:<address>")
+                    continue
+                rcpts.append(rcpt.group(1))
                 self._reply("250 ok")
             elif verb == "DATA":
                 if mail_from is None or not rcpts:
@@ -176,6 +202,8 @@ class _Handler(socketserver.StreamRequestHandler):
                 if fake.drop_in_data:
                     return
                 problem = fake.check(data)
+                if not problem and not body_8bit and any(byte > 0x7F for byte in data):
+                    problem = "8-bit data without BODY=8BITMIME (RFC 6152)"
                 if problem:
                     self._reply(f"554 {problem}")
                 else:
@@ -258,6 +286,8 @@ class FakeSMTP:
         self.sender = sender
         self.rcpt_reply = ""
         self.auth_reply = ""
+        self.ehlo_reply = ""
+        self.eightbitmime = True
         self.drop_in_data = False
         self.messages: list[Received] = []
         self._dir = tempfile.TemporaryDirectory()
@@ -278,6 +308,8 @@ class FakeSMTP:
                 return f"message lacks {header}"
         if str(message["From"]) != self.sender:
             return "From is not the configured sender"
+        if not LIST_UNSUBSCRIBE.search(data.split(b"\r\n\r\n", 1)[0]):
+            return "List-Unsubscribe is not one literal <URL> (RFC 2369)"
         return ""
 
     def __enter__(self) -> FakeSMTP:

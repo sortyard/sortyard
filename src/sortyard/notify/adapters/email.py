@@ -14,6 +14,8 @@ resend of the same notification.
 
 from __future__ import annotations
 
+import base64
+import email.policy
 import email.utils
 import smtplib
 import ssl
@@ -39,6 +41,26 @@ from sortyard.notify.ports import (
 CHANNEL = "email"
 SECURITIES = ("starttls", "tls")
 REQUIRED = ("HOST", "PORT", "SECURITY", "USER", "FROM", "PREFERENCES_URL")
+# 7-bit safe on the wire whatever the relay advertises (RFC 6152: no 8BITMIME needed): a body
+# that is not ASCII goes quoted-printable or base64, a header that is not ASCII as encoded words.
+# Lines fold only past RFC 5322's 998, so the List-Unsubscribe URL stays literal (RFC 2369).
+POLICY = email.policy.SMTP.clone(cte_type="7bit", max_line_length=998)
+MAX_URL = 900
+
+
+def _is_header_url(url: str) -> bool:
+    return (
+        0 < len(url) <= MAX_URL
+        and url.isascii()
+        and url.isprintable()
+        and not any(c in url for c in " <>")
+        and urlsplit(url).scheme in ("http", "https")
+    )
+
+
+def retryable(code: int) -> bool:
+    """A 4xx reply (or no parsable reply) is transient; a 5xx is permanent (RFC 5321 4.2.1)."""
+    return code < 500
 
 
 class EmailConfigError(ValueError):
@@ -46,9 +68,10 @@ class EmailConfigError(ValueError):
 
 
 def answer_link(link: str, answer: str) -> str:
-    """`link` with `answer=<answer>` added to its query."""
+    """`link` with exactly one `answer=<answer>` in its query, its other parameters kept."""
     parts = urlsplit(link)
-    query = [*parse_qsl(parts.query, keep_blank_values=True), ("answer", answer)]
+    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "answer"]
+    query = [*kept, ("answer", answer)]
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
@@ -78,6 +101,11 @@ class EmailChannel:
         self.domain = address.rsplit("@", 1)[1]
         self.envelope_from = address
         self.preferences_url = settings["PREFERENCES_URL"]
+        if not _is_header_url(self.preferences_url):
+            raise EmailConfigError(
+                f"email channel PREFERENCES_URL must be an http(s) ASCII URL of at most {MAX_URL}"
+                " characters"
+            )
         self.cafile = settings.get("CAFILE") or None
         self._secret = secret
 
@@ -92,7 +120,7 @@ class EmailChannel:
         for option in notification.answers:
             # Every answer is a console link, whatever its mode: no action token ((2).5).
             lines.append(f"{option.label}: {answer_link(notification.link, option.answer)}")
-        message = EmailMessage()
+        message = EmailMessage(policy=POLICY)
         message["Message-ID"] = self.message_id(notification)
         message["Date"] = email.utils.formatdate(localtime=False, usegmt=True)
         message["From"] = self.sender
@@ -111,7 +139,10 @@ class EmailChannel:
 
     def send(self, address: Address, notification: Notification) -> DeliveryRef:
         message = self.render(address, notification)
-        password = self._secret("password").decode()
+        try:
+            password = self._secret("password").decode("utf-8")
+        except UnicodeDecodeError:
+            raise DeliveryFailed("SMTP password is not valid UTF-8", retryable=False) from None
         context = ssl.create_default_context(cafile=self.cafile)
         try:
             client: smtplib.SMTP
@@ -122,16 +153,11 @@ class EmailChannel:
             else:
                 client = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
             try:
-                client.ehlo()
+                self._ehlo(client)
                 if self.security == "starttls":
                     client.starttls(context=context)
-                    client.ehlo()
-                try:
-                    client.login(self.user, password)
-                except smtplib.SMTPAuthenticationError as refused:
-                    raise self._failed(
-                        f"SMTP authentication refused ({refused.smtp_code})", False, password
-                    ) from None
+                    self._ehlo(client)
+                self._authenticate(client, password)
                 client.send_message(message, from_addr=self.envelope_from, to_addrs=[address.value])
             finally:
                 try:
@@ -140,19 +166,30 @@ class EmailChannel:
                     client.close()
         except DeliveryFailed:
             raise
+        except smtplib.SMTPAuthenticationError as refused:
+            code = refused.smtp_code
+            raise self._failed(
+                f"SMTP authentication refused ({code})", retryable(code), password
+            ) from None
         except smtplib.SMTPRecipientsRefused as refused:
             codes = [code for code, _ in refused.recipients.values()]
             code = max(codes) if codes else 550
             raise self._failed(
-                f"SMTP refused the recipient ({code})", code < 500, password
+                f"SMTP refused the recipient ({code})", retryable(code), password
             ) from None
         except smtplib.SMTPResponseException as refused:
             code = refused.smtp_code
-            raise self._failed(f"SMTP refused the message ({code})", code < 500, password) from None
+            raise self._failed(
+                f"SMTP refused the message ({code})", retryable(code), password
+            ) from None
         except smtplib.SMTPServerDisconnected:
             raise self._failed("SMTP connection dropped", True, password) from None
         except smtplib.SMTPNotSupportedError:
             raise self._failed("SMTP server lacks STARTTLS or AUTH", False, password) from None
+        except UnicodeError:
+            raise self._failed(
+                "SMTP delivery failed (a value is not encodable)", False, password
+            ) from None
         except ssl.SSLCertVerificationError:
             raise self._failed("SMTP server certificate not trusted", False, password) from None
         except (smtplib.SMTPException, OSError) as failure:
@@ -160,6 +197,35 @@ class EmailChannel:
                 f"SMTP delivery failed ({type(failure).__name__})", True, password
             ) from None
         return DeliveryRef(CHANNEL, message["Message-ID"])
+
+    @staticmethod
+    def _ehlo(client: smtplib.SMTP) -> None:
+        # smtplib returns a refused EHLO rather than raising: a 421 is kept as the reply it is.
+        code, text = client.ehlo()
+        if not 200 <= code < 300:
+            raise smtplib.SMTPResponseException(code, text)
+
+    def _authenticate(self, client: smtplib.SMTP, password: str) -> None:
+        """AUTH PLAIN (RFC 4616) or LOGIN, UTF-8 credentials (smtplib's encoder is ASCII-only)."""
+        if not client.has_extn("auth"):
+            raise smtplib.SMTPNotSupportedError("AUTH not supported")
+        mechanisms = client.esmtp_features["auth"].upper().split()
+        user = self.user.encode("utf-8")
+        secret = password.encode("utf-8")
+
+        def b64(value: bytes) -> str:
+            return base64.b64encode(value).decode("ascii")
+
+        if "PLAIN" in mechanisms:
+            code, text = client.docmd("AUTH", "PLAIN " + b64(b"\0" + user + b"\0" + secret))
+        elif "LOGIN" in mechanisms:
+            code, text = client.docmd("AUTH", "LOGIN " + b64(user))
+            if code == 334:
+                code, text = client.docmd(b64(secret))
+        else:
+            raise smtplib.SMTPNotSupportedError("no AUTH mechanism in common")
+        if code not in (235, 503):
+            raise smtplib.SMTPAuthenticationError(code, text)
 
     def receive(self, request: InboundRequest) -> Answer:
         raise NotInteractive("email has no inbound: answers come through the console")
