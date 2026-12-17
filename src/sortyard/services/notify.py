@@ -104,7 +104,7 @@ def build(
     except NotifyConfigError as error:
         raise Refused(f"the notify channels cannot be loaded: {error}") from None
     api = dispatching.NotifierApi(env["SORTYARD_API_URL"], env["SORTYARD_WORKSPACE"], lambda: token)
-    link = env.get(loader.LINK_ENV) or env["SORTYARD_API_URL"].rstrip("/") + "/console/"
+    link = env.get(loader.LINK_ENV) or dispatching.console_link(env["SORTYARD_API_URL"])
     return dispatching.Dispatcher(api, channels, link=link, clock=clock), channels, api
 
 

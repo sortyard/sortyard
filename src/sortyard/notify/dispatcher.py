@@ -217,12 +217,33 @@ def redemption_link(console: str, workspace: str, notification_id: str) -> str:
     session of the principal that started the binding): it names the workspace and the
     notification, so no two notifications share a link. The notification id is secret: it is
     carried in the URL fragment, which a browser never sends, so it is in no request target
-    and no access log of opening the link (the console's page reads it from the fragment)."""
+    and no access log of opening the link (the console's page reads it from the fragment).
+
+    The console link is parsed, never concatenated onto: the reserved bind path is appended to
+    its path (any query string it carries is kept as it is, so the path is never inside the
+    query and the console's bind-link guard always sees it), then the fragment is set to the id
+    (replacing any fragment the console link had)."""
     quote = urllib.parse.quote
-    return (
-        f"{console.rstrip('/')}/workspaces/{quote(workspace, safe='')}"
-        f"/notify/links#{quote(notification_id, safe='')}"
+    base = urllib.parse.urlsplit(console)
+    path = f"{base.path.rstrip('/')}{bind_link_path(workspace)}"
+    return urllib.parse.urlunsplit(
+        base._replace(path=path, fragment=quote(notification_id, safe=""))
     )
+
+
+def console_link(api_url: str) -> str:
+    """The default console link: the API's `/console/`, appended to its parsed path (any query
+    string kept as it is, no fragment), never concatenated onto the URL."""
+    base = urllib.parse.urlsplit(api_url)
+    return urllib.parse.urlunsplit(
+        base._replace(path=f"{base.path.rstrip('/')}/console/", fragment="")
+    )
+
+
+def bind_link_path(workspace: str) -> str:
+    """The reserved bind-link path, relative to the console's (console/src/views/runtime.ts
+    isBindLink matches it)."""
+    return f"/workspaces/{urllib.parse.quote(workspace, safe='')}/notify/links"
 
 
 def bind_notification(

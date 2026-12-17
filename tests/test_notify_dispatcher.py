@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import socketserver
@@ -30,7 +31,7 @@ import pytest
 
 from sortyard.notify import dispatcher as dispatching
 from sortyard.notify import inbound
-from sortyard.notify.dispatcher import Dispatcher, NotifierApi
+from sortyard.notify.dispatcher import Dispatcher, NotifierApi, console_link
 from sortyard.notify.loader import Channels, NotifyConfigError, load_channels
 from sortyard.notify.ports import Address, Answer, DeliveryRef
 from sortyard.services import notify as service
@@ -786,6 +787,52 @@ def test_opening_a_bind_link_puts_no_notification_id_in_the_request_target(
     finally:
         console.shutdown()
         console.server_close()
+
+
+@pytest.mark.parametrize(
+    "console",
+    [
+        "https://sortyard.test/console/?tenant=a&x=1",
+        "https://sortyard.test/console?tenant=a",
+        "https://sortyard.test/console/",
+        "https://sortyard.test/console",
+        "https://sortyard.test/console/?tenant=a#/board",
+    ],
+)
+def test_a_bind_link_appends_the_reserved_path_to_the_console_path_not_its_query(
+    api: FakeKernelApi, console: str
+) -> None:
+    # SORTYARD_NOTIFY_LINK with a query string, with a trailing slash and without: the bind path
+    # is the link's path (so the console's bind-link guard sees it), its query is the console's
+    # own and holds no id, and the id is the fragment alone.
+    loaded = channels()
+    fake = loaded.enabled["fake"]
+    assert isinstance(fake, FakeChannel)
+    row = pending(api, fake, "alice")
+    run = Dispatcher(client(api), loaded, link=console)
+    assert run.tick() == {row.delivery: "sent"}
+    (sent,) = fake.log
+    base, link = urllib.parse.urlsplit(console), urllib.parse.urlsplit(sent.shown.link)
+    assert (link.scheme, link.netloc) == (base.scheme, base.netloc)
+    assert link.path == f"/console/workspaces/{WORKSPACE}/notify/links"
+    assert re.search(r"/workspaces/[^/]+/notify/links/?$", link.path)  # runtime.ts isBindLink
+    assert link.query == base.query
+    assert row.notification not in link.query and "notify" not in link.query
+    assert link.fragment == row.notification
+
+
+@pytest.mark.parametrize(
+    ("api_url", "expected"),
+    [
+        ("https://k.test", "https://k.test/console/"),
+        ("https://k.test/", "https://k.test/console/"),
+        ("https://k.test/api?x=1", "https://k.test/api/console/?x=1"),
+    ],
+)
+def test_the_default_console_link_appends_console_to_the_api_path(
+    api_url: str, expected: str
+) -> None:
+    assert console_link(api_url) == expected
 
 
 def test_an_answer_whose_refusal_arrived_truncated_is_not_acknowledged(
