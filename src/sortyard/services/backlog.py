@@ -214,7 +214,9 @@ def _parser() -> argparse.ArgumentParser:
     where.add_argument("--after", metavar="X")
     where.add_argument("--top", action="store_true")
     where.add_argument("--bottom", action="store_true")
-    admit = commands.add_parser("admit", help="admit an open entry as the item of its id")
+    admit = commands.add_parser(
+        "admit", help="admit an open entry as the item of its id (a fresh one if that id ended)"
+    )
     admit.add_argument("id")
     admit.add_argument("--lane")
     admit.add_argument("--repository")
