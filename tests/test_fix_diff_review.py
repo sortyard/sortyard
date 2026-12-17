@@ -1640,7 +1640,7 @@ async def _held_on_growth(w: World, service: Service) -> list[str]:
     """The item's approved review of its fix's diff leaves the scan's `unlisted` entry (no
     review accepts it): it stops for a person on the scope growth. Its growth ids, as told."""
     assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature").status == 201
-    await drive(w, service, lambda: _state(w) in ENDED, "the scope-growth stop")
+    await drive(w, service, lambda: _stopped(w), "the scope-growth stop")
     path = w.path("ITEM-1")
     assert path[-1] == "escalated" and path.count("fixing") == 1, path
     item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
@@ -1651,9 +1651,21 @@ async def _held_on_growth(w: World, service: Service) -> list[str]:
     return told
 
 
+def _stopped(w: World) -> bool:
+    """The item ended, and an escalated end's `escalation` Event is in its timeline too. That
+    Event is appended by its own step after the stay's record (`Ledger.escalate`), so a count
+    of the path taken before it lands is one short, and the Event landing later reads as a new
+    stay of the same `escalated` state."""
+    if _state(w) not in ENDED:
+        return False
+    last = w.timeline("ITEM-1")[-1]["transition"]
+    return _state(w) != "escalated" or last["name"] == "escalation"
+
+
 def _ended_after(w: World, held: int) -> Callable[[], bool]:
-    """The item ended again, past the `held` stays it had at the stop."""
-    return lambda: len(w.path("ITEM-1")) > held and _state(w) in ENDED
+    """The item ended again, past the `held` entries its path had at the (settled) stop, and
+    only once the person's answer was taken: a decision entered since."""
+    return lambda: "decision" in w.path("ITEM-1")[held:] and _stopped(w)
 
 
 def _answer(w: World, answer: str, role: str = "operator") -> None:
