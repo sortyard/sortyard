@@ -304,17 +304,34 @@ def test_a_truncated_response_is_a_retryable_failure() -> None:
         server.stop()
 
 
-MARKUP = "<https://evil.example|Open Sortyard> <@U0BOSS001> <!channel> *bold* & more"
+MARKUP = (
+    "<https://evil.example|Open Sortyard> <@U0BOSS001> <!channel> *bold* & more"
+    "\n> quoted _italic_ ~strike~ `code` ```block```"
+)
+FENCE = "\u200b"
+
+
+def _unfenced_markers(text: str) -> str:
+    """The mrkdwn markers of `text` that are not fenced by zero-width spaces."""
+    for marker in ("*", "_", "~", "`", "&gt;"):
+        text = text.replace(f"{FENCE}{marker}{FENCE}", "")
+    return "".join(c for c in text.replace("&gt;", ">") if c in "*_~`>")
 
 
 def test_item_text_is_shown_literally(slack: FakeSlack, adapter: NotifyChannel) -> None:
     item = dataclasses.replace(FULL, title=MARKUP, reason=MARKUP, workspace=MARKUP)
     ref = adapter.send(ADDRESS, note(NotificationItem(workspace=MARKUP)))
     adapter.edit(ref, note(item, MARKUP))
-    for call in slack.calls[1:]:
+    adapter.edit(ref, NotificationUpdate("n-42", f"{LINK}?q=*x*_y_~z~`w`>v"))
+    assert _unfenced_markers(slack.calls[-1].params["text"]) == ""
+    for call in slack.calls[1:-1]:
         assert call.params["parse"] == "none"
         assert "<" not in call.params["text"] and ">" not in call.params["text"]
-        assert "&lt;https://evil.example|Open Sortyard&gt;" in call.params["text"]
+        assert "&lt;https://evil.example|Open Sortyard" in call.params["text"]
+        assert _unfenced_markers(call.params["text"]) == ""
+        shown = call.params["text"].replace(FENCE, "")
+        shown = shown.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        assert MARKUP in shown
         for block in json.loads(call.params["blocks"]):
             if block["type"] == "section":
                 assert block["text"]["type"] == "plain_text"

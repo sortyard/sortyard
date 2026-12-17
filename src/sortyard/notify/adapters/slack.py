@@ -76,10 +76,24 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
+# Slack's mrkdwn markers. chat.update takes no `mrkdwn` switch (the vendored description), so the
+# fallback `text` is escaped instead: each marker is fenced by zero-width spaces, which shows it as
+# typed but leaves it no word boundary to open or close formatting (bold, italic, strike, code,
+# quote) with.
+_MARKERS = frozenset("*_~`>")
+_FENCE = "\u200b"
+
+
 def _literal(value: str) -> str:
     """`value` escaped as Slack's control characters, so mrkdwn shows it as written: no link,
     mention or formatting can come from it (the fallback `text`, sent with parse=none)."""
-    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out: list[str] = []
+    for char in value:
+        if char in _MARKERS:
+            out.append(_FENCE + {">": "&gt;"}.get(char, char) + _FENCE)
+        else:
+            out.append({"&": "&amp;", "<": "&lt;"}.get(char, char))
+    return "".join(out)
 
 
 def _plain(value: str, limit: int = LABEL_LIMIT) -> dict[str, Any]:
@@ -103,7 +117,9 @@ def _rendered(text: str, buttons: list[dict[str, Any]]) -> dict[str, Any]:
     if len(actions) >= BLOCKS_LIMIT:
         raise DeliveryFailed("slack: more answers than one message can hold", False)
     blocks = _sections(text, BLOCKS_LIMIT - len(actions)) + actions
-    return {"text": _literal(text)[:TEXT_LIMIT], "blocks": blocks}
+    # Escaping grows a character to at most six ("&gt;" fenced), so cutting before escaping keeps
+    # the fallback within TEXT_LIMIT without splitting an entity or a fence.
+    return {"text": _literal(text[: TEXT_LIMIT // 6]), "blocks": blocks}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
