@@ -573,6 +573,8 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("putBudget", "admin", 201),
     ("listBudgets", "viewer", 200),
     ("deleteBudget", "admin", 204),
+    ("listEvents", "notifier", 200),
+    ("streamEvents", "conductor", 200),
     ("listNotifyChannels", "viewer", 200),
     ("startAddressBinding", "operator", 201),
     ("listAddressBindings", "operator", 200),
@@ -1415,3 +1417,62 @@ def test_the_notify_operations_are_in_the_spec_and_the_permission_table() -> Non
         assert "x-sortyard-status" not in op
         table = permissions.OPERATIONS[op_id]
         assert (table.method, table.path, set(table.roles)) == (method, path, roles)
+
+
+EVENT_OPERATIONS = {
+    "listEvents": ("GET", "/events", "application/json"),
+    "streamEvents": ("GET", "/events/stream", "text/event-stream"),
+}
+
+
+def test_the_event_routes_are_served_as_the_spec_declares_them() -> None:
+    """CASE 6 (sy-notify-answer-api-v2): listEvents and streamEvents are no longer marked
+    design, their roles are permissions.py's (the spec's four plus notifier), and their 200 is
+    the declared content type; the live checks above hold every response to the spec's
+    statuses and schemas (test_every_operation_succeeds_as_the_spec_says,
+    test_roles_outside_the_matrix_are_forbidden,
+    test_in_role_calls_are_never_refused_by_the_matrix)."""
+    roles = {"admin", "operator", "viewer", "conductor", "notifier"}
+    for op_id, (method, suffix, media) in EVENT_OPERATIONS.items():
+        spec_method, path, op = SPEC_OPS[op_id]
+        assert (spec_method, path) == (method, "/v1/workspaces/{workspace_id}" + suffix)
+        assert "x-sortyard-status" not in op
+        assert set(op["x-sortyard-roles"]) == roles
+        assert {r for s in op["security"] for r in next(iter(s.values()))} == roles
+        assert list(op["responses"]["200"]["content"]) == [media]
+        table = permissions.OPERATIONS[op_id]
+        assert (table.method, table.path, set(table.roles)) == (method, path, roles)
+    # The operations permissions.py marks streaming (never a view's JSON binding) are exactly
+    # those the spec answers as an event stream.
+    streams = {
+        op_id
+        for op_id, (_, _, op) in SPEC_OPS.items()
+        if "text/event-stream" in op.get("responses", {}).get("200", {}).get("content", {})
+    }
+    assert streams == permissions.STREAMING
+
+
+@requires_postgres
+def test_the_event_stream_answers_as_declared(api: Api) -> None:
+    """CASE 6: an opened stream answers 200 text/event-stream with frames whose data is an
+    Event (event.schema.json), and its refusals are the declared problems."""
+    r = api.call("GET", f"/v1/workspaces/{WS}/events/stream?after_seq=0", "notifier")
+    assert r.status == 200
+    check_response("streamEvents", r)
+    frames = [f for f in r.body.split("\n\n") if f.startswith("id: ")]
+    assert frames, r.body
+    event = REGISTRY.get_or_retrieve("https://sortyard.ai/spec/event.schema.json").value
+    for frame in frames:
+        ident, data = frame.split("\n")
+        doc = json.loads(data.removeprefix("data: "))
+        assert ident == f"id: {doc['seq']}"
+        jsonschema.Draft202012Validator(
+            {"$ref": event.contents["$id"]}, registry=REGISTRY
+        ).validate(doc)
+    for query in ("after_seq=x", "after_seq=-1"):
+        bad = api.call("GET", f"/v1/workspaces/{WS}/events/stream?{query}", "admin")
+        assert bad.status == 400, query
+        check_response("streamEvents", bad)
+    listed = api.call("GET", f"/v1/workspaces/{WS}/events?limit=1", "viewer")
+    check_response("listEvents", listed)
+    assert listed.body["next_cursor"]

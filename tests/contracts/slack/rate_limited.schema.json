@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-04/schema#",
+  "title": "Slack Web API rate-limited response (HTTP 429)",
+  "description": "Written from https://docs.slack.dev/apis/web-api/rate-limits/#responding-to-rate-limiting-conditions: an HTTP 429 with a Retry-After header and the body {\"ok\": false, \"error\": \"ratelimited\"}.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "error"],
+  "properties": {
+    "ok": {"enum": [false]},
+    "error": {"enum": ["ratelimited"]}
+  }
+}

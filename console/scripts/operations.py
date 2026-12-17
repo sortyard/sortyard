@@ -2,7 +2,8 @@
 the API's executable registry (``sortyard.api.permissions.OPERATIONS``) a viewer may call. That
 registry is the one the server's saved-view validator holds each binding to
 (``sortyard.console.views``), so the console reads through no operation a stored view could not
-name. Admin- or operator-only GETs (the sign-in polls, which write sign-in state) are left out.
+name. Admin- or operator-only GETs (the sign-in polls, which write sign-in state) are left out,
+as are the streams (``permissions.STREAMING``), which a binding cannot read as JSON.
 ``--check`` exits 1 when the file differs; tests/test_console_view_operations.py runs the same
 comparison.
 """
@@ -22,7 +23,7 @@ def get_operations() -> dict[str, str]:
     return {
         name: op.path
         for name, op in sorted(permissions.OPERATIONS.items())
-        if op.method == "GET" and "viewer" in op.roles
+        if op.method == "GET" and "viewer" in op.roles and name not in permissions.STREAMING
     }
 
 

@@ -43,6 +43,7 @@
  "listEvalRuns": "/v1/workspaces/{workspace_id}/eval-runs",
  "listEvalVersions": "/v1/workspaces/{workspace_id}/evals/{eval_id}/versions",
  "listEvals": "/v1/workspaces/{workspace_id}/evals",
+ "listEvents": "/v1/workspaces/{workspace_id}/events",
  "listItemProjects": "/v1/workspaces/{workspace_id}/item-projects",
  "listItemRequests": "/v1/workspaces/{workspace_id}/items/{item_id}/requests",
  "listItemRuns": "/v1/workspaces/{workspace_id}/items/{item_id}/runs",
