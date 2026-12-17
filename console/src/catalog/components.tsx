@@ -85,7 +85,22 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
-  Timeline: strict({ entries: z.array(Entry) }),
+  // Literal entries, or bound: rows from a data-model list and the row fields each entry reads
+  // (the schema's if/then/else: entries alone, or rows and row together).
+  Timeline: strict({
+    entries: z.array(Entry).optional(),
+    rows: path.optional(),
+    row: z
+      .object({
+        title: KEY,
+        started_at: KEY,
+        ended_at: KEY,
+        fields: z.array(z.object({ label: z.string(), key: KEY }).strict()).optional(),
+      })
+      .strict()
+      .optional(),
+    empty: Text.optional(),
+  }).refine((t: Record<string, unknown>) => (t.entries !== undefined ? t.rows === undefined && t.row === undefined : t.rows !== undefined && t.row !== undefined)),
   Chart: strict({
     kind: z.enum(CHART_KINDS as [string, ...string[]]),
     data: path,
@@ -511,7 +526,8 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
         {status.label}
       </Badge>
       <TraceTitle className="font-semibold text-slate-900 dark:text-slate-100">
-        <InertText value={entry.title} />
+        {/* A bound row that does not hold its title field gives a null title: not recorded. */}
+        {entry.title === null || entry.title === undefined ? NOT_RECORDED : <InertText value={entry.title} />}
       </TraceTitle>
       {took !== null ? <TraceDescription className="text-slate-600 dark:text-slate-300">{took}</TraceDescription> : null}
     </TraceLine>
@@ -569,13 +585,46 @@ const ENTRY_BIND = z.object({
   body: Absent(Text),
 });
 
+// A bound Timeline's entry from one row: each named row field read as Table reads a column's key
+// (a "/" key the row does not hold is a nested field); a field the row does not hold, or holds as
+// anything but a scalar, is absent ('not recorded'). Done when the end is recorded, else running.
+function rowEntry(row: Row, names: Resolved): Resolved {
+  const read = (key: unknown): string | null => {
+    const v = typeof key === "string" ? literal(scalar(own(row, key))) : "";
+    return v === "" ? null : v;
+  };
+  const ended = read(names.ended_at);
+  return {
+    title: read(names.title),
+    status: ended === null ? "running" : "done",
+    started_at: read(names.started_at),
+    ended_at: ended,
+    fields: (Array.isArray(names.fields) ? names.fields : []).map(asObject).map((f) => ({ label: f.label, value: read(f.key) })),
+  };
+}
+
 export const Timeline = define(
   "Timeline",
   // Entries are checked against the schema in isValidComponent; binding never rejects.
-  { entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional() },
+  {
+    entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional(),
+    rows: z.union([z.array(z.unknown()), Text]).catch([]).optional(),
+    // The row field names, read as sent (the schema checks them in isValidComponent).
+    row: z.unknown().optional(),
+    empty: Text.optional(),
+  },
   (p) => {
-    const entries = Array.isArray(p.entries) ? p.entries.map(asObject) : [];
-    if (entries.length === 0) return <p className="text-sm text-slate-500 dark:text-slate-400">No entries</p>;
+    // A component that names its row fields is bound: one entry per row of `rows`, in row order.
+    const bound = typeof p.row === "object" && p.row !== null && !Array.isArray(p.row);
+    const entries = bound
+      ? (Array.isArray(p.rows) ? p.rows : [])
+          .filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r))
+          .map((r: Row) => rowEntry(r, p.row as Resolved))
+      : Array.isArray(p.entries)
+        ? p.entries.map(asObject)
+        : [];
+    if (entries.length === 0)
+      return <p className="text-sm text-slate-500 dark:text-slate-400">{literal(p.empty) !== "" ? <InertText value={p.empty} /> : "No entries"}</p>;
     return (
       <Trace>
         {entries.map((e, i) => (
