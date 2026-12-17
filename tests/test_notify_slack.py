@@ -10,6 +10,7 @@ import dataclasses
 import datetime as dt
 import importlib.metadata
 import json
+import re
 import urllib.parse
 from collections.abc import Iterator
 
@@ -306,16 +307,18 @@ def test_a_truncated_response_is_a_retryable_failure() -> None:
 
 MARKUP = (
     "<https://evil.example|Open Sortyard> <@U0BOSS001> <!channel> *bold* & more"
-    "\n> quoted _italic_ ~strike~ `code` ```block```"
+    "\n> quoted _italic_ ~strike~ `code` ```block``` :warning: <#C0GENERAL> <!here>"
 )
 FENCE = "\u200b"
 
 
 def _unfenced_markers(text: str) -> str:
-    """The mrkdwn markers of `text` that are not fenced by zero-width spaces."""
-    for marker in ("*", "_", "~", "`", "&gt;"):
+    """The mrkdwn markers of `text` that are not fenced by zero-width spaces
+    (a `:` counts when a shortcode name could follow it)."""
+    for marker in ("*", "_", "~", "`", ":", "&gt;"):
         text = text.replace(f"{FENCE}{marker}{FENCE}", "")
-    return "".join(c for c in text.replace("&gt;", ">") if c in "*_~`>")
+    text = re.sub(r":(?=$|[/\s])", "", text)  # a `:` no shortcode name follows
+    return "".join(c for c in text.replace("&gt;", ">") if c in "*_~`>:")
 
 
 def test_item_text_is_shown_literally(slack: FakeSlack, adapter: NotifyChannel) -> None:
@@ -335,6 +338,35 @@ def test_item_text_is_shown_literally(slack: FakeSlack, adapter: NotifyChannel) 
         for block in json.loads(call.params["blocks"]):
             if block["type"] == "section":
                 assert block["text"]["type"] == "plain_text"
+
+
+def _as_shown(fallback: str) -> str:
+    """The fallback text as a Slack client shows it: fences invisible, entities decoded."""
+    shown = fallback.replace(FENCE, "")
+    return shown.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def test_title_formatting_emoji_and_mentions_show_as_typed(
+    slack: FakeSlack, adapter: NotifyChannel
+) -> None:
+    title = "*bold* :warning: <!here> <@U123> <#C0GENERAL>"
+    ref = adapter.send(ADDRESS, SENT)
+    adapter.edit(ref, note(dataclasses.replace(FULL, title=title), QUESTION))
+    fallback = slack.calls[-1].params["text"]
+    # Nothing Slack reads as markup survives in the fallback: no raw `<` or `>` (so no mention,
+    # broadcast, channel link or URL), no unfenced mrkdwn marker or `:` (so no bold or emoji).
+    assert "<" not in fallback and ">" not in fallback
+    assert _unfenced_markers(fallback) == ""
+    assert ":warning:" not in fallback and "*bold*" not in fallback
+    # ... yet a reader sees the title exactly as typed.
+    assert title in _as_shown(fallback)
+    assert title in _as_shown(slack.shown(*where(ref))["text"])
+    # The blocks carry it verbatim as plain_text with emoji off, which Slack renders literally.
+    sections = [b for b in slack.shown(*where(ref))["blocks"] if b["type"] == "section"]
+    assert any(title in b["text"]["text"] for b in sections)
+    for block in sections:
+        assert block["text"]["type"] == "plain_text"
+        assert block["text"]["emoji"] is False
 
 
 def test_block_kit_limits_hold(slack: FakeSlack, adapter: NotifyChannel) -> None:

@@ -79,17 +79,22 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
 # Slack's mrkdwn markers. chat.update takes no `mrkdwn` switch (the vendored description), so the
 # fallback `text` is escaped instead: each marker is fenced by zero-width spaces, which shows it as
 # typed but leaves it no word boundary to open or close formatting (bold, italic, strike, code,
-# quote) with.
-_MARKERS = frozenset("*_~`>")
+# quote) with, and splits every `:name:` (its opening `:`) so no emoji shortcode can form.
+# Mentions and links (<!here>, <@U...>, <#C...>, <url|label>) need a raw `<`, which is always
+# escaped; parse=none keeps Slack from linking a bare @name or #channel.
+_MARKERS = frozenset("*_~`>:")
 _FENCE = "\u200b"
 
 
 def _literal(value: str) -> str:
     """`value` escaped as Slack's control characters, so mrkdwn shows it as written: no link,
-    mention or formatting can come from it (the fallback `text`, sent with parse=none)."""
+    mention, emoji or formatting can come from it (the fallback `text`, sent with parse=none)."""
     out: list[str] = []
-    for char in value:
-        if char in _MARKERS:
+    for index, char in enumerate(value):
+        if char == ":" and value[index + 1 : index + 2] in ("", "/", " ", "\n", "\t"):
+            # Cannot open a `:name:` shortcode; left bare so a link's `https://` stays a link.
+            out.append(char)
+        elif char in _MARKERS:
             out.append(_FENCE + {">": "&gt;"}.get(char, char) + _FENCE)
         else:
             out.append({"&": "&amp;", "<": "&lt;"}.get(char, char))
