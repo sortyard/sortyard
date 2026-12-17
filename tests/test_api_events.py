@@ -34,15 +34,18 @@ import pytest
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from sortyard.api import auth, events
+from sortyard.api import auth, events, permissions, store
+from sortyard.console import views
 from sortyard.kernel.ledger import Ledger
+from sortyard.secrets import slots
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, role_binding, running_api
 from tests.kernel_db import enter
 from tests.pg import requires_postgres
 
 pytestmark = requires_postgres
 
-SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SPEC = ROOT / "spec"
 EVENTS = f"/v1/workspaces/{WS}/events"
 STREAM = f"{EVENTS}/stream"
 
@@ -200,6 +203,19 @@ class Stream:
             got = self.frame(left)
             assert got is None or got[0] == "comment", f"unexpected {got}"
 
+    def ended(self, within: float) -> None:
+        """The stream ends within `within` seconds, sending no Event."""
+        deadline = time.monotonic() + within
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                break
+            if line is None:
+                return
+            assert not line.startswith(("id:", "data:")), f"sent {line!r}"
+        raise AssertionError("the stream did not end")
+
     def close(self) -> None:
         self.conn.close()
 
@@ -347,3 +363,204 @@ def test_who_may_read_the_ledger(api: Api, streams: list[Stream]) -> None:
         assert s.response.status == 403, role
         assert json.loads(s.response.read())["reason_code"] == reason
         s.close()
+
+
+# --- Review round 1: what the ledger may serve, and to whom, for how long ---------------------
+
+
+def append(api: Api, kind: str, oid: str, transition: str, facts: dict[str, Any]) -> int:
+    with api.db() as conn:
+        return int(store.append_event(conn, WS, ACTOR, kind, oid, transition, facts=facts)["seq"])
+
+
+ACTOR = {"kind": "system", "id": "item-workflow"}
+REVIEWER_TEXT = "the reviewer wrote this about the branch"
+CHECK_OUTPUT = "raw check output the job printed"
+
+
+def test_reviewer_text_and_check_output_are_served_as_the_timeline_serves_them(
+    api: Api, streams: list[Stream]
+) -> None:
+    """R7: an escalation's facts carry the stay's detail (findings, raw output); both routes
+    serve every Event as getItemTimeline does, so none of it is read through the ledger, nor
+    from a question's detail on any other Event."""
+    detail = {
+        "findings": [{"kind": "bug", "key": "k", "text": REVIEWER_TEXT}],
+        "output": CHECK_OUTPUT,
+        "reason": REVIEWER_TEXT,
+    }
+    before = ledger_of(api)[-1]["seq"]
+    connect = connect_of(api)
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT sequence, state, state_kind FROM sortyard.item WHERE id = %s", [ITEM]
+        ).fetchone()
+    assert row is not None
+    Ledger(connect).escalate(
+        {
+            "item": ITEM,
+            "tenant": WS,
+            "sequence": row[0],
+            "state": row[1],
+            "state_kind": row[2],
+            "entered_at": "2026-12-16T00:00:00+00:00",
+            "cause": "outcome",
+            "reason": None,
+        },
+        detail,
+        next(EPISODES),
+    )
+    append(api, "item", ITEM, "decide", {"question": {"detail": detail}})
+    stored = [e for e in ledger_of(api) if e["seq"] > before]
+    assert len(stored) == 2 and REVIEWER_TEXT in json.dumps(stored)
+    timeline = {
+        e["id"]: e
+        for e in api.call("GET", f"/v1/workspaces/{WS}/items/{ITEM}/timeline", "admin").body[
+            "items"
+        ]
+    }
+    for role in ("viewer", "notifier"):
+        listed = list_all(api, f"after_seq={before}", role)
+        s = Stream(api, f"after_seq={before}", role=role)
+        streams.append(s)
+        streamed = [d for _, d in s.events(2)]
+        for served in (listed, streamed):
+            text = json.dumps(served)
+            assert REVIEWER_TEXT not in text and CHECK_OUTPUT not in text, role
+            assert [timeline[e["id"]] for e in served] == served
+            assert served[0]["facts"]["findings"] == [{}]
+
+
+def personal(workspace: str, owner: str, name: str) -> str:
+    return f"byos/claude/{slots.personal_name(workspace, owner, name)}"
+
+
+def test_a_personal_credential_id_is_its_owners_alone(api: Api, streams: list[Stream]) -> None:
+    """A personal credential's id (in an add's object.id, a use's facts, or any text) is
+    withheld from every caller but its owner, on both routes."""
+    with api.db() as conn:
+        admin = auth.authenticate(conn, api.tokens["admin"])
+    assert admin is not None
+    theirs = personal(WS, "someone-else", "mine")
+    own = personal(WS, str(admin.actor["id"]), "mine")
+    before = ledger_of(api)[-1]["seq"]
+    for slot in (theirs, own):
+        append(api, "credential", slot, "add", {})
+        append(
+            api,
+            "credential",
+            slot,
+            "use",
+            {"credential_id": slot, "credential_scope": "personal", "note": f"pin {slot!r}"},
+        )
+    for role in ("viewer", "notifier", "conductor", "admin"):
+        listed = list_all(api, f"after_seq={before}", role)
+        s = Stream(api, f"after_seq={before}", role=role)
+        streams.append(s)
+        streamed = [d for _, d in s.events(4)]
+        for served in (listed, streamed):
+            assert len(served) == 4
+            text = json.dumps(served)
+            assert "p-" + theirs.split("/p-")[1].split("-")[0] not in text, role
+            assert served[0]["object"]["id"] == "a personal credential"
+            # A credential's id under its own key is masked for everyone, as in every read.
+            assert served[1]["facts"]["credential_id"] in ("***", "a personal credential")
+            assert served[1]["facts"]["note"] == "pin a personal credential"
+            if role == "admin":  # the owner sees their own
+                assert served[2]["object"]["id"] == own
+                assert served[3]["facts"]["note"] == f"pin {own!r}"
+            else:
+                assert own not in text, role
+
+
+def test_a_stream_ends_when_its_caller_may_no_longer_read(
+    api: Api, streams: list[Stream], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stream checks its caller again, as the request was checked, before it sends an Event
+    and while idle: a revoked token, an expired one, or a member confined to a project ends it."""
+    monkeypatch.setattr(events, "RECHECK_SECONDS", 0.2)
+    api.insert(
+        "operator",
+        {
+            "id": "op-late-viewer",
+            "workspace_id": WS,
+            "subject": "oidc|late-viewer",
+            "display_name": "late-viewer",
+            "state": "active",
+        },
+    )
+    rb = role_binding("rb-late-viewer", "operator", "op-late-viewer", "viewer")
+    api.insert("role_binding", rb)
+    with api.db() as conn:
+        tokens = {
+            name: auth.issue_operator_token(conn, rb["id"], on_behalf_of="test-operator").token
+            for name in ("revoked", "expired", "confined")
+        }
+    api.tokens.update(tokens)
+    ends = {
+        "revoked": "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+        "expired": "UPDATE sortyard.api_token SET expires_at = now() WHERE token_sha256 = %s",
+        "confined": "UPDATE sortyard.api_token SET project_id = 'proj-a' WHERE token_sha256 = %s",
+    }
+    for name, sql in ends.items():
+        s = Stream(api, role=name)
+        streams.append(s)
+        assert s.response.status == 200, name
+        with api.db() as conn:
+            conn.execute(sql, [auth.hash_token(tokens[name])])
+        escalate(api, ITEM)
+        s.ended(5.0)
+
+
+def test_a_lower_seq_committed_late_is_never_skipped(api: Api, streams: list[Stream]) -> None:
+    """A lower position that commits after a higher one is sent, in order, to a stream that
+    resumes below it and to one opened at the ledger's end above it; an aborted one is passed."""
+    late = psycopg.connect(api.conninfo)
+    try:
+        last = ledger_of(api)[-1]["seq"]
+        # A position held by an open transaction (11), then a higher one committed (12).
+        low = int(store.append_event(late, WS, ACTOR, "item", "item-2", "hold", facts={})["seq"])
+        high = append(api, "item", "item-2", "after", {})
+        assert low < high
+        resumed = Stream(api, **{"Last-Event-ID": str(last)})
+        fresh = Stream(api)
+        streams.extend([resumed, fresh])
+        resumed.no_event(1.5)
+        fresh.no_event(0.5)
+        late.commit()
+        assert [q for q, _ in resumed.events(2)] == [low, high]
+        assert [q for q, _ in fresh.events(1)] == [low]
+        # An aborted position is passed once nothing that could hold it is in progress.
+        store.append_event(late, WS, ACTOR, "item", "item-2", "aborted", facts={})
+        after = append(api, "item", "item-2", "after-abort", {})
+        late.rollback()
+        assert [q for q, _ in resumed.events(1)] == [after]
+        assert [q for q, _ in fresh.events(1)] == [after]
+    finally:
+        late.close()
+
+
+def test_last_event_id_is_any_digit_string(api: Api, streams: list[Stream]) -> None:
+    """The spec declares Last-Event-ID (and after_seq) as ASCII digits: `0012` is 12."""
+    stored = ledger_of(api)
+    start = stored[-2]["seq"]
+    s = Stream(api, **{"Last-Event-ID": str(start).zfill(8)})
+    streams.append(s)
+    assert [q for q, _ in s.events(1)] == [stored[-1]["seq"]]
+    r = api.call("GET", f"{EVENTS}?after_seq={str(start).zfill(8)}", "admin")
+    assert [e["seq"] for e in r.body["items"]] == [stored[-1]["seq"]]
+    for bad in ("+12", "1 2", "1e3", "-1", "0x1"):
+        b = Stream(api, **{"Last-Event-ID": bad})
+        assert b.response.status == 400, bad
+        b.close()
+
+
+def test_a_stream_is_never_a_views_json_binding() -> None:
+    """A saved view reads each binding whole as JSON: streamEvents is neither in the console's
+    allowlist nor accepted by the server's validator; listEvents is both."""
+    allowed = json.loads((ROOT / "console/src/views/get-operations.json").read_text())
+    assert "streamEvents" not in allowed and "listEvents" in allowed
+    for name in permissions.STREAMING:
+        binding = {"path": "/d", "operation": name, "params": {}}
+        assert views._binding_errors(0, binding, set()), name
+    assert views._binding_errors(0, {"path": "/d", "operation": "listEvents"}, set()) == []

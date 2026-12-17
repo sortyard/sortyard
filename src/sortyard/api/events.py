@@ -15,39 +15,46 @@ service then follows the ledger with `Follower`, one short autocommit read at a 
 transaction is held open between reads), and writes one frame per Event, `id:` its seq and
 `data:` the Event JSON, with a keep-alive comment line when idle.
 
+Every Event is served as an item read serves its timeline (`handlers._served`, audit S1): what
+a check printed or a reviewer wrote (an escalation's copy of the stay's detail, a question's
+detail) is withheld, never read through the ledger (R7), and credential-shaped text is masked.
+A personal credential's id (SY-DEC-028 (3)) is its owner's alone: every one in an Event (a
+credential's add, remove or use, wherever it stands) is withheld unless the caller owns it.
+
 Ledger positions come from an identity column: they are not gapless (an aborted or
 conflicting append consumes one) and a lower seq can commit after a higher one. The follower
-therefore never steps past a position it has not seen until that position is settled: no
-transaction that was in progress when the gap was first seen is still in progress (it either
-committed, so the Event is now read, or it never will). A client that resumes from the last id
-it received thus misses nothing and is sent nothing twice. A gap still open after
-`GAP_LIMIT_SECONDS` (a transaction left open that long) is stepped past, so a stuck session
-cannot stall every stream.
+therefore never steps past a position it has not seen until the position is accounted for:
+when the gap was first seen, every transaction then in progress (each virtual transaction in
+`pg_locks`, read after the snapshot that showed the gap) is noted, and the gap is stepped past
+only on a read whose snapshot is taken after all of them have ended, so the Event, if it ever
+commits, is in that read. A client that resumes from the last id it received thus misses
+nothing and is sent nothing twice. A stream opened at the ledger's end notes the same, with the
+snapshot it opened at: an Event below that end that commits afterwards is sent first, once
+every transaction that could hold one has ended.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
-import time
+import hashlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from sortyard.api import store
-from sortyard.api.handlers import Reply, Request, handles, workspace_wide
+from sortyard.api.handlers import Reply, Request, _served, handles, workspace_wide
 from sortyard.api.store import Conn, Doc
+from sortyard.secrets import slots
 
 EVENT_STREAM = "text/event-stream"
 #: Seconds between two keep-alive comments on an idle stream.
 KEEPALIVE_SECONDS = 15.0
 #: Seconds between two reads of the ledger while a stream follows it.
 POLL_SECONDS = 0.25
-#: A gap in the ledger's positions is never stepped past sooner than this after it was seen:
-#: a transaction may hold its position for a moment before it has a transaction id.
-GAP_SETTLE_SECONDS = 1.0
-#: A gap is stepped past after this long whatever is still in progress.
-GAP_LIMIT_SECONDS = 300.0
+#: Seconds between two checks that the stream's caller may still read the ledger.
+RECHECK_SECONDS = 1.0
 #: Rows read per look at the ledger.
 BATCH = 500
 
@@ -60,14 +67,15 @@ _FILTERS = {
 }
 
 
+#: A ledger position as the spec declares one (`after_seq`, `Last-Event-ID`): ASCII digits,
+#: leading zeros allowed (`0012` is 12).
+DIGITS = re.compile(r"[0-9]+")
+
+
 def _position(raw: str, name: str) -> int:
-    try:
-        value = int(raw)
-    except ValueError:
-        raise store.bad_request(f"{name} must be a non-negative integer, not {raw!r}") from None
-    if value < 0 or str(value) != raw.strip():
-        raise store.bad_request(f"{name} must be a non-negative integer, not {raw!r}")
-    return value
+    if DIGITS.fullmatch(raw) is None:
+        raise store.bad_request(f"{name} must be ASCII digits, not {raw!r}")
+    return int(raw)
 
 
 def _filters(req: Request) -> tuple[str, list[Any]]:
@@ -78,6 +86,35 @@ def _filters(req: Request) -> tuple[str, list[Any]]:
             clauses.append(clause)
             args.append(value)
     return " AND ".join(clauses) or "TRUE", args
+
+
+#: A personal credential's id in a text, as `slots.withhold_personal` finds one.
+_PERSONAL = slots._PERSONAL_IN_TEXT
+
+
+def _withheld(value: Any, own: str | None) -> Any:
+    """`value` with every personal credential's id in it withheld (`slots.withhold_personal`),
+    at any depth, but the caller's own (`own`: the owner hash its personal names carry)."""
+    if isinstance(value, dict):
+        return {key: _withheld(inner, own) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [_withheld(inner, own) for inner in value]
+    if isinstance(value, str):
+        return _PERSONAL.sub(
+            lambda m: m.group(0) if own and f"p-{own}-" in m.group(0) else "a personal credential",
+            value,
+        )
+    return value
+
+
+def shown_as(workspace_id: str, actor: Doc) -> Callable[[Doc], Doc]:
+    """How an Event is served to `actor`: as the item's timeline serves it (`_served`: what a
+    check printed or a reviewer wrote withheld, R7), and with every personal credential's id
+    withheld but the actor's own."""
+    own = None
+    if actor.get("kind") == "operator" and actor.get("id"):
+        own = hashlib.sha256(f"{workspace_id}\0{actor['id']}".encode()).hexdigest()[:8]
+    return lambda doc: _withheld(_served(dict(doc)), own)
 
 
 def _cursor(seq: int) -> str:
@@ -117,11 +154,49 @@ def list_events(req: Request) -> Reply:
         " ORDER BY e.seq LIMIT %s",
         [req.workspace_id, after, *args, limit + 1],
     ).fetchall()
-    items = [dict(doc) for _, doc in rows[:limit]]
+    shown = shown_as(req.workspace_id, req.actor)
+    items = [shown(doc) for _, doc in rows[:limit]]
     more = len(rows) > limit
     return Reply(
         200, {"items": items, "next_cursor": _cursor(rows[limit - 1][0]) if more else None}
     )
+
+
+#: The transactions in progress anywhere in the cluster, by virtual transaction id: every one
+#: holds the lock on its own (`pg_locks` shows them whoever's they are).
+_RUNNING = (
+    "SELECT COALESCE(array_agg(virtualxid), '{}') FROM pg_locks"
+    " WHERE locktype = 'virtualxid' AND granted"
+)
+
+
+def running(conn: Conn) -> frozenset[str]:
+    """The virtual transaction ids in progress now."""
+    found = conn.execute(_RUNNING).fetchone()
+    return frozenset(found[0] if found else ())
+
+
+@dataclass(frozen=True)
+class Late:
+    """What a stream opened at the ledger's end knows of the snapshot it opened at: the end
+    (`upto`), the snapshot's oldest transaction still in progress (`xmin`, as the 32-bit id
+    rows carry), and the positions at or below the end it showed of transactions no older than
+    that (`seen`). An Event at or below the end written by such a transaction and not among them
+    committed after the stream opened, by one of the `waiting` transactions (in progress just
+    after the snapshot), and is sent once they have all ended."""
+
+    upto: int
+    xmin: int
+    seen: frozenset[int]
+    waiting: frozenset[str]
+
+
+#: A row's 32-bit `xmin` is no older than %s (a 32-bit xid), modulo wraparound; a frozen row's
+#: (below 3) never is.
+_NO_OLDER = (
+    "(e.xmin::text::bigint >= 3"
+    " AND (e.xmin::text::bigint - {xmin} + 4294967296) % 4294967296 < 2147483648)"
+)
 
 
 @dataclass
@@ -134,6 +209,13 @@ class EventStream:
     #: The SQL condition and its arguments the filters keep.
     where: str
     args: list[Any]
+    #: How an Event is served to the caller (`shown_as`).
+    shown: Callable[[Doc], Doc] = lambda doc: dict(doc)
+    #: For a stream opened at the ledger's end: the Events below it still to come.
+    late: Late | None = None
+    #: Whether the caller may still read the ledger (set by sortyard.api.routing: the token
+    #: and its role, workspace and scope are checked again as the request's were).
+    authorized: Callable[[Conn], bool] | None = None
 
 
 @handles("streamEvents")
@@ -141,15 +223,29 @@ def stream_events(req: Request) -> Reply:
     """Checks the request and fixes the stream's start; the service writes the stream."""
     workspace_wide(req.principal, "the Event Ledger")
     last_id = next((v for k, v in req.headers.items() if k.lower() == "last-event-id"), None)
+    late = None
     if last_id is not None and last_id.strip():
         after = _position(last_id.strip(), "Last-Event-ID")
     elif "after_seq" in req.query:
         after = _position(req.query["after_seq"], "after_seq")
     else:
-        row = req.conn.execute("SELECT COALESCE(max(seq), 0) FROM sortyard.event").fetchone()
-        after = int(row[0]) if row else 0
+        # The end and the snapshot it is read in, in one statement; what is in progress is read
+        # after it, so every transaction that could still commit an Event below it is noted.
+        xmin = "(pg_snapshot_xmin(s)::text::bigint %% 4294967296)"
+        row = req.conn.execute(
+            "SELECT (SELECT COALESCE(max(seq), 0) FROM sortyard.event), "
+            + xmin
+            + ", ARRAY(SELECT e.seq FROM sortyard.event AS e WHERE e.workspace_id = %s AND "
+            + _NO_OLDER.replace("%", "%%").format(xmin=xmin)
+            + ") FROM pg_current_snapshot() AS s",
+            [req.workspace_id],
+        ).fetchone()
+        assert row is not None
+        after = int(row[0])
+        late = Late(after, int(row[1]), frozenset(row[2]), running(req.conn))
     where, args = _filters(req)
-    return Reply(200, EventStream(req.workspace_id, after, where, args))
+    shown = shown_as(req.workspace_id, req.actor)
+    return Reply(200, EventStream(req.workspace_id, after, where, args, shown, late))
 
 
 @dataclass
@@ -157,15 +253,39 @@ class Follower:
     """Follows the ledger from a position, one read at a time (see the module's docstring)."""
 
     stream: EventStream
-    clock: Callable[[], float] = time.monotonic
-    #: Gaps not yet stepped past: their first position, when first seen and the transactions
-    #: then in progress.
-    gaps: dict[int, tuple[float, frozenset[str]]] = field(default_factory=dict)
+    #: The gap the stream waits at: its first position and the transactions in progress just
+    #: after the snapshot that first showed it.
+    gap: tuple[int, frozenset[str]] | None = None
+    late: Late | None = field(default=None)
+
+    def __post_init__(self) -> None:
+        self.late = self.stream.late
+
+    def _row(self, seq: Any, doc: Any) -> tuple[int, Doc]:
+        return int(seq), self.stream.shown(doc)
 
     def read(self, conn: Conn) -> tuple[list[tuple[int, Doc]], bool]:
         """The next Events of the stream, in `seq` order, and whether more may be read now.
         `conn` is in autocommit: every statement is its own transaction."""
         s = self.stream
+        # In progress before this read's snapshot: a noted transaction absent here has ended,
+        # so what it committed is in the read.
+        before = running(conn)
+        out: list[tuple[int, Doc]] = []
+        if self.late is not None:
+            if self.late.waiting & before:
+                return [], False
+            # Below the end the stream opened at, what its snapshot did not see: sent first, in
+            # seq order, before anything above the end.
+            late, self.late = self.late, None
+            rows = conn.execute(
+                "SELECT e.seq, e.doc FROM sortyard.event AS e"
+                f" WHERE e.workspace_id = %s AND {s.where} AND e.seq <= %s AND "
+                + _NO_OLDER.replace("%", "%%").format(xmin="%s")
+                + " ORDER BY e.seq",
+                [s.workspace_id, *s.args, late.upto, late.xmin],
+            ).fetchall()
+            out.extend(self._row(seq, doc) for seq, doc in rows if seq not in late.seen)
         rows = conn.execute(
             "SELECT e.seq, CASE WHEN e.workspace_id = %s AND "
             f"{s.where} THEN e.doc END FROM sortyard.event AS e"
@@ -173,25 +293,21 @@ class Follower:
             [s.workspace_id, *s.args, s.after, BATCH],
         ).fetchall()
         if not rows:
-            self.gaps.clear()
-            return [], False
-        # Taken after the rows were read: every transaction that could still hold a position
-        # the read did not see is in this set.
-        found = conn.execute(
-            "SELECT ARRAY(SELECT x::text FROM pg_snapshot_xip(pg_current_snapshot()) AS x)"
-        ).fetchone()
-        running = frozenset(found[0] if found else ())
-        now = self.clock()
-        out: list[tuple[int, Doc]] = []
+            self.gap = None
+            return out, False
         for seq, doc in rows:
             start = s.after + 1
             if seq > start:
-                seen, then = self.gaps.setdefault(start, (now, running))
-                settled = now - seen >= GAP_SETTLE_SECONDS and not (then & running)
-                if not settled and now - seen < GAP_LIMIT_SECONDS:
+                if self.gap is None or self.gap[0] != start:
+                    # First seen: what is in progress now (after this read's snapshot) holds
+                    # every position below `seq` the snapshot did not show.
+                    self.gap = (start, running(conn))
                     return out, False
-                del self.gaps[start]
+                if self.gap[1] & before:
+                    return out, False
+                # Every transaction that could hold it ended before this read: never coming.
+                self.gap = None
             if doc is not None:
-                out.append((int(seq), dict(doc)))
+                out.append(self._row(seq, doc))
             s.after = int(seq)
         return out, len(rows) == BATCH

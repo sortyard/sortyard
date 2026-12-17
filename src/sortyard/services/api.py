@@ -503,7 +503,9 @@ class Handler(BaseHTTPRequestHandler):
         """streamEvents (sortyard.api.events): one SSE frame per Event, `id:` its seq and
         `data:` the Event JSON, following the ledger as Events commit, with a keep-alive comment
         when idle. Each read is its own autocommit statement on the stream's one connection;
-        the stream ends when the client goes, the database fails or the service closes."""
+        the stream ends when the client goes, the database fails, the service closes or its
+        caller may no longer read the ledger (checked before Events are sent and at least
+        every `events.RECHECK_SECONDS`)."""
         self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", events.EVENT_STREAM)
@@ -519,9 +521,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn.autocommit = True
             self.wfile.flush()
-            quiet_since = time.monotonic()
+            quiet_since = checked = time.monotonic()
             while not closing.is_set():
                 found, more = follower.read(conn)
+                if found or time.monotonic() - checked >= events.RECHECK_SECONDS:
+                    # Before any Event is sent, and at least every RECHECK_SECONDS: the token
+                    # expired or was revoked, or the member was confined to a project or lost
+                    # the role, and the stream ends, sending nothing more.
+                    if stream.authorized is not None and not stream.authorized(conn):
+                        return
+                    checked = time.monotonic()
                 if found:
                     frames = "".join(
                         f"id: {seq}\ndata: {json.dumps(doc, separators=(',', ':'))}\n\n"

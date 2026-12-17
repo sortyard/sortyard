@@ -61,6 +61,5 @@
  "listSubscriptions": "/v1/workspaces/{workspace_id}/subscriptions",
  "listTaskDecisionLog": "/v1/workspaces/{workspace_id}/tasks/{task_id}/decision-log",
  "listTasks": "/v1/workspaces/{workspace_id}/tasks",
- "listViews": "/v1/workspaces/{workspace_id}/views",
- "streamEvents": "/v1/workspaces/{workspace_id}/events/stream"
+ "listViews": "/v1/workspaces/{workspace_id}/views"
 }

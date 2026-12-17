@@ -158,6 +158,49 @@ def dispatch(
         return problem(ApiError(500, "Internal Server Error", type(exc).__name__, "database"))
 
 
+def _caller(
+    conn: Conn,
+    op: permissions.Operation,
+    workspace_id: str | None,
+    token: str,
+    headers: Mapping[str, str],
+    console: str | None,
+) -> auth.Principal:
+    """The principal a request is made as, refused (ApiError) as the §7 matrix refuses it: an
+    unknown or expired token, a session cookie not the one the console checked, an acting
+    identity not the caller's, a role the operation does not permit, another workspace's."""
+    principal = auth.authenticate(conn, token)
+    if principal is None:
+        raise ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
+    if console is not None:
+        # By the cookie: a write must name the session's own principal, and no request may
+        # name another one (the tab checked one person's session; the cookie now holds
+        # another's). `1` is the console before it knows whose session it holds: reads only.
+        named = console == principal.actor.get("id")
+        if not named and (op.method != "GET" or console != "1"):
+            raise ApiError(
+                401,
+                "Unauthorized",
+                "the session cookie is not the session this console checked",
+                "session_changed",
+            )
+    identity_id = header(headers, auth.ACTING_IDENTITY_HEADER)
+    if identity_id:
+        principal = auth.act_as(conn, principal, identity_id)
+    if principal.role not in op.roles:
+        raise ApiError(
+            403,
+            "Forbidden",
+            f"role {principal.role!r} may not {op.operation_id} "
+            f"(permitted: {', '.join(sorted(op.roles))})",
+            "role",
+        )
+    # Operations outside /v1/workspaces/{workspace_id} (getSession) take it from the token.
+    if principal.workspace_id != (workspace_id or principal.workspace_id):
+        raise ApiError(403, "Forbidden", "the token belongs to another workspace", "workspace")
+    return principal
+
+
 def _authorized(
     conn: Conn,
     op: permissions.Operation,
@@ -174,45 +217,11 @@ def _authorized(
     connect: Callable[[], Conn] | None = None,
     step_up_provider: Any = None,
 ) -> Answer:
-    principal = auth.authenticate(conn, token)
-    if principal is None:
-        return problem(ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated"))
-    if console is not None:
-        # By the cookie: a write must name the session's own principal, and no request may
-        # name another one (the tab checked one person's session; the cookie now holds
-        # another's). `1` is the console before it knows whose session it holds: reads only.
-        named = console == principal.actor.get("id")
-        if not named and (op.method != "GET" or console != "1"):
-            return problem(
-                ApiError(
-                    401,
-                    "Unauthorized",
-                    "the session cookie is not the session this console checked",
-                    "session_changed",
-                )
-            )
-    identity_id = header(headers, auth.ACTING_IDENTITY_HEADER)
-    if identity_id:
-        try:
-            principal = auth.act_as(conn, principal, identity_id)
-        except ApiError as error:
-            return problem(error)
-    if principal.role not in op.roles:
-        return problem(
-            ApiError(
-                403,
-                "Forbidden",
-                f"role {principal.role!r} may not {op.operation_id} "
-                f"(permitted: {', '.join(sorted(op.roles))})",
-                "role",
-            )
-        )
-    # Operations outside /v1/workspaces/{workspace_id} (getSession) take it from the token.
+    try:
+        principal = _caller(conn, op, params.get("workspace_id"), token, headers, console)
+    except ApiError as error:
+        return problem(error)
     workspace_id = params.pop("workspace_id", principal.workspace_id)
-    if principal.workspace_id != workspace_id:
-        return problem(
-            ApiError(403, "Forbidden", "the token belongs to another workspace", "workspace")
-        )
     try:
         body = parse_body(raw_body, headers.get("Content-Type") or headers.get("content-type"))
         request = handlers.Request(
@@ -253,7 +262,21 @@ def _authorized(
     except ApiError as error:
         return problem(error)
     if isinstance(reply.body, events.EventStream):
-        # Written by the service once this request's transaction has ended (streamEvents).
+        # Written by the service once this request's transaction has ended (streamEvents). It
+        # goes on only while its caller may still read: the token (or session) is checked
+        # again as this request's was, with its role, workspace and project scope, and its
+        # actor is the one the stream opened for.
+        actor = principal.actor
+
+        def authorized(again: Conn) -> bool:
+            try:
+                now = _caller(again, op, workspace_id, token, headers, console)
+                handlers.workspace_wide(now, "the Event Ledger")
+            except ApiError:
+                return False
+            return now.actor == actor
+
+        reply.body.authorized = authorized
         return Answer(reply.status, reply.body, events.EVENT_STREAM)
     return Answer(reply.status, reply.body, JSON)
 

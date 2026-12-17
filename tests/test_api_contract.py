@@ -1442,6 +1442,14 @@ def test_the_event_routes_are_served_as_the_spec_declares_them() -> None:
         assert list(op["responses"]["200"]["content"]) == [media]
         table = permissions.OPERATIONS[op_id]
         assert (table.method, table.path, set(table.roles)) == (method, path, roles)
+    # The operations permissions.py marks streaming (never a view's JSON binding) are exactly
+    # those the spec answers as an event stream.
+    streams = {
+        op_id
+        for op_id, (_, _, op) in SPEC_OPS.items()
+        if "text/event-stream" in op.get("responses", {}).get("200", {}).get("content", {})
+    }
+    assert streams == permissions.STREAMING
 
 
 @requires_postgres

@@ -53,6 +53,12 @@ def _op(
     )
 
 
+#: The operations that answer a stream (text/event-stream), not one JSON document: never a
+#: saved view's binding, which the console reads whole as JSON (sortyard.console.views and
+#: console/scripts/operations.py take only JSON reads).
+STREAMING = frozenset({"streamEvents"})
+
+
 _OPERATIONS = [
     # The token's own workspace, role and scope: outside the workspace path, because the
     # token names its workspace.
