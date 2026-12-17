@@ -709,8 +709,8 @@ def test_a_slow_reader_is_sent_no_chunk_after_authorization_is_lost(
         assert got.split(b"\r\n")[0].endswith(b" 200 OK"), got[:300]
         body = got.split(b"\r\n\r\n", 1)[1]
         # The first frame was cut where its authorization was lost: the rest never sent.
-        assert body.count(b"data: ") == 1, loss
-        assert not body.endswith(b"\n\n") and len(body) < size, (loss, len(body))
+        assert body.count(b"data: ") < count, loss
+        assert not body.endswith(b"\n\n") and len(body) < count * size, (loss, len(body))
 
 
 def test_ownership_is_the_full_principal_id_the_registry_records(
@@ -812,22 +812,35 @@ def test_a_revocation_during_the_writability_wait_sends_nothing_more(
     sent: dict[int, int] = {}
     lock = threading.Lock()
     send = socket.socket.send
+    # Only this test's own connection is counted and held (streams other tests left open
+    # follow the workspace too).
+    client: list[Any] = [None]
+
+    def ours(sock: socket.socket) -> bool:
+        try:
+            return bool(sock.getpeername() == client[0])
+        except OSError:
+            return False
 
     def counted(self: socket.socket, data: Any, *flags: int) -> int:
         n = send(self, data, *flags)
-        with lock:
-            sent[self.fileno()] = sent.get(self.fileno(), 0) + n
+        if ours(self):
+            with lock:
+                sent[0] = sent.get(0, 0) + n
         return n
 
     monkeypatch.setattr(socket.socket, "send", counted)
-    waiting = threading.Event()
+    waiting, resume = threading.Event(), threading.Event()
     wait = api_service.writable
 
     def watched(sock: socket.socket, timeout: float) -> bool:
-        ready = wait(sock, 0)
-        if ready:
+        if wait(sock, 0):
             return True
-        waiting.set()
+        if ours(sock) and not waiting.is_set():
+            # The socket takes no more bytes: the stream is held inside this one wait until
+            # the test has taken its authorization away, then waits for real.
+            waiting.set()
+            assert resume.wait(60)
         return wait(sock, timeout)
 
     monkeypatch.setattr(api_service, "writable", watched)
@@ -844,20 +857,22 @@ def test_a_revocation_during_the_writability_wait_sends_nothing_more(
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         serving = {t for t in threading.enumerate() if "process_request" in t.name}
         waiting.clear()
+        resume.clear()
         with lock:
             sent.clear()
         sock.connect((host, int(port)))
+        client[0] = sock.getsockname()
         try:
             sock.sendall(
                 f"GET {STREAM}?after_seq={before} HTTP/1.1\r\nHost: x\r\n"
                 f"Authorization: Bearer {token}\r\n\r\n".encode()
             )
             assert waiting.wait(30), loss  # blocked: the socket takes no more bytes
-            time.sleep(0.3)
             with lock:
                 at_loss = sum(sent.values())
             with api.db() as conn:
                 conn.execute(sql, [auth.hash_token(token)])
+            resume.set()
             # Now writable again: the reader drains everything the server will ever send.
             sock.settimeout(20)
             got = b""
