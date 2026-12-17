@@ -1243,6 +1243,22 @@ def issue_service_account_token(req: Request) -> Reply:
     return Reply(201, issued.body())
 
 
+@handles("issueOperatorToken")
+def issue_operator_token(req: Request) -> Reply:
+    """A break-glass operator token for an operator-role binding, under the CLI's rules
+    (`auth.issue_operator_token_by_api`); its value is in this response only."""
+    body = auth.issue_operator_token_by_api(
+        req.conn,
+        req.workspace_id,
+        req.params["role_binding_id"],
+        object_body(req),
+        req.actor,
+        req.token_ttl_seconds,
+        issuer_project_id=req.principal.project_id,
+    )
+    return Reply(201, body)
+
+
 # --- the kernel's tracker view (HARNESS-V3 §3.2) --------------------------------------------
 #
 # The item workflow owns item state and sortyard.kernel.ledger records it. These operations
@@ -2249,10 +2265,18 @@ def _when(value: datetime | None) -> str | None:
 
 @handles("listItemRuns")
 def list_item_runs(req: Request) -> Reply:
-    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail."""
+    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail, and a
+    reviewing stay's verdict as getItemFindings reads it (the worker reports it as the stay's
+    outcome, not in its detail): one reading, so the two reads never disagree on a review."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    # The rounds are read from what getItemFindings reads of each stay (audit S1), never more.
+    verdicts = {
+        r["sequence"]: r["verdict"]
+        for r in finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
+        if "verdict" in r
+    }
     runs = [
         {
             **row,
@@ -2260,6 +2284,7 @@ def list_item_runs(req: Request) -> Reply:
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
             "detail": redacted(_own_runs(row["detail"] or {}, req.actor)),
+            "verdict": verdicts.get(row["sequence"]),
         }
         for row in rows
     ]

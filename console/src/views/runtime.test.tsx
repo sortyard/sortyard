@@ -14,6 +14,8 @@ import REQUESTS from "../../../src/sortyard/console/views/requests.json";
 import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import OVERVIEW from "../../../src/sortyard/console/views/overview.json";
+import ITEM from "../../../src/sortyard/console/views/item.json";
+import ITEM_FIXTURE from "./item-view.fixture.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -1740,5 +1742,130 @@ describe("the built-in requests view", () => {
 
   test("its spec keeps the console's rules", () => {
     expect(viewErrors(REQUESTS.spec)).toEqual([]);
+  });
+});
+
+// The built-in item view (src/sortyard/console/views/item.json, sy-console-view-chain-v2), as the
+// API serves it: opened at /items/<id>, where Board cards link, its getItem, listItemRuns,
+// getItemFindings and listEvalRuns bindings show the item's chain. The fake API answers with
+// item-view.fixture.json: replies in the shape the served reads give (the stays and rounds of an
+// item run through the real workflow and API), each checked to be a valid 200 of its read in
+// spec/openapi.json by tests/test_console_item_view_fixture.py. A check's pull request and checks
+// are on the stay it led to (`detail.pull`, as the GitHub adapter records it); a review's verdict
+// is the stay's served `verdict`.
+describe("the built-in item view", () => {
+  const ITEM_VIEW = { ...ITEM, builtin: true };
+  const SERVED = ITEM_FIXTURE as unknown as {
+    getItem: Record<string, unknown>;
+    listItemRuns: { items: Array<Record<string, unknown>> };
+    getItemFindings: Record<string, unknown>;
+    listEvalRuns: { items: unknown[]; next_cursor: null };
+  };
+  const STAYS = SERVED.listItemRuns.items;
+
+  function mockItem(o: { stays?: unknown[]; findings?: unknown; evals?: unknown[] } = {}) {
+    return mockApi(ITEM_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/item") return Response.json(ITEM_VIEW);
+      if (u === "/v1/workspaces/ws-1/items/SY-7") return Response.json(SERVED.getItem);
+      if (u === "/v1/workspaces/ws-1/items/SY-7/runs") return Response.json({ items: o.stays ?? STAYS });
+      if (u === "/v1/workspaces/ws-1/items/SY-7/findings") return Response.json(o.findings ?? SERVED.getItemFindings);
+      if (u === "/v1/workspaces/ws-1/eval-runs?subject_ref=SY-7") return Response.json({ items: o.evals ?? SERVED.listEvalRuns.items, next_cursor: null });
+      return undefined;
+    });
+  }
+  // The chain: the Timeline the view renders.
+  const chainOf = () => document.querySelector("sortyard-console-timeline") as HTMLElement;
+  const shown = (v: unknown) => (v === null || v === undefined ? "not recorded" : String(v));
+
+  test("CASE 1: /items/<id> shows the item's header and one Timeline entry per stay, the current one running", async () => {
+    mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Ship the chain view" })).toBeTruthy();
+    await waitFor(() => expect(within(chainOf()).getAllByText("Stay", { selector: "dt" })).toHaveLength(STAYS.length));
+    const stat = (label: string) => screen.getAllByText(label, { selector: "span" })[0].parentElement?.textContent;
+    expect(stat("Item")).toBe("ItemSY-7");
+    expect(stat("Project")).toBe("Projectp1");
+    expect(stat("State")).toBe("Statefixing");
+    expect(stat("Owner")).toBe("Ownerexecutor");
+    expect(stat("Reason")).toBe("Reasonfix-in-progress");
+    expect(stat("Blocked by")).toBe("Blocked bySY-3, SY-4");
+    expect(stat("Blocks")).toBe("BlocksSY-9");
+    // One entry per stay, in sequence order: its state, entered and left, owner, cause, dispatch and attempt.
+    const chain = chainOf();
+    const field = (label: string) => within(chain).getAllByText(label, { selector: "dt" }).map((dt) => dt.nextElementSibling?.textContent);
+    expect(field("Stay")).toEqual(STAYS.map((s) => String(s.sequence)));
+    expect(field("Owner")).toEqual(STAYS.map((s) => shown(s.owner)));
+    expect(field("Cause")).toEqual(STAYS.map((s) => shown(s.cause)));
+    expect(field("Dispatch")).toEqual(STAYS.map((s) => shown(s.dispatch)));
+    expect(field("Attempt")).toEqual(STAYS.map((s) => shown(s.attempt)));
+    const text = chain.textContent ?? "";
+    let from = 0;
+    for (const s of STAYS) {
+      // Each stay's state, then when it was entered and when it left, in that order.
+      for (const part of [String(s.state), `started: ${s.entered_at}`, `ended: ${shown(s.left_at)}`]) {
+        const at = text.indexOf(part, from);
+        expect(at, `${part} of stay ${s.sequence}`).toBeGreaterThanOrEqual(0);
+        from = at + part.length;
+      }
+    }
+    // Done where the stay has left, running where it has not (the current stay).
+    expect(within(chain).getAllByText(/^(done|running)$/).map((b) => b.textContent)).toEqual(
+      STAYS.map((s) => (s.left_at === null ? "running" : "done")),
+    );
+    expect(STAYS.at(-1)?.left_at).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: a stay's pull request is a link with its checks and verdict; a stay without them shows not recorded", async () => {
+    mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    const chain = await waitFor(() => {
+      const c = chainOf();
+      expect(within(c).getAllByText("Pull request", { selector: "dt" })).toHaveLength(STAYS.length);
+      return c;
+    });
+    const values = (label: string) => within(chain).getAllByText(label, { selector: "dt" }).map((dt) => dt.nextElementSibling as HTMLElement);
+    // The review of the checked head (stay 5) holds what the check recorded: the pull request and checks.
+    const at = STAYS.findIndex((s) => (s.detail as Record<string, unknown>).pull !== undefined);
+    expect(STAYS[at].state).toBe("reviewing");
+    const pulls = values("Pull request");
+    expect(pulls.map((d) => d.textContent)).toEqual(STAYS.map((_, i) => (i === at ? "#12" : "not recorded")));
+    expect(pulls[at].querySelector("a")?.getAttribute("href")).toBe("https://github.com/sortyard/sortyard/pull/12");
+    expect(pulls.filter((d) => d.querySelector("a") !== null)).toHaveLength(1);
+    expect(values("Checks").map((d) => d.textContent)).toEqual(STAYS.map((_, i) => (i === at ? "test, lint" : "not recorded")));
+    // Its verdict is the one served for that review (the worker's outcome, as getItemFindings reads it).
+    expect(values("Verdict").map((d) => d.textContent)).toEqual(STAYS.map((_, i) => (i === at ? "findings" : "not recorded")));
+  });
+
+  test("CASE 3: the review rounds and the item's eval runs; an item with none shows the empty notes, not an error", async () => {
+    const fn = mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[1]).getByText("eval-tone")).toBeTruthy();
+      return t;
+    });
+    const rounds = within(tables[0]).getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(rounds).toEqual([["1", "review", "findings", "1", "2026-12-17T01:50:00Z"]]);
+    const evals = within(tables[1]).getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(evals).toEqual([["eval-tone", "1.0.0", "pass", "2026-12-17T01:40:00Z"]]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/eval-runs?subject_ref=SY-7");
+    cleanup();
+
+    mockItem({ stays: [], findings: { item_id: "SY-7", open: null, rounds: [] }, evals: [] });
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    expect(await screen.findByText("No review rounds for this item")).toBeTruthy();
+    expect(await screen.findByText("No eval runs for this item")).toBeTruthy();
+    expect(await screen.findByText("No stays recorded for this item")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(ITEM.spec)).toEqual([]);
   });
 });

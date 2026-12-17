@@ -363,6 +363,8 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
     if op_id in ("changeMemberRole", "removeMember"):
         # A viewer member of its own, whom an admin moves to member and then removes.
         ids = {**ids, "principal_id": "op-member-target"}
+    if op_id == "issueOperatorToken":  # an operator binding: the viewer's
+        ids = {**ids, "role_binding_id": "rb-viewer"}
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
         ids = {**ids, "source": "byos", "provider": "claude"}
@@ -558,6 +560,7 @@ BODIES: dict[str, Any] = {
     },
     "instructIntegrator": {"task_id": "task-1", "chain_id": "chain-x"},
     "issueServiceAccountToken": {"agent_role": "sensor", "project_id": "proj-a"},
+    "issueOperatorToken": {"on_behalf_of": "contract-human"},
     "createRoleBinding": {
         "id": "rb-new",
         "workspace_id": WS,
@@ -725,6 +728,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listRoleBindings", "viewer", 200),
     ("listRoleBindingTokens", "admin", 200),
     ("revokeToken", "admin", 200),
+    ("issueOperatorToken", "admin", 201),
     ("claimTask", "conductor", 201),
     ("listTaskDecisionLog", "viewer", 200),
     ("advanceTask", "conductor", 200),

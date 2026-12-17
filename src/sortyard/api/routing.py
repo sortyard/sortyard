@@ -319,6 +319,7 @@ _BODY_REQUIRED = {
     "unblockTask", "cancelTask", "requeueTask", "createLane", "updateLane", "createPolicy",
     "proposePolicyVersion", "createDecision", "answerDecision", "submitStageRunResult",
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
+    "issueOperatorToken",
     "requestItemChange", "amendItem", "admitItem", "createBacklogEntry", "updateBacklogEntry",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",

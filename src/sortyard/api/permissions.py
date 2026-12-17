@@ -526,6 +526,15 @@ _OPERATIONS = [
         "admin",
         "token.revoke",
     ),
+    # A break-glass operator token for an operator-role binding, an admin's (the CLI's
+    # --issue-operator-token rules: names the accountable human, never a disabled operator).
+    _op(
+        "issueOperatorToken",
+        "POST",
+        "/role-bindings/{role_binding_id}/operator-tokens",
+        "admin",
+        "token.issue",
+    ),
 ]
 
 OPERATIONS: dict[str, Operation] = {op.operation_id: op for op in _OPERATIONS}

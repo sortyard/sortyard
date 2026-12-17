@@ -16,7 +16,8 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
   ``sys_`` session token (a cookie in the console): `authenticate_session` reads the member as
   stored now and maps its workspace role to a §7 role (`SESSION_ROLES`).
 - **Operator tokens** — the break-glass operator credential
-  (``sortyard-api --issue-operator-token <role-binding> --on-behalf-of <name>``): always flagged
+  (``sortyard-api --issue-operator-token <role-binding> --on-behalf-of <name>``, or an admin's
+  ``issueOperatorToken`` under the same rules, its value in the issue response only): always flagged
   ``break_glass`` and naming the accountable human it is issued for. Since the session cutover
   (SY-DEC-028 build entry 8) a person reaches the API through a session or such a token only: a
   human-role token that is not break-glass or names no one (an ordinary operator token from
@@ -206,8 +207,16 @@ def admission_binding_problem(
 def on_behalf_of_party(on_behalf_of: str) -> Doc:
     """The ``on_behalf_of`` party a ``--on-behalf-of`` names: the accountable human, by the name
     the operator passes. It is not a session principal (an operator token is not a session), so
-    it is recorded as a named human the operator vouches for, keyed by that name."""
-    return {"kind": "human", "id": on_behalf_of}
+    it is recorded as a named human the operator vouches for, keyed by that name: any non-blank
+    text up to ``MAX_ON_BEHALF_OF`` characters, a full name with spaces or non-ASCII letters
+    included (the shape ``common.schema.json#/$defs/on_behalf_of`` publishes for kind human).
+    Every operator token (CLI or API) names its human through here."""
+    name = on_behalf_of.strip()
+    if not name:
+        raise ValueError("on_behalf_of must name the accountable human")
+    if len(name) > MAX_ON_BEHALF_OF:
+        raise ValueError(f"on_behalf_of is at most {MAX_ON_BEHALF_OF} characters")
+    return {"kind": "human", "id": name}
 
 
 def issue_operator_token(
@@ -257,6 +266,123 @@ def issue_operator_token(
         on_behalf_of=on_behalf_of_party(on_behalf_of.strip()),
         break_glass=True,
     )
+
+
+#: The longest accountable-human name an issueOperatorToken body may carry.
+MAX_ON_BEHALF_OF = 200
+
+
+def issue_operator_token_by_api(
+    conn: Conn,
+    workspace_id: str,
+    role_binding_id: str,
+    request: Doc,
+    issued_by: Doc,
+    ttl_seconds: int = OPERATOR_TTL_SECONDS,
+    *,
+    issuer_project_id: str | None = None,
+) -> Doc:
+    """issueOperatorToken: an admin issues a break-glass operator token for an operator-role
+    binding of the workspace, under the rules `issue_operator_token` (the CLI's) holds: it names
+    the accountable human (``on_behalf_of``), is flagged ``break_glass``, and is refused for a
+    disabled operator or a project binding that names no project. Every refusal is raised
+    before the token row is written. The issue is recorded (AuditLog and ledger) with the
+    token's id, role, binding, accountable human and expiry, never its value.
+
+    ``issuer_project_id`` is the project a project-scoped admin is confined to: it issues only
+    for a binding confined to that project. Returns the OperatorToken response: the only place
+    the token's value is ever given."""
+    unknown = set(request) - {"on_behalf_of"}
+    if unknown:
+        raise store.unprocessable(f"unknown properties: {sorted(unknown)}")
+    behalf = request.get("on_behalf_of")
+    if not isinstance(behalf, str) or not behalf.strip():
+        raise store.unprocessable(
+            "an operator token is a break-glass credential: on_behalf_of must name the "
+            "accountable human it is issued for",
+            "on_behalf_of_required",
+        )
+    behalf = behalf.strip()
+    if len(behalf) > MAX_ON_BEHALF_OF:
+        raise store.unprocessable(
+            f"on_behalf_of is at most {MAX_ON_BEHALF_OF} characters", "on_behalf_of_required"
+        )
+    if ttl_seconds <= 0:
+        raise ApiError(
+            500, "Internal Server Error", "token lifetime must be positive", "invalid_token_ttl"
+        )
+
+    # Locked, so a concurrent change or delete of the binding commits before this read or
+    # waits for our commit (the lock order renewSession takes: binding, then operator).
+    binding = _binding(conn, role_binding_id, workspace_id, lock=True)
+    if binding is None:
+        raise store.not_found("role binding", role_binding_id)
+    if binding.get("role") not in permissions.HUMAN_ROLES:
+        raise store.conflict(
+            f"role binding {role_binding_id!r} is {binding.get('role')!r}, not an operator "
+            "role; service accounts get tokens from issueServiceAccountToken",
+            "not_an_operator_binding",
+        )
+    if unnamed_project(binding):
+        raise store.unprocessable(
+            f"role binding {role_binding_id!r} is scoped to a project but names no project",
+            "out_of_binding_scope",
+        )
+    scope = binding.get("scope") or {}
+    project_id = scope.get("ref") if scope.get("kind") == "project" else None
+    if issuer_project_id is not None and project_id != issuer_project_id:
+        raise store.forbidden(
+            f"this admin is confined to project {issuer_project_id!r}: it issues only "
+            "tokens for bindings confined to that project",
+            "project_scope",
+        )
+    # The operator row is share-locked after the binding, so disabling the operator either
+    # commits before its state is read below or waits until this issue commits.
+    principal = binding.get("principal") or {}
+    conn.execute(
+        "SELECT 1 FROM sortyard.operator WHERE workspace_id = %s AND id = %s FOR SHARE",
+        [workspace_id, str(principal.get("id", ""))],
+    )
+    if operator_disabled(conn, workspace_id, principal):
+        raise store.unprocessable(
+            f"role binding {role_binding_id!r} is for operator {principal.get('id')!r}, "
+            "which is disabled",
+            "operator_disabled",
+        )
+
+    party = on_behalf_of_party(behalf)
+    issued = _store_token(
+        conn,
+        binding,
+        binding["role"],
+        min(OPERATOR_TTL_SECONDS, ttl_seconds),
+        issued_by=issued_by,
+        on_behalf_of=party,
+        break_glass=True,
+    )
+    # What the audit records of the issue: the response without the token's value.
+    summary: Doc = {
+        "token_id": issued.token_id,
+        "role": issued.role,
+        "role_binding_id": binding["id"],
+        "on_behalf_of": party,
+        "break_glass": True,
+        "expires_at": issued.expires_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+    }
+    if project_id is not None:
+        summary["project_id"] = project_id
+    store.record(
+        conn,
+        workspace_id,
+        issued_by,
+        "api_token",
+        issued.token_id,
+        action="create",
+        transition="token_issued",
+        before=None,
+        after=dict(summary),
+    )
+    return {"token": issued.token, **summary}
 
 
 def renew_filer_token(

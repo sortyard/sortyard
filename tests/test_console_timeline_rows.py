@@ -187,3 +187,32 @@ def test_a_bound_timeline_naming_a_row_field_the_console_cannot_show_is_refused(
     assert views.errors(doc) == []
     problems = view_fields.unbound_values(doc)
     assert problems and all(p.startswith(where + ":") for p in problems), problems
+
+
+def test_a_list_kind_field_may_name_a_list_and_a_text_field_may_not() -> None:
+    """sy-console-view-chain-v2: a stay's checks (detail/checks, a list of names) are shown
+    joined by a field of kind list; the same key as a plain (text) field is refused, as the
+    console would show it 'not recorded'. A pull_request field reads a scalar, linked into the
+    component's repository, which must be a field of its read too."""
+    fields = [
+        {"label": "Checks", "key": "detail/checks", "kind": "list"},
+        {"label": "Pull request", "key": "detail/pull", "kind": "pull_request"},
+        {"label": "Verdict", "key": "verdict"},
+    ]
+    doc = chain_spec(row={**copy.deepcopy(ROW), "fields": fields})
+    assert views.errors(doc) == []
+    assert view_fields.unbound_values(doc) == []
+    # Keys listItemRuns does not serve (the PR is `detail.pull`; a verdict is the stay's own).
+    for key in ("detail/pull_request", "detail/verdict"):
+        stale = chain_spec(row={**copy.deepcopy(ROW), "fields": [{"label": "X", "key": key}]})
+        assert view_fields.unbound_values(stale) != [], key
+
+    plain = chain_spec(row={**copy.deepcopy(ROW), "fields": [{**fields[0], "kind": "text"}]})
+    assert view_fields.unbound_values(plain) == [
+        "stays/row/fields/0/key: detail/checks: is a list or object, not a shown value"
+    ]
+
+    unbound = chain_spec(row=copy.deepcopy(ROW), repository={"@path": "/item/repository"})
+    assert view_fields.unbound_values(unbound) == [
+        "stays/repository: /item/repository: under no binding"
+    ]

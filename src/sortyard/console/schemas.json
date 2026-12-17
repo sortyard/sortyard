@@ -810,6 +810,10 @@
       "null"
      ]
     },
+    "break_glass": {
+     "const": true,
+     "description": "The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of names the accountable human the token was issued for. Absent otherwise."
+    },
     "channel": {
      "enum": [
       "ui",
@@ -1078,9 +1082,28 @@
     "on_behalf_of": {
      "additionalProperties": false,
      "description": "The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the workspace's reserved system principal (pre-run machine actions), its reserved legacy_operator principal (a filer token from before build entry 6 renewed before the session cutover; a human token naming no one is refused since), or the named human a break-glass operator token was issued on behalf of (SY-DEC-028 (4).3). Never empty.",
+     "else": {
+      "properties": {
+       "id": {
+        "pattern": "\\S"
+       }
+      }
+     },
+     "if": {
+      "properties": {
+       "kind": {
+        "not": {
+         "const": "human"
+        }
+       }
+      }
+     },
      "properties": {
       "id": {
-       "$ref": "#/$defs/id"
+       "description": "The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200 characters, a full name such as \"Jo Smith\" or \"Zoë Ødegård\" included).",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
       },
       "kind": {
        "enum": [
@@ -1095,6 +1118,13 @@
       "kind",
       "id"
      ],
+     "then": {
+      "properties": {
+       "id": {
+        "$ref": "#/$defs/id"
+       }
+      }
+     },
      "type": "object"
     },
     "priority_tier": {
@@ -1966,6 +1996,10 @@
       "id": {
        "$ref": "#/$defs/ComponentId"
       },
+      "repository": {
+       "$ref": "#/$defs/TextValue",
+       "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
+      },
       "row": {
        "additionalProperties": false,
        "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
@@ -1986,6 +2020,15 @@
             "not": {
              "const": "__proto__"
             },
+            "type": "string"
+           },
+           "kind": {
+            "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise.",
+            "enum": [
+             "text",
+             "list",
+             "pull_request"
+            ],
             "type": "string"
            },
            "label": {
@@ -6534,6 +6577,70 @@
       ],
       "type": "object"
      },
+     "OperatorToken": {
+      "additionalProperties": false,
+      "properties": {
+       "break_glass": {
+        "const": true
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "on_behalf_of": {
+        "additionalProperties": false,
+        "description": "The accountable human the token was issued for.",
+        "properties": {
+         "id": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "kind": {
+          "const": "human"
+         }
+        },
+        "required": [
+         "kind",
+         "id"
+        ],
+        "type": "object"
+       },
+       "project_id": {
+        "$ref": "common.schema.json#/$defs/ref",
+        "description": "The project the binding is confined to, when it is."
+       },
+       "role": {
+        "description": "The binding's role at issue; the token always authenticates with the binding's current role.",
+        "enum": [
+         "admin",
+         "operator",
+         "viewer",
+         "filer"
+        ],
+        "type": "string"
+       },
+       "role_binding_id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "token": {
+        "description": "Bearer token; returned once, never retrievable again.",
+        "type": "string"
+       },
+       "token_id": {
+        "description": "The token's id (never its value): what the AuditLog entry of the issue names.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "token",
+       "token_id",
+       "role",
+       "role_binding_id",
+       "on_behalf_of",
+       "break_glass",
+       "expires_at"
+      ],
+      "type": "object"
+     },
      "PickupPreview": {
       "additionalProperties": false,
       "properties": {
@@ -9788,7 +9895,20 @@
                 ]
                },
                "detail": {
-                "description": "What the lane runtime recorded on the stay, as stored: `pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                "description": "What the lane runtime recorded on the stay, as stored: `pull` (the pull request's number), `head`, `checks` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                "properties": {
+                 "checks": {
+                  "description": "The names of the checks the stay saw pass, where they are configured (see above).",
+                  "items": {
+                   "type": "string"
+                  },
+                  "type": "array"
+                 },
+                 "pull": {
+                  "description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).",
+                  "type": "integer"
+                 }
+                },
                 "type": "object"
                },
                "dispatch": {
@@ -9847,6 +9967,18 @@
                "state_kind": {
                 "description": "queue, work, need, decision or terminal.",
                 "type": "string"
+               },
+               "verdict": {
+                "description": "A reviewing stay's verdict as getItemFindings reads it from the stay that followed (`approved`, or `findings` where it sent findings to a fix or held them for a person); null for any other stay and for a review still running.",
+                "enum": [
+                 "approved",
+                 "findings",
+                 null
+                ],
+                "type": [
+                 "string",
+                 "null"
+                ]
                }
               },
               "required": [
@@ -9864,7 +9996,8 @@
                "attempt",
                "action",
                "deadline",
-               "detail"
+               "detail",
+               "verdict"
               ],
               "type": "object"
              },
@@ -16520,6 +16653,10 @@
       "id": {
        "$ref": "#/$defs/ComponentId"
       },
+      "repository": {
+       "$ref": "#/$defs/TextValue",
+       "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
+      },
       "row": {
        "additionalProperties": false,
        "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
@@ -16540,6 +16677,15 @@
             "not": {
              "const": "__proto__"
             },
+            "type": "string"
+           },
+           "kind": {
+            "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise.",
+            "enum": [
+             "text",
+             "list",
+             "pull_request"
+            ],
             "type": "string"
            },
            "label": {
