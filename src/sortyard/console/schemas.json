@@ -275,6 +275,7 @@
    "limit",
    "project_id"
   ],
+  "listRoleBindingTokens": [],
   "listRoleBindings": [
    "cursor",
    "limit"
@@ -809,6 +810,10 @@
       "null"
      ]
     },
+    "break_glass": {
+     "const": true,
+     "description": "The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of names the accountable human the token was issued for. Absent otherwise."
+    },
     "channel": {
      "enum": [
       "ui",
@@ -1077,9 +1082,28 @@
     "on_behalf_of": {
      "additionalProperties": false,
      "description": "The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the workspace's reserved system principal (pre-run machine actions), its reserved legacy_operator principal (a filer token from before build entry 6 renewed before the session cutover; a human token naming no one is refused since), or the named human a break-glass operator token was issued on behalf of (SY-DEC-028 (4).3). Never empty.",
+     "else": {
+      "properties": {
+       "id": {
+        "pattern": "\\S"
+       }
+      }
+     },
+     "if": {
+      "properties": {
+       "kind": {
+        "not": {
+         "const": "human"
+        }
+       }
+      }
+     },
      "properties": {
       "id": {
-       "$ref": "#/$defs/id"
+       "description": "The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200 characters, a full name such as \"Jo Smith\" or \"Zoë Ødegård\" included).",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
       },
       "kind": {
        "enum": [
@@ -1094,6 +1118,13 @@
       "kind",
       "id"
      ],
+     "then": {
+      "properties": {
+       "id": {
+        "$ref": "#/$defs/id"
+       }
+      }
+     },
      "type": "object"
     },
     "priority_tier": {
@@ -4817,6 +4848,86 @@
        "notifier"
       ]
      },
+     "ApiToken": {
+      "description": "A live token of a RoleBinding, as listed to an admin: never the token or its SHA-256.",
+      "properties": {
+       "break_glass": {
+        "type": "boolean"
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "issued_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "kind": {
+        "description": "A service-account token (issueServiceAccountToken) or an operator token (break-glass, `sortyard-api --issue-operator-token`).",
+        "enum": [
+         "service-account",
+         "operator"
+        ],
+        "type": "string"
+       },
+       "on_behalf_of": {
+        "anyOf": [
+         {
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "The accountable party an operator token is issued for; null on a service-account token."
+       },
+       "project_id": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/ref"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "revoked_at": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/timestamp"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "role": {
+        "description": "The role the token was issued with: an agent role, or the binding's operator role.",
+        "type": "string"
+       },
+       "stage_run_id": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/ref"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "kind",
+       "role",
+       "issued_at",
+       "expires_at",
+       "break_glass",
+       "on_behalf_of"
+      ],
+      "type": "object"
+     },
      "BacklogEntry": {
       "additionalProperties": false,
       "description": "A backlog entry: work written down before it is admitted (SY-DEC-021). Its id is the id the item is admitted under, unless that id names an item that ended without merging: then the item has a fresh id (`<id>-vN`), and `item_id` names it, so open the admitted item by `item_id`, never by the entry's id.",
@@ -6463,6 +6574,70 @@
        "principal_id",
        "escalation",
        "decision"
+      ],
+      "type": "object"
+     },
+     "OperatorToken": {
+      "additionalProperties": false,
+      "properties": {
+       "break_glass": {
+        "const": true
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "on_behalf_of": {
+        "additionalProperties": false,
+        "description": "The accountable human the token was issued for.",
+        "properties": {
+         "id": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "kind": {
+          "const": "human"
+         }
+        },
+        "required": [
+         "kind",
+         "id"
+        ],
+        "type": "object"
+       },
+       "project_id": {
+        "$ref": "common.schema.json#/$defs/ref",
+        "description": "The project the binding is confined to, when it is."
+       },
+       "role": {
+        "description": "The binding's role at issue; the token always authenticates with the binding's current role.",
+        "enum": [
+         "admin",
+         "operator",
+         "viewer",
+         "filer"
+        ],
+        "type": "string"
+       },
+       "role_binding_id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "token": {
+        "description": "Bearer token; returned once, never retrievable again.",
+        "type": "string"
+       },
+       "token_id": {
+        "description": "The token's id (never its value): what the AuditLog entry of the issue names.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "token",
+       "token_id",
+       "role",
+       "role_binding_id",
+       "on_behalf_of",
+       "break_glass",
+       "expires_at"
       ],
       "type": "object"
      },
@@ -11308,6 +11483,34 @@
          "application/json": {
           "schema": {
            "$ref": "role-binding.schema.json"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens": {
+     "get": {
+      "operationId": "listRoleBindingTokens",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "properties": {
+            "items": {
+             "items": {
+              "$ref": "#/components/schemas/ApiToken"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
           }
          }
         },

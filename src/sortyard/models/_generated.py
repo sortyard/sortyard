@@ -293,6 +293,9 @@ class AuditLogEntry(Model):
     #: The stage run a service account's action was taken on (SY-DEC-028 (4).1): the entry is on
     #: behalf of the principal that run is bound to. Absent on an entry no run applies to.
     run_id: str | None | Unset = UNSET
+    #: The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of
+    #: names the accountable human the token was issued for. Absent otherwise.
+    break_glass: Literal[True] | None = None
     channel: Literal["ui", "api", "mcp", "system"]
     #: read: a read of a protected resource; it names the resource and carries none of its content.
     #: use: a stage run's use of a model credential; it names the credential by id and scope, never
@@ -315,6 +318,8 @@ class OnBehalfOf(Model):
     """
 
     kind: Literal["principal", "system", "legacy_operator", "human"]
+    #: The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200
+    #: characters, a full name such as "Jo Smith" or "Zoë Ødegård" included).
     id: str
 
 

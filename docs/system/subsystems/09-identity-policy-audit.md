@@ -40,7 +40,7 @@ declaration.
 | Credential | Shape | Where | Promise |
 |---|---|---|---|
 | Session | `sys_` token, cookie `sortyard_session` (HttpOnly, Secure, SameSite=Strict) | [`principals.start_session`](../../../src/sortyard/principals.py#L1150), [`live_session`](../../../src/sortyard/principals.py#L1199) | at most 8 hours ([`SESSION_TTL`](../../../src/sortyard/principals.py#L107)) and never past the assertion; role read from the membership at each request; a removed member's session stops at once |
-| Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L187) | break-glass: refused without `--on-behalf-of`; default 12 h from the CLI; role is the binding's current role; refused while the operator is disabled |
+| Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L187) (CLI), or an admin through issueOperatorToken (`issue_operator_token_by_api`; the value is in the response only, the issue audited without it) | break-glass: refused without `--on-behalf-of` (`on_behalf_of` over the API); default 12 h; role is the binding's current role; refused while the operator is disabled |
 | Filer token | as operator, role `filer` | [`renew_filer_token`](../../../src/sortyard/api/auth.py#L235) | renews itself through [renewSession](../../../spec/openapi.json#L377); the old token stays valid to its own expiry (SY-DEC-035) |
 | Service-account token | `sy_` token, role conductor, build-worker, sensor or grooming-agent | [`issue_service_account_token`](../../../src/sortyard/api/auth.py#L340) via [issueServiceAccountToken](../../../spec/openapi.json#L15627) | a build-worker token is confined to one stage run, a sensor token to one project; no account may hold both `task.create` and `task.claim` (422 `create_and_claim`, [`check_combination`](../../../src/sortyard/api/auth.py#L108); also a table constraint) |
 
@@ -329,9 +329,11 @@ rules; a change only by a person's own session (an operator or break-glass token
   [createActingIdentity](../../../spec/openapi.json#L22034),
   [revokeActingIdentity](../../../spec/openapi.json#L22145) (design, not served). The store
   functions exist.
-- **Role binding read, update, delete:** [listRoleBindings](../../../spec/openapi.json#L15314),
-  [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
-  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served).
+- **Role binding read, update, delete:** [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
+  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served). `listRoleBindings`,
+  `listRoleBindingTokens` (a binding's live tokens: id, kind, issued, expires, break-glass, on
+  whose behalf; never the token or its hash) and `revokeToken` (an admin's; audited, refused on
+  the token's next request) are served by [`sortyard.api.tokens`](../../../src/sortyard/api/tokens.py).
 - **SORTYARD-307** `sy-automation-principal` (Backlog): automation acts as its own principal,
   never as the owner. Today machine writes are on behalf of `system`, and automation that needs
   a human role uses an operator token on behalf of a human. Whether a separate principal is still

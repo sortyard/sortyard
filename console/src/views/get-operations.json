@@ -57,6 +57,7 @@
  "listPrioritizationPolicies": "/v1/workspaces/{workspace_id}/prioritization-policies",
  "listPrioritizationPolicyVersions": "/v1/workspaces/{workspace_id}/prioritization-policies/{prioritization_policy_id}/versions",
  "listProjectAsks": "/v1/workspaces/{workspace_id}/projects/{project_id}/asks",
+ "listRoleBindings": "/v1/workspaces/{workspace_id}/role-bindings",
  "listRuns": "/v1/workspaces/{workspace_id}/runs",
  "listSequencingPolicies": "/v1/workspaces/{workspace_id}/sequencing-policies",
  "listSequencingPolicyVersions": "/v1/workspaces/{workspace_id}/sequencing-policies/{sequencing_policy_id}/versions",

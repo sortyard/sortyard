@@ -199,12 +199,15 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `createOperator` | POST | `/v1/workspaces/{workspace_id}/operators` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `getOperator` | GET | `/v1/workspaces/{workspace_id}/operators/{operator_id}` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `updateOperator` | PATCH | `/v1/workspaces/{workspace_id}/operators/{operator_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
-| `listRoleBindings` | GET | `/v1/workspaces/{workspace_id}/role-bindings` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
+| `listRoleBindings` | GET | `/v1/workspaces/{workspace_id}/role-bindings` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `createRoleBinding` | POST | `/v1/workspaces/{workspace_id}/role-bindings` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `getRoleBinding` | GET | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `updateRoleBinding` | PATCH | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `deleteRoleBinding` | DELETE | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `issueServiceAccountToken` | POST | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `listRoleBindingTokens` | GET | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `revokeToken` | DELETE | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens/{token_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `issueOperatorToken` | POST | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/operator-tokens` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `listItemProjects` | GET | `/v1/workspaces/{workspace_id}/item-projects` | implemented | `list_item_projects` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
 | `getProjectQueue` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/queue` | implemented | `get_project_queue` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
 | `listProjectAsks` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/asks` | implemented | `list_project_asks` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |

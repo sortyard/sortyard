@@ -20,6 +20,10 @@
       "description": "The stage run a service account's action was taken on (SY-DEC-028 (4).1): the entry is on behalf of the principal that run is bound to. Absent on an entry no run applies to.",
       "type": ["string", "null"]
     },
+    "break_glass": {
+      "description": "The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of names the accountable human the token was issued for. Absent otherwise.",
+      "const": true
+    },
     "channel": {"enum": ["ui", "api", "mcp", "system"]},
     "action": {"description": "read: a read of a protected resource; it names the resource and carries none of its content. use: a stage run's use of a model credential; it names the credential by id and scope, never its value. push, report: a stage run's worker Job pushed its work, or reported its result, as the Job's own result says.", "enum": ["create", "update", "delete", "read", "use", "push", "report"]},
     "object": {
