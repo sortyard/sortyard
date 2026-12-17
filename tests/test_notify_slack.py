@@ -470,3 +470,27 @@ def test_out_of_range_timestamps_are_refused(
     headers = {**request.headers, "X-Slack-Request-Timestamp": timestamp}
     with pytest.raises(SignatureRefused):
         adapter.receive(dataclasses.replace(request, headers=headers))
+
+
+@pytest.mark.parametrize(
+    ("offset", "fresh"),
+    [
+        (dt.timedelta(seconds=300), True),  # 300.0 s old
+        (dt.timedelta(seconds=300.5), False),  # 300.5 s old
+        (dt.timedelta(seconds=-300.5), False),  # 300.5 s in the future
+        (dt.timedelta(seconds=300, microseconds=1), False),
+        (dt.timedelta(seconds=-300), True),
+    ],
+)
+def test_freshness_boundary_keeps_the_fraction_of_a_second(
+    slack: FakeSlack, adapter: NotifyChannel, offset: dt.timedelta, fresh: bool
+) -> None:
+    channel, ts = _filled(slack, adapter)
+    signed_at = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    request = slack.press(channel, ts, "sortyard_answer_0", USER, at=signed_at)
+    request = dataclasses.replace(request, received_at=signed_at + offset)
+    if fresh:
+        assert adapter.receive(request).interaction
+    else:
+        with pytest.raises(SignatureRefused):
+            adapter.receive(request)

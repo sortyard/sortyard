@@ -45,6 +45,8 @@ NAME = "slack"
 DEFAULT_API_BASE = "https://slack.com/api"
 # How far a request's timestamp may be from when it was received.
 MAX_SKEW = dt.timedelta(minutes=5)
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+_MICROSECOND = dt.timedelta(microseconds=1)
 # The action_id prefix of this adapter's one-tap buttons; a URL button's is LINK_ACTION.
 ANSWER_ACTION = "sortyard_answer_"
 LINK_ACTION = "sortyard_link_"
@@ -385,10 +387,13 @@ class SlackChannel:
         received = request.received_at
         if received.tzinfo is None:
             received = received.replace(tzinfo=dt.UTC)
-        # Compared as integers: a timestamp of any size is refused, never converted to a date.
-        if len(timestamp) > 12 or abs(int(received.timestamp()) - int(timestamp)) > (
-            MAX_SKEW.total_seconds()
-        ):
+        # Compared exactly, in whole microseconds: the receipt time keeps its fraction of a
+        # second (never truncated), and a timestamp of any size is refused, never converted
+        # to a date.
+        if len(timestamp) > 12:
+            raise SignatureRefused("timestamp outside five minutes")
+        received_us = (received - _EPOCH) // _MICROSECOND
+        if abs(received_us - int(timestamp) * 1_000_000) > MAX_SKEW // _MICROSECOND:
             raise SignatureRefused("timestamp outside five minutes")
         if not self._signing_secret:
             raise SignatureRefused("no signing secret")
