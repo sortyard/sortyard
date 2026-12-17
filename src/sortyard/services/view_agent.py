@@ -18,12 +18,19 @@ Postgres and, for each:
   final yet, waits (R4). Still running past that cutoff, the request is failed as timed out
   and the Job is stopped (its Kubernetes deadline set to what has passed, so its controller
   fails it and kills its pod, held until collected); it is collected and removed once ended;
+- while its Job runs, reads on its log each pass from where it was kept to (its cursor in
+  `sortyard.console_view_log`), as a dispatch's log is read (sortyard.lane.joblog), so the log's
+  head is kept before the kubelet rotates it away. The Job's command runs behind one start
+  line the kernel prints first (`START_MARK`): a first read that does not begin with it lost
+  its head to rotation, and is kept after the `ROTATED` line, marked `truncated`;
 - with its Job ended, collects what each of its pods left (R4): every container's log and
   termination message, kept in `sortyard.console_view_job` before anything is deleted (each
-  container's log read to its end, sanitized, and kept up to `LOG_CAP`, the cap a dispatch's
-  log has: past it, the kept part ends in the `LOG_TRUNCATED` marker line and the pod's row is
-  marked `truncated`; what came after is not kept by design, as for a dispatch,
-  sortyard.lane.joblog); a pod that never started (the one exception) is kept there as
+  container's log read on to its end, sanitized, masked by the one redaction as dispatch logs
+  are, each read as one block (`joblog.take`, `sortyard.redaction.masked`), and kept up to
+  `LOG_CAP`, the cap a dispatch's log has: past it, the kept part ends in the `LOG_TRUNCATED`
+  marker line and the pod's row is marked `truncated`; what came after is not kept by design,
+  as for a dispatch; termination messages are masked too); a pod that never started (the one
+  exception) is kept there as
   `unstarted`, with nothing to collect. Each pod is kept once, only when the log of every
   container of it that started was read to its end; one whose log cannot be read, or whose
   read breaks before its end, keeps the Job for a later pass, and a pod already kept is
@@ -58,6 +65,8 @@ import codecs
 import http.client
 import json
 import logging
+import math
+import shlex
 import time
 import urllib.error
 import urllib.parse
@@ -74,6 +83,7 @@ from sortyard.api import permissions, view_requests
 from sortyard.console import views
 from sortyard.kernel.store import LOG_CAP as LOG_CAP  # the cap a dispatch's log has
 from sortyard.kernel.store import LOG_TRUNCATED
+from sortyard.lane.joblog import OVERLAP, stamped, take
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     COLLECT_FINALIZER,
@@ -86,6 +96,7 @@ from sortyard.lane.jobs import (
     KubeJobs,
 )
 from sortyard.lane.jobs import LOG as LOG_ACCEPT
+from sortyard.redaction import masked
 
 log = logging.getLogger("sortyard.kernel.view_agent")
 
@@ -104,6 +115,13 @@ DEADLINE_ENV = "SORTYARD_DEADLINE"
 TERMINATION_LOG = "/dev/termination-log"
 ANSWER_LIMIT = 4096  # bytes of a container's termination message
 DEFAULT_DEADLINE = 600
+# The one line the kernel's launch prints first, before the agent's command runs: a log whose
+# first read does not begin with it lost its head to rotation before it was read.
+START_MARK = "SORTYARD-VIEW-START"
+ROTATED = (
+    "[sortyard: the start of this log was rotated away before it was read; what follows is"
+    " what was left]"
+)
 NOT_CONFIGURED = (
     "no view agent is configured (SORTYARD_VIEW_AGENT_IMAGE and SORTYARD_VIEW_AGENT_COMMAND):"
     " the request cannot be answered"
@@ -204,7 +222,15 @@ def view_job(
     container = {
         "name": CONTAINER,
         "image": image,
-        "command": list(command),
+        # The start marker first, then the agent's command in its place (exec): its first log
+        # line is the kernel's, so a log read without it is known to have lost its head.
+        "command": [
+            "/bin/sh",
+            "-c",
+            f'echo {shlex.quote(START_MARK)}; exec "$@"',
+            "sortyard-view",
+            *command,
+        ],
         "env": [
             {"name": BRIEF_ENV, "value": f"{BRIEF_DIR}/{BRIEF_KEY}"},
             {"name": DEADLINE_ENV, "value": deadline},
@@ -369,6 +395,7 @@ class ViewAgent:
         if status.phase == RUNNING:
             # Still active: the request's cutoff decides, not Kubernetes' timer from its start.
             job = self._client.get(name)
+            self._follow(name, status, job)
             if job is not None and self._past_cutoff(job):
                 deadline = _notes(job).get(DEADLINE_ANNOTATION)
                 self._fail(
@@ -442,7 +469,7 @@ class ViewAgent:
             if pod_name in done:
                 continue
             try:
-                read = {each: self._log(pod_name, each) for each in started}
+                read = {each: self._read(uid, pod_name, each, final=True) for each in started}
             except JobsError as error:
                 log.warning("view Job %s: pod %r log not read, kept: %s", name, pod_name, error)
                 complete = False
@@ -464,7 +491,7 @@ class ViewAgent:
                         unstarted,
                         truncated,
                         Jsonb(_storable(logs)),
-                        Jsonb(_storable(messages)),
+                        Jsonb(_storable(masked(_storable(messages)))),
                     ),
                 )
             if unstarted:
@@ -473,41 +500,83 @@ class ViewAgent:
                 )
         return complete
 
-    def _log(self, pod: str, container: str) -> tuple[str, bool]:
-        """A started container's log as kept (each line led by its time), and whether it was
-        cut, under the rule a dispatch's log has (`LOG_CAP`, sortyard.kernel.store;
-        sortyard.lane.joblog). The log is read to its end, as it streams (no `limitBytes`), so
-        a Job is released only once all it printed was read. It is sanitized as it is read
-        (invalid UTF-8 and NUL become U+FFFD, text Postgres keeps), and the cap applies to
-        what is kept after that: up to `LOG_CAP` bytes are kept whole; a longer log keeps its
-        whole lines within the cap, then the `LOG_TRUNCATED` marker line, and the rest is
-        counted and not kept, by design. Any answer but the whole log (a 400 of a log rotated
-        away or a node gone, a pod gone, a read that breaks before its end) is a `JobsError`:
-        never read as an empty or a complete log."""
-        query = urllib.parse.urlencode({"container": container, "timestamps": "true"})
+    def _follow(self, name: str, status: JobStatus, job: Mapping[str, Any] | None) -> None:
+        """Read on the log of each pod of a Job still running, as a dispatch's log is read
+        while its Job runs (R4, sortyard.lane.joblog): what it printed since the last read is
+        kept now, so its head is kept before the kubelet rotates it away. A read that fails is
+        logged and tried again on the next pass."""
+        uid = str(((job or {}).get("metadata") or {}).get("uid") or name)
+        for pod in status.pods:
+            if pod.final:
+                continue  # read to its end when the Job is collected
+            try:
+                self._read(uid, pod.name, CONTAINER, final=False)
+            except JobsError as error:
+                log.info("view Job %s: pod %r log not read yet: %s", name, pod.name, error)
+
+    def _read(self, uid: str, pod: str, container: str, *, final: bool) -> tuple[str, bool]:
+        """Read on a container's log from where it was kept to (its cursor in
+        `sortyard.console_view_log`), and keep what is new: masked by the one redaction as one
+        block a read, as `joblog.take` masks a dispatch's (so a credential split across a
+        newline is masked whole), each line led by its time, up to `LOG_CAP`; past it, the
+        `LOG_TRUNCATED` marker line, and what comes after is counted and not kept, by design.
+        `final` when the container has ended: nothing is held back. The first read must begin
+        with `START_MARK`, which the kernel prints first: one that does not lost its head to
+        rotation, so the log is kept as read after the `ROTATED` line and marked truncated.
+        Answers the log as kept and whether it is truncated. Any answer but the whole log
+        asked for (a 400 of a log rotated away or a node gone, a pod gone, a read that breaks
+        before its end) is a `JobsError`, and nothing of it is kept."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT cursor_at, cursor_seen, log, capped, truncated, dropped"
+                " FROM sortyard.console_view_log"
+                " WHERE job_uid = %s AND pod = %s AND container = %s",
+                (uid, pod, container),
+            ).fetchone()
+        at, seen, kept, capped, truncated, dropped = (
+            row if row is not None else (None, 0, "", False, False, 0)
+        )
+        query: dict[str, Any] = {"container": container, "timestamps": "true"}
+        if at is not None:
+            query["sinceSeconds"] = math.ceil(self._clock() - at.timestamp()) + OVERLAP
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        kept = bytearray()
-        dropped = 0
-
-        def keep(text: str) -> None:
-            nonlocal dropped
-            clean = text.replace("\x00", "\ufffd").encode()
-            room = max(LOG_CAP + 1 - len(kept), 0)  # one past the cap: a cut is known
-            kept.extend(clean[:room])
-            dropped += len(clean) - min(room, len(clean))
-
-        for chunk in self._stream(f"pods/{pod}/log?{query}"):
-            keep(decoder.decode(chunk))
-        keep(decoder.decode(b"", final=True))
-        text, cut = _capped(bytes(kept))
-        if cut:
-            log.info(
-                "view pod %s container %s: log past LOG_CAP, %d bytes after it not kept",
-                pod,
-                container,
-                dropped + len(kept) - LOG_CAP,
+        parts = [
+            decoder.decode(chunk)
+            for chunk in self._stream(f"pods/{pod}/log?{urllib.parse.urlencode(query)}")
+        ]
+        parts.append(decoder.decode(b"", final=True))
+        text = "".join(parts).replace("\x00", "\ufffd")
+        if row is None:
+            if not text and not final:
+                return "", False  # nothing printed yet: its first read is still to come
+            if stamped(text.split("\n", 1)[0])[1] != START_MARK:
+                kept, truncated = _line(datetime.now(UTC), ROTATED), True
+        lines, cursor = take(text, None if at is None else (at, seen), final=final, mask=_mask_text)
+        for when, said in lines:
+            line = _line(when, said)
+            size = len(line.encode())
+            if capped:
+                dropped += size
+            elif len(kept.encode()) + size > LOG_CAP:
+                kept += LOG_TRUNCATED + "\n"
+                capped = truncated = True
+                dropped += size
+                log.info("view pod %s container %s: log past LOG_CAP, not kept", pod, container)
+            else:
+                kept += line
+        if cursor is not None:
+            at, seen = cursor
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.console_view_log (job_uid, pod, container, cursor_at,"
+                " cursor_seen, log, capped, truncated, dropped) VALUES (%s, %s, %s, %s, %s, %s,"
+                " %s, %s, %s) ON CONFLICT (job_uid, pod, container) DO UPDATE SET"
+                " cursor_at = EXCLUDED.cursor_at, cursor_seen = EXCLUDED.cursor_seen,"
+                " log = EXCLUDED.log, capped = EXCLUDED.capped,"
+                " truncated = EXCLUDED.truncated, dropped = EXCLUDED.dropped",
+                (uid, pod, container, at, seen, kept, capped, truncated, dropped),
             )
-        return text, cut
+        return kept, truncated
 
     def _stream(self, path: str) -> Iterator[bytes]:
         """A pod log (`pods/{pod}/log?...`, under the core API) read to its end in chunks.
@@ -687,6 +756,7 @@ class ViewAgent:
             try:
                 status = client.results(name)
                 if status is not None and status.phase == RUNNING:
+                    self._follow(name, status, job)
                     if self._past_cutoff(job):  # its request settled, it still runs: stopped
                         self._stop(name)
                 elif (
@@ -716,15 +786,15 @@ def _chunks(response: Any, size: int = 64 * 1024) -> Iterator[bytes]:
         yield chunk
 
 
-def _capped(raw: bytes) -> tuple[str, bool]:
-    """A sanitized log as kept under `LOG_CAP`, and whether it was cut: one past the cap keeps
-    its whole lines within it (a line the cap falls inside is not kept, as a dispatch's log
-    drops it) and ends in the `LOG_TRUNCATED` marker line."""
-    if len(raw) <= LOG_CAP:
-        return raw.decode(errors="replace"), False
-    head = raw[:LOG_CAP]
-    kept = head[: head.rfind(b"\n") + 1]
-    return kept.decode(errors="replace") + LOG_TRUNCATED + "\n", True
+def _line(when: datetime, said: str) -> str:
+    """A kept log line: the time it was printed (RFC 3339, UTC), a space, its text."""
+    stamp = when.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return f"{stamp} {said}\n"
+
+
+def _mask_text(text: str) -> str:
+    """The one redaction (sortyard.redaction.masked) of a block of log text."""
+    return str(masked(text))
 
 
 def _storable(held: Mapping[str, str]) -> dict[str, str]:

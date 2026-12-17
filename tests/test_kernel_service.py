@@ -19,6 +19,7 @@ import time
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -53,7 +54,6 @@ from tests.fake_github import (
     FakeGitHub,
     serving,
 )
-from tests.fake_jobs import rfc3339
 from tests.kernel_db import Connect, admitted, database
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
@@ -1059,7 +1059,8 @@ def test_view_agent_the_cap_holds_for_the_log_as_kept_after_nul_is_replaced(
 def test_view_agent_a_log_within_the_cap_is_kept_whole_and_not_marked(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A log of exactly LOG_CAP bytes is kept whole: it is not cut, and carries no marker."""
+    """A log of exactly LOG_CAP bytes as kept is kept whole: it is not cut, and carries no
+    marker."""
 
     async def scenario(world: Any, service: ViewService) -> None:
         api, cluster = world.api, world.cluster
@@ -1068,17 +1069,156 @@ def test_view_agent_a_log_within_the_cap_is_kept_whole_and_not_marked(
         name = view_agent.job_name(request_id)
         cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
         pod = cluster._pod_of(name)["metadata"]["name"]
-        at = float(int(time.time()))  # a whole second: its stamp's length is known
-        prefix = len(rfc3339(at)) + 1
-        body = "b" * (store.LOG_CAP - prefix - 1) + "\n"
-        cluster.printed[(pod, view_agent.CONTAINER)] = [(at, body)]
-        whole = cluster._log(pod, {"container": view_agent.CONTAINER, "timestamps": "true"})[1]
+        at = float(int(time.time()))  # a whole second
+        when = datetime.fromtimestamp(at, UTC)
+        start = view_agent._line(when, view_agent.START_MARK)
+        prefix = len(view_agent._line(when, "")) - 1
+        body = "b" * (store.LOG_CAP - len(start) - prefix - 1)
+        cluster.printed[(pod, view_agent.CONTAINER)] = [
+            (at, view_agent.START_MARK + "\n"),
+            (at, body + "\n"),
+        ]
+        whole = start + view_agent._line(when, body)
         assert len(whole.encode()) == store.LOG_CAP, len(whole.encode())
         await service.view_pass()
         assert name not in cluster.names("job")
         kept = _kept(api, request_id)
         assert len(kept) == 1 and kept[0]["truncated"] is False
         assert kept[0]["log"][view_agent.CONTAINER] == whole
+
+    _viewing(tmp_path)(scenario)
+
+
+SECRET_BEARER = "abcdefghijklmnop1234567890"
+SECRET_KEY_BODY = "MIIEowIBAAKCAQEAq1secretkeymaterial"
+
+
+@requires_postgres
+@pytest.mark.parametrize("how", ["answered", "exit", "deadline"])
+def test_view_agent_credentials_the_agent_prints_are_stored_masked(
+    tmp_path: pathlib.Path, how: str
+) -> None:
+    """The kept evidence of a view Job is masked with the redaction dispatch logs use, a read
+    as one block: an Authorization header, one whose value is on the next line, and a
+    multiline private key the agent printed (read while it runs and after it ended), and a
+    credential in a termination message, are stored masked, whether the Job answered, failed
+    or passed its deadline."""
+    key = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        + SECRET_KEY_BODY
+        + "\nmorekeymaterial\n-----END RSA PRIVATE KEY-----\n"
+    )
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        cluster.write(name, view_agent.CONTAINER, view_agent.START_MARK + "\n")
+        cluster.write(name, view_agent.CONTAINER, f"Authorization: Bearer {SECRET_BEARER}\n")
+        cluster.write(name, view_agent.CONTAINER, key[:60])  # a key half printed
+        cluster.finish(name, "", container=view_agent.CONTAINER, running=["view"])  # it runs
+        await service.view_pass()  # read while it runs
+        with psycopg.connect(api.conninfo) as conn:
+            held = conn.execute("SELECT log FROM sortyard.console_view_log").fetchall()
+        assert len(held) == 1 and "Authorization: Bearer ***" in held[0][0], held
+        assert SECRET_BEARER not in held[0][0] and SECRET_KEY_BODY not in held[0][0]
+        cluster.write(name, view_agent.CONTAINER, key[60:])
+        cluster.write(name, view_agent.CONTAINER, f"Authorization:\nBearer {SECRET_BEARER}x\n")
+        message = f"token=ghp_{SECRET_BEARER}"
+        if how == "answered":
+            answer = json.dumps(view_spec())
+            cluster.write(name, view_agent.CONTAINER, view_agent.ANSWER_MARK + answer + "\n")
+            cluster.finish(name, message, container=view_agent.CONTAINER)
+        elif how == "exit":
+            cluster.finish(name, message, exit_code=3, container=view_agent.CONTAINER)
+        else:
+            cluster.finish(name, message, container=view_agent.CONTAINER, running=["view"])
+            cluster.fail(name, "DeadlineExceeded")
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1, kept
+        stored = json.dumps(kept[0]["log"]) + json.dumps(kept[0]["messages"])
+        assert SECRET_BEARER not in stored and SECRET_KEY_BODY not in stored, stored
+        assert "morekeymaterial" not in stored, stored
+        assert "Authorization: Bearer ***" in kept[0]["log"][view_agent.CONTAINER]
+        assert view_agent.START_MARK in kept[0]["log"][view_agent.CONTAINER]
+        with psycopg.connect(api.conninfo) as conn:
+            held = conn.execute("SELECT log FROM sortyard.console_view_log").fetchall()
+        assert held and all(SECRET_BEARER not in row[0] for row in held)
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_a_logs_head_read_while_it_runs_is_kept_across_rotation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R4 across rotation: a view Job's log is read while it runs, so its head, read before
+    the kubelet rotated it away, is kept; the final read adds what came after, and the log
+    is kept whole and not marked."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        pod = cluster._pod_of(name)["metadata"]["name"]
+        cluster.write(name, view_agent.CONTAINER, view_agent.START_MARK + "\n")
+        cluster.write(name, view_agent.CONTAINER, "the opening line\n")
+        cluster.finish(name, "", container=view_agent.CONTAINER, running=["view"])  # it runs
+        await service.view_pass()  # read while it runs
+        assert name in cluster.names("job")
+        with psycopg.connect(api.conninfo) as conn:
+            held = conn.execute("SELECT log FROM sortyard.console_view_log").fetchall()
+        assert len(held) == 1 and "the opening line" in held[0][0], held
+        time.sleep(1.1)
+        cluster.write(name, view_agent.CONTAINER, "the closing line\n")
+        # Rotated: the kubelet serves only the latest file.
+        printed = cluster.printed[(pod, view_agent.CONTAINER)]
+        cluster.printed[(pod, view_agent.CONTAINER)] = printed[-1:]
+        cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is False, kept
+        text = kept[0]["log"][view_agent.CONTAINER]
+        assert [line.split(" ", 1)[1] for line in text.splitlines()] == [
+            view_agent.START_MARK,
+            "the opening line",
+            "the closing line",
+        ]
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_a_log_whose_head_was_rotated_away_is_kept_marked_truncated(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A log whose first read does not begin with the start line the kernel prints first lost
+    its head to rotation: what was read is kept after a line saying so, marked truncated,
+    before the Job is released; never as a whole log."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        job = cluster.get("job", name)
+        command = job["spec"]["template"]["spec"]["containers"][0]["command"]
+        assert command[:2] == ["/bin/sh", "-c"] and view_agent.START_MARK in command[2]
+        assert command[-2:] == ["view-agent", "--answer"] and "exec" in command[2]
+        cluster.write(name, view_agent.CONTAINER, "the tail after rotation\n")
+        cluster.finish(name, "it broke", exit_code=3, container=view_agent.CONTAINER)
+        await service.view_pass()
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is True, kept
+        lines = kept[0]["log"][view_agent.CONTAINER].splitlines()
+        assert lines[0].split(" ", 1)[1] == view_agent.ROTATED
+        assert lines[1].endswith("the tail after rotation")
 
     _viewing(tmp_path)(scenario)
 
