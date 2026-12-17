@@ -101,6 +101,7 @@ NEEDS = {
     "actions/get-workflow-run": ("actions", "read"),
     "actions/download-job-logs-for-workflow-run": ("actions", "read"),
     "actions/get-job-for-workflow-run": ("actions", "read"),
+    "actions/list-jobs-for-workflow-run-attempt": ("actions", "read"),
     "actions/re-run-job-for-workflow-run": ("actions", "write"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
@@ -377,6 +378,7 @@ class FakeGitHub:
         # The next reply says it is longer than it is, and the connection closes.
         self.truncate = False
         self.short_logs = False  # a download that ends before its Content-Length
+        self.gone_logs: dict[int, int] = {}  # job id: the status its log is answered with
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
         # The shape of the installation tokens minted from then on: "legacy" (`ghs_` and 36
@@ -492,13 +494,15 @@ class FakeGitHub:
         took: int = 0,
         queued: bool = False,
         workflow_run: int | None = None,
+        attempt: int = 1,
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress (or
         `queued`: not started).
         `took` is the seconds it ran: it started that long before it completed.
         `output` is the run's output (title, summary), `log` the log of its job, `steps` its
         job's steps (name, conclusion); the run's `id` is the job id they are read by.
-        `workflow_run` is the id of the workflow run (`workflow_run`) its job was part of.
+        `workflow_run` is the id of the workflow run (`workflow_run`) its job was part of, and
+        `attempt` that run's attempt.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
@@ -510,6 +514,7 @@ class FakeGitHub:
             "log": log,
             "steps": list(steps),
             "run_id": workflow_run,
+            "attempt": attempt,
             "name": name,
             "status": "completed" if conclusion else ("queued" if queued else "in_progress"),
             "conclusion": conclusion,
@@ -1190,6 +1195,8 @@ class FakeGitHub:
         runs = [run for each in repo.runs.values() for run in each]
         if not any(run["log"] is not None and str(run["id"]) == params["job_id"] for run in runs):
             raise Refused(404, "Not Found")
+        if (gone := self.gone_logs.get(int(params["job_id"]))) is not None:
+            raise Refused(gone, "Gone")
         return 302, None
 
     def _actions_get_job_for_workflow_run(
@@ -1204,14 +1211,37 @@ class FakeGitHub:
         ]
         if not found:
             raise Refused(404, "Not Found")
-        (sha, run), url = found[0], f"{API}/repos/{repo.full_name}/actions"
+        return 200, self._job(repo, *found[0])
+
+    def _actions_list_jobs_for_workflow_run_attempt(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
+    ) -> Any:
+        """The jobs of a workflow run's attempt: the check runs made with that `workflow_run`
+        and `attempt`, whether or not GitHub has their logs. A run no check was given is not
+        found (404)."""
+        jobs = [
+            self._job(repo, sha, run)
+            for sha, each in repo.runs.items()
+            for run in each
+            if str(run.get("run_id")) == params["run_id"]
+            and str(run.get("attempt") or 1) == params["attempt_number"]
+        ]
+        if not jobs and not any(str(r["id"]) == params["run_id"] for r in repo.actions):
+            raise Refused(404, "Not Found")
+        size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
+        return 200, {"total_count": len(jobs), "jobs": jobs[(page - 1) * size : page * size]}
+
+    def _job(self, repo: FakeRepo, sha: str, run: Mapping[str, Any]) -> dict[str, Any]:
+        """A check run's job as GitHub documents it."""
+        url = f"{API}/repos/{repo.full_name}/actions"
         workflow_run = run.get("run_id") or 9000
         steps = [
             {"name": name, "number": at + 1, "status": "completed", "conclusion": conclusion}
             for at, (name, conclusion) in enumerate(run["steps"])
         ]
-        return 200, {
+        return {
             **{"id": run["id"], "node_id": f"J_{run['id']}", "run_id": workflow_run},
+            "run_attempt": run.get("attempt") or 1,
             "name": run["name"],
             **{"run_url": f"{url}/runs/{workflow_run}", "url": f"{url}/jobs/{run['id']}"},
             "html_url": None,

@@ -415,3 +415,120 @@ def test_node_entries_are_read_only_at_the_margin_whole_and_without_their_durati
         "Error: x",
     ]
     assert all(t in text for t in said["tests"])
+
+
+# sy-ci-read-jobs-behind-aggregate-check: a required check that is an aggregate job (Rove's
+# `API CI result`, which only reports whether the run's other jobs passed) names no failing test
+# in its own log; the failed jobs of the same workflow run and attempt are read for them, each
+# test with its job's name, and the fix round receives them.
+AGGREGATE = "API CI result"
+RESULT = (
+    'Run if [ "failure" != "success" ]; then',
+    "api-tests: failure",
+    "##[error]Process completed with exit code 1.",
+)
+RUN = 77_001
+
+
+def aggregate_world(w: World, *, attempt: int = 2) -> str:
+    """A head whose required check `API CI result` failed because `api-tests` did, in workflow
+    run `RUN`'s `attempt`; an earlier attempt's `api-tests` named another test."""
+    w.fake.granted["walwarden"]["actions"] = "read"
+    head = w.open().head
+    w.fake.protect(w.repo, "main", [AGGREGATE])
+    for name, conclusion, log, at in (
+        ("api-tests", "failure", actions_log(*NODE), attempt),
+        ("lint", "success", actions_log("ok"), attempt),
+        ("api-tests", "failure", actions_log(*PYTEST), attempt - 1),
+        (AGGREGATE, "failure", actions_log(*RESULT), attempt),
+    ):
+        w.fake.check(
+            w.repo,
+            head,
+            name,
+            conclusion,
+            again=True,
+            output={"title": "", "summary": ""},
+            log=log,
+            workflow_run=RUN,
+            attempt=at,
+        )
+    return head
+
+
+def test_aggregate_case_1_the_failed_jobs_behind_a_check_that_names_no_test_are_read() -> None:
+    with world() as w:
+        head = aggregate_world(w)
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        assert red.detail["failed"] == [AGGREGATE]
+        said = read(red, AGGREGATE)
+        # api-tests' tests of the same attempt, with its job's name; not the earlier attempt's.
+        assert [(t["test"], t["job"]) for t in said["failed_tests"]] == [
+            (f"test/a.test.ts:77 {VIEWER}", "api-tests"),
+            (f"test/b.test.ts:12 {SECOND}", "api-tests"),
+        ]
+        assert ONE not in said["tests"] and readable(red.detail["output"])
+        # Through the item: the fix round's brief has the test and the job it failed in.
+        fakes = OnGitHub(
+            script={"fixing-checks": [{"outcome": "stuck", "detail": {"reason": "stop here"}}]},
+            ci=ci_on(w, Looks()),
+        )
+        assert stopped_or_merged(fakes, TABLE) == "escalated"
+        assert OUTPUT_UNAVAILABLE not in [e.get("outcome") for e in fakes.events]
+        (fix,) = fakes.calls_for("fixing-checks")
+        assert fix["detail"]["head"] == head and fix["detail"]["failed"] == [AGGREGATE]
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        made = brief(FIX, Work(LANE, REPO, {"outcome": "o"}), dict(fix), config)
+        assert f"test/a.test.ts:77 {VIEWER}" in made["text"] and "api-tests" in made["text"]
+
+
+def test_aggregate_case_2_a_check_whose_own_log_names_tests_reads_no_other_job() -> None:
+    with world() as w:
+        w.fake.granted["walwarden"]["actions"] = "read"
+        head = w.open().head
+        for name, log in (("api-tests", actions_log(*NODE)), ("test", actions_log(*PYTEST))):
+            w.fake.check(
+                w.repo,
+                head,
+                name,
+                "failure",
+                output={"title": "", "summary": ""},
+                log=log,
+                workflow_run=RUN,
+            )
+        w.fake.protect(w.repo, "main", ["test"])
+        red = look(ci_on(w, Looks()))
+        assert red.outcome == "red", red.detail
+        said = read(red)
+        assert said["tests"] == [ONE, TWO] and all("job" not in t for t in said["failed_tests"])
+        assert w.calls("actions/list-jobs-for-workflow-run-attempt") == 0
+        assert w.calls(DOWNLOAD) == 1
+
+
+def test_aggregate_case_3_other_failed_jobs_whose_logs_are_unreadable_stay_as_today() -> None:
+    for status in (404, 410):
+        with world() as w:
+            head = aggregate_world(w)
+            (api,) = [
+                r for r in w.repo.runs[head] if r["name"] == "api-tests" and r["attempt"] == 2
+            ]
+            w.fake.gone_logs[api["id"]] = status  # GitHub gives no log for api-tests
+            ci = ci_on(w, Looks())
+            # The aggregate's own log was read: red on it as today, naming no test.
+            for _ in range(2):
+                red = look(ci)
+                assert red.outcome == "red", (status, red.detail)
+                said = read(red, AGGREGATE)
+                assert said["tests"] == [] and "api-tests: failure" in said["entry"]["log"]
+            # Unkept (the jobs behind it were not all read), so each look asks again.
+            assert len([s for s in w.fake.seen(DOWNLOAD) if str(api["id"]) in s.path]) == 2
+    # Not one of the run's jobs has a log GitHub gives: unavailable as today.
+    with world() as w:
+        head = aggregate_world(w)
+        for run in w.repo.runs[head]:
+            w.fake.gone_logs[run["id"]] = 410
+        ci = ci_on(w, Looks())
+        assert look(ci).outcome is None
+        seen = look(ci)
+        assert seen.outcome == OUTPUT_UNAVAILABLE and seen.detail["fault"] == "pipeline"

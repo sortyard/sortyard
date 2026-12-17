@@ -76,6 +76,11 @@ LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # kernel or a restarted one, is not read again; a read that failed is not kept, so the run seen
 # again is read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
+# A failed check whose own log names no failed test (an aggregate job, such as one that reports
+# only whether its run's other jobs passed) has the tests the other failed jobs of its workflow
+# run and attempt name: at most `BEHIND` of those jobs are read, from at most `PAGES` pages of
+# the run's job listing (sy-ci-read-jobs-behind-aggregate-check).
+BEHIND, PAGES, GONE = 5, 3, (404, 410)
 LINE_HEAD = 16_384  # bytes of a log line `Summaries` reads it by
 Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
@@ -660,13 +665,22 @@ class CheckOutput(HttpGitHub):
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
 
-    def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
+    def _job_read(
+        self, repository: str, job: int, deadline: float, logs: Token | None = None
+    ) -> tuple[str, Read]:
         """A failed check run's log tail and `failure`, read from its job once (`READS`). A read
         that failed (why, and no `failure`) is not kept: the run seen again is asked for again,
         so a transient failure does not stand for the run's output (sy-red-carries-failure). A
         kept read is private Actions output: it is given only once a token that reads Actions is
-        had now."""
-        logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
+        had now. A job whose own log names no failed test (an aggregate job that
+        only reports whether the run's other jobs passed) has the failed tests of the other
+        failed jobs of its workflow run and attempt added, each with its job's name (`_behind`,
+        sy-ci-read-jobs-behind-aggregate-check); a read whose other jobs could not all be read
+        is given, but not kept, so the run seen again reads them again. `logs` is the token a
+        read of the jobs behind another is made with (and they are not read behind it)."""
+        behind = logs is None
+        if logs is None:
+            logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
         done = self._reads.get((repository, job)) or self._kept(repository, job, deadline)
         if done is None:
             try:
@@ -680,11 +694,71 @@ class CheckOutput(HttpGitHub):
                 done = (self._tail(whole), {**made, **({"summary_line": total} if total else {})})
             except FAILED as error:
                 return why(error), None
+            if behind and not done[1]["failed_tests"]:
+                found, whole_read = self._behind(logs, repository, job, said, deadline)
+                if found:
+                    more = {**done[1], "failed_tests": found["failed_tests"]}
+                    if "summary_line" not in more and found.get("summary_line"):
+                        more["summary_line"] = found["summary_line"]
+                    done = (done[0], more)
+                if not whole_read:
+                    return done
             self._keep(repository, job, done, deadline)
         self._reads[(repository, job)] = done
         while len(self._reads) > READS:
             self._reads.pop(next(iter(self._reads)))
         return done
+
+    def _behind(
+        self, token: Token, repository: str, job: int, said: Mapping[str, Any], deadline: float
+    ) -> tuple[dict[str, Any], bool]:
+        """The failed tests named by the other failed jobs (at most `BEHIND` of them) of the
+        workflow run and attempt job `job` (its reply `said`) ran in, each with its job's name
+        (`job`), at most `TESTS` in all, and the first summary line among them; and whether
+        every one of those jobs was read. A job whose log is not given (404, 410) names none,
+        as before (sy-ci-read-jobs-behind-aggregate-check)."""
+        run, attempt = said.get("run_id"), said.get("run_attempt") or 1
+        if not isinstance(run, int) or not isinstance(attempt, int):
+            return {}, True
+        jobs: list[dict[str, Any]] = []
+        path = f"/repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs"
+        try:
+            for page in range(1, PAGES + 1):
+                query = urllib.parse.urlencode({"per_page": 100, "page": page})
+                reply = json.loads(self._get(path, token, deadline, LISTING, query)[0])
+                got = [j for j in reply["jobs"] if isinstance(j, dict)]
+                jobs += got
+                if not got or page * 100 >= int(reply["total_count"]):
+                    break
+        except GitHubError as error:  # a run GitHub has not (404, 410) has no job to read
+            return {}, error.status in GONE
+        except FAILED:
+            return {}, False
+        tests: list[dict[str, str]] = []
+        total, whole = "", True
+        others = [
+            each
+            for each in jobs
+            if each.get("conclusion") in STEP_FAILED
+            and each.get("id") != job
+            and isinstance(each.get("id"), int)
+        ]
+        for each in others[:BEHIND]:
+            if each.get("status") == "completed":
+                self._jobs[(repository, int(each["id"]))] = each
+            _, read = self._job_read(repository, int(each["id"]), deadline, token)
+            if read is None:
+                whole = False
+                continue
+            name = clean(each.get("name"))[:LINE]
+            for test in read.get("failed_tests") or ():
+                if len(tests) < TESTS:
+                    tests.append({**test, "job": name})
+            total = total or str(read.get("summary_line") or "")
+        while len(self._jobs) > READS:
+            self._jobs.pop(next(iter(self._jobs)))
+        made: dict[str, Any] = {"failed_tests": tests} if tests else {}
+        return ({**made, "summary_line": total} if made and total else made), whole
 
     def _kept(self, repository: str, job: int, deadline: float) -> tuple[str, Read] | None:
         """A run's read kept in the database; none without one, or when it cannot be read within
