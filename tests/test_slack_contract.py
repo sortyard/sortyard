@@ -23,6 +23,7 @@ from tests.fake_slack import (
     TEAM_ID,
     FakeSlack,
     check_response,
+    check_response_headers,
     response_schema,
 )
 
@@ -72,6 +73,9 @@ def test_case9_every_call_matches_the_description(slack: FakeSlack, adapter: Not
         # Each response, the 429 included, is a documented one (check_response raises otherwise).
         assert call.status in (200, 429), call
         check_response(call.method, call.status, call.response)
+        check_response_headers(call.method, call.status, call.headers)
+        if call.status == 429:
+            assert call.headers["Retry-After"].isdigit() and int(call.headers["Retry-After"]) >= 0
         if call.status == 200:
             code = "200" if call.response.get("ok") is True else "default"
             jsonschema.Draft4Validator(response_schema(call.method, code)).validate(call.response)
@@ -110,5 +114,10 @@ def test_the_contract_holds_response_shapes_the_fragment_leaves_open() -> None:
     check_response("chat.update", 429, {"ok": False, "error": "ratelimited"})
     with pytest.raises(jsonschema.ValidationError):
         check_response("chat.update", 429, {"ok": False, "error": "something_else"})
+    # A 429 carries Retry-After, a non-negative whole number of seconds.
+    check_response_headers("chat.update", 429, {"Retry-After": "0"})
+    for bad in ({}, {"Retry-After": "-1"}, {"Retry-After": "soon"}, {"Retry-After": "1.5"}):
+        with pytest.raises(AssertionError):
+            check_response_headers("chat.update", 429, bad)
     with pytest.raises(AssertionError):
         check_response("chat.update", 502, {"ok": False, "error": "ratelimited"})

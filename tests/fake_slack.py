@@ -70,6 +70,24 @@ def check_params(method: str, params: dict[str, str]) -> None:
             raise FakeSlackViolation(f"{method}: missing required parameter {name!r}")
 
 
+def response_headers(status: int) -> dict[str, str]:
+    """The headers the fake answers with beside the body: Slack's rate-limit answer carries
+    Retry-After, the seconds to wait (docs.slack.dev/apis/web-api/rate-limits)."""
+    headers = {"Content-Type": "application/json"}
+    if status == 429:
+        headers["Retry-After"] = "30"
+    return headers
+
+
+def check_response_headers(method: str, status: int, headers: dict[str, str]) -> None:
+    """Fails unless the headers of a `status` answer are documented ones: a 429 carries
+    Retry-After as a non-negative whole number of seconds."""
+    if status == 429:
+        retry_after = {k.lower(): v for k, v in headers.items()}.get("retry-after")
+        if retry_after is None or not retry_after.isascii() or not retry_after.isdigit():
+            raise FakeSlackViolation(f"{method}: a 429 without a non-negative Retry-After")
+
+
 def check_response(method: str, status: int, body: dict[str, Any]) -> None:
     """Fails unless `body` is a documented response of `method` with `status`: a 200 against
     the fragment's schemas, a 429 against Slack's documented rate-limit body; no other status."""
@@ -95,6 +113,7 @@ class Call:
     status: int
     response: dict[str, Any]
     authorization: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -121,10 +140,9 @@ class FakeSlack:
                 status, body = fake.handle(self.path, dict(self.headers.items()), raw)
                 data = json.dumps(body).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                for name, value in response_headers(status).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(data)))
-                if status == 429:
-                    self.send_header("Retry-After", "30")
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -158,7 +176,9 @@ class FakeSlack:
             self.calls.append(Call(method, params, 400, {"violation": str(violation)}))
             return 400, {"ok": False, "error": "invalid_arguments"}
         check_response(method, status, body)
-        self.calls.append(Call(method, params, status, body, authorization))
+        headers = response_headers(status)
+        check_response_headers(method, status, headers)
+        self.calls.append(Call(method, params, status, body, authorization, headers))
         return status, body
 
     def _answer(
