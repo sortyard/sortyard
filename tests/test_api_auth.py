@@ -270,3 +270,160 @@ def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
             [auth.hash_token(issued.body["token"])],
         )
     assert api.call("GET", "/v1/session", token=issued.body["token"]).status == 401
+
+
+# --- issueOperatorToken (sy-api-operator-token-issue-v2) -----------------------------------
+#
+# An admin issues a break-glass operator token for a role binding through the API, under the
+# CLI's rules (`sortyard-api --issue-operator-token <binding> --on-behalf-of <human>`).
+
+
+def issue_operator(api: Api, rbid: str, body: Any, role: str = "admin") -> Any:
+    return api.ws("POST", f"/role-bindings/{rbid}/operator-tokens", role, body)
+
+
+def tokens_of(api: Api, rbid: str) -> int:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.api_token WHERE role_binding_id = %s", [rbid]
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def text_of(api: Api, table: str) -> str:
+    with api.db() as conn:
+        rows = conn.execute(f"SELECT t::text FROM sortyard.{table} AS t").fetchall()
+    return "\n".join(r[0] for r in rows)
+
+
+@requires_postgres
+def test_case_1_an_admin_issues_a_break_glass_operator_token_shown_once(api: Api) -> None:
+    """CASE 1. The response holds the token once; it authenticates with the binding's current
+    role, and its actions are flagged break_glass and name the accountable human."""
+    api.insert("operator", operator("op-glass"))
+    api.insert("role_binding", role_binding("rb-glass", "operator", "op-glass", "operator"))
+    api.insert("decision", decision("dec-glass", "proj-a"))
+
+    issued = issue_operator(api, "rb-glass", {"on_behalf_of": "jo-oncall"})
+    assert issued.status == 201, issued.body
+    body = issued.body
+    token = body["token"]
+    assert token.startswith("sy_")
+    assert body["role"] == "operator"
+    assert body["role_binding_id"] == "rb-glass"
+    assert body["break_glass"] is True
+    assert body["on_behalf_of"] == {"kind": "human", "id": "jo-oncall"}
+    assert body["expires_at"]
+
+    # It authenticates as the binding's operator, with the binding's role.
+    session = api.call("GET", "/v1/session", token=token)
+    assert session.status == 200, session.body
+    assert session.body["role"] == "operator"
+    assert session.body["actor"] == {"kind": "operator", "id": "op-glass"}
+
+    # Its action is flagged break_glass and names the human it was issued for.
+    assert answer(api, "dec-glass", token).status == 200
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'id' = 'dec-glass'"
+            " ORDER BY recorded_at DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    assert row[0]["break_glass"] is True
+    assert row[0]["on_behalf_of"] == {"kind": "human", "id": "jo-oncall"}
+
+    # The binding's current role: changed to viewer, the same token now acts as a viewer.
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.role_binding SET doc = jsonb_set(doc, '{role}', '\"viewer\"')"
+            " WHERE id = 'rb-glass'"
+        )
+    session = api.call("GET", "/v1/session", token=token)
+    assert session.status == 200, session.body
+    assert session.body["role"] == "viewer"
+    api.insert("decision", decision("dec-glass2", "proj-a"))
+    assert answer(api, "dec-glass2", token).status == 403
+
+    # The value is never readable again: only its hash is stored, and no record holds it.
+    with api.db() as conn:
+        stored = conn.execute(
+            "SELECT token_sha256, break_glass, on_behalf_of FROM sortyard.api_token"
+            " WHERE role_binding_id = 'rb-glass'"
+        ).fetchall()
+    assert stored == [(auth.hash_token(token), True, {"kind": "human", "id": "jo-oncall"})]
+    for table in ("api_token", "audit_log", "event"):
+        assert token not in text_of(api, table), table
+
+
+@requires_postgres
+def test_case_2_issuance_is_refused_without_a_human_for_a_disabled_operator_or_unnamed_project(
+    api: Api,
+) -> None:
+    """CASE 2. No accountable human, a disabled operator, a project binding without its
+    project: refused, and no token is stored."""
+    api.insert("operator", operator("op-refused"))
+    api.insert("role_binding", role_binding("rb-refused", "operator", "op-refused", "operator"))
+    for body in ({}, {"on_behalf_of": ""}, {"on_behalf_of": "   "}, {"on_behalf_of": None}):
+        reply = issue_operator(api, "rb-refused", body)
+        assert reply.status == 422, (body, reply.body)
+        assert "token" not in (reply.body or {})
+    assert tokens_of(api, "rb-refused") == 0
+
+    api.insert("operator", {**operator("op-off"), "state": "disabled"})
+    api.insert("role_binding", role_binding("rb-off", "operator", "op-off", "operator"))
+    reply = issue_operator(api, "rb-off", {"on_behalf_of": "jo-oncall"})
+    assert reply.status == 422, reply.body
+    assert "disabled" in reply.body["detail"]
+    assert tokens_of(api, "rb-off") == 0
+
+    api.insert(
+        "role_binding",
+        {**role_binding("rb-noproj", "operator", "op-refused", "operator"), "scope": UNNAMED},
+    )
+    reply = issue_operator(api, "rb-noproj", {"on_behalf_of": "jo-oncall"})
+    assert reply.status == 422, reply.body
+    assert "names no project" in reply.body["detail"]
+    assert tokens_of(api, "rb-noproj") == 0
+
+    # A service account's binding gets no operator token either.
+    reply = issue_operator(api, "rb-sensor", {"on_behalf_of": "jo-oncall"})
+    assert reply.status == 409, reply.body
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.api_token WHERE role_binding_id = 'rb-sensor'"
+            " AND break_glass"
+        ).fetchone()
+    assert row == (0,)
+
+
+@requires_postgres
+def test_case_3_a_non_admin_is_refused_and_the_issue_is_audited_without_the_token(
+    api: Api,
+) -> None:
+    """CASE 3. A non-admin is 403; an admin's issue is audited, without the token's value."""
+    api.insert("operator", operator("op-audit"))
+    api.insert("role_binding", role_binding("rb-audit", "operator", "op-audit", "viewer"))
+    for role in ("operator", "viewer", "filer", "conductor", "sensor"):
+        reply = issue_operator(api, "rb-audit", {"on_behalf_of": "jo-oncall"}, role)
+        assert reply.status == 403, (role, reply.body)
+    assert tokens_of(api, "rb-audit") == 0
+
+    issued = issue_operator(api, "rb-audit", {"on_behalf_of": "jo-oncall"})
+    assert issued.status == 201, issued.body
+    token, token_id = issued.body["token"], issued.body["token_id"]
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = 'api_token'"
+            " AND doc -> 'object' ->> 'id' = %s",
+            [token_id],
+        ).fetchall()
+    assert len(rows) == 1
+    entry = rows[0][0]
+    assert entry["action"] == "create"
+    assert entry["actor"] == {"kind": "operator", "id": "op-admin"}
+    assert entry["after"]["role_binding_id"] == "rb-audit"
+    assert entry["after"]["on_behalf_of"] == {"kind": "human", "id": "jo-oncall"}
+    assert entry["after"]["break_glass"] is True
+    assert token not in str(entry)
+    assert auth.hash_token(token) not in str(entry)

@@ -1243,6 +1243,22 @@ def issue_service_account_token(req: Request) -> Reply:
     return Reply(201, issued.body())
 
 
+@handles("issueOperatorToken")
+def issue_operator_token(req: Request) -> Reply:
+    """A break-glass operator token for an operator-role binding, under the CLI's rules
+    (`auth.issue_operator_token_by_api`); its value is in this response only."""
+    body = auth.issue_operator_token_by_api(
+        req.conn,
+        req.workspace_id,
+        req.params["role_binding_id"],
+        object_body(req),
+        req.actor,
+        req.token_ttl_seconds,
+        issuer_project_id=req.principal.project_id,
+    )
+    return Reply(201, body)
+
+
 # --- the kernel's tracker view (HARNESS-V3 §3.2) --------------------------------------------
 #
 # The item workflow owns item state and sortyard.kernel.ledger records it. These operations
