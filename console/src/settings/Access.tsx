@@ -5,7 +5,7 @@ import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
-import { ApiError, Unauthorized, type Session } from "../shell/session";
+import { ApiError, Unauthorized, getToken, type Session } from "../shell/session";
 import {
   AGENT_ROLES,
   WORKSPACE_ROLES,
@@ -21,6 +21,7 @@ import {
   type ApiToken,
   type Member,
   type RoleBinding,
+  type ServiceAccountIssue,
   type WorkspaceRole,
 } from "./access-api";
 
@@ -28,7 +29,11 @@ import {
 // bindings with their live tokens, and issuing a break-glass operator or service-account token.
 // Hand-built, never an agent-generated view. Every change asks first; an issued token's value is
 // shown once, in one dialog, held only in that dialog's state, and gone when it closes. Only an
-// admin session gets action controls: an operator or viewer sees the lists alone.
+// admin session gets action controls: an operator or viewer sees the lists (members, bindings and
+// their tokens' metadata) alone. Changing or removing a member is a person's own signed-in
+// session's (members.py, `session_required`): an admin on a break-glass token is not offered it.
+// Overlapping refreshes apply only the newest answer, so an older list never puts back a revoked
+// token or a removed member.
 
 const when = (iso: string) => new Date(iso).toLocaleString();
 const reasonOf = (e: unknown) => {
@@ -41,6 +46,16 @@ const reasonOf = (e: unknown) => {
 const scopeText = (b: RoleBinding) => (b.scope.kind === "project" ? `project ${b.scope.ref}` : "whole workspace");
 
 type Note = { kind: "done" | "refused"; text: string } | null;
+
+/** Each call starts a load and answers whether it is still the newest one when it settles: a
+ * refresh answered after a later one began is dropped, never applied over it. */
+function useLatest() {
+  const seq = useRef(0);
+  return useCallback(() => {
+    const mine = ++seq.current;
+    return () => mine === seq.current;
+  }, []);
+}
 
 function NoteLine({ note }: { note: Note }) {
   if (!note) return null;
@@ -274,19 +289,38 @@ function IssueForm({
   const [open, setOpen] = useState(false);
   const [onBehalf, setOnBehalf] = useState("");
   const [agentRole, setAgentRole] = useState<AgentRole>(AGENT_ROLES[0]);
+  const [projectId, setProjectId] = useState("");
+  const [stageRunId, setStageRunId] = useState("");
   const [busy, setBusy] = useState(false);
+  // What the agent role is confined to (auth.issue_service_account_token): a build-worker to one
+  // stage run; a sensor or grooming agent to a project, which a project binding supplies itself;
+  // a conductor or notifier is workspace-wide.
+  const bound = binding.scope.kind === "project" ? (binding.scope.ref ?? null) : null;
+  const asksStageRun = service && agentRole === "build-worker";
+  const asksProject = service && !bound && (agentRole === "sensor" || agentRole === "grooming-agent");
+  const missing = service
+    ? (asksStageRun && !stageRunId.trim()) || (asksProject && agentRole === "sensor" && !projectId.trim())
+    : !onBehalf.trim();
+  const request = (): ServiceAccountIssue => {
+    const out: ServiceAccountIssue = { agent_role: agentRole };
+    if (asksStageRun) out.stage_run_id = stageRunId.trim();
+    if (asksProject && projectId.trim()) out.project_id = projectId.trim();
+    return out;
+  };
   const [shown, setShown] = useState<{ value: string; expiresAt: string } | null>(null);
 
   async function issue(ev: FormEvent) {
     ev.preventDefault();
-    if (busy || (!service && !onBehalf.trim())) return;
+    if (busy || missing) return;
     setBusy(true);
     try {
       const res = service
-        ? await issueServiceAccountToken(workspaceId, binding.id, agentRole)
+        ? await issueServiceAccountToken(workspaceId, binding.id, request())
         : await issueOperatorToken(workspaceId, binding.id, onBehalf.trim());
       setOpen(false);
       setOnBehalf("");
+      setProjectId("");
+      setStageRunId("");
       setShown({ value: res.token, expiresAt: res.expires_at });
     } catch (e) {
       if (!(e instanceof Unauthorized)) onNote({ kind: "refused", text: `Refused: ${reasonOf(e)}` });
@@ -317,18 +351,39 @@ function IssueForm({
   return (
     <form onSubmit={issue} className="flex flex-wrap items-end gap-2">
       {service ? (
-        <div className="flex flex-col gap-1">
-          <label htmlFor={`${ids}-agent`} className="text-xs">
-            Agent role
-          </label>
-          <Select id={`${ids}-agent`} value={agentRole} onChange={(e) => setAgentRole(e.target.value as AgentRole)}>
-            {AGENT_ROLES.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </Select>
-        </div>
+        <>
+          <div className="flex flex-col gap-1">
+            <label htmlFor={`${ids}-agent`} className="text-xs">
+              Agent role
+            </label>
+            <Select id={`${ids}-agent`} value={agentRole} onChange={(e) => setAgentRole(e.target.value as AgentRole)}>
+              {AGENT_ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </Select>
+          </div>
+          {asksProject && (
+            <div className="flex flex-col gap-1">
+              <label htmlFor={`${ids}-project`} className="text-xs">
+                {agentRole === "sensor" ? "Project" : "Project (optional)"}
+              </label>
+              <Input id={`${ids}-project`} value={projectId} autoComplete="off" onChange={(e) => setProjectId(e.target.value)} />
+            </div>
+          )}
+          {asksStageRun && (
+            <div className="flex flex-col gap-1">
+              <label htmlFor={`${ids}-stage-run`} className="text-xs">
+                Stage run
+              </label>
+              <Input id={`${ids}-stage-run`} value={stageRunId} autoComplete="off" onChange={(e) => setStageRunId(e.target.value)} />
+            </div>
+          )}
+          {bound && agentRole !== "build-worker" && (
+            <span className="text-xs text-slate-500 dark:text-slate-400">Confined to project {bound}</span>
+          )}
+        </>
       ) : (
         <div className="flex flex-col gap-1">
           <label htmlFor={`${ids}-who`} className="text-xs">
@@ -337,7 +392,7 @@ function IssueForm({
           <Input id={`${ids}-who`} value={onBehalf} autoComplete="off" onChange={(e) => setOnBehalf(e.target.value)} />
         </div>
       )}
-      <Button type="submit" size="sm" disabled={busy || (!service && !onBehalf.trim())}>
+      <Button type="submit" size="sm" disabled={busy || missing}>
         Issue
       </Button>
       <Button type="button" size="sm" variant="outline" onClick={() => setOpen(false)}>
@@ -361,17 +416,23 @@ function BindingCard({
   const ids = useId();
   const [tokens, setTokens] = useState<ApiToken[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const begin = useLatest();
   const load = useCallback(async () => {
+    const newest = begin();
     try {
-      setTokens(await listTokens(workspaceId, binding.id));
+      const listed = await listTokens(workspaceId, binding.id);
+      if (!newest()) return;
+      setTokens(listed);
       setError(null);
     } catch (e) {
-      if (!(e instanceof Unauthorized)) setError(reasonOf(e));
+      if (newest() && !(e instanceof Unauthorized)) setError(reasonOf(e));
     }
-  }, [workspaceId, binding.id]);
+  }, [workspaceId, binding.id, begin]);
   useEffect(() => {
-    if (canAct) void load();
-  }, [canAct, load]);
+    void load();
+    // A load still in flight when the card goes is dropped.
+    return () => void begin();
+  }, [load, begin]);
 
   async function revoke(tokenId: string) {
     try {
@@ -385,8 +446,7 @@ function BindingCard({
   }
 
   let body: ReactNode;
-  if (!canAct) body = <p className="text-sm text-slate-500 dark:text-slate-400">Tokens are listed to admins only.</p>;
-  else if (error) body = <p className="text-sm text-red-600 dark:text-red-400">Tokens could not be listed: {error}</p>;
+  if (error) body = <p className="text-sm text-red-600 dark:text-red-400">Tokens could not be listed: {error}</p>;
   else if (!tokens) body = <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>;
   else if (!tokens.length) body = <p className="text-sm text-slate-500 dark:text-slate-400">No live tokens.</p>;
   else
@@ -417,27 +477,43 @@ function BindingCard({
 export function Access({ session }: { session: Session }) {
   const workspaceId = session.workspace_id;
   const canAct = session.role === "admin";
+  // A person's own signed-in session (the cookie: no break-glass token held) changes members.
+  const signedIn = getToken() === null;
   const [members, setMembers] = useState<Member[] | null>(null);
   const [bindings, setBindings] = useState<RoleBinding[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<Note>(null);
   const [attempt, setAttempt] = useState(0);
 
+  const beginMembers = useLatest();
+  const beginBindings = useLatest();
   const loadMembers = useCallback(async () => {
+    const newest = beginMembers();
     try {
-      setMembers(await listMembers(workspaceId));
+      const listed = await listMembers(workspaceId);
+      if (newest()) setMembers(listed);
     } catch (e) {
-      if (!(e instanceof Unauthorized)) setError(`Members could not be listed: ${reasonOf(e)}`);
+      if (newest() && !(e instanceof Unauthorized)) setError(`Members could not be listed: ${reasonOf(e)}`);
     }
-  }, [workspaceId]);
+  }, [workspaceId, beginMembers]);
 
   useEffect(() => {
     setError(null);
     void loadMembers();
-    listRoleBindings(workspaceId).then(setBindings, (e) => {
-      if (!(e instanceof Unauthorized)) setError(`Role bindings could not be listed: ${reasonOf(e)}`);
-    });
-  }, [workspaceId, loadMembers, attempt]);
+    const newest = beginBindings();
+    listRoleBindings(workspaceId).then(
+      (listed) => {
+        if (newest()) setBindings(listed);
+      },
+      (e) => {
+        if (newest() && !(e instanceof Unauthorized)) setError(`Role bindings could not be listed: ${reasonOf(e)}`);
+      },
+    );
+    return () => {
+      beginMembers();
+      beginBindings();
+    };
+  }, [workspaceId, loadMembers, attempt, beginMembers, beginBindings]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -447,6 +523,7 @@ export function Access({ session }: { session: Session }) {
           Who is in this workspace, with which role, and the tokens each role binding holds. A token is shown once, when
           it is issued, and never again.
           {!canAct && " Only a workspace admin can change them."}
+          {canAct && !signedIn && " Changing or removing a member needs your own signed-in session, not a break-glass token."}
         </p>
       </div>
       {error && (
@@ -471,7 +548,7 @@ export function Access({ session }: { session: Session }) {
                 key={m.principal_id}
                 workspaceId={workspaceId}
                 member={m}
-                canAct={canAct}
+                canAct={canAct && signedIn}
                 onChanged={(n) => {
                   setNote(n);
                   void loadMembers();

@@ -447,17 +447,24 @@ def test_case_2_a_revoked_token_is_refused_the_others_work_and_the_revoke_is_aud
 def test_case_3_tokens_are_an_admins_and_a_project_admin_reaches_only_its_project(
     api: Api,
 ) -> None:
-    """CASE 3: listing tokens and revoking are admin only (403 otherwise); a project-scoped
-    admin sees and revokes only its project's."""
+    """CASE 3: revoking is admin only (403 otherwise); an operator or viewer lists the tokens,
+    read only (sy-console-access-v2); a project-scoped admin sees and revokes only its
+    project's."""
     api.insert("role_binding", role_binding("rb-sa-p", "agent", "sa-p", "agent-service-account"))
     in_a = api.issue("grooming-agent", "rb-sa-p", project_id="proj-a").body["token"]
     in_b = api.issue("grooming-agent", "rb-sa-p", project_id="proj-b").body["token"]
     a_id, b_id = token_id(api, in_a), token_id(api, in_b)
     tasks = f"/v1/workspaces/{WS}/tasks"
 
-    for role in ("operator", "viewer", "filer", "conductor", "grooming-agent", "sensor"):
+    for role in ("filer", "conductor", "grooming-agent", "sensor"):
         assert tokens_of(api, "rb-sa-p", role).status == 403, role
+    for role in ("operator", "viewer", "filer", "conductor", "grooming-agent", "sensor"):
         assert revoke(api, "rb-sa-p", a_id, role).status == 403, role
+    for role in ("operator", "viewer"):
+        read = tokens_of(api, "rb-sa-p", role)
+        assert read.status == 200, (role, read.body)
+        assert {t["id"] for t in read.body["items"]} == {a_id, b_id}
+        holds_no_secret(api, read.body, (in_a, in_b))
     assert api.call("GET", tasks, token=in_a).status == 200
 
     # A project-scoped admin: proj-a's bindings and tokens only.
@@ -558,6 +565,11 @@ def test_a_project_operator_or_viewer_learns_nothing_of_workspace_wide_bindings(
         assert ids == own, ids
         assert not ids & wide
         assert tokens_of(api, "rb-sa-ww", None, token).status == 403
+        # Its own project's bindings' tokens it reads, without a value.
+        own_tokens = tokens_of(api, "rb-sa-own-a", None, token)
+        assert own_tokens.status == 200, own_tokens.body
+        holds_no_secret(api, own_tokens.body)
+        assert tokens_of(api, "rb-admin", None, token).status == 403
     # The project admin still finds the workspace-wide binding holding its project's token.
     ids = listed(padmin)
     assert "rb-sa-ww" in ids and "rb-admin" not in ids, ids

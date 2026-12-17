@@ -4,10 +4,11 @@
   person role. A project-scoped operator or viewer sees only the bindings scoped to its own
   project; a project-scoped admin also sees the workspace-wide bindings holding a live token in
   its project.
-- **listRoleBindingTokens** (`/role-bindings/{role_binding_id}/tokens`): an admin's. The
-  binding's live tokens (neither revoked nor expired): id, kind, role, issued, expires,
-  break-glass and on whose behalf. Never the token or its SHA-256: tokens are stored only as
-  the hash (``sortyard.api_token``), and the hash is never selected here.
+- **listRoleBindingTokens** (`/role-bindings/{role_binding_id}/tokens`): any person role, read
+  only (sy-console-access-v2: Settings > Access shows an operator or viewer the lists without
+  actions). The binding's live tokens (neither revoked nor expired): id, kind, role, issued,
+  expires, break-glass and on whose behalf. Never the token or its SHA-256: tokens are stored
+  only as the hash (``sortyard.api_token``), and the hash is never selected here.
 - **revokeToken** (`/role-bindings/{role_binding_id}/tokens/{token_id}`): an admin's. Sets
   ``revoked_at`` in one compare-and-set (`auth.authenticate` refuses it from the next request
   on), writes an AuditLog entry and a ledger Event in the same transaction, and touches no other
@@ -16,7 +17,9 @@
 
 A project-scoped admin reaches only its own project's tokens: every token of a binding scoped
 to its project, and on a workspace-wide binding the tokens confined to its project (as
-issuance lets it issue them, `auth.issue_service_account_token`). A token's project is its
+issuance lets it issue them, `auth.issue_service_account_token`). A project-scoped operator or
+viewer reads the tokens of its own project's bindings only: a workspace-wide binding, which
+listRoleBindings never shows it, is 403. A token's project is its
 ``project_id`` or, for a build-worker token (confined by ``stage_run_id`` only), its stage
 run's task's project: the one place that is worked out is ``_PROJECT``. Anything else is 403.
 listRoleBindings shows such an admin the workspace-wide bindings holding a live token of its
@@ -117,6 +120,9 @@ def _binding(req: Request) -> tuple[Doc, str | None]:
     if bound is not None:
         in_project_scope(req.principal, bound)
         return binding, None
+    if req.principal.role != "admin":
+        # A project-scoped operator or viewer learns nothing of workspace-wide bindings.
+        raise forbidden(f"this token is confined to project {own!r}", "project_scope")
     return binding, own
 
 

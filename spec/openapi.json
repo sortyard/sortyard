@@ -15750,7 +15750,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Every live token (neither revoked nor expired) of the binding: its id, kind, role, when it was issued and expires, whether it is break-glass and on whose behalf. No response holds a token or its SHA-256. A project-scoped admin sees only its own project's: a binding scoped to its project, or the tokens confined to its project.",
+        "description": "Every live token (neither revoked nor expired) of the binding: its id, kind, role, when it was issued and expires, whether it is break-glass and on whose behalf. No response holds a token or its SHA-256. Any person role reads it (read only: revoking stays an admin's). A project-scoped admin sees only its own project's: a binding scoped to its project, or the tokens confined to its project. A project-scoped operator or viewer reads only the bindings scoped to its project; a workspace-wide binding is 403.",
         "responses": {
           "200": {
             "description": "OK",
@@ -15788,10 +15788,22 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator",
+          "viewer"
         ]
       }
     },

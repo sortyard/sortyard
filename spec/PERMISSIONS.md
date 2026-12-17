@@ -205,7 +205,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `updateRoleBinding` | PATCH | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `deleteRoleBinding` | DELETE | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` | design |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `issueServiceAccountToken` | POST | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
-| `listRoleBindingTokens` | GET | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
+| `listRoleBindingTokens` | GET | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `revokeToken` | DELETE | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens/{token_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `issueOperatorToken` | POST | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/operator-tokens` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `listItemProjects` | GET | `/v1/workspaces/{workspace_id}/item-projects` | implemented | `list_item_projects` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
