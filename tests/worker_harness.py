@@ -446,6 +446,20 @@ elif action == "review-growth-accept-but-retry":
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+elif action == "review-growth-accept-then-security":
+    # sy-scope-waive-carries-to-merge: as review-growth-accept, until the review of a fix after
+    # the waive (its growth names no `unlisted` entry): that fix introduced a security problem.
+    handed = brief()
+    grown = handed.get("scope_growth") or []
+    if "fix-diff-review" not in handed.get("text", ""):
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+    elif any(g.startswith("unlisted") for g in grown):
+        print(json.dumps({"verdict": "approve", "checked": ["keep-me"], "evidence": ["git diff"],
+                          "scope-growth-accepted": grown}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
 elif action == "review-growth-first-only":
     # The first review finds one ordinary thing; the review of the first fix's diff raises a
     # security problem (held: a person directs a second fix); the review of the second fix's

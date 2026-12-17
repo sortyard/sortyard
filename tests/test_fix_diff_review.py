@@ -1848,3 +1848,65 @@ def test_a_direct_at_a_scope_growth_stop_sends_a_fix_and_the_entries_still_need_
             assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_security_finding_a_fix_after_a_scope_waive_introduces_stops_for_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9 after the waive: the head fails its checks and the fix of them introduces a security
+    problem. The review of its diff is bounded by the fix-diff rule as any fix's: the item stops
+    for a person (`unanswered-after-fix`), never sent to another automatic fix."""
+
+    async def scenario() -> None:
+        actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-then-security"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _held_on_growth(w, service)
+                held = len(w.path("ITEM-1"))
+                _red_waived_head(w)
+                _answer(w, "waive")
+                await drive(w, service, _ended_after(w, held), "the security stop")
+            finally:
+                await service.kill()
+            after = w.path("ITEM-1")[held:]
+            assert after[-1] == "escalated" and after.count("fixing") == 1, after
+            assert "merged" not in after, after
+            assert len([b for b in w.ran if b["mode"] == "review"]) == 3
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+
+    asyncio.run(scenario())
+
+
+def test_a_review_after_a_scope_waive_is_bounded_before_its_growth_is_judged() -> None:
+    """R9 after the waive, as the launcher observes the review of the next fix's diff (no
+    earlier findings, since the waive closed the hold): a security finding the fix introduced,
+    or a legacy report cut to fit whose visible findings are all outside the item's scope, is
+    put to a person; neither starts another fix nor is approved."""
+    from sortyard.lane.worker import job_name
+    from tests.test_lane_worker import HEAD as REVIEWED
+    from tests.test_lane_worker import TENANT, call, result
+    from tests.test_lane_worker import world as lane_world
+
+    takes = ["approved", "findings", "unanswered-after-fix"]
+    leak = [{"key": "leak", "text": "The fix logs a token.", "kind": "security"}]
+    outside = [{"key": "infra-tag", "text": "Not pinned.", "repository": "walwarden/infra",
+                "file": "deploy.tf"}]  # fmt: skip
+    reports = {
+        "ITEM-1": result("findings", finding="leak", findings=leak),
+        "ITEM-2": result("findings", finding="infra-tag", findings=outside, dropped=2),
+    }
+    with lane_world() as w:
+        launcher = w.launcher()
+        launcher._reviewed_commit = lambda tenant, item: "c" * 40
+        launcher._last_findings = lambda tenant, item: []
+        launcher._scope_accepted = lambda tenant, item: True
+        launcher._scope_growth = lambda tenant, item: []
+        for n, (item, report) in enumerate(reports.items(), 1):
+            stay = call(item, "reviewing", n, detail={"head": REVIEWED, "outcomes": takes})
+            launcher.launch(stay)
+            w.cluster.finish(job_name(TENANT, item, n), report)
+            said = launcher.observe(stay)
+            assert said is not None and said["outcome"] == "unanswered-after-fix", (item, said)

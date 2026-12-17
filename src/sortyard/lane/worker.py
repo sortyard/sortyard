@@ -3312,17 +3312,19 @@ class Launcher:
             if not verify and not whole and earlier is not None:  # of a fix's diff (T2)
                 found = self._last_findings(tenant, item) if self._last_findings else []
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-                if found:  # only after a fix round: commits after an approval get a full verdict
-                    rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
+                # Only after a fix round (findings sent to it), or after a person's acceptance at
+                # a scope-growth stop (none sent: sy-scope-waive-carries-to-merge, CASE 2):
+                # commits after an approval get a full verdict. Both are a fix's diff, bounded by
+                # the rule (R9): a security or data-loss finding, or a report cut to fit, is put
+                # to a person before its growth is judged, never sent to another fix.
+                if found or self._accepted_scope(tenant, item):
                     bounded = fix_diff_bounded(reply, found, takes)
-                    again = repeat_finding(reply, rounds, takes, bounded, self._mask)
+                    again = None
+                    if found:
+                        rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
+                        again = repeat_finding(reply, rounds, takes, bounded, self._mask)
                     grown = self._scope_growth(tenant, item) if self._scope_growth else []
                     reply = again or growth_accepted(bounded, grown, accepted, takes)
-                elif self._accepted_scope(tenant, item):
-                    # After a person's acceptance at a scope-growth stop: the growth of the fixes
-                    # since it, judged as any fix's (sy-scope-waive-carries-to-merge, CASE 2).
-                    grown = self._scope_growth(tenant, item) if self._scope_growth else []
-                    reply = growth_accepted(reply, grown, accepted, takes)
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
