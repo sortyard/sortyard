@@ -110,7 +110,12 @@ NODE_COUNT = re.compile("^(?:#|\u2139) (tests|suites|pass|fail|cancelled|skipped
 # pytest summary or the log's end.
 NODE_HEAD = re.compile("^\u2716 failing tests:$")
 NODE_AT = re.compile(r"^test at (?:file://)?(.+?):(\d+)(?::\d+)?$")
-NODE_MARK = "\u2716 "
+# An entry's mark: a failed (or cancelled, or expected-to-fail and passed) test, or a TODO test
+# (listed with them). Its name ends with the duration (`(83058ms)`) and the reporter's directive
+# (`# EXPECTED FAILURE`, `# TODO`), which is kept; the duration is not. A name with newlines runs
+# over lines at the margin until that ending.
+NODE_MARKS = ("\u2716 ", "\u26a0 ")
+NODE_TOOK = re.compile(r"^(.*) \([\d.]+m?s\)((?: # [^\n]*)?)$")
 STEP_FAILED = ("failure", "timed_out")
 LEAST = 1_000
 NO_ROOM = "check output left out: the failed checks' names leave it no room under the cap"
@@ -367,7 +372,9 @@ class Summaries:
         # whose error is still to be read, and its name line's indentation.
         self._fails, self._at = False, ""
         self._open: dict[str, str] | None = None
-        self._depth = 0
+        # The lines of a name read so far, the place given for it, and whether it runs on.
+        self._said: list[str] = []
+        self._place, self._naming = "", False
 
     def feed(self, chunk: bytes) -> None:
         *ended, rest = chunk.split(b"\n")
@@ -410,42 +417,58 @@ class Summaries:
             self.total = ", ".join(f"{k} {v}" for k, v in self._node.items())[:LINE]
 
     def _failing(self, bare: str, line: str, ended: bool) -> None:
-        """One line read for node:test's failing-tests block: its tests and their errors."""
-        depth = len(bare) - len(bare.lstrip(" \t"))
-        if NODE_HEAD.match(line) and not depth:
-            self._fails, self._at, self._open = True, "", None
+        """One line read for node:test's failing-tests block: its tests and their errors. Only a
+        line at the margin opens an entry or gives its place: an indented line is a test's error,
+        whatever it holds (`test at ...`, a marked line), so it never names a test."""
+        flush = bare[:1] not in (" ", "\t")
+        if NODE_HEAD.match(line) and flush:
+            self._fails, self._at, self._open, self._naming = True, "", None, False
             return
         if not self._fails:
             return
-        if ended or (not depth and NODE_COUNT.match(line)):
-            self._fails, self._at, self._open = False, "", None
+        if ended or (flush and NODE_COUNT.match(line)):
+            self._fails, self._at, self._open, self._naming = False, "", None, False
             return
+        if self._naming and flush and line and not NODE_AT.match(line) and not node_mark(line):
+            # Node prints a name's newlines as they are: its name runs on to the line that ends
+            # with the duration.
+            self._said.append(line)
+            self._named()
+            return
+        self._naming = False
         if not line:
             return
-        if at := NODE_AT.match(line):
-            self._at, self._open = f"{at[1]}:{at[2]}", None
+        if not flush:
+            if self._open is not None and not self._open["error"]:
+                self._open["error"] = line[:LINE]
             return
-        if line.startswith(NODE_MARK) and (self._at or not depth):
-            name = node_name(line[len(NODE_MARK) :])
-            test = f"{self._at} {name}" if self._at else name
-            self._at, self._open, self._depth = "", None, depth
+        self._open = None
+        if at := NODE_AT.match(line):
+            self._at = f"{at[1]}:{at[2]}"
+            return
+        if mark := node_mark(line):
+            self._said, self._place, self._at = [line[len(mark) :]], self._at, ""
+            self._naming = True
             if len(self.tests) < TESTS:
-                self._open = {"test": test[:LINE], "error": ""}
+                self._open = {"test": "", "error": ""}
                 self.tests.append(self._open)
+            self._named()
             return
         self._at = ""
-        if self._open is not None and depth > self._depth:
-            self._open["error"] = line[:LINE]
-        self._open = None
+
+    def _named(self) -> None:
+        """The open entry's name, from the lines of it read so far (it ends at its duration)."""
+        said = " ".join(self._said)
+        took = NODE_TOOK.match(said)
+        name = f"{took[1]}{took[2] or ''}" if took else said
+        self._naming = self._naming and not took and len(said) < LINE
+        if self._open is not None:
+            self._open["test"] = (f"{self._place} {name}" if self._place else name)[:LINE]
 
 
-def node_name(said: str) -> str:
-    """A node:test name line's name, without the duration the reporter adds (`(83058ms)`)."""
-    name, _, took = said.rpartition(" (")
-    took = took.removesuffix(")").removesuffix("ms").removesuffix("s")
-    if name and said.endswith(")") and took and took.replace(".", "").isdigit():
-        return name
-    return said
+def node_mark(line: str) -> str:
+    """The status mark a node:test failing-tests entry starts with (`NODE_MARKS`), if any."""
+    return next((mark for mark in NODE_MARKS if line.startswith(mark)), "")
 
 
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:

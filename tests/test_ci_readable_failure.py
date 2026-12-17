@@ -369,3 +369,49 @@ def test_node_case_3_a_pytest_log_names_the_same_tests_as_before() -> None:
             {"test": TWO, "error": "KeyError: 'findings'"},
         ]
         assert read(red)["summary_line"] == TOTAL
+
+
+# The block as Node prints it (node 24, spec reporter) when an error's message holds lines that
+# look like an entry, a name holds a newline, an expected failure passes, and a TODO test fails:
+# only lines at the margin name a test, a name runs on to its duration, and the directive is kept.
+NODE_KINDS = (
+    "✖ failing tests:",
+    "",
+    "test at test/a.test.js:3:1",
+    "✖ first fails (1.126465ms)",
+    "  AssertionError [ERR_ASSERTION]: boom",
+    "  test at example.js:99:3",
+    "  ✖ sample (1ms)",
+    "      at TestContext.<anonymous> (test/a.test.js:3:36)",
+    "",
+    "test at [stdin]:3:1",
+    "✖ viewer",
+    "recovers after the socket drops (0.491988ms)",
+    "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+    "",
+    "test at test/a.test.js:5:1",
+    "✖ viewer (0.677387ms) # EXPECTED FAILURE",
+    "  'test was expected to fail but passed'",
+    "",
+    "test at test/a.test.js:6:1",
+    "⚠ todo one (0.106941ms) # TODO",
+    "  Error: x",
+    "##[error]Process completed with exit code 1.",
+)
+
+
+def test_node_entries_are_read_only_at_the_margin_whole_and_without_their_duration() -> None:
+    said, text = node_red(NODE_KINDS)
+    assert said["tests"] == [
+        "test/a.test.js:3 first fails",
+        "[stdin]:3 viewer recovers after the socket drops",
+        "test/a.test.js:5 viewer # EXPECTED FAILURE",
+        "test/a.test.js:6 todo one # TODO",
+    ]
+    assert [t["error"] for t in said["failed_tests"]] == [
+        "AssertionError [ERR_ASSERTION]: boom",
+        "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+        "'test was expected to fail but passed'",
+        "Error: x",
+    ]
+    assert all(t in text for t in said["tests"])
