@@ -588,9 +588,19 @@ def build(
             return reply
         return _opened(stay, reply)
 
-    def _opened(stay: Payload, reply: Payload) -> Payload:
+    def _opened(stay: Payload, reply: Payload) -> Payload | None:
         """Open the item's pull request (unless open or merged) for a Job's reply; a refusal
-        ends the stay by its failure route, an answer that may pass is raised."""
+        ends the stay by its failure route, an answer that may pass is raised.
+
+        Only for a stay still open, asked after the reply was read (sy-flaky-merge-gate-case-2):
+        a look that passed the observer's state check can read its Job after the first look's
+        outcome was recorded, and the reply is then read against that outcome (a review's
+        findings, now the item's last verdict, make the same Job's verdict read as an approval
+        of a fix's diff). Its stay has closed (its outcome and the item's move are one write),
+        so this answers nothing and opens no pull request: CI never starts on a head the review
+        gave findings on."""
+        if not items.stay_open(str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])):
+            return None
         spec = items.spec(str(stay["tenant"]), str(stay["item"]))
         if spec.repository not in lanes[spec.lane].repositories:
             # Admitted under an adopted dependency set (before audit S2): the lane file is
