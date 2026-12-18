@@ -345,6 +345,8 @@ let bindings: Binding[];
 let tokens: Record<string, Tok[]>;
 let issued: string[];
 let calls: string[];
+// The principal whose session the cookie holds (ME unless a test signs another person in).
+let cookie: string;
 // While set, list answers are held here (each with the snapshot taken when it was asked), so a
 // test can answer them out of order.
 let gate: { members: (() => void)[]; tokens: (() => void)[] } | null;
@@ -385,14 +387,23 @@ function seedAccess() {
   issued = [];
   calls = [];
   gate = null;
+  cookie = ME;
 }
 
 const listed = (t: Tok) => {
   const { value: _v, revoked: _r, ...rest } = t;
   return rest;
 };
+/** A refusal as the API sends it (ApiError.problem, routing.PROBLEM): an RFC 9457 Problem of
+ * spec/openapi.json (type, title and status required), as application/problem+json. */
+const TITLES: Record<number, string> = { 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict", 422: "Unprocessable Content" };
 const problem = (status: number, detail: string, reason: string) =>
-  Response.json({ title: "Refused", status, detail, reason_code: reason }, { status });
+  new Response(JSON.stringify({ type: "about:blank", title: TITLES[status], status, detail, reason_code: reason }), {
+    status,
+    headers: { "Content-Type": "application/problem+json" },
+  });
+/** The stage runs the fake knows, and the project each is in (auth._stage_run_project). */
+const STAGE_RUNS: Record<string, string> = { "sr-1": "proj-a" };
 
 /** The service-account issue rules of auth.issue_service_account_token. */
 function serviceAccountRefusal(b: Binding, body: { agent_role: string; project_id?: string; stage_run_id?: string }) {
@@ -405,7 +416,7 @@ function serviceAccountRefusal(b: Binding, body: { agent_role: string; project_i
   if (role === "build-worker") {
     if (!body.stage_run_id) return problem(422, "a build-worker token is confined to one stage run: stage_run_id is required", "invalid");
     if (project) return problem(422, "a build-worker token is confined by stage_run_id only", "invalid");
-    if (body.stage_run_id !== "sr-1") return problem(404, "no such stage run", "not_found");
+    if (!(body.stage_run_id in STAGE_RUNS)) return problem(404, "no such stage run", "not_found");
   } else if (body.stage_run_id) return problem(422, "stage_run_id confines build-worker tokens only", "invalid");
   if (role === "sensor" && !project) return problem(422, "a sensor token is confined to its project: project_id is required", "invalid");
   if ((role === "conductor" || role === "notifier") && project) return problem(422, `the ${role} token is workspace-wide; omit project_id`, "invalid");
@@ -446,28 +457,33 @@ function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
     const bearer = headers.Authorization;
-    if (bearer ? bearer !== "Bearer sy_secret" : session !== "signed-in") return new Response("{}", { status: 401 });
-    const me = members.find((x) => x.principal_id === ME);
-    if (!bearer && !me) return new Response("{}", { status: 401 });
+    const method = init?.method ?? "GET";
+    const named = (headers["X-Sortyard-Console"] ?? "").trim();
+    // routing.route: a write the cookie authenticates without the console header is refused
+    // before the session is read (403 csrf).
+    if (!bearer && session === "signed-in" && method !== "GET" && !named)
+      return problem(403, "a request authenticated by the session cookie needs the X-Sortyard-Console header", "csrf");
+    if (bearer ? bearer !== "Bearer sy_secret" : session !== "signed-in") return problem(401, "unknown or expired token", "unauthenticated");
+    const me = members.find((x) => x.principal_id === cookie);
+    if (!bearer && !me) return problem(401, "unknown or expired token", "unauthenticated");
+    // routing._caller: by the cookie, a request names the principal the tab checked; another
+    // one, or "1" (the console before its check) on a write, is 401 session_changed, whatever
+    // the session's role (and the console goes back to sign-in).
+    if (!bearer && named !== me!.principal_id && (method !== "GET" || named !== "1"))
+      return problem(401, "the session cookie is not the session this console checked", "session_changed");
     const role = bearer ? bindings.find((b) => b.id === "rb-admin")!.role : SESSION_ROLES[me!.role];
     const own = bearer ? null : me!.project_scope;
-    const method = init?.method ?? "GET";
     if (url === "/v1/session")
       return Response.json({
         workspace_id: "ws-1",
         role,
         project_id: own,
         expires_at: "x",
-        actor: { kind: "operator", id: bearer ? "rb-admin" : ME },
+        actor: { kind: "operator", id: bearer ? "rb-admin" : me!.principal_id },
       });
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
     if (method !== "GET") calls.push(`${method} ${url}${init?.body ? ` ${init.body}` : ""}`);
-    // signin.py and routing: a write the cookie authenticates carries the console header naming
-    // the principal whose session this tab checked; none ("1", before the check) or another's
-    // is refused, whatever the session's role.
-    if (!bearer && method !== "GET" && headers["X-Sortyard-Console"] !== ME)
-      return problem(403, "the X-Sortyard-Console header must name the session's principal", "csrf");
     const person = ["admin", "operator", "viewer"].includes(role);
     const forbidden = (reason = "role") => problem(403, "not permitted", reason);
     const later = (bucket: "members" | "tokens", body: unknown) =>
@@ -476,8 +492,9 @@ function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
     let m = url.match(/^\/v1\/workspaces\/ws-1\/members\/([\w-]+)$/);
     if (m) {
       if (role !== "admin") return forbidden();
-      // members.py: only a person's own signed-in session, never a bearer token.
-      if (bearer || headers["X-Sortyard-Console"] !== ME) return problem(403, "only a person's signed-in session changes or removes a member", "session_required");
+      // members.py: only a person's own signed-in session, never a bearer token (the session's
+      // principal is checked above, by the console header).
+      if (bearer) return problem(403, "only a person's signed-in session changes or removes a member", "session_required");
       const i = members.findIndex((x) => x.principal_id === m![1]);
       if (i < 0) return problem(404, "no such member", "not_found");
       const to = method === "DELETE" ? undefined : JSON.parse(String(init?.body)).role;
@@ -527,11 +544,21 @@ function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
         const body = JSON.parse(String(init?.body));
         const operator = path === "operator-tokens";
         let project: string | null = null;
-        if (!operator) {
-          if (b.role !== "agent-service-account") return problem(409, "not a service-account binding", "conflict");
+        // auth.issue_operator_token / issue_service_account_token: a project-scoped admin issues
+        // only what is confined to its project, whatever bindings it can see (403 project_scope).
+        const confined = (to: string | null) =>
+          own !== null && to !== own ? problem(403, `this admin is confined to project ${JSON.stringify(own)}`, "project_scope") : null;
+        if (operator) {
+          if (!["admin", "operator", "viewer", "filer"].includes(b.role)) return problem(409, "not an operator binding", "not_an_operator_binding");
+          const no = confined(b.scope.kind === "project" ? (b.scope.ref ?? null) : null);
+          if (no) return no;
+        } else {
+          if (b.role !== "agent-service-account") return problem(409, "not a service-account binding", "not_a_service_account");
           const checked = serviceAccountRefusal(b, body);
           if (checked instanceof Response) return checked;
           project = checked.project;
+          const no = confined(body.agent_role === "build-worker" ? (STAGE_RUNS[body.stage_run_id] ?? null) : project);
+          if (no) return no;
         }
         const n = Object.values(tokens).flat().length + 1;
         const t: Tok = {
@@ -550,7 +577,7 @@ function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
           : Response.json({ token: t.value, agent_role: body.agent_role, expires_at: t.expires_at }, { status: 201 });
       }
     }
-    return new Response("{}", { status: 404 });
+    return problem(404, "no such route", "not_found");
   });
   vi.stubGlobal("fetch", fn);
   return fn;
@@ -744,10 +771,12 @@ test("CASE 3: an issued token's value is shown once with a copy control, and gon
   expect(calls).toHaveLength(before);
   const unscoped = await fetch(`${WS}/role-bindings/rb-agent/tokens`, {
     method: "POST",
-    headers: { "X-Sortyard-Console": ME },
+    headers: { "X-Sortyard-Console": ME, "Content-Type": "application/json" },
     body: JSON.stringify({ agent_role: "sensor" }),
   });
-  expect([unscoped.status, (await unscoped.json()).reason_code]).toEqual([422, "invalid"]);
+  // As the API answers it: an OpenAPI Problem (type, title, status) as application/problem+json.
+  expect([unscoped.status, unscoped.headers.get("Content-Type")]).toEqual([422, "application/problem+json"]);
+  expect(await unscoped.json()).toMatchObject({ type: "about:blank", title: expect.any(String), status: 422, reason_code: "invalid" });
   calls.pop();
   fireEvent.change(within(agent).getByLabelText("Project"), { target: { value: "proj-a" } });
   fireEvent.click(within(agent).getByRole("button", { name: "Issue" }));
@@ -805,3 +834,57 @@ for (const role of ["operator", "viewer"])
     expect(calls).toEqual([]);
     noValueOnPage();
   });
+
+test("CASE 3: a project-scoped admin is refused a workspace-wide token on a binding it can see (403 project_scope)", async () => {
+  seedAccess();
+  // ME is an admin confined to proj-a; the workspace-wide service-account binding is visible to it
+  // because it holds a live token of proj-a.
+  members.find((x) => x.principal_id === ME)!.project_scope = "proj-a";
+  tokens["rb-agent"] = [{ ...tok("tok-sa", HELD_VALUE, ""), kind: "service-account", role: "sensor", break_glass: false, on_behalf_of: null, project_id: "proj-a" }];
+  accessApi();
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Access" }));
+  const agent = await screen.findByRole("region", { name: /sa-conductor/ });
+  expect(await within(agent).findByRole("listitem", { name: "Token tok-sa" })).toBeTruthy();
+  expect(screen.queryByRole("region", { name: /op-admin/ })).toBeNull();
+  const send = (path: string, body: unknown) =>
+    fetch(`${WS}/role-bindings/${path}`, { method: "POST", headers: { "X-Sortyard-Console": ME, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  // A conductor is workspace-wide: the caller's project confinement refuses it, whatever it sees.
+  for (const [path, body] of [
+    ["rb-agent/tokens", { agent_role: "conductor" }],
+    ["rb-agent/tokens", { agent_role: "notifier" }],
+  ] as const) {
+    const res = await send(path, body);
+    expect([res.status, (await res.json()).reason_code]).toEqual([403, "project_scope"]);
+  }
+  // Its own project's sensor token is issued.
+  expect((await send("rb-agent/tokens", { agent_role: "sensor", project_id: "proj-a" })).status).toBe(201);
+});
+
+test("CASE 3: a tab whose cookie now holds another person's session is sent back to sign-in, not served", async () => {
+  seedAccess();
+  const fn = accessApi();
+  // The console opened Access with each request naming the checked principal (the fake refuses any other).
+  const card = await openAccess();
+  // The API's rules at the boundary: another principal named, or "1" on a write, is 401 session_changed.
+  for (const [method, named] of [["GET", "pr-bob"], ["GET", ""], ["DELETE", "1"], ["DELETE", "pr-bob"]] as const) {
+    const res = await fetch(method === "GET" ? `${WS}/members` : `${WS}/members/pr-bob`, {
+      ...(method === "GET" ? {} : { method }),
+      headers: named ? { "X-Sortyard-Console": named } : {},
+    });
+    const body = await res.json();
+    expect([method, named, res.status, body.reason_code]).toEqual([method, named, 401, "session_changed"]);
+  }
+  expect(members.map((x) => x.principal_id)).toContain("pr-bob");
+  calls = [];
+  // Another person signs in in another tab: this tab's next write is refused and it signs out.
+  cookie = "pr-bob";
+  const t = within(card).getByRole("listitem", { name: "Token tok-1" });
+  fireEvent.click(within(t).getByRole("button", { name: "Revoke tok-1" }));
+  fireEvent.click(within(t).getByRole("button", { name: "Yes, revoke tok-1" }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: /op-admin · admin/ })).toBeNull());
+  expect(screen.queryByRole("region", { name: "Members" })).toBeNull();
+  expect(fn.mock.calls.some(([u, init]) => u === `${WS}/role-bindings/rb-admin/tokens/tok-1` && init?.method === "DELETE")).toBe(true);
+  expect(tokens["rb-admin"][0].revoked).toBe(false);
+});
