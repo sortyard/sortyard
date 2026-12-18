@@ -50,8 +50,20 @@ const VIEW = {
   },
 };
 
+/** A view as listViews and getView serve it: a complete ConsoleView of spec/openapi.json (id,
+ * title, route, spec, version, builtin, created_by, updated_at all required); a built-in view's
+ * version, created_by and updated_at are null and its route is its spec's. */
+type ViewLike = { id: string; spec: { route: string }; [k: string]: unknown };
+function served<V extends ViewLike>(v: V) {
+  return { version: null, created_by: null, updated_at: null, ...v, route: v.spec.route };
+}
+const VIEW_KEYS = ["builtin", "created_by", "id", "route", "spec", "title", "updated_at", "version"];
+
 type Handler = (url: string) => Response | Promise<Response> | undefined;
-function mockApi(view: unknown, handler: Handler = () => undefined) {
+/** The fake API for a view: listViews lists it, and getView answers it only at its own id (any
+ * other id is 404, as the API answers an unknown view), complete as served. */
+function mockApi(rawView: ViewLike, handler: Handler = () => undefined) {
+  const view = served(rawView);
   let n = 0;
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
@@ -60,7 +72,7 @@ function mockApi(view: unknown, handler: Handler = () => undefined) {
     if (own) return own;
     if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "viewer", project_id: null, expires_at: "x" });
     if (url === "/v1/workspaces/ws-1/views") return Response.json({ items: [view] });
-    if (url === "/v1/workspaces/ws-1/views/project") return Response.json(view);
+    if (url === `/v1/workspaces/ws-1/views/${encodeURIComponent(view.id)}`) return Response.json(view);
     if (url === "/v1/workspaces/ws-1/item-projects") return Response.json({ items: [], total: 3 });
     if (url.startsWith("/v1/workspaces/ws-1/projects/p%201/items")) return Response.json({ items: [{ title: `answer ${++n}` }] });
     return new Response("{}", { status: 404 });
@@ -617,7 +629,7 @@ describe("the built-in Pickup Preview view", () => {
 // The built-in throughput view (sy-console-view-throughput, owner intent I96), as shipped in
 // src/sortyard/console/views/throughput.json beside board.json, opened at its own route.
 describe("the throughput view", () => {
-  const THROUGHPUT = { ...throughputView, builtin: true };
+  const THROUGHPUT = served({ ...throughputView, builtin: true });
   const days = (n: number, fill: (i: number) => Record<string, unknown>) =>
     Array.from({ length: n }, (_, i) => ({
       date: `2026-12-${String(i + 1).padStart(2, "0")}`,
@@ -777,7 +789,7 @@ describe("the throughput view", () => {
 // The built-in runs view (src/sortyard/console/views/runs.json, sy-console-view-runs), as the API
 // serves it: opened at its own route, its two listRuns bindings fill its tables.
 describe("the built-in runs view", () => {
-  const RUNS_VIEW = { ...RUNS, builtin: true };
+  const RUNS_VIEW = served({ ...RUNS, builtin: true });
   const STAYS = [
     { item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 2, entered_at: "2026-12-09T01:00:00Z", left_at: null, deadline: "2026-12-09T01:30:00Z" },
   ];
@@ -990,7 +1002,7 @@ describe("the built-in runs view", () => {
 // The built-in chains view (src/sortyard/console/views/chains.json, sy-console-view-chains), as the
 // API serves it: opened at /chains/{project_id}, its listItems state_kind=work binding fills its table.
 describe("the built-in chains view", () => {
-  const CHAINS_VIEW = { ...CHAINS, builtin: true };
+  const CHAINS_VIEW = served({ ...CHAINS, builtin: true });
   const WORK = [
     { id: "BUILD-7", title: "Being built", milestone_id: null, lane: "python", repository: "o/r", state: "building", state_kind: "work", entered_at: "2026-12-09T01:00:00Z" },
     { id: "FIX-9", title: "Being fixed", milestone_id: null, lane: "web", repository: "o/r", state: "fixing", state_kind: "work", entered_at: "2026-12-08T02:00:00Z" },
@@ -1063,7 +1075,7 @@ describe("the built-in chains view", () => {
 // as the API serves it: opened at /delivery/{project_id}, listRuns fills its two tables and
 // getItemThroughput its chart of merges per day.
 describe("the built-in delivery view", () => {
-  const DELIVERY_VIEW = { ...DELIVERY, builtin: true };
+  const DELIVERY_VIEW = served({ ...DELIVERY, builtin: true });
   const stay = (over: Record<string, unknown>) => ({
     item_id: "X", title: "x", sequence: 1, state: "admitted", state_kind: "queue", owner: "kernel",
     dispatch: null, attempt: null, entered_at: "2026-12-01T00:00:00Z", left_at: null, deadline: null, ...over,
@@ -1273,7 +1285,7 @@ describe("the built-in delivery view", () => {
 // as the API serves it: opened at /delivery/{project_id}, listRuns fills its two tables and
 // getItemThroughput its chart of merges per day.
 describe("the built-in delivery view", () => {
-  const DELIVERY_VIEW = { ...DELIVERY, builtin: true };
+  const DELIVERY_VIEW = served({ ...DELIVERY, builtin: true });
   const stay = (over: Record<string, unknown>) => ({
     item_id: "X", title: "x", sequence: 1, state: "admitted", state_kind: "queue", owner: "kernel",
     dispatch: null, attempt: null, entered_at: "2026-12-01T00:00:00Z", left_at: null, deadline: null, ...over,
@@ -1451,7 +1463,7 @@ describe("the built-in delivery view", () => {
 // opened at /overview/{project_id}, its four bindings fill the projects table, the tiles and the
 // tables of items awaiting a decision and waiting on a person.
 describe("the built-in overview view", () => {
-  const OVERVIEW_VIEW = { ...OVERVIEW, builtin: true };
+  const OVERVIEW_VIEW = served({ ...OVERVIEW, builtin: true });
   const item = (over: Record<string, unknown>) => ({
     id: "X", title: "x", milestone_id: null, lane: "python", repository: "o/r", state: "decision", state_kind: "decision", entered_at: "2026-12-01T00:00:00Z", ...over,
   });
@@ -1621,7 +1633,7 @@ describe("the built-in overview view", () => {
 // sy-console-view-requests), as the API serves it: opened at its own route, its listBacklog
 // and listItems bindings fill its two tables.
 describe("the built-in requests view", () => {
-  const REQUESTS_VIEW = { ...REQUESTS, builtin: true };
+  const REQUESTS_VIEW = served({ ...REQUESTS, builtin: true });
   const BACKLOG = [
     { id: "ask-top", project_id: "p1", title: "Asked first", rank: 1, state: "open", item_id: null },
     { id: "ask-next", project_id: "p1", title: "Asked next", rank: 2, state: "open", item_id: null },
@@ -1756,7 +1768,7 @@ describe("the built-in requests view", () => {
 // are on the stay it led to (`detail.pull`, as the GitHub adapter records it); a review's verdict
 // is the stay's served `verdict`.
 describe("the built-in item view", () => {
-  const ITEM_VIEW = { ...ITEM, builtin: true };
+  const ITEM_VIEW = served({ ...ITEM, builtin: true });
   const SERVED = ITEM_FIXTURE as unknown as {
     getItem: Record<string, unknown>;
     listItemRuns: { items: Array<Record<string, unknown>> };
@@ -1780,10 +1792,13 @@ describe("the built-in item view", () => {
   const shown = (v: unknown) => (v === null || v === undefined ? "not recorded" : String(v));
 
   test("CASE 1: /items/<id> shows the item's header and one Timeline entry per stay, the current one running", async () => {
-    mockItem();
+    const fn = mockItem();
     history.replaceState(null, "", "/console/items/SY-7");
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Ship the chain view" })).toBeTruthy();
+    // The view is served whole (every ConsoleView field, nothing else) and read by its own id.
+    expect(Object.keys(ITEM_VIEW).sort()).toEqual(VIEW_KEYS);
+    expect(urls(fn).filter((u) => /\/views\/[^/?]+$/.test(u))).toEqual(["/v1/workspaces/ws-1/views/item"]);
     await waitFor(() => expect(within(chainOf()).getAllByText("Stay", { selector: "dt" })).toHaveLength(STAYS.length));
     const stat = (label: string) => screen.getAllByText(label, { selector: "span" })[0].parentElement?.textContent;
     expect(stat("Item")).toBe("ItemSY-7");
@@ -1876,7 +1891,7 @@ describe("the built-in item view", () => {
 // workspace's eval runs from listEvalRuns at /evals. The fake API answers with
 // evals-view.fixture.json, held to listEvalRuns' 200 contract by tests/test_api_views.py.
 describe("the built-in evals view", () => {
-  const EVALS_VIEW = { ...EVALS, builtin: true };
+  const EVALS_VIEW = served({ ...EVALS, builtin: true });
   const RUNS = (EVALS_FIXTURE as unknown as { listEvalRuns: { items: unknown[] } }).listEvalRuns.items;
   function mockEvals(items: unknown[]) {
     return mockApi(EVALS_VIEW, (u) => {
@@ -1897,6 +1912,9 @@ describe("the built-in evals view", () => {
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
     await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    // The view is served whole and read by its own id.
+    expect(Object.keys(EVALS_VIEW).sort()).toEqual(VIEW_KEYS);
+    expect(urls(fn).filter((u) => /\/views\/[^/?]+$/.test(u))).toEqual(["/v1/workspaces/ws-1/views/evals"]);
     const table = within(screen.getByRole("table"));
     for (const h of ["Eval", "Version", "Subject", "Verdict", "Score", "Absent reason", "Ran"]) expect(table.getByText(h)).toBeTruthy();
     expect(cells()).toEqual([
@@ -1922,12 +1940,35 @@ describe("the built-in evals view", () => {
   });
 
   test("CASE 2: no runs shows the empty note, not an error", async () => {
-    mockEvals([]);
+    // The first read fails; the console shows its error in the view, with no rows and no empty
+    // note. The refresh (every 60 s) answers no runs: the error goes and the view's own table shows
+    // the empty note, so the note is the console's reading of that answer.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let failing = true;
+    const fn = mockApi(EVALS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/evals") return Response.json(EVALS_VIEW);
+      if (u === "/v1/workspaces/ws-1/eval-runs")
+        return failing
+          ? Response.json({ type: "about:blank", title: "Service Unavailable", status: 503, detail: "eval store down" }, { status: 503 })
+          : Response.json({ items: [], next_cursor: null });
+      return undefined;
+    });
     history.replaceState(null, "", "/console/evals");
     render(<App />);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    const alert = await screen.findByRole("alert");
+    expect(alert.getAttribute("data-binding")).toBe("/runs");
+    expect(screen.queryByText("No eval runs in this workspace")).toBeNull();
+    const reads = urls(fn).filter((u) => u === "/v1/workspaces/ws-1/eval-runs").length;
+    failing = false;
+    await act(async () => void vi.advanceTimersByTime(60_000));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(urls(fn).filter((u) => u === "/v1/workspaces/ws-1/eval-runs").length).toBeGreaterThan(reads);
     expect(await screen.findByText("No eval runs in this workspace")).toBeTruthy();
+    // The note sits in the view's own table (connected to its root), the table's only body row.
+    expect(cells()).toEqual([["No eval runs in this workspace"]]);
+    expect(within(screen.getByRole("table")).queryAllByRole("link")).toEqual([]);
     expect(screen.getByRole("heading", { name: "Eval runs" })).toBeTruthy();
-    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   test("CASE 3: it keeps the console's rules and has its own navigation entry", async () => {
