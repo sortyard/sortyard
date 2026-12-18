@@ -738,7 +738,8 @@ def list_decisions(req: Request) -> Reply:
         "state": q.get("state"),
         "task_id": q.get("task_id"),
     }
-    return listing(req, "decision", filters)
+    # Newest first: the decision recorded last leads (the console's /decisions reads it so).
+    return listing(req, "decision", filters, order="recorded_at DESC, id DESC")
 
 
 def load_decision(req: Request, *, lock: bool = False) -> Doc:

@@ -1,0 +1,95 @@
+{
+  "id": "item-decisions",
+  "title": "Item decisions",
+  "spec": {
+    "route": "/items/{item_id}/decisions",
+    "a2ui": [
+      {
+        "version": "1.0",
+        "createSurface": {
+          "surfaceId": "item-decisions",
+          "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"
+        }
+      },
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "item-decisions",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "title",
+                "decisions"
+              ]
+            },
+            {
+              "id": "title",
+              "component": "Heading",
+              "text": "Decisions about this item",
+              "level": 1
+            },
+            {
+              "id": "decisions",
+              "component": "Table",
+              "rows": {
+                "@path": "/decisions/items"
+              },
+              "columns": [
+                {
+                  "key": "question",
+                  "header": "Decision",
+                  "kind": "text"
+                },
+                {
+                  "key": "task_id",
+                  "header": "Item",
+                  "kind": "link"
+                },
+                {
+                  "key": "state",
+                  "header": "State",
+                  "kind": "state"
+                },
+                {
+                  "key": "resolution",
+                  "header": "Answer",
+                  "kind": "text"
+                },
+                {
+                  "key": "answered_by/id",
+                  "header": "Decided by",
+                  "kind": "text"
+                },
+                {
+                  "key": "resolved_at",
+                  "header": "Decided",
+                  "kind": "text"
+                }
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [
+                {
+                  "name": "item_id",
+                  "field": "task_id"
+                }
+              ],
+              "empty": "No decisions about this item"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/decisions",
+        "operation": "listDecisions",
+        "params": {
+          "task_id": "{item_id}"
+        },
+        "refresh_seconds": 60
+      }
+    ]
+  }
+}

@@ -3529,7 +3529,7 @@
       ],
       "get": {
         "operationId": "listDecisions",
-        "summary": "List Decision objects",
+        "summary": "List Decision objects, newest first",
         "tags": [
           "Work"
         ],
@@ -3540,6 +3540,15 @@
             "required": false,
             "schema": {
               "$ref": "decision.schema.json#/properties/project_id"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "description": "Keep only the decisions about this item (the task or item the decision steers).",
+            "schema": {
+              "$ref": "decision.schema.json#/properties/task_id"
             }
           },
           {

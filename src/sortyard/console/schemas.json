@@ -161,7 +161,8 @@
    "cursor",
    "limit",
    "project_id",
-   "state"
+   "state",
+   "task_id"
   ],
   "listDefinitionVersions": [
    "project_id"

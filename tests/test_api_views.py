@@ -32,6 +32,7 @@ from sortyard.console import view_fields, views
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import load
 from tests.api_harness import WS, Api, role_binding, running_api
+from tests.api_harness import project as project_doc
 from tests.pg import requires_postgres
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -3044,3 +3045,219 @@ def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(
     _the_console_shows(
         tmp_path_factory, "CASE 3: it keeps the console's rules and has its own navigation entry"
     )
+
+
+# --- the built-in decisions views (sy-console-view-decisions, owner intent I96) ---------------
+#
+# /decisions lists the workspace's decisions from listDecisions, newest first: the question, the
+# item it is about (a link to /items/<item>), its state, the answer, who decided and when.
+# /projects/<project>/decisions and /items/<item>/decisions narrow it to one project or item.
+
+DECISION_VIEWS = {
+    "decisions": "/decisions",
+    "project-decisions": "/projects/{project_id}/decisions",
+    "item-decisions": "/items/{item_id}/decisions",
+}
+DECIDER = {"kind": "operator", "id": "op-operator"}
+
+
+def _decision(did: str, project_id: str, task_id: str, **answered: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "id": did,
+        "workspace_id": WS,
+        "project_id": project_id,
+        "task_id": task_id,
+        "question": f"Which way for {did}?",
+        "options": ["left", "right"],
+        "default": "left",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "state": "open",
+    }
+    return {**doc, **answered}
+
+
+def _answered(resolution: str, at: str) -> dict[str, Any]:
+    return {
+        "state": "answered",
+        "resolution": resolution,
+        "answered_by": DECIDER,
+        "answer_channel": "ui",
+        "resolved_at": at,
+    }
+
+
+# Recorded oldest first; the view shows them newest first.
+DECISIONS = [
+    (
+        "2026-12-10T09:00:00Z",
+        _decision("dec-old", "proj-a", "item-x", **_answered("left", "2026-12-10T10:00:00Z")),
+    ),
+    (
+        "2026-12-12T09:00:00Z",
+        _decision(
+            "dec-mid",
+            "proj-b",
+            "item-y",
+            state="defaulted",
+            resolution="left",
+            resolved_at="2026-12-13T00:00:00Z",
+        ),
+    ),
+    (
+        "2026-12-14T09:00:00Z",
+        _decision("dec-new", "proj-a", "item-z", **_answered("right", "2026-12-14T11:30:00Z")),
+    ),
+    ("2026-12-16T09:00:00Z", _decision("dec-open", "proj-a", "item-x")),
+]
+
+
+@pytest.fixture(scope="module")
+def decisions_api() -> Iterator[Api]:
+    for handle in running_api():
+        with handle.db() as conn:
+            conn.execute("DELETE FROM sortyard.decision")  # the harness's seeded one
+            for at, doc in DECISIONS:
+                conn.execute(
+                    "INSERT INTO sortyard.decision (doc, recorded_at) VALUES (%s, %s)",
+                    [Jsonb(doc), at],
+                )
+        yield handle
+
+
+def _decision_rows(api: Api, view_id: str, route: dict[str, str]) -> list[dict[str, Any]]:
+    """The rows the view's table shows at `route`, read as a viewer through its bindings."""
+    got = api.ws("GET", f"/views/{view_id}", "viewer")
+    assert got.status == 200, got.body
+    [(path, request)] = _bound_reads(got.body, route)
+    assert path == "/decisions"
+    reply = api.call("GET", request, token=api.tokens["viewer"])
+    assert reply.status == 200, (request, reply.body)
+    from tests.fake_kernel_api import Contract
+
+    contract = Contract()
+    assert (
+        contract.response_errors(
+            contract.operation("listDecisions"), 200, "application/json", reply.body
+        )
+        == []
+    )
+    table = next(c for c in every_component(got.body["spec"]) if c["component"] == "Table")
+    assert table["rows"] == {"@path": "/decisions/items"}
+    out = []
+    for item in reply.body["items"]:
+        row = {}
+        for col in table["columns"]:
+            value: Any = item
+            for part in col["key"].split("/"):
+                value = value.get(part) if isinstance(value, dict) else None
+            row[col["header"]] = value
+        link = table["route"]
+        for lf in table["linkFields"]:
+            link = link.replace(
+                "{" + lf["name"] + "}", urllib.parse.quote(item[lf["field"]], safe="")
+            )
+        row["link"] = link
+        out.append(row)
+    return out
+
+
+@requires_postgres
+def test_decisions_case_1_newest_first_with_subject_answer_decider_time_and_item_link(
+    decisions_api: Api,
+) -> None:
+    """CASE 1: /decisions lists the workspace's decisions from listDecisions newest first, each
+    row its question, answer, decider and time, linking to its item."""
+    rows = _decision_rows(decisions_api, "decisions", {})
+    assert [r["Decision"] for r in rows] == [
+        "Which way for dec-open?",
+        "Which way for dec-new?",
+        "Which way for dec-mid?",
+        "Which way for dec-old?",
+    ]
+    new = rows[1]
+    assert new == {
+        "Decision": "Which way for dec-new?",
+        "Item": "item-z",
+        "State": "answered",
+        "Answer": "right",
+        "Decided by": "op-operator",
+        "Decided": "2026-12-14T11:30:00Z",
+        "link": "/items/item-z",
+    }
+    assert (rows[2]["State"], rows[2]["Answer"], rows[2]["Decided by"]) == (
+        "defaulted",
+        "left",
+        None,
+    )
+    assert (rows[0]["State"], rows[0]["Answer"], rows[0]["link"]) == ("open", None, "/items/item-x")
+
+
+@requires_postgres
+def test_decisions_case_2_narrowed_to_a_project_or_an_item_and_none_is_the_empty_state(
+    decisions_api: Api,
+) -> None:
+    """CASE 2: at /projects/<p>/decisions and /items/<i>/decisions only that project's or item's
+    decisions show, newest first; one with none shows the table's empty note."""
+    by_project = _decision_rows(decisions_api, "project-decisions", {"project_id": "proj-a"})
+    assert [r["Decision"] for r in by_project] == [
+        "Which way for dec-open?",
+        "Which way for dec-new?",
+        "Which way for dec-old?",
+    ]
+    by_item = _decision_rows(decisions_api, "item-decisions", {"item_id": "item-x"})
+    assert [(r["Decision"], r["link"]) for r in by_item] == [
+        ("Which way for dec-open?", "/items/item-x"),
+        ("Which way for dec-old?", "/items/item-x"),
+    ]
+    assert _decision_rows(decisions_api, "item-decisions", {"item_id": "item-none"}) == []
+    with decisions_api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(project_doc("proj-c"))]
+        )
+    assert _decision_rows(decisions_api, "project-decisions", {"project_id": "proj-c"}) == []
+    empties = {}
+    for vid in DECISION_VIEWS:
+        spec_ = views.builtin_views()[vid]["spec"]
+        table = next(c for c in every_component(spec_) if c["component"] == "Table")
+        empties[vid] = table["empty"]
+    assert empties == {
+        "decisions": "No decisions in this workspace",
+        "project-decisions": "No decisions in this project",
+        "item-decisions": "No decisions about this item",
+    }
+
+
+@requires_postgres
+def test_decisions_case_3_only_read_operations_and_save_view_s_catalog_check_passes(
+    decisions_api: Api,
+) -> None:
+    """CASE 3: each decisions view binds only reads a viewer may call (listDecisions), shows
+    only fields of its response, and saveView's catalog check stores it as it is."""
+    listed = decisions_api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    by_id = {v["id"]: v for v in listed.body["items"]}
+    for vid, route in DECISION_VIEWS.items():
+        entry = by_id[vid]
+        assert entry["builtin"] is True and entry["spec"]["route"] == route
+        spec_ = entry["spec"]
+        assert views.errors(spec_) == []
+        assert [b["operation"] for b in spec_["bindings"]] == ["listDecisions"]
+        for b in spec_["bindings"]:
+            op = permissions.OPERATIONS[b["operation"]]
+            assert op.method == "GET" and "viewer" in op.roles, b
+        view_fields.check_bound_fields(spec_)
+        assert view_fields.unbound_values(spec_) == []
+        saved = decisions_api.ws(
+            "PUT", f"/views/my-{vid}", "operator", {"title": entry["title"], "spec": spec_}
+        )
+        assert saved.status == 201, saved.body
+        assert saved.body["spec"] == spec_
+    # The same check refuses the view once it binds a write (answering is not this view's).
+    broken = copy.deepcopy(by_id["decisions"]["spec"])
+    broken["bindings"].append(
+        {"path": "/answer", "operation": "answerDecision", "params": {"decision_id": "dec-new"}}
+    )
+    refused = decisions_api.ws(
+        "PUT", "/views/my-broken", "operator", {"title": "X", "spec": broken}
+    )
+    assert refused.status == 422, refused.body
