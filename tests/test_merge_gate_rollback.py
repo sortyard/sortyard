@@ -22,12 +22,16 @@ from typing import Any
 
 import pytest
 
-from sortyard.engine import Recorded
+from sortyard.engine import Engine, Recorded
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import item as current_item
 from sortyard.kernel.item import APPROVED, MERGE_GATE_ENV, send_outcome, send_request, start_item
 from sortyard.kernel.states import shipped
+from sortyard.kernel.store import Items
+from sortyard.lane import runtime
 from sortyard.lane.github import MergeAdapter
+from sortyard.lane.worker import job_name
+from sortyard.services import kernel as kernel_service
 from tests import item_pre_merge_gate
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive
@@ -351,13 +355,6 @@ def test_case_3_a_rebuilt_head_is_reviewed_whole_with_the_routes_off_and_on(rout
     case_3_rebuilt_after_an_approval(routes=routes)
 
 
-@pytest.mark.skip(
-    reason=(
-        "quarantined 2026-12-18 under the two-strikes flake rule (I141): random failures"
-        " on runs 50294649580, 50306519769 and 50315920871; fix and cause (test timing"
-        " or CI on a non-fix head) in sy-flaky-merge-gate-case-2"
-    )
-)
 @requires_postgres
 @pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
 def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_merges(
@@ -400,5 +397,55 @@ def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_mer
             assert "CI found it green" not in fix_review.brief["text"]
             head = merged_once(w)
             assert head != built_a and list(w.repo.runs) == [head]  # CI ran on B only
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+@pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
+def test_case_1_a_late_look_at_a_review_that_gave_findings_opens_no_pull_request(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, routes: bool
+) -> None:
+    """CASE 1 (sy-flaky-merge-gate-case-2), the cause, made deterministic: the observer's look
+    at the first review's stay passed its state check while the item was still reviewing, and
+    read the ended review Job only after that review's findings were recorded (a loaded pass
+    loses that race). Read against its own recorded findings, the Job's verdict became an
+    approval of a fix's diff, and the reviewer's look opened the pull request at approval: CI
+    started on A, the head the review had just given findings on, before the fix pushed B.
+    A look of a stay that closed while it read answers nothing and opens no pull request."""
+    monkeypatch.setenv(MERGE_GATE_ENV, "true" if routes else "false")
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
+        async with world_of(tmp_path, adopted=review_first_text(), actions=actions) as w:
+            w.held = {"ITEM-1:fix"}  # the item waits in fixing, its fix Job not run
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states() == {"ITEM-1": "reviewing"}, "review")
+                (stale,) = Items(w.connect).open_stays()  # the review's stay, as a pass read it
+                # The review Job is still there when the late look reads it (the fix's launch
+                # would sweep it): the cluster refuses to delete it meanwhile.
+                review_job = job_name(str(stale["tenant"]), "ITEM-1", int(stale["dispatch"]))
+                w.cluster.refuse_named[("DELETE", "job", review_job)] = 500
+                await drive(w, service, lambda: w.states() == {"ITEM-1": "fixing"}, "fixing")
+            finally:
+                await service.kill()
+            assert stale["state"] == "reviewing"
+            assert w.repo.pulls == []  # the observer's own looks opened none either
+            # The look passed its state check an instant before the findings were recorded.
+            monkeypatch.setattr(
+                runtime,
+                "_IN_STATE",
+                "SELECT 1 FROM sortyard.item WHERE (workspace_id, id) = (%s, %s) AND %s <> ''",
+            )
+            engine = await Engine.connect(w.target)
+            observer = kernel_service.assemble(w.settings()).observer(engine)
+            assert await observer.look(stale) is None
+            assert w.repo.pulls == [] and w.fake.seen("pulls/create") == []
+            await w.turn()
+            assert w.repo.runs == {}  # no CI on A
+            assert w.states() == {"ITEM-1": "fixing"}
+            w.cluster.refuse_named.clear()
 
     asyncio.run(scenario())
