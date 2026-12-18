@@ -206,14 +206,8 @@ export function Shell({
     if (navMissing(v).length) return null;
     return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
   };
-  // What to choose first, only for what the shell can supply: an item (open one) or a project (pick
-  // one); a view needing anything else is not opened from here, and says only that.
-  const navHint = (v: ConsoleView): string => {
-    const missing = navMissing(v);
-    if (missing.some((n) => n !== "item_id" && n !== "project_id")) return "Not available from the navigation";
-    if (missing.includes("item_id")) return "Open an item to open this view";
-    return "Pick a project to open this view";
-  };
+  const navHint = (v: ConsoleView): string =>
+    navMissing(v).includes("item_id") ? "Open an item to open this view" : "Pick a project to open this view";
   const notifyId = notifyRoute ? route.notify : undefined;
 
   return (
