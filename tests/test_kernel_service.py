@@ -1579,6 +1579,64 @@ def test_view_agent_case_3_a_brief_that_cannot_be_published_fails_the_request_an
 
 
 @requires_postgres
+@pytest.mark.parametrize("lost", [0, 504], ids=["timeout", "5xx"])
+def test_view_agent_a_job_made_by_a_create_whose_answer_was_lost_answers_its_request(
+    tmp_path: pathlib.Path, lost: int
+) -> None:
+    """R4: a Job-create whose answer is lost (a timeout, a 5xx) may have made the Job. The
+    kernel looks it up by its name before failing the request: the Job that was made is
+    adopted, no second one is launched, and its valid answer leaves the request answered
+    with the evidence kept, before the Job is deleted (the sweep never drops it unsettled).
+    A create refused with the Job confirmed absent fails the request."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        name = view_agent.job_name(request_id)
+        cluster.lost[("POST", "job", name)] = lost
+        await service.view_pass()
+        assert ("POST", "job", name) not in cluster.lost  # the create was made, unanswered
+        assert _read(api, request_id)["state"] == "pending"
+        assert _view_jobs(cluster) == [name]
+        # The multiline redaction would eat the answer line from the masked log: the
+        # request is still answered from the answer as read.
+        printed = "-----BEGIN RSA PRIVATE KEY-----\n" + SECRET_KEY_BODY + "\n"
+        _ran(
+            cluster,
+            name,
+            'printf "%s" "$PRINTED"; ' + WRITE_ANSWER,
+            PRINTED=printed,
+            ANSWER=json.dumps(view_spec()),
+        )
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "answered", got
+        assert got["answer_spec"] == view_spec() and got["reasons"] is None
+        posts = [
+            x
+            for x in cluster.exchanges
+            if x.method == "POST" and x.path.endswith("/jobs") and x.request
+        ]
+        assert [x.request["metadata"]["name"] for x in posts] == [name]  # no second Job
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["unstarted"] is False, kept
+        assert view_agent.START_MARK in kept[0]["log"][view_agent.CONTAINER]
+        assert SECRET_KEY_BODY not in json.dumps(kept[0]["log"])
+        assert name not in cluster.names("job") and name not in cluster.names("configmap")
+        # Refused with the Job not made: confirmed absent, the request fails, no Job runs.
+        refused = _ask(api, "Refused")
+        other = view_agent.job_name(refused)
+        cluster.refuse_once[("POST", "job", other)] = 503
+        await service.view_pass()
+        got = _read(api, refused)
+        assert got["state"] == "failed", got
+        assert any("could not be launched" in r for r in got["reasons"]), got["reasons"]
+        assert other not in cluster.names("job") and other not in cluster.names("configmap")
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
 def test_view_agent_case_3_with_no_view_agent_configured_a_request_fails_saying_so(
     tmp_path: pathlib.Path,
 ) -> None:

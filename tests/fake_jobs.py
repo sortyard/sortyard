@@ -57,6 +57,10 @@ class _BrokenOff(str):
     """A pod's log whose answer is cut off part way (`FakeCluster.broken`)."""
 
 
+class _Dropped(dict):  # type: ignore[type-arg]
+    """An answer never sent: the connection is closed with no response (`FakeCluster.lost`)."""
+
+
 class Contract:
     """The vendored fragment: which operations exist and what each kind looks like."""
 
@@ -148,6 +152,10 @@ class FakeCluster:
     # Scripted refusals of one object, once: (method, resource, name) -> HTTP status, answered
     # instead of acting the first time; the next request acts (a create's name is its body's).
     refuse_once: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    # Creates whose answer is lost, once: (method, resource, name) -> HTTP status. The object
+    # is made, and then the status is answered instead of it (a 5xx), or, for 0, the
+    # connection is closed with no answer (the client's timeout).
+    lost: dict[tuple[str, str, str], int] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
     # [(when, text)], a text ending in a newline unless it is a line not ended yet (the last).
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
@@ -175,6 +183,9 @@ class FakeCluster:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 status, body = cluster.handle(self.command, self.path, dict(self.headers), raw)
+                if isinstance(body, _Dropped):  # made, and no answer ever comes
+                    self.close_connection = True
+                    return
                 text = isinstance(body, str)  # a pod's log: plain text
                 payload = body.encode() if text else json.dumps(body).encode()
                 self.send_response(status)
@@ -324,6 +335,11 @@ class FakeCluster:
             return self._log(name, query)
         if method == "POST":
             status, made = self._create(resource, request)
+            if status < 300 and (method, resource, named) in self.lost:
+                code = self.lost.pop((method, resource, named))
+                if not code:
+                    return 504, _Dropped(self._status(504, "Timeout", "no answer")[1])
+                return self._status(code, "Timeout", "made, its answer lost by script")
             if status < 300 and headers.get("Accept") == METADATA_ONLY:
                 return status, {
                     "kind": PARTIAL,

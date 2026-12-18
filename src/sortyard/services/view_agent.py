@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import http.client
 import json
 import logging
@@ -458,7 +459,20 @@ class ViewAgent:
             return  # collected once it has ended (R4)
         if not status.final:
             return  # a result not final yet: collected later (R4)
-        job = self._client.get(name)
+        self._finish(name, status, self._client.get(name), workspace, request_id)
+
+    def _finish(
+        self,
+        name: str,
+        status: JobStatus,
+        job: Mapping[str, Any] | None,
+        workspace: str,
+        request_id: str,
+    ) -> None:
+        """An ended Job: its request, while still pending, is settled from the Job's own
+        answer (or failed with the Job's reason) in the transaction that keeps its evidence;
+        only then is the Job deleted (R4). Every path that deletes an ended view Job comes
+        through here, so none deletes one whose request is unsettled without settling it."""
         reasons: list[str] = []
         if status.phase == SUCCEEDED and not status.unstarted:
             late = self._late(job, status)
@@ -749,14 +763,28 @@ class ViewAgent:
                 client._call("POST", f"{client._core}/configmaps", config)
             created = client._call("POST", f"{client._batch}/jobs", job, absent=409)
         except JobsError as error:
+            # A failed create may still have made the Job (a timeout, a 5xx: the answer was
+            # lost, not the create). It is looked up by its name: one that is there is
+            # adopted, and collected and settled from its answer like any other (R4); the
+            # request is failed only when its Job is confirmed absent.
+            try:
+                made = client.get(name)
+            except JobsError as lookup:
+                log.warning(
+                    "view request %s: launch %s, its Job not looked up (%s): kept pending",
+                    request_id,
+                    error,
+                    lookup,
+                )
+                return
+            if made is not None:
+                log.info("view request %s: launch %s, its Job %s adopted", request_id, error, name)
+                return
             self._fail(
                 workspace, request_id, [f"the view agent's Job could not be launched: {error}"]
             )
-            try:
-                if client.get(name) is None:
-                    client._delete(f"{client._core}/configmaps/{name}")
-            except JobsError:
-                pass
+            with contextlib.suppress(JobsError):
+                client._delete(f"{client._core}/configmaps/{name}")
             return
         if created is not None:
             log.info("view request %s: Job %s launched", request_id, name)
@@ -807,12 +835,20 @@ class ViewAgent:
                 if status is not None and status.phase == RUNNING:
                     if self._past_cutoff(job):  # its request settled, it still runs: stopped
                         self._stop(name)
-                elif (
-                    status is not None
-                    and status.final
-                    and self._collect(name, status, client.get(name))
-                ):
-                    client.delete_collected(name, status)
+                elif status is not None and status.final:
+                    # Its request, if it is still pending, is settled from this Job's own
+                    # answer before the Job is deleted (`_finish`), never dropped with it.
+                    fresh = client.get(name)
+                    held = fresh or job
+                    notes = _notes(held)
+                    labels = (held.get("metadata") or {}).get("labels") or {}
+                    self._finish(
+                        name,
+                        status,
+                        fresh,
+                        str(notes.get(WORKSPACE_ANNOTATION) or ""),
+                        str(notes.get(REQUEST_ANNOTATION) or labels.get(REQUEST_LABEL) or ""),
+                    )
             except Exception as error:  # one Job's fault never holds up the others
                 log.warning("view Jobs sweep, %s: %r", name, error)
 
