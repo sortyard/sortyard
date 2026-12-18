@@ -626,8 +626,11 @@ def _after_escalated(w: World, item: str) -> list[str]:
 
 
 @pytest.mark.skip(
-    reason="quarantined 2026-12-18 under the two-strikes flake rule (I141): timed out on main 531c6c7, branch"
-    " 66fcf47 and main c2ee385; made deterministic in sy-flaky-slot-grace-window-test"
+    reason=(
+        "quarantined 2026-12-18 under the two-strikes flake rule (I141): timed out on"
+        " main 531c6c7, branch 66fcf47 and main c2ee385; made deterministic in"
+        " sy-flaky-slot-grace-window-test"
+    )
 )
 @requires_postgres
 def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_back_to_work(

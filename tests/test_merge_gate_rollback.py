@@ -352,8 +352,11 @@ def test_case_3_a_rebuilt_head_is_reviewed_whole_with_the_routes_off_and_on(rout
 
 
 @pytest.mark.skip(
-    reason="quarantined 2026-12-18 under the two-strikes flake rule (I141): random failures on runs 50294649580,"
-    " 50306519769 and 50315920871; fix and cause (test timing or CI on a non-fix head) in sy-flaky-merge-gate-case-2"
+    reason=(
+        "quarantined 2026-12-18 under the two-strikes flake rule (I141): random failures"
+        " on runs 50294649580, 50306519769 and 50315920871; fix and cause (test timing"
+        " or CI on a non-fix head) in sy-flaky-merge-gate-case-2"
+    )
 )
 @requires_postgres
 @pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
