@@ -37,8 +37,9 @@ an item from spinning between rounds with no timer, or churning between rounds f
   a head a fix left unchanged, sends it to the decision instead, with the cause `no-progress`
   and the reason. A head that is only merges of the base on top of such a head (a branch
   update: the CI adapter's red names the heads it was made from, `base_merged_from`, by the
-  rule of `MergeAdapter._reviewed`) counts as that head; an unrelated-failure answer on a head
-  of the fixer's own commit leaves no head unchanged (sy-unrelated-failure-base-merge-progress).
+  rule of `MergeAdapter._reviewed`) counts as that head; an unrelated-failure answer the
+  worker says it pushed a commit beside (`pushed`) leaves no head unchanged
+  (sy-unrelated-failure-base-merge-progress).
   That is always escalated, whatever answers it: a person is asked. Nothing is
   counted; the same work on the same head is not done twice. A recheck request is not new work
   either (sy-recheck-needs-new-input): when the check it asks for fails on the head the last
@@ -1531,9 +1532,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
             # An outcome that left this head as it was, for a state. An unrelated-failure answer
-            # on another head than the fixer was sent with came with a commit of its own: that
-            # head is new work, not unchanged (sy-unrelated-failure-base-merge-progress, CASE 3).
-            pushed = outcome[0] == UNRELATED and head != stay_detail.get("head")
+            # the worker says it pushed a commit beside (`pushed`, its own push evidence, never a
+            # head that moved) is new work, not unchanged (sy-unrelated-failure-base-merge-
+            # progress, CASE 3). A recorded result without it replays as it did.
+            pushed = (
+                outcome[0] == UNRELATED and head is not None and outcome[1].get("pushed") == head
+            )
             if isinstance(head, str) and not pushed:
                 unchanged |= {
                     (to, head) for to, by in rules.unchanged_by.items() if outcome[0] in by

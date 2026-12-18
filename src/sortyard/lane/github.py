@@ -68,7 +68,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -238,21 +238,20 @@ _Read = TypeVar("_Read")
 
 def base_merges(
     port: GitHub, token: Token, repository: str, base: str, sha: str, until: Any = None
-) -> list[str]:
+) -> Iterator[str]:
     """The commits `sha` is with only merges of the base branch on top, nearest first: while a
     commit has two parents and its second is on `base`, its first parent, up to `BASE_MERGES`
     of them, stopping at `until` (the rule `MergeAdapter._reviewed` holds: a moved base is not
-    new work). Empty when `sha` is no merge of the base."""
-    below: list[str] = []
+    new work). None when `sha` is no merge of the base. Each is yielded once GitHub has shown
+    it, so a read that fails deeper keeps what was shown before it."""
     for _ in range(BASE_MERGES):
         if sha == until:
-            break
+            return
         parents = port.parents(token, repository, sha)
         if len(parents) != 2 or not port.on_branch(token, repository, base, parents[1]):
-            break
+            return
         sha = parents[0]
-        below.append(sha)
-    return below
+        yield sha
 
 
 def permissions_for(wanted: Mapping[str, str], workflow_files: bool) -> dict[str, str]:
@@ -1537,6 +1536,16 @@ class CiAdapter(_Adapter):
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
+        found = self._checked(call, target, token, pull, seen)
+        if found.outcome != "red":
+            return found
+        # Every red (a failed check, a conflict, no run) names the heads its head is with only
+        # merges of the base on top: the one place every red path goes through.
+        return Observation("red", {**found.detail, **self._merged_from(token, target, pull)})
+
+    def _checked(
+        self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
+    ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
         ran: dict[str, Check] = {}
@@ -1628,8 +1637,7 @@ class CiAdapter(_Adapter):
                 if not readable(red["output"]):
                     stay = {**stay, UNREAD: unread.detail[UNREAD]}  # what a store would hold
                     return self._unread(call, stay, pull, {**seen, **named, **red})
-            merged = self._merged_from(token, target, pull)
-            return Observation("red", {**seen, **named, **red, **merged})
+            return Observation("red", {**seen, **named, **red})
         if state == "pending":
             # In progress: started and not ended. A queued run has not started executing.
             running = sorted(n for n in names if n in ran and ran[n].status == "in_progress")
@@ -1650,11 +1658,14 @@ class CiAdapter(_Adapter):
         """A red head's `BASE_MERGED_FROM`: the heads it is with only merges of the base on top
         (a branch update made it), for the progress guard to count it as them
         (sy-unrelated-failure-base-merge-progress). Nothing when it is no such merge, or when
-        its commits cannot be read (the head is then judged as itself, as before)."""
+        its commits cannot be read (the head is then judged as itself, as before); when a deeper
+        read fails, the heads read before it."""
+        below: list[str] = []
         try:
-            below = base_merges(self._port, token, target.repository, pull.base, pull.head)
+            for sha in base_merges(self._port, token, target.repository, pull.base, pull.head):
+                below.append(sha)
         except GitHubError:
-            return {}
+            pass  # a deeper read failed: what GitHub showed before it still holds
         return {BASE_MERGED_FROM: below} if below else {}
 
     def _on_base(
@@ -1982,8 +1993,8 @@ class MergeAdapter(_Adapter):
         of a table before level 9 (no `approved_head`, no outcomes) is looked at this way."""
         if pull.head == reviewed or not isinstance(reviewed, str):
             return bool(pull.head == reviewed)
-        return reviewed in base_merges(
-            self._port, token, repository, pull.base, pull.head, until=reviewed
+        return reviewed in list(
+            base_merges(self._port, token, repository, pull.base, pull.head, until=reviewed)
         )
 
     def _queue(self, token: Token, repository: str, pull: Pull) -> Queue | None:

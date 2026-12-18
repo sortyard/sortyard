@@ -24,7 +24,13 @@ from sortyard.kernel.item import RED_ON_BASE, UNRELATED, send_outcome
 from sortyard.kernel.ledger import event_for
 from sortyard.kernel.preflight import NEED_OWNER
 from sortyard.kernel.states import load, shipped_text
-from sortyard.lane.github import BASE_GREEN, CONFLICTED, CiAdapter, base_green
+from sortyard.lane.github import (
+    BASE_GREEN,
+    CONFLICTED,
+    CiAdapter,
+    GitHubError,
+    base_green,
+)
 from sortyard.lane.worker import FIX, UNRELATED_RULE, Work, WorkerConfig, brief, outcome_of
 from sortyard.services import worker as entry
 from tests.test_item_workflow import Fakes, kernel, stopped_or_merged, until
@@ -386,11 +392,12 @@ FIX_CHECKS = (
 )
 
 
-def recheck_table(unchanged_by: list[str]) -> Any:
+def recheck_table(unchanged_by: list[str], *, no_change: str = "decision") -> Any:
     text = shipped_text()
     assert FIX_CHECKS in text
     words = ", ".join(f'"{w}"' for w in unchanged_by)
     again = FIX_CHECKS.replace('unrelated-failure = "decision"', 'unrelated-failure = "checking"')
+    again = again.replace('no-change = "decision"', f'no-change = "{no_change}"')
     text = text.replace(FIX_CHECKS, f"progress = {{ unchanged-by = [{words}] }}\n{again}")
     return load(text)
 
@@ -401,28 +408,39 @@ WHY = {"answers": {"codes": "u", "reasons": {"0": "test fails the same way on ma
 
 @dataclass
 class BaseMoves(OnGitHub):
-    """The CI adapter on the fake GitHub; each fix Job answers unrelated-failure (after
-    `commit`, a commit of its own pushed beside its answer, red on the test), and the base
-    moves on while it runs, so the next look at a red head brings its branch up to date."""
+    """The CI adapter on the fake GitHub; each fix Job answers `answer` (unrelated-failure or
+    no-change), and the base moves on while it runs, so the next look at a red head brings its
+    branch up to date. After `commit`, the fixer pushed a commit of its own beside its answer
+    (the worker's `pushed` names it); after `moved`, a base update landed on the branch before
+    the fixer cloned it, so it answers on that head with nothing pushed. Either is red."""
 
     w: Any = None
     commit: bool = False
+    moved: bool = False
+    answer: str = UNRELATED
 
     def owner(self, call: Mapping[str, Any]) -> Any:
         if call["state"] != "fixing-checks":
             return super().owner(call)
         self.calls.append(call)
-        head = call["detail"]["head"]
-        if self.commit and len(self.calls_for("fixing-checks")) == 1:
-            head = self.w.fake.push(self.w.repo, "sortyard/ITEM-1")
+        head, pushed = call["detail"]["head"], {}
+        first = len(self.calls_for("fixing-checks")) == 1
+        if first and (self.commit or self.moved):
+            main = self.w.repo.refs["refs/heads/main"]
+            parents = [head, main] if self.moved else None
+            head = self.w.fake.push(self.w.repo, "sortyard/ITEM-1", parents=parents)
             self.w.fake.check(self.w.repo, head, "test", "failure", output={"title": "T"}, log=LOG)
-        if len(self.calls_for("fixing-checks")) > 1:
+            pushed = {"pushed": head} if self.commit else {}
+        if not first:
             return {"outcome": "stuck", "detail": {"head": head, "reason": "a second fix"}}
         self.w.fake.push(self.w.repo, "main")  # the base moves on (green: no check on it)
-        return {"outcome": UNRELATED, "detail": {"head": head, **WHY}}
+        why = WHY if self.answer == UNRELATED else {}
+        return {"outcome": self.answer, "detail": {"head": head, **pushed, **why}}
 
 
-def base_update_round(table: Any, h2: str, *, commit: bool = False) -> tuple[BaseMoves, str, Any]:
+def base_update_round(
+    table: Any, h2: str, *, commit: bool = False, moved: bool = False, answer: str = UNRELATED
+) -> tuple[BaseMoves, str, Any]:
     """Red on H, the fixer answers unrelated-failure, the CI adapter updates the branch to H2
     (a merge of the base only) and H2's check comes in `h2` ("failure" or "success"): the
     item's end, and the red or green reply the adapter gave for H2."""
@@ -430,7 +448,7 @@ def base_update_round(table: Any, h2: str, *, commit: bool = False) -> tuple[Bas
         head = w.open().head
         w.fake.check(w.repo, head, "test", "failure", output={"title": "T"}, log=LOG)
         ci = CiAdapter(w.port, w.target_of, lambda: False, count=Looks().count)
-        fakes = BaseMoves(ci=ci, w=w, commit=commit)
+        fakes = BaseMoves(ci=ci, w=w, commit=commit, moved=moved, answer=answer)
 
         async def scenario() -> tuple[str, Any]:
             async with kernel(fakes, table) as k:
@@ -501,3 +519,91 @@ def test_a_table_without_unrelated_failure_in_unchanged_by_behaves_as_before() -
     assert reply["outcome"] == "red"
     assert len(fakes.calls_for("fixing-checks")) == 2
     assert all(e.get("cause") != "no-progress" for e in fakes.events)
+
+
+def test_red_on_a_base_merge_after_a_no_change_answer_is_no_progress() -> None:
+    """The fixer answers no-change and the item goes back to the checks; the CI adapter brings
+    the branch up to date (a base merge only) and it is red again: a person's no-progress
+    decision, no second fix Job."""
+    table = recheck_table(["no-change", UNRELATED], no_change="checking")
+    fakes, end, reply = base_update_round(table, "failure", answer="no-change")
+    (fix,) = fakes.calls_for("fixing-checks")
+    assert reply["outcome"] == "red"
+    assert reply["detail"]["base_merged_from"] == [fix["detail"]["head"]]
+    stop = [e for e in fakes.events if e["state"] == "decision"][-1]
+    assert stop["cause"] == "no-progress" and end == "escalated"
+
+
+def test_a_head_a_base_update_moved_before_the_fixer_cloned_it_is_not_its_push() -> None:
+    """The branch was brought up to date between the fix's dispatch and its clone: the fixer
+    answers unrelated-failure on that head with nothing pushed (no `pushed`). That head is one
+    it left unchanged, not new work: red on a further base merge of it is no progress."""
+    fakes, end, reply = base_update_round(T6, "failure", moved=True)
+    assert len(fakes.calls_for("fixing-checks")) == 1
+    assert reply["outcome"] == "red" and len(reply["detail"]["base_merged_from"]) >= 2
+    stop = [e for e in fakes.events if e["state"] == "decision"][-1]
+    assert stop["cause"] == "no-progress" and end == "escalated"
+
+
+def test_only_the_worker_s_push_evidence_marks_an_unrelated_failure_as_new_work() -> None:
+    """The worker's result names the head it pushed beside its answer (`pushed`); the outcome
+    carries it only then. An answer with nothing pushed carries none, whatever its head, so a
+    recorded result without it replays as before."""
+    fix = {**CALL, "detail": {"head": H}}
+    answer = {"outcome": UNRELATED, "head": H, **WHY}
+    pushed = outcome_of("fixing-checks", json.dumps({**answer, "pushed": H}), 0.0, fix)
+    plain = outcome_of("fixing-checks", json.dumps(answer), 0.0, fix)
+    other = outcome_of("fixing-checks", json.dumps({**answer, "pushed": "b" * 40}), 0.0, fix)
+    assert pushed is not None and pushed["detail"]["pushed"] == H
+    assert plain is not None and "pushed" not in plain["detail"]
+    assert other is not None and "pushed" not in other["detail"]
+
+
+class Flaky:
+    """A GitHub port that shows the first base merge and fails to read the commit below it."""
+
+    def __init__(self, port: Any, sha: str) -> None:
+        self._port, self._sha = port, sha
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
+    def parents(self, token: Any, repository: str, sha: str) -> Any:
+        if sha == self._sha:
+            raise GitHubError(502, "GET", f"/repos/{repository}/commits/{sha}", "a read failed")
+        return self._port.parents(token, repository, sha)
+
+
+def test_a_failed_deeper_read_keeps_the_base_merge_github_showed() -> None:
+    """H2 is a base merge of H on GitHub's evidence; reading H's own parents fails: the red
+    still names H."""
+    with world() as w:
+        h = w.open().head
+        h2 = w.fake.push(w.repo, "sortyard/ITEM-1", parents=[h, w.repo.refs["refs/heads/main"]])
+        ci = CiAdapter(w.port, w.target_of, lambda: False, count=Looks().count)
+        ci._port = Flaky(w.port, h)
+        w.fake.check(w.repo, h2, "test", "failure", output={"title": "T"}, log=LOG)
+        w.fake.push(w.repo, "main")
+        w.repo.pull_of("sortyard/ITEM-1").conflict = True
+        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
+        red = ci({**call, "cause": "outcome", "detail": {}})
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["base_merged_from"] == [h]
+
+
+def test_a_conflicted_red_names_the_base_merges_its_head_is() -> None:
+    """A red whose update GitHub refuses for a conflict still names the heads its head is with
+    only base merges on top: a second fix is not sent for the same work."""
+    with world() as w:
+        h = w.open().head
+        h2 = w.fake.push(w.repo, "sortyard/ITEM-1", parents=[h, w.repo.refs["refs/heads/main"]])
+        w.fake.check(w.repo, h2, "test", "failure", output={"title": "T"}, log=LOG)
+        w.fake.push(w.repo, "main")
+        pull = w.repo.pull_of("sortyard/ITEM-1")
+        pull.conflict = True
+        ci = CiAdapter(w.port, w.target_of, lambda: False, count=Looks().count)
+        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
+        red = ci({**call, "cause": "outcome", "detail": {}})
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["finding"].startswith(CONFLICTED)
+        assert red["detail"]["base_merged_from"] == [h]
