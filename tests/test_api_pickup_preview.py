@@ -567,6 +567,7 @@ def test_finding_a_window_ending_while_the_preview_reads_never_shows_a_slot_both
     reply reads every window at its computed_at: S1 is a holder and its slot is not free, so
     the lane shows two held and none free, never two held and one free."""
     from sortyard.api import handlers
+    from sortyard.kernel.store import open_stay_keys
 
     async def scenario(w: World, service: Service) -> None:
         await full_lane(w, service)
@@ -578,7 +579,7 @@ def test_finding_a_window_ending_while_the_preview_reads_never_shows_a_slot_both
             ).fetchone()
         assert row is not None
         ends = row[0]
-        stays = handlers.open_stay_keys
+        stays = open_stay_keys
 
         def slow(*args: Any, **kwargs: Any) -> Any:  # the window ends between the reads
             time.sleep(1.0)
