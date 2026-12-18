@@ -17,6 +17,9 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # A merge queue's group runs the same required job, so a queue on main can merge (sy-merge-queue-v3).
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
