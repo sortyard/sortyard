@@ -26,10 +26,21 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from sortyard.lane.github import GitHubError, HttpGitHub, Token
+from sortyard.kernel.item import APPROVED as APPROVED_HEAD
+from sortyard.kernel.item import NO_PROGRESS, rules_of
+from sortyard.kernel.states import load, shipped_text
+from sortyard.lane.github import (
+    QUEUED,
+    GitHubError,
+    HttpGitHub,
+    MergeAdapter,
+    Observation,
+    Target,
+    Token,
+)
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.red_main import READ, ActionsGitHub
-from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
+from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 
 REPO = "walwarden/app"
 ALL = {"contents": "write", "pull_requests": "write", "checks": "read"}
@@ -488,3 +499,147 @@ def test_a_pull_request_is_opened_only_by_a_token_that_reads_contents() -> None:
         opened = port.open_pull(enough, REPO, branch="sortyard/ITEM-1", base="main", title="ITEM-1")
         assert [pull.number for pull in repo.pulls] == [opened.number]
         fake.verify()
+
+
+# The merge queue (sy-merge-queue-v2): the merge adapter, through the real HTTP client, against
+# the fake's GraphQL endpoint and its REST description. The item's merging stay is the call the
+# item workflow sends; the detail a look leaves on the stay is carried to the next one, as the
+# stay's saved detail is.
+
+ITEM = "ITEM-1"
+BRANCH = "sortyard/ITEM-1"
+
+
+def _target(tenant: str, item: str) -> Target:
+    return Target(REPO, "main", branch=f"sortyard/{item}")
+
+
+def _merging(head: str, **detail: Any) -> dict[str, Any]:
+    return {
+        "item": ITEM,
+        "tenant": "walwarden",
+        "state": "merging",
+        "owner": "merge-adapter",
+        "dispatch": 4,
+        "attempt": 1,
+        "cause": "outcome",
+        "action": None,
+        "detail": {"head": head, APPROVED_HEAD: head, **detail},
+    }
+
+
+def _look(adapter: MergeAdapter, stay: dict[str, Any]) -> Observation:
+    """One look; what a waiting look says is kept on the stay, as the stay's detail is."""
+    seen = adapter.observe(stay)
+    if seen.outcome is None and QUEUED in seen.detail:
+        stay["detail"][QUEUED] = seen.detail[QUEUED]
+    return seen
+
+
+def _approved_green(fake: FakeGitHub, port: ActionsGitHub, *, queue: bool) -> FakePull:
+    repo = fake.repo(REPO)
+    fake.protect(repo, "main", ["test"])
+    if queue:
+        fake.require_queue(repo, "main")
+    fake.push(repo, BRANCH)
+    token = port.token(REPO, ALL)
+    port.open_pull(token, REPO, branch=BRANCH, base="main", title=ITEM)
+    pull = repo.pull_of(BRANCH)
+    fake.check(repo, pull.head, "test")
+    return pull
+
+
+def test_with_a_queue_required_merging_enqueues_and_the_item_is_merged_when_github_merges_it() -> (
+    None
+):
+    """CASE 1. With a queue required, merging enqueues the pull request (GraphQL
+    enqueuePullRequest) and the item stays merging until GitHub reports it merged."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        repo, head = fake.repos[REPO], pull.head
+        before = repo.refs["refs/heads/main"]
+        adapter = MergeAdapter(port, _target)
+        stay = _merging(head)
+        enqueued = _look(adapter, stay)
+        assert enqueued.outcome is None and "merge queue" in enqueued.detail["waiting"]
+        assert pull.queued is not None and not pull.merged and pull.merges == 0
+        assert [(kind, variables) for kind, variables, _, _ in fake.graphql][-1] == (
+            "mutation",
+            {"id": f"PR_{pull.number}_{REPO}", "head": head},
+        )
+        assert fake.seen("pulls/merge") == []  # never merged directly
+        # In the queue, the item stays merging, look after look.
+        for _ in range(2):
+            waiting = _look(adapter, stay)
+            assert waiting.outcome is None and "in the merge queue" in waiting.detail["waiting"]
+        assert repo.refs["refs/heads/main"] == before
+        assert sum(1 for kind, *_ in fake.graphql if kind == "mutation") == 1
+        # GitHub's queue merges it: merged, with the queue's merge commit.
+        sha = fake.queue_merges(repo, pull)
+        merged = _look(adapter, stay)
+        assert merged.reply() == {
+            "outcome": "merged",
+            "detail": {"pull": pull.number, "head": head, "reviewed": head, "sha": sha},
+        }
+        assert fake.seen("pulls/merge") == []
+    fake.verify()
+    assert all(status == 200 and "errors" not in reply for _, _, status, reply in fake.graphql)
+
+
+def test_a_queue_ejection_sends_the_item_to_its_checks_naming_the_failing_check() -> None:
+    """CASE 2. An ejection, from a failing merge_group check or a conflict, sends the item back
+    to its checks (`moved`) naming the failing check, with what it said; a second ejection on
+    the same head is no-progress, which the table puts to a person."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        repo, head = fake.repos[REPO], pull.head
+        adapter = MergeAdapter(port, _target)
+        takes = sorted(load(shipped_text()).state("merging").next)
+        assert NO_PROGRESS in takes
+
+        def ejected(check: str | None) -> Observation:
+            stay = _merging(head, outcomes=takes)
+            assert _look(adapter, stay).outcome is None  # enqueued
+            group = pull.queued
+            assert group is not None
+            if check is not None:  # the merge group's own check run fails
+                fake.check(repo, group, check, "failure", output={"title": "T", "summary": "S"})
+                fake.eject(repo, pull, f"required status check {check} failed")
+            else:
+                fake.eject(repo, pull, "Merge conflict")
+            return _look(adapter, stay)
+
+        first = ejected("test")
+        assert first.outcome == "moved"
+        assert first.detail["failed"] == ["test"] and first.detail["head"] == head
+        assert first.detail["finding"] == (
+            f"ejected from the merge queue at head {head}: checks failed: test"
+        )
+        assert first.detail["ejections"] == 1 and first.detail["group"] != head
+        (said,) = first.detail["output"]["checks"]
+        assert (said["title"], said["summary"]) == ("T", "S")
+        # Back on the same head (no new commit), ejected again: no progress, for a person.
+        second = ejected(None)
+        assert second.outcome == NO_PROGRESS and second.detail["ejections"] == 2
+        assert "Merge conflict" in second.detail["finding"]
+        assert f"ejected head {head} again" in second.detail["reason"]
+        # The table sends that to its decision, which it never answers itself.
+        table = load(shipped_text())
+        decision = table.state("merging").next[NO_PROGRESS]
+        assert NO_PROGRESS in rules_of(table).never_outcomes[decision]
+        assert not pull.merged and fake.seen("pulls/merge") == []
+    fake.verify()
+
+
+def test_without_a_queue_the_merge_step_is_unchanged() -> None:
+    """CASE 3. Without a queue the merge adapter merges directly, as before."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=False)
+        adapter = MergeAdapter(port, _target)
+        merged = _look(adapter, _merging(pull.head))
+        assert merged.outcome == "merged" and pull.merged and pull.merges == 1
+        assert [(s.method, s.body) for s in fake.seen("pulls/merge")] == [
+            ("PUT", {"sha": pull.head, "merge_method": "squash"})
+        ]
+        assert all(kind == "query" for kind, *_ in fake.graphql)  # read, never enqueued
+    fake.verify()

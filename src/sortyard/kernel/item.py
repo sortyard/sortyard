@@ -1407,6 +1407,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # only a fresh approval or a checked admin waiver of the hold authorizes it
                 verdict_of[verdict_head] = HELD_VERDICT
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == NO_PROGRESS and state.owner == MERGE_OWNER:
+                # An owner that found no progress itself (the merge queue ejected the same head
+                # again: sy-merge-queue-v2): the decision's cause is no-progress, a person's.
+                move = {**here, "cause": NO_PROGRESS, "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
                 # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
