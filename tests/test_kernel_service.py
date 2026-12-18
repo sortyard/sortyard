@@ -1623,10 +1623,11 @@ def test_view_agent_a_job_made_by_a_create_whose_answer_was_lost_answers_its_req
         assert view_agent.START_MARK in kept[0]["log"][view_agent.CONTAINER]
         assert SECRET_KEY_BODY not in json.dumps(kept[0]["log"])
         assert name not in cluster.names("job") and name not in cluster.names("configmap")
-        # Refused with the Job not made: confirmed absent, the request fails, no Job runs.
+        # Refused (a 4xx: the cluster answered that it made nothing): the request fails, no
+        # Job runs, its brief is removed.
         refused = _ask(api, "Refused")
         other = view_agent.job_name(refused)
-        cluster.refuse_once[("POST", "job", other)] = 503
+        cluster.refuse_once[("POST", "job", other)] = 403
         await service.view_pass()
         got = _read(api, refused)
         assert got["state"] == "failed", got
@@ -1634,6 +1635,86 @@ def test_view_agent_a_job_made_by_a_create_whose_answer_was_lost_answers_its_req
         assert other not in cluster.names("job") and other not in cluster.names("configmap")
 
     _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+@pytest.mark.parametrize("unanswered", ["timeout", "5xx"])
+def test_view_agent_a_job_whose_create_lands_after_a_lookup_saw_nothing_answers_its_request(
+    tmp_path: pathlib.Path, unanswered: str
+) -> None:
+    """R4: a Job-create whose outcome is not known (a timeout, a 5xx) leaves the request
+    pending (launch-unconfirmed) with its brief kept, even when a lookup then finds no Job:
+    the write may land later. When the Job of the request's name appears it is adopted, no
+    second one is launched, and its valid answer leaves the request answered with the
+    evidence kept."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        name = view_agent.job_name(request_id)
+        # Nothing made yet; the held create lands later all the same.
+        cluster.late[("POST", "job", name)] = 0 if unanswered == "timeout" else 504
+        await service.view_pass()
+        assert ("job", name) in cluster.held_creates  # sent, not landed
+        assert _read(api, request_id)["state"] == "pending"
+        assert name in cluster.names("configmap") and _view_jobs(cluster) == []
+        # Lookups find no Job: still pending, its brief kept, nothing launched again.
+        await service.view_pass()
+        await service.view_pass()
+        assert _read(api, request_id)["state"] == "pending"
+        assert name in cluster.names("configmap") and _view_jobs(cluster) == []
+        # The create lands now; the Job is adopted and answers.
+        cluster.commit("job", name)
+        _ran(cluster, name, WRITE_ANSWER, ANSWER=json.dumps(view_spec()))
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "answered", got
+        assert got["answer_spec"] == view_spec() and got["reasons"] is None
+        posts = [
+            x
+            for x in cluster.exchanges
+            if x.method == "POST" and x.path.endswith("/jobs") and x.request
+        ]
+        assert [x.request["metadata"]["name"] for x in posts] == [name]  # no second Job
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["unstarted"] is False, kept
+        assert view_agent.START_MARK in kept[0]["log"][view_agent.CONTAINER]
+        assert name not in cluster.names("job") and name not in cluster.names("configmap")
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_a_launch_never_confirmed_fails_only_past_the_requests_deadline(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A Job-create answered with a 5xx whose Job never appears keeps the request pending and
+    its brief until the request's own deadline; past it, with no Job ever seen, the request
+    fails with launch-failed and only then is its brief deleted."""
+    env = {**VIEW_ENV, "SORTYARD_VIEW_AGENT_DEADLINE_SECONDS": "2"}
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        name = view_agent.job_name(request_id)
+        cluster.refuse_once[("POST", "job", name)] = 503
+        await service.view_pass()
+        brief = cluster.get("configmap", name)
+        deadline = brief["metadata"]["annotations"][view_agent.DEADLINE_ANNOTATION]
+        assert deadline in brief["data"]["brief.json"].splitlines()[-1]
+        await service.view_pass()
+        assert _read(api, request_id)["state"] == "pending"
+        assert name in cluster.names("configmap") and _view_jobs(cluster) == []
+        await asyncio.sleep(3)
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "failed", got
+        assert any(
+            r.startswith(view_agent.LAUNCH_FAILED) and deadline in r for r in got["reasons"]
+        ), got["reasons"]
+        assert name not in cluster.names("configmap") and _view_jobs(cluster) == []
+
+    _viewing(tmp_path, env)(scenario)
 
 
 @requires_postgres

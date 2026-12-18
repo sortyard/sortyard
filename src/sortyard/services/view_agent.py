@@ -54,7 +54,12 @@ backstop: a Job still running past the cutoff is stopped then, and an answer who
 finished after the cutoff is not taken.
 
 The brief is published (its ConfigMap) before the Job is made, so no Job runs without it; a
-brief too large for a ConfigMap, or a launch the cluster refuses, fails the request saying so.
+brief too large for a ConfigMap, or a launch the cluster refuses (a 4xx), fails the request
+saying so. A create whose outcome is not known (a timeout, a 5xx: the write may still land
+after any lookup) leaves the request pending (launch-unconfirmed) with its brief, which carries
+the request's deadline: every pass adopts the Job of its name whenever it appears and settles
+the request from its answer, and only past that deadline with no Job ever seen is the request
+failed (launch-failed) and its brief deleted.
 
 A Job of a request that is no longer pending (answered on a pass whose delete then failed) is
 collected and removed on a later pass, its logs kept the same way. A request whose handling
@@ -110,6 +115,8 @@ AGENT_LABEL = "sortyard.io/view-agent"  # every view Job carries it as "true": t
 WORKSPACE_ANNOTATION = "sortyard.io/view-workspace"
 REQUEST_ANNOTATION = "sortyard.io/view-request"
 DEADLINE_ANNOTATION = "sortyard.io/view-deadline"
+LAUNCH_REFUSED = "the view agent's Job could not be launched"
+LAUNCH_FAILED = "launch-failed"
 ANSWER_MARK = "SORTYARD-VIEW-ANSWER "  # the wrapper's final line: the answer, after this mark
 BRIEF_LIMIT = 900 * 1024  # bytes of a brief: a ConfigMap holds at most 1 MiB
 BRIEF_DIR = "/var/run/sortyard/brief"
@@ -440,7 +447,8 @@ class ViewAgent:
         name = job_name(request_id)
         status = self._client.results(name)
         if status is None:
-            self._launch(row, self._agent)
+            if not self._unconfirmed(name, workspace, request_id):
+                self._launch(row, self._agent)
             return
         if status.phase == RUNNING:
             # Still active: the request's cutoff decides, not Kubernetes' timer from its start.
@@ -751,43 +759,88 @@ class ViewAgent:
         config = {
             "apiVersion": "v1",
             "kind": "ConfigMap",
-            "metadata": {"name": name, "labels": job["metadata"]["labels"]},
+            "metadata": {
+                "name": name,
+                "labels": job["metadata"]["labels"],
+                # The request's own deadline, kept with its brief: a launch not confirmed is
+                # waited for until it (`_unconfirmed`).
+                "annotations": {DEADLINE_ANNOTATION: deadline},
+            },
             "data": {BRIEF_KEY: text},
         }
         client = self._client
-        # The brief first: no Job of it is made until its brief is there (a left one, of a
-        # launch that died before its Job, is made again, with this launch's deadline).
+        # The brief first: no Job of it is made until its brief is there (a left one with no
+        # deadline on it is made again, with this launch's deadline).
         try:
             if client._call("POST", f"{client._core}/configmaps", config, absent=409) is None:
                 client._delete(f"{client._core}/configmaps/{name}")
                 client._call("POST", f"{client._core}/configmaps", config)
-            created = client._call("POST", f"{client._batch}/jobs", job, absent=409)
         except JobsError as error:
-            # A failed create may still have made the Job (a timeout, a 5xx: the answer was
-            # lost, not the create). It is looked up by its name: one that is there is
-            # adopted, and collected and settled from its answer like any other (R4); the
-            # request is failed only when its Job is confirmed absent.
-            try:
-                made = client.get(name)
-            except JobsError as lookup:
-                log.warning(
-                    "view request %s: launch %s, its Job not looked up (%s): kept pending",
-                    request_id,
-                    error,
-                    lookup,
-                )
-                return
-            if made is not None:
-                log.info("view request %s: launch %s, its Job %s adopted", request_id, error, name)
-                return
-            self._fail(
-                workspace, request_id, [f"the view agent's Job could not be launched: {error}"]
-            )
+            # No Job was asked for: the brief, made or not, is removed so the next pass
+            # launches afresh; a refusal fails the request now.
             with contextlib.suppress(JobsError):
                 client._delete(f"{client._core}/configmaps/{name}")
+            if _refused(error):
+                self._fail(workspace, request_id, [f"{LAUNCH_REFUSED}: {error}"])
+            else:
+                log.warning(
+                    "view request %s: its brief not published (%s): kept pending", request_id, error
+                )
+            return
+        try:
+            created = client._call("POST", f"{client._batch}/jobs", job, absent=409)
+        except JobsError as error:
+            if _refused(error):  # the cluster answered that it made nothing
+                self._fail(workspace, request_id, [f"{LAUNCH_REFUSED}: {error}"])
+                with contextlib.suppress(JobsError):
+                    client._delete(f"{client._core}/configmaps/{name}")
+                return
+            # A timeout or a 5xx: the answer was lost, not necessarily the create, and the
+            # write may still land after any lookup. The request stays pending
+            # (launch-unconfirmed) with its brief kept; each pass adopts the Job of its name
+            # whenever it appears and settles the request from its answer (R4), and only
+            # past the request's deadline with no Job ever seen is it failed (`_unconfirmed`).
+            log.warning(
+                "view request %s: launch-unconfirmed (%s): kept pending until %s",
+                request_id,
+                error,
+                deadline,
+            )
             return
         if created is not None:
             log.info("view request %s: Job %s launched", request_id, name)
+
+    def _unconfirmed(self, name: str, workspace: str, request_id: str) -> bool:
+        """With no Job of the request's name seen: whether a launch of it is unconfirmed, its
+        brief there with the request's deadline on it. Before that deadline the request is
+        kept pending, its brief with it, so a Job whose create lands late is adopted by its
+        name and settles it. Past it, with still no Job, the request is failed
+        (launch-failed), and only then is its brief deleted. False when no such brief is
+        there (a launch is made)."""
+        client = self._client
+        held = client._call("GET", f"{client._core}/configmaps/{name}", absent=404)
+        deadline = _notes(held).get(DEADLINE_ANNOTATION) if held else None
+        cutoff = _instant(deadline)
+        if cutoff is None:
+            return False
+        if self._clock() <= cutoff:
+            log.info(
+                "view request %s: launch-unconfirmed, kept pending until %s", request_id, deadline
+            )
+            return True
+        if client.get(name) is not None:  # it landed after all: collected next pass
+            return True
+        self._fail(
+            workspace,
+            request_id,
+            [
+                f"{LAUNCH_FAILED}: the view agent's Job was never seen by the request's"
+                f" deadline ({deadline})"
+            ],
+        )
+        with contextlib.suppress(JobsError):
+            client._delete(f"{client._core}/configmaps/{name}")
+        return True
 
     def _base(self, workspace: str, view_id: str | None) -> dict[str, Any] | None:
         """The base view as getView reads it: the workspace's saved view first, else the
@@ -859,6 +912,12 @@ class ViewAgent:
             except Exception as error:  # one pass's failure never stops the loop
                 log.warning("view agent pass: %s", error)
             await sleep(interval)
+
+
+def _refused(error: JobsError) -> bool:
+    """Whether the cluster answered a create that it made nothing: a 4xx other than a request
+    timeout. A timeout, a lost connection or a 5xx leaves the create unconfirmed."""
+    return error.code is not None and 400 <= error.code < 500 and error.code != 408
 
 
 def _notes(job: Mapping[str, Any] | None) -> Mapping[str, Any]:

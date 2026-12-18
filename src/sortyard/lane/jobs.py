@@ -87,7 +87,11 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
 class JobsError(Exception):
-    """A request to the cluster failed. The message never holds a request or response body."""
+    """A request to the cluster failed. The message never holds a request or response body.
+    `code` is the HTTP status the cluster answered, or None when no answer came (a timeout,
+    a connection lost) or the answer could not be read."""
+
+    code: int | None = None
 
 
 class Uncollected(JobsError):
@@ -425,7 +429,9 @@ class KubeJobs:
             with error:
                 if error.code in (absent if isinstance(absent, tuple) else (absent,)):
                     return None
-                raise JobsError(f"{what} answered {error.code} {error.reason}") from None
+                failed = JobsError(f"{what} answered {error.code} {error.reason}")
+                failed.code = error.code
+                raise failed from None
         except (OSError, ValueError) as error:
             raise JobsError(f"{what} failed: {type(error).__name__}") from None
 

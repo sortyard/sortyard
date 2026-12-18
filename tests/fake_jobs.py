@@ -156,6 +156,12 @@ class FakeCluster:
     # is made, and then the status is answered instead of it (a 5xx), or, for 0, the
     # connection is closed with no answer (the client's timeout).
     lost: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    # Creates that commit late, once: (method, resource, name) -> HTTP status. Nothing is
+    # made yet and the status is answered (a 5xx), or, for 0, the connection is closed with no
+    # answer; the create commits when the test calls `commit` (the API server's write landing
+    # after the client gave up, and after a lookup saw nothing).
+    late: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    held_creates: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
     # [(when, text)], a text ending in a newline unless it is a line not ended yet (the last).
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
@@ -333,6 +339,12 @@ class FakeCluster:
                 self.violations.append(f"{what}: Accept {headers.get('Accept')!r}")
                 return self._status(406, "NotAcceptable", "not a media type the log is in")
             return self._log(name, query)
+        if method == "POST" and (method, resource, named) in self.late:
+            code = self.late.pop((method, resource, named))
+            self.held_creates[(resource, named)] = copy.deepcopy(body)
+            if not code:
+                return 504, _Dropped(self._status(504, "Timeout", "no answer")[1])
+            return self._status(code, "ServerTimeout", "not made yet: it lands later")
         if method == "POST":
             status, made = self._create(resource, request)
             if status < 300 and (method, resource, named) in self.lost:
@@ -756,6 +768,12 @@ class FakeCluster:
                     ):
                         missing.append(f"secret {ref['name']} key {ref['key']}")
             return missing
+
+    def commit(self, resource: str, name: str) -> None:
+        """The held create of `late` lands now."""
+        with self._lock:
+            status, _ = self._create(resource, self.held_creates.pop((resource, name)))
+        assert status < 300, status
 
     def finish(
         self,
