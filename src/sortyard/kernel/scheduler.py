@@ -42,6 +42,7 @@ yet gets no reply; whoever observes open stays asks again (`sortyard.kernel.obse
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 
 from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
@@ -78,10 +79,10 @@ def _ready(pinned: bool, drains: bool = False) -> str:
         " JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
-        "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
+        "        OR i.state IS NULL AND i.created_at > %(at)s::timestamptz - %(window)s)"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
         "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
-        "                     AND (g.release_at IS NULL OR g.release_at > now()))"
+        "                     AND (g.release_at IS NULL OR g.release_at > %(at)s::timestamptz))"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
         "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
         "                   LEFT JOIN sortyard.item_spec AS bs"
@@ -99,17 +100,37 @@ _HELD = (
     "SELECT count(*) FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
     "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
     " WHERE g.lane = %(lane)s AND i.state_kind IS DISTINCT FROM 'terminal'"
-    "   AND (g.release_at IS NULL OR g.release_at > now())"
+    "   AND (g.release_at IS NULL OR g.release_at > %(at)s::timestamptz)"
 )
 
 # The lane's grants kept through a short wait whose window has ended (sy-escalated-slot-grace):
 # given back exactly as a release state gives its grant back on entry.
-_DUE = "DELETE FROM sortyard.item_slot WHERE lane = %s AND release_at <= now()"
+_DUE = "DELETE FROM sortyard.item_slot WHERE lane = %(lane)s AND release_at <= %(at)s::timestamptz"
+
+# Every window and expiry a pass reads (the cleanup above, the held count, the ranking's queued
+# items) is read against one time, `at`: the clock read once, after the lane's lock is taken
+# (`cutoff`). Not now(): that is when the transaction began, before it waited for the lock, so
+# a window that ended during the wait would still count as held. Not the clock read per
+# statement either: a grant an uncommitted in-time answer is pausing would be left by the
+# cleanup (its window not yet ended) and then counted free by the held count (ended by then),
+# and the lane overbooked once the answer commits. Read against one time, a window the cleanup
+# leaves is one the held count counts, and one ended by then makes the cleanup wait for the
+# answer's row and see its pause.
+CUTOFF = "SELECT clock_timestamp()"
 
 
-def free_slots(conn: Conn, lane: Lane) -> int:
-    """How many of the lane's slots no item that has not ended holds."""
-    held = conn.execute(_HELD, {"lane": lane.name}).fetchone()
+def cutoff(conn: Conn) -> datetime:
+    """The one time a pass reads every window and expiry against (see CUTOFF): taken once the
+    lane's lock is held, or, for a read (the pickup preview), the time it says it computed at."""
+    row = conn.execute(CUTOFF).fetchone()
+    assert row is not None
+    when: datetime = row[0]
+    return when
+
+
+def free_slots(conn: Conn, lane: Lane, at: datetime) -> int:
+    """How many of the lane's slots no item that has not ended holds, at `at` (`cutoff`)."""
+    held = conn.execute(_HELD, {"lane": lane.name, "at": at}).fetchone()
     assert held is not None
     return max(0, lane.slots - int(held[0]))
 
@@ -117,17 +138,20 @@ def free_slots(conn: Conn, lane: Lane) -> int:
 Key = tuple[str, str]  # (workspace, item)
 
 
-def ranking(conn: Conn, lane: Lane, merged: list[str]) -> list[tuple[str, str, str | None, int]]:
+def ranking(
+    conn: Conn, lane: Lane, merged: list[str], at: datetime
+) -> list[tuple[str, str, str | None, int]]:
     """The scheduler's order, as a read: the lane's ready items (workspace, item, state kind,
     admission position) that its free slots take, in the order they are granted (held-first,
     then admission order). A ready item past the free slots is not in it. It writes nothing;
     the scheduler grants the first of it to an item that asks, under the lane's lock, and the
-    pickup preview (getPickupPreview) shows it."""
+    pickup preview (getPickupPreview) shows it. Every expiry is read at `at` (`cutoff`)."""
     values = {
+        "at": at,
         "lane": lane.name,
         "merged": merged,
         "window": FIRST_RECORD_WINDOW,
-        "free": free_slots(conn, lane),
+        "free": free_slots(conn, lane, at),
     }
     drains = conn.execute("SELECT to_regclass('sortyard.drain') IS NOT NULL").fetchone()
     rows = conn.execute(_ready(pins_ready(conn), bool(drains and drains[0])), values)
@@ -170,12 +194,12 @@ def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
     )
 
 
-def release_due(conn: Conn, lane: str) -> None:
+def release_due(conn: Conn, lane: str, at: datetime) -> None:
     """Give back the lane's grants whose window has ended (`slot = { release-after }`,
     sy-escalated-slot-grace). Its window is a time in the grant's row (`release_at`), so it
     ends when it says whether or not the kernel restarted meanwhile; a stay left before it
-    clears it. Run under the lane's lock, before anything is granted."""
-    conn.execute(_DUE, (lane,))
+    clears it. Run under the lane's lock, before anything is granted, at the pass's `cutoff`."""
+    conn.execute(_DUE, {"lane": lane, "at": at})
 
 
 class Scheduler:
@@ -192,7 +216,7 @@ class Scheduler:
         for name in sorted(self._lanes):
             with self._connect() as conn:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{name}",))
-                release_due(conn, name)
+                release_due(conn, name, cutoff(conn))
 
     def __call__(self, call: Payload) -> Payload | None:
         """`dispatched` when the item holds a slot or is given one now; else nothing."""
@@ -206,14 +230,15 @@ class Scheduler:
                 return None  # not admitted with a spec, or on a lane this service does not run
             lane = self._lanes[row[0]]
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane.name}",))
-            release_due(conn, lane.name)
+            at = cutoff(conn)  # after the lock: one time for the whole pass
+            release_due(conn, lane.name, at)
             granted = conn.execute(
                 "SELECT 1 FROM sortyard.item_slot WHERE workspace_id = %s AND item_id = %s",
                 (tenant, item),
             ).fetchone()
             if granted is not None:
                 return DISPATCHED
-            ranked = ranking(conn, lane, self._merged)
+            ranked = ranking(conn, lane, self._merged, at)
             keys = [(row[0], row[1]) for row in ranked]
             # Held-first holds whichever asks first: an item ranked after another ready one is
             # not dispatched, however many slots are free, and nothing is granted ahead of its
