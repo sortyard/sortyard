@@ -27,15 +27,21 @@ Postgres and, for each:
   (`SORTYARD_ANSWER`) as one final `ANSWER_MARK` line, capped at `ANSWER_CAP`. A container's
   log is therefore at most LOG_CAP + ANSWER_CAP and a few lines, far below the kubelet's
   rotation size, so one read after the Job ends is its whole log: there is no reading while
-  it runs and no cursor. The log is masked as one block by the shared multiline redaction
+  it runs and no cursor. The wrapper caps lines too (`MAX_LINES`), so the log as the kubelet
+  writes it, with each line's header, stays within `serialized_bound()`, below
+  `ROTATE_SAFE`. The log is masked as one block by the shared multiline redaction
   (`sortyard.redaction.masked`), and that masked text is what is stored, with the masked
   termination messages, in `sortyard.console_view_job`, marked `truncated` when the wrapper
-  dropped bytes. A read that fails, or a log missing the wrapper's start line, or its end
-  (the final answer line) when the wrapper was not killed, keeps the Job for a later pass; a
-  pod already kept is never written again. A pod that never started (the one exception) is
+  dropped bytes. A read that fails, or a log missing the wrapper's start line or its whole
+  end line (the final answer line, ended by its newline), keeps the Job for a later pass; a
+  container killed before its end line (its deadline, a signal: exit 128 or above) never
+  prints one, so what was read to its end is kept followed by `KILLED_MARK`, truncated, and
+  the Job is released. A pod already kept is never written again. A pod that never started
+  (the one exception) is
   kept there as `unstarted`, with nothing to collect. A Job that succeeded by its deadline
   has its answer (that final line) taken through saveView's check
-  (`view_requests.record_answer`): answered with the spec when it passes, failed with every
+  (`view_requests.record_answer`), as it was read, never from the masked log, in the one
+  transaction that keeps the evidence: answered with the spec when it passes, failed with every
   reason when not (an answer too deeply nested to check, or cut at ANSWER_CAP, is failed
   so). A Job that failed, never started, or ended after its deadline leaves the request failed
   with that reason. Only then is the Job removed, with its brief ConfigMap and what it made
@@ -111,6 +117,13 @@ DEADLINE_ENV = "SORTYARD_DEADLINE"
 ANSWER_ENV = "SORTYARD_ANSWER"
 ANSWER_FILE = "/tmp/sortyard-view-answer.json"  # the agent's scratch: its answer goes here
 TERMINATION_LOG = "/dev/termination-log"
+MAX_LINES = 20_000  # lines of the agent's output the wrapper passes on
+CRI_LINE_HEADER = 64  # bytes the runtime adds to each line it keeps (time, stream, tag), allowed
+CRI_LINE_MAX = 16 * 1024  # bytes of a line the runtime keeps as one; longer is split
+ROTATE_SAFE = 8 << 20  # a view log stays below this, under the kubelet's 10 MiB rotation size
+# The line kept after what was read of a container killed before the wrapper's end line (its
+# deadline, a signal): that log can never be whole, so it is kept so, marked truncated.
+KILLED_MARK = "SORTYARD-VIEW-KILLED: killed before its end line; what it printed after is lost"
 ANSWER_CAP = 1 << 20  # bytes of the answer line the wrapper prints (1 MiB)
 DEFAULT_DEADLINE = 600
 # The one line the kernel's wrapper prints first, before the agent runs: a log that does not
@@ -196,26 +209,45 @@ def brief_text(held: Mapping[str, Any]) -> str:
 
 def wrapper() -> str:
     """The shell the view Job's container runs (`sh -c WRAPPER sortyard-view AGENT...`), so its
-    log is bounded at its source (CASE L): the start line first; then the agent's standard
-    output and error together, through a byte cap (`dd bs=1` reads one byte at a time, so it
-    takes exactly LOG_CAP bytes and `wc -c` counts what is left, read to its end so the agent
-    is never stopped by a closed pipe), followed by the `LOG_TRUNCATED` marker line when any
-    byte was dropped; then, once the agent has exited, its answer file as one final
-    `ANSWER_MARK` line (its line breaks made spaces, capped at ANSWER_CAP). The wrapper exits
-    with the agent's exit status."""
+    log is bounded at its source (CASE L), in bytes and in lines: the start line first; then the
+    agent's standard output and error together, through a byte cap (`dd bs=1` reads one byte at
+    a time, so it takes exactly LOG_CAP bytes and `wc -c` counts what is left, read to its end so
+    the agent is never stopped by a closed pipe), followed by the `LOG_TRUNCATED` marker line
+    when any byte was dropped, then through a line cap (`awk` passes MAX_LINES lines on and reads
+    the rest to its end, ending in the marker line when any line was dropped); then, once the
+    agent has exited, its answer file as one final `ANSWER_MARK` line (its line breaks made
+    spaces, capped at ANSWER_CAP). The wrapper exits with the agent's exit status. What the
+    kubelet writes of it is bounded by `serialized_bound()`."""
     mark, cut, answer = (shlex.quote(x) for x in (START_MARK, LOG_TRUNCATED, ANSWER_MARK))
+    lines = shlex.quote(
+        f"NR <= {MAX_LINES} {{ print; next }} {{ cut = 1 }} END {{ if (cut) print m }}"
+    )
     return (
         f"printf '%s\\n' {mark}\n"
         "exec 3>&1\n"
         'code=$({ { "$@" 3>&- 4>&-; echo "$?" >&4; } 2>&1 | {'
         f" dd bs=1 count={LOG_CAP} 2>/dev/null;"
-        f" if [ $(wc -c) -gt 0 ]; then printf '\\n%s\\n' {cut}; fi; }} >&3 4>&-; }} 4>&1)\n"
+        f" if [ $(wc -c) -gt 0 ]; then printf '\\n%s\\n' {cut}; fi; }}"
+        f" | LC_ALL=C awk -v m={cut} {lines} >&3 4>&-; }} 4>&1)\n"
         "printf '\\n'\n"
         f"printf '%s' {answer}\n"
         f'head -c {ANSWER_CAP} "${ANSWER_ENV}" 2>/dev/null | tr "\\r\\n" "  "\n'
         "printf '\\n'\n"
         'exit "${code:-1}"\n'
     )
+
+
+def serialized_bound() -> int:
+    """The most bytes the kubelet writes of one view container's log (CASE L): every byte the
+    wrapper can print (LOG_CAP, ANSWER_CAP, the start, marker and answer-mark lines and the line
+    ends its caps add), and for every line, the CRI's per-line header (`CRI_LINE_HEADER`, allowed
+    generously). Lines are at most MAX_LINES of the agent's, the wrapper's own few, and the
+    partial lines the runtime splits a long line into (one per `CRI_LINE_MAX` bytes). It is kept
+    below `ROTATE_SAFE`, well under the kubelet's rotation size, so a log is never rotated."""
+    own = len(START_MARK) + 2 * (len(LOG_TRUNCATED) + 2) + len(ANSWER_MARK) + 8
+    payload = LOG_CAP + ANSWER_CAP + own
+    lines = MAX_LINES + 8 + payload // CRI_LINE_MAX + 1
+    return payload + lines * CRI_LINE_HEADER
 
 
 def view_job(
@@ -404,43 +436,58 @@ class ViewAgent:
         if not status.final:
             return  # a result not final yet: collected later (R4)
         job = self._client.get(name)
-        kept, answer = self._collect(name, status, job)
         reasons: list[str] = []
-        spec: Any = None
         if status.phase == SUCCEEDED and not status.unstarted:
             late = self._late(job, status)
             if late:
                 reasons = [late]
-            elif not kept:
-                return  # its log not read whole yet: answered on a later pass (R4)
-            else:
-                spec, reasons = answer_of(answer or "")
         else:
             reasons = [failure_of(status)]
-        if reasons:
+        settle: Callable[[Any, str | None], None] | None = None
+        if reasons:  # its reason is not in its log: the request is failed now
             self._fail(workspace, request_id, reasons)
         else:
-            try:
-                with self._connect() as conn:
-                    if self._still_pending(conn, workspace, request_id):
-                        view_requests.record_answer(conn, workspace, request_id, spec)
-            except RecursionError:
-                self._fail(workspace, request_id, [DEEP])
-        if kept:
+
+            def settle(conn: Any, answer: str | None) -> None:
+                self._settle(conn, workspace, request_id, answer)
+
+        if self._collect(name, status, job, settle):
             self._client.delete_collected(name, status)
 
+    def _settle(self, conn: Any, workspace: str, request_id: str, answer: str | None) -> None:
+        """Settle a request from its Job's answer as it was read (never from the masked log),
+        in `conn`'s transaction, the one that keeps the Job's evidence."""
+        if not self._still_pending(conn, workspace, request_id):
+            return
+        spec, reasons = answer_of(answer or "")
+        if not reasons:
+            try:
+                view_requests.record_answer(conn, workspace, request_id, spec)
+                return
+            except RecursionError:
+                reasons = [DEEP]
+        view_requests.record_failure(conn, workspace, request_id, reasons)
+
     def _collect(
-        self, name: str, status: JobStatus, job: Mapping[str, Any] | None
-    ) -> tuple[bool, str | None]:
+        self,
+        name: str,
+        status: JobStatus,
+        job: Mapping[str, Any] | None,
+        settle: Callable[[Any, str | None], None] | None = None,
+    ) -> bool:
         """Keep what each pod of the Job left (R4), before anything of it is deleted: the log
         and termination message of each of its containers that started, or that it never
         started. Each started container's log is read once, whole (bounded at its source by
         the wrapper, CASE L), masked as one block, and stored so. A pod is kept once: one
-        already kept is never written again (its first good record stands), and one whose log
-        cannot be read whole (a read that fails, no start line, no end line from a wrapper not
-        killed) is kept on a later pass. Answers whether every pod is kept (only then may the
-        Job be deleted) and the answer line of the pod that succeeded, as it was read (or as
-        kept, for a pod kept on an earlier pass)."""
+        already kept is never written again (its first good record stands). The pods are kept
+        all at once, only when each one's log was read whole (a read that fails, no start
+        line, or no complete end line from a wrapper not killed keeps the Job for a later
+        pass); a container killed before its end line (its deadline, a signal: exit 128 or
+        above) never prints one, so what was read is kept with `KILLED_MARK`, truncated.
+        `settle`, when given, is called in the same transaction with the answer line of the
+        pod that succeeded, as it was read (unmasked), so the request is settled exactly when
+        the evidence is kept. Answers whether every pod is kept (only then may the Job be
+        deleted)."""
         meta = (job or {}).get("metadata") or {}
         notes = meta.get("annotations") or {}
         labels = meta.get("labels") or {}
@@ -461,16 +508,15 @@ class ViewAgent:
             pods.append(("", {}, {}, {}, ""))
         with self._connect() as conn:
             done = {
-                str(row[0]): row[1]
+                str(row[0])
                 for row in conn.execute(
-                    "SELECT pod, log FROM sortyard.console_view_job WHERE job_uid = %s", (uid,)
+                    "SELECT pod FROM sortyard.console_view_job WHERE job_uid = %s", (uid,)
                 ).fetchall()
             }
-        complete, answer = True, None
+        answer: str | None = None
+        rows: list[tuple[Any, ...]] = []
         for pod_name, started, messages, exits, phase in pods:
             if pod_name in done:
-                if phase == "Succeeded":
-                    answer = _answer(str((done[pod_name] or {}).get(CONTAINER) or ""))
                 continue
             killed = status.reason == "DeadlineExceeded"
             try:
@@ -480,53 +526,79 @@ class ViewAgent:
                 }
             except JobsError as error:
                 log.warning("view Job %s: pod %r log not read, kept: %s", name, pod_name, error)
-                complete = False
-                continue
+                return False  # nothing of it kept now: the whole Job is read on a later pass
             if phase == "Succeeded" and CONTAINER in read:
                 answer = _answer(read[CONTAINER])
+            truncated = any(
+                LOG_TRUNCATED in text.split("\n") or KILLED_MARK in text.split("\n")
+                for text in read.values()
+            )
             logs = {each: _mask_text(text) for each, text in read.items()}
-            truncated = any(LOG_TRUNCATED in text.split("\n") for text in read.values())
             unstarted = not started  # the one exception R4 allows, recorded as such
-            with self._connect() as conn:
-                conn.execute(
-                    "INSERT INTO sortyard.console_view_job (job, job_uid, pod, workspace_id,"
-                    " request_id, unstarted, truncated, log, messages) VALUES (%s, %s, %s, %s,"
-                    " %s, %s, %s, %s, %s) ON CONFLICT (job_uid, pod) DO NOTHING",
-                    (
-                        name,
-                        uid,
-                        pod_name,
-                        workspace,
-                        request_id,
-                        unstarted,
-                        truncated,
-                        Jsonb(logs),
-                        Jsonb(_storable(masked(_storable(messages)))),
-                    ),
+            rows.append(
+                (
+                    name,
+                    uid,
+                    pod_name,
+                    workspace,
+                    request_id,
+                    unstarted,
+                    truncated,
+                    Jsonb(logs),
+                    Jsonb(_storable(masked(_storable(messages)))),
                 )
+            )
             if unstarted:
                 log.info(
                     "view Job %s: pod %r never started; deleted with no result", name, pod_name
                 )
-        return complete, answer
+        with self._connect() as conn:  # one transaction: the evidence and the settlement
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO sortyard.console_view_job (job, job_uid, pod, workspace_id,"
+                    " request_id, unstarted, truncated, log, messages) VALUES (%s, %s, %s, %s,"
+                    " %s, %s, %s, %s, %s) ON CONFLICT (job_uid, pod) DO NOTHING",
+                    row,
+                )
+            if settle is not None:
+                if rows:
+                    settle(conn, answer)
+                elif request_id and self._still_pending(conn, workspace or "", request_id):
+                    # Kept on an earlier pass with no settlement (never so since they are one
+                    # transaction): its answer is never read back from the masked log.
+                    view_requests.record_failure(
+                        conn,
+                        workspace or "",
+                        request_id,
+                        [
+                            "the view agent's Job was kept without its answer: the answer"
+                            " is not read back from its masked log"
+                        ],
+                    )
+        return True
 
     def _read(self, pod: str, container: str, killed: bool) -> str:
         """A container's whole log, in one read after it ended (CASE L), as printed (a NUL or
         a byte that is not UTF-8 kept as `?`, one byte for one, so what is kept is no larger
         than what was printed, and Postgres can hold it). It must begin with the wrapper's
-        start line and, unless the wrapper was killed (its deadline, a signal), end with its
-        answer line: any other log, or any answer but the whole log (a 400, a pod gone, a read
-        that breaks before its end), is a `JobsError`, and the Job is kept for a later pass."""
+        start line and end with its whole answer line (ended by its newline). A container
+        killed before that (`killed`: its deadline, a signal) can never print it: what was
+        read to its end is returned followed by the `KILLED_MARK` line. Any other log, or any
+        answer but the whole log (a 400, a pod gone, a read that breaks before its end), is a
+        `JobsError`, and the Job is kept for a later pass."""
         query = urllib.parse.urlencode({"container": container})
         decoder = codecs.getincrementaldecoder("utf-8")(errors=_BYTE)
         parts = [decoder.decode(chunk) for chunk in self._stream(f"pods/{pod}/log?{query}")]
         parts.append(decoder.decode(b"", final=True))
         text = "".join(parts).replace("\x00", "?")
+        whole = text.split("\n", 1)[0] == START_MARK and _answer(text) is not None
+        if whole:
+            return text
+        if killed:  # it can never print its end line: what it printed is all there is
+            return text + ("\n" if text and not text.endswith("\n") else "") + KILLED_MARK + "\n"
         if text.split("\n", 1)[0] != START_MARK:
             raise JobsError(f"pod {pod} container {container}: its log has no start line")
-        if not killed and _answer(text) is None:
-            raise JobsError(f"pod {pod} container {container}: its log has no end line")
-        return text
+        raise JobsError(f"pod {pod} container {container}: its log has no complete end line")
 
     def _stream(self, path: str) -> Iterator[bytes]:
         """A pod log (`pods/{pod}/log?...`, under the core API) read to its end in chunks.
@@ -701,7 +773,7 @@ class ViewAgent:
                 elif (
                     status is not None
                     and status.final
-                    and self._collect(name, status, client.get(name))[0]
+                    and self._collect(name, status, client.get(name))
                 ):
                     client.delete_collected(name, status)
             except Exception as error:  # one Job's fault never holds up the others
@@ -736,8 +808,11 @@ codecs.register_error(_BYTE, _one_byte)
 
 def _answer(text: str) -> str | None:
     """The wrapper's final line (its end): the answer after `ANSWER_MARK`, or None when the log
-    does not end with it. Lines are split on the protocol's newline (`\\n`) alone."""
-    last = text.removesuffix("\n").rsplit("\n", 1)[-1]
+    does not end with it, whole: ended by its newline (a line cut by the end of the read is not
+    the end line). Lines are split on the protocol's newline (`\\n`) alone."""
+    if not text.endswith("\n"):
+        return None
+    last = text[:-1].rsplit("\n", 1)[-1]
     return last[len(ANSWER_MARK) :] if last.startswith(ANSWER_MARK) else None
 
 

@@ -29,7 +29,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from psycopg.rows import dict_row
 
-from sortyard.api import permissions
+from sortyard.api import permissions, view_requests
 from sortyard.console import views
 from sortyard.engine import Registry
 from sortyard.engine.testing import local_engine, time_skipping_engine
@@ -965,6 +965,10 @@ def test_view_agent_case_3_a_failed_job_fails_the_request_and_is_removed(
         else:
             assert kept[0]["unstarted"] is False
             assert "working" in kept[0]["log"][view_agent.CONTAINER]
+        if how == "deadline":  # killed before its end line: kept so, marked, and released
+            assert kept[0]["truncated"] is True
+            text = kept[0]["log"][view_agent.CONTAINER]
+            assert text.endswith("working\n" + view_agent.KILLED_MARK + "\n"), text
 
     _viewing(tmp_path, env)(scenario)
 
@@ -1015,7 +1019,7 @@ def test_view_agent_case_l_the_answer_is_the_wrappers_final_line_past_the_log_ca
 
 
 @requires_postgres
-@pytest.mark.parametrize("broke", ["unreadable", "broken", "no-start", "no-end"])
+@pytest.mark.parametrize("broke", ["unreadable", "broken", "no-start", "no-end", "cut-end"])
 @pytest.mark.parametrize("how", ["answered", "exit"])
 def test_view_agent_a_job_whose_log_cannot_be_read_whole_is_kept_until_it_is(
     tmp_path: pathlib.Path, how: str, broke: str
@@ -1023,7 +1027,8 @@ def test_view_agent_a_job_whose_log_cannot_be_read_whole_is_kept_until_it_is(
     """CASE L, R4: a Job is released only once the log of every container of it that started
     was read whole, in one read: one the cluster cannot give now (a 400), whose read breaks
     off before its end, or a log missing the wrapper's start line or (from a wrapper that was
-    not killed) its end line, is never kept, and the Job stays for a later pass."""
+    not killed) its whole end line (one cut by the end of the read is not), is never kept, and
+    the Job stays for a later pass."""
 
     async def scenario(world: Any, service: ViewService) -> None:
         api, cluster = world.api, world.cluster
@@ -1039,6 +1044,10 @@ def test_view_agent_a_job_whose_log_cannot_be_read_whole_is_kept_until_it_is(
             cluster.printed[key] = whole[1:]
         elif broke == "no-end":
             cluster.printed[key] = whole[:-1]
+        elif broke == "cut-end":  # the end line cut by the end of the read: not its end
+            at, last = whole[-1]
+            assert last.startswith(view_agent.ANSWER_MARK) and last.endswith("\n")
+            cluster.printed[key] = [*whole[:-1], (at, last[:-1])]
         else:
             (cluster.unreadable if broke == "unreadable" else cluster.broken).add(key)
         await service.view_pass()
@@ -1241,6 +1250,147 @@ def test_view_agent_credentials_the_agent_prints_are_stored_masked(
         assert "morekeymaterial" not in stored, stored
         assert "Authorization: Bearer ***" in kept[0]["log"][view_agent.CONTAINER]
         assert view_agent.START_MARK in kept[0]["log"][view_agent.CONTAINER]
+
+    _viewing(tmp_path)(scenario)
+
+
+def _cri_size(log: bytes) -> int:
+    """The bytes the kubelet's runtime writes of a container's output: each line (a longer one
+    split every CRI_LINE_MAX bytes) with its header (CRI_LINE_HEADER bytes allowed)."""
+    total = 0
+    for line in log.split(b"\n"):
+        parts = max(1, -(-len(line) // view_agent.CRI_LINE_MAX))
+        total += len(line) + 1 + parts * view_agent.CRI_LINE_HEADER
+    return total
+
+
+def test_view_agent_case_l_the_serialized_log_stays_below_the_rotation_size() -> None:
+    """CASE L bounds the log as the kubelet writes it, not only its payload: the wrapper caps
+    lines (MAX_LINES) as well as bytes, so LOG_CAP + ANSWER_CAP + MAX_LINES CRI line headers
+    (64 bytes allowed each) stays under 8 MiB, below the kubelet's 10 MiB rotation default, and
+    an agent printing millions of short lines and a long answer leaves a log within it."""
+    mib = 1 << 20
+    assert view_agent.CRI_LINE_HEADER >= 64 and view_agent.MAX_LINES >= 20_000
+    assert mib == view_agent.ANSWER_CAP and store.LOG_CAP == view_agent.LOG_CAP
+    assert (
+        view_agent.LOG_CAP + view_agent.ANSWER_CAP + view_agent.MAX_LINES * 64
+        < view_agent.serialized_bound()
+        <= view_agent.ROTATE_SAFE
+        <= 8 * mib
+        < 10 * mib
+    )
+    script = view_agent.wrapper()
+    with tempfile.TemporaryDirectory() as scratch:
+        agent = "seq 1 3000000; head -c 3000000 /dev/zero | tr '\\0' a > \"$SORTYARD_ANSWER\""
+        ran = subprocess.run(
+            ["/bin/sh", "-c", script, "sortyard-view", "/bin/sh", "-c", agent],
+            env={"PATH": os.environ["PATH"], "SORTYARD_ANSWER": f"{scratch}/answer.json"},
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
+    assert ran.returncode == 0 and ran.stderr == b""
+    lines = ran.stdout.split(b"\n")
+    assert lines[0] == view_agent.START_MARK.encode() and lines[1] == b"1"
+    assert len(lines) <= view_agent.MAX_LINES + 6
+    assert lines[view_agent.MAX_LINES] == str(view_agent.MAX_LINES).encode()
+    assert store.LOG_TRUNCATED.encode() in lines
+    assert lines[-2] == view_agent.ANSWER_MARK.encode() + b"a" * view_agent.ANSWER_CAP
+    assert _cri_size(ran.stdout) <= view_agent.serialized_bound() <= view_agent.ROTATE_SAFE
+
+
+def test_view_agent_case_l_the_wrapper_caps_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wrapper passes at most MAX_LINES lines of the agent's output on, then the marker
+    line, and the agent runs to its end."""
+    monkeypatch.setattr(view_agent, "MAX_LINES", 50)
+    with tempfile.TemporaryDirectory() as scratch:
+        agent = 'seq 1 100000; touch "$SORTYARD_ANSWER.done"; exit 4'
+        ran = subprocess.run(
+            ["/bin/sh", "-c", view_agent.wrapper(), "sortyard-view", "/bin/sh", "-c", agent],
+            env={"PATH": os.environ["PATH"], "SORTYARD_ANSWER": f"{scratch}/a"},
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert pathlib.Path(f"{scratch}/a.done").exists()
+    assert ran.returncode == 4
+    lines = ran.stdout.split(b"\n")
+    assert lines[1:51] == [str(n).encode() for n in range(1, 51)]
+    assert lines[51] == store.LOG_TRUNCATED.encode() and b"51" not in lines
+    assert lines[-2] == view_agent.ANSWER_MARK.encode() and len(lines) == 55
+
+
+@requires_postgres
+@pytest.mark.parametrize("how", ["deadline", "signal"])
+def test_view_agent_a_container_killed_before_its_end_line_is_kept_marked_and_released(
+    tmp_path: pathlib.Path, how: str
+) -> None:
+    """R4, CASE L: a container killed at its deadline or by a signal (exit 128 or above) can
+    never print the wrapper's end line, even part of an answer line printed when it was killed:
+    what was read to its end is kept with the 'killed before its end line' marker, marked
+    truncated, and the Job is released (never kept for ever); the request is failed."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        printed = "working\n" + view_agent.ANSWER_MARK + '{"rou'
+        if how == "deadline":
+            _killed(cluster, name, printed)
+        else:
+            cluster.write(name, view_agent.CONTAINER, view_agent.START_MARK + "\n" + printed)
+            cluster.finish(name, "", exit_code=137, container=view_agent.CONTAINER)
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "failed" and got["answer_spec"] is None, got
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is True, kept
+        text = kept[0]["log"][view_agent.CONTAINER]
+        assert text.endswith(printed + "\n" + view_agent.KILLED_MARK + "\n"), text
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
+def test_view_agent_an_interrupted_settlement_settles_later_from_the_answer_as_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request is settled from the answer as the wrapper printed it, in the transaction
+    that keeps the masked evidence: a pass interrupted after the evidence is written keeps
+    neither (the Job stays), and the next pass settles it with the answer, even when an
+    unfinished private key the agent printed makes the masked log lose the answer line."""
+    real = view_requests.record_answer
+    calls: list[Any] = []
+
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("interrupted after the evidence write")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(view_requests, "record_answer", interrupted)
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        agent = 'printf "working\\n-----BEGIN RSA PRIVATE KEY-----\\nMIIEsecret\\n"; '
+        _ran(cluster, name, agent + WRITE_ANSWER, ANSWER=json.dumps(view_spec()))
+        await service.view_pass()
+        assert len(calls) == 1
+        assert _read(api, request_id)["state"] == "pending"
+        assert _kept(api, request_id) == [] and name in cluster.names("job")
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "answered" and got["answer_spec"] == view_spec(), got
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1, kept
+        text = kept[0]["log"][view_agent.CONTAINER]
+        assert "working" in text and "MIIEsecret" not in text
 
     _viewing(tmp_path)(scenario)
 
