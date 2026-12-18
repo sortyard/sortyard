@@ -13,8 +13,9 @@ outside provider they reach, and this stands where it would:
 - what a worker pushed is what the API then shows: before every API call, and after every
   push, each branch head of the bare repository becomes the head the fake serves;
 - `GET /_fake/state` gives the fake's contract violations and counts, and
-  `GET /_fake/pull?repository=<owner>/<name>&branch=<branch>` the pull request of a branch, so
-  the replica's smoke test can check what happened without a credential;
+  `GET /_fake/pull?repository=<owner>/<name>&branch=<branch>` (or `&pull=<number>`, the item's
+  `detail.pull`) the pull request of a branch or number, so the replica's smoke test can check
+  what happened without a credential;
 - `GET /healthz` is the fake's own liveness.
 
 A merge is the fake's record only: the bare repository's base branch does not move, so every
@@ -147,24 +148,32 @@ class Host:
             }
         return _json(200, found)
 
-    def pull(self, repository: str, branch: str) -> Reply:
+    def pull(self, repository: str, branch: str, number: str = "") -> Reply:
+        # By pull number (`number`, the item's `detail.pull`) or by branch. The number is the
+        # stable name: an item's branch carries its admission (`sy/<item>@a<admission>`), which
+        # climbs as items are admitted, so the smoke test names the pull it read from the API.
         with self._lock:
             self._sync()
             repo = self.repos.get(repository)
-            pulls = [pull for pull in repo.pulls if pull.branch == branch] if repo else []
+            if number:
+                key: dict = {"pull": number}
+                pulls = [p for p in repo.pulls if str(p.number) == number] if repo else []
+            else:
+                key = {"branch": branch}
+                pulls = [p for p in repo.pulls if p.branch == branch] if repo else []
             if not pulls:
-                return _json(404, {"repository": repository, "branch": branch, "found": False})
+                return _json(404, {"repository": repository, **key, "found": False})
             pull = pulls[-1]
             found = {
                 "repository": repository,
-                "branch": branch,
+                "branch": pull.branch,
                 "found": True,
                 "number": pull.number,
                 "open": pull.open,
                 "merged": pull.merged,
                 "head": pull.head,
                 # The pull request's head is the commit a worker pushed over git.
-                "pushed": self._heads(repository).get(branch) == pull.head,
+                "pushed": self._heads(repository).get(pull.branch) == pull.head,
             }
         return _json(200, found)
 
@@ -263,7 +272,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif split.path == "/_fake/state":
             reply = self.host.state()
         elif split.path == "/_fake/pull":
-            reply = self.host.pull(query.get("repository", ""), query.get("branch", ""))
+            reply = self.host.pull(
+                query.get("repository", ""), query.get("branch", ""), query.get("pull", "")
+            )
         elif split.path.startswith(GIT_PREFIX):
             reply = self.host.git(self.command, self.path, lowered, raw)
         else:

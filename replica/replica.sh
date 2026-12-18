@@ -591,10 +591,15 @@ github_get() {
 }
 
 # merged_on_github ITEM: the item's pull request is merged, and its head is the commit the
-# worker Job pushed over git.
+# worker Job pushed over git. The pull is named by its number (the item's `detail.pull`), not a
+# branch: a lane item's branch is `sy/<item>@a<admission>` (`github.branch_of`), whose admission
+# climbs as items are admitted, so the number is the stable name the API already gives.
 merged_on_github() {
-    local pull
-    pull=$(github_get "/_fake/pull?repository=$LANE_REPOSITORY&branch=sortyard/$1")
+    local item number pull
+    item=$(api_read "/v1/workspaces/$LANE_WORKSPACE/items/$1")
+    number=$(printf '%s' "$item" | grep -oE '"pull": [0-9]+' | head -n1 | grep -oE '[0-9]+')
+    [[ -n $number ]] || die "item $1 has no pull number in its detail: $item"
+    pull=$(github_get "/_fake/pull?repository=$LANE_REPOSITORY&pull=$number")
     [[ $pull == *'"merged": true'* && $pull == *'"pushed": true'* ]] ||
         die "item $1 is merged in Sortyard but not on the fake GitHub: $pull"
     echo "    $1 merged: $pull"
