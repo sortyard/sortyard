@@ -69,6 +69,7 @@ AUTH_LINE = 12288
 
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
 def _is_list_url(url: str) -> bool:
@@ -90,6 +91,15 @@ def _is_calendar_date(year: int, month: int, day: int) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _weekday_matches(date: re.Match[str]) -> bool:
+    """A date-time's day-of-week, when given, is the day its date falls on (RFC 5322 3.3)."""
+    name = date.string[: date.string.find(",")] if "," in date.string else ""
+    if not name:
+        return True
+    day = dt.date(int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"]))
+    return WEEKDAYS[day.weekday()] == name
 
 
 def is_mailbox(path: str) -> bool:
@@ -250,12 +260,13 @@ class _Handler(socketserver.StreamRequestHandler):
                 if mail_from is None:
                     self._reply("503 need MAIL")
                     continue
-                if fake.rcpt_reply:
-                    self._reply(fake.rcpt_reply)
-                    continue
+                # Syntax first: a malformed RCPT is a 501 whatever reply a test set for RCPT.
                 rcpt = RCPT_SYNTAX.fullmatch(arg)
                 if rcpt is None or not is_mailbox(rcpt.group(1)):
                     self._reply("501 5.5.4 syntax: RCPT TO:<address>")
+                    continue
+                if fake.rcpt_reply:
+                    self._reply(fake.rcpt_reply)
                     continue
                 rcpts.append(rcpt.group(1))
                 self._reply("250 ok")
@@ -389,6 +400,10 @@ class FakeSMTP:
         for header in REQUIRED_HEADERS:
             if not message.get(header):
                 return f"message lacks {header}"
+            # RFC 5322 3.6: Message-ID, Date and From at most once; one List-Unsubscribe field
+            # here, so a second, malformed copy cannot hide behind a valid first one.
+            if len(raw.get_all(header, [])) != 1:
+                return f"message has more than one {header} (RFC 5322 3.6)"
         head = data.split(b"\r\n\r\n", 1)[0]
         if any(len(line) > 998 for line in head.split(b"\r\n")):
             return "a header line is over 998 characters (RFC 5322 2.1.1)"
@@ -406,12 +421,20 @@ class FakeSMTP:
             and int(date["h"]) <= 23
             and int(date["m"]) <= 59
             and int(date["s"] or 0) <= 60
+            and _weekday_matches(date)
         ):
             return "Date is not an RFC 5322 date-time (3.3)"
         if str(message["From"]) != self.sender:
             return "From is not the configured sender"
         unsubscribe = LIST_UNSUBSCRIBE.search(head)
-        if not unsubscribe or not _is_list_url(unsubscribe.group(1).decode("ascii", "replace")):
+        # The literal line must be the whole field: a continuation line after it (more text
+        # folded in after the ">") makes the value something other than one <URL>.
+        if (
+            not unsubscribe
+            or value("List-Unsubscribe")
+            != "<" + unsubscribe.group(1).decode("ascii", "replace") + ">"
+            or not _is_list_url(unsubscribe.group(1).decode("ascii", "replace"))
+        ):
             return "List-Unsubscribe is not one literal <URL> (RFC 2369)"
         return ""
 
