@@ -26,7 +26,9 @@
     "resolution": {"type": "string", "minLength": 1},
     "answered_by": {"$ref": "common.schema.json#/$defs/actor"},
     "answer_channel": {"enum": ["ui", "integration_comment", "api"]},
-    "resolved_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+    "resolved_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "item_id": {"$ref": "common.schema.json#/$defs/ref", "readOnly": true, "description": "Served by listDecisions only, never stored or accepted on a write: the admitted item this decision is about, present only when task_id names an item of the decision's project in its workspace."},
+    "about": {"type": "string", "minLength": 1, "readOnly": true, "description": "Served by listDecisions only, never stored or accepted on a write: what the decision is about, for a reader. The item's id; with no item, the task or chain it names, or `No item`."}
   },
   "unevaluatedProperties": false,
   "examples": [{

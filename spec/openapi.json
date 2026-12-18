@@ -3529,7 +3529,7 @@
       ],
       "get": {
         "operationId": "listDecisions",
-        "summary": "List Decision objects",
+        "summary": "List Decision objects, newest first by decision time (open ones first)",
         "tags": [
           "Work"
         ],
@@ -3540,6 +3540,15 @@
             "required": false,
             "schema": {
               "$ref": "decision.schema.json#/properties/project_id"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "description": "Keep only the decisions about this item (the task or item the decision steers).",
+            "schema": {
+              "$ref": "decision.schema.json#/properties/task_id"
             }
           },
           {
@@ -26689,7 +26698,7 @@
         "description": "Cursor of the next page; null on the last page."
       },
       "DecisionCreate": {
-        "description": "Create input for a Decision (\u00a73.3, \u00a77). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
+        "description": "Create input for a Decision (\u00a73.3, \u00a77). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer; so are the read-only `item_id` and `about`, which listDecisions serves and nothing stores. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
         "allOf": [
           {
             "$ref": "decision.schema.json"
@@ -26720,6 +26729,16 @@
             {
               "required": [
                 "resolved_at"
+              ]
+            },
+            {
+              "required": [
+                "item_id"
+              ]
+            },
+            {
+              "required": [
+                "about"
               ]
             }
           ]

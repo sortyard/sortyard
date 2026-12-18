@@ -74,6 +74,10 @@ _RULE_KEYS = frozenset(
 DIRECT = "direct"
 
 
+# The bounds of `slot = { release-after = "<duration>" }` (sy-escalated-slot-grace).
+RELEASE_AFTER_MIN, RELEASE_AFTER_MAX = timedelta(minutes=1), timedelta(hours=24)
+
+
 class StateTableError(ValueError):
     """The table breaks a rule. The message names the state and the rule."""
 
@@ -161,6 +165,11 @@ class State:
     progress: bool = False
     unchanged_by: tuple[str, ...] = ()
     release: bool = False
+    #: `slot = { release-after = "<duration>" }` (sy-escalated-slot-grace): a state that
+    #: releases keeps the item's grant as it enters, and gives it back only when the stay has
+    #: lasted this long; an answer before then goes on with the grant it held. None: a release
+    #: state gives the slot back as it enters (`slot = "release"`).
+    release_after: timedelta | None = None
     not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     always_person: tuple[str, ...] = ()
     running: timedelta | None = None
@@ -376,8 +385,11 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
         rules["progress"] = True
         rules["unchanged_by"] = _words(name, "unchanged-by", progress.get("unchanged-by", []))
     if "slot" in raw:
-        if raw["slot"] != "release":
-            raise _fail(name, 'slot = "release" is the one slot rule')
+        slot = raw["slot"]
+        if isinstance(slot, Mapping) and set(slot) == {"release-after"}:
+            rules["release_after"] = _release_after(name, slot["release-after"])
+        elif slot != "release":
+            raise _fail(name, 'slot is "release" or { release-after = "<duration>" }')
         rules["release"] = True
     if "not-by-table" in raw:
         never = raw["not-by-table"]
@@ -430,6 +442,18 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
             "a decision state takes only not-by-table, always-person, answers and auto-direct",
         )
     return replace(state, **rules)
+
+
+def _release_after(name: str, raw: Any) -> timedelta:
+    """The window of `slot = { release-after = "<duration>" }`: RELEASE_AFTER_MIN to
+    RELEASE_AFTER_MAX (a person's wait must not hold the lane still for long, SY-DEC-019)."""
+    try:
+        window = parse_duration(raw) if isinstance(raw, str) else None
+    except ValueError as error:
+        raise _fail(name, f"slot.release-after: {error}") from None
+    if window is None or not RELEASE_AFTER_MIN <= window <= RELEASE_AFTER_MAX:
+        raise _fail(name, f"slot.release-after is a duration from 1m to 24h, not {raw!r}")
+    return window
 
 
 def _history(raw: Any) -> Mapping[str, Any]:
@@ -727,6 +751,11 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 # Only when set, so a record made before the key reads back the same.
                 **({"running": _seconds(state.running)} if state.running is not None else {}),
                 **({"start": _seconds(state.start)} if state.start is not None else {}),
+                **(
+                    {"release_after": _seconds(state.release_after)}
+                    if state.release_after is not None
+                    else {}
+                ),
             }
             if state.answers:  # D3; a record without it is what it always was
                 states[state.name]["rules"]["answers"] = {
@@ -760,6 +789,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "always_person": tuple(raw.get("always_person") or ()),
         "running": _duration(raw.get("running")),
         "start": _duration(raw.get("start")),
+        "release_after": _duration(raw.get("release_after")),
         "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
         "auto_direct": tuple(raw.get("auto_direct") or ()),
     }

@@ -183,16 +183,26 @@ export function Shell({
   const target = route.bad || bindLink || chosen || pending || notifyRoute ? null : viewTarget(route.segments, views);
   const fixed = chosen ?? (target || pending || bindLink ? undefined : viewOf(route));
   const noView = !pending && !bindLink && route.path !== "" && !fixed && !target;
-  // A view's navigation entry carries the route parameters the shell knows (project_id: the
-  // project picked above); one whose route needs a parameter the shell lacks cannot be opened here.
-  const navPath = (v: ConsoleView): string | null => {
-    const names = typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : [];
-    const known: Record<string, string> = project ? { project_id: project } : {};
-    if (!names.every((n) => Object.hasOwn(known, n))) return null;
-    return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
-  };
   // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
   const itemId = noView || target || chosen || bindLink ? undefined : route.item;
+  // The item open now: the item page's, or the item_id of a view opened at an item's route.
+  const currentItem = itemId ?? target?.params?.item_id;
+  // A view's navigation entry carries the route parameters the shell knows (project_id: the
+  // project picked above; item_id: the item open now); one whose route needs a parameter the
+  // shell lacks cannot be opened here, and says what to choose first.
+  const known: Record<string, string> = {
+    ...(project ? { project_id: project } : {}),
+    ...(currentItem ? { item_id: currentItem } : {}),
+  };
+  const navMissing = (v: ConsoleView): string[] =>
+    (typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : []).filter((n) => !Object.hasOwn(known, n));
+  const navPath = (v: ConsoleView): string | null => {
+    const names = typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : [];
+    if (navMissing(v).length) return null;
+    return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+  };
+  const navHint = (v: ConsoleView): string =>
+    navMissing(v).includes("item_id") ? "Open an item to open this view" : "Pick a project to open this view";
   const notifyId = notifyRoute ? route.notify : undefined;
 
   return (
@@ -224,7 +234,7 @@ export function Shell({
             <button
               key={v.id}
               disabled={path === null}
-              title={path === null ? "Pick a project to open this view" : undefined}
+              title={path === null ? navHint(v) : undefined}
               onClick={() => {
                 if (path === null) return;
                 clearRoute(path);

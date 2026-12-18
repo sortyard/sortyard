@@ -1084,6 +1084,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # From level 9 the table says which stays give the slot back (the record step
                 # gives it back); before, a person's stay did.
                 **({"releases": state.name in rules.releases} if table.version > 8 else {}),
+                # A release state that keeps the grant for a while (sy-escalated-slot-grace):
+                # the window, only when the table gives one, so other tables replay unchanged.
+                **(
+                    {"release_after": state.release_after.total_seconds()}
+                    if state.release_after is not None
+                    else {}
+                ),
                 # What the move into the state was: `move` gives those it has.
                 **dict.fromkeys(("outcome", "default", "action", "decision", "request")),
                 **move,

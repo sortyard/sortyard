@@ -1,0 +1,92 @@
+{
+  "id": "decisions",
+  "title": "Decisions",
+  "spec": {
+    "route": "/decisions",
+    "a2ui": [
+      {
+        "version": "1.0",
+        "createSurface": {
+          "surfaceId": "decisions",
+          "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"
+        }
+      },
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "decisions",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "title",
+                "decisions"
+              ]
+            },
+            {
+              "id": "title",
+              "component": "Heading",
+              "text": "Decisions",
+              "level": 1
+            },
+            {
+              "id": "decisions",
+              "component": "Table",
+              "rows": {
+                "@path": "/decisions/items"
+              },
+              "columns": [
+                {
+                  "key": "question",
+                  "header": "Decision",
+                  "kind": "text"
+                },
+                {
+                  "key": "about",
+                  "header": "Item",
+                  "kind": "link"
+                },
+                {
+                  "key": "state",
+                  "header": "State",
+                  "kind": "state"
+                },
+                {
+                  "key": "resolution",
+                  "header": "Answer",
+                  "kind": "text"
+                },
+                {
+                  "key": "answered_by/id",
+                  "header": "Decided by",
+                  "kind": "text"
+                },
+                {
+                  "key": "resolved_at",
+                  "header": "Decided",
+                  "kind": "text"
+                }
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [
+                {
+                  "name": "item_id",
+                  "field": "item_id"
+                }
+              ],
+              "empty": "No decisions in this workspace"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/decisions",
+        "operation": "listDecisions",
+        "refresh_seconds": 60
+      }
+    ]
+  }
+}
