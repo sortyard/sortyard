@@ -864,9 +864,71 @@ def test_a_window_that_ends_while_the_scheduler_waits_for_the_lane_frees_the_slo
         holder.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{TWO.name}",))
         with ThreadPoolExecutor(max_workers=1) as pool:
             asked = pool.submit(ask, scheduler, "X")
-            time.sleep(0.3)
-            assert not asked.done()  # X's ask began, and waits for the lane
+            # X's ask is in its transaction and blocked on the lane's lock, as Postgres shows,
+            # while E's window has still to end: its transaction began before the window ended.
+            deadline = time.monotonic() + 30
+            while not waits_on_lock(connect, holder.info.backend_pid):
+                assert time.monotonic() < deadline, "X's ask never waited on the lane's lock"
+                assert not asked.done()
+                time.sleep(0.02)
+            still = holder.execute("SELECT clock_timestamp() < %s", [ended[0]]).fetchone()
+            assert still is not None and still[0], "E's window ended before X's ask waited"
+            assert not asked.done()
             time.sleep(1.2)  # E's window ends while it waits
             holder.commit()
             assert asked.result(timeout=10)
     assert granted(connect) == ["H", "X"]
+
+
+class _PausedAfterCleanup:
+    """A connection whose session stops for `pause` seconds once it has run the lane's cleanup
+    (the scheduler's process descheduled between two statements), as a real one may."""
+
+    def __init__(self, conn: Any, pause: float) -> None:
+        self._conn, self._pause = conn, pause
+
+    def __enter__(self) -> _PausedAfterCleanup:
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._conn.__exit__(*exc)
+
+    def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        result = self._conn.execute(query, *args, **kwargs)
+        if str(query).startswith("DELETE FROM sortyard.item_slot WHERE lane"):
+            time.sleep(self._pause)
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+@requires_postgres
+def test_a_window_an_uncommitted_answer_is_pausing_never_overbooks_the_lane(
+    connect: Connect,
+) -> None:
+    """E and H hold the two-slot lane, E under a one-second window. The answer to E's escalation
+    comes in time and pauses the window, but has not committed when X asks. The scheduler's
+    cleanup runs before the window ends and leaves E's grant; its session then stops until the
+    window has ended. The held count reads E's window at the same time the cleanup did, so E
+    still holds its slot: X is not dispatched, and when the answer commits the lane holds E and
+    H, never three items."""
+    _slotted(connect, "E")
+    _slotted(connect, "H")
+    queued(connect, "X")
+    enter(connect, "E", "escalated", releases=True, release_after=1.0)
+    window = _window(connect, "E")
+    assert window is not None and window[0] is not None
+    from sortyard.lane.runtime import slot
+
+    scheduler = Scheduler(lambda: _PausedAfterCleanup(connect(), 1.5), LANES)  # type: ignore[arg-type,return-value]
+    with connect() as answer:  # the in-time answer: E's window paused, not yet committed
+        slot(answer, {"tenant": WS, "item": "E", "state_kind": "decision"}, False)
+        early = answer.execute("SELECT clock_timestamp() < %s", [window[0]]).fetchone()
+        assert early is not None and early[0], "the answer was not in time"
+        dispatched = ask(scheduler, "X")
+        answer.commit()
+    assert not dispatched
+    assert granted(connect) == ["E", "H"]
+    assert _window(connect, "E") == (None, window[0])

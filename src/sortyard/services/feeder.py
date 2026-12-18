@@ -324,7 +324,10 @@ class Feeder:
         # ended holds, less the queued items already ready to take them. An item blocked by one
         # that has not merged holds no slot and takes none, so it does not stop the feeding.
         merged = merged_states()
-        free = scheduler.free_slots(conn, fed.lane) - len(scheduler.ranking(conn, fed.lane, merged))
+        at = scheduler.cutoff(conn)  # one time for both reads, as the scheduler reads them
+        free = scheduler.free_slots(conn, fed.lane, at) - len(
+            scheduler.ranking(conn, fed.lane, merged, at)
+        )
         if free <= 0:
             return []
         query = _ready(pins_ready(conn), fed.take_filed)
