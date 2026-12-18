@@ -26,7 +26,10 @@ LISTED = 'unagreed = ["continue", "direct", "withdraw", "wait"]'
 #: decision has transitions for continue (`@asked`) and for direct (`@fix`).
 LEGACY = DESIGN_TABLE.replace(LISTED, 'unagreed = ["withdraw", "wait"]')
 #: A legacy pin whose decision maps direct to `@asked` (back to design-review), not the designer.
-LEGACY_ASKED = LEGACY.replace('direct = "@fix"', 'direct = "@asked"')
+#: Pinned before auto-direct (sy-fix-diff-hold-auto-direct), which needs direct to lead to @fix.
+LEGACY_ASKED = LEGACY.replace('auto-direct = ["unanswered-after-fix"]\n', "").replace(
+    'direct = "@fix"', 'direct = "@asked"'
+)
 
 RISKY = {**spec(), "holds": ["R1"]}
 DESIGN = {
