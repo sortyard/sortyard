@@ -3034,3 +3034,153 @@ def test_case_5_the_shipped_table_still_checks_before_its_review() -> None:
     states = fakes.states()
     at = states.index("building")
     assert states[at:] == ["building", "checking", "reviewing", "merging", "merged"]
+
+
+# The same cases through the lane runtime (sy-review-before-ci): the kernel service as its
+# console script runs it, the real worker entry point running each Job, and the GitHub and
+# Kubernetes stand-ins (tests/runtime_harness.py). What is asserted is what a reviewer is
+# handed, when CI starts (a check run needs an open pull request), and which commit GitHub
+# merges.
+REVIEW_FIRST_PATH = [
+    "planning",
+    "admitted",
+    "building",
+    "reviewing",
+    "checking-after-fix",
+    "merging",
+    "merged",
+]
+
+
+def review_first_text() -> str:
+    text = shipped_text()
+    text = text.replace('next = { built = "checking", ', 'next = { built = "reviewing", ')
+    return text.replace(
+        'next = { approved = "merging", ', 'next = { approved = "checking-after-fix", '
+    )
+
+
+@dataclass
+class Reviewed:
+    """What the world looked like when a review Job ended: its brief, and CI so far."""
+
+    brief: dict[str, Any]
+    pulls: int  # pull requests opened (CI runs on a pull request: .github/workflows/ci.yml)
+    ci_heads: list[str]  # the commits CI had run on
+
+
+def watch_reviews(w: Any) -> list[Reviewed]:
+    seen: list[Reviewed] = []
+
+    def ends(brief: dict[str, Any], text: str, status: int, agent: Any) -> Any:
+        if brief["mode"] == "review":
+            seen.append(Reviewed(brief, len(w.repo.pulls), list(w.repo.runs)))
+        return text, status, agent
+
+    w.ends = ends
+    return seen
+
+
+def merged_once(w: Any) -> str:
+    """The one pull request's head, merged once, at the head every merge ask named."""
+    (pull,) = w.repo.pulls
+    assert pull.merged and pull.merges == 1
+    assert {asked.body["sha"] for asked in w.fake.seen("pulls/merge")} == {pull.head}
+    return str(pull.head)
+
+
+@requires_postgres
+def test_case_1_through_the_lane_runtime_ci_starts_only_after_the_review_approved(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1, end to end: the build pushes A and no pull request is opened, so no CI starts
+    before the review; the reviewer is handed a full review naming no CI result; its approval
+    opens the pull request, CI runs once, on A, and GitHub merges A."""
+    from tests.runtime_harness import Service, drive, world
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=review_first_text()) as w:
+            seen = watch_reviews(w)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states() == {"ITEM-1": "merged"}, "merged")
+            finally:
+                await service.kill()
+            assert w.path("ITEM-1") == REVIEW_FIRST_PATH
+            (review,) = seen
+            assert (review.pulls, review.ci_heads) == (0, [])  # no CI before the review
+            assert "recorded" not in review.brief and "since" not in review.brief
+            assert "CI found it green" not in review.brief["text"]
+            head = merged_once(w)
+            assert list(w.repo.runs) == [head]  # one CI run, on the head merged
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_3_through_the_lane_runtime_a_rebuilt_head_gets_an_ordinary_review(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3, end to end: A is approved, CI is red on A, the fix reports a missing dependency;
+    the item plans again and builds B. B's reviewer is handed an ordinary review of the diff
+    since A: not a verify round, not the fix-only rule (which would drop its new findings), and
+    no CI result; GitHub merges B, after CI ran on it."""
+    from sortyard.kernel.preflight import close_gap
+    from sortyard.kernel.store import PgGapRegistry
+    from tests.api_harness import WS
+    from tests.runtime_harness import CHECK, Service, drive, world
+
+    async def scenario() -> None:
+        # The fixer of A's red checks finds a service missing (it is up by the next probe).
+        actions = {"fix": "missing-once:repair.txt:service:cluster-api"}
+        async with world(tmp_path, adopted=review_first_text(), actions=actions) as w:
+            seen = watch_reviews(w)
+
+            red: list[str] = []
+            w.ci_held = True  # CI is the test's until A has its red run
+            gaps = PgGapRegistry(w.connect)
+
+            def red_on_a_then(done: str) -> bool:
+                """CI is red on the first head it runs on (A), with a log naming the failure."""
+                for pull in w.repo.pulls:
+                    if not red and pull.open and not w.repo.runs.get(pull.head):
+                        failed = {"title": "1 failed", "summary": "test_widget failed"}
+                        log = b"FAILED tests/test_widget.py::test_counts\n"
+                        w.fake.check(w.repo, pull.head, CHECK, "failure", output=failed, log=log)
+                        red.append(pull.head)
+                        w.ci_held = False
+                return w.states()["ITEM-1"] in (done, "escalated")
+
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w,
+                    service,
+                    lambda: red_on_a_then("-") or bool(gaps.for_item(WS, "ITEM-1")),
+                    "a gap",
+                )
+                assert w.states()["ITEM-1"] == "waiting"
+                (gap,) = gaps.for_item(WS, "ITEM-1")
+                await close_gap(w.engine, gaps, gap.id)  # the service is up
+                await drive(w, service, lambda: red_on_a_then("merged"), "merged")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path.count("building") == 2 and "fixing" in path, path
+            again = path.index("building", path.index("fixing"))
+            assert path[again:] == REVIEW_FIRST_PATH[2:], path
+            first_review, rebuilt = seen
+            built_a = first_review.ci_heads == [] and first_review.pulls == 0
+            assert built_a, first_review
+            text = rebuilt.brief["text"]
+            assert "recorded" not in rebuilt.brief  # not a verify round
+            assert "A verify round" not in text and "CI found it green" not in text
+            assert "rule fix-diff-review" not in text  # new findings still block
+            assert "Review the change on" in text
+            head = merged_once(w)
+            assert len(red) == 1 and red[0] != head  # CI was red on A; B merged
+            assert head in w.repo.runs  # CI ran on the head GitHub merged
+
+    asyncio.run(scenario())

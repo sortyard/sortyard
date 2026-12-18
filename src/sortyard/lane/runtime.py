@@ -89,6 +89,7 @@ from sortyard.kernel.item import (
     JOB_ENDED,
     LIMIT_STATUS,
     PERSON_OWNER,
+    PULL_AT_APPROVAL,
     Decide,
     Owner,
     Payload,
@@ -162,7 +163,8 @@ from sortyard.lane.worker import (
 from sortyard.lane.worker import probes as worker_probes
 
 # The outcomes of a worker that mean a change is on the item's branch.
-PUSHED = frozenset({"built", "fixed"})
+BUILT, APPROVED_OUTCOME = "built", "approved"
+PUSHED = frozenset({BUILT, "fixed"})
 NO_CHANGE = "no-change"  # a build or fix that pushed nothing
 UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's docstring)
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
@@ -254,6 +256,13 @@ def _ended_job(reply: Payload | None) -> Payload | None:
 def pull_body(spec: ItemSpec) -> str:
     """The body of the item's pull request: it names the item."""
     return f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
+
+
+def _pull_at_approval(stay: Payload) -> bool:
+    """Whether the stay's table opens its pull request at a review's approval (sy-review-before-
+    ci): the kernel says so on the stay it sends (PULL_AT_APPROVAL)."""
+    detail = stay.get("detail")
+    return isinstance(detail, Mapping) and detail.get(PULL_AT_APPROVAL) is True
 
 
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
@@ -565,6 +574,23 @@ def build(
             return _green_or(stay, reply)
         if reply is None or reply["outcome"] not in PUSHED:
             return reply
+        if reply["outcome"] == BUILT and _pull_at_approval(stay):
+            # sy-review-before-ci: the build goes to its review first; opening the pull request
+            # would start CI on a head no review has seen. It opens at the review's approval.
+            return reply
+        return _opened(stay, reply)
+
+    def reviewed(stay: Payload) -> Payload | None:
+        """The reviewer's look. On a table whose build goes to its review first, an approval
+        opens the item's pull request (PULL_AT_APPROVAL), so its CI first runs on that head."""
+        reply = launcher.observe(stay)
+        if reply is None or reply["outcome"] != APPROVED_OUTCOME or not _pull_at_approval(stay):
+            return reply
+        return _opened(stay, reply)
+
+    def _opened(stay: Payload, reply: Payload) -> Payload:
+        """Open the item's pull request (unless open or merged) for a Job's reply; a refusal
+        ends the stay by its failure route, an answer that may pass is raised."""
         spec = items.spec(str(stay["tenant"]), str(stay["item"]))
         if spec.repository not in lanes[spec.lane].repositories:
             # Admitted under an adopted dependency set (before audit S2): the lane file is
@@ -702,7 +728,7 @@ def build(
         # A worker Job's outcome is given only once the Job has ended (JOB_ENDED): one the
         # item's table does not take for the state then ends the stay as a failure.
         EXECUTOR_OWNER: lambda stay: _ended_job(worked(stay)),
-        REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        REVIEWER_OWNER: lambda stay: _ended_job(reviewed(stay)),
         SPEC_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DESIGNER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DESIGN_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),

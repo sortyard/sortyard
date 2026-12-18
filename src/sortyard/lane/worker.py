@@ -1492,7 +1492,7 @@ def brief(
             + (_diff_rule(str(since), work.base) if diff_only else "")
             + (
                 FIX_DIFF_REVIEW + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
-                if diff_only
+                if diff_only and isinstance(detail.get("earlier"), list)
                 else ""
             )
             + " "
@@ -2873,8 +2873,14 @@ class Launcher:
             since = self._reviewed_commit(tenant, item)
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
                 earlier = self._last_findings(tenant, item) if self._last_findings else []
-                call = {**call, "detail": {**detail, "since": since, "earlier": earlier}}
                 judged = bool(earlier) or self._accepted_scope(tenant, item)
+                # A fix's diff (findings sent to a fix, or a person's acceptance at a scope-growth
+                # stop) is reviewed under rule fix-diff-review; commits after an approval (a head
+                # rebuilt after planning, sy-review-before-ci CASE 3) get an ordinary review of
+                # the diff since, whose new findings block as any review's do. The reply side
+                # (`_reply`) bounds the verdict on the same condition.
+                fix_diff = {"earlier": earlier} if judged else {}
+                call = {**call, "detail": {**detail, "since": since, **fix_diff}}
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}

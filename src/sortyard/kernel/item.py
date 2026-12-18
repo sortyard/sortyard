@@ -350,6 +350,11 @@ UNREVIEWED = "unreviewed"
 # A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
 # fix-diff-review): a person decides; never a second fix round.
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+# sy-review-before-ci: on a table whose build goes to its review first (building.built is a review
+# state), the build's stay says its pull request waits (opening it starts CI), and a review stay
+# whose approval goes to a check stay says its approval opens it. CI then first runs on a head a
+# review approved. A table that checks first (the shipped one) sends neither and runs as before.
+PULL_AT_APPROVAL = "pull_at_approval"
 # A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
 REFUSED = "refused"
 MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.github)
@@ -805,6 +810,27 @@ def _reviews(rules: Rules, state: State) -> bool:
     return state.name in rules.review or state.owner == REVIEWER_OWNER
 
 
+def _pull_at_approval(table: StateTable, rules: Rules, state: State) -> bool:
+    """Whether a stay's pull request opens at a review's approval (PULL_AT_APPROVAL): a build
+    stay whose `built` goes to a review, or a review stay whose approval goes to a check stay,
+    on a table where some build goes to its review first."""
+    first = [
+        s for s in table.states.values() if s.owner == EXECUTOR and _review_named(table, rules, s)
+    ]
+    if not first:
+        return False
+    if state.owner == EXECUTOR:
+        return _review_named(table, rules, state)
+    approved = table.states.get(state.next.get("approved", ""))
+    return _reviews(rules, state) and approved is not None and approved.owner == CI_OWNER
+
+
+def _review_named(table: StateTable, rules: Rules, state: State) -> bool:
+    """Whether the state's `built` outcome goes to a review state."""
+    after = table.states.get(state.next.get("built", ""))
+    return after is not None and _reviews(rules, after)
+
+
 def _rechecked(
     table: StateTable,
     rules: Rules,
@@ -1013,6 +1039,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # told so too, so the CI adapter offers it only to a stay that takes it: an item on
             # a table without it is sent the same as before and replays unchanged.
             sent = {**sent, "outcomes": sorted(state.next)}
+        if _pull_at_approval(table, rules, state):
+            sent = {**sent, PULL_AT_APPROVAL: True}
         await ctx.step(
             RECORD_STEP,
             {
