@@ -2907,6 +2907,45 @@ def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_50
     assert any("col\\u0000our" in x for x in unbound_reasons), unbound_reasons
 
 
+@requires_postgres
+def test_view_request_unstorable_text_case_1_2_refused_at_the_api_or_recorded_failed(
+    request_api: Api,
+) -> None:
+    """sy-view-requests-unstorable-text. CASE 1: a prompt holding text Postgres cannot store,
+    sent escaped in the JSON body (a NUL, or a lone surrogate), is 422 naming the unsupported
+    text, and nothing is filed. CASE 2: a draft refused with reasons that quote such text (an
+    unbound column key) leaves the request failed with its reasons recorded, escaped, never
+    pending."""
+    from sortyard.api import view_requests
+
+    before = request_api.ws("GET", "/view-requests", "viewer").body["items"]
+    for prompt, named in (("a\x00b", "a NUL character (U+0000)"), ("a\ud800b", "U+D800")):
+        r = _file(request_api, "operator", {"prompt": prompt})
+        assert r.status == 422, (prompt, r.status, r.body)
+        assert r.body["reason_code"] == "prompt", r.body
+        assert "unsupported text" in r.body["detail"] and named in r.body["detail"], r.body
+    assert request_api.ws("GET", "/view-requests", "viewer").body["items"] == before
+
+    for key, escaped in (("col\x00our", "col\\u0000our"), ("col\udc80our", "col\\udc80our")):
+        req = _file(request_api, "operator", {"prompt": "A board"}).body
+        with request_api.db() as conn:
+            view_requests.record_answer(conn, WS, req["id"], board_spec("title", key))
+        got = request_api.ws("GET", f"/view-requests/{req['id']}", "viewer")
+        assert got.status == 200, got.body
+        assert got.body["state"] == "failed" and got.body["answer_spec"] is None, got.body
+        assert any(escaped in x for x in got.body["reasons"]), got.body["reasons"]
+
+    text = board_spec("title")
+    components(text)[0]["children"].append("t")
+    components(text).append({"id": "t", "component": "Text", "text": "a\x00b"})
+    req = _file(request_api, "operator", {"prompt": "A board"}).body
+    with request_api.db() as conn:
+        view_requests.record_answer(conn, WS, req["id"], text)
+    got = request_api.ws("GET", f"/view-requests/{req['id']}", "viewer").body
+    assert got["state"] == "failed", got
+    assert any("U+0000" in x for x in got["reasons"]), got["reasons"]
+
+
 # --- the built-in evals view (sy-console-view-evals-v2, owner intent I96) ---------------------
 #
 # /evals lists the workspace's eval runs from listEvalRuns. The fake API it is shown against is
