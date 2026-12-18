@@ -20,10 +20,12 @@ import pathlib
 from collections.abc import Callable
 from typing import Any
 
+from sortyard.kernel import states
 from sortyard.services import kernel
+from sortyard.services.findings_filed import BLOCKING
 from tests.api_harness import WS
 from tests.pg import requires_postgres
-from tests.runtime_harness import REPO, Service, World, drive, world
+from tests.runtime_harness import REPO, Service, World, drive, spec, world
 
 ENDED = {"merged", "escalated", "withdrawn"}
 # What review-reraise-anchored writes: an unlabeled lowercase credential-shaped string in its key
@@ -667,19 +669,51 @@ def _feeder(w: World) -> Any:
     return feeder.Feeder(connect, WS, apis, fed)
 
 
-async def _filed_three(w: World) -> list[dict[str, Any]]:
-    """ITEM-1 merges with three findings noticed outside its scope; the running service files
-    them. The entries of ITEM-1."""
-    _admit(w, "ITEM-1")
+async def _filed_three(w: World, item: str = "ITEM-1", **admit: Any) -> list[dict[str, Any]]:
+    """`item` merges with three findings noticed outside its scope; the running service files
+    them. The entries of `item`."""
+    if admit:
+        admitted = w.admit(item, needs=["secret:MODEL_API_KEY"], title="Add feature", **admit)
+        assert admitted.status == 201, admitted.body
+    else:
+        _admit(w, item)
     service = Service(w)
     try:
-        await _until(w, service, _merged(w, "ITEM-1"), "ended")
-        assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
-        await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed", FILED)
+        await _until(w, service, _merged(w, item), "ended")
+        assert w.states()[item] == "merged", w.path(item)
+        await _until(w, service, lambda: len(_of(w, item)) >= 1, "filed", FILED)
         await _passes(w, service)
     finally:
         await service.kill()
-    return _of(w, "ITEM-1")
+    return _of(w, item)
+
+
+def _served(w: World, item: str) -> list[tuple[Any, str, int, Any]]:
+    """Every finding the source item's findings path (GET /items/{id}/findings) lists outside
+    its scope, as an entry references it: (review run, how recorded, index, kind)."""
+    reply = w.api.ws("GET", f"/items/{item}/findings", "viewer")
+    assert reply.status == 200, reply.body
+    return sorted(
+        (r["sequence"], "noticed", i, f.get("kind") if f.get("kind") in BLOCKING else None)
+        for r in reply.body["rounds"]
+        if r["kind"] != "fix"
+        for i, f in enumerate(r.get("noticed") or [])
+    )
+
+
+def _listed(entry: dict[str, Any]) -> list[tuple[Any, str, int, Any]]:
+    return sorted(
+        (f["review_run"], f["recorded"], f["index"], f["kind"])
+        for f in entry["spec"]["finding"]["findings"]
+    )
+
+
+async def _pickup_admits(w: World, entry: dict[str, Any]) -> None:
+    """The feeder (pickup) admits the entry as it is filed, and its item starts."""
+    done = await asyncio.to_thread(_feeder(w).run_once)
+    assert [(a.entry, a.status) for a in done] == [(entry["id"], 201)], done
+    assert [e["id"] for e in _entries(w, "admitted")] == [entry["id"]]
+    assert entry["id"] in w.states()
 
 
 @requires_postgres
@@ -706,13 +740,12 @@ def test_groomed_case_1_three_findings_are_one_entry_pickup_admits_as_it_is(
             assert sorted(f["index"] for f in listed) == [0, 1, 2]
             assert all(f["recorded"] == "noticed" for f in listed)
             assert all(set(f) == {"review_run", "recorded", "index", "kind"} for f in listed)
+            # Each reference is the finding the source item's own findings path lists there.
+            assert _listed(entry) == _served(w, "ITEM-1") and len(_listed(entry)) == 3
             assert (entry["lane"], entry["repository"]) == ("walwarden", REPO)
             assert "GET /items/ITEM-1/findings" in spec["outcome"]
             _no_text(w, *THREE, "The probe port is wrong.", "The image tag is not pinned.")
-            done = await asyncio.to_thread(_feeder(w).run_once)
-            assert [(a.entry, a.status) for a in done] == [(entry["id"], 201)], done
-            assert _entries(w, "admitted")[0]["id"] == entry["id"]
-            assert entry["id"] in w.states()
+            await _pickup_admits(w, entry)
 
     asyncio.run(scenario())
 
@@ -820,17 +853,78 @@ def test_groomed_case_3_filing_is_idempotent_and_per_finding_entries_stay(
                     after="merged",
                     facts={},
                 )
-            before = [e for e in _entries(w) if e["id"] == "old-finding"]
+            before = _of(w, "ITEM-OLD")
+            assert [e["id"] for e in before] == ["old-finding"]
             (entry,) = await _filed_three(w)
             filer = kernel.finding_filer(w.settings())
             assert await asyncio.to_thread(filer.run_pass) == 0
             assert await asyncio.to_thread(filer.file, WS, "ITEM-1", "proj-a") == 0
-            service = Service(w)
+            service = Service(w)  # a restart: the legacy source merges with its findings open
             try:
+                await _until(w, service, _merged(w, "ITEM-OLD"), "the legacy source ended")
+                assert w.states()["ITEM-OLD"] == "merged", w.path("ITEM-OLD")
                 await _passes(w, service)
             finally:
                 await service.kill()
-            assert [e["id"] for e in _of(w, "ITEM-1")] == [entry["id"]]
-            assert [e for e in _entries(w) if e["id"] == "old-finding"] == before
+            assert _served(w, "ITEM-OLD")  # it merged with findings open, all filed before
+            # Every entry of each source, complete: one grouped entry, the legacy one unchanged.
+            assert _of(w, "ITEM-1") == [entry]
+            assert _of(w, "ITEM-OLD") == before
+
+    asyncio.run(scenario())
+
+
+# The shipped table with a limit for the high risk tier only: an item admitted under it is high.
+HIGH_ONLY = states.shipped_text().replace(
+    'limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }',
+    'limit = { by = "risk-tier", high = "2h" }',
+)
+assert states.shipped_text() != HIGH_ONLY
+
+
+@requires_postgres
+def test_groomed_case_1_a_high_tier_source_named_like_a_rule_files_an_entry_pickup_admits(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1 under a project table with a limit for the high tier only: the source item R7 (an
+    id that is also a doctrine rule's token) merges with three findings open; its entry keeps
+    runner platform and the source's tier, and pickup admits it as it is."""
+
+    async def scenario() -> None:
+        actions = _actions("review-outside-three")
+        async with world(tmp_path, adopted=HIGH_ONLY, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w, "R7", risk_tier="high")
+            assert entry["spec"]["runner"] == "platform" and "held" not in entry["spec"], entry
+            assert entry["risk_tier"] == "high"
+            assert _listed(entry) == _served(w, "R7") and len(_listed(entry)) == 3
+            await _pickup_admits(w, entry)
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_groomed_case_1_a_source_holding_a_rule_is_ready_under_the_design_stage_table(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1 for a source item that holds a doctrine rule, in a project whose table designs
+    risky items first: admission takes its entry (it is designed before any build), so it is
+    filed with runner platform, not held, and pickup admits it."""
+
+    async def scenario() -> None:
+        from tests.test_design_stage import APPROVED, DESIGN, follow_design, said
+
+        actions = {
+            **_actions("review-outside-three"),
+            "design": said({"design": DESIGN}),
+            "design-review": said(APPROVED),
+        }
+        async with world(tmp_path, adopted=None, actions=actions, doctrine="R1. One.") as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            follow_design(w)
+            (entry,) = await _filed_three(w, "RISKY-1", spec={**spec(), "holds": ["R1"]})
+            assert entry["spec"]["holds"] == ["R1"]
+            assert entry["spec"]["runner"] == "platform" and "held" not in entry["spec"], entry
+            await _pickup_admits(w, entry)
 
     asyncio.run(scenario())

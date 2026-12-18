@@ -9,9 +9,10 @@ them as ONE open entry of the item's project's backlog per pull request (sy-find
 groomed), linked to the item and its pull request: lane, repository and base the item's;
 `runner = "platform"`, so the feeder (pickup) takes it with no one in the loop; its outcome to
 answer every listed finding, by reference; one case per finding; and as acceptance the source
-item's own acceptance tests, so admission takes it without edits. An entry with a security-kind
-finding, or one admission would not take as it stands, is filed with no runner and a `held`
-reason instead: a person takes it. The default rank (the bottom); the source
+item's own acceptance tests, and its risk tier, so admission takes it without edits. An entry
+with a security-kind finding, or one admission would not take as it stands under the project's
+admission table (`admission_table`), is filed with no runner and a `held` reason instead: a
+person takes it. The default rank (the bottom); the source
 `finding:<item-id>:<review run>`. Entries filed one per finding before are left as they are.
 
 Filing is idempotent on (item, review run): an item is done once the filer's own ledger
@@ -49,11 +50,13 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard import definitions
 from sortyard.api import handlers, store
 from sortyard.kernel import admission
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import store as kstore
 from sortyard.kernel.admission import ref_safe
+from sortyard.kernel.states import StateTable, shipped
 
 BLOCKING = handlers.BLOCKING
 
@@ -131,8 +134,8 @@ def _spec_sql(conn: Any) -> str:
 
 _INSERT = (
     "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
-    " repository, base, rank, source, created_hash)"
-    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    " repository, base, risk_tier, rank, source, created_hash)"
+    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
     " ON CONFLICT DO NOTHING RETURNING created_at, updated_at"
 )
 
@@ -354,14 +357,31 @@ def reference(finding: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def admission_table(conn: Any, tenant: str, project: str) -> StateTable:
+    """The state table admission judges a new item of `project` by (`handlers.pin_for`): the
+    project's, else the workspace's, else the image's; the image's before items were pinned."""
+    if not kstore.pins_ready(conn):
+        return shipped()
+    found = definitions.resolve(conn, tenant, definitions.STATE_TABLE, project)
+    return definitions.table_of(found)
+
+
 def entry_spec(
-    item: str, url: str | None, refs: Sequence[Mapping[str, Any]], source: Mapping[str, Any]
+    item: str,
+    url: str | None,
+    refs: Sequence[Mapping[str, Any]],
+    source: Mapping[str, Any],
+    table: StateTable | None = None,
+    risk_tier: str = "medium",
 ) -> tuple[dict[str, Any], str]:
     """The spec and title of the one entry an item's open findings are filed as: runner
     platform, an outcome answering every listed finding by reference, a case per finding, and
     as acceptance the source item's own acceptance tests. With a security-kind finding, or one
-    admission would not take as it stands, it has no runner and says why it is `held`: pickup
-    never takes it, a person does. No text the reviewer wrote (runner doctrine R7)."""
+    admission would not take as it stands under `table` (the project's admission table) with
+    `risk_tier`, it has no runner and says why it is `held`: pickup never takes it, a person
+    does. No text the reviewer wrote (runner doctrine R7). The cases name the source item only
+    as "the source item" (its id is in `finding`): an id such as `R7` in a CASE would read as
+    a doctrine rule the entry holds."""
     named = "; ".join(
         f"finding {r['index']} ({r['recorded']}) of review run {r['review_run']}"
         f" (kind {r['kind'] or 'none'})"
@@ -373,7 +393,7 @@ def entry_spec(
     )
     cases = [
         f"CASE {n}. Review finding {r['index']} ({r['recorded']}) of review run"
-        f" {r['review_run']} of item {item} is answered: fixed, or shown not to hold."
+        f" {r['review_run']} of the source item is answered: fixed, or shown not to hold."
         for n, r in enumerate(refs, 1)
     ]
     cases.append(
@@ -395,7 +415,8 @@ def entry_spec(
     held += [
         *admission.spec_reasons(spec),
         *admission.consistency_reasons(spec),
-        *admission.local_reasons(spec, None),
+        *admission.local_reasons(spec, table),
+        *admission.risk_tier_reasons(risk_tier, table),
     ]
     if held:
         del spec["runner"]
@@ -447,6 +468,10 @@ class FindingFiler:
             if spec_row is None:
                 return 0
             lane, repository, base, scope, source_spec = spec_row
+            (tier,) = conn.execute(
+                "SELECT risk_tier FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+                (tenant, item),
+            ).fetchone()
             findings, number = open_findings(stays, scope, repository)
             url = pull_url(self._web, repository, number)
             if not findings:  # nothing open after all (an in-scope note, a later answer)
@@ -471,6 +496,7 @@ class FindingFiler:
                 rank,
                 (lane, repository, base),
                 _mapping(source_spec),
+                str(tier or "medium"),
             )
             filed = [] if oid is None else [oid]
             self._done(conn, tenant, item, project, url, filed)
@@ -497,6 +523,7 @@ class FindingFiler:
         rank: float,
         where: Sequence[str],
         source_spec: Mapping[str, Any],
+        risk_tier: str,
     ) -> str | None:
         """File the item's open findings as one entry; its id, or None when an entry of the
         filer's own already has the id (filed before)."""
@@ -510,7 +537,8 @@ class FindingFiler:
             oid = f"finding-{secrets.token_hex(8)}"
             claim_id(conn, tenant, oid)
         lane, repository, base = where
-        spec, title = entry_spec(item, url, refs, source_spec)
+        table = admission_table(conn, tenant, project)
+        spec, title = entry_spec(item, url, refs, source_spec, table, risk_tier)
         source = f"finding:{item}:{run}"
         asked: dict[str, Any] = {
             "project_id": project,
@@ -521,9 +549,10 @@ class FindingFiler:
             "lane": lane,
             "repository": repository,
             "base": base,
-            "risk_tier": None,
+            "risk_tier": risk_tier,
         }
-        values = (tenant, oid, project, title, Jsonb(spec), lane, repository, base, rank, source)
+        given = (tenant, oid, project, title, Jsonb(spec), lane, repository, base)
+        values = (*given, risk_tier, rank, source)
         row = conn.execute(_INSERT, (*values, store.content_hash({"id": oid, **asked}))).fetchone()
         if row is None:  # never: the id was free under the item's lock and the project's
             raise RuntimeError(f"the finding entry {oid} of {item} was taken while filed")
