@@ -106,12 +106,23 @@ _STAYS = (
     " FROM sortyard.item_run AS r LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
     " WHERE (r.workspace_id, r.item_id) = (%s, %s) ORDER BY r.sequence"
 )
+# The filer's read of the item's record (sy-findings-filed-security-race): the item row, then
+# every stay of it, each held (FOR SHARE) until the filer's transaction ends. A transition
+# (`record_item_transition`) locks the item row FOR UPDATE before it writes a stay, and any
+# other write of a stay locks that stay's row: so a write in progress makes this read wait for
+# its commit and then see it (READ COMMITTED re-reads a locked row's latest version), and none
+# can land between this read and the entry and mark filed from it. All of an item's findings
+# (the run's `findings`, `noticed` and `outside` and every `fix_diff` place) are on these rows:
+# one statement reads them all, never one list separately from another.
+_LOCK_ITEM = "SELECT state FROM sortyard.item WHERE workspace_id = %s AND id = %s FOR SHARE"
+_FINAL_STAYS = _STAYS + " FOR SHARE OF r"
 _STAY_COLUMNS = ("sequence", "state", "from_state", "cause", "outcome", "detail")
 
 
-def stays_of(conn: Any, tenant: str, item: str) -> list[dict[str, Any]]:
-    """An item's stays, in order, each with the outcome its transition recorded."""
-    rows = conn.execute(_STAYS, (tenant, item)).fetchall()
+def stays_of(conn: Any, tenant: str, item: str, final: bool = False) -> list[dict[str, Any]]:
+    """An item's stays, in order, each with the outcome its transition recorded; `final`: held
+    until the transaction ends, after any write of them in progress (`_FINAL_STAYS`)."""
+    rows = conn.execute(_FINAL_STAYS if final else _STAYS, (tenant, item)).fetchall()
     return [dict(zip(_STAY_COLUMNS, row, strict=True)) for row in rows]
 
 
@@ -463,7 +474,12 @@ class FindingFiler:
             )
             if conn.execute(_DONE, (tenant, item, Jsonb(ACTOR))).fetchone() is not None:
                 return 0  # filed by another pass since this one looked
-            stays = stays_of(conn, tenant, item)
+            # The final record: read under the item's lock and its stays', after every write of
+            # them in progress, and held until the entry and the mark are committed with it.
+            state = conn.execute(_LOCK_ITEM, (tenant, item)).fetchone()
+            if state is None or state[0] != "merged":
+                return 0
+            stays = stays_of(conn, tenant, item, final=True)
             spec_row = conn.execute(_spec_sql(conn), (tenant, item)).fetchone()
             if spec_row is None:
                 return 0
