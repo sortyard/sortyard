@@ -156,7 +156,7 @@ class Host:
             self._sync()
             repo = self.repos.get(repository)
             if number:
-                key: dict = {"pull": number}
+                key: dict[str, str] = {"pull": number}
                 pulls = [p for p in repo.pulls if str(p.number) == number] if repo else []
             else:
                 key = {"branch": branch}
