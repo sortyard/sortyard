@@ -1320,6 +1320,75 @@ def test_view_agent_case_l_the_wrapper_caps_lines(monkeypatch: pytest.MonkeyPatc
     assert lines[-2] == view_agent.ANSWER_MARK.encode() and len(lines) == 55
 
 
+def _failing(directory: pathlib.Path, tool: str) -> str:
+    """A PATH whose `tool` reads its input and fails, ahead of the real ones."""
+    directory.mkdir(exist_ok=True)
+    fake = directory / tool
+    fake.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
+    fake.chmod(0o755)
+    return f"{directory}:{os.environ['PATH']}"
+
+
+@pytest.mark.parametrize("tool", ["dd", "awk"])
+def test_view_agent_case_l_the_wrapper_prints_no_answer_when_its_capture_failed(
+    tmp_path: pathlib.Path, tool: str
+) -> None:
+    """CASE L: the wrapper prints its ANSWER line only when its capture of the agent's output
+    succeeded; when the byte cap or the line cap fails, its end line is CAPTURE-FAILED and no
+    answer is printed, and it still exits with the agent's status."""
+    answer = tmp_path / "answer.json"
+    agent = 'echo working; printf "%s" "$ANSWER" > "$SORTYARD_ANSWER"; exit 5'
+    ran = subprocess.run(
+        ["/bin/sh", "-c", view_agent.wrapper(), "sortyard-view", "/bin/sh", "-c", agent],
+        env={
+            "PATH": _failing(tmp_path / "bin", tool),
+            "SORTYARD_ANSWER": str(answer),
+            "ANSWER": json.dumps(view_spec()),
+        },
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert ran.returncode == 5
+    lines = ran.stdout.split(b"\n")
+    assert lines[0] == view_agent.START_MARK.encode()
+    assert lines[-1] == b"" and lines[-2] == view_agent.CAPTURE_FAILED.encode()
+    assert view_agent.ANSWER_MARK.encode() not in ran.stdout
+
+
+@requires_postgres
+def test_view_agent_a_job_whose_capture_failed_is_kept_truncated_and_fails_the_request(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE L: a Job whose wrapper's capture failed ends with the CAPTURE-FAILED line and no
+    answer, even when the agent wrote a valid one: its log is kept truncated, the request is
+    failed with that reason, and the Job is released."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        _ran(
+            cluster,
+            name,
+            "echo working; " + WRITE_ANSWER,
+            ANSWER=json.dumps(view_spec()),
+            PATH=_failing(tmp_path / "bin", "awk"),
+        )
+        await service.view_pass()
+        got = _read(api, request_id)
+        assert got["state"] == "failed" and got["answer_spec"] is None, got
+        assert any("capture of its output failed" in r for r in got["reasons"]), got
+        assert name not in cluster.names("job")
+        kept = _kept(api, request_id)
+        assert len(kept) == 1 and kept[0]["truncated"] is True, kept
+        text = kept[0]["log"][view_agent.CONTAINER]
+        assert text.endswith("\n" + view_agent.CAPTURE_FAILED + "\n"), text
+
+    _viewing(tmp_path)(scenario)
+
+
 @requires_postgres
 @pytest.mark.parametrize("how", ["deadline", "signal"])
 def test_view_agent_a_container_killed_before_its_end_line_is_kept_marked_and_released(

@@ -124,7 +124,17 @@ ROTATE_SAFE = 8 << 20  # a view log stays below this, under the kubelet's 10 MiB
 # The line kept after what was read of a container killed before the wrapper's end line (its
 # deadline, a signal): that log can never be whole, so it is kept so, marked truncated.
 KILLED_MARK = "SORTYARD-VIEW-KILLED: killed before its end line; what it printed after is lost"
+CAPTURE_FAILED_REASON = (
+    "the view agent's Job ended with no answer: the wrapper's capture of its output failed,"
+    " so its log is kept truncated"
+)
 ANSWER_CAP = 1 << 20  # bytes of the answer line the wrapper prints (1 MiB)
+# The wrapper's end line in place of the answer line when its capture of the agent's output
+# failed (CASE L): the log is not whole, no answer is printed, and the request is failed so.
+CAPTURE_FAILED = (
+    "SORTYARD-VIEW-CAPTURE-FAILED: the wrapper's capture of the agent's output failed;"
+    " its log is not whole and no answer was printed"
+)
 DEFAULT_DEADLINE = 600
 # The one line the kernel's wrapper prints first, before the agent runs: a log that does not
 # begin with it is not the whole log, and its Job is kept until it is read whole.
@@ -216,24 +226,36 @@ def wrapper() -> str:
     when any byte was dropped, then through a line cap (`awk` passes MAX_LINES lines on and reads
     the rest to its end, ending in the marker line when any line was dropped); then, once the
     agent has exited, its answer file as one final `ANSWER_MARK` line (its line breaks made
-    spaces, capped at ANSWER_CAP). The wrapper exits with the agent's exit status. What the
+    spaces, capped at ANSWER_CAP), printed only when every step of that capture succeeded: when
+    any failed (the byte cap, its count, its marker, the line cap), the end line is
+    `CAPTURE_FAILED` instead, and no answer is printed. The wrapper exits with the agent's exit
+    status. What the
     kubelet writes of it is bounded by `serialized_bound()`."""
-    mark, cut, answer = (shlex.quote(x) for x in (START_MARK, LOG_TRUNCATED, ANSWER_MARK))
+    mark, cut, answer, failed = (
+        shlex.quote(x) for x in (START_MARK, LOG_TRUNCATED, ANSWER_MARK, CAPTURE_FAILED)
+    )
     lines = shlex.quote(
         f"NR <= {MAX_LINES} {{ print; next }} {{ cut = 1 }} END {{ if (cut) print m }}"
     )
     return (
         f"printf '%s\\n' {mark}\n"
         "exec 3>&1\n"
-        'code=$({ { "$@" 3>&- 4>&-; echo "$?" >&4; } 2>&1 | {'
-        f" dd bs=1 count={LOG_CAP} 2>/dev/null;"
-        f" if [ $(wc -c) -gt 0 ]; then printf '\\n%s\\n' {cut}; fi; }}"
-        f" | LC_ALL=C awk -v m={cut} {lines} >&3 4>&-; }} 4>&1)\n"
+        'out=$({ { "$@" 3>&- 4>&-; echo "$?" >&4; } 2>&1 | {'
+        f" dd bs=1 count={LOG_CAP} 2>/dev/null || echo x >&4;"
+        " n=$(wc -c) || echo x >&4;"
+        f" if [ ${{n:-0}} -gt 0 ]; then printf '\\n%s\\n' {cut} || echo x >&4; fi; }}"
+        f" | {{ LC_ALL=C awk -v m={cut} {lines} >&3 || echo x >&4; }}; }} 4>&1)\n"
+        "code=1 failed=\n"
+        "for w in $out; do case $w in x) failed=1 ;; *) code=$w ;; esac; done\n"
         "printf '\\n'\n"
-        f"printf '%s' {answer}\n"
-        f'head -c {ANSWER_CAP} "${ANSWER_ENV}" 2>/dev/null | tr "\\r\\n" "  "\n'
-        "printf '\\n'\n"
-        'exit "${code:-1}"\n'
+        'if [ -n "$failed" ]; then\n'
+        f"  printf '%s\\n' {failed}\n"
+        "else\n"
+        f"  printf '%s' {answer}\n"
+        f'  head -c {ANSWER_CAP} "${ANSWER_ENV}" 2>/dev/null | tr "\\r\\n" "  "\n'
+        "  printf '\\n'\n"
+        "fi\n"
+        'exit "$code"\n'
     )
 
 
@@ -244,7 +266,8 @@ def serialized_bound() -> int:
     generously). Lines are at most MAX_LINES of the agent's, the wrapper's own few, and the
     partial lines the runtime splits a long line into (one per `CRI_LINE_MAX` bytes). It is kept
     below `ROTATE_SAFE`, well under the kubelet's rotation size, so a log is never rotated."""
-    own = len(START_MARK) + 2 * (len(LOG_TRUNCATED) + 2) + len(ANSWER_MARK) + 8
+    end = max(len(ANSWER_MARK), len(CAPTURE_FAILED))
+    own = len(START_MARK) + 2 * (len(LOG_TRUNCATED) + 2) + end + 8
     payload = LOG_CAP + ANSWER_CAP + own
     lines = MAX_LINES + 8 + payload // CRI_LINE_MAX + 1
     return payload + lines * CRI_LINE_HEADER
@@ -484,6 +507,8 @@ class ViewAgent:
         line, or no complete end line from a wrapper not killed keeps the Job for a later
         pass); a container killed before its end line (its deadline, a signal: exit 128 or
         above) never prints one, so what was read is kept with `KILLED_MARK`, truncated.
+        A log ending in the wrapper's `CAPTURE_FAILED` line is whole but not all the agent
+        printed: it is kept truncated, and the request is failed with that reason.
         `settle`, when given, is called in the same transaction with the answer line of the
         pod that succeeded, as it was read (unmasked), so the request is settled exactly when
         the evidence is kept. Answers whether every pod is kept (only then may the Job be
@@ -514,6 +539,7 @@ class ViewAgent:
                 ).fetchall()
             }
         answer: str | None = None
+        capture_failed = False
         rows: list[tuple[Any, ...]] = []
         for pod_name, started, messages, exits, phase in pods:
             if pod_name in done:
@@ -529,8 +555,12 @@ class ViewAgent:
                 return False  # nothing of it kept now: the whole Job is read on a later pass
             if phase == "Succeeded" and CONTAINER in read:
                 answer = _answer(read[CONTAINER])
+                if _end(read[CONTAINER]) == CAPTURE_FAILED:
+                    capture_failed = True
             truncated = any(
-                LOG_TRUNCATED in text.split("\n") or KILLED_MARK in text.split("\n")
+                LOG_TRUNCATED in text.split("\n")
+                or KILLED_MARK in text.split("\n")
+                or _end(text) == CAPTURE_FAILED
                 for text in read.values()
             )
             logs = {each: _mask_text(text) for each, text in read.items()}
@@ -561,7 +591,12 @@ class ViewAgent:
                     row,
                 )
             if settle is not None:
-                if rows:
+                if rows and capture_failed:  # no answer printed: the request fails so
+                    if self._still_pending(conn, workspace or "", request_id):
+                        view_requests.record_failure(
+                            conn, workspace or "", request_id, [CAPTURE_FAILED_REASON]
+                        )
+                elif rows:
                     settle(conn, answer)
                 elif request_id and self._still_pending(conn, workspace or "", request_id):
                     # Kept on an earlier pass with no settlement (never so since they are one
@@ -591,7 +626,7 @@ class ViewAgent:
         parts = [decoder.decode(chunk) for chunk in self._stream(f"pods/{pod}/log?{query}")]
         parts.append(decoder.decode(b"", final=True))
         text = "".join(parts).replace("\x00", "?")
-        whole = text.split("\n", 1)[0] == START_MARK and _answer(text) is not None
+        whole = text.split("\n", 1)[0] == START_MARK and _end(text) is not None
         if whole:
             return text
         if killed:  # it can never print its end line: what it printed is all there is
@@ -804,6 +839,15 @@ def _one_byte(error: UnicodeError) -> tuple[str, int]:
 
 _BYTE = "sortyard-view-byte"  # a byte that is not UTF-8 is kept as `?`, one byte for one
 codecs.register_error(_BYTE, _one_byte)
+
+
+def _end(text: str) -> str | None:
+    """The wrapper's end line, whole (ended by its newline): its answer line or its
+    `CAPTURE_FAILED` line, or None when the log does not end with either."""
+    if not text.endswith("\n"):
+        return None
+    last = text[:-1].rsplit("\n", 1)[-1]
+    return last if last.startswith(ANSWER_MARK) or last == CAPTURE_FAILED else None
 
 
 def _answer(text: str) -> str | None:
