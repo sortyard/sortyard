@@ -142,7 +142,8 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   by the table itself, and the fix the held review's `findings` lead to (a state in fix mode,
   never the build) is handed its findings whole, as a person's `direct` with `carry_held`. Only
   on a report the lane proves whole (read back by its digest, or `dropped: 0` said by a worker
-  that counts: `whole` on the outcome), and only as the final answer: a cause under
+  that counts on a message it did not cut: `whole` on the outcome; the worker decides this on
+  the message as finally packed, and one it cut says `clipped` and names its digest), and only as the final answer: a cause under
   `always-person` or `not-by-table`, a merge-gate hold, or a second such question on the item
   goes to a person, as do findings left out, the overflow slot, or earlier findings of unknown
   answer (R9). The checker refuses a review's `findings` that lead to no fix-mode state;

@@ -114,7 +114,10 @@ characters, then the longest texts are cut in turn down to `TEXT_FLOOR` (80) cha
 every finding of a full review reaches the fix; only if they still do not fit are trailing
 findings dropped (and counted in `dropped`), and the leading finding's text is cut further
 until the result is under `RESULT_BUDGET` (2900) bytes. A
-verify result is under it by construction (`_verified`).
+verify result is under it by construction (`_verified`). Whether a review's report is whole is
+said only of the message as finally packed (`_packed`), after the accepted scope growth and
+stats are added and `_fit` has run: a message whose findings are not the whole report's says
+`clipped` and names the whole result's digest (`full`); `dropped: 0` alone is never on a cut one.
 
 The agent command may report its own run in the file `SORTYARD_STATS_FILE` names (in the
 workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of whole
@@ -2707,6 +2710,43 @@ def _fit(result: dict[str, Any]) -> str:
     )
 
 
+def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """`result` and its termination message (`_fit`), with a review's completeness established on
+    that final message (R9, sy-fix-diff-hold-auto-direct). Every result goes through here, so
+    whatever was added to a findings report after `_verdict` packed it (`_with_accepted`,
+    `_with_stats`) is counted: when the message's findings are not the report's own (a text
+    `_fit` cut, a finding left out), the report says so (`clipped`, `dropped` counted against
+    the whole report) and names the whole one's digest (`full`), which the lane reads back from
+    the Job's log; never `dropped: 0` alone on a cut report. A verify report ("fixed") is not a
+    findings report and is left as it is."""
+    text = _fit(result)
+    if result.get("outcome") != "findings" or "fixed" in result:
+        return result, text
+    sent = json.loads(text)
+    if sent.get("outcome") != "findings":
+        return result, text  # not a findings report any more (failed): no report to prove
+    whole: Mapping[str, Any]
+    if isinstance(result, Whole):  # `_verdict` cut it already, and named the whole one
+        whole = result.whole
+    else:  # nothing cut before `_fit`: the report as it stood is the whole one
+        whole = masked({k: result[k] for k in ("outcome", "head", "finding", "findings")})
+        if masked(sent.get("findings")) == whole["findings"]:
+            return result, text  # the message carries the report whole
+    if result.get("clipped") is True:
+        return result, text
+    findings = whole.get("findings")
+    count = len(findings) if isinstance(findings, list) else 0
+    sent_count = len(sent["findings"]) if isinstance(sent.get("findings"), list) else 0
+    out = {
+        **result,
+        "clipped": True,
+        "dropped": max(int(result.get("dropped") or 0), count - sent_count),
+        "full": {"sha256": full_digest(whole), "findings": count},
+    }
+    final = Whole(out, whole)
+    return final, _fit(final)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -2771,9 +2811,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # The branch it pushed to, which the lane records with the push: the item keeps that
         # branch (sortyard.kernel.store.PUSHED_BRANCH, sy-branch-reuse-after-merge).
         result["branch"] = to
+    # Whether a review's report is whole is decided here, on the message as packed last: after
+    # everything added to it (accepted scope growth, stats) and after `_fit` (R9).
+    result, text = _packed(result)
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
-    text = _fit(result)
     print(text, flush=True)
     _send_evidence(packing_fd, {PACKED_KEY: _PACKED_AT[-1]} if _PACKED_AT else {})
     if step == ["witness"]:

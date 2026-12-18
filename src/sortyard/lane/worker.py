@@ -2247,9 +2247,13 @@ def outcome_of(
         # the count never says, and its report may have been cut with every key kept (texts
         # trimmed), so it is never read as 0. Only an explicit 0 proves it whole by count
         # (WHOLE_BY_COUNT, sy-fix-diff-hold-auto-direct); the kernel reads none as cut nothing.
+        # A message the worker cut after packing (`clipped`) or that names its whole result
+        # (`full`) is never whole by count, whatever its count says: only the whole result read
+        # back by its digest proves it (`_whole`, WHOLE_BY_DIGEST).
         if type(dropped := result.get("dropped")) is int and dropped >= 0:
             detail["dropped"] = dropped
-            if dropped == 0:
+            cut = result.get("clipped") is not None or "full" in result
+            if dropped == 0 and not cut:
                 detail[WHOLE] = WHOLE_BY_COUNT
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):

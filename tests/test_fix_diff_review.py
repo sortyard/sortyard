@@ -2245,3 +2245,97 @@ def test_a_report_read_back_whole_by_its_digest_is_proven_whole() -> None:
     held = _held(dropped=None, whole="digest")
     fakes, ended = _through_hold(load(AUTO), held)
     assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+
+
+class _KeptLog:
+    """The parts of a lane worker `Launcher._whole` reads: the Job's kept log, a clock."""
+
+    def __init__(self, lines: list[tuple[str, str]]) -> None:
+        self._lines = lines
+
+    def _full_log(self, *_: Any) -> list[tuple[str, str]]:
+        return self._lines
+
+    @staticmethod
+    def _clock() -> float:
+        return 0.0
+
+
+def _push_step(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> tuple[str, list[tuple[str, str]]]:
+    """The worker entry point's `push` step on a review of a fix's diff whose agent answered
+    `answer` (its report packed by the worker's own `_verdict` and `_with_accepted`, as `push`
+    packs it): the termination message it wrote, and the lines it printed to the Job's log."""
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from sortyard.services import worker as entry
+
+    brief = {"mode": "review", "agent": "true", "scope_growth": ["x"], "branch": "b"}
+    (tmp_path / "brief.json").write_text(json.dumps(brief))
+    monkeypatch.setenv(entry.BRIEF_ENV, str(tmp_path / "brief.json"))
+    monkeypatch.setenv(entry.RESULT_ENV, str(tmp_path / "termination"))
+    monkeypatch.setenv(entry.WORK_ENV, str(tmp_path))
+    monkeypatch.setenv(entry.STATE_ENV, str(tmp_path))
+
+    def push(*_: Any) -> dict[str, Any]:
+        verdict = entry._verdict(answer, HELD)
+        accepted = entry._accepted_growth(answer)
+        assert accepted
+        return {**entry._with_accepted(verdict, accepted), "ran": True}
+
+    monkeypatch.setattr(entry, "push", push)
+    printed: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda text, **_: printed.append(str(text)))
+    assert entry.main(["push"]) == 0
+    message = (tmp_path / "termination").read_text()
+    return message, [(RESULT_CONTAINER, line) for line in printed]
+
+
+def test_a_report_scope_growth_pushes_over_budget_is_read_back_whole_or_goes_to_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 (auto-direct-incomplete-review): the review of a fix's diff holds a security finding
+    and accepts scope growth whose ids push its report over the termination message's budget,
+    so the message's finding text is cut after the worker packed the findings. The message
+    then says it was cut and names the whole result's digest, never `dropped: 0` alone: the
+    lane reads the whole result back from the kept log, the table's direct hands the second fix
+    the finding's whole text, and the item merges. Without the kept log's whole result the
+    hold goes to a person."""
+    from sortyard.kernel.item import RESULT_UNREADABLE
+    from sortyard.lane.worker import Launcher, fix_diff_bounded, outcome_of
+    from sortyard.services import worker as entry
+
+    text = "The fix logs the deploy token to the job output. " * 11  # under TEXT_LIMIT: not cut
+    finding = {"key": "leak", "kind": "security", "file": "fix.txt", "text": text.strip()}
+    ids = [f"scope-growth:{n}:" + "p" * 160 for n in range(entry.GROWTH_LIMIT + 6)]
+    answer = json.dumps(
+        {"verdict": "findings", "findings": [finding], "scope-growth-accepted": ids}
+    )
+    assert not isinstance(entry._verdict(answer, HELD), entry.Whole)  # whole as `_verdict` packs it
+    message, log = _push_step(tmp_path, monkeypatch, answer)
+    sent = json.loads(message)
+    assert sent["outcome"] == "findings" and len(message.encode()) <= entry.RESULT_BUDGET
+    assert sent["findings"][0]["text"] != finding["text"], "the text was not cut"
+    assert sent["clipped"] is True and sent["full"]["findings"] == 1, sent
+    # Read as the message says alone, the report is not whole by its count.
+    takes = ["findings", RESULT_UNREADABLE, "unanswered-after-fix"]
+    stay = {"tenant": "t", "item": "ITEM-1", "dispatch": 1, "state": "reviewing",
+            "detail": {"outcomes": takes}}  # fmt: skip
+    read = outcome_of("reviewing", message, 0.0)
+    assert read is not None and "whole" not in read["detail"], read
+    # The lane reads the whole result back from the kept log by its digest.
+    got = Launcher._whole(_KeptLog(log), stay, "job", message, read)  # type: ignore[arg-type]
+    assert got["outcome"] == "findings" and got["detail"]["whole"] == "digest", got
+    assert got["detail"]["findings"] == [finding], got["detail"]["findings"]
+    held = fix_diff_bounded(got, [], ["unanswered-after-fix"])
+    assert held is not None and held["outcome"] == "unanswered-after-fix", held
+    fakes, ended = _through_hold(load(AUTO), dict(held))
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+    assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [finding]
+    # The kept log without the whole result: a person, never the table's direct.
+    gone = Launcher._whole(_KeptLog([]), stay, "job", message, read)  # type: ignore[arg-type]
+    assert gone["outcome"] == RESULT_UNREADABLE, gone
+    unproven = fix_diff_bounded(read, [], ["unanswered-after-fix"])
+    assert unproven is not None and "whole" not in unproven["detail"], unproven
+    fakes, ended = _through_hold(load(AUTO), dict(unproven))
+    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
