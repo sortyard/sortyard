@@ -61,7 +61,7 @@ MESSAGE_ID = re.compile(rf"<{DOT_ATOM}@(?:{DOT_ATOM}|\[[\x21-\x5a\x5e-\x7e]*\])>
 DATE = re.compile(
     r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), )?(?P<day>\d{1,2}) "
     r"(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?P<year>\d{4}) "
-    r"(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))? (?:[+-]\d{4}|UT|GMT)"
+    r"(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))? (?:[+-]\d{2}(?P<zm>\d{2})|UT|GMT)"
 )
 ENCODED_WORD = re.compile(rb"=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=")
 COMMAND_LINE = 512
@@ -69,11 +69,19 @@ AUTH_LINE = 12288
 
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+# RFC 3986 2: a URI is unreserved and reserved characters and %HH escapes, nothing else.
+URI_CHARACTERS = re.compile(r"(?:[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})+")
 
 
 def _is_list_url(url: str) -> bool:
-    """An RFC 2369 list URL this contract accepts: http(s) with an authority that parses (a host,
-    and a numeric port if one is given), or mailto an address."""
+    """An RFC 2369 list URL this contract accepts: RFC 3986 characters and escapes only, and
+    http(s) with an authority that parses (a host, and a numeric port if one is given), or
+    mailto an address."""
+    if not URI_CHARACTERS.fullmatch(url):
+        return False
     try:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme in ("http", "https"):
@@ -90,6 +98,15 @@ def _is_calendar_date(year: int, month: int, day: int) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _weekday_matches(date: re.Match[str]) -> bool:
+    """A date-time's day-of-week, when given, is the day its date falls on (RFC 5322 3.3)."""
+    name = date.string[: date.string.find(",")] if "," in date.string else ""
+    if not name:
+        return True
+    day = dt.date(int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"]))
+    return WEEKDAYS[day.weekday()] == name
 
 
 def is_mailbox(path: str) -> bool:
@@ -250,12 +267,13 @@ class _Handler(socketserver.StreamRequestHandler):
                 if mail_from is None:
                     self._reply("503 need MAIL")
                     continue
-                if fake.rcpt_reply:
-                    self._reply(fake.rcpt_reply)
-                    continue
+                # Syntax first: a malformed RCPT is a 501 whatever reply a test set for RCPT.
                 rcpt = RCPT_SYNTAX.fullmatch(arg)
                 if rcpt is None or not is_mailbox(rcpt.group(1)):
                     self._reply("501 5.5.4 syntax: RCPT TO:<address>")
+                    continue
+                if fake.rcpt_reply:
+                    self._reply(fake.rcpt_reply)
                     continue
                 rcpts.append(rcpt.group(1))
                 self._reply("250 ok")
@@ -389,6 +407,10 @@ class FakeSMTP:
         for header in REQUIRED_HEADERS:
             if not message.get(header):
                 return f"message lacks {header}"
+            # RFC 5322 3.6: Message-ID, Date and From at most once; one List-Unsubscribe field
+            # here, so a second, malformed copy cannot hide behind a valid first one.
+            if len(raw.get_all(header, [])) != 1:
+                return f"message has more than one {header} (RFC 5322 3.6)"
         head = data.split(b"\r\n\r\n", 1)[0]
         if any(len(line) > 998 for line in head.split(b"\r\n")):
             return "a header line is over 998 characters (RFC 5322 2.1.1)"
@@ -396,22 +418,36 @@ class FakeSMTP:
             return "an encoded word is over 75 characters (RFC 2047 2)"
 
         def value(name: str) -> str:
-            return re.sub(r"\r?\n", "", str(raw[name])).strip()
+            # RFC 5322 2.2.3 unfolding removes only a CRLF followed by WSP, and the whitespace
+            # around a field body is WSP (space, tab): no other control character is stripped.
+            return re.sub(r"\r?\n(?=[ \t])", "", str(raw[name])).strip(" \t")
 
         if not MESSAGE_ID.fullmatch(value("Message-ID")):
             return "Message-ID is not one <left@right> msg-id (RFC 5322 3.6.4)"
         date = DATE.fullmatch(value("Date"))
         if not date or not (
-            _is_calendar_date(int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"]))
+            int(date["year"]) >= 1900  # RFC 5322 3.3: a year of 1900 or later
+            and _is_calendar_date(
+                int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"])
+            )
             and int(date["h"]) <= 23
             and int(date["m"]) <= 59
             and int(date["s"] or 0) <= 60
+            and int(date["zm"] or 0) <= 59  # RFC 5322 3.3: zone minutes 00-59
+            and _weekday_matches(date)
         ):
             return "Date is not an RFC 5322 date-time (3.3)"
         if str(message["From"]) != self.sender:
             return "From is not the configured sender"
         unsubscribe = LIST_UNSUBSCRIBE.search(head)
-        if not unsubscribe or not _is_list_url(unsubscribe.group(1).decode("ascii", "replace")):
+        # The literal line must be the whole field: a continuation line after it (more text
+        # folded in after the ">") makes the value something other than one <URL>.
+        if (
+            not unsubscribe
+            or value("List-Unsubscribe")
+            != "<" + unsubscribe.group(1).decode("ascii", "replace") + ">"
+            or not _is_list_url(unsubscribe.group(1).decode("ascii", "replace"))
+        ):
             return "List-Unsubscribe is not one literal <URL> (RFC 2369)"
         return ""
 
