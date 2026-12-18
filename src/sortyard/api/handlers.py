@@ -1340,11 +1340,12 @@ PREVIEW_CLAIMS, PREVIEW_CLAIMS_MAX = 10, 50
 _PREVIEW_QUEUE = (
     "SELECT i.id, i.title, s.lane, i.state FROM sortyard.item AS i"
     " JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-    " WHERE i.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR s.lane = %s)"
-    "   AND (i.state_kind = 'queue' OR i.state IS NULL AND i.created_at > now() - %s)"
+    " WHERE i.workspace_id = %(ws)s AND i.project_id = %(project)s"
+    "   AND (%(lane)s::text IS NULL OR s.lane = %(lane)s)"
+    "   AND (i.state_kind = 'queue' OR i.state IS NULL AND i.created_at > %(at)s - %(window)s)"
     "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
     "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
-    "                     AND (g.release_at IS NULL OR g.release_at > now()))"
+    "                     AND (g.release_at IS NULL OR g.release_at > %(at)s))"
     " ORDER BY i.position"
 )
 
@@ -1353,9 +1354,10 @@ _PREVIEW_SLOTS = (
     "SELECT i.id, i.title, g.lane, i.state, i.state_kind, g.granted_at"
     " FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
     "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
-    " WHERE g.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR g.lane = %s)"
+    " WHERE g.workspace_id = %(ws)s AND i.project_id = %(project)s"
+    "   AND (%(lane)s::text IS NULL OR g.lane = %(lane)s)"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
-    "   AND (g.release_at IS NULL OR g.release_at > now())"  # a window ended: free
+    "   AND (g.release_at IS NULL OR g.release_at > %(at)s)"  # a window ended: free
     " ORDER BY g.granted_at, i.position"
 )
 
@@ -1439,13 +1441,20 @@ def get_pickup_preview(req: Request) -> Reply:
     merged = states.merged_states()
     with _snapshot(req) as conn:
         with conn.cursor(row_factory=dict_row) as cursor:
-            computed_at = cursor.execute("SELECT now() AS now").fetchone()["now"]  # type: ignore[index]
-            queued = cursor.execute(
-                _PREVIEW_QUEUE, (req.workspace_id, project_id, lane_id, lane_id, window)
-            ).fetchall()
-            holders = cursor.execute(
-                _PREVIEW_SLOTS, (req.workspace_id, project_id, lane_id, lane_id)
-            ).fetchall()
+            # One time for every expiry the preview reads (a grant's window, an admitted item's
+            # first-record window), its own reads and the scheduler's alike, and the time it says
+            # it computed at: a window ending between two reads would otherwise show a grant
+            # both held and free in one reply.
+            computed_at = scheduler.cutoff(conn)
+            values = {
+                "ws": req.workspace_id,
+                "project": project_id,
+                "lane": lane_id,
+                "window": window,
+                "at": computed_at,
+            }
+            queued = cursor.execute(_PREVIEW_QUEUE, values).fetchall()
+            holders = cursor.execute(_PREVIEW_SLOTS, values).fetchall()
         # Who asks the scheduler: the observer's passes ask for every open stay the scheduler
         # owns, oldest first. An item admitted moments ago whose workflow has not yet recorded
         # a state keeps its place in its lane's ranking, but asks nothing until it records its
@@ -1463,10 +1472,10 @@ def get_pickup_preview(req: Request) -> Reply:
         free: dict[str, int] = {}
         ranked: dict[str, list[scheduler.Key]] = {}
         for name in shown:
-            free[name] = scheduler.free_slots(conn, lanes[name])
+            free[name] = scheduler.free_slots(conn, lanes[name], computed_at)
             ranked[name] = [
                 (tenant, item)
-                for tenant, item, _, _ in scheduler.ranking(conn, lanes[name], merged)
+                for tenant, item, _, _ in scheduler.ranking(conn, lanes[name], merged, computed_at)
             ]
         blockers = _preview_blockers(conn, req.workspace_id, [row["id"] for row in queued])
     # The order the observer's passes get slots granted, every lane shown together: they ask

@@ -35,7 +35,12 @@ an item from spinning between rounds with no timer, or churning between rounds f
   amended 2026-12-05): an outcome that would send the item to fixing or reviewing on a head
   (and, for a fix, with a finding) it went there with since its last decision, or to a fix on
   a head a fix left unchanged, sends it to the decision instead, with the cause `no-progress`
-  and the reason. That is always escalated, whatever answers it: a person is asked. Nothing is
+  and the reason. A head that is only merges of the base on top of such a head (a branch
+  update: the CI adapter's red names the heads it was made from, `base_merged_from`, by the
+  rule of `MergeAdapter._reviewed`) counts as that head; an unrelated-failure answer the
+  worker says it pushed a commit beside (`pushed`) leaves no head unchanged
+  (sy-unrelated-failure-base-merge-progress).
+  That is always escalated, whatever answers it: a person is asked. Nothing is
   counted; the same work on the same head is not done twice. A recheck request is not new work
   either (sy-recheck-needs-new-input): when the check it asks for fails on the head the last
   failed check was on, whatever check fails, the item goes to that same decision (cause
@@ -211,6 +216,7 @@ async def start_item(
             "table": to_record(table),
             "decision_default": dict(decision_default) if decision_default else None,
             **({MERGE_GATE: True} if routed else {}),
+            BUILT_RESETS: True,
         },
     )
     return identifier
@@ -358,6 +364,11 @@ UNREVIEWED = "unreviewed"
 # A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
 # fix-diff-review): a person decides; never a second fix round.
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+# sy-review-before-ci: on a table whose build goes to its review first (building.built is a review
+# state), the build's stay says its pull request waits (opening it starts CI), and a review stay
+# whose approval goes to a check stay says its approval opens it. CI then first runs on a head a
+# review approved. A table that checks first (the shipped one) sends neither and runs as before.
+PULL_AT_APPROVAL = "pull_at_approval"
 # A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
 REFUSED = "refused"
 MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.github)
@@ -382,6 +393,13 @@ MERGE_GATE = "merge_gate"
 # item records the history that kernel records, and the merge adapter still merges only the
 # head a review approved (tests/test_merge_gate_rollback.py).
 MERGE_GATE_ENV = "SORTYARD_MERGE_GATE_ROUTES"
+# Marks a workflow whose built outcomes reset its review record (sy-review-before-ci): a head
+# built again after a review (a missing-dependency wait through planning, a rebuild) is reviewed
+# as a full review, or for its diff since the last verdict, never as a verify round of the
+# earlier review's findings. On a table whose build goes to its review first (building.built =
+# reviewing) that review would otherwise be a verify round, told of a CI run that never ran. An
+# item started before the mark replays as it ran.
+BUILT_RESETS = "built_resets_review"
 
 
 def merge_gate_routes() -> bool:
@@ -496,6 +514,10 @@ HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 # The work states a round of no progress stops (version 8, SY-DEC-034), and the cause it gives.
 PROGRESS, NO_PROGRESS = ("fixing", REVIEWING), "no-progress"
+# On a check's outcome (sy-unrelated-failure-base-merge-progress): the heads its head is, with
+# only merges of the base on top (the CI adapter's branch updates), nearest first. For the
+# progress guard such a head counts as each of them, by the rule `MergeAdapter._reviewed` holds.
+BASE_MERGED_FROM = "base_merged_from"
 
 
 @dataclass(frozen=True)
@@ -524,6 +546,15 @@ class Rules:
     never_causes: Mapping[str, frozenset[str]]
     never_outcomes: Mapping[str, frozenset[str]]
     always_person: Mapping[str, frozenset[str]]
+
+
+def _base_merged_from(detail: Mapping[str, Any]) -> list[str]:
+    """The heads a check's outcome says its head is with only merges of the base on top
+    (`BASE_MERGED_FROM`): none when it says none, or says it in any other shape."""
+    said = detail.get(BASE_MERGED_FROM)
+    if not isinstance(said, list):
+        return []
+    return [h for h in said if isinstance(h, str) and HEAD.fullmatch(h)]
 
 
 def rules_of(table: StateTable) -> Rules:
@@ -853,6 +884,27 @@ def _reviews(rules: Rules, state: State) -> bool:
     return state.name in rules.review or state.owner == REVIEWER_OWNER
 
 
+def _pull_at_approval(table: StateTable, rules: Rules, state: State) -> bool:
+    """Whether a stay's pull request opens at a review's approval (PULL_AT_APPROVAL): a build
+    stay whose `built` goes to a review, or a review stay whose approval goes to a check stay,
+    on a table where some build goes to its review first."""
+    first = [
+        s for s in table.states.values() if s.owner == EXECUTOR and _review_named(table, rules, s)
+    ]
+    if not first:
+        return False
+    if state.owner == EXECUTOR:
+        return _review_named(table, rules, state)
+    approved = table.states.get(state.next.get("approved", ""))
+    return _reviews(rules, state) and approved is not None and approved.owner == CI_OWNER
+
+
+def _review_named(table: StateTable, rules: Rules, state: State) -> bool:
+    """Whether the state's `built` outcome goes to a review state."""
+    after = table.states.get(state.next.get("built", ""))
+    return after is not None and _reviews(rules, after)
+
+
 def _rechecked(
     table: StateTable,
     rules: Rules,
@@ -959,6 +1011,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     routes = gated and bool(deciders) and arg.get(MERGE_GATE) is True
     verdict_of: dict[str, str] = {}
     last_verdict: str | None = None
+    built_resets = arg.get(BUILT_RESETS) is True
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -1062,6 +1115,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # told so too, so the CI adapter offers it only to a stay that takes it: an item on
             # a table without it is sent the same as before and replays unchanged.
             sent = {**sent, "outcomes": sorted(state.next)}
+        if _pull_at_approval(table, rules, state):
+            sent = {**sent, PULL_AT_APPROVAL: True}
         await ctx.step(
             RECORD_STEP,
             {
@@ -1522,6 +1577,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
                 # verify round of the earlier findings; its findings are the record from here.
                 recorded = None
+            if outcome[0] == "built" and built_resets:
+                # A build (a first one, or one after planning again) is reviewed whole, or for
+                # its diff since the last verdict, never as a verify round (BUILT_RESETS).
+                recorded = None
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
                 # cause is output-unavailable, which the table puts to a person whatever a
@@ -1587,7 +1646,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 said = str(detail.get("output") or detail.get("findings") or "")[: rules.said]
                 history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
-            if isinstance(head, str):  # an outcome that left this head as it was, for a state
+            # An outcome that left this head as it was, for a state. An unrelated-failure answer
+            # the worker says it pushed a commit beside (`pushed`, its own push evidence, never a
+            # head that moved) is new work, not unchanged (sy-unrelated-failure-base-merge-
+            # progress, CASE 3). A recorded result without it replays as it did.
+            pushed = (
+                outcome[0] == UNRELATED and head is not None and outcome[1].get("pushed") == head
+            )
+            if isinstance(head, str) and not pushed:
                 unchanged |= {
                     (to, head) for to, by in rules.unchanged_by.items() if outcome[0] in by
                 }
@@ -1613,9 +1679,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if after in rules.progress and isinstance(head, str):
                 # No progress (version 8): this work was done on this head since the last
                 # decision, or a fix already left this head unchanged. Not dispatched again.
-                if done in worked or (after, head) in unchanged:
+                # A head that is only merges of the base on top of a head left unchanged (a
+                # branch update) is that head: no new work, so no fix again on it.
+                was = [h for h in _base_merged_from(detail) if (after, h) in unchanged]
+                if done in worked or (after, head) in unchanged or was:
                     said = "" if finding is None else f" with the finding {done[2]}"
-                    why = f"no progress: {after} again on head {head}{said}, nothing changed"
+                    on = f" ({head} only merges the base into {was[0]})" if was else ""
+                    why = f"no progress: {after} again on head {head}{on}{said}, nothing changed"
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
                     after = deciders[0].name
                 worked.add(done)

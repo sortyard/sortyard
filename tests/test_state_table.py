@@ -28,6 +28,7 @@ from sortyard.kernel.states import (
     to_record,
     with_checking_limit,
 )
+from sortyard.kernel.states import errors as table_errors
 from tests.api_harness import running_api
 from tests.old_tables import old_table
 from tests.pg import requires_postgres
@@ -716,3 +717,49 @@ def test_check_definition_refuses_release_after_outside_one_minute_to_a_day() ->
             found = check(bad)
             assert not found["ok"]
             assert any("escalated" in e and "release-after" in e for e in found["errors"])
+
+
+def _timed_slot_on(state: str) -> str:
+    """The shipped table with `slot = { release-after = "30m" }` on `state` (in place of its
+    own slot rule when it has one)."""
+    text, header = shipped_text(), f"[states.{state}]\n"
+    assert text.count(header) == 1
+    start = text.index(header) + len(header)
+    end = text.find("\n[", start)
+    body = text[start:end].replace('slot = "release"\n', "")
+    return text[:start] + 'slot = { release-after = "30m" }\n' + body + text[end:]
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "decision",  # a pass: a decision on a stay sets the stay's window aside
+        "admitted",  # the queue: a grant kept there is dispatched at once
+        "merged",  # terminal: an ended item holds no grant
+        "planning",  # initial: no grant yet to keep
+    ],
+)
+def test_release_after_is_refused_on_a_state_that_is_no_stay_an_item_waits_in(state: str) -> None:
+    """A window is the time a wait on a stay lasts: on a decision, the queue, a terminal state
+    or the initial state it would never be one, so the table is refused there, naming the
+    state and the key, by `load` and in the full list checkDefinition answers with."""
+    text = _timed_slot_on(state)
+    with pytest.raises(StateTableError):
+        load(text)
+    named = [e for e in table_errors(text) if state in e and "release-after" in e]
+    assert named, table_errors(text)
+    assert "stay an item waits in" in named[0]
+    assert load(_escalated_slot('{ release-after = "30m" }')).state("escalated").release_after
+
+
+@requires_postgres
+def test_check_definition_refuses_release_after_on_a_decision() -> None:
+    """checkDefinition answers a table with a window on its decision state not ok, naming the
+    decision state and the key."""
+    for api in running_api():
+        body = {"text": _timed_slot_on("decision")}
+        reply = api.ws("POST", "/definitions/state-table/check", "operator", body)
+        assert reply.status == 200, reply.body
+        assert reply.body["ok"] is False
+        errors = reply.body["errors"]
+        assert any("decision" in e and "stay an item waits in" in e for e in errors), errors

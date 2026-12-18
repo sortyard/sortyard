@@ -387,6 +387,17 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
     if "slot" in raw:
         slot = raw["slot"]
         if isinstance(slot, Mapping) and set(slot) == {"release-after"}:
+            if state.kind in ("decision", "queue", "terminal") or state.initial:
+                # The window is a stay's own, kept while the item waits there: a decision is a
+                # pass (a decision on the stay sets the stay's window aside), a queued item
+                # holding its grant is dispatched at once, an ended one holds none, and an
+                # item holds none before its first grant. A window on any of them would never
+                # be the time a wait lasted (sy-escalated-slot-grace).
+                raise _fail(
+                    name,
+                    f"slot.release-after is for a stay an item waits in, not a {state.kind}"
+                    f"{' or the initial' if state.initial else ''} state",
+                )
             rules["release_after"] = _release_after(name, slot["release-after"])
         elif slot != "release":
             raise _fail(name, 'slot is "release" or { release-after = "<duration>" }')
