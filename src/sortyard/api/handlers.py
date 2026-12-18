@@ -738,7 +738,37 @@ def list_decisions(req: Request) -> Reply:
         "state": q.get("state"),
         "task_id": q.get("task_id"),
     }
-    return listing(req, "decision", filters)
+    # Newest first by decision time, the time the console shows: open questions (not decided
+    # yet) lead, newest asked first; then decided ones, the latest resolved_at first.
+    reply = listing(req, "decision", filters, order=DECISION_ORDER)
+    with_items(req, reply.body["items"])
+    return reply
+
+
+DECISION_ORDER = "(doc->>'resolved_at')::timestamptz DESC NULLS FIRST, recorded_at DESC, id DESC"
+
+
+def with_items(req: Request, decisions: list[Doc]) -> None:
+    """Each listed decision's subject, resolved on read: ``item_id`` only where its ``task_id``
+    names an admitted item of its own project in this workspace, and ``about`` saying what it
+    is about either way (that item, a task or chain that is no item, or nothing)."""
+    asked = sorted({d["task_id"] for d in decisions if isinstance(d.get("task_id"), str)})
+    rows = req.conn.execute(
+        "SELECT id, project_id FROM sortyard.item WHERE workspace_id = %s AND id = ANY(%s)",
+        [req.workspace_id, asked],
+    ).fetchall()
+    items = {(r[0], r[1]) for r in rows}
+    for d in decisions:
+        task, chain = d.get("task_id"), d.get("chain_id")
+        if isinstance(task, str) and (task, d.get("project_id")) in items:
+            d["item_id"] = task
+            d["about"] = task
+        elif isinstance(task, str):
+            d["about"] = f"Task {task} (no item)"
+        elif isinstance(chain, str):
+            d["about"] = f"Chain {chain} (no item)"
+        else:
+            d["about"] = "No item"
 
 
 def load_decision(req: Request, *, lock: bool = False) -> Doc:
@@ -758,7 +788,9 @@ def create_decision(req: Request) -> Reply:
     doc = validate(models.Decision, req.body, req.workspace_id)
     in_project_scope(req.principal, doc["project_id"])
     # DecisionCreate: created open, with no resolution — no creator can record an answer.
-    answered = sorted({"resolution", "answered_by", "answer_channel", "resolved_at"} & set(doc))
+    # item_id and about are served on reads only (listDecisions); a write never carries them.
+    refused = {"resolution", "answered_by", "answer_channel", "resolved_at", "item_id", "about"}
+    answered = sorted(refused & set(doc))
     if doc["state"] != "open" or answered:
         raise unprocessable("a decision is created open and unanswered", "decision_create")
     if store.exists(req.conn, "decision", req.workspace_id, doc["id"]):
@@ -1241,6 +1273,22 @@ def issue_service_account_token(req: Request) -> Reply:
         issuer_project_id=req.principal.project_id,
     )
     return Reply(201, issued.body())
+
+
+@handles("issueOperatorToken")
+def issue_operator_token(req: Request) -> Reply:
+    """A break-glass operator token for an operator-role binding, under the CLI's rules
+    (`auth.issue_operator_token_by_api`); its value is in this response only."""
+    body = auth.issue_operator_token_by_api(
+        req.conn,
+        req.workspace_id,
+        req.params["role_binding_id"],
+        object_body(req),
+        req.actor,
+        req.token_ttl_seconds,
+        issuer_project_id=req.principal.project_id,
+    )
+    return Reply(201, body)
 
 
 # --- the kernel's tracker view (HARNESS-V3 §3.2) --------------------------------------------
@@ -2249,10 +2297,18 @@ def _when(value: datetime | None) -> str | None:
 
 @handles("listItemRuns")
 def list_item_runs(req: Request) -> Reply:
-    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail."""
+    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail, and a
+    reviewing stay's verdict as getItemFindings reads it (the worker reports it as the stay's
+    outcome, not in its detail): one reading, so the two reads never disagree on a review."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    # The rounds are read from what getItemFindings reads of each stay (audit S1), never more.
+    verdicts = {
+        r["sequence"]: r["verdict"]
+        for r in finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
+        if "verdict" in r
+    }
     runs = [
         {
             **row,
@@ -2260,6 +2316,7 @@ def list_item_runs(req: Request) -> Reply:
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
             "detail": redacted(_own_runs(row["detail"] or {}, req.actor)),
+            "verdict": verdicts.get(row["sequence"]),
         }
         for row in rows
     ]

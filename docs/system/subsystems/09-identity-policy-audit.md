@@ -1,7 +1,7 @@
 # Identity, policy and audit
 
 **Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [13. Policy and identity](../components/13-policy-and-identity.md), [9. API control plane](../components/09-api-control-plane.md) (its audit)
-**State:** partial. Built: principals, sessions with a required second factor, two role systems, two-party audit, break-glass operator tokens, first-owner bootstrap. Designed only: an automation principal, standing start authorization, session cutover, member and identity APIs, reading the audit log.
+**State:** partial. Built: principals, sessions with a required second factor, two role systems, two-party audit, break-glass operator tokens, first-owner bootstrap. Designed only: an automation principal, standing start authorization, session cutover, invite and identity APIs, reading the audit log.
 
 Who is calling, what they may do, and on whose behalf; and the paper trail every write leaves.
 A request carries a bearer token or a session cookie. The API turns it into a caller with a
@@ -40,7 +40,7 @@ declaration.
 | Credential | Shape | Where | Promise |
 |---|---|---|---|
 | Session | `sys_` token, cookie `sortyard_session` (HttpOnly, Secure, SameSite=Strict) | [`principals.start_session`](../../../src/sortyard/principals.py#L1150), [`live_session`](../../../src/sortyard/principals.py#L1199) | at most 8 hours ([`SESSION_TTL`](../../../src/sortyard/principals.py#L107)) and never past the assertion; role read from the membership at each request; a removed member's session stops at once |
-| Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L187) | break-glass: refused without `--on-behalf-of`; default 12 h from the CLI; role is the binding's current role; refused while the operator is disabled |
+| Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L187) (CLI), or an admin through issueOperatorToken (`issue_operator_token_by_api`; the value is in the response only, the issue audited without it) | break-glass: refused without `--on-behalf-of` (`on_behalf_of` over the API); default 12 h; role is the binding's current role; refused while the operator is disabled |
 | Filer token | as operator, role `filer` | [`renew_filer_token`](../../../src/sortyard/api/auth.py#L235) | renews itself through [renewSession](../../../spec/openapi.json#L377); the old token stays valid to its own expiry (SY-DEC-035) |
 | Service-account token | `sy_` token, role conductor, build-worker, sensor or grooming-agent | [`issue_service_account_token`](../../../src/sortyard/api/auth.py#L340) via [issueServiceAccountToken](../../../spec/openapi.json#L15627) | a build-worker token is confined to one stage run, a sensor token to one project; no account may hold both `task.create` and `task.claim` (422 `create_and_claim`, [`check_combination`](../../../src/sortyard/api/auth.py#L108); also a table constraint) |
 
@@ -313,7 +313,10 @@ its bound principal (`run_id`).
 roles; acting identities (by header); two-party audit with `break_glass`; filer renewal;
 bootstrap; first owner (SORTYARD-317, In Progress: the code is on main, see
 [component 13](../components/13-policy-and-identity.md); **Not verified** whether it is
-installed).
+installed). The member operations over the API (sy-api-members-v2): listMembers,
+changeMemberRole and removeMember (`src/sortyard/api/members.py`), under the principals store's
+rules; a change only by a person's own session (an operator or break-glass token is refused,
+`session_required`).
 
 **Not built or not served:**
 
@@ -321,16 +324,16 @@ installed).
   [getAuditLogEntry](../../../spec/openapi.json#L7869), [listEvents](../../../spec/openapi.json#L7127),
   [getEvent](../../../spec/openapi.json#L7411), [streamEvents](../../../spec/openapi.json#L7274)
   (design, not served).
-- **Members, invites, acting identities over the API:** [listMembers](../../../spec/openapi.json#L21627),
-  [changeMemberRole](../../../spec/openapi.json#L21703), [removeMember](../../../spec/openapi.json#L21770),
-  [createInvite](../../../spec/openapi.json#L21813), [acceptInvite](../../../spec/openapi.json#L21896),
+- **Invites and acting identities over the API:** [createInvite](../../../spec/openapi.json#L21813), [acceptInvite](../../../spec/openapi.json#L21896),
   [listActingIdentities](../../../spec/openapi.json#L21973),
   [createActingIdentity](../../../spec/openapi.json#L22034),
   [revokeActingIdentity](../../../spec/openapi.json#L22145) (design, not served). The store
   functions exist.
-- **Role binding read, update, delete:** [listRoleBindings](../../../spec/openapi.json#L15314),
-  [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
-  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served).
+- **Role binding read, update, delete:** [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
+  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served). `listRoleBindings`,
+  `listRoleBindingTokens` (a binding's live tokens: id, kind, issued, expires, break-glass, on
+  whose behalf; never the token or its hash) and `revokeToken` (an admin's; audited, refused on
+  the token's next request) are served by [`sortyard.api.tokens`](../../../src/sortyard/api/tokens.py).
 - **SORTYARD-307** `sy-automation-principal` (Backlog): automation acts as its own principal,
   never as the owner. Today machine writes are on behalf of `system`, and automation that needs
   a human role uses an operator token on behalf of a human. Whether a separate principal is still

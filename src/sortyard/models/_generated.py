@@ -293,6 +293,9 @@ class AuditLogEntry(Model):
     #: The stage run a service account's action was taken on (SY-DEC-028 (4).1): the entry is on
     #: behalf of the principal that run is bound to. Absent on an entry no run applies to.
     run_id: str | None | Unset = UNSET
+    #: The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of
+    #: names the accountable human the token was issued for. Absent otherwise.
+    break_glass: Literal[True] | None = None
     channel: Literal["ui", "api", "mcp", "system"]
     #: read: a read of a protected resource; it names the resource and carries none of its content.
     #: use: a stage run's use of a model credential; it names the credential by id and scope, never
@@ -315,6 +318,8 @@ class OnBehalfOf(Model):
     """
 
     kind: Literal["principal", "system", "legacy_operator", "human"]
+    #: The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200
+    #: characters, a full name such as "Jo Smith" or "Zoë Ødegård" included).
     id: str
 
 
@@ -517,6 +522,13 @@ class Decision(Model):
     answered_by: Actor | None = None
     answer_channel: Literal["ui", "integration_comment", "api"] | None = None
     resolved_at: str | None = None
+    #: Served by listDecisions only, never stored or accepted on a write: the admitted item this
+    #: decision is about, present only when task_id names an item of the decision's project in its
+    #: workspace.
+    item_id: str | None = None
+    #: Served by listDecisions only, never stored or accepted on a write: what the decision is
+    #: about, for a reader. The item's id; with no item, the task or chain it names, or `No item`.
+    about: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

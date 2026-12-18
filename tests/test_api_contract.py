@@ -27,7 +27,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from sortyard import principals
-from sortyard.api import connections, permissions
+from sortyard.api import auth, connections, permissions
 from sortyard.auth.ports import Assertion, Principal, SecondFactor
 from sortyard.console import views
 from sortyard.kernel import states
@@ -204,7 +204,8 @@ def test_seed_documents_are_schema_valid() -> None:
 SESSIONS: dict[str, str] = {}
 #: The view request getViewRequest reads (sy-api-view-requests-v2).
 VIEW_REQUEST = "vr-" + "0" * 32
-#: The operations only a person's signed-in session reaches (sortyard.api.notify._person).
+#: The operations only a person's signed-in session reaches (sortyard.api.notify._person,
+#: sortyard.api.members._caller).
 PERSON_OPS = frozenset(
     {
         "listNotifyChannels",
@@ -215,6 +216,9 @@ PERSON_OPS = frozenset(
         "removeAddressBinding",
         "getNotifyPreferences",
         "setNotifyPreferences",
+        # sortyard.api.members._caller: a change of a member is a person's own session's.
+        "changeMemberRole",
+        "removeMember",
     }
 )
 
@@ -269,6 +273,26 @@ def api() -> Iterator[Api]:
                         expires_at=now + dt.timedelta(hours=4),
                     ),
                 ).token
+            # A member the scenario's admin changes the role of, then removes.
+            conn.execute(
+                "INSERT INTO sortyard.principal (id, issuer, subject) VALUES (%s, %s, %s)",
+                ["op-member-target", "https://idp.test/", "op-member-target"],
+            )
+            conn.execute(
+                "INSERT INTO sortyard.workspace_member (workspace_id, principal_id, role)"
+                " VALUES (%s, %s, 'viewer')",
+                [WS, "op-member-target"],
+            )
+        # A sensor token of its own, for the scenario's admin to revoke (revokeToken).
+        with running.db() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.api_token (id, token_sha256, workspace_id,"
+                " role_binding_id, principal, role, capabilities, project_id, expires_at)"
+                " SELECT 'tok-contract', %s, workspace_id, id, doc -> 'principal', 'sensor',"
+                " %s, 'proj-a', now() + interval '1 hour' FROM sortyard.role_binding"
+                " WHERE id = 'rb-sensor'",
+                [auth.hash_token("sy_contract"), sorted(permissions.capabilities("sensor"))],
+            )
         # An eval and a recorded run of it, for the eval reads (sy-eval-runner-v2): a run is
         # recorded by the Eval Runner, never through the API.
         running.insert("eval", {**BODIES["createEval"], "id": "eval-1"})
@@ -327,6 +351,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "connection_id": "team-chat",
         "budget_id": "monthly",
         "request_id": VIEW_REQUEST,
+        "token_id": "tok-contract",
     }
     if op_id in ("getDefinitionVersion", "getDefinitionVersionOutcomes"):
         ids = {**ids, "version": "1"}
@@ -335,6 +360,11 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
     if "{principal_id}" in path:
         # A member's own personal credential: a Claude API key.
         ids = {**ids, "principal_id": f"op-{role}", "provider": "claude", "kind": "key"}
+    if op_id in ("changeMemberRole", "removeMember"):
+        # A viewer member of its own, whom an admin moves to member and then removes.
+        ids = {**ids, "principal_id": "op-member-target"}
+    if op_id == "issueOperatorToken":  # an operator binding: the viewer's
+        ids = {**ids, "role_binding_id": "rb-viewer"}
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
         ids = {**ids, "source": "byos", "provider": "claude"}
@@ -432,6 +462,7 @@ BODIES: dict[str, Any] = {
     "startCodexSignIn": {"name": "contract"},
     "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
     "setPersonalCredential": {"files": {"ANTHROPIC_API_KEY": "contract-personal-key"}},
+    "changeMemberRole": {"role": "member"},
     "updateStageCredentialSetting": {"credential_pin": None, "credential_kind": "key"},
     "updateItemCredentialSetting": {"credential_pin": "byos/claude/team", "credential_kind": None},
     "startClaudeSignIn": {"name": "contract"},
@@ -529,6 +560,7 @@ BODIES: dict[str, Any] = {
     },
     "instructIntegrator": {"task_id": "task-1", "chain_id": "chain-x"},
     "issueServiceAccountToken": {"agent_role": "sensor", "project_id": "proj-a"},
+    "issueOperatorToken": {"on_behalf_of": "contract-human"},
     "createRoleBinding": {
         "id": "rb-new",
         "workspace_id": WS,
@@ -613,6 +645,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("setPersonalCredential", "operator", 201),
     ("listPersonalCredentials", "operator", 200),
     ("removePersonalCredential", "operator", 204),
+    ("listMembers", "viewer", 200),
+    ("changeMemberRole", "admin", 200),
+    ("removeMember", "admin", 204),
     ("updateStageCredentialSetting", "admin", 200),
     ("updateItemCredentialSetting", "operator", 200),
     ("startClaudeSignIn", "admin", 201),
@@ -690,6 +725,10 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("createAlert", "sensor", 201),
     ("createRoleBinding", "admin", 201),
     ("issueServiceAccountToken", "admin", 201),
+    ("listRoleBindings", "viewer", 200),
+    ("listRoleBindingTokens", "admin", 200),
+    ("revokeToken", "admin", 200),
+    ("issueOperatorToken", "admin", 201),
     ("claimTask", "conductor", 201),
     ("listTaskDecisionLog", "viewer", 200),
     ("advanceTask", "conductor", 200),

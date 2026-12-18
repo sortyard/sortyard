@@ -251,3 +251,66 @@ def test_answer_codes_not_in_the_workers_grammar_are_never_served(codes: str) ->
     fix = handlers.finding_rounds(rows)[-1]
     assert fix["open"] is None and all("answer" not in f for f in fix["findings"])
     assert handlers._evidence({"answers": {"codes": codes}}) == {"answers": {}}
+
+
+@requires_postgres
+def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_as_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-console-view-chain-v2 CASE 2: the pull request and checks a checking stay recorded (in
+    the GitHub adapter's shape: `pull`, `checks`, `checks_configured`), and each review's verdict
+    (which the worker reports as the stay's outcome, not in its detail), are served by
+    listItemRuns where the built-in item view's Timeline reads them, agreeing with
+    getItemFindings; and the reply is the read's contract."""
+    from sortyard.console import views
+    from tests.fake_kernel_api import Contract
+
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")
+
+    def checked(head: str, pull: int) -> dict[str, Any]:
+        named = {"checks_configured": True, "checks": ["test", "lint"]}
+        return {"outcome": "green", "detail": {"pull": pull, "head": head, **named}}
+
+    ran = merged_run(
+        load(one_pass_text()),
+        {
+            "checking": [checked(A, 12)],
+            "reviewing": [review(A, found("leak", "security"))],
+            "fixing": [{"outcome": "fixed", "detail": {"head": B, "answers": {"codes": "f"}}}],
+            "checking-after-fix": [checked(B, 12)],
+        },
+    )
+    assert ran["state"] == "merged", ran
+    contract = Contract()
+    assert (
+        contract.response_errors(
+            contract.operation("listItemRuns"), 200, "application/json", ran["runs"]
+        )
+        == []
+    )
+    stays = ran["runs"]["items"]
+    # The view's Timeline fields, read off each served stay as the console reads them.
+    spec = views.builtin_views()["item"]["spec"]
+    chain = next(
+        c
+        for message in spec["a2ui"]
+        for c in message.get("updateComponents", {}).get("components", [])
+        if c["id"] == "chain"
+    )
+    keys = {f["label"]: f["key"].split("/") for f in chain["row"]["fields"]}
+
+    def shown(stay: dict[str, Any], label: str) -> Any:
+        value: Any = stay
+        for step in keys[label]:
+            value = value.get(step) if isinstance(value, dict) else None
+        return value
+
+    # A check's outcome is recorded on the stay it leads to (here, the review of that head).
+    pulled = [s for s in stays if "pull" in s["detail"]]
+    assert pulled and all(shown(s, "Pull request") == 12 for s in pulled), stays
+    assert all(shown(s, "Checks") == ["test", "lint"] for s in pulled), pulled
+    verdicts = {r["sequence"]: r["verdict"] for r in ran["findings"]["rounds"] if "verdict" in r}
+    assert sorted(verdicts.values()) == ["approved", "findings"], ran["findings"]
+    for s in stays:
+        assert shown(s, "Verdict") == verdicts.get(s["sequence"]), s
+    assert all(s["state"] == "reviewing" for s in stays if s["verdict"] is not None)

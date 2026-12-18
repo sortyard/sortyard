@@ -519,3 +519,150 @@ def test_the_fake_answers_554_in_data_and_keeps_the_session(
     finally:
         client.close()
     assert not fake.messages
+
+
+# sy-notify-smtp-fake-strict: the strict fake answers the way a conforming relay does.
+
+
+def _signed_in(fake: FakeSMTP) -> smtplib.SMTP:
+    client = smtplib.SMTP("localhost", fake.port, timeout=5)
+    client.ehlo()
+    client.starttls(context=ssl.create_default_context(cafile=fake.cafile))
+    client.ehlo()
+    client.login(fake.user, PASSWORD)
+    return client
+
+
+@pytest.mark.parametrize("arg", ["WRONG:<owner@example.com>", "TO<owner@example.com>", ""])
+def test_strict_case_1_a_malformed_rcpt_is_501_even_with_a_set_rcpt_reply(
+    fake: FakeSMTP, arg: str
+) -> None:
+    fake.rcpt_reply = "250 ok"
+    client = _signed_in(fake)
+    try:
+        assert client.docmd("MAIL", "WRONG:<notify@example.org>")[0] == 501
+        assert client.docmd("MAIL", "FROM<notify@example.org>")[0] == 501
+        assert client.docmd("MAIL", "FROM:<notify@example.org>")[0] == 250
+        assert client.docmd("RCPT", arg)[0] == 501
+        assert client.docmd("DATA")[0] == 503
+    finally:
+        client.close()
+    assert not fake.messages
+
+
+GOOD_HEAD = (
+    "Message-ID: <n-1@example.org>\r\nDate: Thu, 17 Dec 2026 07:00:00 +0000\r\n"
+    f"From: {SENDER}\r\nList-Unsubscribe: <{PREFERENCES}>\r\nSubject: s\r\n"
+)
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        GOOD_HEAD + "Message-ID: not-an-id\r\n",
+        GOOD_HEAD + "Date: yesterday\r\n",
+        GOOD_HEAD + "List-Unsubscribe: https://example.org/no-brackets\r\n",
+        GOOD_HEAD.replace(f"<{PREFERENCES}>\r\n", f"<{PREFERENCES}>\r\n trailing\r\n"),
+        GOOD_HEAD.replace("Thu, 17 Dec", "Mon, 17 Dec"),
+    ],
+    ids=["second-message-id", "second-date", "second-unsubscribe", "folded-unsubscribe", "weekday"],
+)
+def test_strict_case_2_a_malformed_message_is_refused_before_queueing(
+    fake: FakeSMTP, head: str
+) -> None:
+    client = _signed_in(fake)
+    try:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail("notify@example.org", [TO.value], head + "\r\nbody\r\n")
+        assert refused.value.smtp_code == 554
+        # The well-formed message is accepted on the same session.
+        client.sendmail("notify@example.org", [TO.value], GOOD_HEAD + "\r\nbody\r\n")
+    finally:
+        client.close()
+    assert len(fake.messages) == 1
+
+
+@pytest.mark.parametrize("security", ["starttls", "tls"])
+def test_strict_case_3_sortyards_own_email_passes_the_stricter_fake(security: str) -> None:
+    with FakeSMTP(security=security) as fake:
+        channel = EmailChannel(settings(fake), secret)
+        channel.send(TO, notification())
+        channel.send(TO, notification(item=None, answers=()))
+    assert len(fake.messages) == 2
+    for received in fake.messages:
+        assert fake.check(received.data) == ""
+
+
+@pytest.mark.parametrize(
+    ("header", "value"),
+    [
+        ("Message-ID", "not-an-id"),
+        ("Message-ID", "<no-at-sign>"),
+        ("Message-ID", "\v<n-1@example.org>"),
+        ("Message-ID", "<n-1@example.org>\f"),
+        ("Date", "yesterday"),
+        ("Date", "Thu, 17 Dec 2026 07:00:00 +0060"),
+        ("Date", "Thu, 17 Dec 2026 07:00:00 -0099"),
+        ("Date", "17 Dec 1899 07:00:00 +0000"),
+        ("Date", "\vThu, 17 Dec 2026 07:00:00 +0000"),
+        ("List-Unsubscribe", "https://example.org/no-brackets"),
+        ("List-Unsubscribe", "<https://example.org/%ZZ>"),
+        ("List-Unsubscribe", "<https://example.org/%4>"),
+        ("List-Unsubscribe", '<https://example.org/a"b>'),
+        ("List-Unsubscribe", "<mailto:leave@example.org?subject=%G1>"),
+    ],
+)
+def test_strict_case_2_a_malformed_single_field_gets_554_in_data_and_queues_nothing(
+    fake: FakeSMTP, header: str, value: str
+) -> None:
+    # The malformed value is the message's only such field, sent through SMTP DATA.
+    head = GOOD_HEAD.replace(
+        next(line for line in GOOD_HEAD.split("\r\n") if line.startswith(header + ":")),
+        f"{header}: {value}",
+    )
+    assert head.count(f"{header}:") == 1 and value in head
+    client = _signed_in(fake)
+    try:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail("notify@example.org", [TO.value], head + "\r\nbody\r\n")
+        assert refused.value.smtp_code == 554
+    finally:
+        client.close()
+    assert not fake.messages
+
+
+# sy-notify-email-wire-correct: the three review findings left open on #428, CASE 1-3.
+
+
+def test_wire_case_1_cafe_goes_7bit_without_8bitmime_and_decodes(fake: FakeSMTP) -> None:
+    fake.eightbitmime = False
+    EmailChannel(settings(fake), secret).send(TO, notification(item=NotificationItem("Café")))
+    (received,) = fake.messages
+    assert received.data.isascii()
+    head, _, _ = received.data.partition(b"\r\n\r\n")
+    assert re.search(
+        rb"^Content-Transfer-Encoding: (quoted-printable|base64)\r?$",
+        head,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    assert "Workspace: Café" in body(fake)
+
+
+def test_wire_case_2_a_long_url_shaped_like_an_encoded_word_stays_literal(
+    fake: FakeSMTP,
+) -> None:
+    # A query that looks like an RFC 2047 encoded word must not be decoded or re-encoded.
+    url = PREFERENCES + "?t=" + "a" * 80 + "&s==?utf-8?q?x?=&b=%3D%3F"
+    assert len(url) > 76
+    EmailChannel({**settings(fake), "PREFERENCES_URL": url}, secret).send(TO, notification())
+    (received,) = fake.messages
+    head, _, _ = received.data.partition(b"\r\n\r\n")
+    (line,) = [h for h in head.split(b"\r\n") if h.lower().startswith(b"list-unsubscribe:")]
+    assert line == f"List-Unsubscribe: <{url}>".encode()
+
+
+def test_wire_case_3_answer_link_keeps_an_opaque_value_byte_for_byte(fake: FakeSMTP) -> None:
+    link = LINK + "&t=%A3&answer=old"
+    EmailChannel(settings(fake), secret).send(TO, notification(link=link))
+    urls = URL.findall(body(fake))
+    assert urls == [f"{LINK}&t=%A3&answer={a}" for a in ("approve", "reject", "later")]

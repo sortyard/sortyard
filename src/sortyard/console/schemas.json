@@ -161,7 +161,8 @@
    "cursor",
    "limit",
    "project_id",
-   "state"
+   "state",
+   "task_id"
   ],
   "listDefinitionVersions": [
    "project_id"
@@ -275,6 +276,7 @@
    "limit",
    "project_id"
   ],
+  "listRoleBindingTokens": [],
   "listRoleBindings": [
    "cursor",
    "limit"
@@ -809,6 +811,10 @@
       "null"
      ]
     },
+    "break_glass": {
+     "const": true,
+     "description": "The action was taken with a break-glass operator token (SY-DEC-028 (4).3); its on_behalf_of names the accountable human the token was issued for. Absent otherwise."
+    },
     "channel": {
      "enum": [
       "ui",
@@ -1077,9 +1083,28 @@
     "on_behalf_of": {
      "additionalProperties": false,
      "description": "The accountable party an action is on behalf of (SY-DEC-028 (4)): a human principal, the workspace's reserved system principal (pre-run machine actions), its reserved legacy_operator principal (a filer token from before build entry 6 renewed before the session cutover; a human token naming no one is refused since), or the named human a break-glass operator token was issued on behalf of (SY-DEC-028 (4).3). Never empty.",
+     "else": {
+      "properties": {
+       "id": {
+        "pattern": "\\S"
+       }
+      }
+     },
+     "if": {
+      "properties": {
+       "kind": {
+        "not": {
+         "const": "human"
+        }
+       }
+      }
+     },
      "properties": {
       "id": {
-       "$ref": "#/$defs/id"
+       "description": "The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200 characters, a full name such as \"Jo Smith\" or \"Zoë Ødegård\" included).",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
       },
       "kind": {
        "enum": [
@@ -1094,6 +1119,13 @@
       "kind",
       "id"
      ],
+     "then": {
+      "properties": {
+       "id": {
+        "$ref": "#/$defs/id"
+       }
+      }
+     },
      "type": "object"
     },
     "priority_tier": {
@@ -1965,6 +1997,10 @@
       "id": {
        "$ref": "#/$defs/ComponentId"
       },
+      "repository": {
+       "$ref": "#/$defs/TextValue",
+       "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
+      },
       "row": {
        "additionalProperties": false,
        "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
@@ -1985,6 +2021,15 @@
             "not": {
              "const": "__proto__"
             },
+            "type": "string"
+           },
+           "kind": {
+            "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise.",
+            "enum": [
+             "text",
+             "list",
+             "pull_request"
+            ],
             "type": "string"
            },
            "label": {
@@ -2547,6 +2592,12 @@
     }
    ],
    "properties": {
+    "about": {
+     "description": "Served by listDecisions only, never stored or accepted on a write: what the decision is about, for a reader. The item's id; with no item, the task or chain it names, or `No item`.",
+     "minLength": 1,
+     "readOnly": true,
+     "type": "string"
+    },
     "answer_channel": {
      "enum": [
       "ui",
@@ -2567,6 +2618,11 @@
      "description": "The recorded default, applied when decide_by passes in silence.",
      "minLength": 1,
      "type": "string"
+    },
+    "item_id": {
+     "$ref": "common.schema.json#/$defs/ref",
+     "description": "Served by listDecisions only, never stored or accepted on a write: the admitted item this decision is about, present only when task_id names an item of the decision's project in its workspace.",
+     "readOnly": true
     },
     "options": {
      "items": {
@@ -4804,6 +4860,86 @@
        "notifier"
       ]
      },
+     "ApiToken": {
+      "description": "A live token of a RoleBinding, as listed to an admin: never the token or its SHA-256.",
+      "properties": {
+       "break_glass": {
+        "type": "boolean"
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "issued_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "kind": {
+        "description": "A service-account token (issueServiceAccountToken) or an operator token (break-glass, `sortyard-api --issue-operator-token`).",
+        "enum": [
+         "service-account",
+         "operator"
+        ],
+        "type": "string"
+       },
+       "on_behalf_of": {
+        "anyOf": [
+         {
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "The accountable party an operator token is issued for; null on a service-account token."
+       },
+       "project_id": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/ref"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "revoked_at": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/timestamp"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "role": {
+        "description": "The role the token was issued with: an agent role, or the binding's operator role.",
+        "type": "string"
+       },
+       "stage_run_id": {
+        "anyOf": [
+         {
+          "$ref": "common.schema.json#/$defs/ref"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "kind",
+       "role",
+       "issued_at",
+       "expires_at",
+       "break_glass",
+       "on_behalf_of"
+      ],
+      "type": "object"
+     },
      "BacklogEntry": {
       "additionalProperties": false,
       "description": "A backlog entry: work written down before it is admitted (SY-DEC-021). Its id is the id the item is admitted under, unless that id names an item that ended without merging: then the item has a fresh id (`<id>-vN`), and `item_id` names it, so open the admitted item by `item_id`, never by the entry's id.",
@@ -5546,7 +5682,7 @@
         "$ref": "decision.schema.json"
        }
       ],
-      "description": "Create input for a Decision (§3.3, §7). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
+      "description": "Create input for a Decision (§3.3, §7). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer; so are the read-only `item_id` and `about`, which listDecisions serves and nothing stores. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
       "not": {
        "anyOf": [
         {
@@ -5567,6 +5703,16 @@
         {
          "required": [
           "resolved_at"
+         ]
+        },
+        {
+         "required": [
+          "item_id"
+         ]
+        },
+        {
+         "required": [
+          "about"
          ]
         }
        ]
@@ -6450,6 +6596,70 @@
        "principal_id",
        "escalation",
        "decision"
+      ],
+      "type": "object"
+     },
+     "OperatorToken": {
+      "additionalProperties": false,
+      "properties": {
+       "break_glass": {
+        "const": true
+       },
+       "expires_at": {
+        "$ref": "common.schema.json#/$defs/timestamp"
+       },
+       "on_behalf_of": {
+        "additionalProperties": false,
+        "description": "The accountable human the token was issued for.",
+        "properties": {
+         "id": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "kind": {
+          "const": "human"
+         }
+        },
+        "required": [
+         "kind",
+         "id"
+        ],
+        "type": "object"
+       },
+       "project_id": {
+        "$ref": "common.schema.json#/$defs/ref",
+        "description": "The project the binding is confined to, when it is."
+       },
+       "role": {
+        "description": "The binding's role at issue; the token always authenticates with the binding's current role.",
+        "enum": [
+         "admin",
+         "operator",
+         "viewer",
+         "filer"
+        ],
+        "type": "string"
+       },
+       "role_binding_id": {
+        "$ref": "common.schema.json#/$defs/id"
+       },
+       "token": {
+        "description": "Bearer token; returned once, never retrievable again.",
+        "type": "string"
+       },
+       "token_id": {
+        "description": "The token's id (never its value): what the AuditLog entry of the issue names.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "token",
+       "token_id",
+       "role",
+       "role_binding_id",
+       "on_behalf_of",
+       "break_glass",
+       "expires_at"
       ],
       "type": "object"
      },
@@ -9707,7 +9917,20 @@
                 ]
                },
                "detail": {
-                "description": "What the lane runtime recorded on the stay, as stored: `pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                "description": "What the lane runtime recorded on the stay, as stored: `pull` (the pull request's number), `head`, `checks` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                "properties": {
+                 "checks": {
+                  "description": "The names of the checks the stay saw pass, where they are configured (see above).",
+                  "items": {
+                   "type": "string"
+                  },
+                  "type": "array"
+                 },
+                 "pull": {
+                  "description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).",
+                  "type": "integer"
+                 }
+                },
                 "type": "object"
                },
                "dispatch": {
@@ -9766,6 +9989,18 @@
                "state_kind": {
                 "description": "queue, work, need, decision or terminal.",
                 "type": "string"
+               },
+               "verdict": {
+                "description": "A reviewing stay's verdict as getItemFindings reads it from the stay that followed (`approved`, or `findings` where it sent findings to a fix or held them for a person); null for any other stay and for a review still running.",
+                "enum": [
+                 "approved",
+                 "findings",
+                 null
+                ],
+                "type": [
+                 "string",
+                 "null"
+                ]
                }
               },
               "required": [
@@ -9783,7 +10018,8 @@
                "attempt",
                "action",
                "deadline",
-               "detail"
+               "detail",
+               "verdict"
               ],
               "type": "object"
              },
@@ -11269,6 +11505,34 @@
          "application/json": {
           "schema": {
            "$ref": "role-binding.schema.json"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens": {
+     "get": {
+      "operationId": "listRoleBindingTokens",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "properties": {
+            "items": {
+             "items": {
+              "$ref": "#/components/schemas/ApiToken"
+             },
+             "type": "array"
+            }
+           },
+           "required": [
+            "items"
+           ],
+           "type": "object"
           }
          }
         },
@@ -16411,6 +16675,10 @@
       "id": {
        "$ref": "#/$defs/ComponentId"
       },
+      "repository": {
+       "$ref": "#/$defs/TextValue",
+       "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
+      },
       "row": {
        "additionalProperties": false,
        "description": "The row fields a bound Timeline's entries read: each a row field name (a name with '/' in it the row does not hold names a nested field).",
@@ -16431,6 +16699,15 @@
             "not": {
              "const": "__proto__"
             },
+            "type": "string"
+           },
+           "kind": {
+            "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise.",
+            "enum": [
+             "text",
+             "list",
+             "pull_request"
+            ],
             "type": "string"
            },
            "label": {

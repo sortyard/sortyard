@@ -1,0 +1,95 @@
+{
+  "id": "project-decisions",
+  "title": "Project decisions",
+  "spec": {
+    "route": "/projects/{project_id}/decisions",
+    "a2ui": [
+      {
+        "version": "1.0",
+        "createSurface": {
+          "surfaceId": "project-decisions",
+          "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"
+        }
+      },
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "project-decisions",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "title",
+                "decisions"
+              ]
+            },
+            {
+              "id": "title",
+              "component": "Heading",
+              "text": "Decisions in this project",
+              "level": 1
+            },
+            {
+              "id": "decisions",
+              "component": "Table",
+              "rows": {
+                "@path": "/decisions/items"
+              },
+              "columns": [
+                {
+                  "key": "question",
+                  "header": "Decision",
+                  "kind": "text"
+                },
+                {
+                  "key": "about",
+                  "header": "Item",
+                  "kind": "link"
+                },
+                {
+                  "key": "state",
+                  "header": "State",
+                  "kind": "state"
+                },
+                {
+                  "key": "resolution",
+                  "header": "Answer",
+                  "kind": "text"
+                },
+                {
+                  "key": "answered_by/id",
+                  "header": "Decided by",
+                  "kind": "text"
+                },
+                {
+                  "key": "resolved_at",
+                  "header": "Decided",
+                  "kind": "text"
+                }
+              ],
+              "route": "/items/{item_id}",
+              "linkFields": [
+                {
+                  "name": "item_id",
+                  "field": "item_id"
+                }
+              ],
+              "empty": "No decisions in this project"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/decisions",
+        "operation": "listDecisions",
+        "params": {
+          "project_id": "{project_id}"
+        },
+        "refresh_seconds": 60
+      }
+    ]
+  }
+}

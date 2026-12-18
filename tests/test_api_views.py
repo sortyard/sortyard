@@ -32,6 +32,7 @@ from sortyard.console import view_fields, views
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import load
 from tests.api_harness import WS, Api, role_binding, running_api
+from tests.api_harness import project as project_doc
 from tests.pg import requires_postgres
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -2905,3 +2906,461 @@ def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_50
         assert not any("\x00" in x for x in got.body["reasons"])
     unbound_reasons = request_api.ws("GET", "/view-requests", "viewer").body["items"][1]["reasons"]
     assert any("col\\u0000our" in x for x in unbound_reasons), unbound_reasons
+
+
+@requires_postgres
+def test_view_request_unstorable_text_case_1_2_refused_at_the_api_or_recorded_failed(
+    request_api: Api,
+) -> None:
+    """sy-view-requests-unstorable-text. CASE 1: a prompt holding text Postgres cannot store,
+    sent escaped in the JSON body (a NUL, or a lone surrogate), is 422 naming the unsupported
+    text, and nothing is filed. CASE 2: a draft refused with reasons that quote such text (an
+    unbound column key) leaves the request failed with its reasons recorded, escaped, never
+    pending."""
+    from sortyard.api import view_requests
+
+    before = request_api.ws("GET", "/view-requests", "viewer").body["items"]
+    for prompt, named in (("a\x00b", "a NUL character (U+0000)"), ("a\ud800b", "U+D800")):
+        r = _file(request_api, "operator", {"prompt": prompt})
+        assert r.status == 422, (prompt, r.status, r.body)
+        assert r.body["reason_code"] == "prompt", r.body
+        assert "unsupported text" in r.body["detail"] and named in r.body["detail"], r.body
+    assert request_api.ws("GET", "/view-requests", "viewer").body["items"] == before
+
+    for key, escaped in (("col\x00our", "col\\u0000our"), ("col\udc80our", "col\\udc80our")):
+        req = _file(request_api, "operator", {"prompt": "A board"}).body
+        with request_api.db() as conn:
+            view_requests.record_answer(conn, WS, req["id"], board_spec("title", key))
+        got = request_api.ws("GET", f"/view-requests/{req['id']}", "viewer")
+        assert got.status == 200, got.body
+        assert got.body["state"] == "failed" and got.body["answer_spec"] is None, got.body
+        assert any(escaped in x for x in got.body["reasons"]), got.body["reasons"]
+
+    text = board_spec("title")
+    components(text)[0]["children"].append("t")
+    components(text).append({"id": "t", "component": "Text", "text": "a\x00b"})
+    req = _file(request_api, "operator", {"prompt": "A board"}).body
+    with request_api.db() as conn:
+        view_requests.record_answer(conn, WS, req["id"], text)
+    got = request_api.ws("GET", f"/view-requests/{req['id']}", "viewer").body
+    assert got["state"] == "failed", got
+    assert any("U+0000" in x for x in got["reasons"]), got["reasons"]
+
+
+# --- the built-in evals view (sy-console-view-evals-v2, owner intent I96) ---------------------
+#
+# /evals lists the workspace's eval runs from listEvalRuns. The fake API it is shown against is
+# console/src/views/evals-view.fixture.json (the console's rendering of it is the "built-in evals
+# view" block of console/src/views/runtime.test.tsx), held here to listEvalRuns' 200 contract.
+
+EVALS_FIXTURE = ROOT / "console" / "src" / "views" / "evals-view.fixture.json"
+EVALS_VITEST = "src/views/runtime.test.tsx"
+EVALS_BLOCK = "the built-in evals view"
+
+
+def _held_to_list_eval_runs(answer: dict[str, Any]) -> None:
+    """The fake answer the console is shown is one listEvalRuns may give: its 200 contract."""
+    from tests.fake_kernel_api import Contract
+
+    contract = Contract()
+    errors = contract.response_errors(
+        contract.operation("listEvalRuns"), 200, "application/json", answer
+    )
+    assert errors == [], errors
+
+
+@functools.cache
+def _console_evals_report(report_dir: str) -> dict[str, str]:
+    """The console itself (its App, at /console/evals) rendered against the fake listEvalRuns
+    answers: the evals block of runtime.test.tsx run by Vitest, each test's title and status.
+    Where the console is not installed it skips, and fails under SORTYARD_REQUIRE_CONSOLE=1."""
+    import os
+    import subprocess
+
+    console = ROOT / "console"
+    if not (console / "node_modules").is_dir():
+        why = "the console is not installed: run `npm ci` in console/"
+        if os.environ.get("SORTYARD_REQUIRE_CONSOLE") == "1":
+            pytest.fail(f"{why}; SORTYARD_REQUIRE_CONSOLE=1 requires it")
+        pytest.skip(why)
+    report = pathlib.Path(report_dir) / "evals-vitest.json"
+    argv = ["npx", "vitest", "run", EVALS_VITEST, "-t", EVALS_BLOCK]
+    argv += ["--reporter=json", f"--outputFile.json={report}"]
+    done = subprocess.run(argv, cwd=console, capture_output=True, text=True, timeout=600)
+    assert report.is_file(), done.stdout + done.stderr
+    results = json.loads(report.read_text())
+    shown = {
+        t["title"]: t["status"]
+        for suite in results.get("testResults", [])
+        for t in suite.get("assertionResults", [])
+        if t.get("ancestorTitles", [None])[0] == EVALS_BLOCK
+    }
+    failed = [
+        f"{t['title']}: {' '.join(t.get('failureMessages', []))[:2000]}"
+        for suite in results.get("testResults", [])
+        for t in suite.get("assertionResults", [])
+        if t.get("status") == "failed"
+    ]
+    loading = [s.get("message") for s in results.get("testResults", []) if s.get("message")]
+    assert not failed and not loading, (failed, loading)
+    return shown
+
+
+def _the_console_shows(tmp_path_factory: pytest.TempPathFactory, *titles: str) -> None:
+    shown = _console_evals_report(str(tmp_path_factory.getbasetemp()))
+    for title in titles:
+        assert shown.get(title) == "passed", (title, shown)
+
+
+def test_evals_case_1_one_row_per_run_with_its_fields_and_the_subject_links_to_its_item(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """CASE 1: the console at /console/evals, its API a contract-level fake of listEvalRuns,
+    shows one row per run once the answer arrives: eval and version, subject (a link to
+    /items/<subject>), verdict, score, absent reason, when it ran."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    _held_to_list_eval_runs(answer)
+    assert len(answer["items"]) == 3
+    _the_console_shows(
+        tmp_path_factory, "CASE 1: /evals shows one row per run, each subject linking to its item"
+    )
+
+
+def test_evals_case_2_absent_reason_shown_missing_score_empty_and_no_runs_an_empty_note(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """CASE 2: in the console, a run whose verdict is absent shows its absent reason; a run
+    without a score shows the score empty; no runs at all shows the empty note, not an error."""
+    answer = json.loads(EVALS_FIXTURE.read_text())["listEvalRuns"]
+    _held_to_list_eval_runs(answer)
+    absent = [r for r in answer["items"] if r["verdict"] == "absent"]
+    assert absent and all(r.get("absent_reason") for r in absent)
+    assert any("score" not in r for r in answer["items"])
+    _held_to_list_eval_runs({"items": [], "next_cursor": None})
+    _the_console_shows(
+        tmp_path_factory,
+        "CASE 2: a run with verdict absent shows its absent reason; "
+        "a run without a score shows it empty",
+        "CASE 2: no runs shows the empty note, not an error",
+    )
+
+
+@requires_postgres
+def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(
+    api: Api, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """CASE 3: the evals view keeps the built-in view rules (every binding a GET a viewer may
+    call, every shown value a field of listEvalRuns' response), and a viewer's listViews names it
+    with a title and a route that needs no parameter, so the navigation opens it at /evals."""
+    assert not any(e.startswith("evals.json") for e in views.builtin_errors())
+    listed = api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    entry = next(v for v in listed.body["items"] if v["id"] == "evals")
+    assert (entry["builtin"], entry["title"]) == (True, "Evals")
+    spec_ = entry["spec"]
+    assert spec_["route"] == "/evals" and views.route_params(spec_["route"]) == []
+    assert views.errors(spec_) == []
+    got = api.ws("GET", "/views/evals", "viewer")
+    assert got.status == 200 and got.body == entry
+    assert [b["operation"] for b in spec_["bindings"]] == ["listEvalRuns"]
+    for b in spec_["bindings"]:
+        op = permissions.OPERATIONS[b["operation"]]
+        assert op.method == "GET" and "viewer" in op.roles, b
+    view_fields.check_bound_fields(spec_)
+    assert view_fields.unbound_values(spec_) == []
+    # A field listEvalRuns does not serve is caught, at the top of a run and nested in its eval.
+    for key in ("model", "eval/name"):
+        broken = copy.deepcopy(spec_)
+        for comp in every_component(broken):
+            if comp["id"] == "runs":
+                comp["columns"].append({"key": key, "header": "Model", "kind": "text"})
+        assert view_fields.unbound_values(broken) != [], key
+    # The bound read answers a viewer as the view binds it (an empty workspace: no runs).
+    for path, request in _bound_reads(got.body, {}):
+        reply = api.call("GET", request, token=api.tokens["viewer"])
+        assert reply.status == 200, (request, reply.body)
+        assert reply.body["items"] == [] and path == "/runs"
+    # The console's navigation carries its entry, and the entry opens the view with its runs.
+    _the_console_shows(
+        tmp_path_factory, "CASE 3: it keeps the console's rules and has its own navigation entry"
+    )
+
+
+# --- the built-in decisions views (sy-console-view-decisions, owner intent I96) ---------------
+#
+# /decisions lists the workspace's decisions from listDecisions, newest first by the time they
+# were decided (open ones first): the question, the item it is about (a link to /items/<item>
+# only where an admitted item is), its state, the answer, who decided and when.
+# /projects/<project>/decisions and /items/<item>/decisions narrow it to one project or item.
+#
+# The API on Postgres answers the seeded decisions below; each answer must be exactly the one in
+# console/src/views/decisions-view.fixture.json, which the console itself (its App) is shown in
+# the "built-in decisions views" block of console/src/views/runtime.test.tsx. So what the user
+# sees there is what the real API serves.
+
+DECISION_VIEWS = {
+    "decisions": "/decisions",
+    "project-decisions": "/projects/{project_id}/decisions",
+    "item-decisions": "/items/{item_id}/decisions",
+}
+DECISIONS_FIXTURE = ROOT / "console" / "src" / "views" / "decisions-view.fixture.json"
+DECISIONS_BLOCK = "the built-in decisions views"
+DECIDER = {"kind": "operator", "id": "op-operator"}
+
+
+def _decision(did: str, project_id: str, task_id: str | None, **more: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "id": did,
+        "workspace_id": WS,
+        "project_id": project_id,
+        "question": f"Which way for {did}?",
+        "options": ["left", "right"],
+        "default": "left",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "state": "open",
+    }
+    if task_id is not None:
+        doc["task_id"] = task_id
+    return {**doc, **more}
+
+
+def _answered(resolution: str, at: str) -> dict[str, Any]:
+    return {
+        "state": "answered",
+        "resolution": resolution,
+        "answered_by": DECIDER,
+        "answer_channel": "ui",
+        "resolved_at": at,
+    }
+
+
+# (recorded_at, decision). dec-old was asked first but decided last; dec-legacy names a task that
+# is no admitted item; dec-none names no task at all.
+DECISIONS = [
+    (
+        "2026-12-08T09:00:00Z",
+        _decision("dec-none", "proj-b", None, **_answered("left", "2026-12-09T09:00:00Z")),
+    ),
+    (
+        "2026-12-09T09:00:00Z",
+        _decision(
+            "dec-legacy", "proj-a", "task-legacy", **_answered("right", "2026-12-11T09:00:00Z")
+        ),
+    ),
+    (
+        "2026-12-10T09:00:00Z",
+        _decision("dec-old", "proj-a", "item-x", **_answered("left", "2026-12-15T10:00:00Z")),
+    ),
+    (
+        "2026-12-12T09:00:00Z",
+        _decision(
+            "dec-mid",
+            "proj-b",
+            "item-y",
+            state="defaulted",
+            resolution="left",
+            resolved_at="2026-12-13T00:00:00Z",
+        ),
+    ),
+    (
+        "2026-12-14T09:00:00Z",
+        _decision("dec-new", "proj-a", "item-z", **_answered("right", "2026-12-14T11:30:00Z")),
+    ),
+    ("2026-12-16T09:00:00Z", _decision("dec-open", "proj-a", "item-x")),
+]
+ITEMS = [("item-x", "proj-a"), ("item-z", "proj-a"), ("item-y", "proj-b")]
+# The fixture answer each view's read at each route is held to.
+DECISION_READS = {
+    "listDecisions": ("decisions", {}),
+    "listDecisions:project:proj-a": ("project-decisions", {"project_id": "proj-a"}),
+    "listDecisions:item:item-x": ("item-decisions", {"item_id": "item-x"}),
+    "listDecisions:item:task-legacy": ("item-decisions", {"item_id": "task-legacy"}),
+    "listDecisions:project:proj-c": ("project-decisions", {"project_id": "proj-c"}),
+}
+
+
+@pytest.fixture(scope="module")
+def decisions_api() -> Iterator[Api]:
+    for handle in running_api():
+        with handle.db() as conn:
+            conn.execute("DELETE FROM sortyard.decision")  # the harness's seeded one
+            for at, doc in DECISIONS:
+                conn.execute(
+                    "INSERT INTO sortyard.decision (doc, recorded_at) VALUES (%s, %s)",
+                    [Jsonb(doc), at],
+                )
+            for item, proj in ITEMS:
+                conn.execute(
+                    "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                    " VALUES (%s, %s, %s, 't', 'medium')",
+                    [WS, item, proj],
+                )
+            conn.execute(
+                "INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(project_doc("proj-c"))]
+            )
+        yield handle
+
+
+def _decisions_read(api: Api, view_id: str, route: dict[str, str]) -> dict[str, Any]:
+    """listDecisions' answer to a viewer, read through the view's own binding at `route`."""
+    got = api.ws("GET", f"/views/{view_id}", "viewer")
+    assert got.status == 200, got.body
+    [(path, request)] = _bound_reads(got.body, route)
+    assert path == "/decisions"
+    reply = api.call("GET", request, token=api.tokens["viewer"])
+    assert reply.status == 200, (request, reply.body)
+    from tests.fake_kernel_api import Contract
+
+    contract = Contract()
+    errors = contract.response_errors(
+        contract.operation("listDecisions"), 200, "application/json", reply.body
+    )
+    assert errors == [], errors
+    body: dict[str, Any] = reply.body
+    return body
+
+
+def _the_api_serves_the_fixture(api: Api, *keys: str) -> dict[str, Any]:
+    fixture: dict[str, Any] = json.loads(DECISIONS_FIXTURE.read_text())
+    for key in keys:
+        view_id, route = DECISION_READS[key]
+        assert _decisions_read(api, view_id, route) == fixture[key], key
+    return fixture
+
+
+@functools.cache
+def _console_decisions_report(report_dir: str) -> dict[str, str]:
+    """The console itself (its App) shown the fixture's answers: the decisions block of
+    runtime.test.tsx run by Vitest, each test's title and status."""
+    import os
+    import subprocess
+
+    console = ROOT / "console"
+    if not (console / "node_modules").is_dir():
+        why = "the console is not installed: run `npm ci` in console/"
+        if os.environ.get("SORTYARD_REQUIRE_CONSOLE") == "1":
+            pytest.fail(f"{why}; SORTYARD_REQUIRE_CONSOLE=1 requires it")
+        pytest.skip(why)
+    report = pathlib.Path(report_dir) / "decisions-vitest.json"
+    argv = ["npx", "vitest", "run", EVALS_VITEST, "-t", DECISIONS_BLOCK]
+    argv += ["--reporter=json", f"--outputFile.json={report}"]
+    done = subprocess.run(argv, cwd=console, capture_output=True, text=True, timeout=600)
+    assert report.is_file(), done.stdout + done.stderr
+    results = json.loads(report.read_text())
+    tests = [
+        t for suite in results.get("testResults", []) for t in suite.get("assertionResults", [])
+    ]
+    failed = [
+        f"{t['title']}: {' '.join(t.get('failureMessages', []))[:2000]}"
+        for t in tests
+        if t.get("status") == "failed"
+    ]
+    loading = [s.get("message") for s in results.get("testResults", []) if s.get("message")]
+    assert not failed and not loading, (failed, loading)
+    return {
+        t["title"]: t["status"]
+        for t in tests
+        if t.get("ancestorTitles", [None])[0] == DECISIONS_BLOCK
+    }
+
+
+def _the_console_shows_decisions(tmp_path_factory: pytest.TempPathFactory, *titles: str) -> None:
+    shown = _console_decisions_report(str(tmp_path_factory.getbasetemp()))
+    for title in titles:
+        assert shown.get(title) == "passed", (title, shown)
+
+
+@requires_postgres
+def test_decisions_case_1_newest_first_with_subject_answer_decider_time_and_item_link(
+    decisions_api: Api, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """CASE 1: the API answers /decisions' read with the workspace's decisions newest first by
+    decision time (open first), each naming the admitted item it is about or saying it has none;
+    the console at /console/decisions, shown that answer, lists question, item, state, answer,
+    decider and time, links each row with an item to /items/<item>, and following it opens it."""
+    fixture = _the_api_serves_the_fixture(decisions_api, "listDecisions")
+    items = fixture["listDecisions"]["items"]
+    assert [d["id"] for d in items] == [
+        "dec-open",
+        "dec-old",
+        "dec-new",
+        "dec-mid",
+        "dec-legacy",
+        "dec-none",
+    ]
+    assert [d.get("item_id") for d in items] == ["item-x", "item-x", "item-z", "item-y", None, None]
+    assert [d["about"] for d in items][-2:] == ["Task task-legacy (no item)", "No item"]
+    _the_console_shows_decisions(
+        tmp_path_factory,
+        "CASE 1: /decisions shows the decisions newest first, each with an item linking to it",
+        "CASE 1: following a row's item link opens that item",
+    )
+
+
+@requires_postgres
+def test_decisions_case_2_narrowed_to_a_project_or_an_item_and_none_is_the_empty_state(
+    decisions_api: Api, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """CASE 2: at /projects/<p>/decisions and /items/<i>/decisions only that project's or item's
+    decisions show; the navigation narrows to the picked project or the open item; a project or
+    item with none shows the plain empty state."""
+    fixture = _the_api_serves_the_fixture(
+        decisions_api,
+        "listDecisions:project:proj-a",
+        "listDecisions:item:item-x",
+        "listDecisions:item:task-legacy",
+        "listDecisions:project:proj-c",
+    )
+    assert [d["id"] for d in fixture["listDecisions:project:proj-a"]["items"]] == [
+        "dec-open",
+        "dec-old",
+        "dec-new",
+        "dec-legacy",
+    ]
+    assert [d["id"] for d in fixture["listDecisions:item:item-x"]["items"]] == [
+        "dec-open",
+        "dec-old",
+    ]
+    assert fixture["listDecisions:project:proj-c"]["items"] == []
+    _the_console_shows_decisions(
+        tmp_path_factory,
+        "CASE 2: picking a project narrows the navigation's entry to that project's decisions",
+        "CASE 2: on an item's page the navigation opens that item's decisions",
+        "CASE 2: a project with no decisions shows the empty state, not an error",
+    )
+
+
+@requires_postgres
+def test_decisions_case_3_only_read_operations_and_save_view_s_catalog_check_passes(
+    decisions_api: Api,
+) -> None:
+    """CASE 3: each decisions view binds only reads a viewer may call (listDecisions), shows
+    only fields of its response, and saveView's catalog check stores it as it is."""
+    listed = decisions_api.ws("GET", "/views", "viewer")
+    assert listed.status == 200, listed.body
+    by_id = {v["id"]: v for v in listed.body["items"]}
+    for vid, route in DECISION_VIEWS.items():
+        entry = by_id[vid]
+        assert entry["builtin"] is True and entry["spec"]["route"] == route
+        spec_ = entry["spec"]
+        assert views.errors(spec_) == []
+        assert [b["operation"] for b in spec_["bindings"]] == ["listDecisions"]
+        for b in spec_["bindings"]:
+            op = permissions.OPERATIONS[b["operation"]]
+            assert op.method == "GET" and "viewer" in op.roles, b
+        view_fields.check_bound_fields(spec_)
+        assert view_fields.unbound_values(spec_) == []
+        saved = decisions_api.ws(
+            "PUT", f"/views/my-{vid}", "operator", {"title": entry["title"], "spec": spec_}
+        )
+        assert saved.status == 201, saved.body
+        assert saved.body["spec"] == spec_
+    # The same check refuses the view once it binds a write (answering is not this view's).
+    broken = copy.deepcopy(by_id["decisions"]["spec"])
+    broken["bindings"].append(
+        {"path": "/answer", "operation": "answerDecision", "params": {"decision_id": "dec-new"}}
+    )
+    refused = decisions_api.ws(
+        "PUT", "/views/my-broken", "operator", {"title": "X", "spec": broken}
+    )
+    assert refused.status == 422, refused.body

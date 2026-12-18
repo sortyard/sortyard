@@ -14,6 +14,14 @@ import REQUESTS from "../../../src/sortyard/console/views/requests.json";
 import CHAINS from "../../../src/sortyard/console/views/chains.json";
 import DELIVERY from "../../../src/sortyard/console/views/delivery.json";
 import OVERVIEW from "../../../src/sortyard/console/views/overview.json";
+import ITEM from "../../../src/sortyard/console/views/item.json";
+import ITEM_FIXTURE from "./item-view.fixture.json";
+import EVALS from "../../../src/sortyard/console/views/evals.json";
+import EVALS_FIXTURE from "./evals-view.fixture.json";
+import DECISIONS from "../../../src/sortyard/console/views/decisions.json";
+import PROJECT_DECISIONS from "../../../src/sortyard/console/views/project-decisions.json";
+import ITEM_DECISIONS from "../../../src/sortyard/console/views/item-decisions.json";
+import DECISIONS_FIXTURE from "./decisions-view.fixture.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -46,8 +54,20 @@ const VIEW = {
   },
 };
 
+/** A view as listViews and getView serve it: a complete ConsoleView of spec/openapi.json (id,
+ * title, route, spec, version, builtin, created_by, updated_at all required); a built-in view's
+ * version, created_by and updated_at are null and its route is its spec's. */
+type ViewLike = { id: string; spec: { route: string }; [k: string]: unknown };
+function served<V extends ViewLike>(v: V) {
+  return { version: null, created_by: null, updated_at: null, ...v, route: v.spec.route };
+}
+const VIEW_KEYS = ["builtin", "created_by", "id", "route", "spec", "title", "updated_at", "version"];
+
 type Handler = (url: string) => Response | Promise<Response> | undefined;
-function mockApi(view: unknown, handler: Handler = () => undefined) {
+/** The fake API for a view: listViews lists it, and getView answers it only at its own id (any
+ * other id is 404, as the API answers an unknown view), complete as served. */
+function mockApi(rawView: ViewLike, handler: Handler = () => undefined) {
+  const view = served(rawView);
   let n = 0;
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
@@ -56,7 +76,7 @@ function mockApi(view: unknown, handler: Handler = () => undefined) {
     if (own) return own;
     if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "viewer", project_id: null, expires_at: "x" });
     if (url === "/v1/workspaces/ws-1/views") return Response.json({ items: [view] });
-    if (url === "/v1/workspaces/ws-1/views/project") return Response.json(view);
+    if (url === `/v1/workspaces/ws-1/views/${encodeURIComponent(view.id)}`) return Response.json(view);
     if (url === "/v1/workspaces/ws-1/item-projects") return Response.json({ items: [], total: 3 });
     if (url.startsWith("/v1/workspaces/ws-1/projects/p%201/items")) return Response.json({ items: [{ title: `answer ${++n}` }] });
     return new Response("{}", { status: 404 });
@@ -613,7 +633,7 @@ describe("the built-in Pickup Preview view", () => {
 // The built-in throughput view (sy-console-view-throughput, owner intent I96), as shipped in
 // src/sortyard/console/views/throughput.json beside board.json, opened at its own route.
 describe("the throughput view", () => {
-  const THROUGHPUT = { ...throughputView, builtin: true };
+  const THROUGHPUT = served({ ...throughputView, builtin: true });
   const days = (n: number, fill: (i: number) => Record<string, unknown>) =>
     Array.from({ length: n }, (_, i) => ({
       date: `2026-12-${String(i + 1).padStart(2, "0")}`,
@@ -773,7 +793,7 @@ describe("the throughput view", () => {
 // The built-in runs view (src/sortyard/console/views/runs.json, sy-console-view-runs), as the API
 // serves it: opened at its own route, its two listRuns bindings fill its tables.
 describe("the built-in runs view", () => {
-  const RUNS_VIEW = { ...RUNS, builtin: true };
+  const RUNS_VIEW = served({ ...RUNS, builtin: true });
   const STAYS = [
     { item_id: "BUILD-7", title: "Being built", sequence: 2, state: "building", state_kind: "work", owner: "worker", dispatch: 4, attempt: 2, entered_at: "2026-12-09T01:00:00Z", left_at: null, deadline: "2026-12-09T01:30:00Z" },
   ];
@@ -986,7 +1006,7 @@ describe("the built-in runs view", () => {
 // The built-in chains view (src/sortyard/console/views/chains.json, sy-console-view-chains), as the
 // API serves it: opened at /chains/{project_id}, its listItems state_kind=work binding fills its table.
 describe("the built-in chains view", () => {
-  const CHAINS_VIEW = { ...CHAINS, builtin: true };
+  const CHAINS_VIEW = served({ ...CHAINS, builtin: true });
   const WORK = [
     { id: "BUILD-7", title: "Being built", milestone_id: null, lane: "python", repository: "o/r", state: "building", state_kind: "work", entered_at: "2026-12-09T01:00:00Z" },
     { id: "FIX-9", title: "Being fixed", milestone_id: null, lane: "web", repository: "o/r", state: "fixing", state_kind: "work", entered_at: "2026-12-08T02:00:00Z" },
@@ -1059,7 +1079,7 @@ describe("the built-in chains view", () => {
 // as the API serves it: opened at /delivery/{project_id}, listRuns fills its two tables and
 // getItemThroughput its chart of merges per day.
 describe("the built-in delivery view", () => {
-  const DELIVERY_VIEW = { ...DELIVERY, builtin: true };
+  const DELIVERY_VIEW = served({ ...DELIVERY, builtin: true });
   const stay = (over: Record<string, unknown>) => ({
     item_id: "X", title: "x", sequence: 1, state: "admitted", state_kind: "queue", owner: "kernel",
     dispatch: null, attempt: null, entered_at: "2026-12-01T00:00:00Z", left_at: null, deadline: null, ...over,
@@ -1269,7 +1289,7 @@ describe("the built-in delivery view", () => {
 // as the API serves it: opened at /delivery/{project_id}, listRuns fills its two tables and
 // getItemThroughput its chart of merges per day.
 describe("the built-in delivery view", () => {
-  const DELIVERY_VIEW = { ...DELIVERY, builtin: true };
+  const DELIVERY_VIEW = served({ ...DELIVERY, builtin: true });
   const stay = (over: Record<string, unknown>) => ({
     item_id: "X", title: "x", sequence: 1, state: "admitted", state_kind: "queue", owner: "kernel",
     dispatch: null, attempt: null, entered_at: "2026-12-01T00:00:00Z", left_at: null, deadline: null, ...over,
@@ -1447,7 +1467,7 @@ describe("the built-in delivery view", () => {
 // opened at /overview/{project_id}, its four bindings fill the projects table, the tiles and the
 // tables of items awaiting a decision and waiting on a person.
 describe("the built-in overview view", () => {
-  const OVERVIEW_VIEW = { ...OVERVIEW, builtin: true };
+  const OVERVIEW_VIEW = served({ ...OVERVIEW, builtin: true });
   const item = (over: Record<string, unknown>) => ({
     id: "X", title: "x", milestone_id: null, lane: "python", repository: "o/r", state: "decision", state_kind: "decision", entered_at: "2026-12-01T00:00:00Z", ...over,
   });
@@ -1617,7 +1637,7 @@ describe("the built-in overview view", () => {
 // sy-console-view-requests), as the API serves it: opened at its own route, its listBacklog
 // and listItems bindings fill its two tables.
 describe("the built-in requests view", () => {
-  const REQUESTS_VIEW = { ...REQUESTS, builtin: true };
+  const REQUESTS_VIEW = served({ ...REQUESTS, builtin: true });
   const BACKLOG = [
     { id: "ask-top", project_id: "p1", title: "Asked first", rank: 1, state: "open", item_id: null },
     { id: "ask-next", project_id: "p1", title: "Asked next", rank: 2, state: "open", item_id: null },
@@ -1740,5 +1760,367 @@ describe("the built-in requests view", () => {
 
   test("its spec keeps the console's rules", () => {
     expect(viewErrors(REQUESTS.spec)).toEqual([]);
+  });
+});
+
+// The built-in item view (src/sortyard/console/views/item.json, sy-console-view-chain-v2), as the
+// API serves it: opened at /items/<id>, where Board cards link, its getItem, listItemRuns,
+// getItemFindings and listEvalRuns bindings show the item's chain. The fake API answers with
+// item-view.fixture.json: replies in the shape the served reads give (the stays and rounds of an
+// item run through the real workflow and API), each checked to be a valid 200 of its read in
+// spec/openapi.json by tests/test_console_item_view_fixture.py. A check's pull request and checks
+// are on the stay it led to (`detail.pull`, as the GitHub adapter records it); a review's verdict
+// is the stay's served `verdict`.
+describe("the built-in item view", () => {
+  const ITEM_VIEW = served({ ...ITEM, builtin: true });
+  const SERVED = ITEM_FIXTURE as unknown as {
+    getItem: Record<string, unknown>;
+    listItemRuns: { items: Array<Record<string, unknown>> };
+    getItemFindings: Record<string, unknown>;
+    listEvalRuns: { items: unknown[]; next_cursor: null };
+  };
+  const STAYS = SERVED.listItemRuns.items;
+
+  function mockItem(o: { stays?: unknown[]; findings?: unknown; evals?: unknown[] } = {}) {
+    return mockApi(ITEM_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/item") return Response.json(ITEM_VIEW);
+      if (u === "/v1/workspaces/ws-1/items/SY-7") return Response.json(SERVED.getItem);
+      if (u === "/v1/workspaces/ws-1/items/SY-7/runs") return Response.json({ items: o.stays ?? STAYS });
+      if (u === "/v1/workspaces/ws-1/items/SY-7/findings") return Response.json(o.findings ?? SERVED.getItemFindings);
+      if (u === "/v1/workspaces/ws-1/eval-runs?subject_ref=SY-7") return Response.json({ items: o.evals ?? SERVED.listEvalRuns.items, next_cursor: null });
+      return undefined;
+    });
+  }
+  // The chain: the Timeline the view renders.
+  const chainOf = () => document.querySelector("sortyard-console-timeline") as HTMLElement;
+  const shown = (v: unknown) => (v === null || v === undefined ? "not recorded" : String(v));
+
+  test("CASE 1: /items/<id> shows the item's header and one Timeline entry per stay, the current one running", async () => {
+    const fn = mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Ship the chain view" })).toBeTruthy();
+    // The view is served whole (every ConsoleView field, nothing else) and read by its own id.
+    expect(Object.keys(ITEM_VIEW).sort()).toEqual(VIEW_KEYS);
+    expect(urls(fn).filter((u) => /\/views\/[^/?]+$/.test(u))).toEqual(["/v1/workspaces/ws-1/views/item"]);
+    await waitFor(() => expect(within(chainOf()).getAllByText("Stay", { selector: "dt" })).toHaveLength(STAYS.length));
+    const stat = (label: string) => screen.getAllByText(label, { selector: "span" })[0].parentElement?.textContent;
+    expect(stat("Item")).toBe("ItemSY-7");
+    expect(stat("Project")).toBe("Projectp1");
+    expect(stat("State")).toBe("Statefixing");
+    expect(stat("Owner")).toBe("Ownerexecutor");
+    expect(stat("Reason")).toBe("Reasonfix-in-progress");
+    expect(stat("Blocked by")).toBe("Blocked bySY-3, SY-4");
+    expect(stat("Blocks")).toBe("BlocksSY-9");
+    // One entry per stay, in sequence order: its state, entered and left, owner, cause, dispatch and attempt.
+    const chain = chainOf();
+    const field = (label: string) => within(chain).getAllByText(label, { selector: "dt" }).map((dt) => dt.nextElementSibling?.textContent);
+    expect(field("Stay")).toEqual(STAYS.map((s) => String(s.sequence)));
+    expect(field("Owner")).toEqual(STAYS.map((s) => shown(s.owner)));
+    expect(field("Cause")).toEqual(STAYS.map((s) => shown(s.cause)));
+    expect(field("Dispatch")).toEqual(STAYS.map((s) => shown(s.dispatch)));
+    expect(field("Attempt")).toEqual(STAYS.map((s) => shown(s.attempt)));
+    const text = chain.textContent ?? "";
+    let from = 0;
+    for (const s of STAYS) {
+      // Each stay's state, then when it was entered and when it left, in that order.
+      for (const part of [String(s.state), `started: ${s.entered_at}`, `ended: ${shown(s.left_at)}`]) {
+        const at = text.indexOf(part, from);
+        expect(at, `${part} of stay ${s.sequence}`).toBeGreaterThanOrEqual(0);
+        from = at + part.length;
+      }
+    }
+    // Done where the stay has left, running where it has not (the current stay).
+    expect(within(chain).getAllByText(/^(done|running)$/).map((b) => b.textContent)).toEqual(
+      STAYS.map((s) => (s.left_at === null ? "running" : "done")),
+    );
+    expect(STAYS.at(-1)?.left_at).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: a stay's pull request is a link with its checks and verdict; a stay without them shows not recorded", async () => {
+    mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    const chain = await waitFor(() => {
+      const c = chainOf();
+      expect(within(c).getAllByText("Pull request", { selector: "dt" })).toHaveLength(STAYS.length);
+      return c;
+    });
+    const values = (label: string) => within(chain).getAllByText(label, { selector: "dt" }).map((dt) => dt.nextElementSibling as HTMLElement);
+    // The review of the checked head (stay 5) holds what the check recorded: the pull request and checks.
+    const at = STAYS.findIndex((s) => (s.detail as Record<string, unknown>).pull !== undefined);
+    expect(STAYS[at].state).toBe("reviewing");
+    const pulls = values("Pull request");
+    expect(pulls.map((d) => d.textContent)).toEqual(STAYS.map((_, i) => (i === at ? "#12" : "not recorded")));
+    expect(pulls[at].querySelector("a")?.getAttribute("href")).toBe("https://github.com/sortyard/sortyard/pull/12");
+    expect(pulls.filter((d) => d.querySelector("a") !== null)).toHaveLength(1);
+    expect(values("Checks").map((d) => d.textContent)).toEqual(STAYS.map((_, i) => (i === at ? "test, lint" : "not recorded")));
+    // Its verdict is the one served for that review (the worker's outcome, as getItemFindings reads it).
+    expect(values("Verdict").map((d) => d.textContent)).toEqual(STAYS.map((_, i) => (i === at ? "findings" : "not recorded")));
+  });
+
+  test("CASE 3: the review rounds and the item's eval runs; an item with none shows the empty notes, not an error", async () => {
+    const fn = mockItem();
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    const tables = await waitFor(() => {
+      const t = screen.getAllByRole("table");
+      expect(t).toHaveLength(2);
+      expect(within(t[1]).getByText("eval-tone")).toBeTruthy();
+      return t;
+    });
+    const rounds = within(tables[0]).getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(rounds).toEqual([["1", "review", "findings", "1", "2026-12-17T01:50:00Z"]]);
+    const evals = within(tables[1]).getAllByRole("row").slice(1).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+    expect(evals).toEqual([["eval-tone", "1.0.0", "pass", "2026-12-17T01:40:00Z"]]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/eval-runs?subject_ref=SY-7");
+    cleanup();
+
+    mockItem({ stays: [], findings: { item_id: "SY-7", open: null, rounds: [] }, evals: [] });
+    history.replaceState(null, "", "/console/items/SY-7");
+    render(<App />);
+    expect(await screen.findByText("No review rounds for this item")).toBeTruthy();
+    expect(await screen.findByText("No eval runs for this item")).toBeTruthy();
+    expect(await screen.findByText("No stays recorded for this item")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("its spec keeps the console's rules", () => {
+    expect(viewErrors(ITEM.spec)).toEqual([]);
+  });
+});
+
+// The built-in evals view (src/sortyard/console/views/evals.json, sy-console-view-evals-v2): the
+// workspace's eval runs from listEvalRuns at /evals. The fake API answers with
+// evals-view.fixture.json, held to listEvalRuns' 200 contract by tests/test_api_views.py.
+describe("the built-in evals view", () => {
+  const EVALS_VIEW = served({ ...EVALS, builtin: true });
+  const RUNS = (EVALS_FIXTURE as unknown as { listEvalRuns: { items: unknown[] } }).listEvalRuns.items;
+  function mockEvals(items: unknown[]) {
+    return mockApi(EVALS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/evals") return Response.json(EVALS_VIEW);
+      if (u.startsWith("/v1/workspaces/ws-1/eval-runs")) return Response.json({ items, next_cursor: null });
+      return undefined;
+    });
+  }
+  const cells = () =>
+    within(screen.getByRole("table"))
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+
+  test("CASE 1: /evals shows one row per run, each subject linking to its item", async () => {
+    const fn = mockEvals(RUNS);
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    // The view is served whole and read by its own id.
+    expect(Object.keys(EVALS_VIEW).sort()).toEqual(VIEW_KEYS);
+    expect(urls(fn).filter((u) => /\/views\/[^/?]+$/.test(u))).toEqual(["/v1/workspaces/ws-1/views/evals"]);
+    const table = within(screen.getByRole("table"));
+    for (const h of ["Eval", "Version", "Subject", "Verdict", "Score", "Absent reason", "Ran"]) expect(table.getByText(h)).toBeTruthy();
+    expect(cells()).toEqual([
+      ["eval-review-green", "1.2.0", "ITEM-7", "pass", "0.92", "", "2026-12-17T10:00:00Z"],
+      ["eval-deploy-green", "2.0.0", "ITEM-8", "absent", "", "no deploy observed", "2026-12-17T09:00:00Z"],
+      ["eval-review-green", "1.2.0", "ITEM-9", "fail", "", "", "2026-12-17T08:00:00Z"],
+    ]);
+    expect(table.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/items/ITEM-7", "#/items/ITEM-8", "#/items/ITEM-9"]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/eval-runs");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: a run with verdict absent shows its absent reason; a run without a score shows it empty", async () => {
+    mockEvals(RUNS);
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    const bySubject = Object.fromEntries(cells().map((r) => [r[2], r]));
+    expect(bySubject["ITEM-8"]).toEqual(["eval-deploy-green", "2.0.0", "ITEM-8", "absent", "", "no deploy observed", "2026-12-17T09:00:00Z"]);
+    expect(bySubject["ITEM-9"][4]).toBe("");
+    expect(bySubject["ITEM-7"][4]).toBe("0.92");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 2: no runs shows the empty note, not an error", async () => {
+    // The first read fails; the console shows its error in the view, with no rows and no empty
+    // note. The refresh (every 60 s) answers no runs: the error goes and the view's own table shows
+    // the empty note, so the note is the console's reading of that answer.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let failing = true;
+    const fn = mockApi(EVALS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/evals") return Response.json(EVALS_VIEW);
+      if (u === "/v1/workspaces/ws-1/eval-runs")
+        return failing
+          ? Response.json({ type: "about:blank", title: "Service Unavailable", status: 503, detail: "eval store down" }, { status: 503 })
+          : Response.json({ items: [], next_cursor: null });
+      return undefined;
+    });
+    history.replaceState(null, "", "/console/evals");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    const alert = await screen.findByRole("alert");
+    expect(alert.getAttribute("data-binding")).toBe("/runs");
+    expect(screen.queryByText("No eval runs in this workspace")).toBeNull();
+    const reads = urls(fn).filter((u) => u === "/v1/workspaces/ws-1/eval-runs").length;
+    failing = false;
+    await act(async () => void vi.advanceTimersByTime(60_000));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(urls(fn).filter((u) => u === "/v1/workspaces/ws-1/eval-runs").length).toBeGreaterThan(reads);
+    expect(await screen.findByText("No eval runs in this workspace")).toBeTruthy();
+    // The note sits in the view's own table (connected to its root), the table's only body row.
+    expect(cells()).toEqual([["No eval runs in this workspace"]]);
+    expect(within(screen.getByRole("table")).queryAllByRole("link")).toEqual([]);
+    expect(screen.getByRole("heading", { name: "Eval runs" })).toBeTruthy();
+  });
+
+  test("CASE 3: it keeps the console's rules and has its own navigation entry", async () => {
+    expect(viewErrors(EVALS.spec)).toEqual([]);
+    mockEvals(RUNS);
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const entry = await screen.findByRole("button", { name: "Evals" });
+    expect((entry as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(entry);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
+    expect(window.location.pathname).toBe("/console/v/evals");
+  });
+});
+
+// The built-in decisions views (src/sortyard/console/views/{decisions,project-decisions,
+// item-decisions}.json, sy-console-view-decisions): the workspace's decisions from listDecisions at
+// /decisions, narrowed at /projects/<project>/decisions and /items/<item>/decisions. The fake API
+// answers with decisions-view.fixture.json, which tests/test_api_views.py holds equal to what the
+// API on Postgres answers each of these reads.
+describe("the built-in decisions views", () => {
+  const VIEWS = [DECISIONS, PROJECT_DECISIONS, ITEM_DECISIONS].map((v) => served({ ...v, builtin: true }));
+  const ANSWERS = DECISIONS_FIXTURE as unknown as Record<string, { items: unknown[]; next_cursor: null }>;
+  // listDecisions as the API answered each read; a read the fixture does not hold is a 404.
+  function mockDecisions() {
+    const fn = vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth !== "Bearer sy_secret") return new Response("{}", { status: 401 });
+      if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "viewer", project_id: null, expires_at: "x" });
+      if (url === "/v1/workspaces/ws-1/views") return Response.json({ items: VIEWS });
+      const view = VIEWS.find((v) => url === `/v1/workspaces/ws-1/views/${v.id}`);
+      if (view) return Response.json(view);
+      if (url === "/v1/workspaces/ws-1/item-projects")
+        return Response.json({ items: [{ project_id: "proj-a", counts: {} }, { project_id: "proj-c", counts: {} }] });
+      const u = new URL(url, "http://x");
+      if (u.pathname === "/v1/workspaces/ws-1/decisions") {
+        const q = u.searchParams;
+        const key = q.get("task_id")
+          ? `listDecisions:item:${q.get("task_id")}`
+          : q.get("project_id")
+            ? `listDecisions:project:${q.get("project_id")}`
+            : "listDecisions";
+        if (Object.hasOwn(ANSWERS, key)) return Response.json(ANSWERS[key]);
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fn);
+    return fn;
+  }
+  const cells = () =>
+    within(screen.getByRole("table"))
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+  const hrefs = () => within(screen.getByRole("table")).queryAllByRole("link").map((a) => a.getAttribute("href"));
+  const navEntry = (name: string) => screen.findByRole("button", { name }) as Promise<HTMLButtonElement>;
+  const ROWS = {
+    open: ["Which way for dec-open?", "item-x", "open", "", "", ""],
+    old: ["Which way for dec-old?", "item-x", "answered", "left", "op-operator", "2026-12-15T10:00:00Z"],
+    new: ["Which way for dec-new?", "item-z", "answered", "right", "op-operator", "2026-12-14T11:30:00Z"],
+    mid: ["Which way for dec-mid?", "item-y", "defaulted", "left", "", "2026-12-13T00:00:00Z"],
+    legacy: ["Which way for dec-legacy?", "Task task-legacy (no item)", "answered", "right", "op-operator", "2026-12-11T09:00:00Z"],
+    none: ["Which way for dec-none?", "No item", "answered", "left", "op-operator", "2026-12-09T09:00:00Z"],
+  };
+
+  test("CASE 1: /decisions shows the decisions newest first, each with an item linking to it", async () => {
+    const fn = mockDecisions();
+    history.replaceState(null, "", "/console/decisions");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
+    await waitFor(() => expect(cells()).toHaveLength(6));
+    const table = within(screen.getByRole("table"));
+    for (const h of ["Decision", "Item", "State", "Answer", "Decided by", "Decided"]) expect(table.getByText(h)).toBeTruthy();
+    // Newest decided first, the open question (not decided yet) before them all.
+    expect(cells()).toEqual([ROWS.open, ROWS.old, ROWS.new, ROWS.mid, ROWS.legacy, ROWS.none]);
+    // Only a decision about an admitted item links, and to that item; the others say they have none.
+    expect(hrefs()).toEqual(["#/items/item-x", "#/items/item-x", "#/items/item-z", "#/items/item-y"]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 1: following a row's item link opens that item", async () => {
+    mockDecisions();
+    history.replaceState(null, "", "/console/decisions");
+    render(<App />);
+    await waitFor(() => expect(cells()).toHaveLength(6));
+    const link = within(screen.getByRole("table")).getAllByRole("link")[2];
+    expect(link.textContent).toBe("item-z");
+    fireEvent.click(link);
+    expect(await screen.findByRole("heading", { name: "Item item-z" })).toBeTruthy();
+    expect(window.location.hash).toBe("#/items/item-z");
+  });
+
+  test("CASE 2: picking a project narrows the navigation's entry to that project's decisions", async () => {
+    const fn = mockDecisions();
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const entry = await navEntry("Project decisions");
+    expect(entry.disabled).toBe(true);
+    expect(entry.title).toBe("Pick a project to open this view");
+    await screen.findByRole("option", { name: "proj-a" });
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
+    await waitFor(() => expect(entry.disabled).toBe(false));
+    fireEvent.click(entry);
+    expect(await screen.findByRole("heading", { name: "Decisions in this project" })).toBeTruthy();
+    expect(window.location.pathname).toBe("/console/v/project-decisions/proj-a");
+    await waitFor(() => expect(cells()).toHaveLength(4));
+    expect(cells()).toEqual([ROWS.open, ROWS.old, ROWS.new, ROWS.legacy]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?project_id=proj-a");
+  });
+
+  test("CASE 2: on an item's page the navigation opens that item's decisions", async () => {
+    const fn = mockDecisions();
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const idle = await navEntry("Item decisions");
+    expect(idle.disabled).toBe(true);
+    expect(idle.title).toBe("Open an item to open this view");
+    cleanup();
+    history.replaceState(null, "", "/console/items/item-x");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Item item-x" })).toBeTruthy();
+    const entry = await navEntry("Item decisions");
+    await waitFor(() => expect(entry.disabled).toBe(false));
+    fireEvent.click(entry);
+    expect(await screen.findByRole("heading", { name: "Decisions about this item" })).toBeTruthy();
+    expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
+    await waitFor(() => expect(cells()).toHaveLength(2));
+    expect(cells()).toEqual([ROWS.open, ROWS.old]);
+    expect(hrefs()).toEqual(["#/items/item-x", "#/items/item-x"]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?task_id=item-x");
+    // A task that is no item: its decision shows, saying so, with no link to a missing item.
+    cleanup();
+    history.replaceState(null, "", "/console/items/task-legacy/decisions");
+    render(<App />);
+    await waitFor(() => expect(cells()).toEqual([ROWS.legacy]));
+    expect(hrefs()).toEqual([]);
+  });
+
+  test("CASE 2: a project with no decisions shows the empty state, not an error", async () => {
+    mockDecisions();
+    history.replaceState(null, "", "/console/projects/proj-c/decisions");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Decisions in this project" })).toBeTruthy();
+    expect(await screen.findByText("No decisions in this project")).toBeTruthy();
+    expect(cells()).toEqual([["No decisions in this project"]]);
+    expect(hrefs()).toEqual([]);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

@@ -502,11 +502,24 @@
                     "not": {
                       "const": "__proto__"
                     }
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "text",
+                      "list",
+                      "pull_request"
+                    ],
+                    "description": "How the field's value is shown (default text: a scalar, 'not recorded' otherwise). list: a list of scalars, shown joined by ', ' ('none' when empty). pull_request: a pull request number, linked to that pull request of the component's `repository` (owner/name, on GitHub) when both are recorded; shown as its number otherwise."
                   }
                 }
               }
             }
           }
+        },
+        "repository": {
+          "$ref": "#/$defs/TextValue",
+          "description": "The repository (owner/name) a `pull_request` row field's numbers are pull requests of: usually a path to the item's repository."
         },
         "empty": {
           "$ref": "#/$defs/TextValue"

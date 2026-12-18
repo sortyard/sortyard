@@ -3529,7 +3529,7 @@
       ],
       "get": {
         "operationId": "listDecisions",
-        "summary": "List Decision objects",
+        "summary": "List Decision objects, newest first by decision time (open ones first)",
         "tags": [
           "Work"
         ],
@@ -3540,6 +3540,15 @@
             "required": false,
             "schema": {
               "$ref": "decision.schema.json#/properties/project_id"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "description": "Keep only the decisions about this item (the task or item the decision steers).",
+            "schema": {
+              "$ref": "decision.schema.json#/properties/task_id"
             }
           },
           {
@@ -15346,7 +15355,6 @@
       ],
       "get": {
         "operationId": "listRoleBindings",
-        "x-sortyard-status": "design",
         "summary": "List RoleBinding objects",
         "tags": [
           "Admin"
@@ -15384,6 +15392,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -15415,7 +15426,8 @@
           "admin",
           "operator",
           "viewer"
-        ]
+        ],
+        "description": "The workspace's role bindings, ordered by id. A project-scoped operator or viewer sees only the bindings scoped to its own project. A project-scoped admin also sees the workspace-wide bindings that hold a live token in its project, so it can list and revoke them."
       },
       "post": {
         "operationId": "createRoleBinding",
@@ -15701,6 +15713,160 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServiceAccountToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
+        "x-sortyard-capability": "token.issue"
+      },
+      "get": {
+        "operationId": "listRoleBindingTokens",
+        "summary": "List a RoleBinding's live tokens",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every live token (neither revoked nor expired) of the binding: its id, kind, role, when it was issued and expires, whether it is break-glass and on whose behalf. No response holds a token or its SHA-256. Any person role reads it (read only: revoking stays an admin's). A project-scoped admin sees only its own project's: a binding scoped to its project, or the tokens confined to its project. A project-scoped operator or viewer reads only the bindings scoped to its project. A binding the caller's listRoleBindings does not show it (another project's; a workspace-wide one for a project-scoped operator or viewer, or one holding no live token of a project-scoped admin's project) is 404 not_found, the same answer as an id that names nothing, so its existence is never confirmed.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ApiToken"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/operator-tokens": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "role_binding_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "issueOperatorToken",
+        "summary": "Issue a break-glass operator token",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Only for an operator-role RoleBinding (`admin`, `operator`, `viewer` or `filer`), under the same rules as `sortyard-api --issue-operator-token` (SY-DEC-028 (1).6, (4).3): the token names the accountable human it is issued for (`on_behalf_of`, required: 422 `on_behalf_of_required`), is flagged `break_glass` (every AuditLog entry and Event of its actions carries both), and authenticates with the binding's current role. Refused, with no token stored, for a disabled operator (422 `operator_disabled`), a binding scoped to a project that names none (422 `out_of_binding_scope`) or a service-account binding (409 `not_an_operator_binding`; those take `issueServiceAccountToken`). A project-scoped admin issues only for a binding confined to its project (403 `project_scope`). The token's value is in this response only and is never readable again; the issue is written to the AuditLog without it. The lifetime is the CLI's default (12 hours), capped at the server's token lifetime.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "on_behalf_of": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "The accountable human the token is issued for, by name.",
+                    "x-sortyard-api-defined": true
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "on_behalf_of"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Issued (shown once)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorToken"
                 }
               }
             }
@@ -17721,7 +17887,8 @@
                           "attempt",
                           "action",
                           "deadline",
-                          "detail"
+                          "detail",
+                          "verdict"
                         ],
                         "properties": {
                           "sequence": {
@@ -17808,8 +17975,17 @@
                             "format": "date-time"
                           },
                           "detail": {
-                            "description": "What the lane runtime recorded on the stay, as stored: `pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
-                            "type": "object"
+                            "description": "What the lane runtime recorded on the stay, as stored: `pull` (the pull request's number), `head`, `checks` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                            "type": "object",
+                            "properties": {
+                              "pull": {"description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).", "type": "integer"},
+                              "checks": {"description": "The names of the checks the stay saw pass, where they are configured (see above).", "type": "array", "items": {"type": "string"}}
+                            }
+                          },
+                          "verdict": {
+                            "description": "A reviewing stay's verdict as getItemFindings reads it from the stay that followed (`approved`, or `findings` where it sent findings to a fix or held them for a person); null for any other stay and for a review still running.",
+                            "type": ["string", "null"],
+                            "enum": ["approved", "findings", null]
                           }
                         }
                       }
@@ -22333,12 +22509,11 @@
       ],
       "get": {
         "operationId": "listMembers",
-        "x-sortyard-status": "design",
         "summary": "The workspace's members: principal and role",
         "tags": [
           "Admin"
         ],
-        "description": "Every member of the workspace (SY-DEC-028 (2).3): one human principal each, with its workspace role and project scope. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "Every member of the workspace (SY-DEC-028 (2).3): one human principal each, with its workspace role and project scope. The caller is a signed-in member's session (an owner or admin answers role admin, role=member operator, a viewer viewer) or an admin's break-glass token.",
         "responses": {
           "200": {
             "description": "OK",
@@ -22409,12 +22584,11 @@
       ],
       "patch": {
         "operationId": "changeMemberRole",
-        "x-sortyard-status": "design",
         "summary": "Change a member's role",
         "tags": [
           "Admin"
         ],
-        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights \u2229 identity_rights`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights \u2229 identity_rights`). The caller is a signed-in owner or admin's own session (an operator or break-glass token is refused, 403 `session_required`; `sortyard.principals.change_role` holds the rules); a role that is none of `owner`, `admin`, `member`, `viewer` is refused (422): a change it may not make is refused with its reason (403 `above_changer`, 409 `last_owner`) and changes nothing; every change writes an AuditLog entry, and the member's next request is served under the new role. A caller that is no workspace member is refused (403, `not_a_member`).",
         "requestBody": {
           "required": true,
           "content": {
@@ -22461,6 +22635,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           }
         },
         "x-sortyard-roles": [
@@ -22476,12 +22653,11 @@
       },
       "delete": {
         "operationId": "removeMember",
-        "x-sortyard-status": "design",
         "summary": "Remove a member",
         "tags": [
           "Admin"
         ],
-        "description": "Removes the principal from the workspace: in the same transaction its sessions in the workspace end and its acting identities there are revoked (kept, with `revoked_at`, so what they did stays attributable). An owner removes anyone; an admin a `member` or `viewer` only. The last owner cannot be removed (409, `last_owner`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "description": "Removes the principal from the workspace: in the same transaction its sessions in the workspace end and its acting identities there are revoked (kept, with `revoked_at`, so what they did stays attributable). An owner removes anyone; an admin a `member` or `viewer` only. The last owner cannot be removed (409, `last_owner`). The caller is a signed-in owner or admin's own session (an operator or break-glass token is refused, 403 `session_required`; `sortyard.principals.remove_member`); the removed member's next request is refused (401). Every removal writes an AuditLog entry. A caller that is no workspace member is refused (403, `not_a_member`).",
         "responses": {
           "204": {
             "description": "Removed"
@@ -26364,6 +26540,72 @@
         },
         "x-sortyard-mcp-tool": "submit_notification_answer"
       }
+    },
+    "/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens/{token_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "role_binding_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        },
+        {
+          "name": "token_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "revokeToken",
+        "summary": "Revoke one token of a RoleBinding",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Revokes the token: its next request is refused (401); the binding's other tokens are untouched. The revoke writes an AuditLog entry. A token unknown to the binding is refused (404) and one already revoked (409, `already_revoked`); either changes nothing. A project-scoped admin revokes only its own project's tokens: a binding its listRoleBindings does not show, or another project's token, is 404 not_found, as an id that names nothing is.",
+        "responses": {
+          "200": {
+            "description": "Revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiToken"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ],
+        "x-sortyard-capability": "token.revoke"
+      }
     }
   },
   "components": {
@@ -26456,7 +26698,7 @@
         "description": "Cursor of the next page; null on the last page."
       },
       "DecisionCreate": {
-        "description": "Create input for a Decision (\u00a73.3, \u00a77). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
+        "description": "Create input for a Decision (\u00a73.3, \u00a77). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer; so are the read-only `item_id` and `about`, which listDecisions serves and nothing stores. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
         "allOf": [
           {
             "$ref": "decision.schema.json"
@@ -26488,6 +26730,16 @@
               "required": [
                 "resolved_at"
               ]
+            },
+            {
+              "required": [
+                "item_id"
+              ]
+            },
+            {
+              "required": [
+                "about"
+              ]
             }
           ]
         }
@@ -26501,6 +26753,70 @@
           "notifier"
         ],
         "description": "\u00a77 agent roles of agent-service-account RoleBindings."
+      },
+      "OperatorToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "token_id",
+          "role",
+          "role_binding_id",
+          "on_behalf_of",
+          "break_glass",
+          "expires_at"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "Bearer token; returned once, never retrievable again."
+          },
+          "token_id": {
+            "type": "string",
+            "description": "The token's id (never its value): what the AuditLog entry of the issue names."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "operator",
+              "viewer",
+              "filer"
+            ],
+            "description": "The binding's role at issue; the token always authenticates with the binding's current role."
+          },
+          "role_binding_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "project_id": {
+            "$ref": "common.schema.json#/$defs/ref",
+            "description": "The project the binding is confined to, when it is."
+          },
+          "on_behalf_of": {
+            "type": "object",
+            "required": [
+              "kind",
+              "id"
+            ],
+            "properties": {
+              "kind": {
+                "const": "human"
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false,
+            "description": "The accountable human the token was issued for."
+          },
+          "break_glass": {
+            "const": true
+          },
+          "expires_at": {
+            "$ref": "common.schema.json#/$defs/timestamp"
+          }
+        },
+        "additionalProperties": false
       },
       "ServiceAccountToken": {
         "type": "object",
@@ -28449,6 +28765,86 @@
           },
           "state": {
             "type": "string"
+          }
+        }
+      },
+      "ApiToken": {
+        "type": "object",
+        "description": "A live token of a RoleBinding, as listed to an admin: never the token or its SHA-256.",
+        "required": [
+          "id",
+          "kind",
+          "role",
+          "issued_at",
+          "expires_at",
+          "break_glass",
+          "on_behalf_of"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "service-account",
+              "operator"
+            ],
+            "description": "A service-account token (issueServiceAccountToken) or an operator token (break-glass, `sortyard-api --issue-operator-token`)."
+          },
+          "role": {
+            "type": "string",
+            "description": "The role the token was issued with: an agent role, or the binding's operator role."
+          },
+          "issued_at": {
+            "$ref": "common.schema.json#/$defs/timestamp"
+          },
+          "expires_at": {
+            "$ref": "common.schema.json#/$defs/timestamp"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "$ref": "common.schema.json#/$defs/timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "break_glass": {
+            "type": "boolean"
+          },
+          "on_behalf_of": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The accountable party an operator token is issued for; null on a service-account token."
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "$ref": "common.schema.json#/$defs/ref"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stage_run_id": {
+            "anyOf": [
+              {
+                "$ref": "common.schema.json#/$defs/ref"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       }

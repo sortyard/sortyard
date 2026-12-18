@@ -63,9 +63,17 @@
       "required": ["kind", "id"],
       "properties": {
         "kind": {"enum": ["principal", "system", "legacy_operator", "human"]},
-        "id": {"$ref": "#/$defs/id"}
+        "id": {
+          "description": "The party's object id; for kind human, the name the issuer gave (any non-blank text up to 200 characters, a full name such as \"Jo Smith\" or \"Zoë Ødegård\" included).",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {"properties": {"kind": {"not": {"const": "human"}}}},
+      "then": {"properties": {"id": {"$ref": "#/$defs/id"}}},
+      "else": {"properties": {"id": {"pattern": "\\S"}}}
     },
     "scope": {
       "description": "Where a policy or definition applies (§3.6).",

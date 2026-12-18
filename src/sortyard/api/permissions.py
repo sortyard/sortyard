@@ -309,6 +309,12 @@ _OPERATIONS = [
         "/principals/{principal_id}/credentials/{provider}/{kind}/{name}",
         "admin operator",
     ),
+    # The workspace's members (SY-DEC-028 (2).3): any person role lists them; a change of role
+    # or a removal is an admin's (an owner or admin session), under the rules
+    # sortyard.principals holds (never above the changer's role, never the last owner).
+    _op("listMembers", "GET", "/members", "admin operator viewer"),
+    _op("changeMemberRole", "PATCH", "/members/{principal_id}", "admin"),
+    _op("removeMember", "DELETE", "/members/{principal_id}", "admin"),
     # credential_pin and credential_kind (SY-DEC-028 (3)): a stage's is an admin's, as its
     # provider configuration is; an item's is whoever changes the item's work.
     _op("updateStageCredentialSetting", "PUT", "/credential-settings/{stage}", "admin"),
@@ -506,6 +512,31 @@ _OPERATIONS = [
         "issueServiceAccountToken",
         "POST",
         "/role-bindings/{role_binding_id}/tokens",
+        "admin",
+        "token.issue",
+    ),
+    # Access management (sortyard.api.tokens): the bindings and a binding's live tokens, any
+    # person role (read only); the revoke of one, an admin's only. Never the token or its hash.
+    _op("listRoleBindings", "GET", "/role-bindings", "admin operator viewer"),
+    _op(
+        "listRoleBindingTokens",
+        "GET",
+        "/role-bindings/{role_binding_id}/tokens",
+        "admin operator viewer",
+    ),
+    _op(
+        "revokeToken",
+        "DELETE",
+        "/role-bindings/{role_binding_id}/tokens/{token_id}",
+        "admin",
+        "token.revoke",
+    ),
+    # A break-glass operator token for an operator-role binding, an admin's (the CLI's
+    # --issue-operator-token rules: names the accountable human, never a disabled operator).
+    _op(
+        "issueOperatorToken",
+        "POST",
+        "/role-bindings/{role_binding_id}/operator-tokens",
         "admin",
         "token.issue",
     ),
