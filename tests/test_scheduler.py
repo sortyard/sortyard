@@ -19,6 +19,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from psycopg import sql
 
 from sortyard.kernel.admission import Admission, Different, Refused, admit
 from sortyard.kernel.capabilities import CapabilityError, Lane, example_text, load
@@ -625,13 +626,63 @@ def _after_escalated(w: World, item: str) -> list[str]:
     return path[path.index("escalated") + 1 :]
 
 
-@pytest.mark.skip(
-    reason=(
-        "quarantined 2026-12-18 under the two-strikes flake rule (I141): timed out on"
-        " main 531c6c7, branch 66fcf47 and main c2ee385; made deterministic in"
-        " sy-flaky-slot-grace-window-test"
-    )
-)
+# The window on a controlled clock (sy-flaky-slot-grace-window-test). Every window the kernel
+# reads is against the database's clock_timestamp() (sortyard.kernel.scheduler CUTOFF, the
+# record step's grant writes in sortyard.lane.runtime). The test database's search_path puts a
+# schema of the test's ahead of pg_catalog, holding a clock_timestamp() that is the real one
+# plus an offset the test sets: the window ends when the test moves the clock past it, never
+# because the machine was slow, and a 30-minute window cannot end by itself in a test's life.
+# The service connects after the clock is in place (a `Service` opens its own connections).
+_CLOCK = "sy_test_clock"
+
+
+def _controlled_clock(w: World) -> None:
+    with w.connect() as conn:
+        conn.execute(f"CREATE SCHEMA {_CLOCK}")
+        conn.execute(f"CREATE TABLE {_CLOCK}.offset_by (by interval NOT NULL)")
+        conn.execute(f"INSERT INTO {_CLOCK}.offset_by VALUES (interval '0')")
+        conn.execute(
+            f"CREATE FUNCTION {_CLOCK}.clock_timestamp() RETURNS timestamptz LANGUAGE sql"
+            f" VOLATILE AS $$ SELECT pg_catalog.clock_timestamp()"
+            f" + (SELECT by FROM {_CLOCK}.offset_by) $$"
+        )
+        conn.execute(
+            sql.SQL('ALTER DATABASE {} SET search_path = {}, pg_catalog, "$user", public').format(
+                sql.Identifier(conn.info.dbname), sql.Identifier(_CLOCK)
+            )
+        )
+    with w.connect() as conn:  # a new connection reads the controlled clock
+        row = conn.execute("SELECT clock_timestamp() - pg_catalog.clock_timestamp()").fetchone()
+        assert row is not None and abs(row[0].total_seconds()) < 1, row
+
+
+def _clock_past_window(w: World, item: str, window: float) -> None:
+    """Move the controlled clock to a second after the item's window ends (its entry into the
+    stay plus `window`), as the kernel reads it."""
+    with w.connect() as conn:
+        conn.execute(
+            f"UPDATE {_CLOCK}.offset_by SET by = (SELECT entered_at FROM sortyard.item"
+            "   WHERE workspace_id = %s AND id = %s)"
+            " + make_interval(secs => %s) - pg_catalog.clock_timestamp()",
+            [WS, item, window + 1],
+        )
+        row = conn.execute(
+            "SELECT clock_timestamp() > release_at FROM sortyard.item_slot"
+            " WHERE workspace_id = %s AND item_id = %s",
+            [WS, item],
+        ).fetchone()
+    assert row == (True,), f"{item}'s grant does not end by the moved clock: {row}"
+
+
+async def _until_moved(w: World, service: Service, item: str, count: int, what: str) -> None:
+    """Observer passes until the item's ledger has `count` entries after escalated: waits on
+    the kernel's own record of the item, not on how long that takes."""
+    await drive(w, service, lambda: len(_after_escalated(w, item)) >= count, what)
+
+
+GRACE_SECONDS = 30 * 60.0
+
+
 @requires_postgres
 def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_back_to_work(
     tmp_path: pathlib.Path,
@@ -639,10 +690,12 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
     """CASE 1: under a table whose escalated state says slot = { release-after = "30m" }, an
     item entering escalated keeps its grant, and the lane's free slot count does not grow (X,
     queued, is not dispatched). CASE 2: answered within the window, it goes on to the answer's
-    state through admitted with no wait there and no second grant written."""
+    state through admitted with no wait there and no second grant written. The window is on a
+    controlled clock, which stays inside it, so no real-time wait decides the outcome."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=GRACE_TABLE) as w:
+            _controlled_clock(w)
             service = Service(w)
             try:
                 await _escalate_beside_a_queued_item(w, service)
@@ -650,17 +703,50 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 assert set(grants) == {"E", "H"}  # CASE 1: E keeps its grant
                 assert w.states()["X"] == "admitted" and _free(w) == 0
                 assert _answer(w, "E", "recheck") == 202
-                await drive(
-                    w,
-                    service,
-                    lambda: w.states()["E"] not in ("escalated", "decision", "admitted"),
-                    "E back at work",
-                )
+                await _until_moved(w, service, "E", 3, "E through decision and admitted")
                 assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
                 assert w.states()["X"] == "admitted" and "X" not in _grants(w)
             finally:
                 await service.kill()
             assert _after_escalated(w, "E")[:3] == ["decision", "admitted", "checking"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_an_item_answered_after_its_window_loses_its_grant_to_the_queue(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Under the same 30-minute window and the controlled clock: moved past E's window, the
+    sweep gives E's grant back and X, queued, takes it and is dispatched. E answered then goes
+    through admitted and waits there for a slot, with no grant and nothing launched."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=GRACE_TABLE) as w:
+            _controlled_clock(w)
+            service = Service(w)
+            try:
+                await _escalate_beside_a_queued_item(w, service)
+                assert set(_grants(w)) == {"E", "H"} and w.states()["X"] == "admitted"
+                _clock_past_window(w, "E", GRACE_SECONDS)
+                await drive(
+                    w,
+                    service,
+                    lambda: set(_grants(w)) == {"H", "X"} and w.states()["X"] != "admitted",
+                    "X takes E's slot and is dispatched",
+                )
+                assert w.states()["E"] == "escalated"
+                jobs = _launched(w, "E")
+                assert _answer(w, "E", "recheck") == 202
+                await _until_moved(w, service, "E", 2, "E through decision to admitted")
+                for _ in range(5):
+                    await service.run_pass()
+                    await w.turn()
+                assert w.states()["E"] == "admitted" and "E" not in _grants(w)
+                assert _launched(w, "E") == jobs  # it waits for a slot, with nothing launched
+            finally:
+                await service.kill()
+            assert _after_escalated(w, "E") == ["decision", "admitted"]
 
     asyncio.run(scenario())
 
