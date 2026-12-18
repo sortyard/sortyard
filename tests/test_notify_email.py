@@ -519,3 +519,40 @@ def test_the_fake_answers_554_in_data_and_keeps_the_session(
     finally:
         client.close()
     assert not fake.messages
+
+
+# sy-notify-email-wire-correct: the three review findings left open on #428, CASE 1-3.
+
+
+def test_wire_case_1_cafe_goes_7bit_without_8bitmime_and_decodes(fake: FakeSMTP) -> None:
+    fake.eightbitmime = False
+    EmailChannel(settings(fake), secret).send(TO, notification(item=NotificationItem("Café")))
+    (received,) = fake.messages
+    assert received.data.isascii()
+    head, _, _ = received.data.partition(b"\r\n\r\n")
+    assert re.search(
+        rb"^Content-Transfer-Encoding: (quoted-printable|base64)\r?$",
+        head,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    assert "Workspace: Café" in body(fake)
+
+
+def test_wire_case_2_a_long_url_shaped_like_an_encoded_word_stays_literal(
+    fake: FakeSMTP,
+) -> None:
+    # A query that looks like an RFC 2047 encoded word must not be decoded or re-encoded.
+    url = PREFERENCES + "?t=" + "a" * 80 + "&s==?utf-8?q?x?=&b=%3D%3F"
+    assert len(url) > 76
+    EmailChannel({**settings(fake), "PREFERENCES_URL": url}, secret).send(TO, notification())
+    (received,) = fake.messages
+    head, _, _ = received.data.partition(b"\r\n\r\n")
+    (line,) = [h for h in head.split(b"\r\n") if h.lower().startswith(b"list-unsubscribe:")]
+    assert line == f"List-Unsubscribe: <{url}>".encode()
+
+
+def test_wire_case_3_answer_link_keeps_an_opaque_value_byte_for_byte(fake: FakeSMTP) -> None:
+    link = LINK + "&t=%A3&answer=old"
+    EmailChannel(settings(fake), secret).send(TO, notification(link=link))
+    urls = URL.findall(body(fake))
+    assert urls == [f"{LINK}&t=%A3&answer={a}" for a in ("approve", "reject", "later")]
