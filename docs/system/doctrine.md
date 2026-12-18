@@ -195,10 +195,10 @@ be updated; until then reviews judge against the text.
 **Guards against:** reviewer-written text (which can carry secrets or injected instructions)
 spreading into the backlog or other items.
 
-**Enforced:** the findings filer files a merged item's open findings as backlog entries that
-hold references only (item, run, finding index, kind, link) ([`FindingFiler`](../../src/sortyard/services/findings_filed.py#L332)).
+**Enforced:** the findings filer files a merged item's open findings as one backlog entry per pull request that
+hold references only (item, run, finding index, kind, link) ([`FindingFiler`](../../src/sortyard/services/findings_filed.py#L407)).
 An item admitted from such an entry reads the finding only through the source item's redacted
-findings path, in the same project ([`source_finding`](../../src/sortyard/services/findings_filed.py#L537)). Run and
+findings path, in the same project ([`source_finding`](../../src/sortyard/services/findings_filed.py#L592)). Run and
 stay listings never serve a stay's detail.
 
 **Tests:** [`tests/test_review_findings_filed.py`](../../tests/test_review_findings_filed.py). **Status:** held.

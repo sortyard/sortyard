@@ -393,6 +393,21 @@ elif action in ("review-outside", "review-outside-and-in"):
         print(json.dumps({"verdict": "approve", "checked": ["fix.txt"], "evidence": ["ls"]}))
     else:
         print(json.dumps({"verdict": "findings", "findings": found}))
+elif action == "review-outside-three":
+    # Three findings anchored outside the item's scope (sy-findings-filed-groomed).
+    handed = brief()
+    found = [
+        {"key": "infra-timeout", "text": "The ingress timeout is too short.", "kind": "other",
+         "repository": "walwarden/infra", "file": "ingress.tf"},
+        {"key": "infra-tag", "text": "The image tag is not pinned.",
+         "repository": "walwarden/infra", "file": "deploy.tf"},
+        {"key": "infra-port", "text": "The probe port is wrong.", "kind": "other",
+         "repository": "walwarden/infra", "file": "probe.tf"},
+    ]
+    if "fix-diff-review" in handed.get("text", "") or "recorded" in handed:
+        print(json.dumps({"verdict": "approve", "checked": ["fix.txt"], "evidence": ["ls"]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": found}))
 elif action == "review-reraise-outside":
     # The first review finds one problem in the item's repository; the review of the fix's diff
     # raises it again (same key) anchored outside the scope: recorded both ways (CASE 4).
