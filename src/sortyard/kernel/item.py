@@ -35,7 +35,11 @@ an item from spinning between rounds with no timer, or churning between rounds f
   amended 2026-12-05): an outcome that would send the item to fixing or reviewing on a head
   (and, for a fix, with a finding) it went there with since its last decision, or to a fix on
   a head a fix left unchanged, sends it to the decision instead, with the cause `no-progress`
-  and the reason. That is always escalated, whatever answers it: a person is asked. Nothing is
+  and the reason. A head that is only merges of the base on top of such a head (a branch
+  update: the CI adapter's red names the heads it was made from, `base_merged_from`, by the
+  rule of `MergeAdapter._reviewed`) counts as that head; an unrelated-failure answer on a head
+  of the fixer's own commit leaves no head unchanged (sy-unrelated-failure-base-merge-progress).
+  That is always escalated, whatever answers it: a person is asked. Nothing is
   counted; the same work on the same head is not done twice. A recheck request is not new work
   either (sy-recheck-needs-new-input): when the check it asks for fails on the head the last
   failed check was on, whatever check fails, the item goes to that same decision (cause
@@ -487,6 +491,10 @@ HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 # The work states a round of no progress stops (version 8, SY-DEC-034), and the cause it gives.
 PROGRESS, NO_PROGRESS = ("fixing", REVIEWING), "no-progress"
+# On a check's outcome (sy-unrelated-failure-base-merge-progress): the heads its head is, with
+# only merges of the base on top (the CI adapter's branch updates), nearest first. For the
+# progress guard such a head counts as each of them, by the rule `MergeAdapter._reviewed` holds.
+BASE_MERGED_FROM = "base_merged_from"
 
 
 @dataclass(frozen=True)
@@ -515,6 +523,15 @@ class Rules:
     never_causes: Mapping[str, frozenset[str]]
     never_outcomes: Mapping[str, frozenset[str]]
     always_person: Mapping[str, frozenset[str]]
+
+
+def _base_merged_from(detail: Mapping[str, Any]) -> list[str]:
+    """The heads a check's outcome says its head is with only merges of the base on top
+    (`BASE_MERGED_FROM`): none when it says none, or says it in any other shape."""
+    said = detail.get(BASE_MERGED_FROM)
+    if not isinstance(said, list):
+        return []
+    return [h for h in said if isinstance(h, str) and HEAD.fullmatch(h)]
 
 
 def rules_of(table: StateTable) -> Rules:
@@ -1513,7 +1530,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 said = str(detail.get("output") or detail.get("findings") or "")[: rules.said]
                 history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
-            if isinstance(head, str):  # an outcome that left this head as it was, for a state
+            # An outcome that left this head as it was, for a state. An unrelated-failure answer
+            # on another head than the fixer was sent with came with a commit of its own: that
+            # head is new work, not unchanged (sy-unrelated-failure-base-merge-progress, CASE 3).
+            pushed = outcome[0] == UNRELATED and head != stay_detail.get("head")
+            if isinstance(head, str) and not pushed:
                 unchanged |= {
                     (to, head) for to, by in rules.unchanged_by.items() if outcome[0] in by
                 }
@@ -1539,9 +1560,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if after in rules.progress and isinstance(head, str):
                 # No progress (version 8): this work was done on this head since the last
                 # decision, or a fix already left this head unchanged. Not dispatched again.
-                if done in worked or (after, head) in unchanged:
+                # A head that is only merges of the base on top of a head left unchanged (a
+                # branch update) is that head: no new work, so no fix again on it.
+                was = [h for h in _base_merged_from(detail) if (after, h) in unchanged]
+                if done in worked or (after, head) in unchanged or was:
                     said = "" if finding is None else f" with the finding {done[2]}"
-                    why = f"no progress: {after} again on head {head}{said}, nothing changed"
+                    on = f" ({head} only merges the base into {was[0]})" if was else ""
+                    why = f"no progress: {after} again on head {head}{on}{said}, nothing changed"
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
                     after = deciders[0].name
                 worked.add(done)

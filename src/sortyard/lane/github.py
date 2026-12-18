@@ -81,6 +81,7 @@ from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
     BASE_LOG,
+    BASE_MERGED_FROM,
     ENDED,
     HEAD,
     LIMIT_STATUS,
@@ -233,6 +234,25 @@ ENQUEUE_MUTATION = (
 # stay of a table before level 9, which the merge gate does not record).
 BASE_MERGES = 10
 _Read = TypeVar("_Read")
+
+
+def base_merges(
+    port: GitHub, token: Token, repository: str, base: str, sha: str, until: Any = None
+) -> list[str]:
+    """The commits `sha` is with only merges of the base branch on top, nearest first: while a
+    commit has two parents and its second is on `base`, its first parent, up to `BASE_MERGES`
+    of them, stopping at `until` (the rule `MergeAdapter._reviewed` holds: a moved base is not
+    new work). Empty when `sha` is no merge of the base."""
+    below: list[str] = []
+    for _ in range(BASE_MERGES):
+        if sha == until:
+            break
+        parents = port.parents(token, repository, sha)
+        if len(parents) != 2 or not port.on_branch(token, repository, base, parents[1]):
+            break
+        sha = parents[0]
+        below.append(sha)
+    return below
 
 
 def permissions_for(wanted: Mapping[str, str], workflow_files: bool) -> dict[str, str]:
@@ -1608,7 +1628,8 @@ class CiAdapter(_Adapter):
                 if not readable(red["output"]):
                     stay = {**stay, UNREAD: unread.detail[UNREAD]}  # what a store would hold
                     return self._unread(call, stay, pull, {**seen, **named, **red})
-            return Observation("red", {**seen, **named, **red})
+            merged = self._merged_from(token, target, pull)
+            return Observation("red", {**seen, **named, **red, **merged})
         if state == "pending":
             # In progress: started and not ended. A queued run has not started executing.
             running = sorted(n for n in names if n in ran and ran[n].status == "in_progress")
@@ -1624,6 +1645,17 @@ class CiAdapter(_Adapter):
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, **named, "checks": names})
+
+    def _merged_from(self, token: Token, target: Target, pull: Pull) -> dict[str, Any]:
+        """A red head's `BASE_MERGED_FROM`: the heads it is with only merges of the base on top
+        (a branch update made it), for the progress guard to count it as them
+        (sy-unrelated-failure-base-merge-progress). Nothing when it is no such merge, or when
+        its commits cannot be read (the head is then judged as itself, as before)."""
+        try:
+            below = base_merges(self._port, token, target.repository, pull.base, pull.head)
+        except GitHubError:
+            return {}
+        return {BASE_MERGED_FROM: below} if below else {}
 
     def _on_base(
         self, call: Payload, token: Token, target: Target, names: list[str], output: Any
@@ -1948,17 +1980,11 @@ class MergeAdapter(_Adapter):
         """Whether the head is the reviewed commit, or the reviewed commit with only merges of
         the base branch on top: a moved base does not ask for another review (3.6). Only a stay
         of a table before level 9 (no `approved_head`, no outcomes) is looked at this way."""
-        sha = pull.head
-        for _ in range(BASE_MERGES):
-            if sha == reviewed or not isinstance(reviewed, str):
-                break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
-                return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
-                return False
-            sha = parents[0]
-        return bool(sha == reviewed)
+        if pull.head == reviewed or not isinstance(reviewed, str):
+            return bool(pull.head == reviewed)
+        return reviewed in base_merges(
+            self._port, token, repository, pull.base, pull.head, until=reviewed
+        )
 
     def _queue(self, token: Token, repository: str, pull: Pull) -> Queue | None:
         """The merge queue the pull request's base requires, or None: none required, or a port

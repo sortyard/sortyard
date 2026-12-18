@@ -375,3 +375,129 @@ def test_a_head_failure_naming_no_test_is_not_matched_to_the_base_by_the_check_n
         call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
         red = ci({**call, "cause": "outcome", "detail": stay})
         assert red is not None and red["outcome"] == "red"
+
+
+# sy-unrelated-failure-base-merge-progress: a fix round on the same work stops at a person even
+# when a base update gave it a new head. A table whose fixing-checks sends an unrelated-failure
+# answer back to the checks (the T6 table change), with that answer in its unchanged-by or not.
+FIX_CHECKS = (
+    'next = { fixed = "checking", no-change = "decision", checks-green = "reviewing", '
+    'stuck = "decision", unrelated-failure = "decision",'
+)
+
+
+def recheck_table(unchanged_by: list[str]) -> Any:
+    text = shipped_text()
+    assert FIX_CHECKS in text
+    words = ", ".join(f'"{w}"' for w in unchanged_by)
+    again = FIX_CHECKS.replace('unrelated-failure = "decision"', 'unrelated-failure = "checking"')
+    text = text.replace(FIX_CHECKS, f"progress = {{ unchanged-by = [{words}] }}\n{again}")
+    return load(text)
+
+
+T6 = recheck_table(["no-change", UNRELATED])
+WHY = {"answers": {"codes": "u", "reasons": {"0": "test fails the same way on main"}}}
+
+
+@dataclass
+class BaseMoves(OnGitHub):
+    """The CI adapter on the fake GitHub; each fix Job answers unrelated-failure (after
+    `commit`, a commit of its own pushed beside its answer, red on the test), and the base
+    moves on while it runs, so the next look at a red head brings its branch up to date."""
+
+    w: Any = None
+    commit: bool = False
+
+    def owner(self, call: Mapping[str, Any]) -> Any:
+        if call["state"] != "fixing-checks":
+            return super().owner(call)
+        self.calls.append(call)
+        head = call["detail"]["head"]
+        if self.commit and len(self.calls_for("fixing-checks")) == 1:
+            head = self.w.fake.push(self.w.repo, "sortyard/ITEM-1")
+            self.w.fake.check(self.w.repo, head, "test", "failure", output={"title": "T"}, log=LOG)
+        if len(self.calls_for("fixing-checks")) > 1:
+            return {"outcome": "stuck", "detail": {"head": head, "reason": "a second fix"}}
+        self.w.fake.push(self.w.repo, "main")  # the base moves on (green: no check on it)
+        return {"outcome": UNRELATED, "detail": {"head": head, **WHY}}
+
+
+def base_update_round(table: Any, h2: str, *, commit: bool = False) -> tuple[BaseMoves, str, Any]:
+    """Red on H, the fixer answers unrelated-failure, the CI adapter updates the branch to H2
+    (a merge of the base only) and H2's check comes in `h2` ("failure" or "success"): the
+    item's end, and the red or green reply the adapter gave for H2."""
+    with world() as w:
+        head = w.open().head
+        w.fake.check(w.repo, head, "test", "failure", output={"title": "T"}, log=LOG)
+        ci = CiAdapter(w.port, w.target_of, lambda: False, count=Looks().count)
+        fakes = BaseMoves(ci=ci, w=w, commit=commit)
+
+        async def scenario() -> tuple[str, Any]:
+            async with kernel(fakes, table) as k:
+                identifier = await k.start(table=table)
+                await k.idle_in(identifier, "checking")
+                await until(
+                    lambda: asyncio.sleep(0, w.repo.pull_of("sortyard/ITEM-1").updates),
+                    lambda n: n == 1,
+                    "the branch brought up to date from the base",
+                )
+                updated = w.repo.pull_of("sortyard/ITEM-1").head
+                assert w.repo.commits[updated][1] == w.repo.refs["refs/heads/main"]
+                w.fake.check(w.repo, updated, "test", h2, output={"title": "T"}, log=LOG)
+                reply = ci(dict(fakes.calls_for("checking")[-1]))
+                assert reply is not None and reply["detail"]["head"] == updated
+                await send_outcome(
+                    k.engine,
+                    identifier,
+                    state="checking",
+                    outcome=reply["outcome"],
+                    detail=reply["detail"],
+                )
+                await until(
+                    lambda: asyncio.sleep(0, fakes.states()),
+                    lambda s: s[-1:] in (["escalated"], ["merged"]),
+                    "escalated or merged",
+                )
+                return fakes.states()[-1], reply
+
+        end, reply = asyncio.run(scenario())
+        return fakes, end, reply
+
+
+def test_red_again_on_a_base_merge_of_an_unrelated_failure_head_is_no_progress() -> None:
+    """CASE 1: no second fix Job; a no-progress decision, which a person answers."""
+    fakes, end, reply = base_update_round(T6, "failure")
+    assert end == "escalated"
+    assert len(fakes.calls_for("fixing-checks")) == 1
+    (fix,) = fakes.calls_for("fixing-checks")
+    # The red reply names the head the update was made from.
+    assert reply["outcome"] == "red"
+    assert reply["detail"]["base_merged_from"] == [fix["detail"]["head"]]
+    stop = [e for e in fakes.events if e["state"] == "decision"][-1]
+    assert stop["cause"] == "no-progress"
+    assert fakes.states()[-2:] == ["decision", "escalated"]
+
+
+def test_green_on_the_base_merge_goes_on_with_no_decision() -> None:
+    """CASE 2."""
+    fakes, end, reply = base_update_round(T6, "success")
+    assert reply["outcome"] == "green" and end == "merged"
+    assert len(fakes.calls_for("fixing-checks")) == 1
+    assert not fakes.questions and "decision" not in fakes.states()
+
+
+def test_a_commit_the_fixer_pushed_beside_its_answer_is_new_work_and_fixed_again() -> None:
+    """CASE 3: the fixer's own commit is new work; red on the base merge of it goes to a fix."""
+    fakes, end, reply = base_update_round(T6, "failure", commit=True)
+    assert reply["outcome"] == "red" and reply["detail"]["base_merged_from"]
+    assert len(fakes.calls_for("fixing-checks")) == 2
+    assert all(e.get("cause") != "no-progress" for e in fakes.events)
+    assert end == "escalated"  # the second fix's stuck, a person's
+
+
+def test_a_table_without_unrelated_failure_in_unchanged_by_behaves_as_before() -> None:
+    """CASE 4: the base-merged head is fixed again, as before this change."""
+    fakes, _, reply = base_update_round(recheck_table(["no-change"]), "failure")
+    assert reply["outcome"] == "red"
+    assert len(fakes.calls_for("fixing-checks")) == 2
+    assert all(e.get("cause") != "no-progress" for e in fakes.events)
