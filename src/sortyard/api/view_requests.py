@@ -9,9 +9,10 @@ role reads the workspace's requests, newest first. A request is workspace-wide: 
 and reasons are free text that may quote any project's items, so a project-confined token neither
 files nor reads one (403 `project_scope`).
 
-Postgres stores no NUL in text or JSONB, so nothing written here holds one: a prompt with a NUL
-is 422, a draft with one is refused with that reason, and a reason that quotes one (an unbound
-key, say) is stored with the NUL written as `\\u0000`.
+Postgres stores no NUL in text or JSONB, and no text that is not UTF-8 (a lone surrogate, which
+JSON's `\\ud800` escape decodes to), so nothing written here holds either: a prompt with one is
+422, a draft with one is refused with that reason, and a reason that quotes one (an unbound key,
+say) is stored with it escaped (a NUL as `\\u0000`, a surrogate as `\\ud800`).
 
 `record_answer` takes a pending request's draft spec through the check `saveView` applies
 (`sortyard.api.views._refusals`): one that passes leaves the request `answered` with that spec;
@@ -81,16 +82,28 @@ def _view_exists(conn: Conn, workspace_id: str, view_id: str) -> bool:
     return row is not None
 
 
-def _has_nul(value: Any) -> bool:
+def _unstorable_text(text: str) -> bool:
+    if "\x00" in text:
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _has_unstorable(value: Any) -> bool:
+    """Whether `value` holds a string Postgres cannot store: a NUL or a lone surrogate."""
     if isinstance(value, str):
-        return "\x00" in value
+        return _unstorable_text(value)
     if isinstance(value, dict):
-        return any(_has_nul(k) or _has_nul(v) for k, v in value.items())
-    return isinstance(value, list) and any(_has_nul(v) for v in value)
+        return any(_has_unstorable(k) or _has_unstorable(v) for k, v in value.items())
+    return isinstance(value, list) and any(_has_unstorable(v) for v in value)
 
 
 def _storable(reason: str) -> str:
-    return reason.replace("\x00", "\\u0000")
+    escaped = reason.replace("\x00", "\\u0000")
+    return escaped.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 @handles("createViewRequest")
@@ -101,8 +114,12 @@ def create_view_request(req: Request) -> Reply:
     prompt, base = body["prompt"], body.get("base_view_id")
     if not isinstance(prompt, str) or not prompt.strip():
         raise unprocessable("prompt must be a non-empty string", "prompt")
-    if _has_nul(prompt):
-        raise unprocessable("prompt holds a NUL character, which cannot be stored", "prompt")
+    if _has_unstorable(prompt):
+        raise unprocessable(
+            "prompt holds unsupported text (a NUL character or a lone surrogate),"
+            " which cannot be stored",
+            "prompt",
+        )
     if base is not None:
         if not isinstance(base, str) or views.VIEW_ID.fullmatch(base) is None:
             raise unprocessable(f"{base!r} is not a view id", "base_view_id")
@@ -171,8 +188,11 @@ def record_answer(
                 f"view request {request_id!r} is already {row['state']}", "view_request_state"
             )
         reasons = [_storable(r) for r in _refusals(spec)]
-        if _has_nul(spec):
-            reasons.append("a string holds a NUL character, which cannot be stored")
+        if _has_unstorable(spec):
+            reasons.append(
+                "a string holds unsupported text (a NUL character or a lone surrogate),"
+                " which cannot be stored"
+            )
         state = "failed" if reasons else "answered"
         saved = cursor.execute(
             "UPDATE sortyard.console_view_request SET state = %s, answer_spec = %s,"
