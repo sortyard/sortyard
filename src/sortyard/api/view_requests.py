@@ -82,23 +82,32 @@ def _view_exists(conn: Conn, workspace_id: str, view_id: str) -> bool:
     return row is not None
 
 
-def _unstorable_text(text: str) -> bool:
-    if "\x00" in text:
-        return True
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return True
-    return False
+def _unstorable_char(text: str) -> str | None:
+    """The first character of `text` Postgres cannot store, named with its code point: a NUL,
+    or a lone surrogate (not UTF-8). None when every character is storable."""
+    for ch in text:
+        if ch == "\x00":
+            return "a NUL character (U+0000)"
+        if "\ud800" <= ch <= "\udfff":
+            return f"a lone surrogate (U+{ord(ch):04X})"
+    return None
 
 
-def _has_unstorable(value: Any) -> bool:
-    """Whether `value` holds a string Postgres cannot store: a NUL or a lone surrogate."""
+def _unstorable(value: Any) -> str | None:
+    """The first unstorable character anywhere in `value` (its strings, keys and values), named;
+    None when there is none. Every check of what is written here goes through it."""
     if isinstance(value, str):
-        return _unstorable_text(value)
+        return _unstorable_char(value)
+    items: list[Any] = []
     if isinstance(value, dict):
-        return any(_has_unstorable(k) or _has_unstorable(v) for k, v in value.items())
-    return isinstance(value, list) and any(_has_unstorable(v) for v in value)
+        items = [x for kv in value.items() for x in kv]
+    elif isinstance(value, list):
+        items = value
+    for item in items:
+        found = _unstorable(item)
+        if found is not None:
+            return found
+    return None
 
 
 def _storable(reason: str) -> str:
@@ -114,11 +123,10 @@ def create_view_request(req: Request) -> Reply:
     prompt, base = body["prompt"], body.get("base_view_id")
     if not isinstance(prompt, str) or not prompt.strip():
         raise unprocessable("prompt must be a non-empty string", "prompt")
-    if _has_unstorable(prompt):
+    found = _unstorable(prompt)
+    if found is not None:
         raise unprocessable(
-            "prompt holds unsupported text (a NUL character or a lone surrogate),"
-            " which cannot be stored",
-            "prompt",
+            f"prompt holds unsupported text, {found}, which cannot be stored", "prompt"
         )
     if base is not None:
         if not isinstance(base, str) or views.VIEW_ID.fullmatch(base) is None:
@@ -188,11 +196,9 @@ def record_answer(
                 f"view request {request_id!r} is already {row['state']}", "view_request_state"
             )
         reasons = [_storable(r) for r in _refusals(spec)]
-        if _has_unstorable(spec):
-            reasons.append(
-                "a string holds unsupported text (a NUL character or a lone surrogate),"
-                " which cannot be stored"
-            )
+        found = _unstorable(spec)
+        if found is not None:
+            reasons.append(f"a string holds unsupported text, {found}, which cannot be stored")
         state = "failed" if reasons else "answered"
         saved = cursor.execute(
             "UPDATE sortyard.console_view_request SET state = %s, answer_spec = %s,"
