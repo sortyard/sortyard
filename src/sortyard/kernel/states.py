@@ -654,18 +654,6 @@ def load(text: str) -> StateTable:
                 state.name,
                 "a table with a review and no decision needs a state the person owns",
             )
-        held_here = state.decision and any(
-            states.get(states[s].next.get(o, "")) is state for s in states for o in HELD_OUTCOMES
-        )
-        # A held review the table's own direct does not answer goes to a person by the
-        # decision's person route (an answer leading to a state the person owns).
-        if held_here and not any(
-            t in states and states[t].owner == PERSON_OWNER for t in state.next.values()
-        ):
-            raise _fail(
-                state.name,
-                "a decision a held review leads to needs an answer to a state the person owns",
-            )
         if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
             # The planner answers unknown-need for a need the lane file does not declare (one
             # a build found, too): only a person can say what the item does without it.

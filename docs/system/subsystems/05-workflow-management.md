@@ -262,8 +262,7 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   the workflow patch `PERSON_STOP_PATCH`, so a history recorded before it replays as it ran.
   checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
   fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
-  executor, a decision a held review leads to with no answer to a person's state, and a table
-  with a review, no decision and no person's state. Closing a grave finding takes an
+  executor, and a table with a review, no decision and no person's state. Closing a grave finding takes an
   admin ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); a person's answer carries open findings forward
   (`carry`, [item.py:813](../../../src/sortyard/kernel/item.py#L813)).
 - [R4. Collect before delete](../doctrine.md#r4-collect-before-delete): the workflow's record step
