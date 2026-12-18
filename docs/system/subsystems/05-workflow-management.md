@@ -134,15 +134,18 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   `output-unavailable`, `unrelated-failure`, `unanswered-after-fix`, `result-unreadable`, and
   causes `no-progress`, `output-unavailable`;
 - `always-person` causes `no-progress`, `output-unavailable`;
-- `auto-direct` outcome `unanswered-after-fix` (sy-fix-diff-hold-auto-direct): the first such
-  question on an item is answered `direct` by the table itself, without asking the decision
-  step, and the fix it leads to is handed the held review's findings whole (as a person's
-  `direct` with `carry_held`); a second one on the item goes to a person as below, and so does
-  a hold whose report was not read whole (findings left out to fit, the overflow slot, earlier
-  findings of unknown answer: R9). The table's direct goes to the fix Job the held review's
-  `findings` lead to, never the build. The loader takes the key only on a decision state whose
-  `direct` leads to `@fix`, for outcomes some state leads to it, each such state sending its
-  `findings` to a work state the executor owns;
+- no `auto-direct`: that key (sy-fix-diff-hold-auto-direct) is a rules level 10 key, set in no
+  shipped table (nor the spec-stage or design-stage tables made from it). A project's own level
+  10 table turns it on, adopted only once the deployment names level 10 in
+  `SORTYARD_ADOPT_LEVEL` (every kernel and worker that may run its items replays it). There the
+  first question on an item with a listed outcome (`unanswered-after-fix`) is answered `direct`
+  by the table itself, and the fix the held review's `findings` lead to (a state in fix mode,
+  never the build) is handed its findings whole, as a person's `direct` with `carry_held`. Only
+  on a report the lane proves whole (read back by its digest, or `dropped: 0` said by a worker
+  that counts: `whole` on the outcome), and only as the final answer: a cause under
+  `always-person` or `not-by-table`, a merge-gate hold, or a second such question on the item
+  goes to a person, as do findings left out, the overflow slot, or earlier findings of unknown
+  answer (R9). The checker refuses a review's `findings` that lead to no fix-mode state;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)
