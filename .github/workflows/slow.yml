@@ -105,3 +105,24 @@ jobs:
       - name: Tear down
         if: always()
         run: python replica/engine_server.py down
+
+  docs:
+    # The system docs' machine-readable index is up to date, and no page has drifted past the
+    # freshness window. Outside the merge gate on purpose (docs/system/where-we-are.sh and the
+    # pages are written by hand at a handover, not on every merge): a stale page becomes the next
+    # docs task, not a block on an unrelated change. docs/system/index.py needs git history for
+    # each page's checked-against commit, so the checkout is full (fetch-depth: 0).
+    name: docs index and freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: The docs index is regenerated and committed
+        run: python3 docs/system/index.py --check
+      - name: No system-doc page has aged past the freshness window
+        run: python3 scripts/ci/docs_freshness.py

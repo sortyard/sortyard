@@ -1,6 +1,6 @@
 # 13. Policy and identity
 
-**Checked against:** sortyard `c8cd61d4` (2026-12-10). **State:** partial.
+**Checked against:** sortyard `37b8da53` (main, 2026-12-18). **State:** partial.
 
 ## What it owns
 
@@ -14,13 +14,18 @@ decision policies that say who may answer which stop.
   `workspace_invite`, `principal_session`, `browser_sign_in`, `owner_claim`, `role_binding`,
   `api_token`, `policy` (and the prioritization and sequencing policies), `item_pin`.
 - **Served operations:** `getSession`, `renewSession`, `createRoleBinding`,
-  `issueServiceAccountToken`, policy reads, `createPolicy`, `proposePolicyVersion`. Members,
-  invites and acting identities have store functions in [`principals.py`](../../../src/sortyard/principals.py) but **no served
-  API**.
+  `issueServiceAccountToken`, `issueOperatorToken` (break-glass, admin only, value shown once),
+  `listMembers`, `changeMemberRole`, `removeMember` ([`api/members.py`](../../../src/sortyard/api/members.py)),
+  `listRoleBindings`, `listRoleBindingTokens`, `revokeToken` ([`api/tokens.py`](../../../src/sortyard/api/tokens.py)),
+  the event ledger reads `listEvents` and `streamEvents` ([`api/events.py`](../../../src/sortyard/api/events.py)),
+  policy reads, `createPolicy`, `proposePolicyVersion`. Invites and acting identities have store
+  functions in [`principals.py`](../../../src/sortyard/principals.py) but **no served API**; the
+  audit-log reads (`listAuditLog`, `getAuditLogEntry`, `getEvent`) are not served.
 - **Two role systems:**
   - API (§7) roles on tokens: `admin`, `operator`, `viewer`, `filer` (human) and `conductor`,
-    `build-worker`, `sensor`, `grooming-agent` (agent) ([`api/permissions.py`](../../../src/sortyard/api/permissions.py)). Create and
-    claim may never be held together (also a database constraint).
+    `build-worker`, `sensor`, `grooming-agent`, `notifier` (agent) ([`api/permissions.py`](../../../src/sortyard/api/permissions.py)).
+    `notifier` is the notification dispatcher's role. Create and claim may never be held together
+    (also a database constraint).
   - Workspace roles `owner`, `admin`, `member`, `viewer` with rights such as `member.invite`,
     `credential.shared.write`, `stage.start` ([`principals.py`](../../../src/sortyard/principals.py) `ROLE_RIGHTS`, checked by one
     function, `can()`). A session maps owner and admin to API `admin`, member to `operator`,
@@ -39,8 +44,9 @@ decision policies that say who may answer which stop.
   run, a sensor token to one project. A filer token renews itself without revoking the old one
   (SY-DEC-035).
 - **Operator tokens are break-glass** (#337): issued only `--on-behalf-of` a named human,
-  marked `break_glass`, attributed to that human. Older operator tokens are attributed to
-  `legacy_operator`.
+  marked `break_glass`, attributed to that human; over the CLI or over the API
+  (`issueOperatorToken`, admin only, the token value in the response only, shown once). Older
+  operator tokens are attributed to `legacy_operator`.
 - **Two-party attribution** ([`api/auth.py`](../../../src/sortyard/api/auth.py), [`api/store.py`](../../../src/sortyard/api/store.py)): every write names an actor and
   an on-behalf-of: the person (session), the person behind an acting identity, the named human
   (operator token), or the reserved `system` principal (service accounts). A worker's credential
@@ -52,8 +58,11 @@ decision policies that say who may answer which stop.
 
 ## Built versus vision
 
-Built: decision policies, roles, two-party audit, break-glass operator tokens, first-owner
-bootstrap (merged, not installed). Not built:
+Built: decision policies, roles, two-party audit, break-glass operator tokens (over the CLI and
+the API, value shown once), the member API (listMembers, changeMemberRole, removeMember; a change
+only by a person's own signed-in session), the role-binding reads and token revoke
+(listRoleBindings, listRoleBindingTokens, revokeToken), the event ledger reads (listEvents,
+streamEvents), first-owner bootstrap (merged, not installed). Not built:
 
 - **no machine principal:** automation acts as `system` or through operator tokens on behalf of
   a human (SORTYARD-307 `sy-automation-principal`; whether a separate machine principal is still
@@ -61,7 +70,8 @@ bootstrap (merged, not installed). Not built:
 - **standing start authorization and run-binding enforcement:** PR #339, built and deliberately
   not merged until SORTYARD-307 lands and a live R2 proof is seen (SORTYARD-318);
 - **session cutover** for people (human operator tokens are still accepted; SORTYARD-319);
-- members, invites and acting identities over the API;
+- invites and acting identities over the API (the store functions exist); reading the audit log
+  over the API;
 - doctrine as checkable policy rules (today it is text in briefs plus code).
 
 ## Doctrine

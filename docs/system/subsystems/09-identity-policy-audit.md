@@ -1,7 +1,7 @@
 # Identity, policy and audit
 
-**Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [13. Policy and identity](../components/13-policy-and-identity.md), [9. API control plane](../components/09-api-control-plane.md) (its audit)
-**State:** partial. Built: principals, sessions with a required second factor, two role systems, two-party audit, break-glass operator tokens, first-owner bootstrap. Designed only: an automation principal, standing start authorization, session cutover, invite and identity APIs, reading the audit log.
+**Checked against:** sortyard `37b8da53` (main, 2026-12-18). **Components:** [13. Policy and identity](../components/13-policy-and-identity.md), [9. API control plane](../components/09-api-control-plane.md) (its audit)
+**State:** partial. Built: principals, sessions with a required second factor, two role systems, two-party audit, break-glass operator tokens (over the CLI and the API, value shown once), member and role-binding APIs, reading the event ledger (`listEvents`, `streamEvents`), first-owner bootstrap. Designed only: an automation principal, standing start authorization, session cutover, invite and identity APIs, reading the audit log.
 
 Who is calling, what they may do, and on whose behalf; and the paper trail every write leaves.
 A request carries a bearer token or a session cookie. The API turns it into a caller with a
@@ -33,117 +33,119 @@ declaration.
 
 ### 1. Authentication: a token or a session becomes a caller
 
-[`auth.authenticate`](../../../src/sortyard/api/auth.py#L581) returns a
-[`Principal`](../../../src/sortyard/api/auth.py#L55) (`actor`, `role`, `workspace_id`,
+[`auth.authenticate`](../../../src/sortyard/api/auth.py#L740) returns a
+[`Principal`](../../../src/sortyard/api/auth.py#L60) (`actor`, `role`, `workspace_id`,
 `project_id`, `stage_run_id`, `break_glass`, `on_behalf_of`) or None.
 
 | Credential | Shape | Where | Promise |
 |---|---|---|---|
-| Session | `sys_` token, cookie `sortyard_session` (HttpOnly, Secure, SameSite=Strict) | [`principals.start_session`](../../../src/sortyard/principals.py#L1150), [`live_session`](../../../src/sortyard/principals.py#L1199) | at most 8 hours ([`SESSION_TTL`](../../../src/sortyard/principals.py#L107)) and never past the assertion; role read from the membership at each request; a removed member's session stops at once |
-| Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L187) (CLI), or an admin through issueOperatorToken (`issue_operator_token_by_api`; the value is in the response only, the issue audited without it) | break-glass: refused without `--on-behalf-of` (`on_behalf_of` over the API); default 12 h; role is the binding's current role; refused while the operator is disabled |
-| Filer token | as operator, role `filer` | [`renew_filer_token`](../../../src/sortyard/api/auth.py#L235) | renews itself through [renewSession](../../../spec/openapi.json#L377); the old token stays valid to its own expiry (SY-DEC-035) |
-| Service-account token | `sy_` token, role conductor, build-worker, sensor or grooming-agent | [`issue_service_account_token`](../../../src/sortyard/api/auth.py#L340) via [issueServiceAccountToken](../../../spec/openapi.json#L15627) | a build-worker token is confined to one stage run, a sensor token to one project; no account may hold both `task.create` and `task.claim` (422 `create_and_claim`, [`check_combination`](../../../src/sortyard/api/auth.py#L108); also a table constraint) |
+| Session | `sys_` token, cookie `sortyard_session` (HttpOnly, Secure, SameSite=Strict) | [`principals.start_session`](../../../src/sortyard/principals.py#L1176), [`live_session`](../../../src/sortyard/principals.py#L1316) | at most 8 hours ([`SESSION_TTL`](../../../src/sortyard/principals.py#L111)) and never past the assertion; role read from the membership at each request; a removed member's session stops at once |
+| Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L222) (CLI), or an admin through [issueOperatorToken](../../../spec/openapi.json#L15834) ([`issue_operator_token_by_api`](../../../src/sortyard/api/auth.py#L275); the value is in the response only, shown once, the issue audited without it) | break-glass: refused without `--on-behalf-of` (`on_behalf_of` over the API); default 12 h; role is the binding's current role; refused while the operator is disabled |
+| Filer token | as operator, role `filer` | [`renew_filer_token`](../../../src/sortyard/api/auth.py#L235) | renews itself through [renewSession](../../../spec/openapi.json#L388); the old token stays valid to its own expiry (SY-DEC-035) |
+| Service-account token | `sy_` token, role conductor, build-worker, sensor, grooming-agent or notifier | [`issue_service_account_token`](../../../src/sortyard/api/auth.py#L340) via [issueServiceAccountToken](../../../spec/openapi.json#L15673) | a build-worker token is confined to one stage run, a sensor token to one project; no account may hold both `task.create` and `task.claim` (422 `create_and_claim`, [`check_combination`](../../../src/sortyard/api/auth.py#L108); also a table constraint) |
 
-Tokens are stored only as SHA-256. [getSession](../../../spec/openapi.json#L219)
-([`get_session`](../../../src/sortyard/api/handlers.py#L2502)) answers what a credential is,
+Tokens are stored only as SHA-256. [getSession](../../../spec/openapi.json#L223)
+([`get_session`](../../../src/sortyard/api/handlers.py#L2693)) answers what a credential is,
 with the sign-in issuer and subject for a session (used to declare a first owner).
 
 ### 2. Browser sign-in with a required second factor
 
 Routes outside the spec: `GET /v1/auth`, `POST /v1/auth/start`, `GET /v1/auth/callback`,
-`POST /v1/auth/sign-out` ([`api/signin.py`](../../../src/sortyard/api/signin.py#L79)).
+`POST /v1/auth/sign-out` ([`api/signin.py`](../../../src/sortyard/api/signin.py#L96)).
 Authorization-code flow with PKCE; the begun sign-in is kept server side
 (`browser_sign_in`) and used once. Adapters are plugins: the entry point group
-`sortyard.auth_providers` ([pyproject.toml](../../../pyproject.toml#L71)) names
-[`oidc`](../../../src/sortyard/auth/oidc.py#L412) and the JWT-verifying
-[`token`](../../../src/sortyard/auth/token.py#L1240) adapter, behind the
-[`AuthProvider`](../../../src/sortyard/auth/ports.py#L127) port. Core's own checks
+`sortyard.auth_providers` ([pyproject.toml](../../../pyproject.toml#L75)) names
+[`oidc`](../../../src/sortyard/auth/oidc.py#L413) and the JWT-verifying
+[`token`](../../../src/sortyard/auth/token.py#L1268) adapter, behind the
+[`AuthProvider`](../../../src/sortyard/auth/ports.py#L151) port. Core's own checks
 ([`auth/session.py`](../../../src/sortyard/auth/session.py#L1)): an adapter that cannot assert a
-second factor stops the service ([`require_capable`](../../../src/sortyard/auth/session.py#L29));
+second factor stops the service ([`require_capable`](../../../src/sortyard/auth/session.py#L34));
 an assertion without one is refused unless the deployer's evidence rule waives it and the
-assertion carries the same reason ([`accept`](../../../src/sortyard/auth/session.py#L51); owner
+assertion carries the same reason ([`accept`](../../../src/sortyard/auth/session.py#L56); owner
 intent I114). The session row records which (constraint in
 [0019](../../../charts/sortyard/migrations/0019_session_second_factor.sql#L13)). Per-issuer
 evidence rules for Entra, Google and WorkOS are in
-[`auth/evidence.py`](../../../src/sortyard/auth/evidence.py#L131).
+[`auth/evidence.py`](../../../src/sortyard/auth/evidence.py#L284).
 
 ### 3. Authorization: two role systems and one rights function
 
-- **API roles** on the §7 matrix ([`permissions.py`](../../../src/sortyard/api/permissions.py#L19)):
-  human `admin`, `operator`, `viewer`, `filer`; agent `conductor`, `build-worker`, `sensor`,
-  `grooming-agent`. Each served operation lists its roles in
-  [`OPERATIONS`](../../../src/sortyard/api/permissions.py#L407); `tests/test_api_contract.py`
-  holds it to the spec's `x-sortyard-roles`.
+- **API roles** on the §7 matrix ([`permissions.py`](../../../src/sortyard/api/permissions.py#L20)):
+  human `admin`, `operator`, `viewer`, `filer` ([`HUMAN_ROLES`](../../../src/sortyard/api/permissions.py#L20));
+  agent `conductor`, `build-worker`, `sensor`, `grooming-agent`, `notifier`
+  ([`AGENT_ROLES`](../../../src/sortyard/api/permissions.py#L21); `notifier` is the notification
+  dispatcher's role, [07](07-notifications-and-connectors.md)). Each served operation lists its
+  roles in [`_OPERATIONS`](../../../src/sortyard/api/permissions.py#L62);
+  `tests/test_api_contract.py` holds it to the spec's `x-sortyard-roles`.
 - **Workspace roles** `owner`, `admin`, `member`, `viewer`, with rights
-  ([`ROLE_RIGHTS`](../../../src/sortyard/principals.py#L89)): `member.invite`,
+  ([`ROLE_RIGHTS`](../../../src/sortyard/principals.py#L93)): `member.invite`,
   `member.change_role`, `member.remove`, `credential.shared.write`,
   `credential.personal.write`, `stage.start`, `view`. One function decides
-  ([`can`](../../../src/sortyard/principals.py#L217)): membership, workspace, identity revoked,
+  ([`can`](../../../src/sortyard/principals.py#L221)): membership, workspace, identity revoked,
   the right, narrowing by the identity, project scope, then per-action rules
-  ([`_rule`](../../../src/sortyard/principals.py#L253): never invite above your role, an admin
+  ([`_rule`](../../../src/sortyard/principals.py#L257): never invite above your role, an admin
   changes only member and viewer, the last owner cannot be removed or demoted).
 - **The bridge:** a session acts on the matrix as
-  [`SESSION_ROLES`](../../../src/sortyard/api/auth.py#L472) maps it: owner and admin as `admin`,
+  [`SESSION_ROLES`](../../../src/sortyard/api/auth.py#L627) maps it: owner and admin as `admin`,
   member as `operator`, viewer as `viewer`.
 - **Acting identities:** a session may name one in `X-Sortyard-Acting-Identity`
-  ([`act_as`](../../../src/sortyard/api/auth.py#L539)). Its rights are always
-  `person_rights ∩ identity_rights` ([`effective_rights`](../../../src/sortyard/principals.py#L199));
+  ([`act_as`](../../../src/sortyard/api/auth.py#L695)). Its rights are always
+  `person_rights ∩ identity_rights` ([`effective_rights`](../../../src/sortyard/principals.py#L203));
   it acts with the highest API role whose rights it holds in full.
 - **Project scope:** a project-confined caller acts only in its project
-  ([`in_project_scope`](../../../src/sortyard/api/handlers.py#L206),
-  [`workspace_wide`](../../../src/sortyard/api/handlers.py#L215); 403 `project_scope`).
+  ([`in_project_scope`](../../../src/sortyard/api/handlers.py#L217),
+  [`workspace_wide`](../../../src/sortyard/api/handlers.py#L226); 403 `project_scope`).
 - **Where `can()` is called today:** shared credential writes
   ([api/credentials.py](../../../src/sortyard/api/credentials.py#L124)), the bound principal's
   `stage.start` when a run's credentials are resolved
-  ([`_may_start`](../../../src/sortyard/credential_precedence.py#L278)), and the principal store's
+  ([`_may_start`](../../../src/sortyard/credential_precedence.py#L279)), and the principal store's
   own writes. Everything else is the API role check.
 
 ### 4. Decision policy: who may give which answer
 
 Data, not code: [`kernel/decision_policy.toml`](../../../src/sortyard/kernel/decision_policy.toml)
-(32 rules), loaded by [`policy.load`](../../../src/sortyard/kernel/policy.py#L206) and pinned per
+(35 rules), loaded by [`policy.load`](../../../src/sortyard/kernel/policy.py#L288) and pinned per
 item. A rule matches on state, cause, outcome, action, request, role, finding kind and `via`.
-[`grants`](../../../src/sortyard/kernel/policy.py#L78) is asked before a person's answer is
+[`grants`](../../../src/sortyard/kernel/policy.py#L114) is asked before a person's answer is
 sent ([08](08-task-tracker.md#4-open-asks-and-person-answers)). The roles it knows are `operator`
-and `admin` ([`ROLES`](../../../src/sortyard/kernel/policy.py#L35)), the same two that may call
-[requestItemChange](../../../spec/openapi.json#L19248). A `waive` of a security or data-loss
+and `admin` ([`ROLES`](../../../src/sortyard/kernel/policy.py#L41)), the same two that may call
+[requestItemChange](../../../spec/openapi.json#L19797). A `waive` of a security or data-loss
 finding is granted to admin only, and the API enforces that floor whatever the pinned policy
 says.
 
 ### 5. §3.6 policy documents
 
-[createPolicy](../../../spec/openapi.json#L9245), [proposePolicyVersion](../../../spec/openapi.json#L9491)
-and the reads ([listPolicies](../../../spec/openapi.json#L9166) and the prioritization and
+[createPolicy](../../../spec/openapi.json#L9294), [proposePolicyVersion](../../../spec/openapi.json#L9540)
+and the reads ([listPolicies](../../../spec/openapi.json#L9215) and the prioritization and
 sequencing policy reads) store versioned, content-hashed documents
-([`create_policy`](../../../src/sortyard/api/handlers.py#L985),
-[`in_policy_scope`](../../../src/sortyard/api/handlers.py#L949)). A search of `src/sortyard`
+([`create_policy`](../../../src/sortyard/api/handlers.py#L1028),
+[`in_policy_scope`](../../../src/sortyard/api/handlers.py#L992)). A search of `src/sortyard`
 finds no code that reads the `policy` table outside these handlers: stored, not enforced.
 
 ### 6. Two-party audit
 
-Every audited write goes through [`store.record`](../../../src/sortyard/api/store.py#L454) (one
+Every audited write goes through [`store.record`](../../../src/sortyard/api/store.py#L460) (one
 `audit_log` entry and one ledger event with the same parties) or
-[`store.audit`](../../../src/sortyard/api/store.py#L415) (audit entry only; used by
+[`store.audit`](../../../src/sortyard/api/store.py#L421) (audit entry only; used by
 `requestItemChange`). `admitItem` and `admitBacklogEntry` record the item's `create` entry and an
-`admit` Event (from and to null) with the same parties; the exit report counts it as no hand. Both call [`parties`](../../../src/sortyard/api/store.py#L303), which
-raises [`EmptyParty`](../../../src/sortyard/api/store.py#L264) (500 `empty_party`) before
+`admit` Event (from and to null) with the same parties; the exit report counts it as no hand. Both call [`parties`](../../../src/sortyard/api/store.py#L309), which
+raises [`EmptyParty`](../../../src/sortyard/api/store.py#L270) (500 `empty_party`) before
 anything is written if either party is empty. The on-behalf-of comes from how the caller
-authenticated ([`auth.on_behalf_of`](../../../src/sortyard/api/auth.py#L519)), set for the whole
-request by [`store.caller`](../../../src/sortyard/api/store.py#L334):
+authenticated ([`auth.on_behalf_of`](../../../src/sortyard/api/auth.py#L675)), set for the whole
+request by [`store.caller`](../../../src/sortyard/api/store.py#L340):
 
 | Caller | actor | on_behalf_of | flag |
 |---|---|---|---|
 | Session | the person (`kind: operator`) | the person (`kind: principal`) | |
 | Session through an acting identity | the identity | the identity's person; `acting_identity_id` set | |
 | Operator token issued `--on-behalf-of` | the operator account | the named human (`kind: human`) | `break_glass: true` on entry and event |
-| Operator token with no `on_behalf_of` (issued before migration 0033, or by a release older than it) | the operator account | [`LEGACY_OPERATOR`](../../../src/sortyard/api/store.py#L261) | |
-| Service account | the agent | [`SYSTEM_PRINCIPAL`](../../../src/sortyard/api/store.py#L258) | |
-| Item workflow transition on a stage run | the run's actor | the run's bound principal, with `run_id` ([`ledger.audit_for`](../../../src/sortyard/kernel/ledger.py#L166)) | |
+| Operator token with no `on_behalf_of` (issued before migration 0033, or by a release older than it) | the operator account | [`LEGACY_OPERATOR`](../../../src/sortyard/api/store.py#L267) | |
+| Service account | the agent | [`SYSTEM_PRINCIPAL`](../../../src/sortyard/api/store.py#L263) | |
+| Item workflow transition on a stage run | the run's actor | the run's bound principal, with `run_id` ([`ledger.audit_for`](../../../src/sortyard/kernel/ledger.py#L181)) | |
 
 Four reads are audited as `action: read`, naming the resource and never its content
-([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L250)): `getItem`, `getItemLog`,
+([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L294)): `getItem`, `getItemLog`,
 `getView`, `listCredentials`. Each answered one writes, in the same transaction
-([`store.audit_read`](../../../src/sortyard/api/store.py#L509)), an AuditLog `read` entry and one
+([`store.audit_read`](../../../src/sortyard/api/store.py#L515)), an AuditLog `read` entry and one
 ledger Event on a read stream of its own: object `{kind: protected_read, id: <kind>:<id>}` (for
 example `item:<item id>`, `item_log:<item id>`, `view:<view id>`, `credentials:<workspace id>`),
 transition `read`, facts `{resource: {kind, id}}` (and `break_glass` when set), refs
@@ -164,11 +166,11 @@ up to 31 characters and a colon before any common id, so no resource id is cut o
   role bindings) in one transaction as actor `system/bootstrap`; a differing existing object is
   refused, never overwritten ([`bootstrap.apply`](../../../src/sortyard/api/bootstrap.py#L194)).
 - `--declare-owner WS --issuer … --email|--subject …` records a claim
-  ([`declare_owner`](../../../src/sortyard/principals.py#L730)) for a workspace with no owner. A
-  matching sign-in takes it by itself ([`claim_owner_on_sign_in`](../../../src/sortyard/principals.py#L967));
+  ([`declare_owner`](../../../src/sortyard/principals.py#L750)) for a workspace with no owner. A
+  matching sign-in takes it by itself ([`claim_owner_on_sign_in`](../../../src/sortyard/principals.py#L987));
   a one-time code is the optional alternative. At most 5 attempts.
-- [createRoleBinding](../../../spec/openapi.json#L15387)
-  ([`create_role_binding`](../../../src/sortyard/api/handlers.py#L1190)) is the only served
+- [createRoleBinding](../../../spec/openapi.json#L15433)
+  ([`create_role_binding`](../../../src/sortyard/api/handlers.py#L1233)) is the only served
   binding write; a project-scoped admin grants only in its project.
 
 ## Abstractions it depends on
@@ -227,12 +229,12 @@ sequenceDiagram
     R-->>C: answer, then after-commit work such as an item signal
 ```
 
-The order is in [`_authorized`](../../../src/sortyard/api/routing.py#L153): CSRF header
-([L112](../../../src/sortyard/api/routing.py#L112)), session-changed check
-([L176](../../../src/sortyard/api/routing.py#L176)), acting identity
-([L185](../../../src/sortyard/api/routing.py#L185)), role ([L191](../../../src/sortyard/api/routing.py#L191)),
-workspace ([L203](../../../src/sortyard/api/routing.py#L203)), caller context
-([L227](../../../src/sortyard/api/routing.py#L227)).
+The order is in [`_caller`](../../../src/sortyard/api/routing.py#L165): CSRF header
+(in `dispatch`, [L130](../../../src/sortyard/api/routing.py#L130)), session-changed check
+([L189](../../../src/sortyard/api/routing.py#L189)), acting identity
+([L193](../../../src/sortyard/api/routing.py#L193)), role ([L194](../../../src/sortyard/api/routing.py#L194)),
+workspace ([L203](../../../src/sortyard/api/routing.py#L203)); then `_authorized` sets the caller
+context ([L252](../../../src/sortyard/api/routing.py#L252)).
 
 ### Which on-behalf-of
 
@@ -247,7 +249,7 @@ flowchart TD
     B -->|agent| H[system principal]
 ```
 
-### Member lifecycle (store functions; no API)
+### Member lifecycle (store functions; change_role and remove_member also over the API)
 
 ```mermaid
 stateDiagram-v2
@@ -259,13 +261,15 @@ stateDiagram-v2
     owner --> [*]: not while last owner
 ```
 
-Functions: [`create_invite`](../../../src/sortyard/principals.py#L593),
-[`accept_invite`](../../../src/sortyard/principals.py#L644),
-[`change_role`](../../../src/sortyard/principals.py#L468),
-[`remove_member`](../../../src/sortyard/principals.py#L513),
-[`create_identity`](../../../src/sortyard/principals.py#L1039),
-[`revoke_identity`](../../../src/sortyard/principals.py#L1098). Each is one transaction and
-leaves an audit entry and event.
+Functions: [`create_invite`](../../../src/sortyard/principals.py#L613),
+[`accept_invite`](../../../src/sortyard/principals.py#L664),
+[`change_role`](../../../src/sortyard/principals.py#L472),
+[`remove_member`](../../../src/sortyard/principals.py#L517),
+[`create_identity`](../../../src/sortyard/principals.py#L1059),
+[`revoke_identity`](../../../src/sortyard/principals.py#L1118). Each is one transaction and
+leaves an audit entry and event. `change_role` and `remove_member` are served by
+[`api/members.py`](../../../src/sortyard/api/members.py#L67) through a person's own signed-in
+session only (`session_required`, [09 Built](#built-vs-designed)).
 
 ## Intended use
 
@@ -313,24 +317,32 @@ its bound principal (`run_id`).
 roles; acting identities (by header); two-party audit with `break_glass`; filer renewal;
 bootstrap; first owner (SORTYARD-317, In Progress: the code is on main, see
 [component 13](../components/13-policy-and-identity.md); **Not verified** whether it is
-installed). The member operations over the API (sy-api-members-v2): listMembers,
-changeMemberRole and removeMember (`src/sortyard/api/members.py`), under the principals store's
-rules; a change only by a person's own session (an operator or break-glass token is refused,
-`session_required`).
+installed). Issuing a break-glass operator token over the API (`issueOperatorToken`, admin only,
+value in the response only, shown once;
+[`issue_operator_token_by_api`](../../../src/sortyard/api/auth.py#L275)). The member operations
+over the API (sy-api-members-v2): listMembers, changeMemberRole and removeMember
+([`src/sortyard/api/members.py`](../../../src/sortyard/api/members.py#L62)), under the principals
+store's rules; a change only by a person's own session (an operator or break-glass token is
+refused, `session_required`, [`members.py`](../../../src/sortyard/api/members.py#L56)). The
+role-binding reads and token revoke (sy-api-role-bindings-v2): listRoleBindings,
+listRoleBindingTokens and revokeToken
+([`src/sortyard/api/tokens.py`](../../../src/sortyard/api/tokens.py)).
 
 **Not built or not served:**
 
-- **Reading the audit log and ledger:** [listAuditLog](../../../spec/openapi.json#L7781),
-  [getAuditLogEntry](../../../spec/openapi.json#L7869), [listEvents](../../../spec/openapi.json#L7127),
-  [getEvent](../../../spec/openapi.json#L7411), [streamEvents](../../../spec/openapi.json#L7274)
-  (design, not served).
-- **Invites and acting identities over the API:** [createInvite](../../../spec/openapi.json#L21813), [acceptInvite](../../../spec/openapi.json#L21896),
-  [listActingIdentities](../../../spec/openapi.json#L21973),
-  [createActingIdentity](../../../spec/openapi.json#L22034),
-  [revokeActingIdentity](../../../spec/openapi.json#L22145) (design, not served). The store
+- **Reading the audit log:** [listAuditLog](../../../spec/openapi.json#L7830),
+  [getAuditLogEntry](../../../spec/openapi.json#L7918), [getEvent](../../../spec/openapi.json#L7460)
+  (design, not served). The **event ledger** reads are served:
+  [listEvents](../../../spec/openapi.json#L7144) and [streamEvents](../../../spec/openapi.json#L7296)
+  ([`events.py`](../../../src/sortyard/api/events.py#L163), admin, operator, viewer, conductor and
+  notifier), followed by the workspace's members, the conductor and the notification dispatcher.
+- **Invites and acting identities over the API:** [createInvite](../../../spec/openapi.json#L22697), [acceptInvite](../../../spec/openapi.json#L22780),
+  [listActingIdentities](../../../spec/openapi.json#L22857),
+  [createActingIdentity](../../../spec/openapi.json#L22918),
+  [revokeActingIdentity](../../../spec/openapi.json#L23029) (design, not served). The store
   functions exist.
-- **Role binding read, update, delete:** [getRoleBinding](../../../spec/openapi.json#L15465), [updateRoleBinding](../../../spec/openapi.json#L15516),
-  [deleteRoleBinding](../../../spec/openapi.json#L15576) (design, not served). `listRoleBindings`,
+- **Role binding read, update, delete:** [getRoleBinding](../../../spec/openapi.json#L15511), [updateRoleBinding](../../../spec/openapi.json#L15562),
+  [deleteRoleBinding](../../../spec/openapi.json#L15622) (design, not served). `listRoleBindings`,
   `listRoleBindingTokens` (a binding's live tokens: id, kind, issued, expires, break-glass, on
   whose behalf; never the token or its hash) and `revokeToken` (an admin's; audited, refused on
   the token's next request) are served by [`sortyard.api.tokens`](../../../src/sortyard/api/tokens.py).
@@ -342,13 +354,13 @@ rules; a change only by a person's own session (an operator or break-glass token
 - **SORTYARD-318** `sy-standing-start-authorization` (In Progress): PR #339, not on main (a
   search of `src/sortyard` finds no standing-authorization code).
 - **SORTYARD-319** `sy-session-cutover` (Backlog): human operator tokens are still accepted, and
-  sessions still map onto the §7 roles ([`SESSION_ROLES`](../../../src/sortyard/api/auth.py#L472)).
+  sessions still map onto the §7 roles ([`SESSION_ROLES`](../../../src/sortyard/api/auth.py#L627)).
 - **SORTYARD-312** `sy-usage-identity` (Backlog): usage attributed to principal and acting
   identity. **SORTYARD-290** `sy-operator-drain` (Backlog): an audited drain.
 - **Gaps in audit coverage:** reads other than the four are not audited; starting and revoking a
   browser session leave no audit entry (no `store.record` call in
-  [`start_session`](../../../src/sortyard/principals.py#L1150),
-  [`revoke_session`](../../../src/sortyard/principals.py#L1225) or `api/signin.py`); starting and
+  [`start_session`](../../../src/sortyard/principals.py#L1176),
+  [`revoke_session`](../../../src/sortyard/principals.py#L1362) or `api/signin.py`); starting and
   cancelling a subscription sign-in are not audited ([component 9](../components/09-api-control-plane.md)).
   `requestItemChange` writes an audit entry without a matching API ledger event
   (the item workflow writes its own events). **Not verified:** that every other served write

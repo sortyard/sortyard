@@ -1,7 +1,7 @@
 # 11. User interface
 
-**Checked against:** sortyard `c8cd61d4` (2026-12-10). **State:** partial; the concierge is not
-built.
+**Checked against:** sortyard `37b8da53` (main, 2026-12-18). **State:** partial; the concierge is
+not built, and views cannot yet be edited from the console.
 
 ## What it owns
 
@@ -27,12 +27,26 @@ only through the API: the console has no back door to the database.
   | runs | `/runs/{project_id}` | `listRuns` |
   | delivery | `/delivery/{project_id}` | `getItemThroughput`, `listRuns` |
   | throughput | `/throughput/{project_id}` | `getItemThroughput` |
+  | item | `/items/{item_id}` | `getItem`, `listItemRuns`, `getItemFindings`, `listEvalRuns` |
+  | evals | `/evals` | `listEvalRuns` |
+  | decisions | `/decisions` | `listDecisions` |
+  | project-decisions | `/projects/{project_id}/decisions` | `listDecisions` |
+  | item-decisions | `/items/{item_id}/decisions` | `listDecisions` |
 
-- **View API:** `listViews`, `getView`. A stored view with a built-in's id replaces it. There is
-  no write operation for views; the tables `console_view` and `console_view_version` exist but
-  nothing writes them.
+  The `item` detail view and the `item-decisions` DecisionLog view are reachable for the item open
+  now: the shell fills `{item_id}` from the current item, so they get a navigation entry when an
+  item is open. A `#/items/<id>` link opens the `item` view when its route takes it.
+
+- **View API:** `listViews`, `getView`, and `saveView` (admin or operator, writes `console_view`
+  and a `console_view_version` after the server checks the spec). A stored view with a built-in's
+  id replaces it. A separate view-request API (`createViewRequest`, `listViewRequests`,
+  `getViewRequest`) files a request for a view in words; the kernel's view agent answers it against
+  the `saveView` check, and a person turns an answer into a view with `saveView`. The console does
+  not call `saveView` or the request writes yet, so views are still read-only in the UI.
 - **Settings pages** (hand-built, never generated): Providers, Subscriptions (sign-in), API
-  keys (write-only, admin), Workflows (read, check, adopt definitions)
+  keys (write-only, admin), Workflows (read, check, adopt definitions), Notifications (bind a
+  channel address and choose channels per event kind), Access (members with their roles, role
+  bindings and their tokens, issue a break-glass operator or service-account token shown once)
   ([`console/src/settings`](../../../console/src/settings)).
 
 ## How it works today
@@ -51,7 +65,8 @@ only through the API: the console has no back door to the database.
 
 ## Built versus vision
 
-Built: the console with built-in views, settings and sign-in. Not built:
+Built: the console with built-in views, six settings pages (including Notifications and Access)
+and sign-in; `saveView` and the view-request API server-side. Not built:
 
 - **the concierge** (no code at all; SY-DEC-036 places it outside the runtime as an ordinary API
   client with a role). Designs: routine stops by rule
@@ -62,10 +77,13 @@ Built: the console with built-in views, settings and sign-in. Not built:
   what a person must answer in one shape. A workflow question (an escalation) is answered with
   `requestItemChange`; a `blocker-withdrawn` entry has no question or answer verbs and is
   cleared by relinking (`amendItem`) or admitting a replacement;
-- **user-defined views** (fork a built-in, build a dashboard; SORTYARD-338);
-- usage and budget views (SORTYARD-313) and notification settings (SORTYARD-329);
+- **editing views in the console** (fork a built-in, build a dashboard; SORTYARD-338). The server
+  side is built (`saveView`, the view-request API); the console does not call it yet;
+- usage and budget views (SORTYARD-313);
 - the vision notes the console's design waits on requirements (owner intent I115).
-- **Not verified:** how navigation fills a view's `{project_id}`.
+- The shell fills a view's `{project_id}` from the project picker and `{item_id}` from the item
+  open now ([`Shell.tsx`](../../../console/src/shell/Shell.tsx#L194)); a view whose route needs any
+  other parameter gets no navigation entry.
 
 ## Doctrine
 
@@ -76,4 +94,5 @@ the UI.
 
 - SY-DEC-023, SY-DEC-028, SY-DEC-030, SY-DEC-033, SY-DEC-036, SY-DEC-042 (destructive actions
   only in the console).
-- Board: SORTYARD-338, SORTYARD-339, SORTYARD-340, SORTYARD-302, SORTYARD-313, SORTYARD-329.
+- Board: SORTYARD-338, SORTYARD-339, SORTYARD-340, SORTYARD-302, SORTYARD-313. SORTYARD-329
+  (notification settings) is built, see [07](../subsystems/07-notifications-and-connectors.md).
