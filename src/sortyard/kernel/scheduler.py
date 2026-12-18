@@ -184,6 +184,16 @@ class Scheduler:
     ) -> None:
         self._connect, self._lanes, self._merged = connect, lanes, merged_states(table)
 
+    def sweep(self) -> None:
+        """Give back every grant of this service's lanes whose window has ended (`slot = {
+        release-after }`, sy-escalated-slot-grace), whether or not anything asks for a slot:
+        the kernel runs it once an observer pass. Each lane under its lock, as a grant is
+        made; the queued items it frees are dispatched when they next ask."""
+        for name in sorted(self._lanes):
+            with self._connect() as conn:
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{name}",))
+                release_due(conn, name)
+
     def __call__(self, call: Payload) -> Payload | None:
         """`dispatched` when the item holds a slot or is given one now; else nothing."""
         tenant, item = str(call["tenant"]), str(call["item"])
