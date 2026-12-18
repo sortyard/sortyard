@@ -2990,6 +2990,8 @@ def case_3_rebuilt_after_an_approval(routes: bool) -> Fakes:
     assert first_review["detail"]["recorded"] is None
     assert rebuilt["detail"]["head"] == FIXED_B
     assert rebuilt["detail"]["recorded"] is None, rebuilt["detail"]  # full, not a verify round
+    whole = rebuilt["detail"].get(policy.FULL_REVIEW)
+    assert whole is True, rebuilt["detail"]  # reviewed whole: no baseline of A's approval
     text = review_brief(rebuilt["detail"])
     assert "A verify round" not in text and "Review the change on" in text
     assert "CI found it green" not in text
@@ -3119,13 +3121,19 @@ def test_case_1_through_the_lane_runtime_ci_starts_only_after_the_review_approve
 
 
 @requires_postgres
-def test_case_3_through_the_lane_runtime_a_rebuilt_head_gets_an_ordinary_review(
+def test_case_3_through_the_lane_runtime_a_rebuilt_head_is_reviewed_whole(
     tmp_path: pathlib.Path,
 ) -> None:
+    rebuilt_head_through_the_lane_runtime(tmp_path)
+
+
+def rebuilt_head_through_the_lane_runtime(tmp_path: pathlib.Path) -> None:
     """CASE 3, end to end: A is approved, CI is red on A, the fix reports a missing dependency;
-    the item plans again and builds B. B's reviewer is handed an ordinary review of the diff
-    since A: not a verify round, not the fix-only rule (which would drop its new findings), and
-    no CI result; GitHub merges B, after CI ran on it."""
+    the item plans again and builds B. B's reviewer is handed a review of the whole change
+    against the base, not only its diff since A: not a verify round, not the fix-only rule
+    (which would drop its new findings), and no CI result; B's review approves it, CI is green
+    on B, and GitHub merges B. The merge gate's routes are as the caller set them
+    (tests/test_merge_gate_rollback.py runs this with them off and on)."""
     from sortyard.kernel.preflight import close_gap
     from sortyard.kernel.store import PgGapRegistry
     from tests.api_harness import WS
@@ -3176,11 +3184,18 @@ def test_case_3_through_the_lane_runtime_a_rebuilt_head_gets_an_ordinary_review(
             assert built_a, first_review
             text = rebuilt.brief["text"]
             assert "recorded" not in rebuilt.brief  # not a verify round
+            # Reviewed whole: the change against the base, not only its diff since A.
+            assert "since" not in rebuilt.brief and f"git diff {red[0]}" not in text, text
             assert "A verify round" not in text and "CI found it green" not in text
             assert "rule fix-diff-review" not in text  # new findings still block
             assert "Review the change on" in text
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            reviews = [r for r in runs if r["from_state"] == "reviewing"]
             head = merged_once(w)
+            # B's review approved B, CI was green on B, and GitHub merged B.
+            assert reviews[-1]["state"] == "checking-after-fix", reviews  # approved
+            assert reviews[-1]["detail"]["head"] == head, (reviews, head)
             assert len(red) == 1 and red[0] != head  # CI was red on A; B merged
-            assert head in w.repo.runs  # CI ran on the head GitHub merged
+            assert [c["conclusion"] for c in w.repo.runs[head]] == ["success"]
 
     asyncio.run(scenario())

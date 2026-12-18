@@ -386,10 +386,11 @@ MERGE_GATE = "merge_gate"
 MERGE_GATE_ENV = "SORTYARD_MERGE_GATE_ROUTES"
 # Marks a workflow whose built outcomes reset its review record (sy-review-before-ci): a head
 # built again after a review (a missing-dependency wait through planning, a rebuild) is reviewed
-# as a full review, or for its diff since the last verdict, never as a verify round of the
-# earlier review's findings. On a table whose build goes to its review first (building.built =
-# reviewing) that review would otherwise be a verify round, told of a CI run that never ran. An
-# item started before the mark replays as it ran.
+# whole (FULL_REVIEW: the change against the base, no baseline of an earlier verdict), never for
+# its diff since that verdict nor as a verify round of the earlier review's findings. On a table
+# whose build goes to its review first (building.built = reviewing) that review would otherwise
+# be a verify round, told of a CI run that never ran. An item started before the mark replays as
+# it ran.
 BUILT_RESETS = "built_resets_review"
 
 
@@ -954,6 +955,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     verdict_of: dict[str, str] = {}
     last_verdict: str | None = None
     built_resets = arg.get(BUILT_RESETS) is True
+    # A head built (with BUILT_RESETS) is reviewed whole until a review gives its verdict: the
+    # review after the build is a full one of the change against the base (FULL_REVIEW), with
+    # no baseline (`since`) of an earlier verdict, whichever stays (its checks, a `moved`) lead
+    # to it (sy-review-before-ci, "a rebuilt head is reviewed whole").
+    whole_review = False
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -1023,6 +1029,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             inputs.enter(resuming=resumed)
             if isinstance(detail.get("findings"), list):
                 handed = list(detail["findings"])
+        if _reviews(rules, state) and whole_review:
+            detail = {**detail, policies.FULL_REVIEW: True}
         if _reviews(rules, state) and detail.get(policies.FULL_REVIEW) is True:
             # A granted recheck of a review held as unanswered-after-fix, on a new head (R9):
             # the whole change against the base and the spec, a full verdict. No verify round
@@ -1475,9 +1483,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # verify round of the earlier findings; its findings are the record from here.
                 recorded = None
             if outcome[0] == "built" and built_resets:
-                # A build (a first one, or one after planning again) is reviewed whole, or for
-                # its diff since the last verdict, never as a verify round (BUILT_RESETS).
+                # A build (a first one, or one after planning again) is reviewed whole, never
+                # for its diff since an earlier verdict nor as a verify round (BUILT_RESETS).
                 recorded = None
+                # Only where the build goes to its review first: on a table that checks first
+                # the review after a rebuild keeps its baseline (rule fix-diff-review).
+                whole_review = _review_named(table, rules, state)
+            elif _reviews(rules, state) and outcome[0] in VERDICTS:
+                whole_review = False  # the whole review gave its verdict: reviews go on as before
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
                 # cause is output-unavailable, which the table puts to a person whatever a
