@@ -843,3 +843,30 @@ def test_an_ended_window_is_given_back_with_no_request_and_never_renewed(
     time.sleep(1.2)
     enter(connect, "F", "escalated", releases=True, release_after=3600.0)
     assert granted(connect) == []  # ended: given back, not renewed
+
+
+@requires_postgres
+def test_a_window_that_ends_while_the_scheduler_waits_for_the_lane_frees_the_slot(
+    connect: Connect,
+) -> None:
+    """X asks for a slot while E holds one under a one-second window and another grant is
+    being made on the lane: the ask waits for the lane's lock, and the window ends meanwhile.
+    Once it has the lock, the scheduler reads the window against the clock, not against when
+    its transaction began: E's grant is given back and X dispatched, with no second ask."""
+    _slotted(connect, "E")
+    _slotted(connect, "H")
+    queued(connect, "X")
+    enter(connect, "E", "escalated", releases=True, release_after=1.0)
+    ended = _window(connect, "E")
+    assert ended is not None and ended[0] is not None
+    scheduler = Scheduler(connect, LANES)
+    with connect() as holder:  # a grant on the lane in flight: it holds the lane's lock
+        holder.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{TWO.name}",))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            asked = pool.submit(ask, scheduler, "X")
+            time.sleep(0.3)
+            assert not asked.done()  # X's ask began, and waits for the lane
+            time.sleep(1.2)  # E's window ends while it waits
+            holder.commit()
+            assert asked.result(timeout=10)
+    assert granted(connect) == ["H", "X"]

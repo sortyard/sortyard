@@ -81,7 +81,7 @@ def _ready(pinned: bool, drains: bool = False) -> str:
         "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
         "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
-        "                     AND (g.release_at IS NULL OR g.release_at > now()))"
+        "                     AND (g.release_at IS NULL OR g.release_at > clock_timestamp()))"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
         "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
         "                   LEFT JOIN sortyard.item_spec AS bs"
@@ -99,12 +99,15 @@ _HELD = (
     "SELECT count(*) FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
     "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
     " WHERE g.lane = %(lane)s AND i.state_kind IS DISTINCT FROM 'terminal'"
-    "   AND (g.release_at IS NULL OR g.release_at > now())"
+    "   AND (g.release_at IS NULL OR g.release_at > clock_timestamp())"
 )
 
 # The lane's grants kept through a short wait whose window has ended (sy-escalated-slot-grace):
-# given back exactly as a release state gives its grant back on entry.
-_DUE = "DELETE FROM sortyard.item_slot WHERE lane = %s AND release_at <= now()"
+# given back exactly as a release state gives its grant back on entry. Every window here is read
+# with the clock, as the record step reads it (`sortyard.lane.runtime.slot`), never with now():
+# that is when the transaction began, before it waited for the lane's lock, so a window that
+# ended during the wait would still count as held and the next queued item not be dispatched.
+_DUE = "DELETE FROM sortyard.item_slot WHERE lane = %s AND release_at <= clock_timestamp()"
 
 
 def free_slots(conn: Conn, lane: Lane) -> int:

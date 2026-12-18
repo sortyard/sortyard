@@ -1344,7 +1344,7 @@ _PREVIEW_QUEUE = (
     "   AND (i.state_kind = 'queue' OR i.state IS NULL AND i.created_at > now() - %s)"
     "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
     "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
-    "                     AND (g.release_at IS NULL OR g.release_at > now()))"
+    "                     AND (g.release_at IS NULL OR g.release_at > clock_timestamp()))"
     " ORDER BY i.position"
 )
 
@@ -1355,7 +1355,7 @@ _PREVIEW_SLOTS = (
     "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
     " WHERE g.workspace_id = %s AND i.project_id = %s AND (%s::text IS NULL OR g.lane = %s)"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
-    "   AND (g.release_at IS NULL OR g.release_at > now())"  # a window ended: free
+    "   AND (g.release_at IS NULL OR g.release_at > clock_timestamp())"  # a window ended: free
     " ORDER BY g.granted_at, i.position"
 )
 
