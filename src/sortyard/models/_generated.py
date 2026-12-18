@@ -522,6 +522,13 @@ class Decision(Model):
     answered_by: Actor | None = None
     answer_channel: Literal["ui", "integration_comment", "api"] | None = None
     resolved_at: str | None = None
+    #: Served by listDecisions only, never stored or accepted on a write: the admitted item this
+    #: decision is about, present only when task_id names an item of the decision's project in its
+    #: workspace.
+    item_id: str | None = None
+    #: Served by listDecisions only, never stored or accepted on a write: what the decision is
+    #: about, for a reader. The item's id; with no item, the task or chain it names, or `No item`.
+    about: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

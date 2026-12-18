@@ -43,7 +43,7 @@
                   "kind": "text"
                 },
                 {
-                  "key": "task_id",
+                  "key": "about",
                   "header": "Item",
                   "kind": "link"
                 },
@@ -72,7 +72,7 @@
               "linkFields": [
                 {
                   "name": "item_id",
-                  "field": "task_id"
+                  "field": "item_id"
                 }
               ],
               "empty": "No decisions in this project"

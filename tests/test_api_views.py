@@ -3049,31 +3049,40 @@ def test_evals_case_3_the_view_keeps_the_rules_and_has_a_navigation_entry(
 
 # --- the built-in decisions views (sy-console-view-decisions, owner intent I96) ---------------
 #
-# /decisions lists the workspace's decisions from listDecisions, newest first: the question, the
-# item it is about (a link to /items/<item>), its state, the answer, who decided and when.
+# /decisions lists the workspace's decisions from listDecisions, newest first by the time they
+# were decided (open ones first): the question, the item it is about (a link to /items/<item>
+# only where an admitted item is), its state, the answer, who decided and when.
 # /projects/<project>/decisions and /items/<item>/decisions narrow it to one project or item.
+#
+# The API on Postgres answers the seeded decisions below; each answer must be exactly the one in
+# console/src/views/decisions-view.fixture.json, which the console itself (its App) is shown in
+# the "built-in decisions views" block of console/src/views/runtime.test.tsx. So what the user
+# sees there is what the real API serves.
 
 DECISION_VIEWS = {
     "decisions": "/decisions",
     "project-decisions": "/projects/{project_id}/decisions",
     "item-decisions": "/items/{item_id}/decisions",
 }
+DECISIONS_FIXTURE = ROOT / "console" / "src" / "views" / "decisions-view.fixture.json"
+DECISIONS_BLOCK = "the built-in decisions views"
 DECIDER = {"kind": "operator", "id": "op-operator"}
 
 
-def _decision(did: str, project_id: str, task_id: str, **answered: Any) -> dict[str, Any]:
+def _decision(did: str, project_id: str, task_id: str | None, **more: Any) -> dict[str, Any]:
     doc: dict[str, Any] = {
         "id": did,
         "workspace_id": WS,
         "project_id": project_id,
-        "task_id": task_id,
         "question": f"Which way for {did}?",
         "options": ["left", "right"],
         "default": "left",
         "decide_by": "2026-12-20T00:00:00Z",
         "state": "open",
     }
-    return {**doc, **answered}
+    if task_id is not None:
+        doc["task_id"] = task_id
+    return {**doc, **more}
 
 
 def _answered(resolution: str, at: str) -> dict[str, Any]:
@@ -3086,11 +3095,22 @@ def _answered(resolution: str, at: str) -> dict[str, Any]:
     }
 
 
-# Recorded oldest first; the view shows them newest first.
+# (recorded_at, decision). dec-old was asked first but decided last; dec-legacy names a task that
+# is no admitted item; dec-none names no task at all.
 DECISIONS = [
     (
+        "2026-12-08T09:00:00Z",
+        _decision("dec-none", "proj-b", None, **_answered("left", "2026-12-09T09:00:00Z")),
+    ),
+    (
+        "2026-12-09T09:00:00Z",
+        _decision(
+            "dec-legacy", "proj-a", "task-legacy", **_answered("right", "2026-12-11T09:00:00Z")
+        ),
+    ),
+    (
         "2026-12-10T09:00:00Z",
-        _decision("dec-old", "proj-a", "item-x", **_answered("left", "2026-12-10T10:00:00Z")),
+        _decision("dec-old", "proj-a", "item-x", **_answered("left", "2026-12-15T10:00:00Z")),
     ),
     (
         "2026-12-12T09:00:00Z",
@@ -3109,6 +3129,15 @@ DECISIONS = [
     ),
     ("2026-12-16T09:00:00Z", _decision("dec-open", "proj-a", "item-x")),
 ]
+ITEMS = [("item-x", "proj-a"), ("item-z", "proj-a"), ("item-y", "proj-b")]
+# The fixture answer each view's read at each route is held to.
+DECISION_READS = {
+    "listDecisions": ("decisions", {}),
+    "listDecisions:project:proj-a": ("project-decisions", {"project_id": "proj-a"}),
+    "listDecisions:item:item-x": ("item-decisions", {"item_id": "item-x"}),
+    "listDecisions:item:task-legacy": ("item-decisions", {"item_id": "task-legacy"}),
+    "listDecisions:project:proj-c": ("project-decisions", {"project_id": "proj-c"}),
+}
 
 
 @pytest.fixture(scope="module")
@@ -3121,11 +3150,20 @@ def decisions_api() -> Iterator[Api]:
                     "INSERT INTO sortyard.decision (doc, recorded_at) VALUES (%s, %s)",
                     [Jsonb(doc), at],
                 )
+            for item, proj in ITEMS:
+                conn.execute(
+                    "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                    " VALUES (%s, %s, %s, 't', 'medium')",
+                    [WS, item, proj],
+                )
+            conn.execute(
+                "INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(project_doc("proj-c"))]
+            )
         yield handle
 
 
-def _decision_rows(api: Api, view_id: str, route: dict[str, str]) -> list[dict[str, Any]]:
-    """The rows the view's table shows at `route`, read as a viewer through its bindings."""
+def _decisions_read(api: Api, view_id: str, route: dict[str, str]) -> dict[str, Any]:
+    """listDecisions' answer to a viewer, read through the view's own binding at `route`."""
     got = api.ws("GET", f"/views/{view_id}", "viewer")
     assert got.status == 200, got.body
     [(path, request)] = _bound_reads(got.body, route)
@@ -3135,96 +3173,122 @@ def _decision_rows(api: Api, view_id: str, route: dict[str, str]) -> list[dict[s
     from tests.fake_kernel_api import Contract
 
     contract = Contract()
-    assert (
-        contract.response_errors(
-            contract.operation("listDecisions"), 200, "application/json", reply.body
-        )
-        == []
+    errors = contract.response_errors(
+        contract.operation("listDecisions"), 200, "application/json", reply.body
     )
-    table = next(c for c in every_component(got.body["spec"]) if c["component"] == "Table")
-    assert table["rows"] == {"@path": "/decisions/items"}
-    out = []
-    for item in reply.body["items"]:
-        row = {}
-        for col in table["columns"]:
-            value: Any = item
-            for part in col["key"].split("/"):
-                value = value.get(part) if isinstance(value, dict) else None
-            row[col["header"]] = value
-        link = table["route"]
-        for lf in table["linkFields"]:
-            link = link.replace(
-                "{" + lf["name"] + "}", urllib.parse.quote(item[lf["field"]], safe="")
-            )
-        row["link"] = link
-        out.append(row)
-    return out
+    assert errors == [], errors
+    body: dict[str, Any] = reply.body
+    return body
+
+
+def _the_api_serves_the_fixture(api: Api, *keys: str) -> dict[str, Any]:
+    fixture: dict[str, Any] = json.loads(DECISIONS_FIXTURE.read_text())
+    for key in keys:
+        view_id, route = DECISION_READS[key]
+        assert _decisions_read(api, view_id, route) == fixture[key], key
+    return fixture
+
+
+@functools.cache
+def _console_decisions_report(report_dir: str) -> dict[str, str]:
+    """The console itself (its App) shown the fixture's answers: the decisions block of
+    runtime.test.tsx run by Vitest, each test's title and status."""
+    import os
+    import subprocess
+
+    console = ROOT / "console"
+    if not (console / "node_modules").is_dir():
+        why = "the console is not installed: run `npm ci` in console/"
+        if os.environ.get("SORTYARD_REQUIRE_CONSOLE") == "1":
+            pytest.fail(f"{why}; SORTYARD_REQUIRE_CONSOLE=1 requires it")
+        pytest.skip(why)
+    report = pathlib.Path(report_dir) / "decisions-vitest.json"
+    argv = ["npx", "vitest", "run", EVALS_VITEST, "-t", DECISIONS_BLOCK]
+    argv += ["--reporter=json", f"--outputFile.json={report}"]
+    done = subprocess.run(argv, cwd=console, capture_output=True, text=True, timeout=600)
+    assert report.is_file(), done.stdout + done.stderr
+    results = json.loads(report.read_text())
+    tests = [
+        t for suite in results.get("testResults", []) for t in suite.get("assertionResults", [])
+    ]
+    failed = [
+        f"{t['title']}: {' '.join(t.get('failureMessages', []))[:2000]}"
+        for t in tests
+        if t.get("status") == "failed"
+    ]
+    loading = [s.get("message") for s in results.get("testResults", []) if s.get("message")]
+    assert not failed and not loading, (failed, loading)
+    return {
+        t["title"]: t["status"]
+        for t in tests
+        if t.get("ancestorTitles", [None])[0] == DECISIONS_BLOCK
+    }
+
+
+def _the_console_shows_decisions(tmp_path_factory: pytest.TempPathFactory, *titles: str) -> None:
+    shown = _console_decisions_report(str(tmp_path_factory.getbasetemp()))
+    for title in titles:
+        assert shown.get(title) == "passed", (title, shown)
 
 
 @requires_postgres
 def test_decisions_case_1_newest_first_with_subject_answer_decider_time_and_item_link(
-    decisions_api: Api,
+    decisions_api: Api, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """CASE 1: /decisions lists the workspace's decisions from listDecisions newest first, each
-    row its question, answer, decider and time, linking to its item."""
-    rows = _decision_rows(decisions_api, "decisions", {})
-    assert [r["Decision"] for r in rows] == [
-        "Which way for dec-open?",
-        "Which way for dec-new?",
-        "Which way for dec-mid?",
-        "Which way for dec-old?",
+    """CASE 1: the API answers /decisions' read with the workspace's decisions newest first by
+    decision time (open first), each naming the admitted item it is about or saying it has none;
+    the console at /console/decisions, shown that answer, lists question, item, state, answer,
+    decider and time, links each row with an item to /items/<item>, and following it opens it."""
+    fixture = _the_api_serves_the_fixture(decisions_api, "listDecisions")
+    items = fixture["listDecisions"]["items"]
+    assert [d["id"] for d in items] == [
+        "dec-open",
+        "dec-old",
+        "dec-new",
+        "dec-mid",
+        "dec-legacy",
+        "dec-none",
     ]
-    new = rows[1]
-    assert new == {
-        "Decision": "Which way for dec-new?",
-        "Item": "item-z",
-        "State": "answered",
-        "Answer": "right",
-        "Decided by": "op-operator",
-        "Decided": "2026-12-14T11:30:00Z",
-        "link": "/items/item-z",
-    }
-    assert (rows[2]["State"], rows[2]["Answer"], rows[2]["Decided by"]) == (
-        "defaulted",
-        "left",
-        None,
+    assert [d.get("item_id") for d in items] == ["item-x", "item-x", "item-z", "item-y", None, None]
+    assert [d["about"] for d in items][-2:] == ["Task task-legacy (no item)", "No item"]
+    _the_console_shows_decisions(
+        tmp_path_factory,
+        "CASE 1: /decisions shows the decisions newest first, each with an item linking to it",
+        "CASE 1: following a row's item link opens that item",
     )
-    assert (rows[0]["State"], rows[0]["Answer"], rows[0]["link"]) == ("open", None, "/items/item-x")
 
 
 @requires_postgres
 def test_decisions_case_2_narrowed_to_a_project_or_an_item_and_none_is_the_empty_state(
-    decisions_api: Api,
+    decisions_api: Api, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """CASE 2: at /projects/<p>/decisions and /items/<i>/decisions only that project's or item's
-    decisions show, newest first; one with none shows the table's empty note."""
-    by_project = _decision_rows(decisions_api, "project-decisions", {"project_id": "proj-a"})
-    assert [r["Decision"] for r in by_project] == [
-        "Which way for dec-open?",
-        "Which way for dec-new?",
-        "Which way for dec-old?",
+    decisions show; the navigation narrows to the picked project or the open item; a project or
+    item with none shows the plain empty state."""
+    fixture = _the_api_serves_the_fixture(
+        decisions_api,
+        "listDecisions:project:proj-a",
+        "listDecisions:item:item-x",
+        "listDecisions:item:task-legacy",
+        "listDecisions:project:proj-c",
+    )
+    assert [d["id"] for d in fixture["listDecisions:project:proj-a"]["items"]] == [
+        "dec-open",
+        "dec-old",
+        "dec-new",
+        "dec-legacy",
     ]
-    by_item = _decision_rows(decisions_api, "item-decisions", {"item_id": "item-x"})
-    assert [(r["Decision"], r["link"]) for r in by_item] == [
-        ("Which way for dec-open?", "/items/item-x"),
-        ("Which way for dec-old?", "/items/item-x"),
+    assert [d["id"] for d in fixture["listDecisions:item:item-x"]["items"]] == [
+        "dec-open",
+        "dec-old",
     ]
-    assert _decision_rows(decisions_api, "item-decisions", {"item_id": "item-none"}) == []
-    with decisions_api.db() as conn:
-        conn.execute(
-            "INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(project_doc("proj-c"))]
-        )
-    assert _decision_rows(decisions_api, "project-decisions", {"project_id": "proj-c"}) == []
-    empties = {}
-    for vid in DECISION_VIEWS:
-        spec_ = views.builtin_views()[vid]["spec"]
-        table = next(c for c in every_component(spec_) if c["component"] == "Table")
-        empties[vid] = table["empty"]
-    assert empties == {
-        "decisions": "No decisions in this workspace",
-        "project-decisions": "No decisions in this project",
-        "item-decisions": "No decisions about this item",
-    }
+    assert fixture["listDecisions:project:proj-c"]["items"] == []
+    _the_console_shows_decisions(
+        tmp_path_factory,
+        "CASE 2: picking a project narrows the navigation's entry to that project's decisions",
+        "CASE 2: on an item's page the navigation opens that item's decisions",
+        "CASE 2: a project with no decisions shows the empty state, not an error",
+    )
 
 
 @requires_postgres

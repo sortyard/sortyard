@@ -1,0 +1,294 @@
+{
+  "listDecisions": {
+    "items": [
+      {
+        "id": "dec-open",
+        "state": "open",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-x",
+        "question": "Which way for dec-open?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "workspace_id": "ws-a",
+        "item_id": "item-x",
+        "about": "item-x"
+      },
+      {
+        "id": "dec-old",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-x",
+        "question": "Which way for dec-old?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "left",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-15T10:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "item_id": "item-x",
+        "about": "item-x"
+      },
+      {
+        "id": "dec-new",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-z",
+        "question": "Which way for dec-new?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "right",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-14T11:30:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "item_id": "item-z",
+        "about": "item-z"
+      },
+      {
+        "id": "dec-mid",
+        "state": "defaulted",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-y",
+        "question": "Which way for dec-mid?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-b",
+        "resolution": "left",
+        "resolved_at": "2026-12-13T00:00:00Z",
+        "workspace_id": "ws-a",
+        "item_id": "item-y",
+        "about": "item-y"
+      },
+      {
+        "id": "dec-legacy",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "task-legacy",
+        "question": "Which way for dec-legacy?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "right",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-11T09:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "about": "Task task-legacy (no item)"
+      },
+      {
+        "id": "dec-none",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "question": "Which way for dec-none?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-b",
+        "resolution": "left",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-09T09:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "about": "No item"
+      }
+    ],
+    "next_cursor": null
+  },
+  "listDecisions:project:proj-a": {
+    "items": [
+      {
+        "id": "dec-open",
+        "state": "open",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-x",
+        "question": "Which way for dec-open?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "workspace_id": "ws-a",
+        "item_id": "item-x",
+        "about": "item-x"
+      },
+      {
+        "id": "dec-old",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-x",
+        "question": "Which way for dec-old?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "left",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-15T10:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "item_id": "item-x",
+        "about": "item-x"
+      },
+      {
+        "id": "dec-new",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-z",
+        "question": "Which way for dec-new?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "right",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-14T11:30:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "item_id": "item-z",
+        "about": "item-z"
+      },
+      {
+        "id": "dec-legacy",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "task-legacy",
+        "question": "Which way for dec-legacy?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "right",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-11T09:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "about": "Task task-legacy (no item)"
+      }
+    ],
+    "next_cursor": null
+  },
+  "listDecisions:item:item-x": {
+    "items": [
+      {
+        "id": "dec-open",
+        "state": "open",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-x",
+        "question": "Which way for dec-open?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "workspace_id": "ws-a",
+        "item_id": "item-x",
+        "about": "item-x"
+      },
+      {
+        "id": "dec-old",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "item-x",
+        "question": "Which way for dec-old?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "left",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-15T10:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "item_id": "item-x",
+        "about": "item-x"
+      }
+    ],
+    "next_cursor": null
+  },
+  "listDecisions:item:task-legacy": {
+    "items": [
+      {
+        "id": "dec-legacy",
+        "state": "answered",
+        "default": "left",
+        "options": [
+          "left",
+          "right"
+        ],
+        "task_id": "task-legacy",
+        "question": "Which way for dec-legacy?",
+        "decide_by": "2026-12-20T00:00:00Z",
+        "project_id": "proj-a",
+        "resolution": "right",
+        "answered_by": {
+          "id": "op-operator",
+          "kind": "operator"
+        },
+        "resolved_at": "2026-12-11T09:00:00Z",
+        "workspace_id": "ws-a",
+        "answer_channel": "ui",
+        "about": "Task task-legacy (no item)"
+      }
+    ],
+    "next_cursor": null
+  },
+  "listDecisions:project:proj-c": {
+    "items": [],
+    "next_cursor": null
+  }
+}
