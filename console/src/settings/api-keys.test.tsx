@@ -345,7 +345,6 @@ let bindings: Binding[];
 let tokens: Record<string, Tok[]>;
 let issued: string[];
 let calls: string[];
-let refuse: Record<string, { status: number; reason: string; detail: string }>;
 // While set, list answers are held here (each with the snapshot taken when it was asked), so a
 // test can answer them out of order.
 let gate: { members: (() => void)[]; tokens: (() => void)[] } | null;
@@ -385,7 +384,6 @@ function seedAccess() {
   tokens = { "rb-admin": [tok("tok-1", HELD_VALUE, "Alice")], "rb-agent": [] };
   issued = [];
   calls = [];
-  refuse = {};
   gate = null;
 }
 
@@ -415,27 +413,56 @@ function serviceAccountRefusal(b: Binding, body: { agent_role: string; project_i
   return { project };
 }
 
-function accessApi(role: string, session: "signed-in" | "break-glass" = "signed-in") {
+/** auth.SESSION_ROLES: the §7 role a signed-in member's workspace role serves under. */
+const SESSION_ROLES: Record<string, string> = { owner: "admin", admin: "admin", member: "operator", viewer: "viewer" };
+const RANK: Record<string, number> = { viewer: 0, member: 1, admin: 2, owner: 3 };
+const ADMIN_MANAGED = ["member", "viewer"];
+
+/** principals.can and _rule for changeMemberRole and removeMember, as Decision.require answers
+ * them: 409 for last_owner, 403 otherwise; null when allowed. */
+function memberRefusal(actor: (typeof members)[number] | undefined, target: (typeof members)[number], to?: string) {
+  if (!actor) return problem(403, "the principal is not a member of this workspace", "not_a_member");
+  if (!["owner", "admin"].includes(actor.role)) return problem(403, `role ${JSON.stringify(actor.role)} may not change members`, "role");
+  if (actor.project_scope !== null) return problem(403, `the principal writes only within project ${JSON.stringify(actor.project_scope)}`, "out_of_scope");
+  const lastOwner = target.role === "owner" && members.filter((x) => x.role === "owner").every((x) => x.principal_id === target.principal_id);
+  if (to !== undefined) {
+    if (!(to in RANK)) return problem(422, "no such role", "invalid");
+    if (actor.role !== "owner" && !(ADMIN_MANAGED.includes(target.role) && ADMIN_MANAGED.includes(to)))
+      return problem(403, `a ${actor.role} changes roles only between member and viewer, not '${target.role}' to '${to}'`, "above_changer");
+    if (lastOwner && to !== "owner") return problem(409, "the workspace's last owner cannot be demoted", "last_owner");
+  } else {
+    if (actor.role !== "owner" && !ADMIN_MANAGED.includes(target.role)) return problem(403, `a ${actor.role} may not remove a '${target.role}'`, "above_changer");
+    if (lastOwner) return problem(409, "the workspace's last owner cannot be removed", "last_owner");
+  }
+  return null;
+}
+
+/** The fake API for a caller: a signed-in session is the member ME, its role and project scope
+ * read from `members` at each request (auth.authenticate_session), never given apart from it;
+ * a break-glass session is the admin binding rb-admin's token. */
+function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
   // A signed-in person holds the cookie and no token; a break-glass session holds the token.
   if (session === "signed-in") sessionStorage.removeItem("sortyard.token");
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
     const bearer = headers.Authorization;
     if (bearer ? bearer !== "Bearer sy_secret" : session !== "signed-in") return new Response("{}", { status: 401 });
+    const me = members.find((x) => x.principal_id === ME);
+    if (!bearer && !me) return new Response("{}", { status: 401 });
+    const role = bearer ? bindings.find((b) => b.id === "rb-admin")!.role : SESSION_ROLES[me!.role];
+    const own = bearer ? null : me!.project_scope;
     const method = init?.method ?? "GET";
     if (url === "/v1/session")
       return Response.json({
         workspace_id: "ws-1",
         role,
-        project_id: null,
+        project_id: own,
         expires_at: "x",
         actor: { kind: "operator", id: bearer ? "rb-admin" : ME },
       });
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
     if (method !== "GET") calls.push(`${method} ${url}${init?.body ? ` ${init.body}` : ""}`);
-    const r = refuse[`${method} ${url}`];
-    if (r) return problem(r.status, r.detail, r.reason);
     const person = ["admin", "operator", "viewer"].includes(role);
     const forbidden = (reason = "role") => problem(403, "not permitted", reason);
     const later = (bucket: "members" | "tokens", body: unknown) =>
@@ -448,32 +475,45 @@ function accessApi(role: string, session: "signed-in" | "break-glass" = "signed-
       if (bearer || headers["X-Sortyard-Console"] !== ME) return problem(403, "only a person's signed-in session changes or removes a member", "session_required");
       const i = members.findIndex((x) => x.principal_id === m![1]);
       if (i < 0) return problem(404, "no such member", "not_found");
+      const to = method === "DELETE" ? undefined : JSON.parse(String(init?.body)).role;
+      const no = memberRefusal(me, members[i], to);
+      if (no) return no;
       if (method === "DELETE") {
         members.splice(i, 1);
         return new Response(null, { status: 204 });
       }
-      members[i] = { ...members[i], role: JSON.parse(String(init?.body)).role };
+      members[i] = { ...members[i], role: to };
       return Response.json(members[i]);
     }
+    // tokens._visible: a project-scoped caller knows of its project's bindings (an admin also of
+    // the workspace-wide ones holding a live token of its project); any other is as absent.
+    const visible = (b: Binding) =>
+      own === null ||
+      (b.scope.kind === "project"
+        ? b.scope.ref === own
+        : role === "admin" && (tokens[b.id] ?? []).some((t) => !t.revoked && t.project_id === own));
     m = url.match(/^\/v1\/workspaces\/ws-1\/role-bindings(?:\?cursor=(\d+))?$/);
     if (m && method === "GET") {
       if (!person) return forbidden();
       // One binding a page, so a long list takes many pages.
       const at = Number(m[1] ?? 0);
-      return Response.json({ items: bindings.slice(at, at + 1), next_cursor: at + 1 < bindings.length ? String(at + 1) : null });
+      const shown = bindings.filter(visible);
+      return Response.json({ items: shown.slice(at, at + 1), next_cursor: at + 1 < shown.length ? String(at + 1) : null });
     }
     m = url.match(/^\/v1\/workspaces\/ws-1\/role-bindings\/([\w-]+)\/(tokens|operator-tokens)(?:\/([\w-]+))?$/);
     if (m) {
       const [, rb, path, tid] = m;
       const b = bindings.find((x) => x.id === rb);
-      if (!b) return problem(404, "no such role binding", "not_found");
+      if (!b || !visible(b)) return problem(404, "no role binding in this workspace", "not_found");
       const live = (tokens[rb] ??= []);
+      // On a workspace-wide binding a project-scoped caller reaches its project's tokens only.
+      const reach = (t: Tok) => own === null || b.scope.kind === "project" || t.project_id === own;
       if (method === "GET" && path === "tokens" && !tid)
-        return person ? later("tokens", { items: live.filter((t) => !t.revoked).map(listed) }) : forbidden();
+        return person ? later("tokens", { items: live.filter((t) => !t.revoked && reach(t)).map(listed) }) : forbidden();
       if (role !== "admin") return forbidden();
       if (method === "DELETE" && tid) {
         const t = live.find((x) => x.id === tid);
-        if (!t) return problem(404, "no such token", "not_found");
+        if (!t || !reach(t)) return problem(404, "no such token", "not_found");
         if (t.revoked) return problem(409, "already revoked", "already_revoked");
         t.revoked = true;
         return Response.json({ ...listed(t), revoked_at: "2026-12-17T12:00:00Z" });
@@ -535,7 +575,7 @@ const noValueOnPage = (except?: string) => {
 
 test("CASE 1: an admin sees members with roles and bindings with their tokens, and no token value", async () => {
   seedAccess();
-  accessApi("admin");
+  accessApi();
   const card = await openAccess();
   const members = screen.getByRole("region", { name: "Members" });
   expect(within(within(members).getByRole("listitem", { name: "pr-alice" })).getByText("owner", { selector: BADGE })).toBeTruthy();
@@ -553,7 +593,7 @@ test("CASE 1: every page of role bindings is listed, with its tokens", async () 
   seedAccess();
   for (let i = 0; i < 60; i++) bindings.push(binding(`rb-x${i}`, "operator", `op-x${i}`, "operator"));
   tokens["rb-x59"] = [tok("tok-last", HELD_VALUE, "Zed")];
-  accessApi("admin");
+  accessApi();
   await openAccess();
   const last = await screen.findByRole("region", { name: /op-x59 · operator/ });
   expect(await within(last).findByRole("listitem", { name: "Token tok-last" })).toBeTruthy();
@@ -563,7 +603,7 @@ test("CASE 1: every page of role bindings is listed, with its tokens", async () 
 
 test("CASE 2: role change, removal and revoke each ask first; cancel calls nothing; a refusal shows its reason", async () => {
   seedAccess();
-  accessApi("admin");
+  accessApi();
   const card = await openAccess();
   const bob = () => screen.getByRole("listitem", { name: "pr-bob" });
 
@@ -590,16 +630,18 @@ test("CASE 2: role change, removal and revoke each ask first; cancel calls nothi
   await waitFor(() => expect(screen.queryByRole("listitem", { name: "pr-bob" })).toBeNull());
   expect(calls).toEqual([`DELETE ${WS}/members/pr-bob`]);
 
-  // A refusal is shown with its reason, and changes nothing.
+  // A refusal is shown with its reason, and changes nothing: ME is an admin (not an owner), so
+  // the API refuses its removal of an owner as principals.can does, 403 above_changer.
   calls = [];
-  refuse[`DELETE ${WS}/members/pr-alice`] = { status: 409, reason: "last_owner", detail: "the last owner cannot be removed" };
   const alice = screen.getByRole("listitem", { name: "pr-alice" });
   fireEvent.click(within(alice).getByRole("button", { name: "Remove pr-alice" }));
   fireEvent.click(within(alice).getByRole("button", { name: "Yes, remove pr-alice" }));
   const refused = await screen.findByRole("alert");
-  expect(refused.textContent).toContain("the last owner cannot be removed");
-  expect(refused.textContent).toContain("last_owner");
+  expect(refused.textContent).toContain("a admin may not remove a 'owner'");
+  expect(refused.textContent).toContain("above_changer");
+  expect(calls).toEqual([`DELETE ${WS}/members/pr-alice`]);
   expect(screen.getByRole("listitem", { name: "pr-alice" })).toBeTruthy();
+  expect(members.map((x) => x.principal_id)).toContain("pr-alice");
 
   // Revoke: cancel, then confirm; the token leaves the list.
   calls = [];
@@ -618,7 +660,7 @@ test("CASE 2: role change, removal and revoke each ask first; cancel calls nothi
 test("CASE 2: refreshes answered out of order never put back a revoked token or a removed member", async () => {
   seedAccess();
   tokens["rb-admin"].push(tok("tok-9", HELD_VALUE, "Bea"));
-  accessApi("admin");
+  accessApi();
   const card = await openAccess();
   await within(card).findByRole("listitem", { name: "Token tok-9" });
   gate = { members: [], tokens: [] };
@@ -652,7 +694,7 @@ test("CASE 2: refreshes answered out of order never put back a revoked token or 
 
 test("CASE 2: a break-glass admin token is not offered member changes, which need a signed-in session", async () => {
   seedAccess();
-  accessApi("admin", "break-glass");
+  accessApi("break-glass");
   const card = await openAccess();
   const members = screen.getByRole("region", { name: "Members" });
   expect(within(members).queryAllByRole("button")).toEqual([]);
@@ -666,7 +708,7 @@ test("CASE 3: an issued token's value is shown once with a copy control, and gon
   seedAccess();
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  accessApi("admin");
+  accessApi();
   const card = await openAccess();
   fireEvent.click(within(card).getByRole("button", { name: "Issue token for op-admin" }));
   fireEvent.change(within(card).getByLabelText("On behalf of"), { target: { value: "Dana" } });
@@ -723,17 +765,20 @@ for (const role of ["operator", "viewer"])
   test(`CASE 4: a${role === "operator" ? "n" : ""} ${role} session sees the lists, tokens included, with no action controls`, async () => {
     seedAccess();
     tokens["rb-agent"] = [{ ...tok("tok-sa", HELD_VALUE, ""), kind: "service-account", role: "sensor", break_glass: false, on_behalf_of: null, project_id: "proj-a" }];
-    accessApi(role);
+    // The session's role is ME's membership's: a member serves as operator, a viewer as viewer.
+    const mine = members.find((x) => x.principal_id === ME)!;
+    mine.role = role === "operator" ? "member" : "viewer";
+    accessApi();
     const card = await openAccess();
-    const members = screen.getByRole("region", { name: "Members" });
-    expect(within(members).getAllByRole("listitem").map((li) => li.getAttribute("aria-label"))).toEqual([
+    const memberList = screen.getByRole("region", { name: "Members" });
+    expect(within(memberList).getAllByRole("listitem").map((li) => li.getAttribute("aria-label"))).toEqual([
       "pr-alice",
       "pr-bob",
       "pr-carol",
       ME,
     ]);
-    expect(within(members).queryAllByRole("button")).toEqual([]);
-    expect(within(members).queryAllByRole("combobox")).toEqual([]);
+    expect(within(memberList).queryAllByRole("button")).toEqual([]);
+    expect(within(memberList).queryAllByRole("combobox")).toEqual([]);
     // The bindings' live tokens are listed, read only.
     expect(within(within(card).getByRole("listitem", { name: "Token tok-1" })).getByText(/for Alice/)).toBeTruthy();
     const agent = screen.getByRole("region", { name: /sa-conductor/ });
