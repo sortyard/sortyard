@@ -29,7 +29,10 @@ Built on the port:
   `isMergeQueueEnabled`), the green approved head is enqueued (`enqueuePullRequest`, its head
   matched) instead, and the stay waits until GitHub reports the pull request merged; an ejection
   answers `moved` (back to the checks) naming the merge group's failed check, and a second
-  ejection of the same head `no-progress`, for a person (sy-merge-queue-v2).
+  ejection of the same head, or a removal that is no ejection (by hand), `no-progress`, for a
+  person; asked at the merging limit, a head still in the queue is `running` (sy-merge-queue-v2).
+  The enqueue alone uses a token that may write the queue (QUEUE_WRITES); no branch update is
+  asked on the queue path.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that one repository, and for a repository declared with
   workflow-files asks for, and checks it was given, the workflows permission.

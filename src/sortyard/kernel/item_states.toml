@@ -87,9 +87,12 @@
 #                       fix again, then merging.
 #                       Where the base requires a merge queue (sy-merge-queue-v2) the approved
 #                       green head is enqueued, not merged, and the item stays merging until
-#                       GitHub reports it merged. An ejection (a failed merge_group check, a
-#                       conflict in the queue) is moved, back to CI, naming the failed check; a
-#                       second ejection of the same head is no-progress: a person decides.
+#                       GitHub reports it merged: at the limit the merge adapter is asked once,
+#                       and a head the queue still holds extends the stay by one limit. An
+#                       ejection (a failed merge_group check, a conflict in the queue) is moved,
+#                       back to CI, naming the failed check; a second ejection of the same head,
+#                       or any other removal from the queue (by hand), is no-progress: a person
+#                       decides. A table whose merging takes no no-progress waits for its limit.
 #
 # Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
 # so an operator who asks for them after the review gets checks and a review again; the table's

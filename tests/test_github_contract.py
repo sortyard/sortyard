@@ -655,10 +655,10 @@ def test_without_a_queue_the_merge_step_is_unchanged() -> None:
 
 
 def _queue_flow(
-    play: Callable[[Any, FakeGitHub, FakePull, Callable[[], Any]], Any],
+    play: Callable[[Any, FakeGitHub, FakePull, Callable[[], Any], Callable[[], Any]], Any],
 ) -> Any:
-    """Run `play(kernel, fake, pull, observe)` with an item waiting in its first merging stay
-    on an approved, green head of a pull request whose base requires a merge queue."""
+    """Run `play(kernel, fake, pull, observe, settled)` with an item waiting in its first
+    merging stay on an approved, green head of a pull request whose base requires a queue."""
     import asyncio
 
     from sortyard.engine import Registry
@@ -729,7 +729,11 @@ def _queue_flow(
                             )
                         return reply
 
-                    return await play(k, fake, pull, observe), identifier
+                    async def settled() -> None:
+                        """Until the item waits in a merging stay its owner has answered."""
+                        await k.idle_in(identifier, "merging")
+
+                    return await play(k, fake, pull, observe, settled), identifier
                 finally:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
@@ -751,7 +755,7 @@ def test_an_approved_green_item_is_enqueued_stays_merging_and_is_merged_when_git
     merged when the queue merges it."""
     from datetime import timedelta
 
-    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any) -> Any:
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any, settled: Any) -> Any:
         repo = fake.repos[REPO]
         assert pull.queued is not None and not pull.merged
         mutations = [c for c in fake.graphql if c[0] == "mutation"]
@@ -789,7 +793,7 @@ def test_an_ejected_item_returns_to_checks_naming_the_check_and_a_second_ejectio
     its checks with that check named. Green again and enqueued again on the same head, a
     conflict ejects it a second time: no progress, a decision for a person, never a fix."""
 
-    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any) -> Any:
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any, settled: Any) -> Any:
         repo = fake.repos[REPO]
         group = pull.queued
         assert group is not None
@@ -802,12 +806,14 @@ def test_an_ejected_item_returns_to_checks_naming_the_check_and_a_second_ejectio
             f"ejected from the merge queue at head {pull.head}: checks failed: test"
         )
         # Back through its checks (green again), to merging, enqueued again.
-        while len(k.fakes.calls_for("merging")) < 2 or pull.queued is None:
+        while len(k.fakes.calls_for("merging")) < 2:
             await asyncio_sleep()
+        await settled()
+        assert pull.queued is not None
         fake.eject(repo, pull, "MERGE_CONFLICT")
         second = await observe()
         assert second["outcome"] == NO_PROGRESS and second["detail"]["ejections"] == 2
-        while "decision" not in _item_states(k.fakes):
+        while _item_states(k.fakes)[-1:] != ["escalated"]:
             await asyncio_sleep()
         return first
 
