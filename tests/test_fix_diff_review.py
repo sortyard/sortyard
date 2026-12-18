@@ -26,7 +26,9 @@ from sortyard.kernel.states import (
     AUTO_DIRECT_LEVEL,
     State,
     StateTable,
+    StateTableError,
     design_stage_text,
+    errors,
     load,
     shipped,
     shipped_text,
@@ -2551,3 +2553,62 @@ def test_an_unreadable_result_on_a_table_before_its_name_still_stops_for_a_perso
     fakes, ended = _through_hold(table, dict(gone), policy=_DIRECTS)
     assert ended == "escalated", fakes.states()
     assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
+
+
+def _routing_held_to_fixing(text: str) -> str:
+    """`text` with its reviewing state routing unanswered-after-fix straight to fixing."""
+    routed = text.replace('unanswered-after-fix = "decision",', 'unanswered-after-fix = "fixing",')
+    assert routed != text
+    return routed
+
+
+def test_check_definition_refuses_a_held_review_routed_on_without_the_decision() -> None:
+    """R9 (review-result-lost-on-repack): checkDefinition refuses a table whose review routes
+    unanswered-after-fix (or result-unreadable) to anything but a decision: straight to fixing,
+    a fixer would be sent without the held findings."""
+    level_9 = shipped_text().replace(' result-unreadable = "decision",', "")
+    level_9 = level_9.replace(', "result-unreadable"]', "]")
+    with pytest.raises(StateTableError, match="unanswered-after-fix must lead to a decision"):
+        load(_routing_held_to_fixing(level_9))
+    shipped = shipped_text().replace(
+        'result-unreadable = "decision",', 'result-unreadable = "fixing",'
+    )
+    with pytest.raises(StateTableError, match="result-unreadable must lead to a decision"):
+        load(shipped)
+    assert errors(_routing_held_to_fixing(shipped_text()))
+
+
+def test_an_unreadable_result_stops_for_a_person_whatever_the_pinned_table_routes_it_to(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 (review-result-lost-on-repack): a level 9 table without result-unreadable, pinned
+    before checkDefinition refused it, routes unanswered-after-fix straight to fixing. A review
+    of a fix's diff holds nine security findings and accepts eight long scope ids, too big even
+    for its digest; the kept log is unavailable. The person-only mark is read before the route:
+    the item stops at the decision for a person, and no second fixer is sent without the
+    findings, whatever the pinned policy answers."""
+    from sortyard.lane.worker import Launcher, unreadable_result
+
+    table = _level_9_without_unreadable()
+    reviewing = table.states["reviewing"]
+    routed = replace(reviewing, next={**reviewing.next, "unanswered-after-fix": "fixing"})
+    table = replace(table, states={**table.states, "reviewing": routed})
+    assert table.states["reviewing"].next["unanswered-after-fix"] == "fixing"
+    findings = _nine_security_findings(0)
+    accepted = [f"scope-growth:{n}:" + "é" * 200 for n in range(8)]
+    answer = json.dumps(
+        {"verdict": "findings", "findings": findings, "scope-growth-accepted": accepted}
+    )
+    message, _ = _push_step(tmp_path, monkeypatch, answer)
+    stay = _review_stay(table)
+    stop = unreadable_result("reviewing", message, stay, "job")
+    assert stop is not None and stop["outcome"] == "unanswered-after-fix", stop
+    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
+    assert gone["detail"][policies.PERSON_ONLY_MARK] is True, gone
+    for policy in (_DIRECTS, None):
+        fakes, ended = _through_hold(table, dict(gone), policy=policy)
+        assert ended == "escalated", fakes.states()
+        states = fakes.states()
+        assert states.count("fixing") == 1, states  # only the first fix, never one without
+        held_at = states.index("fixing") + 1
+        assert "decision" in states[held_at:], states  # the decision, then the person

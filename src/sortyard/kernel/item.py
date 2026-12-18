@@ -1635,6 +1635,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     deciders,
                     routes,
                 )
+                # A review result no one could read whole (R9, review-result-lost-on-repack): the
+                # person-only mark is read before the pinned route is followed. Whatever the
+                # table routes the outcome to (a fix straight away included), it stops at the
+                # decision, which a person answers (policies.person_only), so no fixer is ever
+                # sent on without the review's findings.
+                stop = {"cause": "outcome", "outcome": outcome[0], "detail": detail}
+                if policies.person_only(stop) and deciders and not table.state(after).decision:
+                    after, move = deciders[0].name, {**move, "cause": "outcome"}
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]

@@ -32,6 +32,8 @@ ASKED = "@asked"
 FIX = "@fix"
 #: The decision targets that are not states, resolved by the workflow.
 RESOLVED = (ORIGIN, ASKED, FIX)
+#: The outcomes of a review that holds its head for a decision (R9): each must lead to one.
+HELD_OUTCOMES = ("unanswered-after-fix", "result-unreadable")
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -588,6 +590,18 @@ def load(text: str) -> StateTable:
             if state.decision and states[target].decision:
                 raise _fail(
                     state.name, "a decision answers in one pass; it cannot lead to a decision"
+                )
+        # A review that held its head (R9: a fix's diff with a security or data-loss finding
+        # open, or a result not read whole) stops at a decision, which a person or the table's
+        # auto-direct answers with the held findings: never straight on to a fix (or any other
+        # work) that would be sent without them.
+        for held in HELD_OUTCOMES:
+            routed = state.next.get(held)
+            if routed is not None and (routed not in states or not states[routed].decision):
+                raise _fail(
+                    state.name,
+                    f"{held} must lead to a decision, not {routed!r}: a held review is never"
+                    " sent on without its findings",
                 )
         if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
             # The planner answers unknown-need for a need the lane file does not declare (one
