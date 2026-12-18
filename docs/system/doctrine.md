@@ -114,28 +114,38 @@ result and log are read, which loses evidence.
 [`delete_collected`](../../src/sortyard/lane/jobs.py#L613). It reads status fresh
 ([`_collected`](../../src/sortyard/lane/worker.py#L2223)), requires every pod final and the log drained, and only
 then removes the pod finalizer `sortyard.dev/collect` ([`_release`](../../src/sortyard/lane/jobs.py#L636)). The one
-exception, a Job whose pod never starts, is recorded
+exception for a Job whose pod never starts is recorded
 ([`_deleted_unstarted`](../../src/sortyard/lane/worker.py#L2247)). Jobs from before the finalizer are deleted only
 with proof from the kept log ([`_pre_gate_collected`](../../src/sortyard/lane/worker.py#L2260); #324). Collection
 does not depend on the item's state and never gives up on a timer.
 
-**Exception for bytes that no longer exist (lead decision, 2026-12-18).** A Job may also be released
-when part of a started container's log is provably gone at its source, so that no future read could
-collect it, and when everything that still exists has been collected. Two cases qualify:
+**Exception for bytes that no longer exist (lead decision, 2026-12-18; governing text
+[RUNNER-DOCTRINE R4](https://github.com/noncelogic/meta-harness/blob/main/projects/sortyard/RUNNER-DOCTRINE.md)).**
+A Job may also be released when part of a started container's log is provably gone at its
+source, the Kubernetes pod-log API, so that no future read could collect it, and everything that
+still exists has been collected. All of the following must hold, read fresh at release time:
+- every pod is final, by status read fresh, and every result each container produced is collected;
+- every started container's log was read successfully to its end-of-file from the pod-log API, with
+  no `sinceSeconds`, `limitBytes` or tail bound on that final read;
+- the missing part is one of two cases:
+  - a **rotated prefix**: the earliest line the final full read returns is not the container's
+    first line, shown by the worker's start marker;
+  - a **kill before the end line**: the container's terminated state from Kubernetes names a kill,
+    such as a signal or the Job's deadline. An exit code alone, such as 137 from `exit 137`, is not
+    evidence.
 
-- **Rotated prefix:** kubelet rotated the log, and the earliest readable line is not the container's
-  first line (shown by the worker's start marker). All final results and every readable log byte are
-  then kept.
-- **Killed container:** the container was killed before printing its end line, at the deadline or by
-  a signal (exit code 128 or above). It is read to its end-of-file.
+The gap is recorded durably as its own record, a source gap naming the container and the missing
+range or the kill, before `Launcher.release` deletes the Job. It is not recorded through the
+storage-cap `truncated` flag: the cursor checks that every readable line was kept still run, and
+a source gap never stands in for them.
 
-In both cases the kept log records the missing range or the kill as a gap marker, `truncated` is set,
-and the record is durable before `Launcher.release` deletes the Job. Keeping the Job longer would
-collect nothing more. A log that is still growing, a failed read, or a missing start marker on a
-container that has not ended keeps the Job.
+**R9 when a result is in the gap:** if the missing range held a container's whole result, the
+result must be recovered whole by its digest and count. Otherwise the item goes to a person as
+`result-unreadable`, and the gap never counts as an answer. R5's push and lost-work reporting
+still apply.
 
-This is narrower than the never-started exception. It never applies to bytes that are still
-readable.
+A log that is still growing, a failed or bounded read, or a missing start marker on a container
+that has not ended keeps the Job. The exception never applies to bytes that are still readable.
 
 **Tests:** [`tests/test_two_party_audit_runs.py`](../../tests/test_two_party_audit_runs.py), `tests/test_job_log.py`,
 `tests/test_lane_worker.py`. **Status:** held.
