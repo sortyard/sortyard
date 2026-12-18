@@ -22,6 +22,7 @@ Audience is "everyone", "operator" or "contributor", taken from a page's own
 below). The commit's date is read from git when the commit is in the local history; a page whose
 commit git does not know gets a null date, not a guess.
 """
+
 from __future__ import annotations
 
 import json
@@ -96,7 +97,7 @@ def summary_of(text: str) -> str:
         body.append(line)
 
     block: list[str] = []
-    for line in body + [""]:
+    for line in [*body, ""]:
         if line.strip():
             block.append(line.strip())
             continue

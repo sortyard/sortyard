@@ -17,6 +17,7 @@ by hand before a handover to see what has drifted.
 The window is deliberately generous: a page is not wrong the day after a merge, only at risk of
 it. Shorten DAYS to audit harder.
 """
+
 from __future__ import annotations
 
 import datetime as dt
