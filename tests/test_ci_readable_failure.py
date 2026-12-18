@@ -745,6 +745,7 @@ def observed(ci: CiAdapter, entered: datetime) -> Any:
     return ci.observe(
         {
             **CALL,
+            "owner": "ci-adapter",
             "cause": "outcome",
             "detail": stay(),
             "entered_at": entered,
@@ -772,7 +773,11 @@ def test_long_case_1_a_20_minute_runs_log_names_its_failed_test_and_the_item_is_
             REPO,
             head,
             ["test"],
-            {"begun": time.monotonic(), "deadline": entered + timedelta(minutes=10)},
+            {
+                "owner": "ci-adapter",
+                "begun": time.monotonic(),
+                "deadline": entered + timedelta(minutes=10),
+            },
         )
         assert isinstance(said, dict), said
         (entry,) = said["checks"]

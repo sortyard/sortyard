@@ -1927,6 +1927,20 @@ def test_the_observers_stay_past_its_saved_deadline_still_reads_the_log() -> Non
             assert entry["log"] == "the job's last line" and "failure" in entry
 
 
+def test_a_merging_stay_past_its_fixed_deadline_reads_no_log() -> None:
+    """sy-ci-output-read-long-pytest: only a checking stay's saved deadline can be passed by a
+    run in progress; a merging stay's is fixed, so the observer's look at a red merge stay
+    past it (no `limit_seconds`) makes no log request, as on main"""
+    for gone in (datetime.now(UTC), datetime.now(UTC).isoformat()):
+        with world() as w:
+            _, head = red_world(w, ["test"], log=b"the job's last line\n")
+            merge = MergeAdapter(w.port, w.target_of)
+            seen = merge(approved_call("merging", head=head) | {"deadline": gone})
+            assert seen is not None and seen["outcome"] == "conflict", seen
+            assert seen["detail"]["failed"] == ["test"]
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 0
+
+
 def test_a_name_lookup_runs_in_the_calling_thread_and_nothing_runs_after_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
