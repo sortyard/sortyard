@@ -515,10 +515,15 @@ _OPERATIONS = [
         "admin",
         "token.issue",
     ),
-    # Access management (sortyard.api.tokens): the bindings, any person role; a binding's live
-    # tokens and the revoke of one, an admin's only. Never the token or its hash.
+    # Access management (sortyard.api.tokens): the bindings and a binding's live tokens, any
+    # person role (read only); the revoke of one, an admin's only. Never the token or its hash.
     _op("listRoleBindings", "GET", "/role-bindings", "admin operator viewer"),
-    _op("listRoleBindingTokens", "GET", "/role-bindings/{role_binding_id}/tokens", "admin"),
+    _op(
+        "listRoleBindingTokens",
+        "GET",
+        "/role-bindings/{role_binding_id}/tokens",
+        "admin operator viewer",
+    ),
     _op(
         "revokeToken",
         "DELETE",
