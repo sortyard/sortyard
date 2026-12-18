@@ -487,9 +487,10 @@ def test_case_3_tokens_are_an_admins_and_a_project_admin_reaches_only_its_projec
     seen = tokens_of(api, "rb-sa-p", None, padmin)
     assert seen.status == 200, seen.body
     assert {t["id"] for t in seen.body["items"]} == {a_id}
-    assert tokens_of(api, "rb-sa-only-b", None, padmin).status == 403
-    assert revoke(api, "rb-sa-only-b", token_id(api, only_b), None, padmin).status == 403
-    assert revoke(api, "rb-sa-p", b_id, None, padmin).status == 403
+    # Out of its scope is the same 404 as a made-up id: it never learns the binding exists.
+    assert tokens_of(api, "rb-sa-only-b", None, padmin).status == 404
+    assert revoke(api, "rb-sa-only-b", token_id(api, only_b), None, padmin).status == 404
+    assert revoke(api, "rb-sa-p", b_id, None, padmin).status == 404
     assert api.call("GET", tasks, token=only_b).status == 200
     assert api.call("GET", tasks, token=in_b).status == 200
 
@@ -518,7 +519,7 @@ def test_case_3_tokens_are_an_admins_and_a_project_admin_reaches_only_its_projec
     assert seen.status == 200, seen.body
     assert {t["id"] for t in seen.body["items"]} == {own_id}
     assert {t["id"] for t in tokens_of(api, "rb-bw").body["items"]} == {own_id, foreign_id}
-    assert revoke(api, "rb-bw", foreign_id, None, padmin).status == 403
+    assert revoke(api, "rb-bw", foreign_id, None, padmin).status == 404
     assert api.call("GET", "/v1/session", token=foreign).status == 200
     assert revoke(api, "rb-bw", own_id, None, padmin).status == 200
     assert api.call("GET", "/v1/session", token=own.body["token"]).status == 401
@@ -564,16 +565,52 @@ def test_a_project_operator_or_viewer_learns_nothing_of_workspace_wide_bindings(
         ids = listed(token)
         assert ids == own, ids
         assert not ids & wide
-        assert tokens_of(api, "rb-sa-ww", None, token).status == 403
+        assert tokens_of(api, "rb-sa-ww", None, token).status == 404
         # Its own project's bindings' tokens it reads, without a value.
         own_tokens = tokens_of(api, "rb-sa-own-a", None, token)
         assert own_tokens.status == 200, own_tokens.body
         holds_no_secret(api, own_tokens.body)
-        assert tokens_of(api, "rb-admin", None, token).status == 403
+        assert tokens_of(api, "rb-admin", None, token).status == 404
     # The project admin still finds the workspace-wide binding holding its project's token.
     ids = listed(padmin)
     assert "rb-sa-ww" in ids and "rb-admin" not in ids, ids
     assert own <= ids
+
+
+@requires_postgres
+def test_a_binding_hidden_from_a_project_caller_answers_as_a_made_up_id(api: Api) -> None:
+    """sy-console-access-v2 (out-of-scope-binding-existence): for a project-scoped operator,
+    viewer or admin, another project's binding and a workspace-wide binding its
+    listRoleBindings hides each get exactly the response a made-up id gets (status and body):
+    the token list never confirms that a binding hidden from it exists."""
+    api.insert("role_binding", role_binding("rb-ww-x", "agent", "sa-ww-x", "agent-service-account"))
+    assert api.issue("grooming-agent", "rb-ww-x", project_id="proj-b").status == 201
+    api.insert(
+        "role_binding",
+        {
+            **role_binding("rb-other-b", "agent", "sa-other-b", "agent-service-account"),
+            "scope": {"kind": "project", "ref": "proj-b"},
+        },
+    )
+    assert api.issue("grooming-agent", "rb-other-b").status == 201
+    callers = {
+        "operator": project_admin(api, "rb-h-operator", "proj-a", "operator"),
+        "viewer": project_admin(api, "rb-h-viewer", "proj-a", "viewer"),
+        "admin": project_admin(api, "rb-h-admin", "proj-a"),
+    }
+    for role, token in callers.items():
+        listed = api.call("GET", f"/v1/workspaces/{WS}/role-bindings", token=token)
+        assert listed.status == 200, listed.body
+        assert not {b["id"] for b in listed.body["items"]} & {"rb-ww-x", "rb-other-b", "rb-admin"}
+        made_up = tokens_of(api, "rb-made-up-0000", None, token)
+        assert made_up.status == 404, (role, made_up.body)
+        assert made_up.body["reason_code"] == "not_found", made_up.body
+        for hidden in ("rb-other-b", "rb-ww-x", "rb-admin"):
+            got = tokens_of(api, hidden, None, token)
+            assert (got.status, got.body) == (made_up.status, made_up.body), (role, hidden)
+    # A workspace-wide admin still reads them.
+    for hidden in ("rb-other-b", "rb-ww-x", "rb-admin"):
+        assert tokens_of(api, hidden).status == 200, hidden
 
 
 @requires_postgres

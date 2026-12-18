@@ -15750,7 +15750,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Every live token (neither revoked nor expired) of the binding: its id, kind, role, when it was issued and expires, whether it is break-glass and on whose behalf. No response holds a token or its SHA-256. Any person role reads it (read only: revoking stays an admin's). A project-scoped admin sees only its own project's: a binding scoped to its project, or the tokens confined to its project. A project-scoped operator or viewer reads only the bindings scoped to its project; a workspace-wide binding is 403.",
+        "description": "Every live token (neither revoked nor expired) of the binding: its id, kind, role, when it was issued and expires, whether it is break-glass and on whose behalf. No response holds a token or its SHA-256. Any person role reads it (read only: revoking stays an admin's). A project-scoped admin sees only its own project's: a binding scoped to its project, or the tokens confined to its project. A project-scoped operator or viewer reads only the bindings scoped to its project. A binding the caller's listRoleBindings does not show it (another project's; a workspace-wide one for a project-scoped operator or viewer, or one holding no live token of a project-scoped admin's project) is 404 not_found, the same answer as an id that names nothing, so its existence is never confirmed.",
         "responses": {
           "200": {
             "description": "OK",
@@ -26560,7 +26560,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Revokes the token: its next request is refused (401); the binding's other tokens are untouched. The revoke writes an AuditLog entry. A token unknown to the binding is refused (404) and one already revoked (409, `already_revoked`); either changes nothing. A project-scoped admin revokes only its own project's tokens (403).",
+        "description": "Revokes the token: its next request is refused (401); the binding's other tokens are untouched. The revoke writes an AuditLog entry. A token unknown to the binding is refused (404) and one already revoked (409, `already_revoked`); either changes nothing. A project-scoped admin revokes only its own project's tokens: a binding its listRoleBindings does not show, or another project's token, is 404 not_found, as an id that names nothing is.",
         "responses": {
           "200": {
             "description": "Revoked",

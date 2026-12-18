@@ -18,10 +18,13 @@
 A project-scoped admin reaches only its own project's tokens: every token of a binding scoped
 to its project, and on a workspace-wide binding the tokens confined to its project (as
 issuance lets it issue them, `auth.issue_service_account_token`). A project-scoped operator or
-viewer reads the tokens of its own project's bindings only: a workspace-wide binding, which
-listRoleBindings never shows it, is 403. A token's project is its
+viewer reads the tokens of its own project's bindings only. A token's project is its
 ``project_id`` or, for a build-worker token (confined by ``stage_run_id`` only), its stage
-run's task's project: the one place that is worked out is ``_PROJECT``. Anything else is 403.
+run's task's project: the one place that is worked out is ``_PROJECT``. One rule, ``_visible``,
+says which bindings a caller may know of; listRoleBindings lists by it and every binding path
+resolves through it: a binding outside it, and another project's token on a visible
+workspace-wide binding, answer the same 404 ``not_found`` as an id that names nothing, so a
+project-scoped caller never learns that something hidden from it exists.
 listRoleBindings shows such an admin the workspace-wide bindings holding a live token of its
 project too, so it can start from the list.
 
@@ -40,8 +43,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.api import permissions, store
-from sortyard.api.handlers import Reply, Request, handles, in_project_scope, listing
-from sortyard.api.store import ApiError, Doc, conflict, forbidden
+from sortyard.api.handlers import Reply, Request, handles, listing
+from sortyard.api.store import ApiError, Doc, conflict
 
 #: The columns a token is listed by: never ``token_sha256``.
 _COLUMNS = (
@@ -106,36 +109,16 @@ def _project_of(binding: Doc) -> str | None:
     return scope.get("ref") if scope.get("kind") == "project" else None
 
 
-def _binding(req: Request) -> tuple[Doc, str | None]:
-    """The path's binding in this workspace (404 otherwise), and the project a project-scoped
-    caller is confined to on it: None when the caller reaches all of its tokens."""
-    rbid = req.params["role_binding_id"]
-    binding = store.get(req.conn, "role_binding", req.workspace_id, rbid)
-    if binding is None:
-        raise _unknown("role binding")
-    own = req.principal.project_id
+def _visible(principal: Any) -> tuple[str, list[Any]] | None:
+    """The bindings a caller may know of, as a WHERE clause over ``sortyard.role_binding``:
+    None for a workspace-wide caller (all of them). The one rule listRoleBindings lists by and
+    every binding path (`_binding`) resolves through, so a binding a caller's list hides
+    answers exactly as one that does not exist."""
+    own = principal.project_id
     if own is None:
-        return binding, None
-    bound = _project_of(binding)
-    if bound is not None:
-        in_project_scope(req.principal, bound)
-        return binding, None
-    if req.principal.role != "admin":
-        # A project-scoped operator or viewer learns nothing of workspace-wide bindings.
-        raise forbidden(f"this token is confined to project {own!r}", "project_scope")
-    return binding, own
-
-
-@handles("listRoleBindings")
-def list_role_bindings(req: Request) -> Reply:
-    """Every binding for a workspace-wide caller. A project-scoped caller sees the bindings
-    scoped to its project; only a project-scoped admin, who lists and revokes its project's
-    tokens, also sees the workspace-wide bindings holding a live token in its project. A
-    project-scoped operator or viewer learns nothing of workspace-wide bindings or their tokens."""
-    own = req.principal.project_id
-    extra = None
-    if own is not None and req.principal.role == "admin":
-        extra = (
+        return None
+    if principal.role == "admin":
+        return (
             "((doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s)"
             " OR (COALESCE(doc -> 'scope' ->> 'kind', 'workspace') <> 'project'"
             "     AND EXISTS (SELECT 1 FROM sortyard.api_token AS t"
@@ -144,11 +127,45 @@ def list_role_bindings(req: Request) -> Reply:
             f"        AND {_LIVE} AND {_PROJECT} = %s)))",
             [own, own],
         )
-    elif own is not None:
-        extra = (
-            "doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s",
-            [own],
-        )
+    return (
+        "doc -> 'scope' ->> 'kind' = 'project' AND doc -> 'scope' ->> 'ref' = %s",
+        [own],
+    )
+
+
+def _binding(req: Request) -> tuple[Doc, str | None]:
+    """The path's binding in this workspace, and the project a project-scoped caller is
+    confined to on it: None when the caller reaches all of its tokens. A binding absent, or
+    outside what the caller's listRoleBindings shows it (another project's; for a
+    project-scoped operator or viewer any workspace-wide one; for a project-scoped admin a
+    workspace-wide one holding no live token of its project), is the same 404: a caller never
+    learns that a binding hidden from it exists."""
+    rbid = req.params["role_binding_id"]
+    binding = store.get(req.conn, "role_binding", req.workspace_id, rbid)
+    if binding is None:
+        raise _unknown("role binding")
+    visible = _visible(req.principal)
+    if visible is None:
+        return binding, None
+    where, args = visible
+    seen = req.conn.execute(
+        f"SELECT 1 FROM sortyard.role_binding WHERE workspace_id = %s AND id = %s AND {where}",
+        [req.workspace_id, binding["id"], *args],
+    ).fetchone()
+    if seen is None:
+        raise _unknown("role binding")
+    if _project_of(binding) is not None:
+        return binding, None
+    return binding, req.principal.project_id
+
+
+@handles("listRoleBindings")
+def list_role_bindings(req: Request) -> Reply:
+    """Every binding for a workspace-wide caller. A project-scoped caller sees the bindings
+    scoped to its project; only a project-scoped admin, who lists and revokes its project's
+    tokens, also sees the workspace-wide bindings holding a live token in its project. A
+    project-scoped operator or viewer learns nothing of workspace-wide bindings or their tokens."""
+    extra = _visible(req.principal)
     return listing(req, "role_binding", {}, extra=extra)
 
 
@@ -180,7 +197,8 @@ def revoke_token(req: Request) -> Reply:
     *columns, project, attributed = row
     before = _token(columns)
     if confined is not None and project != confined:
-        raise forbidden(f"this token is confined to project {confined!r}", "project_scope")
+        # Another project's token on a workspace-wide binding: as unknown as a made-up id.
+        raise _unknown("token on this role binding")
     if before["revoked_at"] is not None:
         raise conflict(
             f"token {token_id!r} was already revoked at {before['revoked_at']}; nothing changed",
