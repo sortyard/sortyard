@@ -47,6 +47,7 @@ from tests.test_item_workflow import (
     case_3_rebuilt_after_an_approval,
     first,
     merged_once,
+    rebuilt_head_through_the_lane_runtime,
     replayed_to_the_end,
     review_first_text,
     run_review_first,
@@ -354,6 +355,19 @@ def test_case_2_a_fix_head_is_reviewed_for_its_diff_and_checked_again_before_it_
 @pytest.mark.parametrize("routes", [False, True])
 def test_case_3_a_rebuilt_head_is_reviewed_whole_with_the_routes_off_and_on(routes: bool) -> None:
     case_3_rebuilt_after_an_approval(routes=routes)
+
+
+@requires_postgres
+@pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
+def test_case_3_through_the_lane_runtime_a_rebuilt_head_is_reviewed_whole(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, routes: bool
+) -> None:
+    """CASE 3 through the lane runtime with the gate's routes off and on: A approved, red on A,
+    the fix waits on a missing dependency, the item plans again and builds B. B's reviewer, from
+    the real launcher after A's verdict, is handed the whole change against the base (no
+    baseline of A, no verify round, no green-CI claim); B is approved, green, and merged."""
+    monkeypatch.setenv(MERGE_GATE_ENV, "true" if routes else "false")
+    rebuilt_head_through_the_lane_runtime(tmp_path)
 
 
 @requires_postgres
