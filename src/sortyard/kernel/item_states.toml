@@ -287,11 +287,6 @@
 #                                  no-change; reviewing)
 #   slot = "release"               entering gives the lane slot back; work after it goes through
 #                                  the queue (version 8: a person's state, escalated)
-#   slot = { release-after = "30m" }
-#                                  as slot = "release", but entering keeps the item's grant and
-#                                  gives it back only when the stay has lasted this long (1m to
-#                                  24h; sy-escalated-slot-grace): an answer before then goes
-#                                  through the queue with the grant it held, with no wait
 #   not-by-table = { outcomes = [..], causes = [..] }
 #                                  on the decision state: questions the table never answers
 #                                  itself; they get the on-repeat answer (version 8: stuck,

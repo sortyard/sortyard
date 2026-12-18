@@ -1272,9 +1272,9 @@ def test_an_active_admission_whose_push_record_names_no_branch_stops_for_a_perso
     recorded: list[Any] = []
     record = Ledger.record
 
-    def recording(self: Ledger, transition: Any, *more: Any, **named: Any) -> None:
+    def recording(self: Ledger, transition: Any, *more: Any) -> None:
         recorded.append(transition)  # the move as the item workflow gave it, with its reason
-        record(self, transition, *more, **named)
+        record(self, transition, *more)
 
     monkeypatch.setattr(Ledger, "record", recording)
 

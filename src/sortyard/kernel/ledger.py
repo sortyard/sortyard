@@ -253,29 +253,14 @@ class Ledger:
                 (tenant, item, blocked_by),
             )
 
-    def record(
-        self,
-        transition: Mapping[str, Any],
-        run: Mapping[str, Any] | None = None,
-        then: Callable[[Conn], None] | None = None,
-    ) -> None:
+    def record(self, transition: Mapping[str, Any], run: Mapping[str, Any] | None = None) -> None:
         """The item workflow's record step: the item row, its runs and its Event, together.
-        ``run``: the stage run the transition is an action on (`event_for`). ``then``: what
-        else entering the stay writes, in the same transaction, only when this call records
-        it: a retry of a transition already recorded (or one older than the item's latest)
-        writes nothing more (sy-escalated-slot-grace: the grant a stay keeps or gives back)."""
+        ``run``: the stage run the transition is an action on (`event_for`)."""
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT sequence FROM sortyard.item WHERE (workspace_id, id) = (%s, %s) FOR UPDATE",
-                (transition.get("tenant"), transition.get("item")),
-            ).fetchone()
-            fresh = row is not None and int(transition["sequence"]) > int(row[0] or 0)
             conn.execute(
                 "SELECT sortyard.record_item_transition(%s, %s)",
                 (Jsonb(dict(transition)), Jsonb(event_for(transition, run))),
             )
-            if then is not None and fresh:
-                then(conn)
             if run:  # its AuditLog entry, in the same transaction, once
                 conn.execute(
                     "INSERT INTO sortyard.audit_log (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING",

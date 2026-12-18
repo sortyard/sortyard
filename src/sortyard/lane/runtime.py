@@ -63,10 +63,7 @@ Three things happen here that no single adapter owns:
   merge of its checked head; it never makes the merge. Other person stays take decision requests.
   On a table of version 3
   (SY-V3-ESCALATION-FREES-SLOT) the item also gives its lane slot back as it enters, so the next
-  queued item can be dispatched; an answer takes it back through the scheduler. From level 9
-  the table says which stays do (`slot = "release"`), and one whose table gives a window
-  (`slot = { release-after = "<duration>" }`, sy-escalated-slot-grace) keeps the grant as it
-  enters and records when the window ends on it (`slot`); the scheduler gives it back then.
+  queued item can be dispatched; an answer takes it back through the scheduler.
 """
 
 from __future__ import annotations
@@ -168,38 +165,6 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
-# A grant kept through a short wait (sy-escalated-slot-grace), written in the transaction that
-# records the stay (`Ledger.record`'s `then`), so leaving the stay and keeping the grant are one.
-# `release_at`: when the window ends (past it the grant counts as free, and the scheduler's sweep
-# gives it back). `release_paused`: the window of a stay a decision interrupted, kept for the
-# stay's return (a resumed stay keeps its window, never a new one) and dropped when the item
-# goes on elsewhere. Past times are read with the clock, not the transaction's start.
-_SLOT_DUE = (
-    "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
-    " AND COALESCE(release_at, release_paused) <= clock_timestamp()"
-)
-_SLOT_WINDOW = (  # entering a timed stay: the earliest window it has, never a renewed one
-    "UPDATE sortyard.item_slot SET release_paused = NULL, release_at = LEAST("
-    "   COALESCE(release_at, release_paused), %s::timestamptz + make_interval(secs => %s))"
-    " WHERE (workspace_id, item_id) = (%s, %s)"
-)
-_SLOT_RESUMED = (  # back to the stay a decision interrupted: its own window again
-    "UPDATE sortyard.item_slot SET release_at = COALESCE(release_paused, release_at),"
-    "   release_paused = NULL WHERE (workspace_id, item_id) = (%s, %s)"
-)
-_SLOT_ENDED = (  # a window that has ended: given back
-    "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
-    " AND release_at <= clock_timestamp()"
-)
-_SLOT_PAUSED = (  # a decision on the stay: the window waits for where the decision sends it
-    "UPDATE sortyard.item_slot SET release_paused = release_at, release_at = NULL"
-    " WHERE (workspace_id, item_id) = (%s, %s) AND release_at IS NOT NULL"
-)
-_SLOT_KEPT = (  # left in time: the grant is the item's until it ends, as any grant
-    "UPDATE sortyard.item_slot SET release_at = NULL, release_paused = NULL"
-    " WHERE (workspace_id, item_id) = (%s, %s)"
-    "   AND (release_at IS NOT NULL OR release_paused IS NOT NULL)"
-)
 _STAY_RUN = (
     "SELECT detail -> 'stage_run' FROM sortyard.item_run"
     " WHERE (workspace_id, item_id, sequence, state) = (%s, %s, %s, %s)"
@@ -207,43 +172,6 @@ _STAY_RUN = (
 #: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
 #: what the transition records of it, or None (no binding).
 StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
-
-
-def slot(conn: psycopg.Connection[Any], transition: Payload, releases: bool) -> None:
-    """What entering a stay does to the item's grant (`sortyard.item_slot`).
-
-    Run in the transaction that records the stay, and only when it records it (`Ledger.record`
-    `then`): a retry of a transition already recorded changes nothing, so a late attempt can
-    never rearm a window on an item that has gone on.
-
-    A stay that releases (`slot = "release"`) gives the grant back as it enters, once a stay.
-    One whose table gives a window (`slot = { release-after = "<duration>" }`,
-    sy-escalated-slot-grace) keeps it and writes when the window ends (the stay's entry plus
-    the window; one already running is kept, never renewed, and one that has ended gives the
-    grant back): the scheduler's sweep gives it back then (`sortyard.kernel.scheduler`), and a
-    restarted kernel reads the same time. A decision on the stay holds the window aside: the
-    stay resumed gets it back as it was; anywhere else it sends the item, the item left in time
-    and keeps the grant, with no new one. Any other stay ends a window: a grant whose window
-    has ended is given back (an answer after it waits in the queue for a slot, as after a
-    release); one left in time is kept, its window cleared."""
-    key = [transition["tenant"], transition["item"]]
-    window = transition.get("release_after")
-    resumed = bool(transition.get("resumed"))
-    if releases and window is not None:
-        if resumed:
-            conn.execute(_SLOT_RESUMED, key)
-        else:
-            conn.execute(_SLOT_DUE, key)
-            conn.execute(_SLOT_WINDOW, [transition["entered_at"], float(window), *key])
-    elif releases:
-        if not resumed:
-            conn.execute(_FREE_SLOT, key)
-    elif transition.get("state_kind") == "decision":
-        conn.execute(_SLOT_ENDED, key)
-        conn.execute(_SLOT_PAUSED, key)
-    else:
-        conn.execute(_SLOT_ENDED, key)
-        conn.execute(_SLOT_KEPT, key)
 
 
 def _ended_job(reply: Payload | None) -> Payload | None:
@@ -287,8 +215,6 @@ class Runtime:
     closer: PullCloser | None = None
     #: Whether each drained workspace is quiet (sy-operator-drain), once per observer pass.
     watch: drain.Watch | None = None
-    #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
-    sweep: Callable[[], None] | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -296,23 +222,8 @@ class Runtime:
         )
 
     def observer(self, engine: Engine) -> Observer:
-        ticks: list[Callable[[], Any]] = []
-        if self.sweep is not None:
-            ticks.append(self.sweep)
-        if self.watch is not None:
-            ticks.append(self.watch.run_pass)
-
-        def tick() -> None:
-            failed: Exception | None = None
-            for run in ticks:  # each runs whether or not one before it failed
-                try:
-                    run()
-                except Exception as error:
-                    failed = failed or error
-            if failed is not None:
-                raise failed
-
-        return Observer(engine, self.items.open_stays, self.looks, tick=tick if ticks else None)
+        tick = None if self.watch is None else self.watch.run_pass
+        return Observer(engine, self.items.open_stays, self.looks, tick=tick)
 
 
 #: The items an item is blocked by that have not merged (the planner's prerequisites).
@@ -821,15 +732,14 @@ def build(
             if kept:
                 raise JobsError(f"Jobs kept until their containers' results are collected: {kept}")
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
+            ledger.record(transition, acted_on(tenant, item, transition))
             person = transition["owner"] == PERSON_OWNER
             # The table says (level 9) whether this stay gives the slot back; up to level 8 a
             # person's stay did, from version 3.
             releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
-            ledger.record(
-                transition,
-                acted_on(tenant, item, transition),
-                then=lambda conn: slot(conn, transition, releases),
-            )
+            if releases and not transition["resumed"]:  # once a stay
+                with connect() as conn:
+                    conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
             if person and not transition["resumed"]:  # the person owner: asked by an Event
                 to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
                 ledger.escalate(
@@ -1046,16 +956,5 @@ def build(
     )
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(
-        owners,
-        looks,
-        decide,
-        record,
-        items,
-        gaps,
-        table,
-        collector,
-        exporter,
-        closer,
-        watch,
-        scheduler.sweep,
+        owners, looks, decide, record, items, gaps, table, collector, exporter, closer, watch
     )

@@ -90,28 +90,9 @@ def admitted(
         assert admit(conn, lanes, asked)
 
 
-def enter(
-    connect: Connect,
-    item: str,
-    state: str,
-    *,
-    tenant: str = WS,
-    releases: bool | None = None,
-    **fields: Any,
-) -> int:
+def enter(connect: Connect, item: str, state: str, *, tenant: str = WS, **fields: Any) -> int:
     """Record that the item entered `state`, as its workflow's record step would; the
-    transition's sequence, which is the stay's dispatch number unless `fields` says otherwise.
-    With `releases`, what the stay does to the item's grant is written with it, as the kernel's
-    record step writes it (`sortyard.lane.runtime.slot`)."""
-    moved = transition(connect, item, state, tenant=tenant, **fields)
-    record(connect, moved, releases)
-    return int(moved["sequence"])
-
-
-def transition(
-    connect: Connect, item: str, state: str, *, tenant: str = WS, **fields: Any
-) -> dict[str, Any]:
-    """The item workflow's transition of the item into `state`, as its record step is given it."""
+    transition's sequence, which is the stay's dispatch number unless `fields` says otherwise."""
     declared = verify_table().state(state)
     with connect() as conn:
         row = conn.execute(
@@ -121,33 +102,27 @@ def transition(
         ).fetchone()
     assert row is not None
     sequence: int = row[0] + 1
-    return {
-        "item": item,
-        "tenant": tenant,
-        "sequence": sequence,
-        "state": state,
-        "state_kind": declared.kind,
-        "lifecycle": declared.lifecycle,
-        "owner": declared.owner,
-        "limit": declared.limit.text if declared.limit else None,
-        "reason": declared.reason,
-        "entered_at": datetime.now(UTC).isoformat(),
-        "from_state": row[1],
-        "from_kind": row[2],
-        "cause": "start" if sequence == 1 else "outcome",
-        "dispatch": sequence,
-        "attempt": 1,
-        "action": None,
-        "detail": {},
-        "deadline": None,
-        **fields,
-    }
-
-
-def record(connect: Connect, transition: dict[str, Any], releases: bool | None = None) -> None:
-    """The record step's database writes for one transition (a retry of one already recorded
-    included): with `releases`, the stay's grant change in the same transaction."""
-    from sortyard.lane.runtime import slot
-
-    then = None if releases is None else (lambda conn: slot(conn, transition, releases))
-    Ledger(connect).record(transition, then=then)
+    Ledger(connect).record(
+        {
+            "item": item,
+            "tenant": tenant,
+            "sequence": sequence,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": datetime.now(UTC).isoformat(),
+            "from_state": row[1],
+            "from_kind": row[2],
+            "cause": "start" if sequence == 1 else "outcome",
+            "dispatch": sequence,
+            "attempt": 1,
+            "action": None,
+            "detail": {},
+            "deadline": None,
+            **fields,
+        }
+    )
+    return sequence
