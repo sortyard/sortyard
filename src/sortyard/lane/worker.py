@@ -1902,6 +1902,10 @@ def fix_diff_bounded(
             "noticed": noticed,
             "fix_diff": record,
             "reason": why,
+            # On a table that does not take unanswered-after-fix the hold is unrunnable, which
+            # the table may route anywhere (a fix, say): marked person-only, so the open
+            # security or data-loss findings stop for a person whatever it routes (R9).
+            **({policies.PERSON_ONLY_MARK: True} if outcome == UNRUNNABLE else {}),
         },
     }
 

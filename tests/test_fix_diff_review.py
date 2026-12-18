@@ -2641,8 +2641,9 @@ def test_an_unreadable_result_on_a_pin_with_no_decision_holds_for_a_person(
 ) -> None:
     """R9 (review-result-lost-on-repack): a level 9 table pinned with no decision state, its
     review routing unanswered-after-fix straight to fixing. A fix's diff review too big even
-    for its digest, its kept log unavailable, holds the item where it is for a person (cause
-    person-stop): no second fixer is dispatched, with or without findings."""
+    for its digest, its kept log unavailable, puts the item in the state the person owns
+    (cause person-stop: an ask, giving the lane slot back, where a person withdraws or answers
+    it): no second fixer is dispatched, with or without findings."""
     from sortyard.kernel.item import PERSON_STOP
 
     table = _level_9_without_unreadable()
@@ -2680,7 +2681,8 @@ def test_an_unreadable_result_on_a_pin_with_no_decision_holds_for_a_person(
     asyncio.run(scenario())
     stop = [e for e in fakes.events if e.get("cause") == PERSON_STOP]
     assert len(stop) == 1, fakes.events
-    assert stop[0]["state"] == "reviewing" and stop[0]["limit_seconds"] is None, stop
+    # The stop is a state the person owns (an ask), whose stay gives the lane slot back.
+    assert stop[0]["state"] == "escalated" and stop[0]["releases"] is True, stop
     assert fakes.events[-1] is stop[0], fakes.states()
     assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
     assert len(fakes.calls_for("fixing")) == 1
@@ -2739,3 +2741,104 @@ def test_an_unreadable_result_on_a_review_defaulting_to_fixing_stops_for_a_perso
         states = fakes.states()
         assert states.count("fixing") == 1, states  # only the first fix
         assert states[states.index("fixing") + 1 :].count("decision") >= 1, states
+
+
+def _without_unanswered_after_fix(unrunnable: str) -> StateTable:
+    """A level 9 table pinned before checkDefinition refused it: its review takes neither
+    result-unreadable nor unanswered-after-fix, and routes unrunnable to `unrunnable`."""
+    table = _level_9_without_unreadable()
+    reviewing = table.states["reviewing"]
+    takes = {o: to for o, to in reviewing.next.items() if o != "unanswered-after-fix"}
+    routed = replace(reviewing, next={**takes, "unrunnable": unrunnable})
+    return replace(table, states={**table.states, "reviewing": routed})
+
+
+def test_a_held_security_finding_never_reaches_fixing_through_unrunnable() -> None:
+    """R9: on a table without unanswered-after-fix the lane gives a fix-diff hold of a security
+    finding as unrunnable, marked person-only, and a table routing unrunnable to fixing does not
+    send it there: the item stops for a person, whatever the pinned policy answers.
+    checkDefinition refuses such a table."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    reply = {"outcome": "findings", "detail": {"head": HELD, "findings": [_LEAK], "dropped": 0}}
+    takes = list(_without_unanswered_after_fix("fixing").states["reviewing"].next)
+    held = fix_diff_bounded(reply, [_LEAK], takes)
+    assert held is not None and held["outcome"] == "unrunnable", held
+    assert held["detail"][policies.PERSON_ONLY_MARK] is True, held
+    table = _without_unanswered_after_fix("fixing")
+    for policy in (_DIRECTS, None):
+        fakes, ended = _through_hold(table, dict(held), policy=policy)
+        assert ended == "escalated", fakes.states()
+        assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
+    text = shipped_text()
+    line = next(x for x in text.splitlines() if x.startswith('next = { approved = "merging"'))
+    cut = line.replace(' unanswered-after-fix = "decision",', "")
+    cut = cut.replace('unrunnable = "decision"', 'unrunnable = "fixing"')
+    assert cut != line
+    with pytest.raises(StateTableError, match="may not lead unrunnable"):
+        load(text.replace(line, cut))
+
+
+def test_a_held_review_the_table_does_not_answer_goes_by_the_person_route() -> None:
+    """A held fix-diff review not eligible for auto-direct (its report not proven whole) on a
+    pinned table whose on-repeat answer is rebuild: the item goes to the person (escalated) by
+    the decision's person route, never to building."""
+    table = shipped()
+    decision = table.states["decision"]
+    assert decision.default is not None
+    default = replace(decision.default, on_repeat="rebuild")
+    table = replace(table, states={**table.states, "decision": replace(decision, default=default)})
+    fakes, ended = _through_hold(table, _held(dropped=None), policy=None)
+    assert ended == "escalated", fakes.states()
+    assert fakes.states().count("building") == 1, fakes.states()  # never built again
+    assert fakes.states().count("fixing") == 1, fakes.states()
+
+
+def test_a_history_the_base_workflow_recorded_replays_under_the_current_code() -> None:
+    """Replay safety: an item the release before this change ran (tests/item_pre_person_stop)
+    on a pinned table that routes unrunnable straight to fixing took a person-only hold to a
+    second fix. The current code, serving it from there, replays that history as it ran (the
+    person's stop is behind PERSON_STOP_PATCH, which the history did not record) and finishes
+    the item: no replay defect."""
+    from sortyard.engine.testing import local_engine
+    from sortyard.kernel import item as current_item
+    from sortyard.kernel.item import send_outcome, start_item
+    from tests import item_pre_person_stop
+    from tests.test_item_workflow import SILENT, Kernel, replayed_to_the_end, serving
+
+    table = _without_unanswered_after_fix("fixing")
+    held = {
+        "outcome": "unrunnable",
+        "detail": {"head": HELD, "reason": "unreadable", policies.PERSON_ONLY_MARK: True},
+    }
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                held,
+                {"outcome": "approved", "detail": {"head": REPAIRED}},
+            ],
+            "merging": [
+                {"outcome": "unreviewed", "detail": {"head": HELD}},
+                {"outcome": "unreviewed", "detail": {"head": REPAIRED}},
+                SILENT,
+            ],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, item_pre_person_stop):
+                identifier = await start_item(engine, "BASE", tenant="acme", table=table)
+                while len(fakes.calls_for("merging")) < 3:
+                    await asyncio.sleep(0.05)
+                await old.idle_in(identifier, "merging")
+            async with serving(engine, fakes, current_item):
+                await send_outcome(engine, identifier, state="merging", outcome="merged")
+                return await replayed_to_the_end(engine, identifier)
+
+    ended = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert (ended.status, ended.defect) == ("completed", None)
+    assert fakes.states().count("fixing") == 2, fakes.states()  # the base's path, as it ran

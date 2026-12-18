@@ -497,6 +497,10 @@ def _targets(state: State) -> set[str]:
 PLANNER_OWNER = "dependency-planner"
 #: The owner of the build and fix Jobs: the fix an `auto-direct` leads to is one of its states.
 EXECUTOR_OWNER = "executor"
+#: The owner of a state only a person's decision request leaves (sortyard.kernel.item).
+PERSON_OWNER = "person"
+#: The outcome a held fix-diff review gives on a table without unanswered-after-fix.
+UNANSWERED_AFTER_FIX, UNRUNNABLE = "unanswered-after-fix", "unrunnable"
 #: The planner's outcome for a need the lane file does not declare: a table whose planning stage
 #: takes it leads it to a decision, which asks a person (G3).
 UNKNOWN_NEED = "unknown-need"
@@ -622,6 +626,45 @@ def load(text: str) -> StateTable:
                 state.name,
                 f"a review that takes none of {', '.join(UNREADABLE_FALLBACKS)} may not default"
                 f" to {fallen!r}: a result no one read whole would send a fix without findings",
+            )
+        reviews = state.owner == REVIEWER_OWNER or state.review is not None
+        if reviews and UNANSWERED_AFTER_FIX not in state.next:
+            # A review of a fix's diff that holds a security or data-loss finding on a table
+            # without unanswered-after-fix gives unrunnable (sortyard.lane.worker
+            # fix_diff_bounded), and one with no route for it ends by its default: neither may
+            # send the executor on with the held findings open (R9).
+            fell = state.next.get(UNRUNNABLE) or (
+                state.default.to if state.default is not None else None
+            )
+            if fell in states and states[fell].owner == EXECUTOR_OWNER:
+                raise _fail(
+                    state.name,
+                    f"a review that does not take {UNANSWERED_AFTER_FIX} may not lead"
+                    f" {UNRUNNABLE} (or its default) to {fell!r}: a held security finding"
+                    " would go on to the executor without a person",
+                )
+        if (
+            reviews
+            and not any(s.decision for s in states.values())
+            and not any(s.owner == PERSON_OWNER for s in states.values())
+        ):
+            # A person-only review outcome on a table with no decision stops in a state a
+            # person owns (an ask, which gives the lane slot back): the table needs one.
+            raise _fail(
+                state.name,
+                "a table with a review and no decision needs a state the person owns",
+            )
+        held_here = state.decision and any(
+            states.get(states[s].next.get(o, "")) is state for s in states for o in HELD_OUTCOMES
+        )
+        # A held review the table's own direct does not answer goes to a person by the
+        # decision's person route (an answer leading to a state the person owns).
+        if held_here and not any(
+            t in states and states[t].owner == PERSON_OWNER for t in state.next.values()
+        ):
+            raise _fail(
+                state.name,
+                "a decision a held review leads to needs an answer to a state the person owns",
             )
         if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
             # The planner answers unknown-need for a need the lane file does not declare (one

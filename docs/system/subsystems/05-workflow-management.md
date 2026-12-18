@@ -254,9 +254,16 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   same stop as `unanswered-after-fix` (or `unrunnable`), marked `person_only`
   (`PERSON_ONLY_MARK`), which no policy, item default or table answers either. A person-only
   outcome ends its stay before any outcome filter or pinned route: it goes to the decision, or,
-  on a pinned table with no decision state, holds the item where it is (cause `person-stop`)
-  with no owner sent; checkDefinition refuses a review that takes none of the fallback outcomes
-  and defaults to a fix. Closing a grave finding takes an
+  on a pinned table with no decision state, to the state a person owns (cause `person-stop`:
+  an ask, whose stay gives the lane slot back). A fix-diff hold on a table without
+  `unanswered-after-fix` is `unrunnable`, marked `person_only` too. A held review the table's
+  `auto-direct` does not answer goes by the decision's person route (an answer leading to a
+  state the person owns), never an on-repeat answer that leads elsewhere. All of this is behind
+  the workflow patch `PERSON_STOP_PATCH`, so a history recorded before it replays as it ran.
+  checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
+  fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
+  executor, a decision a held review leads to with no answer to a person's state, and a table
+  with a review, no decision and no person's state. Closing a grave finding takes an
   admin ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); a person's answer carries open findings forward
   (`carry`, [item.py:813](../../../src/sortyard/kernel/item.py#L813)).
 - [R4. Collect before delete](../doctrine.md#r4-collect-before-delete): the workflow's record step
