@@ -1,4 +1,4 @@
--- 0052 — what the kernel collected of each view agent Job before deleting it (R4;
+-- 0053 — what the kernel collected of each view agent Job before deleting it (R4;
 -- sy-kernel-view-agent-v2, src/sortyard/services/view_agent.py).
 --
 -- One row per pod of a view Job, written before the Job is deleted: its containers' logs and
@@ -19,7 +19,7 @@
 -- Reverses with:
 --   BEGIN;
 --   DROP TABLE IF EXISTS sortyard.console_view_job;
---   DELETE FROM sortyard.schema_migration WHERE version = '0052_console_view_job';
+--   DELETE FROM sortyard.schema_migration WHERE version = '0053_console_view_job';
 --   COMMIT;
 CREATE TABLE sortyard.console_view_job (
     job text NOT NULL,
