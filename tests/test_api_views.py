@@ -2907,7 +2907,6 @@ def test_view_request_text_postgres_cannot_store_is_refused_or_recorded_not_a_50
     assert any("col\\u0000our" in x for x in unbound_reasons), unbound_reasons
 
 
-
 @requires_postgres
 def test_view_request_unstorable_text_case_1_2_refused_at_the_api_or_recorded_failed(
     request_api: Api,
