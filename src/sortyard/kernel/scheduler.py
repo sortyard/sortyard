@@ -3,9 +3,11 @@
 An item is dispatched when every item it is blocked by is merged and its lane has a free slot.
 A blocker is merged when it is in a merged state of its own pinned table (SY-DEC-040), else, for
 an item admitted before items pinned their tables, of the image's.
-Among a lane's queued items whose blockers are merged, the one most others wait on goes first
-(SY-DEC-040's I117 amendment, P4, `held-first`): its held count is the number of items not
-ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
+Among a lane's queued items whose blockers are merged, one whose spec (as amended) lists it
+"now", an urgent fix, goes before every one whose spec does not (sy-scheduler-urgent-first).
+Within each of the two, the one most others wait on goes first (SY-DEC-040's I117 amendment,
+P4, `held-first`): its held count is the number of items not ended that wait on it, through
+blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
 Between equal counts the one admitted first goes first; that is link order, since an item
 cannot be dispatched before what it is blocked by. Only the first of them is dispatched: one
 that asks while others rank before it is not, whatever slots are free, and is dispatched when
@@ -48,7 +50,7 @@ from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.states import StateTable, merged_states
-from sortyard.kernel.store import Conn, Connect, pins_ready
+from sortyard.kernel.store import Conn, Connect, inputs_ready, latest_input, pins_ready
 
 SCHEDULER_OWNER = "scheduler"
 DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
@@ -66,7 +68,10 @@ FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
 # An item of a workspace an operator drain is in force in (sy-operator-drain) is not ready: no
 # slot is granted to it, so it does not head the ranking ahead of another workspace's item that
 # could take the slot. Its row and position are untouched: after resume it ranks as it did.
-def _ready(pinned: bool, drains: bool = False) -> str:
+# An item whose spec of now (its latest amended input version, else what it was admitted with)
+# says list "now" (an urgent fix: a security or red-main fix) ranks before every one that does
+# not (sy-scheduler-urgent-first); within each group the order is held-first, then position.
+def _ready(pinned: bool, drains: bool = False, inputs: bool = False) -> str:
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
     undrained = (
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.drain AS d"
@@ -78,6 +83,7 @@ def _ready(pinned: bool, drains: bool = False) -> str:
         "SELECT i.workspace_id, i.id, i.state_kind, i.position FROM sortyard.item AS i"
         " JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        f"{latest_input('s', inputs)}"
         " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
         "        OR i.state IS NULL AND i.created_at > %(at)s::timestamptz - %(window)s)"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
@@ -90,7 +96,8 @@ def _ready(pinned: bool, drains: bool = False) -> str:
         "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
         f"                     AND NOT COALESCE(b.state = ANY({merged}), false))"
         f"{undrained}"
-        f" ORDER BY (SELECT count(*) FROM ({HELD}) AS held) DESC, i.position LIMIT %(free)s"
+        " ORDER BY COALESCE(v.spec, s.spec)->>'list' IS NOT DISTINCT FROM 'now' DESC,"
+        f" (SELECT count(*) FROM ({HELD}) AS held) DESC, i.position LIMIT %(free)s"
     )
 
 
@@ -142,10 +149,11 @@ def ranking(
     conn: Conn, lane: Lane, merged: list[str], at: datetime
 ) -> list[tuple[str, str, str | None, int]]:
     """The scheduler's order, as a read: the lane's ready items (workspace, item, state kind,
-    admission position) that its free slots take, in the order they are granted (held-first,
-    then admission order). A ready item past the free slots is not in it. It writes nothing;
-    the scheduler grants the first of it to an item that asks, under the lane's lock, and the
-    pickup preview (getPickupPreview) shows it. Every expiry is read at `at` (`cutoff`)."""
+    admission position) that its free slots take, in the order they are granted (list "now"
+    first, then held-first, then admission order). A ready item past the free slots is not in
+    it. It writes nothing; the scheduler grants the first of it to an item that asks, under the
+    lane's lock, and the pickup preview (getPickupPreview) shows it. Every expiry is read at
+    `at` (`cutoff`)."""
     values = {
         "at": at,
         "lane": lane.name,
@@ -154,7 +162,8 @@ def ranking(
         "free": free_slots(conn, lane, at),
     }
     drains = conn.execute("SELECT to_regclass('sortyard.drain') IS NOT NULL").fetchone()
-    rows = conn.execute(_ready(pins_ready(conn), bool(drains and drains[0])), values)
+    query = _ready(pins_ready(conn), bool(drains and drains[0]), inputs_ready(conn))
+    rows = conn.execute(query, values)
     return [(row[0], row[1], row[2], int(row[3])) for row in rows]
 
 

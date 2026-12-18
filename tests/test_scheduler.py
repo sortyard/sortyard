@@ -1054,3 +1054,108 @@ def test_a_window_an_uncommitted_answer_is_pausing_never_overbooks_the_lane(
     assert not dispatched
     assert granted(connect) == ["E", "H"]
     assert _window(connect, "E") == (None, window[0])
+
+
+# sy-scheduler-urgent-first: a queued item whose spec lists it "now" (an urgent fix) takes a
+# freed slot before any queued item whose spec does not; within each group, today's order.
+NOW = {**SPEC, "list": "now"}
+LATER = {**SPEC, "list": "later"}
+
+
+def queued_with(connect: Connect, item: str, spec: dict[str, Any], **more: Any) -> None:
+    """Admit `item` with `spec` through the kernel's own admission, and record it queued."""
+    lane = LANES[TWO.name]
+    asked = Admission(
+        tenant=WS,
+        item=item,
+        project=PROJECTS[WS],
+        title=f"Item {item}",
+        lane=lane.name,
+        repository=next(iter(lane.repositories)),
+        spec=spec,
+        **more,
+    )
+    with connect() as conn:
+        assert admit(conn, LANES, asked)
+    enter(connect, item, "admitted")
+
+
+def _hold_both_slots(connect: Connect, scheduler: Scheduler) -> None:
+    queued(connect, "BUSY-1", "BUSY-2")
+    assert ask(scheduler, "BUSY-1") and ask(scheduler, "BUSY-2")
+    for item in ("BUSY-1", "BUSY-2"):
+        enter(connect, item, "preflight")
+
+
+@requires_postgres
+def test_case_1_a_freed_slot_goes_to_the_now_item_before_an_older_later_one_blocking_more(
+    connect: Connect,
+) -> None:
+    """CASE 1: two queued items, one listed 'now' and one 'later' that is older and blocks
+    more items: the freed slot goes to the 'now' item."""
+    scheduler = Scheduler(connect, LANES)
+    _hold_both_slots(connect, scheduler)
+    queued_with(connect, "ROUTINE", LATER)
+    queued(connect, "W1", "W2", blocked_by=("ROUTINE",))
+    queued_with(connect, "URGENT", NOW)
+    enter(connect, "BUSY-1", "merged")
+    # The routine item asks first and is older and held on by two: it still waits.
+    assert [ask(scheduler, item) for item in ("ROUTINE", "URGENT")] == [False, True]
+    assert ask(scheduler, "ROUTINE") is False
+    assert "URGENT" in granted(connect) and "ROUTINE" not in granted(connect)
+    # The next freed slot goes to the routine one.
+    enter(connect, "BUSY-2", "merged")
+    assert ask(scheduler, "ROUTINE")
+
+
+@requires_postgres
+def test_case_2_among_now_items_and_among_the_rest_the_order_is_held_first_then_position(
+    connect: Connect,
+) -> None:
+    """CASE 2: among 'now' items, and among the rest, most blocked-on first, then position."""
+    scheduler = Scheduler(connect, LANES)
+    _hold_both_slots(connect, scheduler)
+    queued_with(connect, "N-OLD", NOW)
+    queued_with(connect, "N-HELD", NOW)
+    queued(connect, "N-WAITER", blocked_by=("N-HELD",))
+    queued_with(connect, "N-NEW", NOW)
+    queued_with(connect, "R-OLD", LATER)
+    queued(connect, "R-HELD")  # no list: routine
+    queued(connect, "R-WAITER", blocked_by=("R-HELD",))
+    everyone = ["R-WAITER", "R-HELD", "R-OLD", "N-NEW", "N-WAITER", "N-HELD", "N-OLD"]
+    # BUSY-1 keeps its slot; one slot frees at a time, and every queued item asks for it,
+    # newest first, until one is granted. That one merges and frees it for the next.
+    enter(connect, "BUSY-2", "merged")
+    order: list[str] = []
+    for _ in everyone:
+        taken = [item for item in everyone if item not in order and ask(scheduler, item)]
+        assert len(taken) == 1, taken
+        order += taken
+        enter(connect, taken[0], "preflight")
+        enter(connect, taken[0], "merged")
+    assert order == [
+        *("N-HELD", "N-OLD", "N-NEW"),  # 'now': the one held on first, then position
+        *("R-HELD", "N-WAITER", "R-OLD", "R-WAITER"),  # the rest: the same rule
+    ]
+
+
+@requires_postgres
+def test_case_3_a_now_item_whose_blockers_are_unmerged_is_not_dispatched(
+    connect: Connect,
+) -> None:
+    """CASE 3: a 'now' item blocked by an unmerged item is not dispatched; the slot goes to
+    the ready routine item, and the 'now' item goes once its blocker merges."""
+    scheduler = Scheduler(connect, LANES)
+    _hold_both_slots(connect, scheduler)
+    queued(connect, "BLOCKER")
+    queued_with(connect, "URGENT", NOW, blocked_by=("BLOCKER",))
+    queued_with(connect, "ROUTINE", LATER)
+    enter(connect, "BUSY-1", "merged")
+    assert [ask(scheduler, item) for item in ("URGENT", "ROUTINE")] == [False, False]
+    assert ask(scheduler, "BLOCKER")  # held on by URGENT, the first ready one
+    enter(connect, "BLOCKER", "preflight")
+    enter(connect, "BUSY-2", "merged")
+    assert [ask(scheduler, item) for item in ("URGENT", "ROUTINE")] == [False, True]
+    enter(connect, "ROUTINE", "preflight")
+    enter(connect, "BLOCKER", "merged")
+    assert ask(scheduler, "URGENT")
