@@ -928,3 +928,131 @@ def test_groomed_case_1_a_source_holding_a_rule_is_ready_under_the_design_stage_
             await _pickup_admits(w, entry)
 
     asyncio.run(scenario())
+
+
+class _Paused:
+    """A connection of the service's filer that, once a statement of it has read the item's
+    stays, waits until `go` is set: the point where a pass that read the stays before the
+    review's finding write committed would then file from that stale read."""
+
+    def __init__(self, conn: Any, read: Any, go: Any) -> None:
+        self._conn, self._read, self._go = conn, read, go
+
+    def __enter__(self) -> _Paused:
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._conn.__exit__(*exc)
+
+    def execute(self, sql: Any, *args: Any, **kwargs: Any) -> Any:
+        result = self._conn.execute(sql, *args, **kwargs)
+        if "FROM sortyard.item_run AS r LEFT JOIN sortyard.event" in str(sql):
+            self._read.set()
+            if not self._go.wait(30):
+                raise TimeoutError("the finding write never committed")
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+@requires_postgres
+def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_held(
+    tmp_path: pathlib.Path, monkeypatch: Any
+) -> None:
+    """sy-findings-filed-security-race CASE 2: the review's last finding write (the third
+    finding's kind, security) is in progress when the running kernel service's filing pass
+    reads the merged item; the pass files only from the record once that write is committed,
+    so the entry lists the security finding and is held, and pickup skips it.
+
+    Deterministic, through the service's own filing loop (`kernel.serve` with the filer
+    `kernel.finding_filer` builds, on the database it connects to): until the write is in
+    progress the filer's connections are refused, so no pass files early and none is in flight
+    when it begins. Then the write commits only once a pass of the filer has either read the
+    stays (the order that filed a ready entry on the base) or is waiting on the writer's own
+    lock (`pg_blocking_pids`); neither within the deadline fails the test."""
+    import threading
+
+    import psycopg
+
+    from sortyard.services import findings_filed as ff
+
+    read, go, opened = threading.Event(), threading.Event(), threading.Event()
+    pids: list[int] = []
+    built = kernel.finding_filer
+
+    def finding_filer(settings: Any) -> Any:
+        def connect() -> Any:
+            if not opened.is_set():
+                raise psycopg.OperationalError("injected: the database is away")
+            conn = psycopg.connect(settings.conninfo)
+            pids.append(conn.info.backend_pid)
+            return _Paused(conn, read, go)
+
+        return ff.FindingFiler(connect, ff.web_of(settings.github_api_url))
+
+    monkeypatch.setattr(kernel, "finding_filer", finding_filer)
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-outside-three")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            _admit(w, "ITEM-1")
+            service = Service(w)
+            try:
+                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
+                await _passes(w, service, 0.5)  # the filer's passes, all refused
+                assert _of(w, "ITEM-1") == [] and pids == []
+
+                conninfo = w.settings().conninfo
+                # The finding write, in progress: the third finding's kind, uncommitted.
+                writer = psycopg.connect(conninfo)
+                try:
+                    writer.execute("SET LOCAL session_replication_role = replica")
+                    marked = writer.execute(
+                        "UPDATE sortyard.item_run SET detail = jsonb_set(detail,"
+                        " '{noticed,2,kind}', '\"security\"') WHERE item_id = 'ITEM-1'"
+                        " AND detail @? 'strict $.noticed[2]'"
+                    ).rowcount
+                    assert marked == 1
+                    writer.execute("SET LOCAL session_replication_role = origin")
+                    blocker = writer.info.backend_pid
+
+                    def blocked() -> bool:
+                        with psycopg.connect(conninfo, autocommit=True) as watch:
+                            row = watch.execute(
+                                "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(%s)"
+                                " AND %s = ANY(pg_blocking_pids(pid))",
+                                (list(pids), blocker),
+                            ).fetchone()
+                        return bool(row and row[0])
+
+                    opened.set()  # the service's filer reaches the database from here
+                    loop = asyncio.get_running_loop()
+                    until = loop.time() + 30
+                    while not read.is_set() and not blocked():
+                        assert loop.time() < until, "no filing pass overlapped the write"
+                        await asyncio.sleep(0.02)
+                    writer.commit()
+                finally:
+                    go.set()
+                    writer.close()
+                await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed", FILED)
+                await _passes(w, service)
+            finally:
+                await service.kill()
+            (entry,) = _of(w, "ITEM-1")
+            spec = entry["spec"]
+            assert "runner" not in spec, spec
+            assert "security" in spec["held"], spec
+            kinds = {f["index"]: f["kind"] for f in spec["finding"]["findings"]}
+            assert kinds[2] == "security", kinds
+            assert _listed(entry) == _served(w, "ITEM-1") and len(_listed(entry)) == 3
+            # Another pass of the kernel's filer files nothing more; pickup skips the held entry.
+            assert await asyncio.to_thread(built(w.settings()).run_pass) == 0
+            assert await asyncio.to_thread(_feeder(w).run_once) == []
+            assert entry["id"] not in w.states()
+            assert _of(w, "ITEM-1") == [entry]
+
+    asyncio.run(scenario())
