@@ -617,8 +617,10 @@ class ViewAgent:
         a byte that is not UTF-8 kept as `?`, one byte for one, so what is kept is no larger
         than what was printed, and Postgres can hold it). It must begin with the wrapper's
         start line and end with its whole answer line (ended by its newline). A container
-        killed before that (`killed`: its deadline, a signal) can never print it: what was
-        read to its end is returned followed by the `KILLED_MARK` line. Any other log, or any
+        killed before its end line (`killed`: its deadline, a signal) can never print it: what
+        was read to its end is returned followed by the `KILLED_MARK` line. That exception is
+        for a missing end line only: a killed container's log with its whole end line but no
+        start line is a read that lost its head, and is kept like any other. Any other log, or any
         answer but the whole log (a 400, a pod gone, a read that breaks before its end), is a
         `JobsError`, and the Job is kept for a later pass."""
         query = urllib.parse.urlencode({"container": container})
@@ -626,14 +628,14 @@ class ViewAgent:
         parts = [decoder.decode(chunk) for chunk in self._stream(f"pods/{pod}/log?{query}")]
         parts.append(decoder.decode(b"", final=True))
         text = "".join(parts).replace("\x00", "?")
-        whole = text.split("\n", 1)[0] == START_MARK and _end(text) is not None
-        if whole:
-            return text
-        if killed:  # it can never print its end line: what it printed is all there is
+        ended = _end(text) is not None
+        if killed and not ended:  # it can never print its end line: what it printed is all
             return text + ("\n" if text and not text.endswith("\n") else "") + KILLED_MARK + "\n"
-        if text.split("\n", 1)[0] != START_MARK:
+        if text.split("\n", 1)[0] != START_MARK:  # its end line came, its head did not
             raise JobsError(f"pod {pod} container {container}: its log has no start line")
-        raise JobsError(f"pod {pod} container {container}: its log has no complete end line")
+        if not ended:
+            raise JobsError(f"pod {pod} container {container}: its log has no complete end line")
+        return text
 
     def _stream(self, path: str) -> Iterator[bytes]:
         """A pod log (`pods/{pod}/log?...`, under the core API) read to its end in chunks.

@@ -1423,6 +1423,38 @@ def test_view_agent_a_container_killed_before_its_end_line_is_kept_marked_and_re
 
 
 @requires_postgres
+@pytest.mark.parametrize("how", ["signal", "deadline"])
+def test_view_agent_a_killed_container_with_its_end_line_but_no_start_line_is_kept(
+    tmp_path: pathlib.Path, how: str
+) -> None:
+    """R4, CASE L: the killed-container exception is for a missing end line only. A container
+    killed (exit 137, or at its deadline) whose log read has the wrapper's whole end line but
+    not its start line lost its head: the read is incomplete, so the Job is kept for the next
+    sweep and no evidence is committed (the request is failed with the Job's own reason, CASE 3,
+    as for any Job that failed)."""
+
+    async def scenario(world: Any, service: ViewService) -> None:
+        api, cluster = world.api, world.cluster
+        request_id = _ask(api, "Runs by day")
+        await service.view_pass()
+        name = view_agent.job_name(request_id)
+        printed = "working\n" + view_agent.ANSWER_MARK + json.dumps(view_spec()) + "\n"
+        cluster.write(name, view_agent.CONTAINER, printed)  # no start line
+        if how == "signal":
+            cluster.finish(name, "", exit_code=137, container=view_agent.CONTAINER)
+        else:
+            cluster.finish(name, "", container=view_agent.CONTAINER, running=["view"])
+            cluster.fail(name, "DeadlineExceeded")
+        await service.view_pass()
+        assert _kept(api, request_id) == []  # no evidence committed from the headless read
+        assert name in cluster.names("job")  # kept for the next sweep
+        await service.view_pass()
+        assert _kept(api, request_id) == [] and name in cluster.names("job")
+
+    _viewing(tmp_path)(scenario)
+
+
+@requires_postgres
 def test_view_agent_an_interrupted_settlement_settles_later_from_the_answer_as_read(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
