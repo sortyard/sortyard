@@ -4,10 +4,11 @@
 > concepts, an item's life end to end, one page per platform component, the runner doctrine,
 > operations, the roadmap, where things stand live, and a decisions index.
 
-> **Governing scope: [SY-DEC-005](DECISIONS.md#sy-dec-005) (2026-11-23 amendment).** Sortyard is
-> the workflow kernel plus the tracker view of company/HARNESS-V3.md, stored to Postgres only
-> (SY-DEC-004 no longer applies to the core), with a durable workflow engine behind one module.
-> Delivery-plan increments MS1, MS2 and MS6 are deferred until the kernel runs one lane.
+> **Governing scope: [SY-DEC-005](DECISIONS.md#sy-dec-005) (2026-11-23 amendment).** The core is
+> the workflow kernel plus the tracker, stored to Postgres only (SY-DEC-004 no longer applies to
+> the core), with a durable workflow engine behind one module. The kernel now runs its own
+> backlog continuously, so the deferral that amendment set has been met; later delivery-plan
+> increments land as ordinary items on that backlog.
 
 Sortyard is an open-source delivery harness — conductor, control plane and task manager —
 deployed with one Helm chart, with a UI for everything for the operator and APIs for everything
@@ -15,17 +16,24 @@ for agents. The design record is [`DESIGN.md`](DESIGN.md) (architecture: §4); t
 decided in [`DECISIONS.md`](DECISIONS.md) (SY-DEC-001); the frozen domain model and API
 contract are in [`spec/`](spec/).
 
-This repository is at **Phase 1**: the §4 services exist as entry points, the API service
-serves the Phase 1 REST surface of the OpenAPI spec behind service-account tokens and the §7
-permission matrix (below), the chart installs the API plus Postgres with the §3 domain schema
-and the event ledger migrated in, and the kernel service (below) takes items from admitted to
-merged on the workflow engine.
+**What runs today.** Sortyard builds itself. It runs live on a k3s cluster at the current `main`
+commit, and the install follows every merge: a change merged to `main` is built and rolled out
+with no hand action. It takes items from admitted to merged through real worker Jobs on a durable
+workflow engine, and keeps its own backlog in its own tracker — hundreds of items merged to date
+(the live count is on [`docs/system/where-we-are.md`](docs/system/where-we-are.md)). The API is
+the only door; its console, served at `/console/`, has built-in views for the item timeline, eval
+runs, the decision log, and Settings → Access (members, roles, tokens), and the system sends
+email notifications over SMTP. Its service and worker images are public and pull with no
+credential.
 
-**The exit test of HARNESS-V3 phase 1 ("Kernel to merge") was met on 2026-11-25:** one
-Walwarden item went from admitted to merged with no hand action, and then 10 more in a row did the
-same, on the estate kernel. This is the exit test only; phase 1's other deliverables are not re-checked
-here. The evidence is in
-[`docs/evidence/phase-1-exit.md`](docs/evidence/phase-1-exit.md) (SORTYARD-180).
+**Try it in one command.** `replica/replica.sh up` boots the whole system on a throwaway kind
+cluster and drives items to merged against a fake GitHub, in a few minutes. For a cluster you
+keep, see [`docs/install.md`](docs/install.md).
+
+The HARNESS-V3 phase-1 exit test ("Kernel to merge") was the first proof of this, met on
+2026-11-25: one item from admitted to merged with no hand action, then ten more in a row. The
+evidence is in [`docs/evidence/phase-1-exit.md`](docs/evidence/phase-1-exit.md) (SORTYARD-180).
+Everything above is what the kernel has done since.
 
 Contributors and agents: start with [`AGENTS.md`](AGENTS.md), the repo brief (architecture
 map, build loop, conventions, known gaps).

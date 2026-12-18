@@ -1,12 +1,12 @@
 # Console, concierge and views
 
-**Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [11. User interface](../components/11-user-interface.md)
-**State:** partial. The console and its built-in views are built; it reads only, except on the settings pages. User-defined views (SORTYARD-338) and the concierge (SORTYARD-302, SORTYARD-339) are designed only.
+**Checked against:** sortyard `37b8da53` (main, 2026-12-18). **Components:** [11. User interface](../components/11-user-interface.md)
+**State:** partial. The console and its built-in views are built; it reads only, except on the settings pages. A view write operation (`saveView`) and a view-request API are served, but the console does not call them yet, so user-defined views (SORTYARD-338) and the concierge (SORTYARD-302, SORTYARD-339) are still not reachable from the console.
 
 The console is a React single-page app the API process serves under `/console/`. Most of what it
 shows is **views**: a view is a route, a list of A2UI v1.0 messages that build a surface from
 Sortyard's own component catalog, and **bindings** that fill the surface's data model from GET
-operations of the API. Nine views ship in the package. Four settings pages are hand-built and
+operations of the API. Fourteen views ship in the package. Six settings pages are hand-built and
 are the only screens that write. The **concierge** is the vision's agent that answers people
 and routine stops on every surface, only through the API; there is no code for it. See
 [concepts: concierge](../concepts.md#platform-vocabulary).
@@ -14,20 +14,23 @@ and routine stops on every surface, only through the API; there is no code for i
 ## Boundary
 
 **Inside:** the console bundle and its shell (sign-in screen, navigation, project picker,
-routes); the view format and its checks (server and client); the two view reads; the shipped
-views; the console's component catalog; serving the bundle; the designs for user views and the
-concierge.
+routes); the view format and its checks (server and client); the two view reads and the view
+write (`saveView`); the view-request API (`createViewRequest`, `listViewRequests`,
+`getViewRequest`); the shipped views; the console's component catalog; serving the bundle; the
+designs for user-view editing in the console and the concierge.
 
 **Outside:**
 
 | Thing | Owner |
 |---|---|
 | Sign-in, the session cookie, the CSRF header check, roles | [09 Identity, policy and audit](09-identity-policy-audit.md) |
+| Members, role bindings, their tokens and break-glass issue (the Access settings page) | [09 Identity, policy and audit](09-identity-policy-audit.md) |
 | Items, backlog, asks and their reads; answering an ask | [08 Task tracker](08-task-tracker.md) |
 | Runs, throughput, findings and logs the views show | [04 Job orchestrator](04-job-orchestrator.md), [10 Evidence and doctrine](10-evidence-and-doctrine.md) |
 | Provider configuration, API keys, subscription sign-in (settings pages) | [01 Model-provider gateway](01-model-provider-gateway.md), [02 Credential manager](02-credential-manager.md) |
 | Workflow definitions (Workflows settings page); views as versioned definitions (designed) | [12 Definitions registry](12-definitions-registry.md) |
-| Channels the concierge would speak on (Slack, email, chat) | [07 Notifications and connectors](07-notifications-and-connectors.md) (designed) |
+| Address bindings and per-event channel preferences (the Notifications settings page) | [07 Notifications and connectors](07-notifications-and-connectors.md) |
+| Channels the concierge would speak on (Slack, chat) | [07 Notifications and connectors](07-notifications-and-connectors.md) (designed) |
 | Usage and budget numbers for a console page | [11 Budget and capacity](11-budget-and-capacity.md) (designed) |
 | Building the bundle into the image | [14 Infrastructure integrations](14-infrastructure-integrations.md) (Dockerfile and CI, SY-DEC-030) |
 
@@ -37,7 +40,7 @@ concierge.
 
 A view is `{id, title, spec}`; the spec is `{route, a2ui, bindings}`
 ([`console/views.py`](../../../src/sortyard/console/views.py#L1)). The rules,
-checked by [`errors`](../../../src/sortyard/console/views.py#L388):
+checked by [`errors`](../../../src/sortyard/console/views.py#L415):
 
 - `route` is a console route template, e.g. `/projects/{project_id}`, with no repeated
   parameter;
@@ -45,35 +48,53 @@ checked by [`errors`](../../../src/sortyard/console/views.py#L388):
   schema ([`spec/a2ui/v1_0`](../../../spec/a2ui/v1_0/SOURCE.md)) with components resolved to
   Sortyard's catalog ([`spec/console-catalog.schema.json`](../../../spec/console-catalog.schema.json)).
   Only `createSurface` and `updateComponents` are taken
-  ([`MESSAGE_KINDS`](../../../src/sortyard/console/views.py#L65)); the data model comes only from
+  ([`MESSAGE_KINDS`](../../../src/sortyard/console/views.py#L66)); the data model comes only from
   bindings. Every surface has a component `root`
-  ([`_message_errors`](../../../src/sortyard/console/views.py#L297));
-- each binding ([`_binding_errors`](../../../src/sortyard/console/views.py#L332)) names a served
+  ([`_message_errors`](../../../src/sortyard/console/views.py#L322));
+- each binding ([`_binding_errors`](../../../src/sortyard/console/views.py#L357)) names a served
   **GET** operation whose roles include **viewer** ("a view reads as one"), gives every path
   parameter and no parameter the operation does not take, never the workspace; parameter values
   are literals, `{route param}`, or `{now-<hours>h}` (1 to 8760 hours, query only,
-  [`NOW_AGO`](../../../src/sortyard/console/views.py#L76)); `refresh_seconds` is 5 to 86400
-  ([L68](../../../src/sortyard/console/views.py#L68));
+  [`NOW_AGO`](../../../src/sortyard/console/views.py#L77)); `refresh_seconds` is 5 to 86400
+  ([L69](../../../src/sortyard/console/views.py#L69));
 - every value a component shows is a field of the bound operation's 200 response schema
   ([`view_fields.unbound_values`](../../../src/sortyard/console/view_fields.py#L185)); this
   check reads `spec/` from the repository and runs in the tests, not in the service.
 
 The installed API has no `spec/` directory, so the schemas and each operation's query parameters
 are packaged as [`console/schemas.json`](../../../src/sortyard/console/schemas.json), rewritten by
-`python -m sortyard.console.views` ([`build_bundle`](../../../src/sortyard/console/views.py#L103)).
+`python -m sortyard.console.views` ([`build_bundle`](../../../src/sortyard/console/views.py#L104)).
 
-### 2. The view reads
+### 2. The view reads and the view write
 
 | Operation | Roles | Handler | Promise |
 |---|---|---|---|
-| [listViews](../../../spec/openapi.json#L21494) | admin operator viewer | [`list_views`](../../../src/sortyard/api/views.py#L45) | built-in views (`builtin: true`) then the workspace's stored views; a stored row with a built-in's id replaces it |
-| [getView](../../../spec/openapi.json#L21569) | admin operator viewer | [`get_view`](../../../src/sortyard/api/views.py#L56) | the stored row, else the built-in, else 404; an audited read ([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L249)) |
+| [listViews](../../../spec/openapi.json#L22068) | admin operator viewer | [`list_views`](../../../src/sortyard/api/views.py#L54) | built-in views (`builtin: true`) then the workspace's stored views; a stored row with a built-in's id replaces it |
+| [getView](../../../spec/openapi.json#L22143) | admin operator viewer | [`get_view`](../../../src/sortyard/api/views.py#L64) | the stored row, else the built-in, else 404; an audited read ([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L294)) |
+| [saveView](../../../spec/openapi.json#L22194) | admin operator | [`save_view`](../../../src/sortyard/api/views.py#L96) | stores a spec after the server checks it; 422 with every reason if refused, a new view is version 1, a save of a stored one carries the version it read else 409 |
 
-A view holds no data, so a project-confined token reads every view. There is **no write
-operation for views** in the served set or in `spec/openapi.json`; `console_view` and
-`console_view_version` exist and nothing writes them. Built-in files are checked by the test
-suite ([`builtin_errors`](../../../src/sortyard/console/views.py#L485)), not when served; a file
-that cannot be read as a view is skipped and logged ([`builtin_views`](../../../src/sortyard/console/views.py#L471)).
+A view holds no data, so a project-confined token reads every view. A view **write** is now
+served: `saveView` ([`save_view`](../../../src/sortyard/api/views.py#L96)) checks the spec with
+`views.errors` and the field check `view_fields.unbound_values`
+([`_refusals`](../../../src/sortyard/api/views.py#L77)), takes an advisory lock, writes the
+`console_view` row and appends a `console_view_version` row with its audit entry and event, all in
+one transaction. A write is a **workspace-wide** action
+([`workspace_wide`](../../../src/sortyard/api/views.py#L98); 403 `project_scope`). The console
+does not call `saveView`: no screen in `console/src` saves a view, so stored rows reach a
+workspace only through the API or the CLIs. Built-in files are checked by the test suite
+([`builtin_errors`](../../../src/sortyard/console/views.py#L512)), not when served; a file that
+cannot be read as a view is skipped and logged
+([`builtin_views`](../../../src/sortyard/console/views.py#L498)).
+
+A separate **view-request** API lets a person file a request for a view in words
+([`view_requests.py`](../../../src/sortyard/api/view_requests.py#L118)): `createViewRequest`
+(admin or operator) stores a pending `prompt`, `listViewRequests` and `getViewRequest` read them.
+A request is never a stored view: the kernel's view agent records an answer (a draft spec that
+passed the `saveView` check, or failed with every reason), and a person turns an answer into a
+view only by calling `saveView`. The console does not call these three either; its only use of the
+request routes is the read `getViewRequest` for binding resolution. A prompt or draft holding text
+Postgres cannot store (a NUL or a lone surrogate) is refused 422, not written
+([`_unstorable`](../../../src/sortyard/api/view_requests.py#L96)).
 
 ### 3. The shipped views
 
@@ -90,6 +111,18 @@ Files in [`src/sortyard/console/views/`](../../../src/sortyard/console/views/boa
 | runs | `/runs/{project_id}` | `listRuns` (30, 60) |
 | delivery | `/delivery/{project_id}` | `getItemThroughput`, `listRuns` (30, 60) |
 | throughput | `/throughput/{project_id}` | `getItemThroughput` (60) |
+| item | `/items/{item_id}` | `getItem`, `listItemRuns`, `getItemFindings`, `listEvalRuns` (30, 60): the item's state, blocked-by/blocks, its chain on a Timeline, review rounds, eval runs |
+| evals | `/evals` | `listEvalRuns` (60): every eval run in the workspace, verdict and score |
+| decisions | `/decisions` | `listDecisions` (60): the DecisionLog explorer, every decision in the workspace |
+| project-decisions | `/projects/{project_id}/decisions` | `listDecisions` with `project_id` (60) |
+| item-decisions | `/items/{item_id}/decisions` | `listDecisions` with `task_id` (60): the decisions about the item open now |
+
+The **item** detail view (`/items/{item_id}`) is reachable for the item open now: the shell fills
+`{item_id}` from the current item, so the view gets a navigation entry when an item is open and no
+entry otherwise ([Shell.tsx](../../../console/src/shell/Shell.tsx#L194)). `item-decisions`, the
+DecisionLog explorer for the current item, is reachable the same way. A `#/items/<id>` link (what
+a Board card follows) opens the `item` view when a stored or built-in view's route takes it, else
+shows a heading with the id and a link back ([Shell.tsx](../../../console/src/shell/Shell.tsx#L323)).
 
 ### 4. The component catalog
 
@@ -117,8 +150,9 @@ holds the registry and the schema equal.
 - **Routes:** `/console/v/<view_id>/<params…>` names a view outright; otherwise the path is
   matched against view routes, a literal segment beating a parameter
   ([`viewTarget`](../../../console/src/views/runtime.ts#L98)). `#/items/<id>` (where a Board card
-  links) shows only a heading with the id and a link back: there is no item detail view
-  ([Shell.tsx](../../../console/src/shell/Shell.tsx#L289)).
+  links) opens the `item` view when a view's route `/items/{item_id}` takes it; with no such view
+  it falls back to a heading with the id and a link back
+  ([Shell.tsx](../../../console/src/shell/Shell.tsx#L323)).
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L22)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
   ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
@@ -128,9 +162,18 @@ holds the registry and the schema equal.
   its error in place; the others render. It only ever calls `apiGet`.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
-- **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx#L10)): Providers,
-  Subscriptions, API keys, Workflows. These are the console's only writes (`apiSend`:
-  provider config, credentials, subscription sign-in, definition check and adopt).
+- **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx#L11)): Providers,
+  Subscriptions, API keys, Workflows, Notifications, Access. These are the console's only writes
+  (`apiSend`: provider config, credentials, subscription sign-in, definition check and adopt,
+  address bindings and channel preferences, member role changes and removals, token issue and
+  revoke). **Access** ([`Access.tsx`](../../../console/src/settings/Access.tsx#L477)) shows the
+  workspace's members with their roles and each role binding's live tokens, and issues a
+  break-glass operator token or a service-account token; an issued token's value is shown once, in
+  one dialog, held in that dialog's state only
+  ([`ShownOnce`](../../../console/src/settings/Access.tsx#L236)). Changing or removing a member
+  needs the person's own signed-in session, not a break-glass token (the API enforces this, see
+  [09](09-identity-policy-audit.md)). **Notifications** binds addresses and sets per-event channel
+  preferences ([07](07-notifications-and-connectors.md)).
 
 ### 6. Serving
 
@@ -158,8 +201,14 @@ under the bundle, refusing traversal, and answers `index.html` for any path that
 |---|---|---|
 | `console_view` | [0007 L12](../../../charts/sortyard/migrations/0007_console_views.sql#L12) | `(workspace_id, id)`, `route` equal to `spec->>'route'`, `version`, `created_by` |
 | `console_view_version` | [0007 L31](../../../charts/sortyard/migrations/0007_console_views.sql#L31) | one row per version, append-only ([L45](../../../charts/sortyard/migrations/0007_console_views.sql#L45)) |
+| `console_view_request` | [0051](../../../charts/sortyard/migrations/0051_console_view_request.sql#L1) | a filed view request: `prompt`, `base_view_id`, `state`, `answer_spec`, `reasons`, `requested_by` |
 
-No code in Sortyard writes these tables; the read handlers still serve any stored rows ([`api/views.py`](../../../src/sortyard/api/views.py#L45)). Built-in views are package files, not rows. **Not verified:** whether any deployment holds rows in them.
+`saveView` writes `console_view` and appends a `console_view_version`
+([`save_view`](../../../src/sortyard/api/views.py#L96)); `createViewRequest` writes
+`console_view_request` ([`view_requests.py`](../../../src/sortyard/api/view_requests.py#L118)). The
+console does not call either, so stored view rows reach a workspace only through the API or the
+CLIs. Built-in views are package files, not rows. **Not verified:** whether any deployment holds
+rows in them.
 
 ### Opening a view
 
@@ -198,9 +247,9 @@ flowchart LR
     C -->|every getView| R[render or refuse]
 ```
 
-The server check is meant to run before a view is stored
-([0007 comment](../../../charts/sortyard/migrations/0007_console_views.sql#L4)); with no write
-operation it runs only in the tests. The client check runs on every view the console opens.
+The server check runs before a view is stored: `saveView` refuses a spec `views.errors` or the
+field check rejects, 422 with every reason ([`_refusals`](../../../src/sortyard/api/views.py#L77)).
+The same check gates a view-request answer. The client check runs on every view the console opens.
 
 ### The concierge, as designed
 
@@ -284,19 +333,21 @@ open (SORTYARD-307).
 | A list longer than 20 pages | `next_cursor` still set | a "Load more (the next 20 pages)" control | no |
 | No project picked, or the project has no items | `listItemProjects` lacks it | project views have no navigation entry | no |
 | Stored view row that breaks the rules | served as stored (no server check at read) | refused by the client check | no |
-| Item detail asked for (`#/items/<id>`) | none | a heading and a back link only | no |
+| Item detail asked for (`#/items/<id>`), no `item` view listed | none | a heading and a back link only | no |
 
 ## Built vs designed
 
-**Built:** the console shell, sign-in screen, settings pages, nine views, the catalog, both view
-checks, `listViews` and `getView`, single-page serving.
+**Built:** the console shell, sign-in screen, six settings pages (including Access and
+Notifications), fourteen views, the catalog, both view checks, `listViews`, `getView`, `saveView`,
+the view-request API (`createViewRequest`, `listViewRequests`, `getViewRequest`), single-page
+serving.
 
 **Designed only:**
 
-- **SORTYARD-338** `sy-user-views` (Backlog): views as versioned definitions in the registry,
-  each built-in the default version; fork and customize; every shown field checked against the
-  API schema (today's test-only field check made part of the write); the concierge drafts views.
-  No view write operation exists in the spec yet.
+- **SORTYARD-338** `sy-user-views` (Backlog): editing views in the console. The server side is
+  built: `saveView` stores a checked view (the test-only field check is part of the write), and
+  the view-request API files a prompt the kernel's view agent answers against the same check. What
+  remains is the console UI to fork, draft and save, and the concierge that drafts views.
 - **SORTYARD-339** `sy-concierge` (Backlog) and **SORTYARD-302** `sy-concierge-routine-stops`
   (Backlog), above. Depends on SORTYARD-307 (Backlog) and, for channels, SORTYARD-335 (Backlog).
 - **SORTYARD-340** `sy-asks-inbox` (Backlog): the console inbox with typed asks and their
@@ -304,8 +355,9 @@ checks, `listViews` and `getView`, single-page serving.
   console shows asks in a table and cannot answer them.
 - **SORTYARD-313** `sy-console-usage` (Backlog), **SORTYARD-329** `sy-console-notify-settings`
   (Backlog).
-- An item detail view, an audit view, and any console write for items or backlog are not built
-  and not on the board as separate entries (**Not verified** beyond the listing in the board
+- An item detail view (`item`) and a DecisionLog explorer (`decisions`, `item-decisions`,
+  `project-decisions`) are built. An audit view and any console write for items or backlog are not
+  built and not on the board as separate entries (**Not verified** beyond the listing in the board
   file).
 
 ## Standing alone
