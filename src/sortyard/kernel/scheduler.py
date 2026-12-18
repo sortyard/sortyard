@@ -23,7 +23,10 @@ differ from the order they were answered in; it is the rule, since both were ask
 same moment (SORTYARD-190).
 
 A lane's slot count is `slots` in its capability file. A slot is held from the grant until the
-item ends (merged or withdrawn), a wait on a need and a decision included; only a merge clears
+item ends (merged or withdrawn), a wait on a need and a decision included, or until it enters a
+state whose table gives the slot back (`slot = "release"`); one whose table says
+`slot = { release-after = "<duration>" }` keeps the grant until that window ends, then gives it
+back here, before the next grant (sy-escalated-slot-grace); only a merge clears
 a link, so what a withdrawn item blocks stays queued, and asks a person to relink or withdraw it
 (`sortyard.kernel.asks`, cause `blocker-withdrawn`).
 So a lane never has more than `slots` items out of the queue: a need that fails for the whole
@@ -77,7 +80,8 @@ def _ready(pinned: bool, drains: bool = False) -> str:
         " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
         "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
-        "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
+        "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
+        "                     AND (g.release_at IS NULL OR g.release_at > now()))"
         "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
         "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
         "                   LEFT JOIN sortyard.item_spec AS bs"
@@ -89,12 +93,18 @@ def _ready(pinned: bool, drains: bool = False) -> str:
     )
 
 
-# Grants whose item has not ended: a merged item and a withdrawn one both free their slot.
+# Grants whose item has not ended: a merged item and a withdrawn one both free their slot, and
+# so does a grant whose window has ended (sy-escalated-slot-grace), before it is deleted.
 _HELD = (
     "SELECT count(*) FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
     "   ON (i.workspace_id, i.id) = (g.workspace_id, g.item_id)"
     " WHERE g.lane = %(lane)s AND i.state_kind IS DISTINCT FROM 'terminal'"
+    "   AND (g.release_at IS NULL OR g.release_at > now())"
 )
+
+# The lane's grants kept through a short wait whose window has ended (sy-escalated-slot-grace):
+# given back exactly as a release state gives its grant back on entry.
+_DUE = "DELETE FROM sortyard.item_slot WHERE lane = %s AND release_at <= now()"
 
 
 def free_slots(conn: Conn, lane: Lane) -> int:
@@ -160,6 +170,14 @@ def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
     )
 
 
+def release_due(conn: Conn, lane: str) -> None:
+    """Give back the lane's grants whose window has ended (`slot = { release-after }`,
+    sy-escalated-slot-grace). Its window is a time in the grant's row (`release_at`), so it
+    ends when it says whether or not the kernel restarted meanwhile; a stay left before it
+    clears it. Run under the lane's lock, before anything is granted."""
+    conn.execute(_DUE, (lane,))
+
+
 class Scheduler:
     def __init__(
         self, connect: Connect, lanes: Mapping[str, Lane], table: StateTable | None = None
@@ -178,6 +196,7 @@ class Scheduler:
                 return None  # not admitted with a spec, or on a lane this service does not run
             lane = self._lanes[row[0]]
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane.name}",))
+            release_due(conn, lane.name)
             granted = conn.execute(
                 "SELECT 1 FROM sortyard.item_slot WHERE workspace_id = %s AND item_id = %s",
                 (tenant, item),

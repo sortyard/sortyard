@@ -63,7 +63,10 @@ Three things happen here that no single adapter owns:
   merge of its checked head; it never makes the merge. Other person stays take decision requests.
   On a table of version 3
   (SY-V3-ESCALATION-FREES-SLOT) the item also gives its lane slot back as it enters, so the next
-  queued item can be dispatched; an answer takes it back through the scheduler.
+  queued item can be dispatched; an answer takes it back through the scheduler. From level 9
+  the table says which stays do (`slot = "release"`), and one whose table gives a window
+  (`slot = { release-after = "<duration>" }`, sy-escalated-slot-grace) keeps the grant as it
+  enters and records when the window ends on it (`slot`); the scheduler gives it back then.
 """
 
 from __future__ import annotations
@@ -165,6 +168,20 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
+# A grant kept through a short wait (sy-escalated-slot-grace): given back when its window has
+# ended, else kept with its window cleared (the item left the state in time).
+_SLOT_DUE = (
+    "DELETE FROM sortyard.item_slot"
+    " WHERE (workspace_id, item_id) = (%s, %s) AND release_at <= now()"
+)
+_SLOT_KEPT = (
+    "UPDATE sortyard.item_slot SET release_at = NULL"
+    " WHERE (workspace_id, item_id) = (%s, %s) AND release_at IS NOT NULL"
+)
+_SLOT_WINDOW = (
+    "UPDATE sortyard.item_slot SET release_at = %s::timestamptz + make_interval(secs => %s)"
+    " WHERE (workspace_id, item_id) = (%s, %s)"
+)
 _STAY_RUN = (
     "SELECT detail -> 'stage_run' FROM sortyard.item_run"
     " WHERE (workspace_id, item_id, sequence, state) = (%s, %s, %s, %s)"
@@ -172,6 +189,27 @@ _STAY_RUN = (
 #: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
 #: what the transition records of it, or None (no binding).
 StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
+
+
+def slot(conn: psycopg.Connection[Any], transition: Payload, releases: bool) -> None:
+    """What entering a stay does to the item's grant (`sortyard.item_slot`), once a stay.
+
+    A stay that releases (`slot = "release"`) gives the grant back as it enters. One whose
+    table gives a window (`slot = { release-after = "<duration>" }`, sy-escalated-slot-grace)
+    keeps it and writes when the window ends (the stay's entry plus the window): the
+    scheduler gives it back then (`sortyard.kernel.scheduler`), and a restarted kernel reads
+    the same time. Any other stay ends a window the item left: a grant whose window has ended
+    is given back (an answer after it waits in the queue for a slot, as after a release); one
+    left in time is kept, its window cleared, so the answer goes on with no new grant."""
+    key = [transition["tenant"], transition["item"]]
+    window = transition.get("release_after")
+    if releases and window is not None:
+        conn.execute(_SLOT_WINDOW, [transition["entered_at"], float(window), *key])
+    elif releases:
+        conn.execute(_FREE_SLOT, key)
+    else:
+        conn.execute(_SLOT_DUE, key)
+        conn.execute(_SLOT_KEPT, key)
 
 
 def _ended_job(reply: Payload | None) -> Payload | None:
@@ -737,9 +775,9 @@ def build(
             # The table says (level 9) whether this stay gives the slot back; up to level 8 a
             # person's stay did, from version 3.
             releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
-            if releases and not transition["resumed"]:  # once a stay
+            if not transition["resumed"]:  # once a stay
                 with connect() as conn:
-                    conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
+                    slot(conn, transition, releases)
             if person and not transition["resumed"]:  # the person owner: asked by an Event
                 to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
                 ledger.escalate(

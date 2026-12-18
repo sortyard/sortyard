@@ -1,0 +1,16 @@
+-- 0052 — a grant kept through a short person's wait (sy-escalated-slot-grace).
+--
+-- A state whose table says slot = { release-after = "<duration>" } keeps the item's grant as it
+-- enters, and the record step writes when the window ends here: release_at is the stay's entry
+-- plus the window. The grant is released when that time has come and the item has not left the
+-- state since (leaving clears it): the scheduler deletes it, under the lane's lock, before it
+-- grants, and a grant past its release_at counts as free meanwhile. Being a column, the window
+-- survives a kernel restart. NULL: the grant is held until the item ends, as before.
+--
+-- Reverses with (the schema and its migration record in one transaction, so a later migrate.sh
+-- applies 0052 again rather than skipping it):
+--   BEGIN;
+--   ALTER TABLE sortyard.item_slot DROP COLUMN IF EXISTS release_at;
+--   DELETE FROM sortyard.schema_migration WHERE version = '0052_slot_release_after';
+--   COMMIT;
+ALTER TABLE sortyard.item_slot ADD COLUMN release_at timestamptz;
