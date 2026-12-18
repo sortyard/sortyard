@@ -76,8 +76,23 @@ def encoded_words(text: str, first: int = ENCODED_WORD) -> list[str]:
 class _HeaderPolicy(email.policy.EmailPolicy):
     """Folds every header at `max_line_length` except List-Unsubscribe, kept literal to 998."""
 
+    def header_store_parse(self, name: str, value: object) -> tuple[str, object]:
+        # List-Unsubscribe is stored as given, never parsed: the library's unstructured parser
+        # decodes anything shaped like an encoded word (`=?utf-8?q?x?=`), which would alter
+        # the URL. `_is_header_url` already bounds it to one printable ASCII line.
+        if name.lower() == UNSUBSCRIBE.lower() and isinstance(value, str):
+            return (name, value)
+        return super().header_store_parse(name, value)
+
     def _fold(self, name: str, value: object, refold_binary: bool = False) -> str:
         if name.lower() == UNSUBSCRIBE.lower():
+            if (
+                isinstance(value, str)
+                and value.isascii()
+                and value.isprintable()
+                and len(f"{name}: {value}") <= HEADER_LINE
+            ):
+                return f"{name}: {value}{self.linesep}"
             return str(LITERAL_POLICY._fold(name, value, refold_binary))  # type: ignore[attr-defined]
         if name.lower() == "subject" and not str(value).isascii():
             # Encoded here: the library's folder drops the space at a word boundary between
