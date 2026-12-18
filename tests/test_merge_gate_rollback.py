@@ -17,7 +17,10 @@ than the first one with the gate. These tests hold the code to that:
 from __future__ import annotations
 
 import asyncio
+import pathlib
 from typing import Any
+
+import pytest
 
 from sortyard.engine import Recorded
 from sortyard.engine.testing import local_engine
@@ -26,15 +29,24 @@ from sortyard.kernel.item import APPROVED, MERGE_GATE_ENV, send_outcome, send_re
 from sortyard.kernel.states import shipped
 from sortyard.lane.github import MergeAdapter
 from tests import item_pre_merge_gate
+from tests.pg import requires_postgres
+from tests.runtime_harness import Service, drive
+from tests.runtime_harness import world as world_of
 from tests.test_fix_diff_review import _GAP, HELD, _granted
 from tests.test_item_workflow import (
     OPERATOR,
+    REVIEW_FIRST_PATH,
     SILENT,
     Fakes,
     Kernel,
+    case_3_rebuilt_after_an_approval,
     first,
+    merged_once,
     replayed_to_the_end,
+    review_first_text,
+    run_review_first,
     serving,
+    watch_reviews,
 )
 from tests.test_lane_github import call, world
 
@@ -277,3 +289,109 @@ def test_a_recheck_on_the_held_head_with_the_routes_on_goes_to_the_no_progress_d
     states = _states(fakes, "RECHECKED")
     at = len(states) - 1 - states[::-1].index("checking")
     assert states[at + 1 : at + 3] == ["decision", "escalated"], states
+
+
+# sy-review-before-ci, CASE 2 and CASE 3 on a table that reviews a build before its checks
+# (building.built = reviewing, reviewing.approved = checking-after-fix), with the gate's routes
+# off and on: only a head a review approved and CI found green is merged.
+
+
+@pytest.mark.parametrize("routes", [False, True])
+def test_case_2_a_fix_head_is_reviewed_for_its_diff_and_checked_again_before_it_merges(
+    routes: bool,
+) -> None:
+    """Findings on A, the fix pushes B, checks green on B; the gate (the kernel's route, or the
+    merge adapter's `unreviewed` with the routes off) sends B to a review of its diff since A,
+    which approves it; checks are read on B again, and B is merged."""
+    found = {"head": H, "finding": "naming", "findings": [first("naming")]}
+    unreviewed = {"outcome": "unreviewed", "detail": {"head": E, "since": H}}
+    fakes = run_review_first(
+        {
+            "building": [{"outcome": "built", "detail": {"head": H}}],
+            "reviewing": [
+                {"outcome": "findings", "detail": found},
+                {"outcome": "approved", "detail": {"head": E}},
+            ],
+            "fixing": [{"outcome": "fixed", "detail": {"head": E}}],
+            "checking-after-fix": [
+                {"outcome": "green", "detail": {"head": E, "checks": ["test"]}},
+                {"outcome": "green", "detail": {"head": E, "checks": ["test"]}},
+            ],
+            "merging": [] if routes else [unreviewed],
+        },
+        routes=routes,
+    )
+    states = fakes.states()
+    at = states.index("building")
+    gate = [] if routes else ["merging"]
+    assert states[at:] == [
+        "building",
+        "reviewing",
+        "fixing",
+        "checking-after-fix",
+        *gate,
+        "reviewing",
+        "checking-after-fix",
+        "merging",
+        "merged",
+    ], states
+    first_review, fix_review = fakes.calls_for("reviewing")
+    assert first_review["detail"]["recorded"] is None
+    assert fix_review["detail"]["head"] == E and fix_review["detail"]["since"] == H
+    assert fix_review["detail"]["recorded"] is None  # a review of the diff, not a verify round
+    checks = [c["detail"].get("head") for c in fakes.calls_for("checking-after-fix")]
+    *unapproved, merged = fakes.calls_for("merging")
+    assert [stay["detail"][APPROVED] for stay in unapproved] == ([] if routes else [None])
+    assert merged["detail"][APPROVED] == E
+    assert len(checks) == 2  # E's checks read again after its review approved it
+
+
+@pytest.mark.parametrize("routes", [False, True])
+def test_case_3_a_rebuilt_head_is_reviewed_whole_with_the_routes_off_and_on(routes: bool) -> None:
+    case_3_rebuilt_after_an_approval(routes=routes)
+
+
+@requires_postgres
+@pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
+def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_merges(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, routes: bool
+) -> None:
+    """CASE 2, end to end through the lane runtime (GitHub and Kubernetes stand-ins): the review
+    finds on A before any CI (no pull request is open); the fix pushes B, whose pull request
+    starts CI on B; the gate (its route, or the merge adapter's `unreviewed` with the routes
+    off) sends B to a review of its diff since A, which approves; CI is read on B and GitHub
+    merges B. CI never ran on A, which no review approved."""
+    monkeypatch.setenv(MERGE_GATE_ENV, "true" if routes else "false")
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
+        async with world_of(tmp_path, adopted=review_first_text(), actions=actions) as w:
+            seen = watch_reviews(w)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states() == {"ITEM-1": "merged"}, "merged")
+            finally:
+                await service.kill()
+            gate = [] if routes else ["merging"]
+            assert w.path("ITEM-1") == [
+                *REVIEW_FIRST_PATH[:4],
+                "fixing",
+                "checking-after-fix",
+                *gate,
+                "reviewing",
+                "checking-after-fix",
+                "merging",
+                "merged",
+            ]
+            first_review, fix_review = seen
+            assert (first_review.pulls, first_review.ci_heads) == (0, [])  # before any CI
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            built_a = next(r for r in runs if r["from_state"] == "reviewing")["detail"]["head"]
+            assert fix_review.brief["since"] == built_a  # its diff since A
+            assert f"git diff {built_a} HEAD" in fix_review.brief["text"]
+            assert "CI found it green" not in fix_review.brief["text"]
+            head = merged_once(w)
+            assert head != built_a and list(w.repo.runs) == [head]  # CI ran on B only
+
+    asyncio.run(scenario())

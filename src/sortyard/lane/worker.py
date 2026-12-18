@@ -1210,6 +1210,20 @@ def _diff_rule(since: str, base: str) -> str:
     )
 
 
+def _ci_said(detail: Mapping[str, Any]) -> str:
+    """What a verify round's brief says of CI on the head under review: only what a CI result
+    on that head gave (the green record, `checks`, a check's outcome carries on to the review),
+    and that there is none when it has none (sy-review-before-ci: a review a table puts before
+    CI, or one after a rebuild, is never told of a run that did not happen)."""
+    checks = detail.get("checks")
+    if isinstance(checks, list):
+        return f"CI found it green: {checks}"
+    return (
+        "no CI result on this commit was given to this review: CI has not been read on it, so "
+        "do not take it as passing"
+    )
+
+
 def _since_rule(since: object, made: Mapping[str, Any]) -> str:
     """What a verify round's brief says of new findings, given the head the item's last review
     gave its verdict on (SY-DEC-041): none, the brief is the SY-DEC-024 one."""
@@ -1460,8 +1474,8 @@ def brief(
             made["blocking"] = kinds
         named = " or ".join(f'"{k}"' for k in kinds)
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
-            f"A verify round of commit {made['head']} (checked out here; CI found it green: "
-            f"{detail.get('checks')}). The change had its one full review; its recorded findings:\n"
+            f"A verify round of commit {made['head']} (checked out here; {_ci_said(detail)}). "
+            "The change had its one full review; its recorded findings:\n"
             + json.dumps(recorded, indent=2, sort_keys=True)
             + "\nSay for each whether this commit fixes it (a finding only about line counts or a "
             "size budget counts as fixed). Do not review the whole diff again; "
@@ -1478,7 +1492,7 @@ def brief(
             + (_diff_rule(str(since), work.base) if diff_only else "")
             + (
                 FIX_DIFF_REVIEW + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
-                if diff_only
+                if diff_only and isinstance(detail.get("earlier"), list)
                 else ""
             )
             + " "
@@ -2864,8 +2878,14 @@ class Launcher:
             since = self._reviewed_commit(tenant, item)
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
                 earlier = self._last_findings(tenant, item) if self._last_findings else []
-                call = {**call, "detail": {**detail, "since": since, "earlier": earlier}}
                 judged = bool(earlier) or self._accepted_scope(tenant, item)
+                # A fix's diff (findings sent to a fix, or a person's acceptance at a scope-growth
+                # stop) is reviewed under rule fix-diff-review; commits after an approval (a head
+                # rebuilt after planning, sy-review-before-ci CASE 3) get an ordinary review of
+                # the diff since, whose new findings block as any review's do. The reply side
+                # (`_reply`) bounds the verdict on the same condition.
+                fix_diff = {"earlier": earlier} if judged else {}
+                call = {**call, "detail": {**detail, "since": since, **fix_diff}}
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}

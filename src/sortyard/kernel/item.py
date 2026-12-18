@@ -214,6 +214,7 @@ async def start_item(
             "table": to_record(table),
             "decision_default": dict(decision_default) if decision_default else None,
             **({MERGE_GATE: True} if routed else {}),
+            BUILT_RESETS: True,
         },
     )
     return identifier
@@ -354,6 +355,11 @@ UNREVIEWED = "unreviewed"
 # A review of a fix's diff that finds the fix left an earlier finding unanswered (rule
 # fix-diff-review): a person decides; never a second fix round.
 UNANSWERED_AFTER_FIX = "unanswered-after-fix"
+# sy-review-before-ci: on a table whose build goes to its review first (building.built is a review
+# state), the build's stay says its pull request waits (opening it starts CI), and a review stay
+# whose approval goes to a check stay says its approval opens it. CI then first runs on a head a
+# review approved. A table that checks first (the shipped one) sends neither and runs as before.
+PULL_AT_APPROVAL = "pull_at_approval"
 # A review Codex refused to do (sy-review-refusal-outcome): no verdict, no findings.
 REFUSED = "refused"
 MERGE_OWNER = "merge-adapter"  # the owner of a merging state (sortyard.lane.github)
@@ -378,6 +384,13 @@ MERGE_GATE = "merge_gate"
 # item records the history that kernel records, and the merge adapter still merges only the
 # head a review approved (tests/test_merge_gate_rollback.py).
 MERGE_GATE_ENV = "SORTYARD_MERGE_GATE_ROUTES"
+# Marks a workflow whose built outcomes reset its review record (sy-review-before-ci): a head
+# built again after a review (a missing-dependency wait through planning, a rebuild) is reviewed
+# as a full review, or for its diff since the last verdict, never as a verify round of the
+# earlier review's findings. On a table whose build goes to its review first (building.built =
+# reviewing) that review would otherwise be a verify round, told of a CI run that never ran. An
+# item started before the mark replays as it ran.
+BUILT_RESETS = "built_resets_review"
 
 
 def merge_gate_routes() -> bool:
@@ -815,6 +828,27 @@ def _reviews(rules: Rules, state: State) -> bool:
     return state.name in rules.review or state.owner == REVIEWER_OWNER
 
 
+def _pull_at_approval(table: StateTable, rules: Rules, state: State) -> bool:
+    """Whether a stay's pull request opens at a review's approval (PULL_AT_APPROVAL): a build
+    stay whose `built` goes to a review, or a review stay whose approval goes to a check stay,
+    on a table where some build goes to its review first."""
+    first = [
+        s for s in table.states.values() if s.owner == EXECUTOR and _review_named(table, rules, s)
+    ]
+    if not first:
+        return False
+    if state.owner == EXECUTOR:
+        return _review_named(table, rules, state)
+    approved = table.states.get(state.next.get("approved", ""))
+    return _reviews(rules, state) and approved is not None and approved.owner == CI_OWNER
+
+
+def _review_named(table: StateTable, rules: Rules, state: State) -> bool:
+    """Whether the state's `built` outcome goes to a review state."""
+    after = table.states.get(state.next.get("built", ""))
+    return after is not None and _reviews(rules, after)
+
+
 def _rechecked(
     table: StateTable,
     rules: Rules,
@@ -919,6 +953,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     routes = gated and bool(deciders) and arg.get(MERGE_GATE) is True
     verdict_of: dict[str, str] = {}
     last_verdict: str | None = None
+    built_resets = arg.get(BUILT_RESETS) is True
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -1022,6 +1057,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # told so too, so the CI adapter offers it only to a stay that takes it: an item on
             # a table without it is sent the same as before and replays unchanged.
             sent = {**sent, "outcomes": sorted(state.next)}
+        if _pull_at_approval(table, rules, state):
+            sent = {**sent, PULL_AT_APPROVAL: True}
         await ctx.step(
             RECORD_STEP,
             {
@@ -1436,6 +1473,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # Commits the last review did not see (T2): the next review is one of their diff
                 # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
                 # verify round of the earlier findings; its findings are the record from here.
+                recorded = None
+            if outcome[0] == "built" and built_resets:
+                # A build (a first one, or one after planning again) is reviewed whole, or for
+                # its diff since the last verdict, never as a verify round (BUILT_RESETS).
                 recorded = None
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
