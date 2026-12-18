@@ -75,6 +75,7 @@ GRANTED = {
     "checks": "read",
     "workflows": "write",
     "actions": "read",
+    "merge_queues": "write",
 }
 # The permission each endpoint needs, from the REST reference's fine-grained permission notes.
 NEEDS = {
@@ -125,7 +126,9 @@ GRAPHQL_WORDS = frozenset(
         "mergeQueueEntry", "state", "headCommit", "oid", "timelineItems", "last", "first",
         "itemTypes", "REMOVED_FROM_MERGE_QUEUE_EVENT", "nodes", "RemovedFromMergeQueueEvent",
         "reason", "beforeCommit", "enqueuePullRequest", "input", "pullRequestId",
-        "expectedHeadOid", "head",
+        "expectedHeadOid", "head", "merged", "headRefOid", "mergeCommit", "__typename",
+        "PULL_REQUEST_COMMIT", "HEAD_REF_FORCE_PUSHED_EVENT", "PullRequestCommit", "commit",
+        "HeadRefForcePushedEvent", "afterCommit",
     }
 )  # fmt: skip
 GRAPHQL_VARIABLES: dict[str, dict[str, type]] = {
@@ -307,10 +310,11 @@ class FakePull:
     pending: bool = False  # an update of the branch was accepted and has not landed yet
     merges: int = 0  # merge calls GitHub carried out
     # The merge queue (GraphQL): the merge group commit while the pull request is in its base's
-    # queue, the entry's state, and each removal from the queue, as (head removed, reason).
+    # queue, the entry's state, and each removal from the queue, as (the head then, the commit
+    # GitHub's event names as `beforeCommit`, reason).
     queued: str | None = None
     queue_state: str = "QUEUED"
-    removed: list[tuple[str, str]] = field(default_factory=list)
+    removed: list[tuple[str, str, str]] = field(default_factory=list)
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
 
@@ -513,10 +517,12 @@ class FakeGitHub:
         pull.merged, pull.open, pull.queued = True, False, None
         return pull.merge_sha
 
-    def eject(self, repo: FakeRepo, pull: FakePull, reason: str) -> None:
-        """The queue removes the pull request (a failed merge_group check, a conflict)."""
+    def eject(self, repo: FakeRepo, pull: FakePull, reason: str, *, names: str = "group") -> None:
+        """The queue removes the pull request (a failed merge_group check, a conflict, or a
+        person's dequeue). Its timeline event's `beforeCommit` is the merge group's commit, as
+        GitHub can give it (`names="head"`: the head)."""
         assert pull.queued is not None, "the pull request is not in the queue"
-        pull.removed.append((pull.head, reason))
+        pull.removed.append((pull.head, pull.queued if names == "group" else pull.head, reason))
         pull.queued = None
 
     def protect(
@@ -792,8 +798,10 @@ class FakeGitHub:
         if not found or found[0][0].full_name not in repos:
             return refused("Could not resolve to a node with the global id.", "NOT_FOUND")
         repo, pull = found[0]
-        if LEVELS.get(permissions.get("contents", ""), 0) < 2 or (
-            LEVELS.get(permissions.get("pull_requests", ""), 0) < 2
+        if (
+            LEVELS.get(permissions.get("contents", ""), 0) < 2
+            or LEVELS.get(permissions.get("pull_requests", ""), 0) < 2
+            or LEVELS.get(permissions.get("merge_queues", ""), 0) < 2
         ):
             return refused("Resource not accessible by integration", "FORBIDDEN")
         if pull.base not in repo.queue:
@@ -809,19 +817,34 @@ class FakeGitHub:
         return answer(200, {"data": {"enqueuePullRequest": {"mergeQueueEntry": entry}}})
 
     def _queue_of(self, repo: FakeRepo, pull: FakePull) -> dict[str, Any]:
+        """The pull request's queue, as GitHub's GraphQL gives it: its timeline names each head
+        it had (a PullRequestCommit) and each removal from the queue, in order."""
         entry = None
         if pull.queued is not None:
             entry = {"state": pull.queue_state, "headCommit": {"oid": pull.queued}}
+        nodes: list[dict[str, Any]] = []
+        last = None
+        for head, before, reason in pull.removed:
+            if head != last:
+                nodes.append({"__typename": "PullRequestCommit", "commit": {"oid": head}})
+                last = head
+            nodes.append(
+                {
+                    "__typename": "RemovedFromMergeQueueEvent",
+                    "reason": reason,
+                    "beforeCommit": {"oid": before},
+                }
+            )
+        if pull.head != last:
+            nodes.append({"__typename": "PullRequestCommit", "commit": {"oid": pull.head}})
         return {
             "id": f"PR_{pull.number}_{repo.full_name}",
             "isMergeQueueEnabled": pull.base in repo.queue,
+            "merged": pull.merged,
+            "headRefOid": pull.head,
+            "mergeCommit": {"oid": pull.merge_sha} if pull.merged else None,
             "mergeQueueEntry": entry,
-            "timelineItems": {
-                "nodes": [
-                    {"reason": reason, "beforeCommit": {"oid": head}}
-                    for head, reason in pull.removed[-50:]
-                ]
-            },
+            "timelineItems": {"nodes": nodes[-100:]},
         }
 
     def _error(self, message: str, errors: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:

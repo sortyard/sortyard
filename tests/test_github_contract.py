@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -642,4 +642,234 @@ def test_without_a_queue_the_merge_step_is_unchanged() -> None:
             ("PUT", {"sha": pull.head, "merge_method": "squash"})
         ]
         assert all(kind == "query" for kind, *_ in fake.graphql)  # read, never enqueued
+    fake.verify()
+
+
+# The user flow (sy-merge-queue-v2), through the product's own entry points: an item started on
+# the shipped table runs in the real item workflow on the engine's test server; every owner but
+# the merge adapter is scripted (its checks green, its review approving the pull request's
+# head), and the merge adapter is the real one, through the real HTTP client, against the fake
+# GitHub. The test is the observer the runtime runs: it looks at each open merging stay (the
+# stay's saved counts read back, as the store's `open_stays` gives them) and sends the outcome
+# a look found to the item, as the runtime's poller does.
+
+
+def _queue_flow(
+    play: Callable[[Any, FakeGitHub, FakePull, Callable[[], Any]], Any],
+) -> Any:
+    """Run `play(kernel, fake, pull, observe)` with an item waiting in its first merging stay
+    on an approved, green head of a pull request whose base requires a merge queue."""
+    import asyncio
+
+    from sortyard.engine import Registry
+    from sortyard.engine.testing import time_skipping_engine
+    from sortyard.kernel.item import register, send_outcome, start_item
+    from sortyard.kernel.states import shipped
+    from tests.test_item_workflow import Fakes, Kernel
+
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        head = pull.head
+        green = {"outcome": "green", "detail": {"head": head, "pull": pull.number}}
+        approved = {"outcome": "approved", "detail": {"head": head}}
+        fakes = Fakes(
+            script={
+                "checking": [green],
+                "checking-after-fix": [green, green, green],
+                "reviewing": [approved, approved],
+            }
+        )
+        saved: dict[int, dict[str, Any]] = {}
+
+        def count(stay: Any, key: str, sha: str, said: str | None) -> int:
+            kept = saved.setdefault(int(stay["dispatch"]), {})
+            before = kept.get(key) or {}
+            n = 0 if said is None else int(before.get("count") or 0) + 1
+            kept[key] = {"head": sha, "count": n, "said": said}
+            return n
+
+        adapter = MergeAdapter(port, _target, count=count)
+
+        def merge_owner(call: Mapping[str, Any]) -> Any:
+            fakes.calls.append(call)
+            stay = {
+                **call,
+                "detail": {**(call.get("detail") or {}), **saved.get(call["dispatch"], {})},
+            }
+            return adapter(stay)
+
+        table = shipped()
+        owners = {s.owner: fakes.owner for s in table.states.values() if s.owner is not None}
+        owners["merge-adapter"] = merge_owner
+        registry = Registry()
+        register(registry, owners=owners, decide=fakes.decide, record=fakes.record, table=table)
+
+        async def scenario() -> Any:
+            async with time_skipping_engine() as skipping:
+                worker = asyncio.create_task(skipping.engine.run_worker(registry))
+                try:
+                    k = Kernel(skipping.engine, skipping.clock, fakes)
+                    identifier = await start_item(
+                        k.engine, ITEM, tenant="walwarden", table=table, merge_gate=True
+                    )
+                    await k.idle_in(identifier, "merging")
+
+                    async def observe() -> Any:
+                        """The runtime's look at the open merging stay; its outcome sent."""
+                        call = fakes.calls_for("merging")[-1]
+                        reply = merge_owner({**call, "cause": "look", "action": None})
+                        if reply is not None:
+                            await send_outcome(
+                                k.engine,
+                                identifier,
+                                state="merging",
+                                outcome=reply["outcome"],
+                                detail=reply["detail"],
+                                dispatch=call["dispatch"],
+                            )
+                        return reply
+
+                    return await play(k, fake, pull, observe), identifier
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+        result = asyncio.run(asyncio.wait_for(scenario(), 120))
+    fake.verify()
+    return result, fakes
+
+
+def _item_states(fakes: Any) -> list[str]:
+    return [e["state"] for e in fakes.events if e["item"] == ITEM]
+
+
+def test_an_approved_green_item_is_enqueued_stays_merging_and_is_merged_when_github_merges_it() -> (
+    None
+):
+    """CASE 1, as the user sees it: the approved green item is enqueued (never merged
+    directly), stays merging past its 30-minute limit while GitHub's queue holds it, and is
+    merged when the queue merges it."""
+    from datetime import timedelta
+
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any) -> Any:
+        repo = fake.repos[REPO]
+        assert pull.queued is not None and not pull.merged
+        mutations = [c for c in fake.graphql if c[0] == "mutation"]
+        assert len(mutations) == 1 and mutations[0][2] == 200 and "errors" not in mutations[0][3]
+        # Three limits pass with the head in the queue: the item stays merging.
+        for _ in range(3):
+            await k.clock.advance(timedelta(minutes=31))
+            await asyncio_sleep()
+        assert await observe() is None
+        assert _item_states(k.fakes)[-1] == "merging"
+        assert "decision" not in _item_states(k.fakes)
+        sha = fake.queue_merges(repo, pull)
+        reply = await observe()
+        assert reply["outcome"] == "merged" and reply["detail"]["sha"] == sha
+        while _item_states(k.fakes)[-1:] != ["merged"]:
+            await asyncio_sleep()
+        return sha
+
+    _, fakes = _queue_flow(play)
+    states = _item_states(fakes)
+    assert states[-1] == "merged", states
+    assert "decision" not in states
+    # Asked at each limit, the merge adapter said the queue still held the head; one merging
+    # stay throughout, never the REST merge.
+    asked = [c for c in fakes.calls_for("merging") if c.get("cause") == "limit-status"]
+    assert len(asked) >= 3
+    assert len({c["dispatch"] for c in fakes.calls_for("merging")}) == 1
+
+
+def test_an_ejected_item_returns_to_checks_naming_the_check_and_a_second_ejection_waits_for_a_person() -> (  # noqa: E501
+    None
+):
+    """CASE 2, as the user sees it: the queue ejects the item for its merge group's failing
+    check (GitHub's event naming the merge group's commit, not the head): the item goes back to
+    its checks with that check named. Green again and enqueued again on the same head, a
+    conflict ejects it a second time: no progress, a decision for a person, never a fix."""
+
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any) -> Any:
+        repo = fake.repos[REPO]
+        group = pull.queued
+        assert group is not None
+        fake.check(repo, group, "test", "failure", output={"title": "T", "summary": "S"})
+        fake.eject(repo, pull, "FAILED_CHECKS")
+        first = await observe()
+        assert first["outcome"] == "moved"
+        assert first["detail"]["failed"] == ["test"] and first["detail"]["group"] == group
+        assert first["detail"]["finding"] == (
+            f"ejected from the merge queue at head {pull.head}: checks failed: test"
+        )
+        # Back through its checks (green again), to merging, enqueued again.
+        while len(k.fakes.calls_for("merging")) < 2 or pull.queued is None:
+            await asyncio_sleep()
+        fake.eject(repo, pull, "MERGE_CONFLICT")
+        second = await observe()
+        assert second["outcome"] == NO_PROGRESS and second["detail"]["ejections"] == 2
+        while "decision" not in _item_states(k.fakes):
+            await asyncio_sleep()
+        return first
+
+    _, fakes = _queue_flow(play)
+    states = _item_states(fakes)
+    first_merging = states.index("merging")
+    assert states[first_merging + 1] == "checking-after-fix", states
+    assert states[first_merging + 1 :] == [
+        "checking-after-fix",
+        "merging",
+        "decision",
+        "escalated",  # the decision service never answers no-progress: a person does
+    ], states
+    assert fakes.questions and fakes.questions[-1].get("cause") == NO_PROGRESS
+
+
+def test_a_head_removed_from_the_queue_by_hand_or_merged_is_not_sent_back_to_its_checks() -> None:
+    """A removal that is no ejection (a person's dequeue) is a person's, never a red check;
+    a pinned table's second ejection waits for its limit, whose default is a decision."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        repo, head = fake.repos[REPO], pull.head
+        adapter = MergeAdapter(port, _target)
+        takes = sorted(load(shipped_text()).state("merging").next)
+        stay = _merging(head, outcomes=takes)
+        assert _look(adapter, stay).outcome is None
+        fake.eject(repo, pull, "MANUAL")
+        by_hand = _look(adapter, stay)
+        assert by_hand.outcome == NO_PROGRESS and "MANUAL" in by_hand.detail["finding"]
+        # A pinned table (its merging takes no no-progress): never `conflict`, to a fix.
+        pinned = _merging(head)
+        assert _look(adapter, pinned).outcome is None
+        fake.eject(repo, pull, "FAILED_CHECKS")
+        assert _look(adapter, pinned).outcome == "moved"
+        pinned = _merging(head)
+        assert _look(adapter, pinned).outcome is None
+        fake.eject(repo, pull, "MERGE_CONFLICT")
+        again = _look(adapter, pinned)
+        assert again.outcome is None and "a person decides" in again.detail["waiting"]
+    fake.verify()
+
+
+async def asyncio_sleep() -> None:
+    import asyncio
+
+    await asyncio.sleep(0.05)
+
+
+def test_a_behind_head_on_the_queue_path_is_enqueued_never_brought_up_to_date() -> None:
+    """The queue tests the head on the base itself: a head GitHub calls behind, or the
+    limit's retry that asks for a branch update, is enqueued as approved, with no update-branch
+    (which would change the approved head and ask for its checks and review again)."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        repo, head = fake.repos[REPO], pull.head
+        repo.strict.add("main")
+        fake.push(repo, "main")  # the base moves on: the head is behind it
+        adapter = MergeAdapter(port, _target)
+        stay = _merging(head, outcomes=sorted(load(shipped_text()).state("merging").next))
+        stay["action"] = "update-branch"  # the limit's retry
+        seen = _look(adapter, stay)
+        assert seen.outcome is None and seen.detail["waiting"] == "enqueued in the merge queue"
+        assert pull.head == head and pull.updates == 0 and pull.queued is not None
+        assert fake.seen("pulls/update-branch") == []
     fake.verify()

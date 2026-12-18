@@ -196,14 +196,30 @@ REVOKED = frozenset({401, 404})
 # check: back to the checks (`moved`), naming the failed check. A second ejection of one head
 # (no new commit) is `no-progress`, which the table puts to a person.
 QUEUED = "queued"
+QUEUE_SEEN = "queue-removals"  # the removals of the head GitHub had recorded when enqueued
 QUEUE_EJECTED = "ejected from the merge queue at head "
 GRAPHQL = "/graphql"
+# The permission GitHub asks of a token that enqueues (`enqueuePullRequest`): a token Sortyard
+# mints for that one call, with the merge adapter's own (WRITES) and this; no other path asks it.
+QUEUE_WRITES: Mapping[str, str] = {**WRITES, "merge_queues": "write"}
+# The removals from the queue that are an ejection (GitHub's `RemovedFromMergeQueueEvent.reason`,
+# its words read without case or spacing): a failed merge_group check, or a conflict in the queue.
+# Any other removal (by hand, the head or the base moved, the queue cleared) is not a red check.
+EJECTED_BY = ("CHECK", "STATUS", "CONFLICT")
+# The pull request's head changes in its timeline (a pushed commit, a force push) and its
+# removals from the queue: a removal belongs to the head the last change before it left, since
+# GitHub's `beforeCommit` may name the merge group's commit instead of the head.
 QUEUE_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) {"
     " repository(owner: $owner, name: $name) { pullRequest(number: $number) {"
-    " id isMergeQueueEnabled mergeQueueEntry { state headCommit { oid } }"
-    " timelineItems(last: 50, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {"
-    " nodes { ... on RemovedFromMergeQueueEvent { reason beforeCommit { oid } } } } } } }"
+    " id isMergeQueueEnabled merged headRefOid mergeCommit { oid }"
+    " mergeQueueEntry { state headCommit { oid } }"
+    " timelineItems(last: 100, itemTypes:"
+    " [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {"
+    " nodes { __typename"
+    " ... on PullRequestCommit { commit { oid } }"
+    " ... on HeadRefForcePushedEvent { afterCommit { oid } }"
+    " ... on RemovedFromMergeQueueEvent { reason beforeCommit { oid } } } } } } }"
 )
 ENQUEUE_MUTATION = (
     "mutation($id: ID!, $head: GitObjectID!) {"
@@ -324,34 +340,55 @@ class Attempt:
 class Queue:
     """A pull request as its base branch's merge queue sees it: whether the base requires a
     queue (`enabled`), the pull request's node id, its queue entry's state and merge group
-    commit while it is in the queue (else None), and each removal from the queue GitHub
-    recorded, as (the head it removed, GitHub's reason)."""
+    commit while it is in the queue (else None), whether it is merged (and its merge commit),
+    the head GitHub read it at, and each removal from the queue since that head became the
+    head, oldest first, as (the commit GitHub names, GitHub's reason)."""
 
     enabled: bool
     id: str
     entry: str | None = None
     group: str | None = None
     removed: tuple[tuple[str, str], ...] = ()
+    merged: bool = False
+    merge_sha: str | None = None
+    head: str | None = None
 
-    def ejections(self, head: str) -> list[str]:
-        """GitHub's reasons for each removal of `head` from the queue, oldest first."""
-        return [reason for removed, reason in self.removed if removed == head]
+    def ejections(self) -> list[tuple[str, str]]:
+        """The removals of the head that were ejections (a failed check, a conflict)."""
+        return [(sha, why) for sha, why in self.removed if ejection(why)]
+
+
+def ejection(reason: str) -> bool:
+    """Whether GitHub's reason for a removal from the queue is an ejection (EJECTED_BY)."""
+    said = re.sub(r"[^A-Z]", "", reason.upper())
+    return any(word in said for word in EJECTED_BY)
+
+
+def _oid(node: Any, key: str) -> str | None:
+    oid = ((node or {}).get(key) or {}).get("oid") if isinstance(node, Mapping) else None
+    return oid if isinstance(oid, str) else None
 
 
 def _queue(pull: Mapping[str, Any]) -> Queue:
     entry = pull.get("mergeQueueEntry")
-    group = ((entry or {}).get("headCommit") or {}).get("oid")
-    removed = []
+    removed: list[tuple[str, str]] = []
     for node in (pull.get("timelineItems") or {}).get("nodes") or []:
-        before = (node or {}).get("beforeCommit") or {}
-        if isinstance(before.get("oid"), str):
-            removed.append((before["oid"], str(node.get("reason") or "")))
+        if not isinstance(node, Mapping):
+            continue
+        if "reason" in node or node.get("__typename") == "RemovedFromMergeQueueEvent":
+            removed.append((_oid(node, "beforeCommit") or "", str(node.get("reason") or "")))
+        elif _oid(node, "commit") or _oid(node, "afterCommit"):
+            removed = []  # a new head: the removals before it were of another head
+    head = pull.get("headRefOid")
     return Queue(
         enabled=bool(pull["isMergeQueueEnabled"]),
         id=str(pull["id"]),
         entry=None if entry is None else str(entry["state"]),
-        group=group if isinstance(group, str) else None,
+        group=_oid(entry, "headCommit"),
         removed=tuple(removed),
+        merged=pull.get("merged") is True,
+        merge_sha=_oid(pull, "mergeCommit"),
+        head=head if isinstance(head, str) else None,
     )
 
 
@@ -1929,21 +1966,33 @@ class MergeAdapter(_Adapter):
         queue: Queue = read(token, repository, pull.number)
         return queue if queue.enabled else None
 
+    def observe(self, call: Payload) -> Observation:
+        """A look, as every owner's; asked at the merging limit (`LIMIT_STATUS`, a table whose
+        merging takes `no-progress`), a pull request GitHub's merge queue holds is `running`:
+        the stay goes on, a limit at a time, until GitHub merges or ejects it."""
+        seen = super().observe(call)
+        if call.get("cause") == LIMIT_STATUS and seen.outcome is None and QUEUED in seen.detail:
+            return Observation(RUNNING, seen.detail)
+        return seen
+
     def _enqueue(
         self,
         call: Payload,
-        token: Token,
+        target: Target,
         repository: str,
         pull: Pull,
         queue: Queue,
         seen: dict[str, Any],
     ) -> Observation:
-        """Add the green, approved head to the merge queue; the stay waits for GitHub to merge
-        it. The head enqueued is kept on the stay (`QUEUED`), so a later look that finds it out
-        of the queue, unmerged, knows the queue ejected it."""
+        """Add the green, approved head to the merge queue, with a token minted for that call
+        that may write the queue (QUEUE_WRITES); the stay waits for GitHub to merge it. The
+        head enqueued (`QUEUED`) and how many removals of it GitHub had recorded then
+        (`QUEUE_SEEN`) are kept on the stay, so a later look that finds it out of the queue,
+        unmerged, reads only the removal that came after."""
         put = getattr(self._port, "enqueue", None)
         if put is None:  # a port that reads a queue and cannot add to it: nothing merges here
             return self._stuck("the base requires a merge queue this port cannot enqueue in")
+        token = self._port.token(repository, permissions_for(QUEUE_WRITES, target.workflow_files))
         try:
             entry: Queue = put(token, repository, queue.id, pull.head)
         except GitHubError as error:
@@ -1951,37 +2000,69 @@ class MergeAdapter(_Adapter):
                 raise
             # GitHub would not (the head moved, or it is not mergeable yet): looked at again.
             return _waiting(f"the merge queue did not take the head: {error.said}", **seen)
-        self._count(call, QUEUED, pull.head, entry.group or "")
         return _waiting(
-            "enqueued in the merge queue",
-            **seen,
-            **{QUEUED: {"head": pull.head, "said": entry.group or ""}},
+            "enqueued in the merge queue", **seen, **self._held(call, pull, entry, queue)
         )
 
-    def _ejected(
+    def _held(
+        self, call: Payload, pull: Pull, entry: Queue, queue: Queue, *, known: bool = False
+    ) -> dict[str, Any]:
+        """What the stay keeps of a head in the queue: QUEUED (the head, the merge group's
+        commit) and, unless the stay `known`s it already, QUEUE_SEEN (the removals before)."""
+        self._count(call, QUEUED, pull.head, entry.group or "")
+        kept: dict[str, Any] = {QUEUED: {"head": pull.head, "said": entry.group or ""}}
+        if not known:
+            removals = str(len(queue.removed))
+            self._count(call, QUEUE_SEEN, pull.head, removals)
+            kept[QUEUE_SEEN] = {"head": pull.head, "said": removals}
+        return kept
+
+    def _removed(
         self,
         call: Payload,
         target: Target,
         token: Token,
         pull: Pull,
         queue: Queue,
-        enqueued: Mapping[str, Any],
+        stay: Mapping[str, Any],
         seen: dict[str, Any],
     ) -> Observation:
-        """The queue let go of the head it was given, unmerged: a check failure on its merge
-        group (or a conflict there), answered as a red check's is: back to the checks
-        (`moved`), naming the check that failed, with what it said. A head the queue has
-        ejected before (GitHub's timeline names each removal and the head removed) is no
-        progress: `no-progress`, which the table puts to a person, on a table whose merging
-        takes it (else a `conflict`, to a fix, as a red head in merging is)."""
-        reasons = queue.ejections(pull.head)
-        detail: dict[str, Any] = {
-            **seen,
-            "ejections": max(1, len(reasons)),
-            "said": reasons[-1] if reasons else "",
-        }
+        """The queue let go of the head this stay enqueued, and GitHub (read in the same call)
+        has not merged it. Only a removal GitHub recorded since the enqueue is read: none yet,
+        and the stay looks again. A failed merge_group check or a conflict there (`ejection`)
+        is answered as a red check's is: back to the checks (`moved`), naming the check that
+        failed, with what it said; read from the merge group's commit the stay kept, else the
+        one GitHub's removal names. A head the queue has ejected before is no progress, for a
+        person: `no-progress`, on a table whose merging takes it; on one whose merging does
+        not (a pinned table), the stay waits for its limit, whose default ends at a decision,
+        never at a fix. Any other removal (by hand, the queue cleared) is not a red check: it
+        is a person's too, the same way, and the head is not enqueued again in this stay."""
+        offered = stay.get("outcomes")
+        takes = isinstance(offered, list) and NO_PROGRESS in offered
+        kept = stay.get(QUEUE_SEEN)
+        before = 0
+        if isinstance(kept, Mapping) and kept.get("head") == pull.head:
+            with suppress(TypeError, ValueError):
+                before = max(0, int(str(kept.get("said") or 0)))
+        fresh = queue.removed[before:]
+        if not fresh:
+            return _waiting("out of the merge queue, unmerged: GitHub has not said why yet", **seen)
+        removed_at, said = fresh[-1]
+        if not ejection(said):
+            why = (
+                f"removed from the merge queue at head {pull.head}, by no check or conflict:"
+                f" {said or 'no reason given'}; not enqueued again"
+            )
+            if takes:
+                return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
+            return _waiting(f"{why}; a person decides at the limit", **seen)
+        ejections = len(queue.ejections())
+        detail: dict[str, Any] = {**seen, "ejections": max(1, ejections), "said": said}
         finding = f"{QUEUE_EJECTED}{pull.head}"
-        group = enqueued.get("said")
+        enqueued = stay.get(QUEUED)
+        group = enqueued.get("said") if isinstance(enqueued, Mapping) else None
+        if not (isinstance(group, str) and HEAD.fullmatch(group)):
+            group = removed_at if removed_at != pull.head else None
         if isinstance(group, str) and HEAD.fullmatch(group):
             detail["group"] = group
             names = target.checks
@@ -2002,15 +2083,52 @@ class MergeAdapter(_Adapter):
                 )
                 finding += f": {CHECKS_FAILED}{', '.join(failed)}"
         if "failed" not in detail:
-            finding += f": {detail['said'] or 'removed from the queue'}"
+            finding += f": {said or 'removed from the queue'}"
         detail["finding"] = finding
-        if len(reasons) < 2:
+        if ejections < 2:
             return Observation("moved", detail)
-        takes = (call.get("detail") or {}).get("outcomes")
         again = f"no progress: the merge queue ejected head {pull.head} again ({finding})"
-        if isinstance(takes, list) and NO_PROGRESS in takes:
+        if takes:
             return Observation(NO_PROGRESS, {**detail, "reason": again})
-        return Observation("conflict", {**detail, "reason": again})
+        return _waiting(f"{again}; a person decides at the limit", **detail)
+
+    def _queued(
+        self,
+        call: Payload,
+        target: Target,
+        token: Token,
+        pull: Pull,
+        queue: Queue,
+        stay: Mapping[str, Any],
+        seen: dict[str, Any],
+    ) -> Observation | None:
+        """The look at a head whose base requires a merge queue, before its checks are read:
+        merged (GitHub may have merged it since the pull request was read), in the queue (the
+        stay goes on), out of it since this stay enqueued it (`_removed`), or None: enqueued
+        once its checks are green. A head ejected twice already, on a table whose merging
+        takes no `no-progress`, is not enqueued again: the stay waits for its limit."""
+        if queue.merged:
+            return Observation("merged", {**seen, "sha": queue.merge_sha})
+        if queue.head is not None and queue.head != pull.head:
+            return _waiting("the head moved while the merge queue was read", **seen)
+        if queue.entry is not None:  # in the queue: merged when GitHub says so
+            held = stay.get(QUEUE_SEEN)
+            known = isinstance(held, Mapping) and held.get("head") == pull.head
+            return _waiting(
+                f"in the merge queue ({queue.entry.lower()})",
+                **seen,
+                **self._held(call, pull, queue, queue, known=known),
+            )
+        enqueued = stay.get(QUEUED)
+        if isinstance(enqueued, Mapping) and enqueued.get("head") == pull.head:
+            return self._removed(call, target, token, pull, queue, stay, seen)
+        offered = stay.get("outcomes")
+        if len(queue.ejections()) >= 2 and not (
+            isinstance(offered, list) and NO_PROGRESS in offered
+        ):
+            why = f"no progress: the merge queue ejected head {pull.head} twice already"
+            return _waiting(f"{why}; a person decides at the limit", **seen)
+        return None
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
@@ -2063,24 +2181,20 @@ class MergeAdapter(_Adapter):
             return self._stuck("no review approved the head to merge", **seen)
         queue = self._queue(token, repository, pull)
         if queue is not None:
-            if queue.entry is not None:  # in the queue: merged when GitHub says so
-                self._count(call, QUEUED, pull.head, queue.group or "")
-                return _waiting(
-                    f"in the merge queue ({queue.entry.lower()})",
-                    **seen,
-                    **{QUEUED: {"head": pull.head, "said": queue.group or ""}},
-                )
-            enqueued = stay.get(QUEUED)
-            if isinstance(enqueued, Mapping) and enqueued.get("head") == pull.head:
-                return self._ejected(call, target, token, pull, queue, enqueued, seen)
+            looked = self._queued(call, target, token, pull, queue, stay, seen)
+            if looked is not None:
+                return looked
         if pull.mergeable is False:
             return self._stuck(f"merge conflict with {pull.base}", **seen)
         if pull.mergeable is None or pull.mergeable_state == "unknown":
             return _waiting("GitHub has not said yet whether it merges", **seen)
-        behind = pull.mergeable_state == "behind"
         # The refusals counted before this look; none once it requests a branch update at all.
         before = stay.get(REFUSALS)
-        if behind or call.get("action") == UPDATE_BRANCH_ACTION:
+        # A branch update (GitHub says the head is behind, or the limit's retry asks for one)
+        # is the direct merge's only: the queue tests the head on the base itself, and an
+        # update would change the approved head, and its checks and review with it.
+        behind = queue is None and pull.mergeable_state == "behind"
+        if behind or (queue is None and call.get("action") == UPDATE_BRANCH_ACTION):
             before = {"head": pull.head, "count": 0}
             if self._update(call, token, repository, pull):
                 return _waiting("branch updated from its base", **seen)
@@ -2094,7 +2208,7 @@ class MergeAdapter(_Adapter):
         if state == "pending":
             return _waiting("checks pending on the head to merge", **seen)
         if queue is not None:  # GitHub merges it through the queue, never directly
-            return self._enqueue(call, token, repository, pull, queue, seen)
+            return self._enqueue(call, target, repository, pull, queue, seen)
         if pull.mergeable_state == BLOCKED:
             return self._unmergeable(call, stay, pull, seen)
         if pull.mergeable_state not in MERGEABLE_STATES:

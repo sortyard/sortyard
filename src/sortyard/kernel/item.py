@@ -1340,6 +1340,31 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             break
         if outcome is None and probing:
             outcome = await inputs.next(state, dispatch, deadline)
+        while (
+            outcome is None
+            and cause == "limit"
+            and state.owner == MERGE_OWNER
+            and NO_PROGRESS in state.next
+            and deadline is not None
+            and state.limit is not None
+            and state.limit.duration
+        ):
+            # A merging stay whose head GitHub's merge queue still holds is not late
+            # (sy-merge-queue-v2): at its limit the merge adapter is asked once; `running` (in
+            # the queue) extends the stay by one limit, and an outcome it has ends it. Only a
+            # table whose merging takes `no-progress` asks, so an item on an older one replays
+            # unchanged.
+            status = None
+            with suppress(LimitPassed, StepFailed):
+                ask = {**call, "cause": LIMIT_STATUS, "action": None, "running": True}
+                status = _outcome(await ctx.step(OWNER_STEP, ask, limit=STEP_TIMEOUT))
+            if status is not None and status[0] in state.next:
+                outcome = status
+                break
+            if status is None or status[0] != RUNNING:
+                break
+            deadline = ctx.now() + state.limit.duration
+            outcome = await inputs.next(state, dispatch, deadline)
         ended = None
         if outcome is not None and outcome[0] == ENDED:
             # The work ended with nothing this state can use: the stay ends now, by the table's
