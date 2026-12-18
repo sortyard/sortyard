@@ -557,3 +557,40 @@ def test_finding_once_its_stay_is_open_the_item_asks_first_again(
         assert await service_pass(w, service) == claims(doc)
 
     run(scenario, tmp_path)
+
+
+def test_finding_a_window_ending_while_the_preview_reads_never_shows_a_slot_both_held_and_free(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 and S2 hold the lane's two slots, S1 under a window that ends while the preview is
+    being read (between its read of the holders and its read of the lane's free slots). The
+    reply reads every window at its computed_at: S1 is a holder and its slot is not free, so
+    the lane shows two held and none free, never two held and one free."""
+    from sortyard.api import handlers
+    from sortyard.kernel.store import open_stay_keys
+
+    async def scenario(w: World, service: Service) -> None:
+        await full_lane(w, service)
+        with w.connect() as conn:
+            row = conn.execute(
+                "UPDATE sortyard.item_slot SET release_at = clock_timestamp() + interval '0.5 s'"
+                " WHERE workspace_id = %s AND item_id = 'S1' RETURNING release_at",
+                (WS,),
+            ).fetchone()
+        assert row is not None
+        ends = row[0]
+        stays = open_stay_keys
+
+        def slow(*args: Any, **kwargs: Any) -> Any:  # the window ends between the reads
+            time.sleep(1.0)
+            return stays(*args, **kwargs)
+
+        monkeypatch.setattr(handlers, "open_stay_keys", slow)
+        doc = shown(w)
+        monkeypatch.setattr(handlers, "open_stay_keys", stays)
+        from datetime import datetime
+
+        assert datetime.fromisoformat(doc["computed_at"]) < ends  # read before it ended
+        assert doc["lanes"] == [{"lane": LANE, "slots": 2, "free": 0, "held": 2}]
+
+    run(scenario, tmp_path)
