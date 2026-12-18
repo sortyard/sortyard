@@ -28,6 +28,7 @@ from sortyard.kernel.states import (
     with_checking_limit,
 )
 from tests.old_tables import old_table
+from tests.pg import requires_postgres
 from tests.test_item_workflow import SILENT, Fakes, decided, kernel, one_timer, until
 
 # The item states of HARNESS-V3 section 3.1 and the owner the design gives each.
@@ -505,3 +506,55 @@ def test_the_shipped_and_derived_tables_load_with_history_on_building() -> None:
         assert states.load(derived).state("building").history
     earlier = (pathlib.Path(__file__).parent / "item_states_v9_build_cold.toml").read_text()
     assert not load(earlier).state("building").history
+
+
+# sy-fix-diff-hold-auto-direct, CASE 5: the decision state's auto-direct key. A table without it
+# escalates at the first hold (tests/test_fix_diff_review.py); the loader, and so
+# checkDefinition, takes it only on a decision state and only for outcomes the table can bring
+# to that decision.
+AUTO_DIRECT = 'auto-direct = ["unanswered-after-fix"]\n'
+
+
+def _moved_auto_direct(onto: str) -> str:
+    text = shipped_text()
+    assert text.count(AUTO_DIRECT) == 1
+    text = text.replace(AUTO_DIRECT, "")
+    return text.replace(f"\n[states.{onto}]\n", f"\n[states.{onto}]\n{AUTO_DIRECT}", 1)
+
+
+def test_auto_direct_is_a_decision_states_key_for_outcomes_the_table_produces() -> None:
+    table = shipped()
+    assert table.states["decision"].auto_direct == ("unanswered-after-fix",)
+    # Kept on the record an item pins, and absent from the record of a table without it.
+    assert from_record(to_record(table)).states["decision"].auto_direct == ("unanswered-after-fix",)
+    without = load(shipped_text().replace(AUTO_DIRECT, ""))
+    assert without.states["decision"].auto_direct == ()
+    assert "auto_direct" not in to_record(without)["states"]["decision"]["rules"]
+    with pytest.raises(StateTableError, match=r"'reviewing'.*decision state's rules"):
+        load(_moved_auto_direct("reviewing"))
+    made_up = shipped_text().replace(AUTO_DIRECT, 'auto-direct = ["never-produced"]\n')
+    with pytest.raises(StateTableError, match=r"'decision'.*never-produced"):
+        load(made_up)
+
+
+@pytest.fixture(scope="module")
+def definitions_api() -> Any:
+    from tests.api_harness import running_api
+
+    yield from running_api()
+
+
+@requires_postgres
+def test_check_definition_refuses_auto_direct_off_a_decision_or_for_an_unknown_outcome(
+    definitions_api: Any,
+) -> None:
+    check = "/definitions/state-table/check"
+    good = definitions_api.ws("POST", check, "operator", {"text": shipped_text()})
+    assert good.status == 200 and good.body == {"ok": True, "errors": []}, good.body
+    for text, named in (
+        (_moved_auto_direct("reviewing"), "'reviewing'"),
+        (shipped_text().replace(AUTO_DIRECT, 'auto-direct = ["never-produced"]\n'), "never"),
+    ):
+        bad = definitions_api.ws("POST", check, "operator", {"text": text})
+        assert bad.status == 200 and bad.body["ok"] is False, bad.body
+        assert any(named in e and "auto-direct" in e for e in bad.body["errors"]), bad.body

@@ -77,6 +77,7 @@ from sortyard.kernel import drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
     ASKED,
+    DIRECT,
     FIX,
     ORIGIN,
     PLANNER_OWNER,
@@ -611,6 +612,20 @@ def _held_review_findings(question: Payload) -> list[Any] | None:
     return [f for f in held["findings"] if isinstance(f, Mapping)]
 
 
+def _auto_direct_detail(question: Payload, held: list[Any]) -> dict[str, Any]:
+    """What the fix a table's own `direct` (`auto-direct`) sends the item to is handed: the head
+    the held review saw and its findings whole, as a person's direct with carry_held hands
+    them (the findings, as data, are the fix's to answer by key)."""
+    head = _asked_detail(question).get("head")
+    return {
+        "answered": {"answer": DIRECT, "auto": True},
+        **({"head": head} if isinstance(head, str) else {}),
+        "finding": f"{DIRECT}: one more fix round for the findings the review of the fix's diff"
+        f" held ({_asked_outcome(question)}), answered by the table (auto-direct)",
+        "findings": held,
+    }
+
+
 def _asked_needs(question: Payload) -> list[str]:
     """The needs the question a decision answers named (an unknown-need question's `needs`)."""
     held = _asked_detail(question)
@@ -862,6 +877,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     failed_on: str | None = None
     recheck_of: str | None = None
     table_answered: list[list[Any]] = []  # the questions the table has answered
+    # The outcomes the table has answered direct itself on this item (`auto-direct`): each once.
+    auto_directed: set[str] = set()
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
     # outcome moves the item on, so only a decision that comes straight back repeats.
@@ -1045,20 +1062,47 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 **{key: move.get(key) for key in ("outcome", "default", "action", "request")},
                 "detail": detail,
             }
-            try:
-                reply = await ctx.step(DECIDE_STEP, question)
-            except (StepFailed, LimitPassed):
-                reply = None
-            candidates: list[tuple[str, Any]] = [
-                ("policy", reply),
-                ("item", item_default),
-                # The loader checked that the table's own default qualifies.
-                ("table", {"answer": default.answer, "reverse": default.reverse}),
-            ]
-            source, chosen = next(c for c in candidates if _is_answer(c[1], state))
+            requested = question["cause"] == "request"
+            # A question whose outcome the table answers direct itself (`auto-direct`,
+            # sy-fix-diff-hold-auto-direct), the first time on the item: one more fix round with
+            # the held review's findings, whole, as a person's direct with carry_held hands them.
+            # The decision step is not asked (it escalates a fix-diff hold, whatever a policy
+            # says): the table answers. Only a table that lists the outcome does, so an item
+            # pinned earlier replays alike; a second such question goes to a person.
+            auto_held = (
+                _held_review_findings(question)
+                if not requested
+                and question["outcome"] in state.auto_direct
+                and question["outcome"] not in auto_directed
+                and DIRECT in state.next
+                else None
+            )
+            source: str
+            chosen: Any
+            if auto_held:
+                auto_directed.add(str(question["outcome"]))
+                source, chosen = (
+                    "table",
+                    {
+                        "answer": DIRECT,
+                        "reverse": "Send the item a decision request with a different answer.",
+                        "detail": _auto_direct_detail(question, auto_held),
+                    },
+                )
+            else:
+                try:
+                    reply = await ctx.step(DECIDE_STEP, question)
+                except (StepFailed, LimitPassed):
+                    reply = None
+                candidates: list[tuple[str, Any]] = [
+                    ("policy", reply),
+                    ("item", item_default),
+                    # The loader checked that the table's own default qualifies.
+                    ("table", {"answer": default.answer, "reverse": default.reverse}),
+                ]
+                source, chosen = next(c for c in candidates if _is_answer(c[1], state))
             answer: str = chosen["answer"]
             reverse: str = chosen["reverse"]
-            requested = question["cause"] == "request"
             # The question as a repetition compares it: an @ended reply's reason is for the
             # person to read, not a different question (two failures with other messages are
             # the same question asked again).
@@ -1069,6 +1113,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             again = again or question["cause"] in rules.never_causes[state.name]
             again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
+            escalate = escalate and not auto_held  # the table's own direct, given once
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
             # A head the merge gate held (R9): a person answers, never a policy or the table.
             escalate = escalate or question["cause"] == UNAPPROVED

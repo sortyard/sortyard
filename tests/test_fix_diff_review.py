@@ -1910,3 +1910,99 @@ def test_a_review_after_a_scope_waive_is_bounded_before_its_growth_is_judged() -
             w.cluster.finish(job_name(TENANT, item, n), report)
             said = launcher.observe(stay)
             assert said is not None and said["outcome"] == "unanswered-after-fix", (item, said)
+
+
+# sy-fix-diff-hold-auto-direct (I140, owner intent I132): a security or data-loss finding the
+# review of a fix's diff holds no longer waits for a person the first time. A table whose
+# decision state sets auto-direct = ["unanswered-after-fix"] (the shipped one) answers direct
+# itself, once per item, and the fix is handed the held findings whole; a second hold on the
+# item reaches a person, as before.
+
+
+def _fixes(w: World) -> list[dict[str, Any]]:
+    return [b for b in w.ran if b["mode"] == "fix"]
+
+
+def _decisions(w: World) -> list[dict[str, Any]]:
+    events = w.timeline("ITEM-1")
+    return [e["facts"]["decision"] for e in events if e["transition"].get("from") == "decision"]
+
+
+@requires_postgres
+def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_and_merges(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASES 1-3. The review of the first fix's diff holds a security finding the fix
+    introduced: the table answers direct in the same pass (no escalated stay, the slot kept),
+    the second fix is handed that finding whole (key, kind, file, text), the review of its diff
+    approves, and the item merges."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        assert "escalated" not in path and "admitted" not in path[path.index("fixing") :], path
+        first_fix = path.index("fixing")
+        held = path.index("reviewing", first_fix)
+        # From the held review through the decision to the second fix, in the same pass.
+        assert path[held : held + 3] == ["reviewing", "decision", "fixing"], path
+        assert path.count("fixing") == 2 and path.count("reviewing") == 3, path
+        (auto,) = [d for d in _decisions(w) if d.get("answer") == "direct"]
+        assert auto["source"] == "table", auto
+        assert auto["question"]["outcome"] == "unanswered-after-fix", auto
+        # CASE 2: the second fix gets the held review's findings whole, as data.
+        second = _fixes(w)[1]
+        assert second["finding"]["findings"] == [
+            {"key": "leak", "kind": "security", "file": "fix.txt",
+             "text": "The fix logs a token."},
+        ], second  # fmt: skip
+        assert second["answers"] == [{"key": "leak", "kind": "security"}], second
+        assert "The fix logs a token." in second["text"]
+        # CASE 3: the review of the second fix's diff is a fix-diff review of that finding.
+        third = [b for b in w.ran if b["mode"] == "review"][2]["text"]
+        assert "fix-diff-review" in third and '"key": "leak"' in third, third
+
+    asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=None))
+
+
+@requires_postgres
+def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 4. The review of the directed fix's diff holds again: the item goes to escalated,
+    the question offering the unanswered-after-fix answers, as before the key."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated", path
+        assert path.count("fixing") == 2, path
+        # The first hold: the table's direct; the second: a person, as before the key.
+        sources = [(d["answer"], d["source"]) for d in _decisions(w)]
+        assert sources[0] == ("direct", "table") and sources[1][0] == "escalate", sources
+        assert [d["question"]["outcome"] for d in _decisions(w)[:2]] == [
+            "unanswered-after-fix", "unanswered-after-fix",
+        ]  # fmt: skip
+        item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+        assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+        offered = shipped().states["decision"].answers["unanswered-after-fix"]
+        assert set(offered) <= set(item["question"]["answers"]), item["question"]
+
+    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=None))
+
+
+@requires_postgres
+def test_a_table_without_auto_direct_escalates_at_the_first_hold(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 5. A table without the key behaves as before: the first hold reaches a person."""
+    without = _without_auto_direct()
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated" and path.count("fixing") == 1, path
+        assert all(d["answer"] != "direct" for d in _decisions(w))
+
+    asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=without))
+
+
+def _without_auto_direct(text: str | None = None) -> str:
+    key = 'auto-direct = ["unanswered-after-fix"]\n'
+    text = shipped_text() if text is None else text
+    assert text.count(key) == 1
+    return text.replace(key, "")

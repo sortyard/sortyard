@@ -57,8 +57,12 @@ _RULE_KEYS = frozenset(
         "always-person",
         "running",
         "answers",
+        "auto-direct",
     }
 )
+#: The answer a decision state's `auto-direct` gives (sy-fix-diff-hold-auto-direct): one more fix
+#: round, with the held review's findings.
+DIRECT = "direct"
 
 
 class StateTableError(ValueError):
@@ -155,6 +159,10 @@ class State:
     #: On a decision state (D3): by the cause of a question, the answers a person may give it.
     #: Empty: the table names none, and any of its answers is asked for as before.
     answers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: On a decision state (sy-fix-diff-hold-auto-direct): the outcomes the table answers `direct`
+    #: itself, once per item, handing the fix the held review's findings whole. A second such
+    #: question on the item goes to a person as before. Empty: none (a person answers).
+    auto_direct: tuple[str, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -393,13 +401,23 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
         for cause, words in rules["answers"].items():
             if unknown := sorted(set(words) - set(state.next)):
                 raise _fail(name, f"answers.{cause} names {unknown}, which are not its answers")
-    decides = {"not_by_table", "always_person", "answers"} & set(rules)
+    if "auto-direct" in raw:
+        rules["auto_direct"] = _words(name, "auto-direct", raw["auto-direct"])
+        if state.decision and DIRECT not in state.next:
+            raise _fail(name, f"auto-direct answers {DIRECT}, which is not one of its answers")
+    decides = {"not_by_table", "always_person", "answers", "auto_direct"} & set(rules)
     if decides and not state.decision:
-        raise _fail(name, "not-by-table, always-person and answers are a decision state's rules")
+        raise _fail(
+            name,
+            "not-by-table, always-person, answers and auto-direct are a decision state's rules",
+        )
     if state.terminal and rules:
         raise _fail(name, "a terminal state has no rules")
     if state.decision and set(rules) - decides:
-        raise _fail(name, "a decision state takes only not-by-table, always-person and answers")
+        raise _fail(
+            name,
+            "a decision state takes only not-by-table, always-person, answers and auto-direct",
+        )
     return replace(state, **rules)
 
 
@@ -534,6 +552,20 @@ def load(text: str) -> StateTable:
             repeat_target = state.next[state.default.on_repeat]
             if repeat_target in RESOLVED or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
+            # An outcome the table answers direct itself must be one the table can bring here:
+            # an outcome of another state that leads to this decision.
+            brought = {
+                o
+                for s in states.values()
+                if not s.decision
+                for o, t in s.next.items()
+                if t == state.name
+            }
+            if unknown := sorted(set(state.auto_direct) - brought):
+                raise _fail(
+                    state.name,
+                    f"auto-direct names {unknown}, which no state's outcome leads here",
+                )
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
@@ -659,6 +691,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 states[state.name]["rules"]["answers"] = {
                     k: list(v) for k, v in state.answers.items()
                 }
+            if state.auto_direct:  # only when set, so an earlier record reads back the same
+                states[state.name]["rules"]["auto_direct"] = list(state.auto_direct)
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
@@ -686,6 +720,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "running": _duration(raw.get("running")),
         "start": _duration(raw.get("start")),
         "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
+        "auto_direct": tuple(raw.get("auto_direct") or ()),
     }
 
 

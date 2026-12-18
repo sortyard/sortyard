@@ -134,6 +134,12 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   `output-unavailable`, `unrelated-failure`, `unanswered-after-fix`, `result-unreadable`, and
   causes `no-progress`, `output-unavailable`;
 - `always-person` causes `no-progress`, `output-unavailable`;
+- `auto-direct` outcome `unanswered-after-fix` (sy-fix-diff-hold-auto-direct): the first such
+  question on an item is answered `direct` by the table itself, without asking the decision
+  step, and the fix it leads to is handed the held review's findings whole (as a person's
+  `direct` with `carry_held`); a second one on the item goes to a person as below. The loader
+  takes the key only on a decision state that answers `direct`, for outcomes some state leads
+  to it;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)
@@ -152,7 +158,8 @@ answer except `waive`, `defer` and `accept-out-of-scope` on a grave finding (tho
 
 [`decide`](../../../src/sortyard/lane/runtime.py#L650) runs in the kernel. A question whose detail carries the rule
 `fix-diff-review` is answered `escalate` before any policy is read (a held review of a fix's
-diff always goes to a person). Otherwise it reads the item's pinned policy (or the deployment's,
+diff goes to a person, except the first one on an item whose table lists its outcome in
+`auto-direct`, which the interpreter answers `direct` without asking this step). Otherwise it reads the item's pinned policy (or the deployment's,
 for an item admitted before pins), asks `Policy.decide`, and adds what a person's answer carries
 ([`policy.detail`](../../../src/sortyard/kernel/policy.py#L118): the head to go on from, findings closed or carried, a
 person's direction, an input version).

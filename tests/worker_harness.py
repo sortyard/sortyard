@@ -415,6 +415,19 @@ elif action == "review-many":
                  + f"At src/module_{n}.py:{n + 1}, " + "this needs a change. " * 15}
                 for n in range(60)]
         print(json.dumps({"verdict": "findings", "findings": many}))
+elif action == "review-introduce-security-then-approve":
+    # As review-introduce-security (its security finding anchored in a file), until the review
+    # of a fix that was handed that finding: it approves (sy-fix-diff-hold-auto-direct, CASE 3).
+    handed = brief()
+    text = handed.get("text", "")
+    if "fix-diff-review" in text and '"key": "leak"' in text:
+        print(json.dumps({"verdict": "approve", "checked": ["leak"], "evidence": ["git diff"]}))
+    else:
+        found = ({"key": "leak", "text": "The fix logs a token.", "kind": "security",
+                  "file": "fix.txt"}
+                 if "fix-diff-review" in text else
+                 {"key": "keep-me", "text": "Something to change.", "kind": "other"})
+        print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).
