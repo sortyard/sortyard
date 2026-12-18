@@ -95,9 +95,8 @@ SY-DEC-046 points 7–8.
 At launch the Job records the item's latest input version on its choice annotation. This is the
 same annotation that already keeps the provider and model, and `Launcher.chosen` reads it back.
 
-**R1 for unbound modes.** This is one shared fix in `manifest()`, and it ships with this build
-because the build adds two `UNBOUND` modes:
-- Every `UNBOUND` mode is filtered through `may_pass` as if a credential were chosen.
+**R1 for unbound modes.** Governing R1 already requires every Job's environment to be allow-listed. Today `manifest()` enforces that only on the path where a credential is chosen, so `UNBOUND` modes are not filtered. This build changes the enforcement in `manifest()` and ships it with this build, because the build adds two `UNBOUND` modes:
+- Every `UNBOUND` mode is filtered through `may_pass`, with or without a chosen credential.
 - The source detection recognises `CODEX_AUTH_JSON`, the configured Secret/key pairs, and aliases
   classified by the pair they resolve to.
 - Exactly one binding is then added: the review provider template's binding for the chosen provider.
@@ -131,7 +130,7 @@ emits, so they are unreachable. Planning is unchanged, as for design-stage items
 `observe`, under `Launcher._serial`, and reads the result first, outside any hold:
 - an inline result from the message, as `detail.get("design")` is read;
 - an overflow result through `_whole_spec(key="deliverable")`;
-- a malformed message takes the existing `ENDED` path to the table default.
+- a malformed message, or a result that cannot be recovered whole, goes to `needs-direction`: a person's decision, never the table default (R9; see section 6).
 
 It then bounds, redacts and checks the result. A draft's artifact must equal `artifact:<name>`, and a
 review must name the draft dispatch its brief carried.

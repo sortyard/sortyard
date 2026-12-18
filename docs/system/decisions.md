@@ -26,7 +26,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [`design-workflow.md`](../decisions/design-workflow.md) | SORTYARD-284 | 5 | Design of record, not built |
 | [`layered-persistence.md`](../decisions/layered-persistence.md) | SORTYARD-303 | 6, 7 | Design of record, not built |
 | [`environments-per-job-class.md`](../decisions/environments-per-job-class.md) | SORTYARD-294 | 14 | Design of record, not built |
-| [`workflow-noncode.md`](../decisions/workflow-noncode.md) | SORTYARD-299 | 5 | Design of record, not built |
+| [`workflow-noncode-settled.md`](../decisions/workflow-noncode-settled.md) | SORTYARD-299 | 5 | Design of record, not built (supersedes [`workflow-noncode.md`](../decisions/workflow-noncode.md)) |
 | [`steering-in-flight.md`](../decisions/steering-in-flight.md) | SORTYARD-301 | 8 | Design of record, not built |
 | [`concierge-routine-stops.md`](../decisions/concierge-routine-stops.md) | SORTYARD-302 | 11, 8 | Design of record, not built |
 | [`red-run-policy.md`](../decisions/red-run-policy.md) | SORTYARD-315 | 4, 16 | Analysis of record; changes no code |
