@@ -399,7 +399,7 @@ owner = "merge-adapter"
 limit = "30m"
 default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
-next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix", unreviewed = "reviewing", no-progress = "decision" }
+next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix", no-progress = "decision", unreviewed = "reviewing" }
 
 # A wait on a named need: a failed probe's (its gap item), one found during the work
 # (missing-dependency), one a person added to the set, or model capacity. It holds no slot; it
