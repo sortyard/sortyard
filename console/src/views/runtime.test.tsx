@@ -1922,10 +1922,23 @@ describe("the built-in evals view", () => {
   });
 
   test("CASE 2: no runs shows the empty note, not an error", async () => {
-    mockEvals([]);
+    // The answer is held until the view is on screen and the read was made; the empty note is
+    // asserted once that answer (no runs) has been delivered and read into the table.
+    let answer: (r: Response) => void = () => {};
+    const fn = mockApi(EVALS_VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views/evals") return Response.json(EVALS_VIEW);
+      if (u === "/v1/workspaces/ws-1/eval-runs") return new Promise<Response>((done) => (answer = done));
+      return undefined;
+    });
     history.replaceState(null, "", "/console/evals");
     render(<App />);
+    expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/eval-runs"));
+    await act(async () => answer(Response.json({ items: [], next_cursor: null })));
     expect(await screen.findByText("No eval runs in this workspace")).toBeTruthy();
+    // The note sits in the view's own table (connected to its root), the table's only body row.
+    expect(cells()).toEqual([["No eval runs in this workspace"]]);
+    expect(within(screen.getByRole("table")).queryAllByRole("link")).toEqual([]);
     expect(screen.getByRole("heading", { name: "Eval runs" })).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });

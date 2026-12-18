@@ -463,6 +463,11 @@ function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
     if (method !== "GET") calls.push(`${method} ${url}${init?.body ? ` ${init.body}` : ""}`);
+    // signin.py and routing: a write the cookie authenticates carries the console header naming
+    // the principal whose session this tab checked; none ("1", before the check) or another's
+    // is refused, whatever the session's role.
+    if (!bearer && method !== "GET" && headers["X-Sortyard-Console"] !== ME)
+      return problem(403, "the X-Sortyard-Console header must name the session's principal", "csrf");
     const person = ["admin", "operator", "viewer"].includes(role);
     const forbidden = (reason = "role") => problem(403, "not permitted", reason);
     const later = (bucket: "members" | "tokens", body: unknown) =>
@@ -733,6 +738,17 @@ test("CASE 3: an issued token's value is shown once with a copy control, and gon
   fireEvent.click(within(agent).getByRole("button", { name: "Issue token for sa-conductor" }));
   fireEvent.change(within(agent).getByLabelText("Agent role"), { target: { value: "sensor" } });
   expect((within(agent).getByRole("button", { name: "Issue" }) as HTMLButtonElement).disabled).toBe(true);
+  // An unscoped sensor issue is never sent (the fake, like the API, would refuse it 422).
+  const before = calls.length;
+  fireEvent.click(within(agent).getByRole("button", { name: "Issue" }));
+  expect(calls).toHaveLength(before);
+  const unscoped = await fetch(`${WS}/role-bindings/rb-agent/tokens`, {
+    method: "POST",
+    headers: { "X-Sortyard-Console": ME },
+    body: JSON.stringify({ agent_role: "sensor" }),
+  });
+  expect([unscoped.status, (await unscoped.json()).reason_code]).toEqual([422, "invalid"]);
+  calls.pop();
   fireEvent.change(within(agent).getByLabelText("Project"), { target: { value: "proj-a" } });
   fireEvent.click(within(agent).getByRole("button", { name: "Issue" }));
   const again = await within(agent).findByRole("dialog", { name: "New token" });
