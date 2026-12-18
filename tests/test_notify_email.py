@@ -591,3 +591,41 @@ def test_strict_case_3_sortyards_own_email_passes_the_stricter_fake(security: st
     assert len(fake.messages) == 2
     for received in fake.messages:
         assert fake.check(received.data) == ""
+
+
+@pytest.mark.parametrize(
+    ("header", "value"),
+    [
+        ("Message-ID", "not-an-id"),
+        ("Message-ID", "<no-at-sign>"),
+        ("Message-ID", "\v<n-1@example.org>"),
+        ("Message-ID", "<n-1@example.org>\f"),
+        ("Date", "yesterday"),
+        ("Date", "Thu, 17 Dec 2026 07:00:00 +0060"),
+        ("Date", "Thu, 17 Dec 2026 07:00:00 -0099"),
+        ("Date", "17 Dec 1899 07:00:00 +0000"),
+        ("Date", "\vThu, 17 Dec 2026 07:00:00 +0000"),
+        ("List-Unsubscribe", "https://example.org/no-brackets"),
+        ("List-Unsubscribe", "<https://example.org/%ZZ>"),
+        ("List-Unsubscribe", "<https://example.org/%4>"),
+        ("List-Unsubscribe", '<https://example.org/a"b>'),
+        ("List-Unsubscribe", "<mailto:leave@example.org?subject=%G1>"),
+    ],
+)
+def test_strict_case_2_a_malformed_single_field_gets_554_in_data_and_queues_nothing(
+    fake: FakeSMTP, header: str, value: str
+) -> None:
+    # The malformed value is the message's only such field, sent through SMTP DATA.
+    head = GOOD_HEAD.replace(
+        next(line for line in GOOD_HEAD.split("\r\n") if line.startswith(header + ":")),
+        f"{header}: {value}",
+    )
+    assert head.count(f"{header}:") == 1 and value in head
+    client = _signed_in(fake)
+    try:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail("notify@example.org", [TO.value], head + "\r\nbody\r\n")
+        assert refused.value.smtp_code == 554
+    finally:
+        client.close()
+    assert not fake.messages

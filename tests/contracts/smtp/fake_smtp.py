@@ -61,7 +61,7 @@ MESSAGE_ID = re.compile(rf"<{DOT_ATOM}@(?:{DOT_ATOM}|\[[\x21-\x5a\x5e-\x7e]*\])>
 DATE = re.compile(
     r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), )?(?P<day>\d{1,2}) "
     r"(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?P<year>\d{4}) "
-    r"(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))? (?:[+-]\d{4}|UT|GMT)"
+    r"(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2}))? (?:[+-]\d{2}(?P<zm>\d{2})|UT|GMT)"
 )
 ENCODED_WORD = re.compile(rb"=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=")
 COMMAND_LINE = 512
@@ -72,9 +72,16 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
+# RFC 3986 2: a URI is unreserved and reserved characters and %HH escapes, nothing else.
+URI_CHARACTERS = re.compile(r"(?:[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})+")
+
+
 def _is_list_url(url: str) -> bool:
-    """An RFC 2369 list URL this contract accepts: http(s) with an authority that parses (a host,
-    and a numeric port if one is given), or mailto an address."""
+    """An RFC 2369 list URL this contract accepts: RFC 3986 characters and escapes only, and
+    http(s) with an authority that parses (a host, and a numeric port if one is given), or
+    mailto an address."""
+    if not URI_CHARACTERS.fullmatch(url):
+        return False
     try:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme in ("http", "https"):
@@ -411,16 +418,22 @@ class FakeSMTP:
             return "an encoded word is over 75 characters (RFC 2047 2)"
 
         def value(name: str) -> str:
-            return re.sub(r"\r?\n", "", str(raw[name])).strip()
+            # RFC 5322 2.2.3 unfolding removes only a CRLF followed by WSP, and the whitespace
+            # around a field body is WSP (space, tab): no other control character is stripped.
+            return re.sub(r"\r?\n(?=[ \t])", "", str(raw[name])).strip(" \t")
 
         if not MESSAGE_ID.fullmatch(value("Message-ID")):
             return "Message-ID is not one <left@right> msg-id (RFC 5322 3.6.4)"
         date = DATE.fullmatch(value("Date"))
         if not date or not (
-            _is_calendar_date(int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"]))
+            int(date["year"]) >= 1900  # RFC 5322 3.3: a year of 1900 or later
+            and _is_calendar_date(
+                int(date["year"]), MONTHS.index(date["month"]) + 1, int(date["day"])
+            )
             and int(date["h"]) <= 23
             and int(date["m"]) <= 59
             and int(date["s"] or 0) <= 60
+            and int(date["zm"] or 0) <= 59  # RFC 5322 3.3: zone minutes 00-59
             and _weekday_matches(date)
         ):
             return "Date is not an RFC 5322 date-time (3.3)"
