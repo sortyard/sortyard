@@ -23,6 +23,7 @@ import pytest
 from sortyard.kernel import policy as policies
 from sortyard.kernel.item import MERGE_GATE_ENV, rules_of, send_request
 from sortyard.kernel.states import (
+    AUTO_DIRECT_LEVEL,
     State,
     StateTable,
     design_stage_text,
@@ -38,9 +39,34 @@ from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
 ENDED = {"merged", "escalated", "withdrawn"}
-# The shipped table without auto-direct (sy-fix-diff-hold-auto-direct): what these tests held
-# before the key, a person at the first hold of a fix's diff review (CASE 5: as before).
-BEFORE_AUTO = shipped_text().replace('auto-direct = ["unanswered-after-fix"]\n', "")
+# The shipped table, which has no auto-direct (sy-fix-diff-hold-auto-direct): a person at the
+# first hold of a fix's diff review (CASE 5: as before).
+BEFORE_AUTO = shipped_text()
+AUTO_DIRECT = 'auto-direct = ["unanswered-after-fix"]\n'
+_ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
+
+
+def with_auto_direct(text: str | None = None) -> str:
+    """A project's own table that turns auto-direct on: the shipped one (or `text`) at rules
+    level 10, its decision state naming unanswered-after-fix. Off in every shipped table."""
+    text = shipped_text() if text is None else text
+    assert text.count("\nversion = 9\n") == 1 and text.count(_ALWAYS) == 1
+    return text.replace("\nversion = 9\n", "\nversion = 10\n").replace(
+        _ALWAYS, _ALWAYS + AUTO_DIRECT
+    )
+
+
+AUTO = with_auto_direct()
+
+
+@pytest.fixture
+def adopts_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment names level 10 in its adopt setting: a project may adopt AUTO."""
+    from sortyard import definitions
+
+    monkeypatch.setenv(definitions.ADOPT_LEVEL_ENV, str(AUTO_DIRECT_LEVEL))
+
+
 EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 
@@ -1927,7 +1953,8 @@ def test_a_review_after_a_scope_waive_is_bounded_before_its_growth_is_judged() -
 
 # sy-fix-diff-hold-auto-direct (I140, owner intent I132): a security or data-loss finding the
 # review of a fix's diff holds no longer waits for a person the first time. A table whose
-# decision state sets auto-direct = ["unanswered-after-fix"] (the shipped one) answers direct
+# decision state sets auto-direct = ["unanswered-after-fix"] (a project's level 10 table: no
+# shipped table sets it) answers direct
 # itself, once per item, and the fix is handed the held findings whole; a second hold on the
 # item reaches a person, as before.
 
@@ -1943,7 +1970,7 @@ def _decisions(w: World) -> list[dict[str, Any]]:
 
 @requires_postgres
 def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_and_merges(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, adopts_auto: None
 ) -> None:
     """CASES 1-3. The review of the first fix's diff holds a security finding the fix
     introduced: the table answers direct in the same pass (no escalated stay, the slot kept),
@@ -1973,9 +2000,7 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
         third = [b for b in w.ran if b["mode"] == "review"][2]["text"]
         assert "fix-diff-review" in third and '"key": "leak"' in third, third
 
-    asyncio.run(
-        _run(tmp_path, "review-introduce-security-then-approve", check, adopted=shipped_text())
-    )
+    asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=AUTO))
 
 
 def _slot(w: World) -> dict[str, Any]:
@@ -1987,7 +2012,7 @@ def _slot(w: World) -> dict[str, Any]:
 
 @requires_postgres
 def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_fix(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, adopts_auto: None
 ) -> None:
     """CASE 1, as an operator reads it: the item's slot grant in the pickup preview during the
     first fix is the very grant it holds during the fix the table's direct sends it to (no
@@ -2002,7 +2027,7 @@ def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_f
         return len([b for b in w.ran if b["mode"] == "review"])
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
+        async with world(tmp_path, adopted=AUTO, actions=actions) as w:
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -2033,9 +2058,10 @@ _LEAK = {"key": "leak", "kind": "security", "file": "fix.txt", "text": "The fix 
 
 
 def _held(dropped: Any = 0, **more: Any) -> dict[str, Any]:
-    """A review of a fix's diff held as unanswered-after-fix (rule fix-diff-review)."""
-    detail = {"rule": "fix-diff-review", "head": HELD, "findings": [_LEAK], **more}
-    return {"outcome": "unanswered-after-fix", "detail": {**detail, "dropped": dropped}}
+    """A review of a fix's diff held as unanswered-after-fix (rule fix-diff-review), its report
+    proven whole by a worker's explicit count of 0 left out (`whole`, set by the lane)."""
+    detail = {"rule": "fix-diff-review", "head": HELD, "findings": [_LEAK], "whole": "count"}
+    return {"outcome": "unanswered-after-fix", "detail": {**detail, **more, "dropped": dropped}}
 
 
 def _through_hold(table: StateTable, held: dict[str, Any]) -> tuple[Fakes, str]:
@@ -2076,6 +2102,11 @@ def _through_hold(table: StateTable, held: dict[str, Any]) -> tuple[Fakes, str]:
         {"dropped": 2},  # findings left out to fit
         {"dropped": None},  # a report that does not say it is whole
         {"fix_diff": {"rule": "fix-diff-review", "earlier": 1, "answered": [], "unknown": [0]}},
+        # A report with dropped 0 but no proof: a worker before the count (texts trimmed, every
+        # key kept), recorded 0 by a kernel that defaulted it.
+        {"whole": None},
+        {"whole": "said-so"},  # no proof the lane sets
+        {"whole": "digest", "dropped": 3},  # read back whole, yet said to have left some out
     ],
 )
 def test_a_fix_diff_hold_not_read_whole_is_never_answered_by_the_table(
@@ -2086,11 +2117,11 @@ def test_a_fix_diff_hold_not_read_whole_is_never_answered_by_the_table(
     the first hold though the table sets auto-direct: the next fix would be handed only what
     the report kept, and its approval could merge the item with the rest unanswered."""
     held = _held(**({"dropped": 0} | cut))
-    fakes, ended = _through_hold(shipped(), held)
+    fakes, ended = _through_hold(load(AUTO), held)
     assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
     overflow = _held()
     overflow["detail"]["findings"] = [_LEAK, {"key": "more-blocking-findings", "text": "more"}]
-    fakes, ended = _through_hold(shipped(), overflow)
+    fakes, ended = _through_hold(load(AUTO), overflow)
     assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
 
 
@@ -2098,7 +2129,7 @@ def test_the_tables_direct_goes_to_the_fix_of_the_review_that_held_never_the_bui
     """A table that gives its review no review rules (no `review` key) still holds fix-diff
     reviews: the table's own direct goes to that review's fix Job, handed the held findings,
     not to the build `@fix` leads to before a review the table knows of."""
-    text = shipped_text().replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
+    text = AUTO.replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
     table = load(text)
     assert "reviewing" not in rules_of(table).review
     assert table.states["decision"].auto_direct == ("unanswered-after-fix",)
@@ -2113,7 +2144,7 @@ def test_the_tables_direct_goes_to_the_fix_of_the_review_that_held_never_the_bui
 
 @requires_postgres
 def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, adopts_auto: None
 ) -> None:
     """CASE 4. The review of the directed fix's diff holds again: the item goes to escalated,
     the question offering the unanswered-after-fix answers, as before the key."""
@@ -2132,7 +2163,7 @@ def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
         offered = shipped().states["decision"].answers["unanswered-after-fix"]
         assert set(offered) <= set(item["question"]["answers"]), item["question"]
 
-    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=shipped_text()))
+    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=AUTO))
 
 
 @requires_postgres
@@ -2140,7 +2171,7 @@ def test_a_table_without_auto_direct_escalates_at_the_first_hold(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 5. A table without the key behaves as before: the first hold reaches a person."""
-    without = _without_auto_direct()
+    without = shipped_text()  # no shipped table sets the key
 
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "escalated" and path.count("fixing") == 1, path
@@ -2149,8 +2180,68 @@ def test_a_table_without_auto_direct_escalates_at_the_first_hold(
     asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=without))
 
 
-def _without_auto_direct(text: str | None = None) -> str:
-    key = 'auto-direct = ["unanswered-after-fix"]\n'
-    text = shipped_text() if text is None else text
-    assert text.count(key) == 1
-    return text.replace(key, "")
+@pytest.mark.parametrize(
+    "rule",
+    [
+        # A cause a person always answers (always-person), and one the table may not answer.
+        (_ALWAYS, _ALWAYS.replace('"output-unavailable"', '"output-unavailable", "outcome"')),
+        (
+            'causes = ["no-progress", "output-unavailable"] }\n' + _ALWAYS,
+            'causes = ["no-progress", "output-unavailable", "outcome"] }\n' + _ALWAYS,
+        ),
+    ],
+)
+def test_a_cause_a_person_must_answer_is_never_sent_to_a_fix_by_the_tables_direct(
+    rule: tuple[str, str],
+) -> None:
+    """R9: with the hold's cause under always-person or not-by-table, the first hold escalates
+    to a person though the table sets auto-direct, and no second fix runs: the table's direct
+    leads to a fix only when it is the final answer."""
+    text = AUTO.replace(*rule)
+    assert text != AUTO
+    fakes, ended = _through_hold(load(text), _held())
+    assert ended == "escalated", fakes.states()
+    assert fakes.states().count("fixing") == 1 and len(fakes.calls_for("fixing")) == 1
+
+
+def test_only_a_report_the_lane_proves_whole_is_answered_by_the_tables_direct() -> None:
+    """R9, from the worker's report to the decision: a review result that counts what it left
+    out (the current worker says `dropped: 0`) is proven whole, and its hold goes back to fixing;
+    one from a worker before the count (no `dropped`: it may have trimmed texts and kept every
+    key) is not, nor one that only claims to be, and its hold goes to a person."""
+    from sortyard.lane.worker import fix_diff_bounded, outcome_of
+    from sortyard.services import worker as entry
+
+    verdict = {"verdict": "findings", "findings": [_LEAK]}
+    sent = entry._verdict(json.dumps(verdict), HELD)
+    assert sent["dropped"] == 0, sent  # the current worker says so, 0 too
+    legacy = {k: v for k, v in sent.items() if k != "dropped"}
+    takes = ["unanswered-after-fix"]
+    held_by: dict[str, Any] = {}
+    for name, result in (
+        ("counted", sent),
+        ("legacy", legacy),
+        ("claimed", {**legacy, "whole": "digest"}),
+        ("cut", {**sent, "dropped": 2}),
+    ):
+        read = outcome_of("reviewing", json.dumps(result), 0.0)
+        assert read is not None and read["outcome"] == "findings", (name, read)
+        held = fix_diff_bounded(read, [], takes)
+        assert held is not None and held["outcome"] == "unanswered-after-fix", (name, held)
+        held_by[name] = held
+    assert held_by["counted"]["detail"]["whole"] == "count"
+    for name in ("legacy", "claimed", "cut"):
+        assert "whole" not in held_by[name]["detail"], (name, held_by[name])
+    fakes, ended = _through_hold(load(AUTO), held_by["counted"])
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+    for name in ("legacy", "claimed", "cut"):
+        fakes, ended = _through_hold(load(AUTO), held_by[name])
+        assert ended == "escalated" and fakes.states().count("fixing") == 1, name
+
+
+def test_a_report_read_back_whole_by_its_digest_is_proven_whole() -> None:
+    """The proof a cut report gets once the lane reads its whole result back from the kept log
+    by its digest: the hold goes back to fixing with every finding."""
+    held = _held(dropped=None, whole="digest")
+    fakes, ended = _through_hold(load(AUTO), held)
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()

@@ -21,7 +21,8 @@ items:
 # The definition registry (SY-DEC-040).
 definitions:
   # The highest rules level a stored state table may be adopted at. Empty: every level the
-  # image reads. A new level is read by one release and adopted by the next: until the release
+  # image reads up to 9; level 10 (a decision state's auto-direct) is adopted only when this
+  # names it. A new level is read by one release and adopted by the next: until the release
   # that reads it is the rollback floor, pin this to the level before it.
   adoptLevel: ""
 

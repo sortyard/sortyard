@@ -46,6 +46,15 @@ _DEFAULT_KEYS = frozenset(
 
 #: The first rules level whose rules are all in the table (SY-DEC-040, amended 2026-12-06).
 RULES_IN_TABLE = 9
+#: The rules level that reads a decision state's `auto-direct` (sy-fix-diff-hold-auto-direct): a
+#: table names it only at this level or later, so a release that cannot replay the table's own
+#: direct never runs an item pinned to one, and a deployment adopts it only once its setting
+#: names this level (sortyard.definitions.ADOPT_LEVEL_ENV). The shipped tables stay below it.
+AUTO_DIRECT_LEVEL = 10
+#: The work states whose Jobs run in fix mode (sortyard.lane.worker.MODES; a test holds them
+#: equal): the only states a review's `findings` may lead to, so findings are handed to a fix,
+#: never to a build that starts the work over.
+FIX_MODE_STATES = ("fixing", "fixing-checks")
 _RULE_KEYS = frozenset(
     {
         "review",
@@ -584,11 +593,13 @@ def load(text: str) -> StateTable:
                     or fix.terminal
                     or fix.queue
                     or (fix.owner != EXECUTOR_OWNER)
+                    or fix.name not in FIX_MODE_STATES
                 ):
                     raise _fail(
                         state.name,
                         f"auto-direct: state {s.name!r} brings {sorted(state.auto_direct)} here, "
-                        "and its findings lead to no fix Job (a work state the executor owns)",
+                        "and its findings lead to no fix Job (a work state the executor owns "
+                        f"that runs in fix mode: {list(FIX_MODE_STATES)})",
                     )
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
@@ -621,6 +632,12 @@ def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> 
     keys = _RULE_KEYS & set(raw)
     if keys and version < RULES_IN_TABLE:
         raise _fail(name, f"{sorted(keys)}: rules level {RULES_IN_TABLE} keys (version = 9)")
+    if "auto-direct" in raw and version < AUTO_DIRECT_LEVEL:
+        raise _fail(
+            name,
+            f"auto-direct is a rules level {AUTO_DIRECT_LEVEL} key "
+            f"(version = {AUTO_DIRECT_LEVEL}); this table is level {version}",
+        )
     state = _state(name, {k: v for k, v in raw.items() if k not in _RULE_KEYS}, reasons)
     return _rules(name, raw, state) if keys else state
 

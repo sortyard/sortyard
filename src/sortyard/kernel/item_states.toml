@@ -294,10 +294,13 @@
 #   always-person = { causes = [..] }
 #                                  on the decision state: a person answers these, whatever
 #                                  answers first (version 8: no-progress)
-#   auto-direct = [..]             on the decision state: outcomes the table answers direct
-#                                  itself, once per item, handing the fix the held review's
-#                                  findings whole; the second such question goes to a person
-#                                  (only outcomes some state leads here; needs a direct answer)
+#   auto-direct = [..]             on the decision state, rules level 10 (version = 10) only:
+#                                  outcomes the table answers direct itself, once per item,
+#                                  handing the fix the held review's findings whole when the
+#                                  report is proven whole; the second such question goes to a
+#                                  person (only outcomes some state leads here; needs a direct
+#                                  answer; the review's findings lead to a fix-mode state).
+#                                  Not set here: a project's own level 10 table turns it on.
 #
 # A table at version 9 without a key has no such rule: a project that leaves progress off
 # reviewing, say, has no no-progress stop there. The definition registry checks a table before
@@ -450,10 +453,6 @@ decision = true
 owner = "decision-service"
 not-by-table = { outcomes = ["unknown-need", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure", "unanswered-after-fix", "repeat-finding", "result-unreadable"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
-# A review of a fix's diff the rule fix-diff-review held (sy-fix-diff-hold-auto-direct): the
-# table answers direct itself, once per item, and the fix is handed the held findings whole; a
-# second hold on the item goes to a person.
-auto-direct = ["unanswered-after-fix"]
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"

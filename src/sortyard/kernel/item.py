@@ -79,6 +79,7 @@ from sortyard.kernel.states import (
     ASKED,
     DIRECT,
     FIX,
+    FIX_MODE_STATES,
     ORIGIN,
     PLANNER_OWNER,
     RULES_IN_TABLE,
@@ -342,6 +343,13 @@ def _verified(
 CHECKING, REVIEWING = "checking", "reviewing"
 EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
+# The proof a review's findings report is whole (sy-fix-diff-hold-auto-direct, R9), which only
+# the lane's reading of a Job's result sets (sortyard.lane.worker.outcome_of and its read of the
+# kept log), never copied from what the Job wrote: read back whole from the kept log by its digest,
+# or reported with an explicit count of 0 left out by a worker that counts them. A report with
+# neither (a worker before the count trimmed texts and kept every key) proves nothing, and the
+# table never answers direct on it.
+WHOLE, WHOLE_BY_DIGEST, WHOLE_BY_COUNT = "whole", "digest", "count"
 OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
 RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the base head too (C3)
 # The head to merge is not the commit the item's last review saw, nor that commit with only merges
@@ -613,8 +621,9 @@ def _held_review_findings(question: Payload) -> list[Any] | None:
 
 
 def _whole_held_findings(question: Payload) -> list[Any] | None:
-    """The held review's findings (`_held_review_findings`) only when its report was whole: it
-    says it left none out (`dropped` is 0), names no overflow slot and no earlier finding whose
+    """The held review's findings (`_held_review_findings`) only when its report is proven whole
+    (WHOLE: read back by its digest, or counted 0 left out by a worker that counts), names no
+    overflow slot and no earlier finding whose
     answer is unknown. A report cut to fit may have left out a finding the next fix would never
     be handed (R9): a person answers it, as before. None when not whole or none were held."""
     held = _held_review_findings(question)
@@ -622,7 +631,12 @@ def _whole_held_findings(question: Payload) -> list[Any] | None:
     dropped = detail.get("dropped")
     record = detail.get("fix_diff")
     unknown = record.get("unknown") if isinstance(record, Mapping) else None
-    whole = type(dropped) is int and dropped == 0 and not unknown and not detail.get("unknown")
+    # Proven whole (WHOLE): by its digest, or by a worker's explicit count of 0. A `dropped` of 0
+    # alone is no proof: a kernel before the proof recorded 0 for a report that said nothing.
+    proof = detail.get(WHOLE)
+    counted = proof == WHOLE_BY_COUNT and type(dropped) is int and dropped == 0
+    proven = proof == WHOLE_BY_DIGEST and not (type(dropped) is int and dropped > 0)
+    whole = (counted or proven) and not unknown and not detail.get("unknown")
     if not held or not whole or any(f.get("key") == OVERFLOW_KEY for f in held):
         return None
     return held
@@ -636,7 +650,7 @@ def _auto_direct_fix(table: StateTable, origin: State | None) -> str | None:
     found = table.states.get(fix) if isinstance(fix, str) else None
     if found is None or found.decision or found.terminal or found.queue:
         return None
-    return found.name if found.owner == EXECUTOR else None
+    return found.name if found.owner == EXECUTOR and found.name in FIX_MODE_STATES else None
 
 
 def _auto_direct_detail(question: Payload, held: list[Any]) -> dict[str, Any]:
@@ -1098,12 +1112,18 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # pinned earlier replays alike; a second such question goes to a person.
             # Only on a report read whole (R9: a cut one goes to a person) and only to the fix
             # Job of the review that raised the hold, whatever else the table's direct names.
+            # Never where a person must answer whatever answers first: a cause the table may not
+            # answer (not-by-table) or always a person's (always-person), or a head the merge
+            # gate held.
             auto_fix = _auto_direct_fix(table, origin)
             auto_held = (
                 _whole_held_findings(question)
                 if not requested
                 and question["outcome"] in state.auto_direct
                 and question["outcome"] not in auto_directed
+                and question["cause"] not in rules.never_causes[state.name]
+                and question["cause"] not in rules.always_person[state.name]
+                and question["cause"] != UNAPPROVED
                 and state.next.get(DIRECT) == FIX
                 and auto_fix is not None
                 else None
@@ -1111,7 +1131,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             source: str
             chosen: Any
             if auto_held:
-                auto_directed.add(str(question["outcome"]))
                 source, chosen = (
                     "table",
                     {
@@ -1144,7 +1163,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             again = again or question["cause"] in rules.never_causes[state.name]
             again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
-            escalate = escalate and not auto_held  # the table's own direct, given once
+            escalate = escalate and not auto_held  # the table's own direct, given once (only
+            # on a cause no rule below gives a person: those are excluded from auto_held above)
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
             # A head the merge gate held (R9): a person answers, never a policy or the table.
             escalate = escalate or question["cause"] == UNAPPROVED
@@ -1155,6 +1175,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 assert default.on_repeat is not None
                 source, answer = "escalation" if escalate else "repeat", default.on_repeat
                 reverse = "Close the need, or send the item a decision with a different answer."
+            # The table's own direct stands only as the final answer: one escalated (or turned
+            # into a repeat) goes to a person as today, and is not counted as the item's one.
+            auto = bool(auto_held) and source == "table" and answer == DIRECT
+            if auto:
+                auto_directed.add(str(question["outcome"]))
             if answer == default.on_repeat and (bounded or source == "repeat"):
                 detail = {"need": NEED, "question": question}  # what a person must answer
             elif isinstance(chosen.get("detail"), Mapping):
@@ -1232,7 +1257,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # escalation recorded, else the stay the decision came from. Only a table that
                 # names @asked has it, so an item on an older table replays as it ran.
                 target = asked_state(table, question)
-            elif auto_held and auto_fix is not None:  # the table's own direct: the review's fix
+            elif auto and auto_fix is not None:  # the table's own direct: the review's fix
                 target = auto_fix
             elif target == FIX:  # a person's words for the work (D3): never a fix before review
                 target = fix_state(table, rules, question, reviewed)

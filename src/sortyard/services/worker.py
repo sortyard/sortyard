@@ -551,6 +551,9 @@ def _verdict(
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
+        # Said whatever it is, 0 too: a report that counts what it leaves out is whole by count
+        # (the kernel's `whole`), where one before the count proves nothing.
+        "dropped": 0,
     }
     # Room for the digest, kept from the start: it is added below when anything was cut.
     digest = {"sha256": full_digest(whole), "findings": len(whole["findings"])}

@@ -109,6 +109,9 @@ from sortyard.kernel.item import (
     UNANSWERED_AFTER_FIX,
     UNRELATED,
     VERDICTS,
+    WHOLE,
+    WHOLE_BY_COUNT,
+    WHOLE_BY_DIGEST,
     Owner,
     Payload,
     log_of,
@@ -1830,7 +1833,7 @@ def fix_diff_bounded(
         "unanswered": [i for i, key in enumerate(keys) if key in raised],
         **({"unknown": rest} if cut else {}),
     }
-    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
+    said = {k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail}
     # A security or data-loss finding holds whether the fix introduced it or left it unanswered
     # (the lead's decision of 12-08 10:00 AM ET, refining 06:16: the lead never merges with an
     # open security finding, so the queue does not either). A re-raised earlier finding holds
@@ -2239,7 +2242,15 @@ def outcome_of(
                 else f
                 for f in findings
             ]
-        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        detail.update(finding=key, findings=findings)
+        # How many findings the report left out, only as the worker said it: a worker before
+        # the count never says, and its report may have been cut with every key kept (texts
+        # trimmed), so it is never read as 0. Only an explicit 0 proves it whole by count
+        # (WHOLE_BY_COUNT, sy-fix-diff-hold-auto-direct); the kernel reads none as cut nothing.
+        if type(dropped := result.get("dropped")) is int and dropped >= 0:
+            detail["dropped"] = dropped
+            if dropped == 0:
+                detail[WHOLE] = WHOLE_BY_COUNT
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
@@ -3001,7 +3012,8 @@ class Launcher:
                 elif len(found) != count:
                     why = f"the full result has {len(found)} findings, the digest names {count}"
                 else:
-                    return got
+                    # Read back whole by its digest: proof that no finding was left out.
+                    return {**got, "detail": {**got["detail"], WHOLE: WHOLE_BY_DIGEST}}
         takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
         # A person decides: a table that takes result-unreadable never answers it itself; one
         # before it (table 9) takes unanswered-after-fix, which it never answers either; only a
