@@ -119,6 +119,24 @@ exception, a Job whose pod never starts, is recorded
 with proof from the kept log ([`_pre_gate_collected`](../../src/sortyard/lane/worker.py#L2260); #324). Collection
 does not depend on the item's state and never gives up on a timer.
 
+**Exception for bytes that no longer exist (lead decision, 2026-12-18).** A Job may also be released
+when part of a started container's log is provably gone at its source, so that no future read could
+collect it, and when everything that still exists has been collected. Two cases qualify:
+
+- **Rotated prefix:** kubelet rotated the log, and the earliest readable line is not the container's
+  first line (shown by the worker's start marker). All final results and every readable log byte are
+  then kept.
+- **Killed container:** the container was killed before printing its end line, at the deadline or by
+  a signal (exit code 128 or above). It is read to its end-of-file.
+
+In both cases the kept log records the missing range or the kill as a gap marker, `truncated` is set,
+and the record is durable before `Launcher.release` deletes the Job. Keeping the Job longer would
+collect nothing more. A log that is still growing, a failed read, or a missing start marker on a
+container that has not ended keeps the Job.
+
+This is narrower than the never-started exception. It never applies to bytes that are still
+readable.
+
 **Tests:** [`tests/test_two_party_audit_runs.py`](../../tests/test_two_party_audit_runs.py), `tests/test_job_log.py`,
 `tests/test_lane_worker.py`. **Status:** held.
 
