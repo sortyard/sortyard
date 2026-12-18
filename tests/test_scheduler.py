@@ -8,6 +8,8 @@ scheduler's only inputs are rows.
 
 from __future__ import annotations
 
+import asyncio
+import pathlib
 import random
 import threading
 import time
@@ -21,10 +23,13 @@ import pytest
 from sortyard.kernel.admission import Admission, Different, Refused, admit
 from sortyard.kernel.capabilities import CapabilityError, Lane, example_text, load
 from sortyard.kernel.ledger import queue
-from sortyard.kernel.scheduler import FIRST_RECORD_WINDOW, Scheduler
+from sortyard.kernel.scheduler import FIRST_RECORD_WINDOW, Scheduler, grant
+from sortyard.lane.jobs import ITEM_LABEL
+from sortyard.lane.worker import item_label
 from tests.api_harness import OTHER_WS, WS
-from tests.kernel_db import PROJECTS, SPEC, Connect, admitted, database, enter
+from tests.kernel_db import PROJECTS, SPEC, Connect, admitted, database, enter, record, transition
 from tests.pg import requires_postgres
+from tests.runtime_harness import VERIFY_TABLE, Service, World, drive, world
 from tests.worker_harness import LANE
 
 TWO = replace(LANE, slots=2)
@@ -550,3 +555,291 @@ def test_admitting_the_same_item_again_is_compared_with_what_it_was_admitted_wit
         with pytest.raises(Different):
             admit(conn, LANES, asking("A2"))
     assert links(connect) == [("D", "A2")]
+
+
+# sy-escalated-slot-grace CASES 1-4: a table whose escalated state says
+# slot = { release-after = "30m" } keeps the escalated item's grant through a short wait on a
+# person, and gives it back when the window ends. Run end to end: the kernel service as its
+# console script runs it, items admitted and answered over the API (tests/runtime_harness.py).
+_RELEASE = '[states.escalated]\nowner = "person"\nslot = "release"\n'
+assert VERIFY_TABLE.count(_RELEASE) == 1
+GRACE_TABLE = VERIFY_TABLE.replace(
+    _RELEASE, '[states.escalated]\nowner = "person"\nslot = { release-after = "30m" }\n'
+)
+
+
+def _grants(w: World) -> dict[str, Any]:
+    """The lane's grants: item -> when it was granted."""
+    with w.connect() as conn:
+        rows = conn.execute(
+            "SELECT item_id, granted_at FROM sortyard.item_slot WHERE workspace_id = %s", [WS]
+        ).fetchall()
+    return dict(rows)
+
+
+def _answer(w: World, item: str, answer: str) -> int:
+    body = {"answer": answer, "reason": "a person answers"}
+    return w.api.ws("POST", f"/items/{item}/requests", "operator", body).status
+
+
+def _launched(w: World, item: str) -> int:
+    """How many Jobs the cluster accepted for the item."""
+    label = item_label(WS, item)
+    return sum(
+        1
+        for exchange in w.cluster.exchanges
+        if exchange.method == "POST"
+        and exchange.path.endswith("/jobs")
+        and exchange.status == 201
+        and exchange.response["metadata"]["labels"][ITEM_LABEL] == label
+    )
+
+
+def _free(w: World) -> int:
+    """The lane's free slot count, as the pickup preview shows it."""
+    reply = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer")
+    assert reply.status == 200, reply.body
+    (lane,) = [lane for lane in reply.body["lanes"] if lane["lane"] == "walwarden"]
+    return int(lane["free"])
+
+
+async def _escalate_beside_a_queued_item(w: World, service: Service) -> None:
+    """E escalates on a lane of two slots, H holding the other one and X queued behind them."""
+    w.red_always, w.held = {"E"}, {"H", "X"}
+    for item in ("E", "H"):
+        assert w.admit(item).status == 201
+    await drive(w, service, lambda: set(_grants(w)) == {"E", "H"}, "E and H slotted")
+    assert w.admit("X").status == 201
+    await drive(w, service, lambda: w.states()["E"] == "escalated", "E escalated")
+    for _ in range(3):
+        await service.run_pass()
+        await w.turn()
+
+
+def _after_escalated(w: World, item: str) -> list[str]:
+    path = [
+        e["transition"]["to"]
+        for e in w.timeline(item)
+        if e["transition"]["name"] not in ("escalation", "admit")
+    ]
+    return path[path.index("escalated") + 1 :]
+
+
+@requires_postgres
+def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_back_to_work(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: under a table whose escalated state says slot = { release-after = "30m" }, an
+    item entering escalated keeps its grant, and the lane's free slot count does not grow (X,
+    queued, is not dispatched). CASE 2: answered within the window, it goes on to the answer's
+    state through admitted with no wait there and no second grant written."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=GRACE_TABLE) as w:
+            service = Service(w)
+            try:
+                await _escalate_beside_a_queued_item(w, service)
+                grants = _grants(w)
+                assert set(grants) == {"E", "H"}  # CASE 1: E keeps its grant
+                assert w.states()["X"] == "admitted" and _free(w) == 0
+                assert _answer(w, "E", "recheck") == 202
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states()["E"] not in ("escalated", "decision", "admitted"),
+                    "E back at work",
+                )
+                assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
+                assert w.states()["X"] == "admitted" and "X" not in _grants(w)
+            finally:
+                await service.kill()
+            assert _after_escalated(w, "E")[:3] == ["decision", "admitted", "checking"]
+
+    asyncio.run(scenario())
+
+
+# CASE 4 on the clock: a window of two minutes, waited out in real time, so nothing in the
+# database is edited and a window shorter or longer than the table's would fail it.
+GRACE_2M = VERIFY_TABLE.replace(
+    _RELEASE, '[states.escalated]\nowner = "person"\nslot = { release-after = "2m" }\n'
+)
+WINDOW = 120.0
+
+
+def _clock(w: World, item: str) -> float:
+    """Seconds since the item entered its state, by the database's clock."""
+    with w.connect() as conn:
+        row = conn.execute(
+            "SELECT extract(epoch FROM clock_timestamp() - entered_at) FROM sortyard.item"
+            " WHERE workspace_id = %s AND id = %s",
+            [WS, item],
+        ).fetchone()
+    assert row is not None
+    return float(row[0])
+
+
+def _grant_rows(w: World) -> list[tuple[Any, ...]]:
+    with w.connect() as conn:
+        return conn.execute(
+            "SELECT * FROM sortyard.item_slot WHERE workspace_id = %s ORDER BY item_id", [WS]
+        ).fetchall()
+
+
+async def _until(w: World, service: Service, item: str, seconds: float) -> None:
+    """Observer passes until the item has been in its state `seconds` by the database clock."""
+    while (left := seconds - _clock(w, item)) > 0:
+        await asyncio.sleep(min(left, 5.0))
+        await service.run_pass()
+        await w.turn()
+
+
+@requires_postgres
+def test_an_unanswered_window_survives_a_restart_then_releases_the_grant_to_the_queue(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 4: the window survives a kernel restart: E, escalated before it under a table whose
+    window is two minutes, holds its slot after it until the window ends (the pickup preview
+    shows no free slot and X stays queued, just before the boundary), and gives it back then,
+    with nothing in the database edited. CASE 3: then X, queued, is dispatched, and E's answer
+    after the window goes through admitted and waits for a slot."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=GRACE_2M) as w:
+            first = Service(w)
+            try:
+                await _escalate_beside_a_queued_item(w, first)
+            finally:
+                await first.kill()
+            assert set(_grants(w)) == {"E", "H"}
+            kept = _grant_rows(w)
+            assert _clock(w, "E") < WINDOW - 20, "the escalation took most of the window"
+            second = Service(w)  # the kernel restarts within the window
+            try:
+                # Not earlier: just before the window ends, E still holds its slot.
+                await _until(w, second, "E", WINDOW - 10)
+                for _ in range(3):
+                    await second.run_pass()
+                    await w.turn()
+                assert set(_grants(w)) == {"E", "H"} and w.states()["X"] == "admitted"
+                assert w.states()["E"] == "escalated" and _free(w) == 0
+                assert _grant_rows(w) == kept  # the grant as it was written, untouched
+                assert _clock(w, "E") < WINDOW, "the check ran after the window ended"
+                # Not never: once the window has ended, E's grant is given back and X, next in
+                # the queue, dispatched.
+                await _until(w, second, "E", WINDOW)
+                await drive(
+                    w,
+                    second,
+                    lambda: set(_grants(w)) == {"H", "X"} and w.states()["X"] != "admitted",
+                    "X takes E's slot and is dispatched",
+                )
+                assert w.states()["E"] == "escalated"
+                jobs = _launched(w, "E")
+                assert _answer(w, "E", "recheck") == 202  # answered after the window
+                await drive(w, second, lambda: w.states()["E"] == "admitted", "E queued again")
+                for _ in range(5):
+                    await second.run_pass()
+                    await w.turn()
+                assert w.states()["E"] == "admitted" and "E" not in _grants(w)
+                assert _launched(w, "E") == jobs  # it waits for a slot, with nothing launched
+            finally:
+                await second.kill()
+
+    asyncio.run(scenario())
+
+
+# The record step's grant writes, at the database (sy-escalated-slot-grace): each in the
+# transaction that records the stay, and only by the call that records it.
+def _window(connect: Connect, item: str) -> tuple[Any, Any] | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT release_at, release_paused FROM sortyard.item_slot"
+            " WHERE workspace_id = %s AND item_id = %s",
+            [WS, item],
+        ).fetchone()
+    return None if row is None else (row[0], row[1])
+
+
+def _slotted(connect: Connect, item: str) -> None:
+    queued(connect, item)
+    with connect() as conn:
+        grant(conn, WS, item, TWO.name)
+
+
+@requires_postgres
+def test_a_decision_that_sends_the_item_back_to_its_stay_keeps_the_stay_s_window(
+    connect: Connect,
+) -> None:
+    """A decision on the escalation that resumes it (a request that falls back to resume) hands
+    the stay its own window back, never none: the grant is still given back when it ends."""
+    _slotted(connect, "E")
+    enter(connect, "E", "escalated", releases=True, release_after=1.0)
+    deadline = _window(connect, "E")
+    assert deadline is not None and deadline[0] is not None
+    enter(connect, "E", "decision", releases=False)
+    assert _window(connect, "E") == (None, deadline[0])  # held aside while it is decided
+    enter(connect, "E", "escalated", releases=True, release_after=1.0, resumed=True)
+    assert _window(connect, "E") == (deadline[0], None)
+    time.sleep(1.2)
+    Scheduler(connect, LANES).sweep()
+    assert granted(connect) == []
+
+
+@requires_postgres
+def test_a_late_retry_of_the_escalation_never_rearms_the_window_of_an_item_back_at_work(
+    connect: Connect,
+) -> None:
+    """A record of the escalation retried after the answer took the item back to work writes
+    nothing: the grant stays the item's, with no window, and the sweep leaves it."""
+    _slotted(connect, "E")
+    escalated = transition(connect, "E", "escalated", release_after=1.0)
+    record(connect, escalated, releases=True)
+    for state in ("decision", "admitted", "checking"):
+        enter(connect, "E", state, releases=False)
+    assert _window(connect, "E") == (None, None)
+    record(connect, escalated, releases=True)  # the timed-out attempt, finishing late
+    record(connect, escalated, releases=False)
+    assert _window(connect, "E") == (None, None)
+    time.sleep(1.2)
+    Scheduler(connect, LANES).sweep()
+    assert granted(connect) == ["E"]
+
+
+@requires_postgres
+def test_an_answer_in_time_keeps_the_grant_however_long_the_decision_takes(
+    connect: Connect,
+) -> None:
+    """The answer moves the item out of the escalation before the window ends: the window ending
+    while the decision is made (and the sweep running then) gives nothing back, and the item
+    goes on with its grant."""
+    _slotted(connect, "E")
+    enter(connect, "E", "escalated", releases=True, release_after=1.0)
+    enter(connect, "E", "decision", releases=False)
+    time.sleep(1.2)
+    Scheduler(connect, LANES).sweep()
+    assert granted(connect) == ["E"]
+    enter(connect, "E", "admitted", releases=False)
+    assert granted(connect) == ["E"] and _window(connect, "E") == (None, None)
+
+
+@requires_postgres
+def test_an_ended_window_is_given_back_with_no_request_and_never_renewed(
+    connect: Connect,
+) -> None:
+    """The sweep the kernel runs each pass gives back a grant whose window has ended though no
+    item asks for a slot; and a next timed stay never renews a window that has ended, nor
+    extends one that runs (each stay keeps the earliest)."""
+    _slotted(connect, "E")
+    enter(connect, "E", "escalated", releases=True, release_after=1.0)
+    time.sleep(1.2)
+    Scheduler(connect, LANES).sweep()
+    assert granted(connect) == []
+
+    _slotted(connect, "F")
+    enter(connect, "F", "escalated", releases=True, release_after=1.0)
+    first = _window(connect, "F")
+    enter(connect, "F", "waiting", releases=True, release_after=3600.0)
+    assert _window(connect, "F") == first  # kept, not extended
+    time.sleep(1.2)
+    enter(connect, "F", "escalated", releases=True, release_after=3600.0)
+    assert granted(connect) == []  # ended: given back, not renewed
