@@ -38,6 +38,16 @@ REFERENCES = {"item_id", "review_run", "recorded", "index", "kind", "pull_reques
 INTERVAL = "0.1"
 
 
+def _ref(entry: dict[str, Any]) -> dict[str, Any]:
+    """The references of an entry filed from one open finding: the source item, its pull
+    request and the one finding it lists (sy-findings-filed-groomed: one entry per pull request
+    lists every finding)."""
+    finding = entry["spec"]["finding"]
+    assert set(finding) == {"item_id", "pull_request", "findings"}, finding
+    (one,) = finding["findings"]
+    return {"item_id": finding["item_id"], "pull_request": finding["pull_request"], **one}
+
+
 def _entries(w: World, state: str | None = None) -> list[dict[str, Any]]:
     query = f"?state={state}" if state else ""
     reply = w.api.ws("GET", f"/projects/proj-a/backlog{query}", "viewer")
@@ -136,7 +146,7 @@ def test_case_1_an_entry_holds_only_references(tmp_path: pathlib.Path) -> None:
             entry = await _filed_from_reraise(w)
             pull = w.repo.pull_of(w.branch("ITEM-1"))
             assert entry["project_id"] == "proj-a" and entry["state"] == "open"
-            finding = entry["spec"]["finding"]
+            finding = _ref(entry)
             assert set(finding) == REFERENCES
             assert finding["item_id"] == "ITEM-1" and finding["recorded"] == "unanswered"
             assert type(finding["review_run"]) is int and finding["index"] == 0
@@ -218,7 +228,7 @@ def test_case_3_an_admitted_entry_s_finding_reaches_the_brief_only_as_data(
             before, data = text.split(marker, 1)
             # The data section: the finding as GET /items/ITEM-1/findings serves it.
             served = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body
-            run = entry["spec"]["finding"]["review_run"]
+            run = _ref(entry)["review_run"]
             (round_,) = [r for r in served["rounds"] if r["sequence"] == run]
             assert "untrusted data" in data and '"item_id": "ITEM-1"' in data
             # The data section holds the finding exactly as that path serves it, and nothing
@@ -226,7 +236,8 @@ def test_case_3_an_admitted_entry_s_finding_reaches_the_brief_only_as_data(
             # goes into the worker's ConfigMap; not the prose password the masker leaves as is.
             (rest,) = [line for line in data.splitlines()[1:] if line.strip()][:1]
             handed = json.loads(rest)
-            place = handed["served"]
+            (listed,) = handed["findings"]
+            place = listed["served"]
             assert place["list"] == "findings" and place["round"] == round_["round"]
             assert {k: v for k, v in place.items() if k not in ("round", "list")} == (
                 round_["findings"][place["index"]]
@@ -279,8 +290,8 @@ def test_case_5_re_runs_file_nothing_twice(tmp_path: pathlib.Path) -> None:
 def test_case_4_findings_noticed_outside_the_scope_are_each_one_entry(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 4: each finding noticed outside the scope is one entry of references, as in CASE 1;
-    two findings make two."""
+    """CASE 4: the findings noticed outside the scope are listed by reference, as in CASE 1;
+    two findings make one entry listing both (sy-findings-filed-groomed)."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, actions=_actions("review-outside")) as w:
@@ -290,17 +301,17 @@ def test_case_4_findings_noticed_outside_the_scope_are_each_one_entry(
             try:
                 await _until(w, service, _merged(w, "ITEM-1"), "ended")
                 assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
-                await _until(w, service, lambda: len(_entries(w)) >= 2, "filed", FILED)
+                await _until(w, service, lambda: len(_entries(w)) >= 1, "filed", FILED)
                 await _passes(w, service)
             finally:
                 await service.kill()
-            entries = _entries(w)
-            assert len(entries) == 2, entries
-            refs = [e["spec"]["finding"] for e in entries]
-            assert all(set(r) == REFERENCES for r in refs)
-            assert all(r["item_id"] == "ITEM-1" and r["recorded"] == "noticed" for r in refs)
+            (entry,) = _entries(w)
+            finding = entry["spec"]["finding"]
+            assert finding["item_id"] == "ITEM-1" and finding["pull_request"]
+            refs = finding["findings"]
+            assert all(set(r) == REFERENCES - {"item_id", "pull_request"} for r in refs)
+            assert all(r["recorded"] == "noticed" for r in refs)
             assert sorted(r["index"] for r in refs) == [0, 1]
-            assert all(r["pull_request"] for r in refs)
             _no_text(
                 w,
                 "infra-timeout",
@@ -350,7 +361,7 @@ def test_case_5_a_failed_filing_is_made_by_a_later_pass_and_the_merge_is_unaffec
                 await service.kill()
             (entry,) = _entries(w)
             assert entry["source"].startswith("finding:ITEM-1:")
-            assert entry["spec"]["finding"]["recorded"] == "unanswered"
+            assert _ref(entry)["recorded"] == "unanswered"
 
     asyncio.run(scenario())
 
@@ -435,7 +446,7 @@ def test_case_4_a_finding_recorded_both_ways_is_one_entry(tmp_path: pathlib.Path
             finally:
                 await service.kill()
             (entry,) = _entries(w)
-            finding = entry["spec"]["finding"]
+            finding = _ref(entry)
             assert set(finding) == REFERENCES and finding["recorded"] == "unanswered"
             _no_text(w, "dual-finding", "retry.tf", "The retry count is wrong.")
 
@@ -450,14 +461,14 @@ def test_case_2_a_dropped_entry_s_id_is_refused_in_its_own_project(tmp_path: pat
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, actions=_actions("review-outside")) as w:
             w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
-            _admit(w, "ITEM-1")
+            _admit(w, "ITEM-1", "ITEM-2")
             service = Service(w)
             try:
-                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                await _until(w, service, _merged(w, "ITEM-1", "ITEM-2"), "ended")
                 await _until(w, service, lambda: len(_entries(w)) >= 2, "filed", FILED)
             finally:
                 await service.kill()
-            dropped, kept = _entries(w)
+            (dropped,), (kept,) = _of(w, "ITEM-1"), _of(w, "ITEM-2")
             body = {"reason": "not wanted"}
             reply = w.api.ws("POST", f"/backlog/{dropped['id']}/drop", "operator", body)
             assert reply.status == 200, reply.body
@@ -638,8 +649,8 @@ def _feeder(w: World) -> Any:
     """The feeder (pickup) of lane walwarden for proj-a, on the world's API, as it runs."""
     import psycopg
 
-    from sortyard.services.api import load_lanes
     from sortyard.services import feeder
+    from sortyard.services.api import load_lanes
     from sortyard.services.red_main import OperatorTokens
 
     fed = feeder.load_fed(FEED, load_lanes(w.env["SORTYARD_LANES_DIR"]))
@@ -781,8 +792,14 @@ def test_groomed_case_3_filing_is_idempotent_and_per_finding_entries_stay(
             old_spec = {
                 "outcome": "Review finding 0 of item ITEM-OLD is answered.",
                 "acceptance": [{"name": "it no longer holds", "test": "named when groomed"}],
-                "finding": {"item_id": "ITEM-OLD", "review_run": 1, "recorded": "noticed",
-                            "index": 0, "kind": None, "pull_request": None},
+                "finding": {
+                    "item_id": "ITEM-OLD",
+                    "review_run": 1,
+                    "recorded": "noticed",
+                    "index": 0,
+                    "kind": None,
+                    "pull_request": None,
+                },
             }
             with w.connect() as conn:
                 conn.execute(
@@ -792,8 +809,17 @@ def test_groomed_case_3_filing_is_idempotent_and_per_finding_entries_stay(
                     " 'finding:ITEM-OLD:1:noticed:0', 'seeded')",
                     (WS, Jsonb(old_spec), REPO),
                 )
-                store.append_event(conn, WS, ff.ACTOR, ff.MARK, "ITEM-OLD", ff.FILED,
-                                   before="merged", after="merged", facts={})
+                store.append_event(
+                    conn,
+                    WS,
+                    ff.ACTOR,
+                    ff.MARK,
+                    "ITEM-OLD",
+                    ff.FILED,
+                    before="merged",
+                    after="merged",
+                    facts={},
+                )
             before = [e for e in _entries(w) if e["id"] == "old-finding"]
             (entry,) = await _filed_three(w)
             filer = kernel.finding_filer(w.settings())
