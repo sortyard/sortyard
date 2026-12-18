@@ -2990,6 +2990,8 @@ def case_3_rebuilt_after_an_approval(routes: bool) -> Fakes:
     assert first_review["detail"]["recorded"] is None
     assert rebuilt["detail"]["head"] == FIXED_B
     assert rebuilt["detail"]["recorded"] is None, rebuilt["detail"]  # full, not a verify round
+    whole = rebuilt["detail"].get(policy.FULL_REVIEW)
+    assert whole is True, rebuilt["detail"]  # reviewed whole: no baseline of A's approval
     text = review_brief(rebuilt["detail"])
     assert "A verify round" not in text and "Review the change on" in text
     assert "CI found it green" not in text
@@ -3119,13 +3121,13 @@ def test_case_1_through_the_lane_runtime_ci_starts_only_after_the_review_approve
 
 
 @requires_postgres
-def test_case_3_through_the_lane_runtime_a_rebuilt_head_gets_an_ordinary_review(
+def test_case_3_through_the_lane_runtime_a_rebuilt_head_is_reviewed_whole(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 3, end to end: A is approved, CI is red on A, the fix reports a missing dependency;
-    the item plans again and builds B. B's reviewer is handed an ordinary review of the diff
-    since A: not a verify round, not the fix-only rule (which would drop its new findings), and
-    no CI result; GitHub merges B, after CI ran on it."""
+    the item plans again and builds B. B's reviewer is handed a review of the whole change
+    against the base, not only its diff since A: not a verify round, not the fix-only rule
+    (which would drop its new findings), and no CI result; GitHub merges B, after CI ran on it."""
     from sortyard.kernel.preflight import close_gap
     from sortyard.kernel.store import PgGapRegistry
     from tests.api_harness import WS
@@ -3176,6 +3178,8 @@ def test_case_3_through_the_lane_runtime_a_rebuilt_head_gets_an_ordinary_review(
             assert built_a, first_review
             text = rebuilt.brief["text"]
             assert "recorded" not in rebuilt.brief  # not a verify round
+            # Reviewed whole: the change against the base, not only its diff since A.
+            assert "since" not in rebuilt.brief and f"git diff {red[0]}" not in text, text
             assert "A verify round" not in text and "CI found it green" not in text
             assert "rule fix-diff-review" not in text  # new findings still block
             assert "Review the change on" in text

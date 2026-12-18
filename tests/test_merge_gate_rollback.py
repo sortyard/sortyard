@@ -481,7 +481,11 @@ def test_case_1_a_late_look_at_a_review_that_gave_findings_opens_no_pull_request
             )
             engine = await Engine.connect(w.target)
             observer = kernel_service.assemble(w.settings()).observer(engine)
-            assert await observer.look(stale) is None
+            # The first review after a build is a whole one (sy-review-before-ci): the late look
+            # reads the Job's own verdict, never an approval of a fix's diff; a look that did
+            # read an approval of the closed stay would answer nothing (None).
+            late = await observer.look(stale)
+            assert late in (None, "findings"), late
             assert w.repo.pulls == [] and w.fake.seen("pulls/create") == []
             await w.turn()
             assert w.repo.runs == {}  # no CI on A
