@@ -25,6 +25,11 @@ Built on the port:
   start; the same head refused three times in a row with no branch update between answers
   `conflict` ("merge refused"). That count is kept in the stay's detail (`refusals`), saved
   by the adapter's `count` and read back from the call, so it survives a restart.
+  Where the base requires a merge queue (branch protection or a ruleset: GraphQL
+  `isMergeQueueEnabled`), the green approved head is enqueued (`enqueuePullRequest`, its head
+  matched) instead, and the stay waits until GitHub reports the pull request merged; an ejection
+  answers `moved` (back to the checks) naming the merge group's failed check, and a second
+  ejection of the same head `no-progress`, for a person (sy-merge-queue-v2).
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that one repository, and for a repository declared with
   workflow-files asks for, and checks it was given, the workflows permission.
