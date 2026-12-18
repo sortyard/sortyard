@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -629,49 +630,64 @@ def _after_escalated(w: World, item: str) -> list[str]:
 # The window on a controlled clock (sy-flaky-slot-grace-window-test). Every window the kernel
 # reads is against the database's clock_timestamp() (sortyard.kernel.scheduler CUTOFF, the
 # record step's grant writes in sortyard.lane.runtime). The test database's search_path puts a
-# schema of the test's ahead of pg_catalog, holding a clock_timestamp() that is the real one
-# plus an offset the test sets: the window ends when the test moves the clock past it, never
-# because the machine was slow, and a 30-minute window cannot end by itself in a test's life.
-# The service connects after the clock is in place (a `Service` opens its own connections).
+# schema of the test's ahead of pg_catalog, holding a clock_timestamp() that reads one stored
+# time: it stands still, and moves only when the test sets it, so the window ends when the test
+# moves the clock past it, never because the machine was slow. The service connects after the
+# clock is in place (a `Service` opens its own connections).
 _CLOCK = "sy_test_clock"
+
+
+def _set_clock(w: World, at: datetime | None) -> None:
+    """Set the controlled clock to `at` (None: leave it where it is), and check that a new
+    connection reads exactly that time, twice, with no drift between."""
+    with w.connect() as conn:
+        row = conn.execute(
+            f"UPDATE {_CLOCK}.now_is SET at = COALESCE(%s, at) RETURNING at", [at]
+        ).fetchone()
+    assert row is not None and (at is None or row[0] == at), (at, row)
+    with w.connect() as conn:  # a new connection reads the stored time, and it stands still
+        first = conn.execute("SELECT clock_timestamp()").fetchone()
+        second = conn.execute("SELECT clock_timestamp()").fetchone()
+    assert first == second == row, (row, first, second)
 
 
 def _controlled_clock(w: World) -> None:
     with w.connect() as conn:
         conn.execute(f"CREATE SCHEMA {_CLOCK}")
-        conn.execute(f"CREATE TABLE {_CLOCK}.offset_by (by interval NOT NULL)")
-        conn.execute(f"INSERT INTO {_CLOCK}.offset_by VALUES (interval '0')")
+        conn.execute(f"CREATE TABLE {_CLOCK}.now_is (at timestamptz NOT NULL)")
+        conn.execute(f"INSERT INTO {_CLOCK}.now_is VALUES (pg_catalog.clock_timestamp())")
         conn.execute(
             f"CREATE FUNCTION {_CLOCK}.clock_timestamp() RETURNS timestamptz LANGUAGE sql"
-            f" VOLATILE AS $$ SELECT pg_catalog.clock_timestamp()"
-            f" + (SELECT by FROM {_CLOCK}.offset_by) $$"
+            f" VOLATILE AS $$ SELECT at FROM {_CLOCK}.now_is $$"
         )
         conn.execute(
             sql.SQL('ALTER DATABASE {} SET search_path = {}, pg_catalog, "$user", public').format(
                 sql.Identifier(conn.info.dbname), sql.Identifier(_CLOCK)
             )
         )
-    with w.connect() as conn:  # a new connection reads the controlled clock
-        row = conn.execute("SELECT clock_timestamp() - pg_catalog.clock_timestamp()").fetchone()
-        assert row is not None and abs(row[0].total_seconds()) < 1, row
+    _set_clock(w, None)
 
 
-def _clock_past_window(w: World, item: str, window: float) -> None:
-    """Move the controlled clock to a second after the item's window ends (its entry into the
-    stay plus `window`), as the kernel reads it."""
+def _window_end(w: World, item: str, window: float) -> datetime:
+    """When the item's window ends: its entry into the stay plus `window`, which is the time
+    the kernel wrote on its grant."""
     with w.connect() as conn:
-        conn.execute(
-            f"UPDATE {_CLOCK}.offset_by SET by = (SELECT entered_at FROM sortyard.item"
-            "   WHERE workspace_id = %s AND id = %s)"
-            " + make_interval(secs => %s) - pg_catalog.clock_timestamp()",
-            [WS, item, window + 1],
-        )
         row = conn.execute(
-            "SELECT clock_timestamp() > release_at FROM sortyard.item_slot"
-            " WHERE workspace_id = %s AND item_id = %s",
-            [WS, item],
+            "SELECT i.entered_at + make_interval(secs => %s), g.release_at"
+            " FROM sortyard.item AS i JOIN sortyard.item_slot AS g"
+            "   ON (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
+            " WHERE i.workspace_id = %s AND i.id = %s",
+            [window, WS, item],
         ).fetchone()
-    assert row == (True,), f"{item}'s grant does not end by the moved clock: {row}"
+    assert row is not None and row[0] == row[1], f"{item}'s grant has no window of {window}s: {row}"
+    end: datetime = row[0]
+    return end
+
+
+def _clock_at(w: World, item: str, window: float, by: float) -> None:
+    """Set the controlled clock `by` seconds after the item's window ends (before it, if
+    negative)."""
+    _set_clock(w, _window_end(w, item, window) + timedelta(seconds=by))
 
 
 async def _until_moved(w: World, service: Service, item: str, count: int, what: str) -> None:
@@ -691,7 +707,8 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
     item entering escalated keeps its grant, and the lane's free slot count does not grow (X,
     queued, is not dispatched). CASE 2: answered within the window, it goes on to the answer's
     state through admitted with no wait there and no second grant written. The window is on a
-    controlled clock, which stays inside it, so no real-time wait decides the outcome."""
+    controlled clock, set to the window's last second when E is answered, so no real-time wait
+    decides the outcome."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=GRACE_TABLE) as w:
@@ -702,6 +719,8 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 grants = _grants(w)
                 assert set(grants) == {"E", "H"}  # CASE 1: E keeps its grant
                 assert w.states()["X"] == "admitted" and _free(w) == 0
+                _clock_at(w, "E", GRACE_SECONDS, -1)  # the last second of E's window
+                assert _free(w) == 0
                 assert _answer(w, "E", "recheck") == 202
                 await _until_moved(w, service, "E", 3, "E through decision and admitted")
                 assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
@@ -717,9 +736,11 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
 def test_an_item_answered_after_its_window_loses_its_grant_to_the_queue(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Under the same 30-minute window and the controlled clock: moved past E's window, the
-    sweep gives E's grant back and X, queued, takes it and is dispatched. E answered then goes
-    through admitted and waits there for a slot, with no grant and nothing launched."""
+    """Under the same 30-minute window and the controlled clock: moved past E's window and E
+    answered before any sweep has run (its ended grant still in the table), the answer does
+    not revive the grant: X, queued ahead of E (Y waits on it), takes the slot and is
+    dispatched, and E goes through admitted and waits there for a slot, with no grant and
+    nothing launched."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=GRACE_TABLE) as w:
@@ -728,17 +749,25 @@ def test_an_item_answered_after_its_window_loses_its_grant_to_the_queue(
             try:
                 await _escalate_beside_a_queued_item(w, service)
                 assert set(_grants(w)) == {"E", "H"} and w.states()["X"] == "admitted"
-                _clock_past_window(w, "E", GRACE_SECONDS)
+                # Y, blocked by X, puts X first in the queue (held-first), ahead of E, admitted
+                # before it: the slot E gives back is X's to take, whichever asks first.
+                assert w.admit("Y", blocked_by=["X"]).status == 201
+                # Past E's window with the observer paused: E's grant, ended, is still there
+                # (no sweep has run) when the answer comes. The answer must not revive it.
+                _clock_at(w, "E", GRACE_SECONDS, 1)
+                assert set(_grants(w)) == {"E", "H"} and w.states()["E"] == "escalated"
+                jobs = _launched(w, "E")
+                assert _answer(w, "E", "recheck") == 202
                 await drive(
                     w,
                     service,
-                    lambda: set(_grants(w)) == {"H", "X"} and w.states()["X"] != "admitted",
-                    "X takes E's slot and is dispatched",
+                    lambda: (
+                        set(_grants(w)) == {"H", "X"}
+                        and w.states()["X"] != "admitted"
+                        and len(_after_escalated(w, "E")) >= 2
+                    ),
+                    "X takes E's slot and is dispatched, E answered back in the queue",
                 )
-                assert w.states()["E"] == "escalated"
-                jobs = _launched(w, "E")
-                assert _answer(w, "E", "recheck") == 202
-                await _until_moved(w, service, "E", 2, "E through decision to admitted")
                 for _ in range(5):
                     await service.run_pass()
                     await w.turn()
