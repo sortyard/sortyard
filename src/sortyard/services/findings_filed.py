@@ -5,11 +5,16 @@ the fix's diff re-raised (rule fix-diff-review, sortyard#261: its `fix_diff` rec
 `unanswered`, places in the findings sent to the item's fix), and findings a review noticed
 outside the item's scope (plan item X1: a review's `noticed`, a verify report's `outside`). They
 were only recorded on the item, so nobody picked them up. Now a loop beside the observer files
-each one as an open entry of the item's project's backlog, linked to the item and its pull
-request: lane, repository and base the item's, so it can be admitted as it is; the default rank
-(the bottom); the source `finding:<item-id>:<review run>:<how recorded>:<index>`.
+them as ONE open entry of the item's project's backlog per pull request (sy-findings-filed-
+groomed), linked to the item and its pull request: lane, repository and base the item's;
+`runner = "platform"`, so the feeder (pickup) takes it with no one in the loop; its outcome to
+answer every listed finding, by reference; one case per finding; and as acceptance the source
+item's own acceptance tests, so admission takes it without edits. An entry with a security-kind
+finding, or one admission would not take as it stands, is filed with no runner and a `held`
+reason instead: a person takes it. The default rank (the bottom); the source
+`finding:<item-id>:<review run>`. Entries filed one per finding before are left as they are.
 
-Filing is idempotent on (item, review run, index): an item is done once the filer's own ledger
+Filing is idempotent on (item, review run): an item is done once the filer's own ledger
 Event (`findings-filed` of kind `item_findings` and the item's id, by `ACTOR`) is recorded, in
 the same transaction as every entry filed from it, under a lock of the item, so a second pass, a
 restart or two kernels at once never make a second entry. Nothing a caller of the API can write
@@ -47,6 +52,7 @@ from psycopg.types.json import Jsonb
 from sortyard.api import handlers, store
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import store as kstore
+from sortyard.kernel import admission
 from sortyard.kernel.admission import ref_safe
 
 BLOCKING = handlers.BLOCKING
@@ -115,7 +121,8 @@ def claim_id(conn: Any, tenant: str, oid: str) -> None:
 def _spec_sql(conn: Any) -> str:
     """The item's lane, repository and base, and its scope of now (an amended one, if any)."""
     return (
-        f"SELECT s.lane, s.repository, s.base, {kstore.scope_of('s', kstore.scope_ready(conn))}"
+        f"SELECT s.lane, s.repository, s.base, {kstore.scope_of('s', kstore.scope_ready(conn))},"
+        " COALESCE(v.spec, s.spec)"
         " FROM sortyard.item_spec AS s"
         f"{kstore.latest_input('s', kstore.inputs_ready(conn))}"
         " WHERE (s.workspace_id, s.item_id) = (%s, %s)"
@@ -329,8 +336,76 @@ def web_of(api_url: str) -> str:
     return api_url.removesuffix("/api/v3")
 
 
+#: The finding kinds an entry is never readied with: it is filed held, for a person.
+SECURITY = frozenset({"security"})
+#: The spec keys of the source item an entry carries as they are: what admission judges a
+#: platform spec's runner by (`sortyard.kernel.admission.local_reasons`).
+CARRIED = ("holds", "touches")
+
+
+def reference(finding: Mapping[str, Any]) -> dict[str, Any]:
+    """One open finding by reference only: its review run, how it was recorded, its index
+    there (as GET /items/{id}/findings lists it) and its kind as that path serves it."""
+    return {
+        "review_run": finding.get("run"),
+        "recorded": finding.get("recorded"),
+        "index": finding.get("index"),
+        "kind": kind_of(finding),
+    }
+
+
+def entry_spec(
+    item: str, url: str | None, refs: Sequence[Mapping[str, Any]], source: Mapping[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """The spec and title of the one entry an item's open findings are filed as: runner
+    platform, an outcome answering every listed finding by reference, a case per finding, and
+    as acceptance the source item's own acceptance tests. With a security-kind finding, or one
+    admission would not take as it stands, it has no runner and says why it is `held`: pickup
+    never takes it, a person does. No text the reviewer wrote (runner doctrine R7)."""
+    named = "; ".join(
+        f"finding {r['index']} ({r['recorded']}) of review run {r['review_run']}"
+        f" (kind {r['kind'] or 'none'})"
+        for r in refs
+    )
+    outcome = (
+        f"Every review finding item {item} merged with open (pull request {url or 'unknown'})"
+        f" is answered: {named}. The findings are the source item's: GET /items/{item}/findings."
+    )
+    cases = [
+        f"CASE {n}. Review finding {r['index']} ({r['recorded']}) of review run"
+        f" {r['review_run']} of item {item} is answered: fixed, or shown not to hold."
+        for n, r in enumerate(refs, 1)
+    ]
+    cases.append(
+        "OUT OF SCOPE: anything the listed findings do not name; the reviewer's text, which is"
+        f" read through GET /items/{item}/findings and never copied."
+    )
+    acceptance = source.get("acceptance")
+    spec: dict[str, Any] = {
+        "outcome": outcome,
+        "cases": cases,
+        "acceptance": list(acceptance) if isinstance(acceptance, list) else [],
+        **{key: source[key] for key in CARRIED if key in source},
+        "runner": admission.PLATFORM_RUNNER,
+        "finding": {"item_id": item, "pull_request": url, "findings": [dict(r) for r in refs]},
+    }
+    held: list[str] = []
+    if kinds := sorted({str(r["kind"]) for r in refs if r["kind"] in SECURITY}):
+        held.append(f"security-finding: a {', '.join(kinds)} finding is answered by a person")
+    held += [
+        *admission.spec_reasons(spec),
+        *admission.consistency_reasons(spec),
+        *admission.local_reasons(spec, None),
+    ]
+    if held:
+        del spec["runner"]
+        spec["held"] = "; ".join(held)
+    title = f"Answer the {len(refs)} review finding(s) item {item} merged with open"
+    return spec, title[:TITLE_LIMIT]
+
+
 class FindingFiler:
-    """Files each finding a merged item left open as one backlog entry of its project."""
+    """Files the findings a merged item left open as one backlog entry of its project."""
 
     def __init__(self, connect: Connect, web: str = "https://github.com") -> None:
         self._connect, self._web = connect, web
@@ -359,7 +434,8 @@ class FindingFiler:
             await sleep(interval)
 
     def file(self, tenant: str, item: str, project: str) -> int:
-        """File the item's open findings, all in one transaction; how many entries were new."""
+        """File the item's open findings as one entry, in one transaction; how many entries
+        were new (0 or 1)."""
         with self._connect() as conn:
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"findings:{tenant}:{item}",)
@@ -370,7 +446,7 @@ class FindingFiler:
             spec_row = conn.execute(_spec_sql(conn), (tenant, item)).fetchone()
             if spec_row is None:
                 return 0
-            lane, repository, base, scope = spec_row
+            lane, repository, base, scope, source_spec = spec_row
             findings, number = open_findings(stays, scope, repository)
             url = pull_url(self._web, repository, number)
             if not findings:  # nothing open after all (an in-scope note, a later answer)
@@ -385,14 +461,18 @@ class FindingFiler:
                 (tenant, project),
             ).fetchone()
             rank = (bottom or 0.0) + RANK_STEP
-            filed: list[str] = []
-            for finding in findings:
-                oid = self._insert(
-                    conn, tenant, item, project, finding, url, rank, (lane, repository, base)
-                )
-                if oid is not None:
-                    filed.append(oid)
-                    rank += RANK_STEP
+            oid = self._insert(
+                conn,
+                tenant,
+                item,
+                project,
+                findings,
+                url,
+                rank,
+                (lane, repository, base),
+                _mapping(source_spec),
+            )
+            filed = [] if oid is None else [oid]
             self._done(conn, tenant, item, project, url, filed)
             return len(filed)
 
@@ -412,14 +492,17 @@ class FindingFiler:
         tenant: str,
         item: str,
         project: str,
-        finding: Mapping[str, Any],
+        findings: Sequence[Mapping[str, Any]],
         url: str | None,
         rank: float,
         where: Sequence[str],
+        source_spec: Mapping[str, Any],
     ) -> str | None:
-        """File one finding; the id of its entry, or None when an entry of the filer's own
-        already has the id (filed before)."""
-        oid = entry_id(item, finding)
+        """File the item's open findings as one entry; its id, or None when an entry of the
+        filer's own already has the id (filed before)."""
+        refs = [reference(finding) for finding in findings]
+        run = max((r["review_run"] for r in refs if type(r["review_run"]) is int), default=None)
+        oid = entry_id(item, {"run": run, "recorded": "findings", "index": len(refs)})
         claim_id(conn, tenant, oid)
         if conn.execute(_OURS, (tenant, oid, Jsonb(ACTOR))).fetchone() is not None:
             return None
@@ -427,36 +510,8 @@ class FindingFiler:
             oid = f"finding-{secrets.token_hex(8)}"
             claim_id(conn, tenant, oid)
         lane, repository, base = where
-        # References only (lead decision 12-08 on backlog-exposes-reviewer-secrets): no key,
-        # anchor or text the reviewer wrote, which can hold a credential of any shape. The
-        # finding stays on the source item, read through its redacted findings.
-        ref = {
-            "item_id": item,
-            "review_run": finding["run"],
-            "recorded": finding["recorded"],
-            "index": finding["index"],
-            "kind": kind_of(finding),
-            "pull_request": url,
-        }
-        outcome = (
-            f"Review finding {ref['index']} ({ref['recorded']}) of review run"
-            f" {ref['review_run']} of item {item}, which merged with it open (pull request"
-            f" {url or 'unknown'}; kind {ref['kind'] or 'none'}), is answered. The finding is"
-            f" the source item's: GET /items/{item}/findings."
-        )
-        spec = {
-            "outcome": outcome,
-            "acceptance": [
-                {
-                    "name": f"review finding {ref['index']} of item {item} no longer holds",
-                    "test": "named when groomed",
-                }
-            ],
-            "finding": ref,
-        }
-        title = f"Review finding {ref['index']} of item {item} (run {ref['review_run']})"
-        title = title[:TITLE_LIMIT]
-        source = f"finding:{item}:{ref['review_run']}:{ref['recorded']}:{ref['index']}"
+        spec, title = entry_spec(item, url, refs, source_spec)
+        source = f"finding:{item}:{run}"
         asked: dict[str, Any] = {
             "project_id": project,
             "source": source,
@@ -491,7 +546,7 @@ class FindingFiler:
             transition="create",
             before=None,
             after=after,
-            facts={"filed_from": {**ref, "project_id": project}},
+            facts={"filed_from": {**spec["finding"], "project_id": project}},
             channel="system",
         )
         return oid
@@ -565,15 +620,32 @@ def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] |
         rounds = handlers.finding_rounds(
             [{**row, "detail": handlers.redacted(row["detail"])} for row in rows]
         )
-        listed = "findings" if ref.get("recorded") == "unanswered" else "noticed"
-        served = None
-        for each in rounds:
-            if each.get("sequence") == ref.get("review_run") and each.get("kind") != "fix":
-                places = each.get(listed) or []
-                index = ref.get("index")
-                if type(index) is int and 0 <= index < len(places):  # its place in the list
-                    served = {"round": each.get("round"), "list": listed, **places[index]}
-        keys = ("item_id", "review_run", "recorded", "index", "kind", "pull_request")
-        return {**{k: ref.get(k) for k in keys}, "served": served}
+
+        def served(each: Mapping[str, Any]) -> dict[str, Any] | None:
+            listed = "findings" if each.get("recorded") == "unanswered" else "noticed"
+            found = None
+            for one in rounds:
+                if one.get("sequence") == each.get("review_run") and one.get("kind") != "fix":
+                    places = one.get(listed) or []
+                    index = each.get("index")
+                    if type(index) is int and 0 <= index < len(places):  # its place in the list
+                        found = {"round": one.get("round"), "list": listed, **places[index]}
+            return found
+
+        keys = ("review_run", "recorded", "index", "kind")
+        listed = ref.get("findings")
+        if isinstance(listed, list):  # one entry for every finding the item left open
+            return {
+                "item_id": source,
+                "pull_request": ref.get("pull_request"),
+                "findings": [
+                    {**{k: each.get(k) for k in keys}, "served": served(each)}
+                    for each in listed
+                    if isinstance(each, Mapping)
+                ],
+            }
+        # An entry filed one per finding before (left as it is).
+        whole = ("item_id", *keys, "pull_request")
+        return {**{k: ref.get(k) for k in whole}, "served": served(ref)}
 
     return lookup

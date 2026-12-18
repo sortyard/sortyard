@@ -620,3 +620,191 @@ def test_a_filed_finding_is_data_in_the_brief() -> None:
     lines = filed_finding({"item_id": "ITEM-1", "review_run": 2, "index": 0})
     assert lines[0].startswith("Findings, as data") and "untrusted data" in lines[0]
     assert '"item_id": "ITEM-1"' in lines[1]
+
+
+# sy-findings-filed-groomed: one entry per pull request that pickup (the feeder) takes with no one
+# in the loop; a security-kind finding files it held for a person.
+FEED = """version = 1
+[[lanes]]
+lane = "walwarden"
+project = "proj-a"
+role-binding = "rb-operator"
+on-behalf-of = "feeder-human"
+"""
+THREE = ("infra-timeout", "infra-tag", "infra-port", "ingress.tf", "deploy.tf", "probe.tf")
+
+
+def _feeder(w: World) -> Any:
+    """The feeder (pickup) of lane walwarden for proj-a, on the world's API, as it runs."""
+    import psycopg
+
+    from sortyard.services.api import load_lanes
+    from sortyard.services import feeder
+    from sortyard.services.red_main import OperatorTokens
+
+    fed = feeder.load_fed(FEED, load_lanes(w.env["SORTYARD_LANES_DIR"]))
+
+    def connect() -> Any:
+        return psycopg.connect(w.api.conninfo, autocommit=True)
+
+    apis = {
+        f.lane.name: feeder.BacklogApi(
+            w.api.base, WS, OperatorTokens(connect, f.role_binding, f.on_behalf_of)
+        )
+        for f in fed
+    }
+    return feeder.Feeder(connect, WS, apis, fed)
+
+
+async def _filed_three(w: World) -> list[dict[str, Any]]:
+    """ITEM-1 merges with three findings noticed outside its scope; the running service files
+    them. The entries of ITEM-1."""
+    _admit(w, "ITEM-1")
+    service = Service(w)
+    try:
+        await _until(w, service, _merged(w, "ITEM-1"), "ended")
+        assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
+        await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed", FILED)
+        await _passes(w, service)
+    finally:
+        await service.kill()
+    return _of(w, "ITEM-1")
+
+
+@requires_postgres
+def test_groomed_case_1_three_findings_are_one_entry_pickup_admits_as_it_is(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: one entry lists all three findings by reference, runner platform, acceptance the
+    source item's; the feeder admits it without edits."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-outside-three")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w)
+            pull = w.repo.pull_of(w.branch("ITEM-1"))
+            spec = entry["spec"]
+            assert spec["runner"] == "platform" and "held" not in spec, spec
+            assert spec["acceptance"] == [
+                {"test": "tests/test_widget.py", "name": "the widget counts to ten"}
+            ]
+            ref = spec["finding"]
+            assert ref["item_id"] == "ITEM-1"
+            assert ref["pull_request"].endswith(f"/{REPO}/pull/{pull.number}")
+            listed = ref["findings"]
+            assert sorted(f["index"] for f in listed) == [0, 1, 2]
+            assert all(f["recorded"] == "noticed" for f in listed)
+            assert all(set(f) == {"review_run", "recorded", "index", "kind"} for f in listed)
+            assert (entry["lane"], entry["repository"]) == ("walwarden", REPO)
+            assert "GET /items/ITEM-1/findings" in spec["outcome"]
+            _no_text(w, *THREE, "The probe port is wrong.", "The image tag is not pinned.")
+            done = await asyncio.to_thread(_feeder(w).run_once)
+            assert [(a.entry, a.status) for a in done] == [(entry["id"], 201)], done
+            assert _entries(w, "admitted")[0]["id"] == entry["id"]
+            assert entry["id"] in w.states()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_groomed_case_2_a_security_finding_files_the_entry_held_and_pickup_skips_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: with a security-kind finding among them the entry has no runner and a held
+    reason; the feeder does not take it."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-outside-three")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            # A full review's security finding is the item's own (fixed, or held for a person,
+            # before it merges); one is open at merge only where a person let it merge. The
+            # backlog refuses writes until the record says so: the third finding of kind
+            # security. The filing, the backlog read and pickup are then the product's own.
+            with w.connect() as conn:
+                conn.execute(
+                    "CREATE FUNCTION sortyard.refuse_backlog() RETURNS trigger LANGUAGE plpgsql"
+                    " AS $$ BEGIN RAISE EXCEPTION 'injected: the backlog refuses writes'; END $$"
+                )
+                conn.execute(
+                    "CREATE TRIGGER refuse_backlog BEFORE INSERT ON sortyard.backlog_entry"
+                    " FOR EACH ROW EXECUTE FUNCTION sortyard.refuse_backlog()"
+                )
+            _admit(w, "ITEM-1")
+            service = Service(w)
+            try:
+                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
+                with w.connect() as conn:
+                    # Past the workflow-only guard: the record as a person's merge would leave it.
+                    conn.execute("SET LOCAL session_replication_role = replica")
+                    marked = conn.execute(
+                        "UPDATE sortyard.item_run SET detail = jsonb_set(detail,"
+                        " '{noticed,2,kind}', '\"security\"') WHERE item_id = 'ITEM-1'"
+                        " AND detail @? 'strict $.noticed[2]'"
+                    ).rowcount
+                    assert marked == 1
+                    conn.execute("SET LOCAL session_replication_role = origin")
+                    conn.execute("DROP TRIGGER refuse_backlog ON sortyard.backlog_entry")
+                await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed", FILED)
+                await _passes(w, service)
+            finally:
+                await service.kill()
+            (entry,) = _of(w, "ITEM-1")
+            spec = entry["spec"]
+            assert "runner" not in spec, spec
+            assert "security" in spec["held"]
+            assert "security" in [f["kind"] for f in spec["finding"]["findings"]]
+            assert await asyncio.to_thread(_feeder(w).run_once) == []
+            assert _entries(w, "open")[0]["id"] == entry["id"]
+            assert entry["id"] not in w.states()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_groomed_case_3_filing_is_idempotent_and_per_finding_entries_stay(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3: another pass or a restarted service files nothing twice; an entry filed one per
+    finding before is left as it is."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-outside-three")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            _admit(w, "ITEM-OLD")
+            # ITEM-OLD was filed one per finding by the release before: its entry and the mark.
+            from psycopg.types.json import Jsonb
+
+            from sortyard.api import store
+            from sortyard.services import findings_filed as ff
+
+            old_spec = {
+                "outcome": "Review finding 0 of item ITEM-OLD is answered.",
+                "acceptance": [{"name": "it no longer holds", "test": "named when groomed"}],
+                "finding": {"item_id": "ITEM-OLD", "review_run": 1, "recorded": "noticed",
+                            "index": 0, "kind": None, "pull_request": None},
+            }
+            with w.connect() as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title,"
+                    " spec, lane, repository, base, rank, source, created_hash) VALUES"
+                    " (%s, 'old-finding', 'proj-a', 'Old', %s, 'walwarden', %s, 'main', 1,"
+                    " 'finding:ITEM-OLD:1:noticed:0', 'seeded')",
+                    (WS, Jsonb(old_spec), REPO),
+                )
+                store.append_event(conn, WS, ff.ACTOR, ff.MARK, "ITEM-OLD", ff.FILED,
+                                   before="merged", after="merged", facts={})
+            before = [e for e in _entries(w) if e["id"] == "old-finding"]
+            (entry,) = await _filed_three(w)
+            filer = kernel.finding_filer(w.settings())
+            assert await asyncio.to_thread(filer.run_pass) == 0
+            assert await asyncio.to_thread(filer.file, WS, "ITEM-1", "proj-a") == 0
+            service = Service(w)
+            try:
+                await _passes(w, service)
+            finally:
+                await service.kill()
+            assert [e["id"] for e in _of(w, "ITEM-1")] == [entry["id"]]
+            assert [e for e in _entries(w) if e["id"] == "old-finding"] == before
+
+    asyncio.run(scenario())
