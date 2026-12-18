@@ -4,7 +4,7 @@ import { InertText } from "../catalog/text";
 import { NotifyLink } from "../settings/Notifications";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
-import { consoleSegments, isBindLink, routeParamNames, viewTarget } from "../views/runtime";
+import { consoleSegments, isBindLink, paramsFromPositional, routeParamNames, viewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -185,8 +185,13 @@ export function Shell({
   const noView = !pending && !bindLink && route.path !== "" && !fixed && !target;
   // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
   const itemId = noView || target || chosen || bindLink ? undefined : route.item;
+  // The open view's route parameters by name: at its own route (`/items/<id>`) or at its canonical
+  // path (`/v/<view_id>/<id>`, what a navigation entry opens), named by the view's route template.
+  const targetRoute = target ? views.find((v) => v.id === target.viewId)?.spec?.route : undefined;
+  const targetParams: Record<string, string> =
+    target?.params ?? (target?.positional && typeof targetRoute === "string" ? paramsFromPositional(targetRoute, target.positional) : {});
   // The item open now: the item page's, or the item_id of a view opened at an item's route.
-  const currentItem = itemId ?? target?.params?.item_id;
+  const currentItem = itemId ?? (Object.hasOwn(targetParams, "item_id") && targetParams.item_id !== "" ? targetParams.item_id : undefined);
   // A view's navigation entry carries the route parameters the shell knows (project_id: the
   // project picked above; item_id: the item open now); one whose route needs a parameter the
   // shell lacks cannot be opened here, and says what to choose first.
@@ -201,8 +206,14 @@ export function Shell({
     if (navMissing(v).length) return null;
     return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
   };
-  const navHint = (v: ConsoleView): string =>
-    navMissing(v).includes("item_id") ? "Open an item to open this view" : "Pick a project to open this view";
+  // What to choose first, only for what the shell can supply: an item (open one) or a project (pick
+  // one); a view needing anything else is not opened from here, and says only that.
+  const navHint = (v: ConsoleView): string => {
+    const missing = navMissing(v);
+    if (missing.some((n) => n !== "item_id" && n !== "project_id")) return "Not available from the navigation";
+    if (missing.includes("item_id")) return "Open an item to open this view";
+    return "Pick a project to open this view";
+  };
   const notifyId = notifyRoute ? route.notify : undefined;
 
   return (
