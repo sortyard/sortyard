@@ -1555,6 +1555,14 @@ def record_worker_acts(
         ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
         # The one Job deleted with no result collected: its pod was known never to start.
         ("delete", {"reason": "its pod never started"} if acts.get("unstarted") else None),
+        # A release resumed: its results were collected and its pods let go before the delete
+        # was interrupted; the next sweep deleted it (`Launcher.release`).
+        (
+            "delete",
+            {"reason": "its release was resumed after its results were collected"}
+            if acts.get("released")
+            else None,
+        ),
     ):
         if after is None:
             continue

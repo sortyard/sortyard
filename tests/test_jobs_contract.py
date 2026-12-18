@@ -429,3 +429,93 @@ def test_a_pods_log_is_asked_for_as_the_api_server_answers_it() -> None:
             urllib.request.urlopen(asked, timeout=10)
         assert refused.value.code == 406
         cluster.violations.clear()  # the refused read above was this test's own
+
+
+# --- sy-jobs-release-crash-resume: a release interrupted after its pods were let go -------------
+
+
+def _released_then_crashed(w: Any) -> str:
+    """ITEM-1's dispatch-1 build Job ran, then failed at its deadline (its pod, held until
+    collected, only marked for deletion). The item's end sweeps it: its results are collected
+    and its pod let go, and the kernel crashes before the Job is deleted (the delete never
+    lands). Answers the Job's name; its pod is gone, the Job is still there."""
+    from sortyard.lane.jobs import DeleteRefused
+    from tests.test_lane_worker import TENANT, call, result
+
+    w.collecting = True
+    w.launcher().launch(call("ITEM-1", "building", 1))
+    name = job_name(TENANT, "ITEM-1", 1)
+    w.cluster.finish(name, result("built"), condition=False)
+    w.cluster.fail(name)
+    w.cluster.refuse_named[("DELETE", "job", name)] = 503  # the crash: no delete lands
+    with pytest.raises(DeleteRefused):
+        w.launcher().collect_all(TENANT, "ITEM-1")
+    del w.cluster.refuse_named[("DELETE", "job", name)]
+    assert w.cluster.names("job") == [name]
+    assert not [pod for pod in w.cluster.names("pod") if pod.startswith(name)]  # let go
+    return name
+
+
+def _deletes(w: Any) -> list[dict[str, Any]]:
+    return [entry[-1] for entry in w.acted if entry[-1].get("report") is None]
+
+
+def test_case_1_a_release_interrupted_before_the_delete_is_finished_by_the_next_sweep() -> None:
+    """CASE 1: a crash after the Job's pods were let go and before its delete leaves the Job;
+    the next sweep deletes it, recording that release once (never as a pod that never
+    started), and a sweep after that records nothing more."""
+    from tests.test_lane_worker import TENANT, world
+
+    with world() as w:
+        name = _released_then_crashed(w)
+        assert _deletes(w) == []
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == []
+        assert w.cluster.names("job") == []
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == []
+        assert _deletes(w) == [{"report": None, "pushed": None, "released": True}]
+        assert [entry[5] for entry in w.acted if entry[-1].get("released")] == [name]
+
+
+def test_case_2_a_job_with_no_collection_record_is_not_deleted_by_the_recovery() -> None:
+    """CASE 2 (R4): a Job that completed (its pod ran and succeeded) and whose pod was let go
+    with no record of its collection (by hand, or a kernel before the record) looks like an
+    interrupted release, but nothing proves its results were collected: the sweep keeps it,
+    deletes nothing and records no release (nor a pod that never started)."""
+    from sortyard.lane.jobs import COLLECT_FINALIZER
+    from tests.test_lane_worker import TENANT, call, result, world
+
+    with world() as w:
+        w.collecting = True
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        name = job_name(TENANT, "ITEM-1", 1)
+        w.cluster.finish(name, result("built"))
+        pod = w.cluster._pod_of(name)
+        assert COLLECT_FINALIZER in pod["metadata"]["finalizers"]
+        w.cluster.objects.pop(("pod", pod["metadata"]["name"]))  # let go, unrecorded
+        assert w.launcher().collect_all(TENANT, "ITEM-1") == [name]  # kept
+        assert w.cluster.names("job") == [name]
+        assert _deletes(w) == []
+
+
+def test_case_3_concurrent_sweeps_release_a_job_once() -> None:
+    """CASE 3: two kernels sweep the interrupted release at once (the second's sweep runs in
+    full between the first's read and its delete). The Job is deleted once and its release is
+    recorded once, by the sweep whose delete it was."""
+    from tests.test_lane_worker import TENANT, world
+
+    with world() as w:
+        name = _released_then_crashed(w)
+        first, second = w.launcher(), w.launcher()
+        port: Any = first._jobs
+        real = port._call
+        raced: list[list[str]] = []
+
+        def racing(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+            if method == "DELETE" and path.endswith(f"/jobs/{name}") and not raced:
+                raced.append(second.collect_all(TENANT, "ITEM-1"))
+            return real(method, path, *args, **kwargs)
+
+        port._call = racing
+        assert first.collect_all(TENANT, "ITEM-1") == []
+        assert raced == [[]] and w.cluster.names("job") == []
+        assert _deletes(w) == [{"report": None, "pushed": None, "released": True}]

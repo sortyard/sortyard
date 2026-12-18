@@ -79,6 +79,14 @@ JSON_PATCH = "application/json-patch+json"
 # results unread (the Job's deadline, an eviction, the garbage collector), and a Job that has
 # ended with no pod listed had none, or had it collected already: positive evidence.
 COLLECT_FINALIZER = "sortyard.dev/collect"
+# On a worker Job: its release record, written by `KubeJobs._release` once its results were
+# collected and before the first pod is let go (`COLLECT_FINALIZER` taken off): the uids of the
+# pods collected, and whether they were let go as never starting. A release interrupted after
+# that (a crash between letting the pods go and deleting the Job) leaves a Job whose pods are
+# gone; the record is what tells the next sweep that they were collected (R4), so it deletes
+# the Job, recording that release, rather than reading it as one that never had a pod. A held
+# Job whose pods are gone with no record was never proven collected: it is kept.
+RELEASED = "sortyard.dev/released"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -128,6 +136,10 @@ class JobStatus:
     #: What each of its pods wrote, by pod (the order read): one pod's empty or failed message
     #: never hides another's report or sealed start record.
     pods: tuple[PodResult, ...] = field(default=(), compare=False)
+    #: Its release was begun once its results were collected (its `RELEASED` record) and was
+    #: interrupted after its pods were let go: no pod is left, and it is final. The next sweep
+    #: deletes it (`Launcher.release`), recording that release once.
+    released: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,11 +205,13 @@ class Jobs(Protocol):
         """The Job's status with what each of its pods' containers that has ended wrote, read
         fresh, whatever its Job-level condition says; nothing when no Job has the name."""
 
-    def delete_collected(self, name: str, collected: JobStatus) -> None:
+    def delete_collected(self, name: str, collected: JobStatus) -> bool:
         """Delete the Job with its pods, brief and per-job secret, letting go only the pod
         versions `collected` read, each final; anything else listed now refuses the whole
         delete (`Uncollected`). The port's one delete of a Job: its one caller is R4's rule
-        (`sortyard.lane.worker.Launcher.release`), which hands it only what it collected."""
+        (`sortyard.lane.worker.Launcher.release`), which hands it only what it collected.
+        Whether this call deleted the Job (False: gone already, or deleted by another sweep in
+        between), so a release is recorded by the one sweep that made it."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
@@ -315,6 +329,20 @@ def _reports(message: str) -> bool:
     except ValueError:
         return False
     return isinstance(said, dict) and isinstance(said.get("outcome"), str)
+
+
+def _release_record(job: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The Job's release record (`RELEASED`), None when it has none or one not well formed."""
+    text = ((job.get("metadata") or {}).get("annotations") or {}).get(RELEASED)
+    if not isinstance(text, str):
+        return None
+    try:
+        record = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or not isinstance(record.get("pods"), list):
+        return None
+    return record
 
 
 def _phase(job: Mapping[str, Any]) -> str:
@@ -564,7 +592,18 @@ class KubeJobs:
         # every pod will never start (`_release`), and those are let go only as such: with none
         # left it never had one that started, though its delete was refused after (R4).
         quiet = phase != RUNNING or bool((job.get("spec") or {}).get("suspend"))
-        final = all(_pod_final(pod) for pod in pods) and (bool(pods) or (quiet and held))
+        # Its release record (`RELEASED`): its pods were collected, then let go. With none of
+        # them left, its release was interrupted before the delete: final, to be deleted.
+        record = _release_record(job)
+        released = not pods and quiet and held and record is not None
+        # Held, ended, no pod and no record: it never had a pod, unless its controller counted
+        # one that succeeded (a pod that ran to its end): that pod was let go with no record of
+        # its collection (by hand, or a kernel before the record), and the Job is kept, never
+        # deleted on what was not proven collected (R4). A failed Job's count includes pods
+        # killed before they started, so it is no such proof.
+        ran = bool((job.get("status") or {}).get("succeeded"))
+        bare = not pods and quiet and held and record is None and not ran
+        final = all(_pod_final(pod) for pod in pods) and (bool(pods) or released or bare)
         # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
         # container, the first pod's that wrote something, and for push the first report.
         read: list[PodResult] = []
@@ -634,9 +673,22 @@ class KubeJobs:
         reason = (failed or [""])[0]
         # Its pod never starts, or it ended with no pod while its pods are held: it never had
         # one (the one exception, recorded as such by `Launcher._collect`).
-        unstarted = (bool(pods) and len(never) == len(pods)) or (not pods and quiet and held)
+        unstarted = (
+            (bool(pods) and len(never) == len(pods))
+            or bare
+            or (released and bool((record or {}).get("unstarted")))
+        )
         return JobStatus(
-            phase, message, exits, reason, messages, tuple(live), final, unstarted, tuple(read)
+            phase,
+            message,
+            exits,
+            reason,
+            messages,
+            tuple(live),
+            final,
+            unstarted,
+            tuple(read),
+            released,
         )
 
     def _delete(self, path: str) -> None:
@@ -657,12 +709,13 @@ class KubeJobs:
         options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
         self._call("DELETE", path, options, absent=(404, 409))
 
-    def delete_collected(self, name: str, collected: JobStatus) -> None:
+    def delete_collected(self, name: str, collected: JobStatus) -> bool:
         """Delete the Job with everything it made, once its pods are let go: only the pod
         versions `collected` read (`results`), each final, are; any other pod listed now (a
         replacement, one changed since the read, one whose container still runs) refuses the
         whole delete (`Uncollected`), and the Job is kept, to be collected again. There is no
-        other delete of a Job: what was collected is always given (R4)."""
+        other delete of a Job: what was collected is always given (R4). Whether this call
+        deleted the Job: a sweep that finds it gone, or loses the delete to another, did not."""
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector. Until the Job's pods are let go, a failure
         # (a fresh read, a list, a patch) is collection not established: `Uncollected`, kept
@@ -674,11 +727,14 @@ class KubeJobs:
             raise
         except JobsError as error:
             raise Uncollected(f"{name} not let go, kept: {error}") from error
+        deleted = False
         if job is not None:  # only the Job read, never one made again under its name
             uid = (job.get("metadata") or {}).get("uid")
             options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
-            self._call("DELETE", f"{self._batch}/jobs/{name}", options, absent=(404, 409))
+            path = f"{self._batch}/jobs/{name}"
+            deleted = self._call("DELETE", path, options, absent=(404, 409)) is not None
         self._delete(f"{self._core}/configmaps/{name}")
+        return deleted
 
     def _release(self, name: str, collected: JobStatus) -> Mapping[str, Any] | None:
         """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read),
@@ -718,11 +774,37 @@ class KubeJobs:
                     f"DELETE {self._batch}/jobs/{name} refused: its pod {meta.get('name')}"
                     " has results not collected (kept)"
                 )
-        for pod in pods:
+        letting = [
+            pod
+            for pod in pods
+            if COLLECT_FINALIZER in ((pod.get("metadata") or {}).get("finalizers") or ())
+        ]
+        if letting and job is not None:
+            # The release record, before the first pod is let go: should the delete not follow
+            # (a crash), the next sweep finds the Job with its pods gone and knows from it that
+            # they were collected (`RELEASED`). Written as the version read, so a Job changed
+            # in between is read again rather than recorded on what was not read.
+            previous = _release_record(job) or {}
+            uids = sorted(
+                {str(u) for u in previous.get("pods") or ()}
+                | {str((p.get("metadata") or {}).get("uid")) for p in letting}
+            )
+            unstarted = bool(suspended or previous.get("unstarted"))
+            value = json.dumps({"pods": uids, "unstarted": unstarted}, separators=(",", ":"))
+            meta = job.get("metadata") or {}
+            patch = {
+                "metadata": {
+                    "annotations": {RELEASED: value},
+                    "resourceVersion": meta.get("resourceVersion"),
+                }
+            }
+            path = f"{self._batch}/jobs/{name}"
+            job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
+            if job is None:
+                raise Uncollected(f"{name} is gone before its release was recorded (kept)")
+        for pod in letting:
             meta = pod.get("metadata") or {}
             held = list(meta.get("finalizers") or ())
-            if COLLECT_FINALIZER not in held:
-                continue
             left = [f for f in held if f != COLLECT_FINALIZER]
             patch = {
                 "metadata": {

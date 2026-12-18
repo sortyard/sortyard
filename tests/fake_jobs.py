@@ -407,6 +407,28 @@ class FakeCluster:
             ):
                 self._remove("pod", name)
             return 200, copy.deepcopy(current)
+        if method == "PATCH" and resource == "job" and "spec" not in request:
+            # A JSON merge patch of a Job's annotations only, as the version read (its release
+            # record, `RELEASED`): a null removes one. Anything else in it is refused.
+            meta = request.get("metadata") or {}
+            if (
+                set(request) - {"metadata"}
+                or set(meta) - {"annotations", "resourceVersion"}
+                or not isinstance(meta.get("annotations"), dict)
+            ):
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(409, "Conflict", f'jobs "{name}": the object has been modified')
+            merged = _merge(current["metadata"].get("annotations"), meta["annotations"])
+            if merged:
+                current["metadata"]["annotations"] = merged
+            else:
+                current["metadata"].pop("annotations", None)
+            self._serial += 1
+            current["metadata"]["resourceVersion"] = str(self._serial)
+            return 200, copy.deepcopy(current)
         if method == "PATCH" and resource == "job":
             # A JSON merge patch of a Job's `spec.suspend` only, as the version read. Suspended,
             # the Job controller makes no pod and deletes its active ones (a pod held until
