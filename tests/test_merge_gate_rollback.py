@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
 from sortyard.engine import Recorded
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import item as current_item
@@ -32,8 +34,10 @@ from tests.test_item_workflow import (
     SILENT,
     Fakes,
     Kernel,
+    case_3_rebuilt_after_an_approval,
     first,
     replayed_to_the_end,
+    run_review_first,
     serving,
 )
 from tests.test_lane_github import call, world
@@ -277,3 +281,63 @@ def test_a_recheck_on_the_held_head_with_the_routes_on_goes_to_the_no_progress_d
     states = _states(fakes, "RECHECKED")
     at = len(states) - 1 - states[::-1].index("checking")
     assert states[at + 1 : at + 3] == ["decision", "escalated"], states
+
+
+# sy-review-before-ci, CASE 2 and CASE 3 on a table that reviews a build before its checks
+# (building.built = reviewing, reviewing.approved = checking-after-fix), with the gate's routes
+# off and on: only a head a review approved and CI found green is merged.
+
+
+@pytest.mark.parametrize("routes", [False, True])
+def test_case_2_a_fix_head_is_reviewed_for_its_diff_and_checked_again_before_it_merges(
+    routes: bool,
+) -> None:
+    """Findings on A, the fix pushes B, checks green on B; the gate (the kernel's route, or the
+    merge adapter's `unreviewed` with the routes off) sends B to a review of its diff since A,
+    which approves it; checks are read on B again, and B is merged."""
+    found = {"head": H, "finding": "naming", "findings": [first("naming")]}
+    unreviewed = {"outcome": "unreviewed", "detail": {"head": E, "since": H}}
+    fakes = run_review_first(
+        {
+            "building": [{"outcome": "built", "detail": {"head": H}}],
+            "reviewing": [
+                {"outcome": "findings", "detail": found},
+                {"outcome": "approved", "detail": {"head": E}},
+            ],
+            "fixing": [{"outcome": "fixed", "detail": {"head": E}}],
+            "checking-after-fix": [
+                {"outcome": "green", "detail": {"head": E, "checks": ["test"]}},
+                {"outcome": "green", "detail": {"head": E, "checks": ["test"]}},
+            ],
+            "merging": [] if routes else [unreviewed],
+        },
+        routes=routes,
+    )
+    states = fakes.states()
+    at = states.index("building")
+    gate = [] if routes else ["merging"]
+    assert states[at:] == [
+        "building",
+        "reviewing",
+        "fixing",
+        "checking-after-fix",
+        *gate,
+        "reviewing",
+        "checking-after-fix",
+        "merging",
+        "merged",
+    ], states
+    first_review, fix_review = fakes.calls_for("reviewing")
+    assert first_review["detail"]["recorded"] is None
+    assert fix_review["detail"]["head"] == E and fix_review["detail"]["since"] == H
+    assert fix_review["detail"]["recorded"] is None  # a review of the diff, not a verify round
+    checks = [c["detail"].get("head") for c in fakes.calls_for("checking-after-fix")]
+    *unapproved, merged = fakes.calls_for("merging")
+    assert [stay["detail"][APPROVED] for stay in unapproved] == ([] if routes else [None])
+    assert merged["detail"][APPROVED] == E
+    assert len(checks) == 2  # E's checks read again after its review approved it
+
+
+@pytest.mark.parametrize("routes", [False, True])
+def test_case_3_a_rebuilt_head_is_reviewed_whole_with_the_routes_off_and_on(routes: bool) -> None:
+    case_3_rebuilt_after_an_approval(routes=routes)

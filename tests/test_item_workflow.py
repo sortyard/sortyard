@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import operator
 import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -25,6 +26,7 @@ from sortyard.engine.testing import TestClock, local_engine, time_skipping_engin
 from sortyard.kernel import item as current_item
 from sortyard.kernel import policy
 from sortyard.kernel.item import (
+    APPROVED,
     ENDED,
     INPUT_SIGNAL,
     register,
@@ -35,7 +37,10 @@ from sortyard.kernel.item import (
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
+from sortyard.lane.jobs import BRIEF_KEY
+from sortyard.lane.worker import job_name
 from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
+from tests import test_lane_worker as lane
 from tests.old_tables import old_table
 from tests.pg import requires_postgres
 from tests.verify_table import verify_table, verify_table_text
@@ -2886,3 +2891,146 @@ def test_the_rounds_a_build_carries_stay_bounded_by_keep_and_said() -> None:
         ("fixing-checks", "stuck"),
         ("building", "built"),
     ]
+
+
+# sy-review-before-ci: a table whose build goes to its review first (building.built = reviewing)
+# and whose approval goes to the checks the merge stay reads (reviewing.approved =
+# checking-after-fix). CI runs once the review approved a head; a head built again after a
+# review (planning, a rebuild) is reviewed whole, and no review brief names a CI result it was
+# not given.
+BUILT_A, FIXED_B = "a" * 40, "b" * 40
+
+
+def review_first_table() -> StateTable:
+    text = shipped_text()
+    built = 'next = { built = "checking", '
+    approved = 'next = { approved = "merging", '
+    assert text.count(built) == 1 and text.count(approved) == 1
+    text = text.replace(built, 'next = { built = "reviewing", ')
+    return load(text.replace(approved, 'next = { approved = "checking-after-fix", '))
+
+
+def review_brief(detail: Mapping[str, Any]) -> str:
+    """The brief the lane's worker gives the reviewer for a reviewing stay's detail."""
+    with lane.world() as w:
+        w.launcher().launch(lane.call("ITEM-1", "reviewing", 1, detail=dict(detail)))
+        data = w.cluster.get("configmap", job_name(lane.TENANT, "ITEM-1", 1))["data"]
+    return str(json.loads(data[BRIEF_KEY])["text"])
+
+
+def run_review_first(script: dict[str, list[Reply]], *, routes: bool) -> Fakes:
+    fakes = Fakes(script=script)
+    table = review_first_table()
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            done = await k.result(await k.start(table=table, merge_gate=routes))
+            assert done["state"] == "merged", fakes.states()
+
+    asyncio.run(scenario())
+    return fakes
+
+
+CI_STAYS = {"checking", "checking-after-fix"}
+
+
+@pytest.mark.parametrize("routes", [False, True])
+def test_case_1_a_build_is_reviewed_before_its_one_ci_run_and_merged(routes: bool) -> None:
+    """CASE 1: build A, the review approves A, checks green on A, merged: one CI stay, after
+    the review, and the merge stay names A as the approved head."""
+    fakes = run_review_first(
+        {
+            "building": [{"outcome": "built", "detail": {"head": BUILT_A}}],
+            "reviewing": [{"outcome": "approved", "detail": {"head": BUILT_A}}],
+            "checking-after-fix": [
+                {"outcome": "green", "detail": {"head": BUILT_A, "checks": ["test"]}}
+            ],
+        },
+        routes=routes,
+    )
+    states = [s for s in fakes.states() if s not in ("decision",)]
+    at = states.index("building")
+    assert states[at:] == ["building", "reviewing", "checking-after-fix", "merging", "merged"]
+    assert [s for s in states if s in CI_STAYS] == ["checking-after-fix"]
+    (review,) = fakes.calls_for("reviewing")
+    assert review["detail"]["recorded"] is None and "checks" not in review["detail"]
+    text = review_brief(review["detail"])
+    assert "Review the change on" in text and "CI found it green" not in text
+    (merge,) = fakes.calls_for("merging")
+    assert merge["detail"][APPROVED] == BUILT_A
+
+
+def case_3_rebuilt_after_an_approval(routes: bool) -> Fakes:
+    """CASE 3: the review approves A, checks are red, the fixer reports missing-dependency; the
+    item plans again and builds B. B's review is a full one, not a verify round of A's record,
+    and its brief names no CI result; B merges only after its approval and green checks."""
+    red = {"head": BUILT_A, "finding": "checks failed: test", "failed": ["test"]}
+    fakes = run_review_first(
+        {
+            "building": [
+                {"outcome": "built", "detail": {"head": BUILT_A}},
+                {"outcome": "built", "detail": {"head": FIXED_B}},
+            ],
+            "reviewing": [
+                {"outcome": "approved", "detail": {"head": BUILT_A}},
+                {"outcome": "approved", "detail": {"head": FIXED_B}},
+            ],
+            "checking-after-fix": [
+                {"outcome": "red", "detail": red},
+                {"outcome": "green", "detail": {"head": FIXED_B, "checks": ["test"]}},
+            ],
+            "fixing": [{"outcome": "missing-dependency", "detail": {"head": BUILT_A}}],
+            "waiting": [{"outcome": "closed"}],
+        },
+        routes=routes,
+    )
+    states = fakes.states()
+    assert states.count("building") == 2 and "planning" in states[states.index("fixing") :]
+    first_review, rebuilt = fakes.calls_for("reviewing")
+    assert first_review["detail"]["recorded"] is None
+    assert rebuilt["detail"]["head"] == FIXED_B
+    assert rebuilt["detail"]["recorded"] is None, rebuilt["detail"]  # full, not a verify round
+    text = review_brief(rebuilt["detail"])
+    assert "A verify round" not in text and "Review the change on" in text
+    assert "CI found it green" not in text
+    (merge,) = fakes.calls_for("merging")
+    assert merge["detail"][APPROVED] == FIXED_B
+    at = states.index("building", states.index("planning", states.index("fixing")))
+    assert states[at:] == ["building", "reviewing", "checking-after-fix", "merging", "merged"]
+    return fakes
+
+
+def test_case_3_a_head_built_again_after_an_approval_is_reviewed_whole_with_no_ci_claim() -> None:
+    case_3_rebuilt_after_an_approval(routes=False)
+
+
+def test_case_4_a_verify_round_reached_through_the_checks_names_the_ci_result_it_was_given() -> (
+    None
+):
+    """CASE 4: a verify round reached through a fix's checks is told the CI result its stay
+    carries (the green record), as before; a verify round given no CI result says so."""
+    finding = {"key": "naming", "text": "naming is wrong"}
+    green = {"head": FIXED_B, "checks": ["test"], "pull": 7}
+    verify_detail = {"head": FIXED_B, "recorded": [finding], **green}
+    text = review_brief(verify_detail)
+    assert "A verify round of commit" in text and "CI found it green: ['test']" in text
+    bare = review_brief({"head": FIXED_B, "recorded": [finding]})
+    assert "A verify round of commit" in bare and "CI found it green" not in bare
+    assert "no CI result on this commit was given to this review" in bare
+
+
+def test_case_5_the_shipped_table_still_checks_before_its_review() -> None:
+    """CASE 5: on the shipped table (building.built = checking) the build's checks run first,
+    then the review, then the merge, as today."""
+    fakes = Fakes()
+    table = shipped()
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            done = await k.result(await k.start(table=table))
+            assert done["state"] == "merged"
+
+    asyncio.run(scenario())
+    states = fakes.states()
+    at = states.index("building")
+    assert states[at:] == ["building", "checking", "reviewing", "merging", "merged"]

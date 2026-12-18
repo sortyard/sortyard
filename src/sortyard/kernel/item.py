@@ -209,6 +209,7 @@ async def start_item(
             "table": to_record(table),
             "decision_default": dict(decision_default) if decision_default else None,
             **({MERGE_GATE: True} if routed else {}),
+            BUILT_RESETS: True,
         },
     )
     return identifier
@@ -373,6 +374,13 @@ MERGE_GATE = "merge_gate"
 # item records the history that kernel records, and the merge adapter still merges only the
 # head a review approved (tests/test_merge_gate_rollback.py).
 MERGE_GATE_ENV = "SORTYARD_MERGE_GATE_ROUTES"
+# Marks a workflow whose built outcomes reset its review record (sy-review-before-ci): a head
+# built again after a review (a missing-dependency wait through planning, a rebuild) is reviewed
+# as a full review, or for its diff since the last verdict, never as a verify round of the
+# earlier review's findings. On a table whose build goes to its review first (building.built =
+# reviewing) that review would otherwise be a verify round, told of a CI run that never ran. An
+# item started before the mark replays as it ran.
+BUILT_RESETS = "built_resets_review"
 
 
 def merge_gate_routes() -> bool:
@@ -901,6 +909,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     routes = gated and bool(deciders) and arg.get(MERGE_GATE) is True
     verdict_of: dict[str, str] = {}
     last_verdict: str | None = None
+    built_resets = arg.get(BUILT_RESETS) is True
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -1447,6 +1456,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # Commits the last review did not see (T2): the next review is one of their diff
                 # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
                 # verify round of the earlier findings; its findings are the record from here.
+                recorded = None
+            if outcome[0] == "built" and built_resets:
+                # A build (a first one, or one after planning again) is reviewed whole, or for
+                # its diff since the last verdict, never as a verify round (BUILT_RESETS).
                 recorded = None
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
