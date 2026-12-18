@@ -161,7 +161,8 @@
    "cursor",
    "limit",
    "project_id",
-   "state"
+   "state",
+   "task_id"
   ],
   "listDefinitionVersions": [
    "project_id"
@@ -2591,6 +2592,12 @@
     }
    ],
    "properties": {
+    "about": {
+     "description": "Served by listDecisions only, never stored or accepted on a write: what the decision is about, for a reader. The item's id; with no item, the task or chain it names, or `No item`.",
+     "minLength": 1,
+     "readOnly": true,
+     "type": "string"
+    },
     "answer_channel": {
      "enum": [
       "ui",
@@ -2611,6 +2618,11 @@
      "description": "The recorded default, applied when decide_by passes in silence.",
      "minLength": 1,
      "type": "string"
+    },
+    "item_id": {
+     "$ref": "common.schema.json#/$defs/ref",
+     "description": "Served by listDecisions only, never stored or accepted on a write: the admitted item this decision is about, present only when task_id names an item of the decision's project in its workspace.",
+     "readOnly": true
     },
     "options": {
      "items": {
@@ -5670,7 +5682,7 @@
         "$ref": "decision.schema.json"
        }
       ],
-      "description": "Create input for a Decision (§3.3, §7). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
+      "description": "Create input for a Decision (§3.3, §7). A Decision is created unresolved: `state` must be `open` and the resolution fields (`resolution`, `answered_by`, `answer_channel`, `resolved_at`) are refused, so no creator can record an answer; so are the read-only `item_id` and `about`, which listDecisions serves and nothing stores. Only `answerDecision` (operator accounts) answers; only `applyDecisionDefault` (conductor, past `decide_by`) defaults.",
       "not": {
        "anyOf": [
         {
@@ -5691,6 +5703,16 @@
         {
          "required": [
           "resolved_at"
+         ]
+        },
+        {
+         "required": [
+          "item_id"
+         ]
+        },
+        {
+         "required": [
+          "about"
          ]
         }
        ]

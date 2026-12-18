@@ -18,6 +18,10 @@ import ITEM from "../../../src/sortyard/console/views/item.json";
 import ITEM_FIXTURE from "./item-view.fixture.json";
 import EVALS from "../../../src/sortyard/console/views/evals.json";
 import EVALS_FIXTURE from "./evals-view.fixture.json";
+import DECISIONS from "../../../src/sortyard/console/views/decisions.json";
+import PROJECT_DECISIONS from "../../../src/sortyard/console/views/project-decisions.json";
+import ITEM_DECISIONS from "../../../src/sortyard/console/views/item-decisions.json";
+import DECISIONS_FIXTURE from "./decisions-view.fixture.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
@@ -1982,5 +1986,141 @@ describe("the built-in evals view", () => {
     expect(await screen.findByRole("heading", { name: "Eval runs" })).toBeTruthy();
     await waitFor(() => expect(cells()).toHaveLength(RUNS.length));
     expect(window.location.pathname).toBe("/console/v/evals");
+  });
+});
+
+// The built-in decisions views (src/sortyard/console/views/{decisions,project-decisions,
+// item-decisions}.json, sy-console-view-decisions): the workspace's decisions from listDecisions at
+// /decisions, narrowed at /projects/<project>/decisions and /items/<item>/decisions. The fake API
+// answers with decisions-view.fixture.json, which tests/test_api_views.py holds equal to what the
+// API on Postgres answers each of these reads.
+describe("the built-in decisions views", () => {
+  const VIEWS = [DECISIONS, PROJECT_DECISIONS, ITEM_DECISIONS].map((v) => served({ ...v, builtin: true }));
+  const ANSWERS = DECISIONS_FIXTURE as unknown as Record<string, { items: unknown[]; next_cursor: null }>;
+  // listDecisions as the API answered each read; a read the fixture does not hold is a 404.
+  function mockDecisions() {
+    const fn = vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth !== "Bearer sy_secret") return new Response("{}", { status: 401 });
+      if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "viewer", project_id: null, expires_at: "x" });
+      if (url === "/v1/workspaces/ws-1/views") return Response.json({ items: VIEWS });
+      const view = VIEWS.find((v) => url === `/v1/workspaces/ws-1/views/${v.id}`);
+      if (view) return Response.json(view);
+      if (url === "/v1/workspaces/ws-1/item-projects")
+        return Response.json({ items: [{ project_id: "proj-a", counts: {} }, { project_id: "proj-c", counts: {} }] });
+      const u = new URL(url, "http://x");
+      if (u.pathname === "/v1/workspaces/ws-1/decisions") {
+        const q = u.searchParams;
+        const key = q.get("task_id")
+          ? `listDecisions:item:${q.get("task_id")}`
+          : q.get("project_id")
+            ? `listDecisions:project:${q.get("project_id")}`
+            : "listDecisions";
+        if (Object.hasOwn(ANSWERS, key)) return Response.json(ANSWERS[key]);
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fn);
+    return fn;
+  }
+  const cells = () =>
+    within(screen.getByRole("table"))
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
+  const hrefs = () => within(screen.getByRole("table")).queryAllByRole("link").map((a) => a.getAttribute("href"));
+  const navEntry = (name: string) => screen.findByRole("button", { name }) as Promise<HTMLButtonElement>;
+  const ROWS = {
+    open: ["Which way for dec-open?", "item-x", "open", "", "", ""],
+    old: ["Which way for dec-old?", "item-x", "answered", "left", "op-operator", "2026-12-15T10:00:00Z"],
+    new: ["Which way for dec-new?", "item-z", "answered", "right", "op-operator", "2026-12-14T11:30:00Z"],
+    mid: ["Which way for dec-mid?", "item-y", "defaulted", "left", "", "2026-12-13T00:00:00Z"],
+    legacy: ["Which way for dec-legacy?", "Task task-legacy (no item)", "answered", "right", "op-operator", "2026-12-11T09:00:00Z"],
+    none: ["Which way for dec-none?", "No item", "answered", "left", "op-operator", "2026-12-09T09:00:00Z"],
+  };
+
+  test("CASE 1: /decisions shows the decisions newest first, each with an item linking to it", async () => {
+    const fn = mockDecisions();
+    history.replaceState(null, "", "/console/decisions");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
+    await waitFor(() => expect(cells()).toHaveLength(6));
+    const table = within(screen.getByRole("table"));
+    for (const h of ["Decision", "Item", "State", "Answer", "Decided by", "Decided"]) expect(table.getByText(h)).toBeTruthy();
+    // Newest decided first, the open question (not decided yet) before them all.
+    expect(cells()).toEqual([ROWS.open, ROWS.old, ROWS.new, ROWS.mid, ROWS.legacy, ROWS.none]);
+    // Only a decision about an admitted item links, and to that item; the others say they have none.
+    expect(hrefs()).toEqual(["#/items/item-x", "#/items/item-x", "#/items/item-z", "#/items/item-y"]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("CASE 1: following a row's item link opens that item", async () => {
+    mockDecisions();
+    history.replaceState(null, "", "/console/decisions");
+    render(<App />);
+    await waitFor(() => expect(cells()).toHaveLength(6));
+    const link = within(screen.getByRole("table")).getAllByRole("link")[2];
+    expect(link.textContent).toBe("item-z");
+    fireEvent.click(link);
+    expect(await screen.findByRole("heading", { name: "Item item-z" })).toBeTruthy();
+    expect(window.location.hash).toBe("#/items/item-z");
+  });
+
+  test("CASE 2: picking a project narrows the navigation's entry to that project's decisions", async () => {
+    const fn = mockDecisions();
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const entry = await navEntry("Project decisions");
+    expect(entry.disabled).toBe(true);
+    expect(entry.title).toBe("Pick a project to open this view");
+    await screen.findByRole("option", { name: "proj-a" });
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
+    await waitFor(() => expect(entry.disabled).toBe(false));
+    fireEvent.click(entry);
+    expect(await screen.findByRole("heading", { name: "Decisions in this project" })).toBeTruthy();
+    expect(window.location.pathname).toBe("/console/v/project-decisions/proj-a");
+    await waitFor(() => expect(cells()).toHaveLength(4));
+    expect(cells()).toEqual([ROWS.open, ROWS.old, ROWS.new, ROWS.legacy]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?project_id=proj-a");
+  });
+
+  test("CASE 2: on an item's page the navigation opens that item's decisions", async () => {
+    const fn = mockDecisions();
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const idle = await navEntry("Item decisions");
+    expect(idle.disabled).toBe(true);
+    expect(idle.title).toBe("Open an item to open this view");
+    cleanup();
+    history.replaceState(null, "", "/console/items/item-x");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Item item-x" })).toBeTruthy();
+    const entry = await navEntry("Item decisions");
+    await waitFor(() => expect(entry.disabled).toBe(false));
+    fireEvent.click(entry);
+    expect(await screen.findByRole("heading", { name: "Decisions about this item" })).toBeTruthy();
+    expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
+    await waitFor(() => expect(cells()).toHaveLength(2));
+    expect(cells()).toEqual([ROWS.open, ROWS.old]);
+    expect(hrefs()).toEqual(["#/items/item-x", "#/items/item-x"]);
+    expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?task_id=item-x");
+    // A task that is no item: its decision shows, saying so, with no link to a missing item.
+    cleanup();
+    history.replaceState(null, "", "/console/items/task-legacy/decisions");
+    render(<App />);
+    await waitFor(() => expect(cells()).toEqual([ROWS.legacy]));
+    expect(hrefs()).toEqual([]);
+  });
+
+  test("CASE 2: a project with no decisions shows the empty state, not an error", async () => {
+    mockDecisions();
+    history.replaceState(null, "", "/console/projects/proj-c/decisions");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Decisions in this project" })).toBeTruthy();
+    expect(await screen.findByText("No decisions in this project")).toBeTruthy();
+    expect(cells()).toEqual([["No decisions in this project"]]);
+    expect(hrefs()).toEqual([]);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
