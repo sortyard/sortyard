@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import pathlib
 
+from sortyard.kernel.states import shipped_text
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -33,7 +34,10 @@ def test_a_waive_of_a_held_review_of_a_fix_merges_the_item_without_another_revie
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
+        # The shipped table without auto-direct (sy-fix-diff-hold-auto-direct): the first hold
+        # goes to a person, who waives it.
+        without = shipped_text().replace('auto-direct = ["unanswered-after-fix"]\n', "")
+        async with world(tmp_path, adopted=without, actions=actions) as w:
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)

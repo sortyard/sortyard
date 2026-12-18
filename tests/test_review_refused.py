@@ -34,6 +34,9 @@ from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
 ENDED = {"merged", "escalated", "withdrawn"}
+AUTO_DIRECT = (
+    'auto-direct = ["unanswered-after-fix"]\n'  # the decision's key (sy-fix-diff-hold-auto-direct)
+)
 WHY = "This content was flagged for possible cybersecurity risk. Try rephrasing the request."
 
 
@@ -218,7 +221,8 @@ def test_a_table_taking_refused_gets_it_whatever_other_routes_its_reviewing_name
     pinned table itself, and the refusal reaches the decision as `refused`, with its reason."""
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
     route = ' unanswered-after-fix = "decision",'
-    adopted = text.replace(route, "", 1)
+    # Without the route, nothing leads unanswered-after-fix to the decision: no auto-direct.
+    adopted = text.replace(route, "", 1).replace(AUTO_DIRECT, "")
     assert adopted != text and 'refused = "decision" }' in adopted
 
     def check(w: World, path: list[str]) -> None:
@@ -317,6 +321,7 @@ def test_an_old_pin_takes_a_refusal_as_a_failed_review_whatever_its_routes_and_p
     older = older.replace(', unreviewed = "reviewing" }', " }")
     if outcomes == "none":
         older = older.replace(' unanswered-after-fix = "decision",', "", 1)
+        older = older.replace(AUTO_DIRECT, "")  # nothing leads its outcome to the decision
     assert 'refused = "' not in older and 'unreviewed = "reviewing"' not in older
     assert 'waive = "checking-after-fix"' in older
 

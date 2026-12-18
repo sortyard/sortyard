@@ -22,7 +22,14 @@ import pytest
 
 from sortyard.kernel import policy as policies
 from sortyard.kernel.item import MERGE_GATE_ENV, rules_of, send_request
-from sortyard.kernel.states import State, StateTable, load, shipped, shipped_text
+from sortyard.kernel.states import (
+    State,
+    StateTable,
+    design_stage_text,
+    load,
+    shipped,
+    shipped_text,
+)
 from sortyard.report import exit_report
 from tests.api_harness import WS
 from tests.pg import requires_postgres
@@ -31,6 +38,9 @@ from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
 ENDED = {"merged", "escalated", "withdrawn"}
+# The shipped table without auto-direct (sy-fix-diff-hold-auto-direct): what these tests held
+# before the key, a person at the first hold of a fix's diff review (CASE 5: as before).
+BEFORE_AUTO = shipped_text().replace('auto-direct = ["unanswered-after-fix"]\n', "")
 EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 
@@ -42,7 +52,7 @@ async def _run(
     tmp_path: pathlib.Path,
     review: str,
     check: Callable[[World, list[str]], None],
-    adopted: str | None = None,
+    adopted: str | None = BEFORE_AUTO,
 ) -> None:
     actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
     async with world(tmp_path, adopted=adopted, actions=actions) as w:  # shipped: None
@@ -187,7 +197,7 @@ def test_an_item_on_the_table_before_the_rule_is_bounded_and_goes_to_a_person(
     security problem, whose default would resume the review: the decision service answers
     escalate for the rule, so a person decides."""
 
-    before = shipped_text().replace(', unanswered-after-fix = "decision"', "")
+    before = BEFORE_AUTO.replace(', unanswered-after-fix = "decision"', "")
     before = before.replace(', "unanswered-after-fix"]', "]")
     assert (
         'unanswered-after-fix = "decision"' not in before
@@ -263,7 +273,7 @@ def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:  # the shipped table
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -332,7 +342,7 @@ def test_a_persons_continue_on_a_stuck_fix_hands_the_next_fix_its_findings_whole
             "fix": "stuck-until-answered:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:  # the shipped table
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:  # the shipped table
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -375,8 +385,11 @@ DESIGNED = {
 DESIGN_APPROVED = {"design-review": "approved", "checked": ["one rule, one place"]}
 
 
-def _follow_design(w: World) -> None:
+def _follow_design(w: World, text: str | None = None) -> None:
+    """The design workflow: followed as shipped, or adopted as `text`."""
     body = {"follow": "design-stage", "reason": "the design workflow"}
+    if text is not None:
+        body = {"text": text, "reason": "the design workflow"}
     made = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
     assert made.status == 201, made.body
 
@@ -398,8 +411,8 @@ def test_a_finding_raised_again_after_two_fix_rounds_goes_to_designing_with_its_
             "design": "say:" + json.dumps({"design": DESIGNED}),
             "design-review": "say:" + json.dumps(DESIGN_APPROVED),
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
-            _follow_design(w)
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
+            _follow_design(w, design_stage_text(BEFORE_AUTO))
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -473,7 +486,7 @@ def test_a_fix_that_grows_the_scope_is_reported_to_the_diff_reviewer_who_accepts
             "fix": "commit-growth:migrations/0002_fix_attempts.sql",
             "review": "review-growth-accept",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
             try:
@@ -498,7 +511,7 @@ def test_scope_growth_the_diff_reviewer_does_not_accept_holds_the_item_for_a_per
             "fix": "commit-growth:migrations/0002_fix_attempts.sql",
             "review": "review-growth-silent",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
             try:
@@ -526,7 +539,7 @@ def test_a_finding_with_one_fix_round_behaves_as_before_on_the_design_table(
             "fix": "commit:fix.txt",
             "review": "review-reraise",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             _follow_design(w)
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
@@ -572,7 +585,7 @@ def test_a_finding_raised_again_after_two_fix_rounds_on_the_shipped_table_goes_t
             "fix": "commit:fix.txt",
             "review": "review-reraise-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -698,7 +711,7 @@ def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_accepting_one_
             "fix": "commit-retry-rounds:" + json.dumps(rounds),
             "review": "review-growth-first-only",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -746,7 +759,7 @@ async def _told(tmp_path: pathlib.Path, files: dict[str, str], outcome: str) -> 
         "fix": "commit-files:" + json.dumps(files),
         "review": "review-growth-accept",
     }
-    async with world(tmp_path, adopted=None, actions=actions) as w:
+    async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
         assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec(outcome)).status == 201
         service = Service(w)
         try:
@@ -894,7 +907,7 @@ def test_a_recheck_after_the_lead_pushed_a_new_head_reviews_it_whole_before_it_m
         return [b for b in w.ran if b["mode"] == "review"]
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions=RECHECK_ACTIONS) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=RECHECK_ACTIONS) as w:
             service = Service(w)
             try:
                 await _held_after_fix(w, service)
@@ -934,7 +947,7 @@ def test_a_recheck_with_no_new_head_goes_to_the_no_progress_decision(
     monkeypatch.setenv(MERGE_GATE_ENV, "true")
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions=RECHECK_ACTIONS) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=RECHECK_ACTIONS) as w:
             service = Service(w)
             try:
                 await _held_after_fix(w, service)
@@ -1040,7 +1053,7 @@ def test_a_recheck_that_goes_red_is_still_reviewed_whole_after_the_checks_are_fi
 def test_a_recheck_pins_the_checked_head_for_a_review_the_table_gives_no_rules() -> None:
     """A reviewer-owned review the pinned table gives no review rules is pinned to the checked
     head all the same (`recorded`, which the worker pins a review by)."""
-    text = shipped_text().replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
+    text = BEFORE_AUTO.replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
     table = load(text)
     assert "reviewing" not in rules_of(table).review
     fakes = _recheck_through(
@@ -1184,7 +1197,7 @@ def test_a_no_change_on_a_head_gone_green_goes_to_reviewing_without_a_decision(
     async def scenario() -> None:
         # The fake reviewer approves a change that adds fix.txt.
         actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             w.ci_held, w.held = True, {"ITEM-1:fix"}
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
@@ -1236,7 +1249,7 @@ def test_a_no_change_on_a_red_head_goes_to_the_decision_and_its_recheck_reviews_
     async def scenario() -> None:
         # The fake reviewer approves a change that adds fix.txt.
         actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             w.ci_held = True
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
@@ -1279,7 +1292,7 @@ def test_a_no_change_of_a_fix_sent_for_a_merge_conflict_goes_to_the_decision_tho
 
     async def scenario() -> None:
         actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             w.held = {"ITEM-1:review"}
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
@@ -1318,7 +1331,7 @@ def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_wit
 
     async def scenario() -> None:
         actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             w.held = {"ITEM-1:review", "ITEM-1:fix"}
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
@@ -1379,7 +1392,7 @@ def _two_decisions(*, request_rechecks: bool, answers: str = "shipped") -> str:
     (no checks, no review after them). A wait's limit leads to the request decision, so it is
     reached. jsonb orders keys shorter first: `decision` comes back first. `answers`: see
     ANSWERS."""
-    text = shipped_text()
+    text = BEFORE_AUTO
     at = text.index("[states.decision]\n")
     end = text.index("\n[states.decision.answers]")
     route = 'recheck = "checking", '
@@ -1512,7 +1525,7 @@ def test_a_table_restored_from_its_record_puts_requests_to_the_same_decision() -
     cause = policies.UNANSWERED_AFTER_FIX
     for answers in ANSWERS:
         for text, offered in (
-            (shipped_text(), True),
+            (BEFORE_AUTO, True),
             (_two_decisions(request_rechecks=False, answers=answers), False),
             (_two_decisions(request_rechecks=True, answers=answers), True),
         ):
@@ -1604,7 +1617,7 @@ def test_the_fix_rounds_scope_scan_reports_only_what_the_branch_changes(
 
     async def scenario() -> None:
         actions = {"build": "commit:feature.txt", "fix": fix, "review": "review-growth-accept"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             spec_ = spec("a stable widget")
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec_).status == 201
             service = Service(w)
@@ -1683,7 +1696,7 @@ def test_a_persons_waive_of_a_scope_growth_stop_merges_on_green_checks(
     and no second stop for the same entries."""
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions=GROWTH_ACTIONS) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=GROWTH_ACTIONS) as w:
             service = Service(w)
             try:
                 await _held_on_growth(w, service)
@@ -1729,7 +1742,7 @@ def test_a_fix_round_after_a_scope_waive_is_told_only_its_own_growth(
     waived entries are accepted) and judged as today: accepted, the item merges."""
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions=GROWTH_ACTIONS) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=GROWTH_ACTIONS) as w:
             service = Service(w)
             try:
                 waived = await _held_on_growth(w, service)
@@ -1763,7 +1776,7 @@ def test_growth_after_a_scope_waive_left_unaccepted_stops_the_item_for_it_alone(
 
     async def scenario() -> None:
         actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-but-retry"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             service = Service(w)
             try:
                 waived = await _held_on_growth(w, service)
@@ -1828,7 +1841,7 @@ def test_a_direct_at_a_scope_growth_stop_sends_a_fix_and_the_entries_still_need_
     stops the item again."""
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions=GROWTH_ACTIONS) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=GROWTH_ACTIONS) as w:
             service = Service(w)
             try:
                 first = await _held_on_growth(w, service)
@@ -1860,7 +1873,7 @@ def test_a_security_finding_a_fix_after_a_scope_waive_introduces_stops_for_a_per
 
     async def scenario() -> None:
         actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-then-security"}
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             service = Service(w)
             try:
                 await _held_on_growth(w, service)
@@ -1960,7 +1973,9 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
         third = [b for b in w.ran if b["mode"] == "review"][2]["text"]
         assert "fix-diff-review" in third and '"key": "leak"' in third, third
 
-    asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=None))
+    asyncio.run(
+        _run(tmp_path, "review-introduce-security-then-approve", check, adopted=shipped_text())
+    )
 
 
 @requires_postgres
@@ -1984,7 +1999,7 @@ def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
         offered = shipped().states["decision"].answers["unanswered-after-fix"]
         assert set(offered) <= set(item["question"]["answers"]), item["question"]
 
-    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=None))
+    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=shipped_text()))
 
 
 @requires_postgres
