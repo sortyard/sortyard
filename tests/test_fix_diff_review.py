@@ -2064,10 +2064,14 @@ def _held(dropped: Any = 0, **more: Any) -> dict[str, Any]:
     return {"outcome": "unanswered-after-fix", "detail": {**detail, **more, "dropped": dropped}}
 
 
-def _through_hold(table: StateTable, held: dict[str, Any]) -> tuple[Fakes, str]:
-    """An item on `table` whose fix's diff review holds `held`: where it ends."""
+def _through_hold(
+    table: StateTable, held: dict[str, Any], before: dict[str, Any] | None = None
+) -> tuple[Fakes, str]:
+    """An item on `table` whose fix's diff review holds `held`: where it ends. `before`: the
+    replies of the stage states a stage table runs before building."""
     fakes = Fakes(
         script={
+            **{state: list(replies) for state, replies in (before or {}).items()},
             "reviewing": [
                 {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
                 held,
@@ -2339,3 +2343,110 @@ def test_a_report_scope_growth_pushes_over_budget_is_read_back_whole_or_goes_to_
     assert unproven is not None and "whole" not in unproven["detail"], unproven
     fakes, ended = _through_hold(load(AUTO), dict(unproven))
     assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
+
+
+def _nine_security_findings(key: int) -> list[dict[str, str]]:
+    """Nine security findings of a review of a fix's diff, each text long enough that the
+    worker packs them to fit, each key `key` characters past its number."""
+    return [
+        {
+            "key": f"leak-{n}-" + "k" * key,
+            "kind": "security",
+            "file": f"fix{n}.txt",
+            "text": (f"Finding {n}: the fix logs the deploy token to the job output. " * 9).strip(),
+        }
+        for n in range(9)
+    ]
+
+
+def _review_stay(table: StateTable) -> dict[str, Any]:
+    """A reviewing stay sent the outcomes `table`'s reviewing state takes, as the kernel sends
+    them."""
+    takes = sorted(set(table.states["reviewing"].next))
+    return {"tenant": "t", "item": "ITEM-1", "dispatch": 1, "state": "reviewing",
+            "detail": {"outcomes": takes}}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("key", "ids", "size"),
+    [(45, 8, 190), (60, 8, 180), (0, 16, 190)],
+    # the digest is what pushes the packed report over; the report is over before it; not
+    # even the digest fits beside the accepted ids
+    ids=["digest-repack", "over-before-digest", "digest-does-not-fit"],
+)
+def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, key: int, ids: int, size: int
+) -> None:
+    """R9 (review-result-lost-on-repack): a review of a fix's diff holds nine security findings
+    and accepts scope growth ids (eight from the scope scanner, or the most an answer may list).
+    The worker's `push` never turns the valid report into a failure (exit 1, no digest): it
+    exits 0 with either a findings message naming the whole result's digest, which the lane
+    reads back whole from the kept log, or, when not even the digest fits, a result-unreadable
+    message naming the kept log, which the lane puts to a person, never an ordinary failed
+    review and never the table's direct."""
+    from sortyard.kernel.item import RESULT_UNREADABLE
+    from sortyard.lane.worker import Launcher, fix_diff_bounded, outcome_of, unreadable_result
+    from sortyard.services import worker as entry
+
+    findings = _nine_security_findings(key)
+    accepted = [f"scope-growth:{n}:" + "p" * size for n in range(ids)]
+    answer = json.dumps(
+        {"verdict": "findings", "findings": findings, "scope-growth-accepted": accepted}
+    )
+    message, log = _push_step(tmp_path, monkeypatch, answer)  # asserts exit 0
+    sent = json.loads(message)
+    assert len(message.encode()) <= entry.RESULT_BUDGET
+    assert sent["outcome"] != entry.FAILED, sent
+    assert sent["full"]["findings"] == 9, sent  # the digest is on the message either way
+    table = load(AUTO)
+    stay = _review_stay(table)
+    read = outcome_of("reviewing", message, 0.0, stay["detail"])
+    if sent["outcome"] == "findings":
+        assert read is not None and "whole" not in read["detail"], read
+        got = Launcher._whole(_KeptLog(log), stay, "job", message, read)  # type: ignore[arg-type]
+        assert got["outcome"] == "findings" and got["detail"]["whole"] == "digest", got
+        assert [f["key"] for f in got["detail"]["findings"]] == [f["key"] for f in findings]
+        held = fix_diff_bounded(got, [], ["unanswered-after-fix"])
+        assert held is not None and held["outcome"] == "unanswered-after-fix", held
+        fakes, ended = _through_hold(table, dict(held))
+        assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+        assert len(fakes.calls_for("fixing")[-1]["detail"]["findings"]) == 9
+        return
+    # Not even the digest fits: unreadable, naming the kept log; a person decides.
+    assert sent["outcome"] == entry.RESULT_UNREADABLE and sent["head"] == HELD, sent
+    assert sent["log"]["container"] == "push" and any(
+        line.startswith(entry.FULL_MARKER) for _, line in log
+    ), log
+    assert read is None  # never an ordinary review outcome
+    stop = unreadable_result("reviewing", message, stay, "job")
+    assert stop is not None and "kept log of job" in stop["detail"]["reason"], stop
+    assert stop["outcome"] in (RESULT_UNREADABLE, "unanswered-after-fix"), stop
+    fakes, ended = _through_hold(table, dict(stop))
+    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
+
+
+@pytest.mark.parametrize("stage", ["shipped", "spec-stage", "design-stage"])
+def test_a_shipped_table_puts_the_first_held_fix_diff_review_to_a_person(stage: str) -> None:
+    """CASE 5, on the definitions as shipped: the shipped, spec-stage and design-stage tables do
+    not carry auto-direct (the lead's decision: a project's own table adopts it), so a held fix's
+    diff review, though its report is proven whole, escalates to a person at the first hold and
+    no second fix runs. The same hold on a project table that names auto-direct goes back to
+    fixing once, with the held findings, and merges on the second review's approval."""
+    from sortyard.kernel import states
+
+    text = {
+        "shipped": shipped_text(),
+        "spec-stage": states.spec_stage_text(),
+        "design-stage": states.design_stage_text(),
+    }[stage]
+    assert "auto-direct" not in text.split("version = ", 1)[1]
+    # The stage a stage table runs first ends on to building.
+    before = {
+        "specifying": [{"outcome": "specified", "detail": {"head": LEAD}}],
+        "designing": [{"outcome": "not-risky", "detail": {"head": LEAD}}],
+    }
+    fakes, ended = _through_hold(load(text), _held(), before)
+    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
+    fakes, ended = _through_hold(load(with_auto_direct(text)), _held(), before)
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+    assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [_LEAK]

@@ -2126,6 +2126,52 @@ def approved_design(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
+def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
+    """A review result no one can read whole, put to a person (R9): RESULT_UNREADABLE on a table
+    that takes it, which never answers it itself; one before it (table 9) takes
+    unanswered-after-fix, which it never answers either; only a table with neither gets
+    unrunnable. Never an ordinary failed review, never the table's direct."""
+    detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
+    takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
+    outcome = next(
+        (o for o in (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX) if o in (takes or ())),
+        UNRUNNABLE,
+    )
+    return {"outcome": outcome, "detail": {"head": head, "reason": reason}}
+
+
+def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Payload | None:
+    """A review Job's message that says its result does not fit even as its digest (the
+    worker's `result-unreadable`, review-result-lost-on-repack), as the person's stop
+    `_unreadable` gives, naming the kept log its whole result is printed to; None for any other
+    message, or one for another head than the stay's pin."""
+    if MODES.get(state) != REVIEW:
+        return None
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(result, Mapping) or result.get("outcome") != RESULT_UNREADABLE:
+        return None
+    head = result.get("head")
+    if not isinstance(head, str) or not _HEAD.fullmatch(head):
+        return None
+    detail = stay.get("detail")
+    pin: Mapping[str, Any] = detail if isinstance(detail, Mapping) else {}
+    if "recorded" in pin and (pin.get("head") or head) != head:
+        return None
+    full = result.get("full")
+    count = full.get("findings") if isinstance(full, Mapping) else None
+    said = str(result.get("reason") or "").replace("\x00", "").strip()[:500]
+    reason = (
+        f"the review's result ({count} findings) did not fit the termination message even as "
+        f"its digest; its whole result is in the kept log of {name}"
+        + (f" ({said})" if said else "")
+        + ". A person decides; the item never merges on part of it"
+    )
+    return _unreadable(stay, head, reason)
+
+
 def outcome_of(
     state: str,
     message: str,
@@ -3018,22 +3064,11 @@ class Launcher:
                 else:
                     # Read back whole by its digest: proof that no finding was left out.
                     return {**got, "detail": {**got["detail"], WHOLE: WHOLE_BY_DIGEST}}
-        takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-        # A person decides: a table that takes result-unreadable never answers it itself; one
-        # before it (table 9) takes unanswered-after-fix, which it never answers either; only a
-        # table with neither gets unrunnable.
-        outcome = next(
-            (o for o in (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX) if o in (takes or ())),
-            UNRUNNABLE,
-        )
         reason = (
             f"the review's whole result ({count} findings) could not be read from the kept "
             f"log of {name}: {why}. A person decides; the item never merges on part of it"
         )
-        return {
-            "outcome": outcome,
-            "detail": {"head": reply["detail"].get("head"), "reason": reason},
-        }
+        return _unreadable(stay, reply["detail"].get("head"), reason)
 
     def _spec_of_record(self, stay: Payload, name: str, reply: Payload) -> Payload | None:
         """A spec Job's result as the spec stage ends on it (SY-DEC-045): the spec it wrote,
@@ -3283,6 +3318,10 @@ class Launcher:
         reply = None
         if readable:
             reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+            if reply is None:  # a review result too big even for its digest: a person (R9)
+                reply = unreadable_result(state, status.message, stay, name)
+                if reply is not None:
+                    return reply
         if reply is None:
             size = len(status.message.encode())
             said = "" if _parses(status.message) else ", not JSON: cut short?"

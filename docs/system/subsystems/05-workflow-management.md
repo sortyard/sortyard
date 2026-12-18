@@ -143,7 +143,10 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   never the build) is handed its findings whole, as a person's `direct` with `carry_held`. Only
   on a report the lane proves whole (read back by its digest, or `dropped: 0` said by a worker
   that counts on a message it did not cut: `whole` on the outcome; the worker decides this on
-  the message as finally packed, and one it cut says `clipped` and names its digest), and only as the final answer: a cause under
+  the message as finally packed, and one it cut says `clipped` and names its digest; a findings
+  report is never sent as a failure: the digest goes on first, trailing findings leave the message
+  until it fits, and one whose digest alone cannot fit is sent `result-unreadable`, naming the kept
+  log, which the lane puts to a person), and only as the final answer: a cause under
   `always-person` or `not-by-table`, a merge-gate hold, or a second such question on the item
   goes to a person, as do findings left out, the overflow slot, or earlier findings of unknown
   answer (R9). The checker refuses a review's `findings` that lead to no fix-mode state;
