@@ -1673,8 +1673,9 @@ def test_case_8_a_job_that_ended_with_no_pod_is_deleted_with_its_never_started_e
             assert launcher.launch(stay(1)) is None
             name = job_name(TENANT, "ITEM-1", 1)
             w.cluster.objects.pop(("pod", w.cluster._pod_of(name)["metadata"]["name"]))
+            # Its controller counted no pod (none was ever made): the positive evidence that it
+            # never had one. A pod it made and lost is counted, and that Job is kept (R4).
             w.cluster.objects[("job", name)]["status"] = {
-                "failed": 1,
                 "conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}],
             }
             assert launcher.launch(stay(2)) is None

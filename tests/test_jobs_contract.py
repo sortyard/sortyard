@@ -8,6 +8,7 @@ operation and each response matches the schema Kubernetes publishes for it.
 
 from __future__ import annotations
 
+import functools
 import json
 import pathlib
 import re
@@ -41,6 +42,7 @@ from tests.fake_jobs import (
     collect_delete,
     collect_delete_earlier,
 )
+from tests.pg import requires_postgres
 from tests.worker_harness import LANE, TOKEN
 
 CONFIG = WorkerConfig(agents={"build": ["agent"], "fix": ["agent"], "review": ["agent"]})
@@ -128,6 +130,8 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         assert jobs.status("sy-two-1") == gone
         collect_delete(jobs, "sy-two-1")
         assert jobs.status("sy-two-1") is None
+        # Deleted again (another sweep's, after this one): gone, so this call deleted nothing.
+        assert jobs.delete_collected("sy-two-1", gone) is False
         assert not [n for n in cluster.names("pod") if n.startswith("sy-two-1-")]
         # A pod that started and whose push wrote, then the Job's deadline: the pod is held
         # with what push wrote, until `delete` lets it go.
@@ -432,90 +436,227 @@ def test_a_pods_log_is_asked_for_as_the_api_server_answers_it() -> None:
 
 
 # --- sy-jobs-release-crash-resume: a release interrupted after its pods were let go -------------
+# The lane's launcher on the strict Kubernetes fake, with the kernel's audit recorder on the
+# database (`credential_precedence.worker_acts`, as the kernel's runtime builds it): each case
+# reads the persisted AuditLog entries of the Job's deletion.
+
+RESUMED = "its release was resumed after its results were collected"
+NEVER = "its pod never started"
 
 
-def _released_then_crashed(w: Any) -> str:
-    """ITEM-1's dispatch-1 build Job ran, then failed at its deadline (its pod, held until
-    collected, only marked for deletion). The item's end sweeps it: its results are collected
-    and its pod let go, and the kernel crashes before the Job is deleted (the delete never
-    lands). Answers the Job's name; its pod is gone, the Job is still there."""
+def _deletions(connect: Any, name: str) -> list[str]:
+    """The AuditLog `delete` entries recorded of the Job `name`: their reasons."""
+    from tests.test_lane_worker import TENANT
+
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'delete'"
+            " AND doc -> 'object' ->> 'id' = 'ITEM-1' AND doc -> 'after' ->> 'job' = %s",
+            [TENANT, name],
+        ).fetchall()
+    return [str(row[0]["after"]["reason"]) for row in rows]
+
+
+def _sweep(launcher: Any) -> list[str] | str:
+    """The item's end sweeping its Jobs: the names kept, or the refusal it raised."""
     from sortyard.lane.jobs import DeleteRefused
-    from tests.test_lane_worker import TENANT, call, result
+    from tests.test_lane_worker import TENANT
 
-    w.collecting = True
-    w.launcher().launch(call("ITEM-1", "building", 1))
-    name = job_name(TENANT, "ITEM-1", 1)
-    w.cluster.finish(name, result("built"), condition=False)
-    w.cluster.fail(name)
-    w.cluster.refuse_named[("DELETE", "job", name)] = 503  # the crash: no delete lands
-    with pytest.raises(DeleteRefused):
-        w.launcher().collect_all(TENANT, "ITEM-1")
+    try:
+        return list(launcher.collect_all(TENANT, "ITEM-1"))
+    except DeleteRefused as refused:
+        return f"refused: {refused}"
+
+
+def _crash_before_delete(w: Any, launcher: Any, name: str) -> None:
+    """The item's end sweeps the Job: its results are collected and its pods let go, and the
+    kernel crashes before the Job is deleted (the delete never lands)."""
+    w.cluster.refuse_named[("DELETE", "job", name)] = 503
+    assert str(_sweep(launcher)).startswith("refused")
     del w.cluster.refuse_named[("DELETE", "job", name)]
     assert w.cluster.names("job") == [name]
-    assert not [pod for pod in w.cluster.names("pod") if pod.startswith(name)]  # let go
+
+
+def _lane(connect: Any) -> Any:
+    from tests.test_two_party_audit_runs import _lane as lane
+
+    return lane(connect)
+
+
+def _launched(w: Any, launcher: Any, stay: Any, stage: str | None = None) -> str:
+    from sortyard.lane.worker import STAGE_LABEL
+    from tests.test_lane_worker import TENANT
+
+    assert launcher.launch(stay(1)) is None
+    name = job_name(TENANT, "ITEM-1", 1)
+    if stage is not None:  # a Job of another kind: the release path is the same
+        w.cluster.objects[("job", name)]["metadata"]["labels"][STAGE_LABEL] = stage
     return name
 
 
-def _deletes(w: Any) -> list[dict[str, Any]]:
-    return [entry[-1] for entry in w.acted if entry[-1].get("report") is None]
+@pytest.mark.parametrize("stage", ["build", "spec", "design", "design-review"])
+@requires_postgres
+def test_case_1_a_release_interrupted_before_the_delete_is_finished_by_the_next_sweep(
+    stage: str,
+) -> None:
+    """CASE 1: a Job that ran and failed at its deadline is swept: its results are collected,
+    its pod let go, and the kernel crashes before the delete. The next sweep deletes it and
+    the release is recorded once, for every Job kind (spec, design and design-review Jobs have
+    no run binding); a sweep after that records nothing more."""
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay, None if stage == "build" else stage)
+            w.cluster.finish(name, result("built"), condition=False)
+            w.cluster.fail(name)
+            _crash_before_delete(w, launcher, name)
+            assert not [pod for pod in w.cluster.names("pod") if pod.startswith(name)]
+            assert _deletions(connect, name) == []
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _sweep(launcher) == []
+            assert _deletions(connect, name) == [RESUMED]
 
 
-def test_case_1_a_release_interrupted_before_the_delete_is_finished_by_the_next_sweep() -> None:
-    """CASE 1: a crash after the Job's pods were let go and before its delete leaves the Job;
-    the next sweep deletes it, recording that release once (never as a pod that never
-    started), and a sweep after that records nothing more."""
-    from tests.test_lane_worker import TENANT, world
+@requires_postgres
+def test_case_1_a_completed_job_whose_let_go_pod_is_still_listed_is_finished_and_recorded() -> None:
+    """CASE 1: a Job that completed is swept and the kernel crashes before the delete; its pod,
+    let go, is still listed (a completed pod is not removed when its finalizer is taken off).
+    The next sweep deletes the Job and records the release once."""
+    from tests import kernel_db
+    from tests.test_lane_worker import result
 
-    with world() as w:
-        name = _released_then_crashed(w)
-        assert _deletes(w) == []
-        assert w.launcher().collect_all(TENANT, "ITEM-1") == []
-        assert w.cluster.names("job") == []
-        assert w.launcher().collect_all(TENANT, "ITEM-1") == []
-        assert _deletes(w) == [{"report": None, "pushed": None, "released": True}]
-        assert [entry[5] for entry in w.acted if entry[-1].get("released")] == [name]
-
-
-def test_case_2_a_job_with_no_collection_record_is_not_deleted_by_the_recovery() -> None:
-    """CASE 2 (R4): a Job that completed (its pod ran and succeeded) and whose pod was let go
-    with no record of its collection (by hand, or a kernel before the record) looks like an
-    interrupted release, but nothing proves its results were collected: the sweep keeps it,
-    deletes nothing and records no release (nor a pod that never started)."""
-    from sortyard.lane.jobs import COLLECT_FINALIZER
-    from tests.test_lane_worker import TENANT, call, result, world
-
-    with world() as w:
-        w.collecting = True
-        w.launcher().launch(call("ITEM-1", "building", 1))
-        name = job_name(TENANT, "ITEM-1", 1)
-        w.cluster.finish(name, result("built"))
-        pod = w.cluster._pod_of(name)
-        assert COLLECT_FINALIZER in pod["metadata"]["finalizers"]
-        w.cluster.objects.pop(("pod", pod["metadata"]["name"]))  # let go, unrecorded
-        assert w.launcher().collect_all(TENANT, "ITEM-1") == [name]  # kept
-        assert w.cluster.names("job") == [name]
-        assert _deletes(w) == []
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay)
+            w.cluster.finish(name, result("built"))
+            _crash_before_delete(w, launcher, name)
+            assert [pod for pod in w.cluster.names("pod") if pod.startswith(name)]
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _sweep(launcher) == []
+            assert _deletions(connect, name) == [RESUMED]
 
 
+@requires_postgres
+def test_case_1_a_cleanup_failure_during_the_recovery_keeps_the_job_until_it_is_recorded() -> None:
+    """CASE 1: the recovery's cleanup fails (its brief's delete refused): the Job is not deleted
+    with its release unrecorded; it is kept, and the sweep after that deletes it and records
+    the release once."""
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay)
+            w.cluster.finish(name, result("built"), condition=False)
+            w.cluster.fail(name)
+            _crash_before_delete(w, launcher, name)
+            w.cluster.refuse_named[("DELETE", "configmap", name)] = 503
+            assert str(_sweep(launcher)).startswith("refused")
+            assert w.cluster.names("job") == [name] and _deletions(connect, name) == []
+            del w.cluster.refuse_named[("DELETE", "configmap", name)]
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _deletions(connect, name) == [RESUMED]
+
+
+@requires_postgres
+def test_case_1_an_interrupted_release_of_a_job_whose_pod_never_started_is_recorded_as_such() -> (
+    None
+):
+    """CASE 1 (R4's one exception): a Job that failed at its deadline before its pod was ever
+    bound is swept, and the kernel crashes before the delete. The next sweep deletes it and
+    records it once as a Job whose pod never started."""
+    from tests import kernel_db
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay)
+            w.cluster.fail(name)  # never bound: its pod will never start
+            _crash_before_delete(w, launcher, name)
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _sweep(launcher) == []
+            assert _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("ended", ["succeeded", "failed"])
+@requires_postgres
+def test_case_2_a_job_with_no_collection_record_is_not_deleted_by_the_recovery(
+    ended: str,
+) -> None:
+    """CASE 2 (R4): a Job whose pod ran and wrote its result (then succeeded, or failed) and
+    whose pod disappeared with no record of its collection looks like an interrupted release,
+    but nothing proves its results were collected nor that its pod never started: every sweep
+    keeps it and records no deletion."""
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay)
+            code = 0 if ended == "succeeded" else 1
+            w.cluster.finish(name, result("built" if code == 0 else "failed"), exit_code=code)
+            pod = w.cluster._pod_of(name)
+            w.cluster.objects.pop(("pod", pod["metadata"]["name"]))  # gone, unrecorded
+            assert _sweep(launcher) == [name]
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name]
+            assert _deletions(connect, name) == []
+
+
+def _race(raced: list[Any], second: Any) -> None:
+    """Another kernel's sweep, run in full in between."""
+    raced.append(_sweep(second))
+
+
+@requires_postgres
 def test_case_3_concurrent_sweeps_release_a_job_once() -> None:
-    """CASE 3: two kernels sweep the interrupted release at once (the second's sweep runs in
-    full between the first's read and its delete). The Job is deleted once and its release is
-    recorded once, by the sweep whose delete it was."""
-    from tests.test_lane_worker import TENANT, world
+    """CASE 3: two kernels sweep the interrupted release at once: the second's sweep runs in
+    full when the first's delete reaches the cluster. The Job is deleted once and its release
+    recorded once."""
+    from sortyard import credential_precedence as cp
+    from tests import kernel_db
+    from tests.test_lane_worker import result
 
-    with world() as w:
-        name = _released_then_crashed(w)
-        first, second = w.launcher(), w.launcher()
-        port: Any = first._jobs
-        real = port._call
-        raced: list[list[str]] = []
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, first, _alice, stay):
+            name = _launched(w, first, stay)
+            w.cluster.finish(name, result("built"), condition=False)
+            w.cluster.fail(name)
+            _crash_before_delete(w, first, name)
+            second = w.launcher()
+            second._acted = cp.worker_acts(connect)
+            second._used = cp.credential_uses(connect)
+            raced: list[Any] = []
+            w.cluster.before[("DELETE", f"/jobs/{name}")] = functools.partial(_race, raced, second)
+            assert _sweep(first) == []
+            assert raced == [[]] and w.cluster.names("job") == []
+            assert _deletions(connect, name) == [RESUMED]
 
-        def racing(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
-            if method == "DELETE" and path.endswith(f"/jobs/{name}") and not raced:
-                raced.append(second.collect_all(TENANT, "ITEM-1"))
-            return real(method, path, *args, **kwargs)
 
-        port._call = racing
-        assert first.collect_all(TENANT, "ITEM-1") == []
-        assert raced == [[]] and w.cluster.names("job") == []
-        assert _deletes(w) == [{"report": None, "pushed": None, "released": True}]
+@requires_postgres
+def test_case_3_sweeps_racing_the_first_release_record_it_once() -> None:
+    """CASE 3: a second kernel sweeps the Job while the first is letting its pods go (after
+    the release record, before the delete): the Job is deleted once, and recorded once."""
+    from sortyard import credential_precedence as cp
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, first, _alice, stay):
+            name = _launched(w, first, stay)
+            w.cluster.finish(name, result("built"), condition=False)
+            w.cluster.fail(name)
+            second = w.launcher()
+            second._acted = cp.worker_acts(connect)
+            second._used = cp.credential_uses(connect)
+            raced: list[Any] = []
+            pod = w.cluster._pod_of(name)["metadata"]["name"]
+            w.cluster.before[("PATCH", f"/pods/{pod}")] = functools.partial(_race, raced, second)
+            assert _sweep(first) == []
+            assert raced == [[]] and w.cluster.names("job") == []
+            assert _deletions(connect, name) == [RESUMED]

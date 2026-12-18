@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -151,6 +151,10 @@ class FakeCluster:
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
     # (pod, container) whose log the kubelet cannot give (rotated away, its node gone): 400.
     unreadable: set[tuple[str, str]] = field(default_factory=set)
+    # Scripted interleavings, once: (method, path suffix) -> a callable run when the first such
+    # request arrives, before the cluster acts on it (another client's requests in between: a
+    # concurrent sweep).
+    before: dict[tuple[str, str], Callable[[], None]] = field(default_factory=dict)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -213,6 +217,12 @@ class FakeCluster:
     def handle(
         self, method: str, target: str, headers: dict[str, str], raw: bytes
     ) -> tuple[int, Any]:
+        with self._lock:
+            path = urllib.parse.urlsplit(target).path
+            hooks = [k for k in self.before if k[0] == method and path.endswith(k[1])]
+            hook = self.before.pop(hooks[0]) if hooks else None
+        if hook is not None:  # outside the lock: the other client's requests are served
+            hook()
         with self._lock:
             headers = {name.title(): value for name, value in headers.items()}
             split = urllib.parse.urlsplit(target)

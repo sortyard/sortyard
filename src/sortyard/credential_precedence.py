@@ -1536,12 +1536,20 @@ def record_worker_acts(
     behalf of the principal the run is bound to, with its acting identity and the run, from the
     run's stored binding; recorded once per attempt. Nothing for a stay whose run has no
     binding; answers the actions recorded."""
-    if stage not in MODEL_STAGES:
-        return []
-    run = get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+    run = (
+        get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
+        if stage in MODEL_STAGES
+        else None
+    )
     if run is None:
-        return []
-    _audit_lock(conn, run.id, job)  # the check and the insert of each, one recorder at a time
+        # A stay with no run binding (spec, design, design-review; a model stage not bound):
+        # its push and report are not audited here, but the deletion of its Job is, as every
+        # Job kind shares the one release path (`Launcher.release`): by the worker's service
+        # account on behalf of the workspace's system principal.
+        acts = {key: acts.get(key) for key in ("unstarted", "released")}
+        if not any(acts.values()):
+            return []
+    _audit_lock(conn, run.id if run else f"{workspace_id}:{item_id}", job)
     done: list[str] = []
     pushed, reported = acts.get("pushed"), acts.get("report")
     branch = {"branch": acts["branch"]} if isinstance(acts.get("branch"), str) else {}
@@ -1568,25 +1576,26 @@ def record_worker_acts(
             continue
         seen = conn.execute(
             "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = %s"
-            " AND doc ->> 'run_id' = %s AND doc -> 'after' ->> 'job' = %s"
+            " AND coalesce(doc ->> 'run_id', '') = %s AND doc -> 'object' ->> 'id' = %s"
+            " AND doc -> 'after' ->> 'job' = %s"
             " AND coalesce(doc -> 'after' ->> 'pod', '') = %s LIMIT 1",
-            [run.workspace_id, action, run.id, job, pod or ""],
+            [workspace_id, action, run.id if run else "", item_id, job, pod or ""],
         ).fetchone()
         if seen is not None:
             continue
         store.record(
             conn,
-            run.workspace_id,
+            workspace_id,
             dict(WORKER),
             "item",
-            run.item_id,
+            item_id,
             action=action,
             transition=action,
             before=None,
-            after={**after, "stage": run.stage, "attempt": attempt, "job": job, **where},
+            after={**after, "stage": stage, "attempt": attempt, "job": job, **where},
             facts={**after, "attempt": attempt},
             channel="system",
-            **run_parties(run),
+            **(run_parties(run) if run else {}),
         )
         done.append(action)
     return done

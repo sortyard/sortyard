@@ -592,18 +592,24 @@ class KubeJobs:
         # every pod will never start (`_release`), and those are let go only as such: with none
         # left it never had one that started, though its delete was refused after (R4).
         quiet = phase != RUNNING or bool((job.get("spec") or {}).get("suspend"))
-        # Its release record (`RELEASED`): its pods were collected, then let go. With none of
-        # them left, its release was interrupted before the delete: final, to be deleted.
+        # Its release record (`RELEASED`): its pods were collected, then let go. With every pod
+        # still listed one the record names (let go, its finalizer off, not yet removed) or none
+        # left, its release was interrupted before the delete: final, to be deleted.
         record = _release_record(job)
-        released = not pods and quiet and held and record is not None
-        # Held, ended, no pod and no record: it never had a pod, unless its controller counted
-        # one that succeeded (a pod that ran to its end): that pod was let go with no record of
-        # its collection (by hand, or a kernel before the record), and the Job is kept, never
-        # deleted on what was not proven collected (R4). A failed Job's count includes pods
-        # killed before they started, so it is no such proof.
-        ran = bool((job.get("status") or {}).get("succeeded"))
-        bare = not pods and quiet and held and record is None and not ran
-        final = all(_pod_final(pod) for pod in pods) and (bool(pods) or released or bare)
+        recorded = {str(u) for u in (record or {}).get("pods") or ()}
+        listed = {str((pod.get("metadata") or {}).get("uid")) for pod in pods}
+        released = quiet and held and record is not None and listed <= recorded
+        # Held, ended, no pod and no record: it never had a pod only when its controller counted
+        # none (no pod active, succeeded or failed: one it made and lost is always counted).
+        # Any count is a pod let go with no record of its collection (by hand, or a kernel
+        # before the record): the Job is kept, never deleted on what was not proven collected
+        # (R4). A failed count is no proof that the pod never started.
+        counts = job.get("status") or {}
+        counted = any(counts.get(key) for key in ("active", "succeeded", "failed"))
+        uncounted = counts.get("uncountedTerminatedPods") or {}
+        counted = counted or any(uncounted.get(key) for key in ("succeeded", "failed"))
+        bare = not pods and quiet and held and record is None and not counted
+        final = released or bare or (bool(pods) and all(_pod_final(pod) for pod in pods))
         # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
         # container, the first pod's that wrote something, and for push the first report.
         read: list[PodResult] = []
@@ -674,9 +680,9 @@ class KubeJobs:
         # Its pod never starts, or it ended with no pod while its pods are held: it never had
         # one (the one exception, recorded as such by `Launcher._collect`).
         unstarted = (
-            (bool(pods) and len(never) == len(pods))
-            or bare
-            or (released and bool((record or {}).get("unstarted")))
+            bool((record or {}).get("unstarted"))
+            if released
+            else (bool(pods) and len(never) == len(pods)) or bare
         )
         return JobStatus(
             phase,
@@ -727,14 +733,16 @@ class KubeJobs:
             raise
         except JobsError as error:
             raise Uncollected(f"{name} not let go, kept: {error}") from error
-        deleted = False
-        if job is not None:  # only the Job read, never one made again under its name
-            uid = (job.get("metadata") or {}).get("uid")
-            options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
-            path = f"{self._batch}/jobs/{name}"
-            deleted = self._call("DELETE", path, options, absent=(404, 409)) is not None
+        # Its brief before the Job, and the Job's delete the last request: a failure of any
+        # cleanup leaves the Job, with its release record, for the next sweep to finish and
+        # record, never a Job gone with its release unrecorded.
         self._delete(f"{self._core}/configmaps/{name}")
-        return deleted
+        if job is None:  # only the Job read, never one made again under its name
+            return False
+        uid = (job.get("metadata") or {}).get("uid")
+        options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
+        path = f"{self._batch}/jobs/{name}"
+        return self._call("DELETE", path, options, absent=(404, 409)) is not None
 
     def _release(self, name: str, collected: JobStatus) -> Mapping[str, Any] | None:
         """Let the Job's pods go (`COLLECT_FINALIZER` taken off, each as the version read),
@@ -762,12 +770,21 @@ class KubeJobs:
             suspended = True
         pods = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
         taken = {(pod.uid, pod.version) for pod in collected.pods if pod.final}
+        # The pods an earlier release collected and let go (its `RELEASED` record).
+        recorded = {str(u) for u in (_release_record(job or {}) or {}).get("pods") or ()}
         for pod in pods:
             meta = pod.get("metadata") or {}
-            mine = (meta.get("uid"), meta.get("resourceVersion")) in taken or (
-                # Suspended, its controller marks its pods for deletion: one that will never
-                # start, as read now, has nothing to collect.
-                suspended and _never_starts(pod)
+            mine = (
+                (meta.get("uid"), meta.get("resourceVersion")) in taken
+                or (
+                    str(meta.get("uid")) in recorded
+                    and COLLECT_FINALIZER not in (meta.get("finalizers") or ())
+                )
+                or (
+                    # Suspended, its controller marks its pods for deletion: one that will never
+                    # start, as read now, has nothing to collect.
+                    suspended and _never_starts(pod)
+                )
             )
             if not mine:
                 raise Uncollected(
@@ -789,7 +806,12 @@ class KubeJobs:
                 {str(u) for u in previous.get("pods") or ()}
                 | {str((p.get("metadata") or {}).get("uid")) for p in letting}
             )
-            unstarted = bool(suspended or previous.get("unstarted"))
+            # Let go as never starting when every pod collected will never start (the one
+            # exception), whether this sweep suspended the Job or it had ended already; with an
+            # earlier record, only when its pods were let go as such too.
+            unstarted = bool(collected.unstarted or suspended) and bool(
+                previous.get("unstarted", True)
+            )
             value = json.dumps({"pods": uids, "unstarted": unstarted}, separators=(",", ":"))
             meta = job.get("metadata") or {}
             patch = {
