@@ -613,6 +613,85 @@ def test_a_binding_hidden_from_a_project_caller_answers_as_a_made_up_id(api: Api
         assert tokens_of(api, hidden).status == 200, hidden
 
 
+class _Counting:
+    """A connection that records every statement a handler sends the store."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+        self.statements: list[str] = []
+
+    def execute(self, query: Any, params: Any = None) -> Any:
+        self.statements.append(str(query))
+        return self.conn.execute(query, params)
+
+
+def _answer_of(handler: Any, conn: Any, principal: Any, params: dict[str, str]) -> Any:
+    """What a handler answers, and the statements it sent to get there."""
+    from sortyard.api.handlers import Request
+    from sortyard.api.store import ApiError
+
+    counting = _Counting(conn)
+    req = Request(
+        conn=counting,  # type: ignore[arg-type]
+        principal=principal,
+        workspace_id=WS,
+        params=params,
+        query={},
+    )
+    try:
+        reply = handler(req)
+        answer: Any = (reply.status, reply.body)
+    except ApiError as refused:
+        answer = (refused.status, refused.problem())
+    return answer, counting.statements
+
+
+@requires_postgres
+def test_a_hidden_binding_and_a_made_up_id_take_one_identical_store_query(api: Api) -> None:
+    """sy-console-access-v2 (out-of-scope-binding-existence, timing): for a project-scoped
+    operator, viewer or admin, a made-up binding id and a binding hidden from it (another
+    project's, a workspace-wide one) take the same path: one store query, the same statement,
+    and the same 404 body, on the token list and on revoke. Nothing in the number of round
+    trips tells the caller that the hidden binding exists."""
+    from sortyard.api import tokens
+
+    api.insert("role_binding", role_binding("rb-t-ww", "agent", "sa-t-ww", "agent-service-account"))
+    assert api.issue("grooming-agent", "rb-t-ww", project_id="proj-b").status == 201
+    api.insert(
+        "role_binding",
+        {
+            **role_binding("rb-t-other", "agent", "sa-t-other", "agent-service-account"),
+            "scope": {"kind": "project", "ref": "proj-b"},
+        },
+    )
+    assert api.issue("grooming-agent", "rb-t-other").status == 201
+    handlers = {
+        "list": (tokens.list_role_binding_tokens, {}),
+        "revoke": (tokens.revoke_token, {"token_id": "tok-made-up-0000"}),
+    }
+    with api.db() as conn:
+        for role in ("operator", "viewer", "admin"):
+            principal = auth.Principal(
+                actor={"kind": "operator", "id": f"op-{role}"},
+                role=role,
+                workspace_id=WS,
+                project_id="proj-a",
+            )
+            for name, (handler, extra) in handlers.items():
+                made_up, made_up_sql = _answer_of(
+                    handler, conn, principal, {"role_binding_id": "rb-made-up-0000", **extra}
+                )
+                assert made_up[0] == 404, (role, name, made_up)
+                assert made_up[1]["reason_code"] == "not_found", made_up
+                assert len(made_up_sql) == 1, (role, name, made_up_sql)
+                for hidden in ("rb-t-other", "rb-t-ww", "rb-admin"):
+                    got, got_sql = _answer_of(
+                        handler, conn, principal, {"role_binding_id": hidden, **extra}
+                    )
+                    assert got == made_up, (role, name, hidden, got)
+                    assert got_sql == made_up_sql, (role, name, hidden, got_sql)
+
+
 @requires_postgres
 def test_a_token_from_before_attribution_is_never_listed_and_its_revoke_changes_nothing(
     api: Api,

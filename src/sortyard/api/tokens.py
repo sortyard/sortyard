@@ -141,20 +141,18 @@ def _binding(req: Request) -> tuple[Doc, str | None]:
     workspace-wide one holding no live token of its project), is the same 404: a caller never
     learns that a binding hidden from it exists."""
     rbid = req.params["role_binding_id"]
-    binding = store.get(req.conn, "role_binding", req.workspace_id, rbid)
-    if binding is None:
-        raise _unknown("role binding")
-    visible = _visible(req.principal)
-    if visible is None:
-        return binding, None
-    where, args = visible
-    seen = req.conn.execute(
-        f"SELECT 1 FROM sortyard.role_binding WHERE workspace_id = %s AND id = %s AND {where}",
-        [req.workspace_id, binding["id"], *args],
+    where, args = _visible(req.principal) or ("TRUE", [])
+    # One query, the visibility rule inside it: an absent id and a hidden binding take the same
+    # path (this one lookup, no second) and get the same 404 body, so neither the answer nor
+    # its timing tells a project-scoped caller that a hidden binding exists.
+    row = req.conn.execute(
+        f"SELECT doc FROM sortyard.role_binding WHERE workspace_id = %s AND id = %s AND ({where})",
+        [req.workspace_id, rbid, *args],
     ).fetchone()
-    if seen is None:
+    if row is None:
         raise _unknown("role binding")
-    if _project_of(binding) is not None:
+    binding = dict(row[0])
+    if req.principal.project_id is None or _project_of(binding) is not None:
         return binding, None
     return binding, req.principal.project_id
 
