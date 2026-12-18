@@ -27,7 +27,9 @@ from sortyard.kernel.states import (
     to_record,
     with_checking_limit,
 )
+from tests.api_harness import running_api
 from tests.old_tables import old_table
+from tests.pg import requires_postgres
 from tests.test_item_workflow import SILENT, Fakes, decided, kernel, one_timer, until
 
 # The item states of HARNESS-V3 section 3.1 and the owner the design gives each.
@@ -505,3 +507,69 @@ def test_the_shipped_and_derived_tables_load_with_history_on_building() -> None:
         assert states.load(derived).state("building").history
     earlier = (pathlib.Path(__file__).parent / "item_states_v9_build_cold.toml").read_text()
     assert not load(earlier).state("building").history
+
+
+# sy-escalated-slot-grace CASE 5: the key `slot = { release-after = "<duration>" }`.
+_ESCALATED_SLOT = '[states.escalated]\nowner = "person"\nslot = "release"\n'
+
+
+def _escalated_slot(slot: str) -> str:
+    """The shipped table with escalated's slot rule written as `slot`."""
+    text = shipped_text()
+    assert text.count(_ESCALATED_SLOT) == 1
+    return text.replace(_ESCALATED_SLOT, f'[states.escalated]\nowner = "person"\nslot = {slot}\n')
+
+
+def test_release_after_loads_beside_release_and_survives_the_workflow_record() -> None:
+    """A state that releases may keep its grant for a window (1m to 24h): it still releases
+    (work after it goes through the queue), and the window is in the record a workflow keeps.
+    `slot = "release"` and states without the key load as before, with no window."""
+    table = load(_escalated_slot('{ release-after = "30m" }'))
+    escalated = table.state("escalated")
+    assert escalated.release and escalated.release_after == timedelta(minutes=30)
+    assert from_record(to_record(table)).state("escalated").release_after == timedelta(minutes=30)
+    for edge in ('"1m"', '"24h"', '"1d"', '"60s"'):
+        assert load(_escalated_slot(f"{{ release-after = {edge} }}")).state("escalated").release
+    shipped_escalated = shipped().state("escalated")  # the shipped table does not adopt it
+    assert shipped_escalated.release and shipped_escalated.release_after is None
+    assert shipped().state("building").release_after is None
+    assert "release_after" not in to_record(shipped())["states"]["escalated"]["rules"]
+
+
+@pytest.mark.parametrize(
+    "slot",
+    [
+        '{ release-after = "59s" }',
+        '{ release-after = "25h" }',
+        '{ release-after = "2d" }',
+        '{ release-after = "0m" }',
+        '{ release-after = "soon" }',
+        "{ release-after = 30 }",
+        "{ }",
+        '{ release-after = "30m", other = 1 }',
+        '"keep"',
+    ],
+)
+def test_a_slot_rule_outside_the_two_forms_or_the_window_bounds_is_refused(slot: str) -> None:
+    with pytest.raises(StateTableError, match="escalated"):
+        load(_escalated_slot(slot))
+
+
+@requires_postgres
+def test_check_definition_refuses_release_after_outside_one_minute_to_a_day() -> None:
+    """checkDefinition (POST /definitions/state-table/check) answers a table with
+    `release-after` from 1m to 24h ok, and one outside those bounds not ok, naming the state."""
+    for api in running_api():
+
+        def check(slot: str, api: Any = api) -> dict[str, Any]:
+            body = {"text": _escalated_slot(slot)}
+            reply = api.ws("POST", "/definitions/state-table/check", "operator", body)
+            assert reply.status == 200, reply.body
+            return dict(reply.body)
+
+        for good in ('"release"', '{ release-after = "30m" }', '{ release-after = "1m" }'):
+            assert check(good) == {"ok": True, "errors": []}
+        for bad in ('{ release-after = "30s" }', '{ release-after = "25h" }'):
+            found = check(bad)
+            assert not found["ok"]
+            assert any("escalated" in e and "release-after" in e for e in found["errors"])

@@ -747,6 +747,15 @@ def _whole_term(term: str) -> re.Pattern[str]:
     return re.compile(before + re.escape(term) + after)
 
 
+def risk_tier_reasons(risk_tier: str, table: StateTable | None) -> list[str]:
+    """The reason an item of `risk_tier` is not admitted under `table` (the shipped one when
+    none): a state's limit by tier that has no limit for it."""
+    limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
+    if any(risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
+        return [f"unknown-risk-tier: the state table has no limit for {risk_tier!r}"]
+    return []
+
+
 def check(
     conn: Conn,
     lanes: Mapping[str, Lane],
@@ -784,9 +793,7 @@ def check(
     reasons.extend(feasibility_reasons(asked.spec, known))
     reasons.extend(consistency_reasons(asked.spec))
     reasons.extend(local_reasons(asked.spec, table))
-    limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
-    if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
-        reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
+    reasons.extend(risk_tier_reasons(asked.risk_tier, table))
     lane = lanes.get(asked.lane)
     if lane is None:
         reasons.append(f"unknown-lane: no lane {asked.lane!r} (known: {sorted(lanes)})")
