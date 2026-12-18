@@ -137,9 +137,12 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
 - `auto-direct` outcome `unanswered-after-fix` (sy-fix-diff-hold-auto-direct): the first such
   question on an item is answered `direct` by the table itself, without asking the decision
   step, and the fix it leads to is handed the held review's findings whole (as a person's
-  `direct` with `carry_held`); a second one on the item goes to a person as below. The loader
-  takes the key only on a decision state that answers `direct`, for outcomes some state leads
-  to it;
+  `direct` with `carry_held`); a second one on the item goes to a person as below, and so does
+  a hold whose report was not read whole (findings left out to fit, the overflow slot, earlier
+  findings of unknown answer: R9). The table's direct goes to the fix Job the held review's
+  `findings` lead to, never the build. The loader takes the key only on a decision state whose
+  `direct` leads to `@fix`, for outcomes some state leads to it, each such state sending its
+  `findings` to a work state the executor owns;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)
