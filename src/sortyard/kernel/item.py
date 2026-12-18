@@ -1485,7 +1485,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if outcome[0] == "built" and built_resets:
                 # A build (a first one, or one after planning again) is reviewed whole, never
                 # for its diff since an earlier verdict nor as a verify round (BUILT_RESETS).
-                recorded, whole_review = None, True
+                recorded = None
+                # Only where the build goes to its review first: on a table that checks first
+                # the review after a rebuild keeps its baseline (rule fix-diff-review).
+                whole_review = _review_named(table, rules, state)
             elif _reviews(rules, state) and outcome[0] in VERDICTS:
                 whole_review = False  # the whole review gave its verdict: reviews go on as before
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
