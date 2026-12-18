@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from sortyard.kernel.item import Payload
-from sortyard.lane.github import Attempt, Check, Pull, Queue, Ref, Token
+from sortyard.lane.github import Attempt, Check, Pull, Ref, Token
 from sortyard.services.check_output import CheckOutput
 
 ENV = "SORTYARD_GITHUB_APPS"
@@ -156,12 +156,6 @@ class Apps(Generic[C]):
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         return self.of(repository).merge(token, repository, number, head, method)
-
-    def merge_queue(self, token: Token, repository: str, number: int) -> Queue:
-        return self.of(repository).merge_queue(token, repository, number)
-
-    def enqueue(self, token: Token, repository: str, pull_id: str, head: str) -> Queue:
-        return self.of(repository).enqueue(token, repository, pull_id, head)
 
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         return self.of(repository).parents(token, repository, sha)

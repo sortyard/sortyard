@@ -101,7 +101,7 @@ def test_the_loader_takes_answers_only_from_a_decision_state_and_only_its_own() 
         load(bad)
     moved = text.replace(
         'next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix", '
-        'no-progress = "decision", unreviewed = "reviewing" }',
+        'unreviewed = "reviewing" }',
         'next = { merged = "merged", conflict = "fixing", moved = "@asked" }',
     )
     with pytest.raises(ValueError, match="only a decision state"):

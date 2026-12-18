@@ -75,7 +75,6 @@ GRANTED = {
     "checks": "read",
     "workflows": "write",
     "actions": "read",
-    "merge_queues": "write",
 }
 # The permission each endpoint needs, from the REST reference's fine-grained permission notes.
 NEEDS = {
@@ -114,26 +113,6 @@ ALSO_NEEDS = {
         ("contents", "read"),
         {"resource": "PullRequest", "code": "custom", "message": "not all refs are readable"},
     ),
-}
-# The words of GitHub's GraphQL schema the merge queue's two documents may use (keywords,
-# fields, arguments, types, enum values, the fragment's type), per
-# https://docs.github.com/graphql/reference (PullRequest, MergeQueueEntry,
-# RemovedFromMergeQueueEvent, Mutation.enqueuePullRequest), and each document's variables.
-GRAPHQL_WORDS = frozenset(
-    {
-        "query", "mutation", "on", "String", "Int", "ID", "GitObjectID",
-        "repository", "owner", "name", "pullRequest", "number", "id", "isMergeQueueEnabled",
-        "mergeQueueEntry", "state", "headCommit", "oid", "timelineItems", "last", "first",
-        "itemTypes", "REMOVED_FROM_MERGE_QUEUE_EVENT", "nodes", "RemovedFromMergeQueueEvent",
-        "reason", "beforeCommit", "enqueuePullRequest", "input", "pullRequestId",
-        "expectedHeadOid", "head", "merged", "headRefOid", "mergeCommit", "__typename",
-        "PULL_REQUEST_COMMIT", "HEAD_REF_FORCE_PUSHED_EVENT", "PullRequestCommit", "commit",
-        "HeadRefForcePushedEvent", "afterCommit",
-    }
-)  # fmt: skip
-GRAPHQL_VARIABLES: dict[str, dict[str, type]] = {
-    "query": {"owner": str, "name": str, "number": int},
-    "mutation": {"id": str, "head": str},
 }
 REVOKE = "apps/revoke-installation-access-token"
 APP_OPERATIONS = ("apps/get-repo-installation", "apps/create-installation-access-token")
@@ -309,12 +288,6 @@ class FakePull:
     blocked: bool = False  # GitHub blocks the merge for a reason that is not a check
     pending: bool = False  # an update of the branch was accepted and has not landed yet
     merges: int = 0  # merge calls GitHub carried out
-    # The merge queue (GraphQL): the merge group commit while the pull request is in its base's
-    # queue, the entry's state, and each removal from the queue, as (the head then, the commit
-    # GitHub's event names as `beforeCommit`, reason).
-    queued: str | None = None
-    queue_state: str = "QUEUED"
-    removed: list[tuple[str, str, str]] = field(default_factory=list)
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
 
@@ -328,7 +301,6 @@ class FakeRepo:
     methods: set[str] = field(default_factory=lambda: {"merge", "squash", "rebase"})
     required: dict[str, list[str]] = field(default_factory=dict)
     strict: set[str] = field(default_factory=set)
-    queue: set[str] = field(default_factory=set)  # branches that require a merge queue
     pulls: list[FakePull] = field(default_factory=list)
     runs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # Actions: the workflows GitHub lists, the files on the default branch, the workflow runs.
@@ -394,8 +366,6 @@ class FakeGitHub:
         self._refuse_next: dict[str, int] = {}
         self.pushes: list[tuple[str, str]] = []  # (token, branch) of each push GitHub took
         self.requests: list[Seen] = []
-        # GraphQL calls (outside the REST description): (operation, variables, status, reply).
-        self.graphql: list[tuple[str, dict[str, Any], int, Any]] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
         # Changes a reply before it is checked and sent: how a test makes the fake wrong.
@@ -504,26 +474,6 @@ class FakeGitHub:
         pull.head = repo.refs[f"refs/heads/{pull.branch}"] = merge
         pull.synced, pull.pending = base, False
         return pull.head
-
-    def require_queue(self, repo: FakeRepo, branch: str) -> None:
-        """The branch's ruleset requires a merge queue: GitHub merges only through it."""
-        repo.queue.add(branch)
-
-    def queue_merges(self, repo: FakeRepo, pull: FakePull) -> str:
-        """The queue merges the pull request's group: the base moves to it, the pull request
-        is merged with it as its merge commit."""
-        assert pull.queued is not None, "the pull request is not in the queue"
-        pull.merge_sha = repo.refs[f"refs/heads/{pull.base}"] = pull.queued
-        pull.merged, pull.open, pull.queued = True, False, None
-        return pull.merge_sha
-
-    def eject(self, repo: FakeRepo, pull: FakePull, reason: str, *, names: str = "group") -> None:
-        """The queue removes the pull request (a failed merge_group check, a conflict, or a
-        person's dequeue). Its timeline event's `beforeCommit` is the merge group's commit, as
-        GitHub can give it (`names="head"`: the head)."""
-        assert pull.queued is not None, "the pull request is not in the queue"
-        pull.removed.append((pull.head, pull.queued if names == "group" else pull.head, reason))
-        pull.queued = None
 
     def protect(
         self, repo: FakeRepo, branch: str, contexts: list[str], strict: bool = False
@@ -693,8 +643,6 @@ class FakeGitHub:
         with self._lock:
             split = urlsplit(target)
             path, query = unquote(split.path), dict(parse_qsl(split.query))
-            if (method, path) == ("POST", "/graphql") and not split.query:
-                return self._graphql(headers, raw)
             found = self.contract.find(method, path)
             if found is None:
                 self.violations.append(f"undocumented call: {method} {path}")
@@ -735,117 +683,6 @@ class FakeGitHub:
             ]
             self.replies.append((operation.id, status, payload))
             return status, payload
-
-    def _graphql(self, headers: Mapping[str, str], raw: bytes) -> tuple[int, Any]:
-        """GitHub's GraphQL endpoint, for the two documents the merge queue uses: the pull
-        request's queue (`repository.pullRequest`) and `enqueuePullRequest`. A document naming
-        a field or argument outside GitHub's schema for them, or a variable of the wrong type,
-        is a violation; GitHub's own refusals come back as `errors` with 200, as GitHub's do."""
-        lowered = {name.lower(): value for name, value in headers.items()}
-        scheme, _, credential = lowered.get("authorization", "").partition(" ")
-        try:
-            body = json.loads(raw)
-            document, variables = body["query"], body.get("variables") or {}
-            assert set(body) <= {"query", "variables", "operationName"}
-            assert isinstance(document, str) and isinstance(variables, dict)
-        except (ValueError, KeyError, AssertionError, TypeError):
-            self.violations.append("graphql: body is not a GraphQL request")
-            return 400, {"message": "Problems parsing JSON", "documentation_url": DOCS}
-        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", re.sub(r"\$\w+", "", document)))
-        unknown = sorted(words - GRAPHQL_WORDS)
-        if unknown:
-            self.violations.append(f"graphql: not in GitHub's schema: {', '.join(unknown)}")
-        kind = "mutation" if document.lstrip().startswith("mutation") else "query"
-        typed = GRAPHQL_VARIABLES[kind]
-        if set(variables) != set(typed) or any(
-            not isinstance(variables[k], t) or isinstance(variables[k], bool)
-            for k, t in typed.items()
-        ):
-            self.violations.append(f"graphql: {kind} variables {sorted(variables)}")
-
-        def answer(status: int, reply: Any) -> tuple[int, Any]:
-            self.graphql.append((kind, dict(variables), status, reply))
-            return status, reply
-
-        def refused(message: str, kind_: str = "UNPROCESSABLE") -> tuple[int, Any]:
-            return answer(200, {"data": None, "errors": [{"type": kind_, "message": message}]})
-
-        if scheme != "Bearer" or not credential:
-            return answer(401, {"message": "Requires authentication", "documentation_url": DOCS})
-        try:
-            repos, permissions = self._live(credential)
-        except Refused as error:
-            return answer(error.status, self._error(error.message))
-        if kind == "query":
-            full = f"{variables.get('owner')}/{variables.get('name')}"
-            repo = self.repos.get(full)
-            if repo is None or full not in repos:
-                return refused(
-                    f"Could not resolve to a Repository with the name '{full}'.", "NOT_FOUND"
-                )
-            pull = next((p for p in repo.pulls if p.number == variables.get("number")), None)
-            if pull is None:
-                return refused("Could not resolve to a PullRequest.", "NOT_FOUND")
-            return answer(
-                200, {"data": {"repository": {"pullRequest": self._queue_of(repo, pull)}}}
-            )
-        found = [
-            (repo, pull)
-            for repo in self.repos.values()
-            for pull in repo.pulls
-            if f"PR_{pull.number}_{repo.full_name}" == variables.get("id")
-        ]
-        if not found or found[0][0].full_name not in repos:
-            return refused("Could not resolve to a node with the global id.", "NOT_FOUND")
-        repo, pull = found[0]
-        if (
-            LEVELS.get(permissions.get("contents", ""), 0) < 2
-            or LEVELS.get(permissions.get("pull_requests", ""), 0) < 2
-            or LEVELS.get(permissions.get("merge_queues", ""), 0) < 2
-        ):
-            return refused("Resource not accessible by integration", "FORBIDDEN")
-        if pull.base not in repo.queue:
-            return refused("Pull request is not in a branch that requires a merge queue")
-        if pull.merged or not pull.open:
-            return refused("Pull request is closed")
-        if variables.get("head") != pull.head:
-            return refused("Expected head oid does not match the pull request's head")
-        if pull.queued is None:
-            base = repo.refs[f"refs/heads/{pull.base}"]
-            pull.queued, pull.queue_state = self.commit(repo, [base, pull.head]), "QUEUED"
-        entry = self._queue_of(repo, pull)["mergeQueueEntry"]
-        return answer(200, {"data": {"enqueuePullRequest": {"mergeQueueEntry": entry}}})
-
-    def _queue_of(self, repo: FakeRepo, pull: FakePull) -> dict[str, Any]:
-        """The pull request's queue, as GitHub's GraphQL gives it: its timeline names each head
-        it had (a PullRequestCommit) and each removal from the queue, in order."""
-        entry = None
-        if pull.queued is not None:
-            entry = {"state": pull.queue_state, "headCommit": {"oid": pull.queued}}
-        nodes: list[dict[str, Any]] = []
-        last = None
-        for head, before, reason in pull.removed:
-            if head != last:
-                nodes.append({"__typename": "PullRequestCommit", "commit": {"oid": head}})
-                last = head
-            nodes.append(
-                {
-                    "__typename": "RemovedFromMergeQueueEvent",
-                    "reason": reason,
-                    "beforeCommit": {"oid": before},
-                }
-            )
-        if pull.head != last:
-            nodes.append({"__typename": "PullRequestCommit", "commit": {"oid": pull.head}})
-        return {
-            "id": f"PR_{pull.number}_{repo.full_name}",
-            "isMergeQueueEnabled": pull.base in repo.queue,
-            "merged": pull.merged,
-            "headRefOid": pull.head,
-            "mergeCommit": {"oid": pull.merge_sha} if pull.merged else None,
-            "mergeQueueEntry": entry,
-            "timelineItems": {"nodes": nodes[-100:]},
-        }
 
     def _error(self, message: str, errors: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
         """GitHub's error body; a validation error also says which field and why (`errors`)."""
@@ -1076,8 +913,6 @@ class FakeGitHub:
         pull = self._find(repo, params)
         if pull.merged or not pull.open:
             raise Refused(405, "Pull Request is not mergeable")
-        if pull.base in repo.queue:
-            raise Refused(405, "Changes must be made through the merge queue")
         if body.get("sha", pull.head) != pull.head:
             raise Refused(409, "Head branch was modified. Review and try the merge again.")
         method = body.get("merge_method", "merge")
