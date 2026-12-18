@@ -62,7 +62,9 @@ def run_lines(job: dict[str, Any]) -> str:
 
 def test_runs_on_every_pull_request_to_main_and_on_push_to_main() -> None:
     on = triggers(WORKFLOW)
-    assert set(on) == {"pull_request", "push"}
+    assert set(on) == {"pull_request", "push", "merge_group"}
+    # A merge queue's group runs the same required job (sy-ci-merge-group), so a queue can merge.
+    assert (on["merge_group"] or {}).get("types", ["checks_requested"]) == ["checks_requested"]
     pr = on["pull_request"] or {}
     assert "paths" not in pr and "paths-ignore" not in pr, "every PR, not a filtered subset"
     assert pr.get("branches", ["main"]) == ["main"]
