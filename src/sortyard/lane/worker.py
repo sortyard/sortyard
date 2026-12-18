@@ -3316,12 +3316,20 @@ class Launcher:
         pushed = status.exits.get(RESULT_CONTAINER)
         readable = status.phase == SUCCEEDED and pushed in (0, None)
         reply = None
+        recovered = False  # a review's findings read back whole from the kept log already
         if readable:
             reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
-            if reply is None:  # a review result too big even for its digest: a person (R9)
-                reply = unreadable_result(state, status.message, stay, name)
-                if reply is not None:
-                    return reply
+            if reply is None:  # a review result too big even for its digest (R9)
+                unread = unreadable_result(state, status.message, stay, name)
+                if unread is not None:
+                    # The whole report first, read back from the kept log by the digest the
+                    # message names, and answered from as any review's (the fix-diff rule
+                    # below); only one that cannot be read back is the person's stop, which
+                    # no policy answers (policies.PERSON_ONLY).
+                    reply = self._whole(stay, name, status.message, unread)
+                    if reply["outcome"] != "findings":
+                        return reply
+                    recovered = True
         if reply is None:
             size = len(status.message.encode())
             said = "" if _parses(status.message) else ", not JSON: cut short?"
@@ -3355,7 +3363,7 @@ class Launcher:
             return self._design_stop(stay, name, reply)  # SY-DEC-046
         given = reply.get("detail") or {}
         accepted = given.get("accepted_growth") if isinstance(given, Mapping) else None
-        if MODES.get(state) == REVIEW and reply["outcome"] == "findings":
+        if MODES.get(state) == REVIEW and reply["outcome"] == "findings" and not recovered:
             reply = self._whole(stay, name, status.message, reply)
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))

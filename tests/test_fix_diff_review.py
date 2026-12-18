@@ -2065,10 +2065,15 @@ def _held(dropped: Any = 0, **more: Any) -> dict[str, Any]:
 
 
 def _through_hold(
-    table: StateTable, held: dict[str, Any], before: dict[str, Any] | None = None
+    table: StateTable,
+    held: dict[str, Any],
+    before: dict[str, Any] | None = None,
+    policy: policies.Policy | None = None,
 ) -> tuple[Fakes, str]:
     """An item on `table` whose fix's diff review holds `held`: where it ends. `before`: the
-    replies of the stage states a stage table runs before building."""
+    replies of the stage states a stage table runs before building. `policy`: the item's pinned
+    decision policy, deciding each question as the lane runtime's decide step does (none: the
+    decision service has no answer)."""
     fakes = Fakes(
         script={
             **{state: list(replies) for state, replies in (before or {}).items()},
@@ -2085,6 +2090,17 @@ def _through_hold(
             ],
         }
     )
+    if policy is not None:
+
+        def decide(question: Any) -> Any:
+            fakes.questions.append(question)
+            reply = policy.decide(question)
+            if reply is None:
+                return None
+            extra = policies.detail(question, reply["answer"])
+            return reply if extra is None else {**reply, "detail": extra}
+
+        fakes.decide = decide  # type: ignore[method-assign]
     ended: list[str] = []
 
     async def scenario() -> None:
@@ -2345,6 +2361,11 @@ def test_a_report_scope_growth_pushes_over_budget_is_read_back_whole_or_goes_to_
     assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
 
 
+#: A valid pinned policy that answers direct to every question: what moved an unreadable review
+#: to fixing without its findings (review-result-lost-on-repack).
+_DIRECTS = policies.Policy(rules=({"answer": "direct", "reverse": "Answer again."},))
+
+
 def _nine_security_findings(key: int) -> list[dict[str, str]]:
     """Nine security findings of a review of a fix's diff, each text long enough that the
     worker packs them to fit, each key `key` characters past its number."""
@@ -2412,7 +2433,7 @@ def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_
         assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
         assert len(fakes.calls_for("fixing")[-1]["detail"]["findings"]) == 9
         return
-    # Not even the digest fits: unreadable, naming the kept log; a person decides.
+    # Not even the digest fits: unreadable, naming the kept log and the digest.
     assert sent["outcome"] == entry.RESULT_UNREADABLE and sent["head"] == HELD, sent
     assert sent["log"]["container"] == "push" and any(
         line.startswith(entry.FULL_MARKER) for _, line in log
@@ -2421,7 +2442,22 @@ def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_
     stop = unreadable_result("reviewing", message, stay, "job")
     assert stop is not None and "kept log of job" in stop["detail"]["reason"], stop
     assert stop["outcome"] in (RESULT_UNREADABLE, "unanswered-after-fix"), stop
-    fakes, ended = _through_hold(table, dict(stop))
+    # The lane reads the whole report back by the digest first and answers from it: the nine
+    # findings, whole, held by the fix-diff rule, go to the second fix.
+    got = Launcher._whole(_KeptLog(log), stay, "job", message, stop)  # type: ignore[arg-type]
+    assert got["outcome"] == "findings" and got["detail"]["whole"] == "digest", got
+    back = got["detail"]["findings"]
+    assert [f["key"] for f in back] == [f["key"].rstrip("-") for f in findings], back
+    assert all(f["kind"] == "security" and f["text"] for f in back), back
+    held = fix_diff_bounded(got, [], ["unanswered-after-fix"])
+    assert held is not None and held["outcome"] == "unanswered-after-fix", held
+    fakes, ended = _through_hold(table, dict(held), policy=_DIRECTS)
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
+    assert len(fakes.calls_for("fixing")[-1]["detail"]["findings"]) == 9
+    # Only a report the kept log cannot give back is the person's stop, whatever the policy.
+    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
+    assert gone["outcome"] == RESULT_UNREADABLE, gone
+    fakes, ended = _through_hold(table, dict(gone), policy=_DIRECTS)
     assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
 
 
@@ -2450,3 +2486,21 @@ def test_a_shipped_table_puts_the_first_held_fix_diff_review_to_a_person(stage: 
     fakes, ended = _through_hold(load(with_auto_direct(text)), _held(), before)
     assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
     assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [_LEAK]
+
+
+def test_no_policy_answers_an_unreadable_review_result_a_person_does() -> None:
+    """review-result-lost-on-repack (R9): a review result no one could read whole
+    (result-unreadable) is escalated by any policy before its rules are read, whatever they
+    answer, so the item never reaches a fix without its findings; a person's request on the
+    escalated question is a request, decided by the rules as before."""
+    unread = {"state": "reviewing", "cause": "outcome", "outcome": "result-unreadable"}
+    assert _DIRECTS.decide(unread) == {
+        "answer": "escalate",
+        "reverse": policies.PERSON_ONLY_REVERSE,
+    }
+    assert policies.shipped().decide(unread)["answer"] == "escalate"  # type: ignore[index]
+    held = {"state": "reviewing", "cause": "outcome", "outcome": "unanswered-after-fix"}
+    assert _DIRECTS.decide(held) == {"answer": "direct", "reverse": "Answer again."}
+    asked = {"state": "escalated", "cause": "request", "outcome": None,
+             "request": {"answer": "direct", "via": policies.CHECKED}}  # fmt: skip
+    assert _DIRECTS.decide(asked) == {"answer": "direct", "reverse": "Answer again."}

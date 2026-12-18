@@ -146,7 +146,8 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   the message as finally packed, and one it cut says `clipped` and names its digest; a findings
   report is never sent as a failure: the digest goes on first, trailing findings leave the message
   until it fits, and one whose digest alone cannot fit is sent `result-unreadable`, naming the kept
-  log, which the lane puts to a person), and only as the final answer: a cause under
+  log and the digest: the lane reads the report back whole by the digest first and answers from
+  it, and only one it cannot read back is put to a person), and only as the final answer: a cause under
   `always-person` or `not-by-table`, a merge-gate hold, or a second such question on the item
   goes to a person, as do findings left out, the overflow slot, or earlier findings of unknown
   answer (R9). The checker refuses a review's `findings` that lead to no fix-mode state;
@@ -247,7 +248,9 @@ The request never reaches a running agent; it is a signal to the workflow betwee
 
 - [R9. No finding is dropped](../doctrine.md#r9-no-finding-is-dropped): `result-unreadable` and
   `unanswered-after-fix` are `not-by-table`, so they reach a person; a held fix-diff review is
-  escalated by the decision step whatever the policy says; closing a grave finding takes an
+  escalated by the decision step whatever the policy says, and so is `result-unreadable`, which
+  no policy answers (`PERSON_ONLY` in `kernel/policy.py`: its findings are not in hand, so the
+  fixer is never sent without them); closing a grave finding takes an
   admin ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); a person's answer carries open findings forward
   (`carry`, [item.py:813](../../../src/sortyard/kernel/item.py#L813)).
 - [R4. Collect before delete](../doctrine.md#r4-collect-before-delete): the workflow's record step
