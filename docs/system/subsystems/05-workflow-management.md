@@ -250,7 +250,9 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   `unanswered-after-fix` are `not-by-table`, so they reach a person; a held fix-diff review is
   escalated by the decision step whatever the policy says, and so is `result-unreadable`, which
   no policy answers (`PERSON_ONLY` in `kernel/policy.py`: its findings are not in hand, so the
-  fixer is never sent without them); closing a grave finding takes an
+  fixer is never sent without them). On a table before `result-unreadable` the lane gives the
+  same stop as `unanswered-after-fix` (or `unrunnable`), marked `person_only`
+  (`PERSON_ONLY_MARK`), which no policy, item default or table answers either; closing a grave finding takes an
   admin ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); a person's answer carries open findings forward
   (`carry`, [item.py:813](../../../src/sortyard/kernel/item.py#L813)).
 - [R4. Collect before delete](../doctrine.md#r4-collect-before-delete): the workflow's record step

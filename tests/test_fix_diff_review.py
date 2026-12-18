@@ -2504,3 +2504,50 @@ def test_no_policy_answers_an_unreadable_review_result_a_person_does() -> None:
     asked = {"state": "escalated", "cause": "request", "outcome": None,
              "request": {"answer": "direct", "via": policies.CHECKED}}  # fmt: skip
     assert _DIRECTS.decide(asked) == {"answer": "direct", "reverse": "Answer again."}
+
+
+def _level_9_without_unreadable() -> StateTable:
+    """A level 9 table from before result-unreadable: the shipped one with the outcome taken
+    out of its reviewing state and its not-by-table list (so the lane falls back to
+    unanswered-after-fix for an unreadable review result)."""
+    text = shipped_text()
+    assert "\nversion = 9\n" in text
+    text = text.replace(' result-unreadable = "decision",', "")
+    text = text.replace(', "result-unreadable"]', "]")
+    assert "result-unreadable" not in text
+    return load(text)
+
+
+def test_an_unreadable_result_on_a_table_before_its_name_still_stops_for_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 (review-result-lost-on-repack): on a level 9 table without result-unreadable, a review
+    of a fix's diff holds nine security findings and accepts eight long scope ids, too big even
+    for its digest; the kept log is unavailable. The lane's fallback outcome
+    (unanswered-after-fix) is marked person-only, so a valid pinned policy answering direct does
+    not answer it: the item stops for a person and no fixer is sent without the findings."""
+    from sortyard.lane.worker import Launcher, outcome_of, unreadable_result
+    from sortyard.services import worker as entry
+
+    table = _level_9_without_unreadable()
+    assert "result-unreadable" not in table.states["reviewing"].next
+    findings = _nine_security_findings(0)
+    accepted = [f"scope-growth:{n}:" + "\u00e9" * 200 for n in range(8)]
+    answer = json.dumps(
+        {"verdict": "findings", "findings": findings, "scope-growth-accepted": accepted}
+    )
+    message, _ = _push_step(tmp_path, monkeypatch, answer)
+    sent = json.loads(message)
+    assert sent["outcome"] == entry.RESULT_UNREADABLE, sent
+    stay = _review_stay(table)
+    assert outcome_of("reviewing", message, 0.0, stay["detail"]) is None
+    stop = unreadable_result("reviewing", message, stay, "job")
+    assert stop is not None and stop["outcome"] == "unanswered-after-fix", stop
+    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
+    assert gone["outcome"] == "unanswered-after-fix", gone
+    assert gone["detail"][policies.PERSON_ONLY_MARK] is True, gone
+    question = {"state": "reviewing", "cause": "outcome", **gone}
+    assert _DIRECTS.decide(question)["answer"] == "escalate"  # type: ignore[index]
+    fakes, ended = _through_hold(table, dict(gone), policy=_DIRECTS)
+    assert ended == "escalated", fakes.states()
+    assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix

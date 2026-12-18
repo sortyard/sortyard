@@ -1230,6 +1230,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
             # A head the merge gate held (R9): a person answers, never a policy or the table.
             escalate = escalate or question["cause"] == UNAPPROVED
+            # A review result no one could read whole (R9, review-result-lost-on-repack), by
+            # whatever outcome name the pinned table takes it: a person answers, never a policy,
+            # the item's default or the table, so no fix is sent without the review's findings.
+            escalate = escalate or policies.person_only(question)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and

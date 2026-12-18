@@ -2144,14 +2144,18 @@ def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
     """A review result no one can read whole, put to a person (R9): RESULT_UNREADABLE on a table
     that takes it, which never answers it itself; one before it (table 9) takes
     unanswered-after-fix, which it never answers either; only a table with neither gets
-    unrunnable. Never an ordinary failed review, never the table's direct."""
+    unrunnable. Each is marked person-only (policies.PERSON_ONLY_MARK). Never an ordinary failed
+    review, never the table's direct or a policy's."""
     detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
     takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
     outcome = next(
         (o for o in (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX) if o in (takes or ())),
         UNRUNNABLE,
     )
-    return {"outcome": outcome, "detail": {"head": head, "reason": reason}}
+    # Marked person-only whatever the name (policies.PERSON_ONLY_MARK): no policy, item default
+    # or table answers it, so the item never goes on (to a fix) without the review's findings.
+    detail = {"head": head, "reason": reason, policies.PERSON_ONLY_MARK: True}
+    return {"outcome": outcome, "detail": detail}
 
 
 def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Payload | None:
