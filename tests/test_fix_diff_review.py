@@ -24,6 +24,7 @@ from sortyard.kernel import policy as policies
 from sortyard.kernel.item import MERGE_GATE_ENV, rules_of, send_request
 from sortyard.kernel.states import (
     AUTO_DIRECT_LEVEL,
+    Default,
     State,
     StateTable,
     StateTableError,
@@ -2612,3 +2613,129 @@ def test_an_unreadable_result_stops_for_a_person_whatever_the_pinned_table_route
         assert states.count("fixing") == 1, states  # only the first fix, never one without
         held_at = states.index("fixing") + 1
         assert "decision" in states[held_at:], states  # the decision, then the person
+
+
+def _unreadable_held(table: StateTable, tmp_path: pathlib.Path, monkeypatch: Any) -> dict[str, Any]:
+    """The lane's reply for a fix-diff review on `table` too big even for its digest (nine
+    security findings, eight long scope ids), its kept log unavailable: marked person-only."""
+    from sortyard.lane.worker import Launcher, unreadable_result
+
+    answer = json.dumps(
+        {
+            "verdict": "findings",
+            "findings": _nine_security_findings(0),
+            "scope-growth-accepted": [f"scope-growth:{n}:" + "é" * 200 for n in range(8)],
+        }
+    )
+    message, _ = _push_step(tmp_path, monkeypatch, answer)
+    stay = _review_stay(table)
+    stop = unreadable_result("reviewing", message, stay, "job")
+    assert stop is not None, message
+    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
+    assert gone["detail"][policies.PERSON_ONLY_MARK] is True, gone
+    return dict(gone)
+
+
+def test_an_unreadable_result_on_a_pin_with_no_decision_holds_for_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 (review-result-lost-on-repack): a level 9 table pinned with no decision state, its
+    review routing unanswered-after-fix straight to fixing. A fix's diff review too big even
+    for its digest, its kept log unavailable, holds the item where it is for a person (cause
+    person-stop): no second fixer is dispatched, with or without findings."""
+    from sortyard.kernel.item import PERSON_STOP
+
+    table = _level_9_without_unreadable()
+    states = {
+        name: replace(s, decision=False, owner=None) if s.decision else s
+        for name, s in table.states.items()
+    }
+    reviewing = states["reviewing"]
+    states["reviewing"] = replace(
+        reviewing, next={**reviewing.next, "unanswered-after-fix": "fixing"}
+    )
+    table = replace(table, states=states)
+    assert not any(s.decision for s in table.states.values())
+    held = _unreadable_held(table, tmp_path, monkeypatch)
+    assert held["outcome"] == "unanswered-after-fix", held
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                held,
+            ],
+            "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
+        }
+    )
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            await k.start(table=table)
+            for _ in range(2000):
+                if any(e.get("cause") == PERSON_STOP for e in fakes.events):
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.3)  # nothing more comes after the stop
+
+    asyncio.run(scenario())
+    stop = [e for e in fakes.events if e.get("cause") == PERSON_STOP]
+    assert len(stop) == 1, fakes.events
+    assert stop[0]["state"] == "reviewing" and stop[0]["limit_seconds"] is None, stop
+    assert fakes.events[-1] is stop[0], fakes.states()
+    assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
+    assert len(fakes.calls_for("fixing")) == 1
+    assert len(fakes.calls_for("reviewing")) == 2  # the stop dispatches no review again
+
+
+def _review_defaulting_to_fixing(table: StateTable) -> StateTable:
+    """`table` with its review taking none of the lane's fallback outcomes for an unreadable
+    result (result-unreadable, unanswered-after-fix, unrunnable) and defaulting to fixing."""
+    reviewing = table.states["reviewing"]
+    takes = {
+        o: to
+        for o, to in reviewing.next.items()
+        if o not in ("result-unreadable", "unanswered-after-fix", "unrunnable")
+    }
+    default = Default("to", "fixing", to="fixing")
+    routed = replace(reviewing, next=takes, default=default)
+    return replace(table, states={**table.states, "reviewing": routed})
+
+
+def test_check_definition_refuses_a_review_with_no_fallback_that_defaults_to_a_fix() -> None:
+    """R9 (review-result-lost-on-repack): checkDefinition refuses a review that takes none of
+    the lane's fallback outcomes for an unreadable result and defaults to fixing."""
+    text = shipped_text()
+    line = next(x for x in text.splitlines() if x.startswith('next = { approved = "merging"'))
+    cut = line
+    for gone in (
+        ' unrunnable = "decision",',
+        ' unanswered-after-fix = "decision",',
+        ' result-unreadable = "decision",',
+    ):
+        cut = cut.replace(gone, "")
+    text = text.replace(line, cut).replace(
+        'default = { retry = 2, then = "decision", action = "review-failed" }',
+        'default = { to = "fixing", action = "review-failed" }',
+    )
+    text = text.replace(', "result-unreadable"]', "]")
+    with pytest.raises(StateTableError, match="may not default to 'fixing'"):
+        load(text)
+
+
+def test_an_unreadable_result_on_a_review_defaulting_to_fixing_stops_for_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 (review-result-lost-on-repack): on a table pinned before checkDefinition refused it,
+    whose review takes none of the fallback outcomes and defaults to fixing, the lane gives an
+    unreadable fix-diff result unrunnable, marked person-only. It is never passed over nor
+    turned into an ordinary failure that the default sends to a fixer: the item stops at the
+    decision for a person, whatever the pinned policy answers."""
+    table = _review_defaulting_to_fixing(shipped())
+    held = _unreadable_held(table, tmp_path, monkeypatch)
+    assert held["outcome"] == "unrunnable", held
+    for policy in (_DIRECTS, None):
+        fakes, ended = _through_hold(table, dict(held), policy=policy)
+        assert ended == "escalated", fakes.states()
+        states = fakes.states()
+        assert states.count("fixing") == 1, states  # only the first fix
+        assert states[states.index("fixing") + 1 :].count("decision") >= 1, states

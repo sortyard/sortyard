@@ -34,6 +34,11 @@ FIX = "@fix"
 RESOLVED = (ORIGIN, ASKED, FIX)
 #: The outcomes of a review that holds its head for a decision (R9): each must lead to one.
 HELD_OUTCOMES = ("unanswered-after-fix", "result-unreadable")
+#: The outcomes the lane gives a review result no one could read whole, in its order of
+#: preference (sortyard.lane.worker._unreadable): a review state takes one of them.
+UNREADABLE_FALLBACKS = ("result-unreadable", "unanswered-after-fix", "unrunnable")
+#: The owner of a review state.
+REVIEWER_OWNER = "reviewer"
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -603,6 +608,21 @@ def load(text: str) -> StateTable:
                     f"{held} must lead to a decision, not {routed!r}: a held review is never"
                     " sent on without its findings",
                 )
+        # A review that takes none of the outcomes the lane gives a result no one could read
+        # whole (R9, review-result-lost-on-repack) ends that stay by its default: one that leads
+        # to a fix or a build would send the executor on without the review's findings.
+        fallen = state.default.to if state.default is not None else None
+        if (
+            (state.owner == REVIEWER_OWNER or state.review is not None)
+            and not any(o in state.next for o in UNREADABLE_FALLBACKS)
+            and fallen in states
+            and states[fallen].owner == EXECUTOR_OWNER
+        ):
+            raise _fail(
+                state.name,
+                f"a review that takes none of {', '.join(UNREADABLE_FALLBACKS)} may not default"
+                f" to {fallen!r}: a result no one read whole would send a fix without findings",
+            )
         if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
             # The planner answers unknown-need for a need the lane file does not declare (one
             # a build found, too): only a person can say what the item does without it.

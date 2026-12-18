@@ -514,6 +514,8 @@ HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 # The work states a round of no progress stops (version 8, SY-DEC-034), and the cause it gives.
 PROGRESS, NO_PROGRESS = ("fixing", REVIEWING), "no-progress"
+#: The cause of the stop a person-only outcome holds an item at on a table with no decision.
+PERSON_STOP = "person-stop"
 # On a check's outcome (sy-unrelated-failure-base-merge-progress): the heads its head is, with
 # only merges of the base on top (the CI adapter's branch updates), nearest first. For the
 # progress guard such a head counts as each of them, by the rule `MergeAdapter._reviewed` holds.
@@ -798,7 +800,7 @@ class _Inputs:
                 and received.get("dispatch") in (None, dispatch)
             ):
                 outcome = _outcome(received)
-                if outcome is not None and (outcome[0] in state.next or outcome[0] == ENDED):
+                if _takes(state, outcome):
                     return outcome
                 if outcome is not None and received.get(JOB_ENDED) is True:
                     why = f"the Job ended with {outcome[0]}, which {state.name} does not take"
@@ -806,6 +808,24 @@ class _Inputs:
             request = self._new_request(received)
             if request is not None:
                 return REQUESTED, request
+
+
+def _person_only(outcome: tuple[str, Mapping[str, Any]] | None) -> bool:
+    """Whether an owner's outcome is one only a person answers (R9, review-result-lost-on-
+    repack): a PERSON_ONLY outcome, or one the lane marked PERSON_ONLY_MARK (a review result no
+    one could read whole, whatever outcome name the pinned table gave it)."""
+    if outcome is None:
+        return False
+    return policies.person_only({"cause": "outcome", "outcome": outcome[0], "detail": outcome[1]})
+
+
+def _takes(state: State, outcome: tuple[str, Mapping[str, Any]] | None) -> bool:
+    """Whether `state`'s stay ends on `outcome`: one its table routes, the owner's ENDED, or a
+    person-only one (`_person_only`), which ends the stay at a person's stop whatever the
+    pinned table routes, so it is never passed over, nor turned into an ordinary failure."""
+    if outcome is None:
+        return False
+    return outcome[0] in state.next or outcome[0] == ENDED or _person_only(outcome)
 
 
 def _admin_waived_held(
@@ -991,6 +1011,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
     reviewed = False  # a review stay gave its verdict (D3: where `@fix` leads)
+    # A person-only outcome on a table with no decision state: the item holds for a person.
+    person_stop = False
     # The findings the last stay was handed (a fix's): what a person's answer to its question
     # carries on (D3, `carry` in the decision's detail), so they are never dropped.
     handed: list[Any] = []
@@ -1068,7 +1090,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             attempt[state.name] = attempt.get(state.name, 0) + 1
             dispatch = sequence
-            limit = _limit_for(state, tier, detail, entered)
+            limit = None if person_stop else _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
         if not resumed and not state.decision and move.get("from_state") != state.name:
@@ -1153,6 +1175,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         )
         if state.terminal:
             return {**who, "state": state.name, "transitions": sequence}
+        while person_stop:
+            # A person's stop on a table with no decision (R9): the item stays where it is,
+            # with no owner sent and no limit, until a person acts on it outside the table.
+            await ctx.wait_signal(INPUT_SIGNAL, timeout=None)
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
         here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
@@ -1444,7 +1470,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # decision, by id. Only the planning stage's wait names them, so an item on
                     # an older table replays unchanged.
                     added += [g for g in reply["gaps"] if isinstance(g, str) and g not in added]
-                if outcome is not None and outcome[0] not in state.next and outcome[0] != ENDED:
+                if outcome is not None and not _takes(state, outcome):
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is. The owner's `ENDED` (nothing more will come: a
                     # pushed head GitHub will not open a pull request for, say) ends the stay
@@ -1489,8 +1515,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # At the start window only a head's verdict (no run started for it, say)
                     # ends the stay; a run in progress or a pending head waits for the limit.
                     early = None
-                    if outcome is not None and outcome[0] not in state.next:
-                        outcome = None if outcome[0] != ENDED else outcome
+                    if outcome is not None and not _takes(state, outcome):
+                        outcome = None
                     if outcome is None:
                         left = deadline - ctx.now()
                         continue
@@ -1504,7 +1530,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     if later is not None:
                         deadline, left = later, later - ctx.now()
                         continue
-                if outcome is not None and outcome[0] not in state.next and outcome[0] != ENDED:
+                if outcome is not None and not _takes(state, outcome):
                     outcome = None
             break
         if outcome is None and probing:
@@ -1549,6 +1575,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
+            # A person-only outcome (R9, review-result-lost-on-repack), read before any route.
+            person = _person_only(outcome)
             if state.name in rules.review and outcome[0] in VERDICTS:
                 reviewed = True
                 if recorded is None:  # the item's one full review: its findings are the record
@@ -1568,7 +1596,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 verdict_of[verdict_head], last_verdict = outcome[0], verdict_head
             elif (
                 (state.name in rules.review or state.owner == REVIEWER_OWNER)
-                and (outcome[0] in HELD or outcome[1].get("rule") == FIX_DIFF_RULE)
+                and (outcome[0] in HELD or person or outcome[1].get("rule") == FIX_DIFF_RULE)
                 and isinstance(verdict_head, str)
                 and HEAD.fullmatch(verdict_head)
             ):  # a review that held its head (a fix's diff with a security or data-loss finding
@@ -1594,7 +1622,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
                 here["left_detail"] = {**fault, "waiting": fault.get("reason")}
                 move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
-            if outcome[0] == RESULT_UNREADABLE:
+            if outcome[0] == RESULT_UNREADABLE or person:
                 # A review whose whole result could not be read from the kept log: the review
                 # stay's run closes naming the cause, a fault of the pipeline; the table puts it
                 # to a person. Only a table that takes the outcome brings it.
@@ -1619,7 +1647,20 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     },
                 )
             stay_detail = detail
-            if state.queue and then:  # granted: on to the work the decision held
+            if person:
+                # A review result no one could read whole (R9, review-result-lost-on-repack):
+                # the person's stop comes before any route the pinned table gives the outcome
+                # (a fix straight away included) and before a held grant's work. It goes to the
+                # decision, which a person answers (policies.person_only); a table with no
+                # decision holds the item where it is for a person. No fixer is ever sent on
+                # without the review's findings.
+                detail = outcome[1]
+                if not deciders:
+                    move = {**move, "cause": PERSON_STOP}
+                    person_stop = True
+                    continue
+                after = deciders[0].name
+            elif state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
@@ -1635,14 +1676,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     deciders,
                     routes,
                 )
-                # A review result no one could read whole (R9, review-result-lost-on-repack): the
-                # person-only mark is read before the pinned route is followed. Whatever the
-                # table routes the outcome to (a fix straight away included), it stops at the
-                # decision, which a person answers (policies.person_only), so no fixer is ever
-                # sent on without the review's findings.
-                stop = {"cause": "outcome", "outcome": outcome[0], "detail": detail}
-                if policies.person_only(stop) and deciders and not table.state(after).decision:
-                    after, move = deciders[0].name, {**move, "cause": "outcome"}
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]
