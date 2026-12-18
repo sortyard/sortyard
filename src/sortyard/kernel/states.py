@@ -403,8 +403,10 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
                 raise _fail(name, f"answers.{cause} names {unknown}, which are not its answers")
     if "auto-direct" in raw:
         rules["auto_direct"] = _words(name, "auto-direct", raw["auto-direct"])
-        if state.decision and DIRECT not in state.next:
-            raise _fail(name, f"auto-direct answers {DIRECT}, which is not one of its answers")
+        if state.decision and state.next.get(DIRECT) != FIX:
+            # The table's own direct is one more fix round (R9): never a terminal, a merge or
+            # anything else a direct could name.
+            raise _fail(name, f"auto-direct answers {DIRECT}, which must lead to {FIX}")
     decides = {"not_by_table", "always_person", "answers", "auto_direct"} & set(rules)
     if decides and not state.decision:
         raise _fail(
@@ -442,6 +444,8 @@ def _targets(state: State) -> set[str]:
 #: The owner of a planning stage (G3, I116's stage, plan P9): it resolves an item's needs and
 #: prerequisite items before the item takes a lane slot.
 PLANNER_OWNER = "dependency-planner"
+#: The owner of the build and fix Jobs: the fix an `auto-direct` leads to is one of its states.
+EXECUTOR_OWNER = "executor"
 #: The planner's outcome for a need the lane file does not declare: a table whose planning stage
 #: takes it leads it to a decision, which asks a person (G3).
 UNKNOWN_NEED = "unknown-need"
@@ -566,6 +570,26 @@ def load(text: str) -> StateTable:
                     state.name,
                     f"auto-direct names {unknown}, which no state's outcome leads here",
                 )
+            # Each state that brings such an outcome here is a review whose findings go to a fix
+            # Job: the table's own direct sends the item there, with the held findings.
+            for s in states.values():
+                if s.decision or not any(
+                    o in state.auto_direct and t == state.name for o, t in s.next.items()
+                ):
+                    continue
+                fix = states.get(s.next.get("findings", ""))
+                if (
+                    fix is None
+                    or fix.decision
+                    or fix.terminal
+                    or fix.queue
+                    or (fix.owner != EXECUTOR_OWNER)
+                ):
+                    raise _fail(
+                        state.name,
+                        f"auto-direct: state {s.name!r} brings {sorted(state.auto_direct)} here, "
+                        "and its findings lead to no fix Job (a work state the executor owns)",
+                    )
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.

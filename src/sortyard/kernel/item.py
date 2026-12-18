@@ -612,6 +612,33 @@ def _held_review_findings(question: Payload) -> list[Any] | None:
     return [f for f in held["findings"] if isinstance(f, Mapping)]
 
 
+def _whole_held_findings(question: Payload) -> list[Any] | None:
+    """The held review's findings (`_held_review_findings`) only when its report was whole: it
+    says it left none out (`dropped` is 0), names no overflow slot and no earlier finding whose
+    answer is unknown. A report cut to fit may have left out a finding the next fix would never
+    be handed (R9): a person answers it, as before. None when not whole or none were held."""
+    held = _held_review_findings(question)
+    detail = _asked_detail(question)
+    dropped = detail.get("dropped")
+    record = detail.get("fix_diff")
+    unknown = record.get("unknown") if isinstance(record, Mapping) else None
+    whole = type(dropped) is int and dropped == 0 and not unknown and not detail.get("unknown")
+    if not held or not whole or any(f.get("key") == OVERFLOW_KEY for f in held):
+        return None
+    return held
+
+
+def _auto_direct_fix(table: StateTable, origin: State | None) -> str | None:
+    """The fix Job an automatic direct sends the item to: the state the review stay that raised
+    the hold sends its findings to (`origin`'s `findings`), when that is a work state an executor
+    owns; else None, and a person answers."""
+    fix = origin.next.get("findings") if origin is not None else None
+    found = table.states.get(fix) if isinstance(fix, str) else None
+    if found is None or found.decision or found.terminal or found.queue:
+        return None
+    return found.name if found.owner == EXECUTOR else None
+
+
 def _auto_direct_detail(question: Payload, held: list[Any]) -> dict[str, Any]:
     """What the fix a table's own `direct` (`auto-direct`) sends the item to is handed: the head
     the held review saw and its findings whole, as a person's direct with carry_held hands
@@ -1069,12 +1096,16 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # The decision step is not asked (it escalates a fix-diff hold, whatever a policy
             # says): the table answers. Only a table that lists the outcome does, so an item
             # pinned earlier replays alike; a second such question goes to a person.
+            # Only on a report read whole (R9: a cut one goes to a person) and only to the fix
+            # Job of the review that raised the hold, whatever else the table's direct names.
+            auto_fix = _auto_direct_fix(table, origin)
             auto_held = (
-                _held_review_findings(question)
+                _whole_held_findings(question)
                 if not requested
                 and question["outcome"] in state.auto_direct
                 and question["outcome"] not in auto_directed
-                and DIRECT in state.next
+                and state.next.get(DIRECT) == FIX
+                and auto_fix is not None
                 else None
             )
             source: str
@@ -1201,6 +1232,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # escalation recorded, else the stay the decision came from. Only a table that
                 # names @asked has it, so an item on an older table replays as it ran.
                 target = asked_state(table, question)
+            elif auto_held and auto_fix is not None:  # the table's own direct: the review's fix
+                target = auto_fix
             elif target == FIX:  # a person's words for the work (D3): never a fix before review
                 target = fix_state(table, rules, question, reviewed)
             if target == ORIGIN and requested and interrupted is not None:

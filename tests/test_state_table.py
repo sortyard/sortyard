@@ -554,7 +554,27 @@ def test_check_definition_refuses_auto_direct_off_a_decision_or_for_an_unknown_o
     for text, named in (
         (_moved_auto_direct("reviewing"), "'reviewing'"),
         (shipped_text().replace(AUTO_DIRECT, 'auto-direct = ["never-produced"]\n'), "never"),
+        # The table's own direct to the terminal merged: never a fix Job (R9).
+        (shipped_text().replace('direct = "@fix"', 'direct = "merged"', 1), "@fix"),
     ):
         bad = definitions_api.ws("POST", check, "operator", {"text": text})
         assert bad.status == 200 and bad.body["ok"] is False, bad.body
         assert any(named in e and "auto-direct" in e for e in bad.body["errors"]), bad.body
+
+
+def test_auto_direct_resolves_only_to_a_fix_job() -> None:
+    """The table's own direct is one more fix round of the review that held (R9): a decision
+    whose direct names anything but @fix (a terminal merged, say), or a review whose findings
+    lead to no executor's work state, is refused with the key."""
+    to_merged = shipped_text().replace('direct = "@fix"', 'direct = "merged"', 1)
+    assert to_merged != shipped_text()
+    with pytest.raises(StateTableError, match=r"'decision'.*auto-direct.*@fix"):
+        load(to_merged)
+    assert load(to_merged.replace(AUTO_DIRECT, "")).states["decision"].next["direct"] == "merged"
+    # reviewing's findings sent to the merge adapter's state: no fix Job to hand the findings.
+    no_fix = shipped_text().replace(
+        'findings = "fixing", capacity', 'findings = "merging", capacity'
+    )
+    assert no_fix != shipped_text()
+    with pytest.raises(StateTableError, match=r"'decision'.*'reviewing'.*no fix Job"):
+        load(no_fix)

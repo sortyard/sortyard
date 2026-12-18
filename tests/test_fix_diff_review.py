@@ -1978,6 +1978,139 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
     )
 
 
+def _slot(w: World) -> dict[str, Any]:
+    reply = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer")
+    assert reply.status == 200, reply.body
+    (held,) = [s for s in reply.body["slots"] if s["item_id"] == "ITEM-1"]
+    return dict(held)
+
+
+@requires_postgres
+def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_fix(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1, as an operator reads it: the item's slot grant in the pickup preview during the
+    first fix is the very grant it holds during the fix the table's direct sends it to (no
+    re-queue, no new grant)."""
+    actions = {
+        "build": "commit:feature.txt",
+        "fix": "commit:fix.txt",
+        "review": "review-introduce-security-then-approve",
+    }
+
+    def reviews(w: World) -> int:
+        return len([b for b in w.ran if b["mode"] == "review"])
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) == "fixing", "the first fix")
+                first = _slot(w)
+                assert first["state"] == "fixing", first
+                await drive(
+                    w,
+                    service,
+                    lambda: (_state(w) == "fixing" and reviews(w) >= 2) or _state(w) in ENDED,
+                    "the second fix",
+                )
+                assert _state(w) == "fixing", w.path("ITEM-1")
+                second = _slot(w)
+                assert second["state"] == "fixing", second
+                assert second["granted_at"] == first["granted_at"], (first, second)
+                assert second["lane"] == first["lane"], (first, second)
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+                assert _state(w) == "merged", w.path("ITEM-1")
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())
+
+
+_LEAK = {"key": "leak", "kind": "security", "file": "fix.txt", "text": "The fix logs a token."}
+
+
+def _held(dropped: Any = 0, **more: Any) -> dict[str, Any]:
+    """A review of a fix's diff held as unanswered-after-fix (rule fix-diff-review)."""
+    detail = {"rule": "fix-diff-review", "head": HELD, "findings": [_LEAK], **more}
+    return {"outcome": "unanswered-after-fix", "detail": {**detail, "dropped": dropped}}
+
+
+def _through_hold(table: StateTable, held: dict[str, Any]) -> tuple[Fakes, str]:
+    """An item on `table` whose fix's diff review holds `held`: where it ends."""
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                held,
+                {"outcome": "approved", "detail": {"head": REPAIRED}},
+            ],
+            # The merge adapter sends each fix's head to the review of its diff (T2).
+            "merging": [
+                {"outcome": "unreviewed", "detail": {"head": HELD}},
+                {"outcome": "unreviewed", "detail": {"head": REPAIRED}},
+                {"outcome": "merged", "detail": {"head": REPAIRED}},
+            ],
+        }
+    )
+    ended: list[str] = []
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            await k.start(table=table)
+            for _ in range(2000):
+                if fakes.states() and fakes.states()[-1] in ("escalated", "merged"):
+                    break
+                await asyncio.sleep(0.01)
+            ended.append(fakes.states()[-1])
+
+    asyncio.run(scenario())
+    return fakes, ended[0]
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        {"dropped": 2},  # findings left out to fit
+        {"dropped": None},  # a report that does not say it is whole
+        {"fix_diff": {"rule": "fix-diff-review", "earlier": 1, "answered": [], "unknown": [0]}},
+    ],
+)
+def test_a_fix_diff_hold_not_read_whole_is_never_answered_by_the_table(
+    cut: dict[str, Any],
+) -> None:
+    """R9: a held review of a fix's diff whose report was not whole (findings left out, the
+    worker's overflow slot, or earlier findings whose answer is unknown) holds for a person at
+    the first hold though the table sets auto-direct: the next fix would be handed only what
+    the report kept, and its approval could merge the item with the rest unanswered."""
+    held = _held(**({"dropped": 0} | cut))
+    fakes, ended = _through_hold(shipped(), held)
+    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
+    overflow = _held()
+    overflow["detail"]["findings"] = [_LEAK, {"key": "more-blocking-findings", "text": "more"}]
+    fakes, ended = _through_hold(shipped(), overflow)
+    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
+
+
+def test_the_tables_direct_goes_to_the_fix_of_the_review_that_held_never_the_build() -> None:
+    """A table that gives its review no review rules (no `review` key) still holds fix-diff
+    reviews: the table's own direct goes to that review's fix Job, handed the held findings,
+    not to the build `@fix` leads to before a review the table knows of."""
+    text = shipped_text().replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
+    table = load(text)
+    assert "reviewing" not in rules_of(table).review
+    assert table.states["decision"].auto_direct == ("unanswered-after-fix",)
+    fakes, ended = _through_hold(table, _held())
+    states = fakes.states()
+    assert ended == "merged", states
+    held = [n for n, s in enumerate(states) if s == "reviewing"][1]
+    assert states[held : held + 3] == ["reviewing", "decision", "fixing"], states
+    assert states.count("building") == 1, states
+    assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [_LEAK]
+
+
 @requires_postgres
 def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
     tmp_path: pathlib.Path,
