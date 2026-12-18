@@ -61,7 +61,6 @@ def test_a_review_finding_anchored_in_another_repository_is_noticed_and_not_sent
             "head": HEAD,
             "finding": "off-by-one",
             "findings": [INSIDE],
-            "dropped": 0,
             "noticed": [ELSEWHERE],
         },
     }
