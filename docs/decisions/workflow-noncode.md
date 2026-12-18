@@ -1,6 +1,6 @@
 # Design: the non-code workflow (SORTYARD-299, `sy-workflow-noncode`)
 
-- **Status:** design of record for review (design-first ticket; local-agent, I120).
+- **Status:** superseded on 2026-12-18 by [`workflow-noncode-settled.md`](workflow-noncode-settled.md), the lead's settled design for `sy-workflow-noncode-v4`: no registry generalisation; the change table customised per project (as SY-DEC-045/046). Kept for its problem statement and history.
 - **Component:** PLATFORM-VISION #5, Workflow system. Today: "one workflow ('change') only."
 - **Source:** FIX-CHECKLIST Class 5 — "A workflow exists for non-code tasks (research, ops,
   writing)." A non-code task has no build, no CI, no merge; its "done" is a named artifact a

@@ -1995,7 +1995,7 @@ describe("the built-in evals view", () => {
 // answers with decisions-view.fixture.json, which tests/test_api_views.py holds equal to what the
 // API on Postgres answers each of these reads.
 describe("the built-in decisions views", () => {
-  const VIEWS = [DECISIONS, PROJECT_DECISIONS, ITEM_DECISIONS].map((v) => served({ ...v, builtin: true }));
+  const VIEWS: ReturnType<typeof served<ViewLike>>[] = [DECISIONS, PROJECT_DECISIONS, ITEM_DECISIONS].map((v) => served({ ...v, builtin: true }));
   const ANSWERS = DECISIONS_FIXTURE as unknown as Record<string, { items: unknown[]; next_cursor: null }>;
   // listDecisions as the API answered each read; a read the fixture does not hold is a 404.
   function mockDecisions() {
@@ -2029,7 +2029,8 @@ describe("the built-in decisions views", () => {
       .slice(1)
       .map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent));
   const hrefs = () => within(screen.getByRole("table")).queryAllByRole("link").map((a) => a.getAttribute("href"));
-  const navEntry = (name: string) => screen.findByRole("button", { name }) as Promise<HTMLButtonElement>;
+  const navEntry = async (name: string) =>
+    (await within(await screen.findByRole("navigation", { name: "Main" })).findByRole("button", { name })) as HTMLButtonElement;
   const ROWS = {
     open: ["Which way for dec-open?", "item-x", "open", "", "", ""],
     old: ["Which way for dec-old?", "item-x", "answered", "left", "op-operator", "2026-12-15T10:00:00Z"],
@@ -2111,6 +2112,49 @@ describe("the built-in decisions views", () => {
     render(<App />);
     await waitFor(() => expect(cells()).toEqual([ROWS.legacy]));
     expect(hrefs()).toEqual([]);
+  });
+
+  test("CASE 1: on an item's page Item decisions opens that item's decisions; away from an item it is unavailable", async () => {
+    // As deployed: the built-in Item view takes /items/<item>, so the item page is a view.
+    VIEWS.push(served({ ...ITEM, builtin: true }));
+    try {
+      const fn = mockDecisions();
+      // Away from an item: unavailable, asking for an item, never for a project.
+      history.replaceState(null, "", "/console/decisions");
+      render(<App />);
+      await waitFor(() => expect(cells()).toHaveLength(6));
+      const away = await navEntry("Item decisions");
+      expect(away.disabled).toBe(true);
+      expect(away.title).toBe("Open an item to open this view");
+      expect(away.title).not.toMatch(/project/i);
+      // From the list, follow an item link: the item's page, where the entry is enabled.
+      fireEvent.click(within(screen.getByRole("table")).getAllByRole("link")[0]);
+      await waitFor(() => expect(window.location.hash).toBe("#/items/item-x"));
+      const entry = await navEntry("Item decisions");
+      await waitFor(() => expect(entry.disabled).toBe(false));
+      // One click: that item's decisions, narrowed to it.
+      fireEvent.click(entry);
+      expect(await screen.findByRole("heading", { name: "Decisions about this item" })).toBeTruthy();
+      expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
+      await waitFor(() => expect(cells()).toEqual([ROWS.open, ROWS.old]));
+      expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?task_id=item-x");
+      // There, at the view's canonical path, the item is still the one open: its entries stay enabled.
+      const here = await navEntry("Item decisions");
+      expect(here.disabled).toBe(false);
+      expect(here.getAttribute("aria-current")).toBe("page");
+      const item = await navEntry("Item");
+      expect(item.disabled).toBe(false);
+      fireEvent.click(item);
+      expect(window.location.pathname).toBe("/console/v/item/item-x");
+      // On the Item view opened from the navigation, Item decisions still opens this item's decisions.
+      const back = await navEntry("Item decisions");
+      await waitFor(() => expect(back.disabled).toBe(false));
+      fireEvent.click(back);
+      expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
+      await waitFor(() => expect(cells()).toEqual([ROWS.open, ROWS.old]));
+    } finally {
+      VIEWS.pop();
+    }
   });
 
   test("CASE 2: a project with no decisions shows the empty state, not an error", async () => {

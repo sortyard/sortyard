@@ -2258,6 +2258,11 @@ def outcome_of(
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
+    if result["outcome"] == UNRELATED and result.get("pushed") == head:
+        # The worker's own evidence that it pushed a commit beside its answer: that head is the
+        # fixer's new work, not one it left unchanged (sy-unrelated-failure-base-merge-progress).
+        # Never inferred from a head that moved: a base update can move it with nothing pushed.
+        detail["pushed"] = head
     # The one-pass workflow (SY-DEC-043): a fix's answers, as the worker bounded them, are
     # recorded on the item with the outcome.
     for key in ("answers", "unresolved"):
