@@ -1347,31 +1347,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             break
         if outcome is None and probing:
             outcome = await inputs.next(state, dispatch, deadline)
-        while (
-            outcome is None
-            and cause == "limit"
-            and state.owner == MERGE_OWNER
-            and NO_PROGRESS in state.next
-            and deadline is not None
-            and state.limit is not None
-            and state.limit.duration
-        ):
-            # A merging stay whose head GitHub's merge queue still holds is not late
-            # (sy-merge-queue-v2): at its limit the merge adapter is asked once; `running` (in
-            # the queue) extends the stay by one limit, and an outcome it has ends it. Only a
-            # table whose merging takes `no-progress` asks, so an item on an older one replays
-            # unchanged.
-            status = None
-            with suppress(LimitPassed, StepFailed):
-                ask = {**call, "cause": LIMIT_STATUS, "action": None, "running": True}
-                status = _outcome(await ctx.step(OWNER_STEP, ask, limit=STEP_TIMEOUT))
-            if status is not None and status[0] in state.next:
-                outcome = status
-                break
-            if status is None or status[0] != RUNNING:
-                break
-            deadline = ctx.now() + state.limit.duration
-            outcome = await inputs.next(state, dispatch, deadline)
         ended = None
         if outcome is not None and outcome[0] == ENDED:
             # The work ended with nothing this state can use: the stay ends now, by the table's
@@ -1439,10 +1414,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # only a fresh approval or a checked admin waiver of the hold authorizes it
                 verdict_of[verdict_head] = HELD_VERDICT
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
-            if outcome[0] == NO_PROGRESS and state.owner == MERGE_OWNER:
-                # An owner that found no progress itself (the merge queue ejected the same head
-                # again: sy-merge-queue-v2): the decision's cause is no-progress, a person's.
-                move = {**here, "cause": NO_PROGRESS, "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
                 # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
