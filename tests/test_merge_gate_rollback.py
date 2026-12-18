@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -371,6 +372,7 @@ def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_mer
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
         async with world_of(tmp_path, adopted=review_first_text(), actions=actions) as w:
             seen = watch_reviews(w)
+            heads = watch_pull_heads(w)
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
             try:
@@ -395,10 +397,48 @@ def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_mer
             assert fix_review.brief["since"] == built_a  # its diff since A
             assert f"git diff {built_a} HEAD" in fix_review.brief["text"]
             assert "CI found it green" not in fix_review.brief["text"]
-            head = merged_once(w)
-            assert head != built_a and list(w.repo.runs) == [head]  # CI ran on B only
+            pushed = {mode: sha for mode, sha in heads.pushes}
+            fix_b = pushed["fix"]  # the fix Job's own push
+            assert pushed["build"] == built_a and fix_b != built_a
+            # Read when it happened, not sampled after the next Jobs ran: the pull request
+            # opened on B, and no other head was ever on it.
+            assert heads.opened == [fix_b], (heads.opened, built_a)
+            assert heads.moved == []
+            assert list(w.repo.runs) == [fix_b]  # CI ran on B only
+            assert merged_once(w) == fix_b  # GitHub merged B, the head every merge ask named
 
     asyncio.run(scenario())
+
+
+@dataclass
+class PullHeads:
+    """GitHub's pull requests of the world, as each event happened: the head each opened on, the
+    heads later pushed onto an open one, and every push to a branch by the Job that made it."""
+
+    opened: list[str] = field(default_factory=list)
+    moved: list[str] = field(default_factory=list)
+    pushes: list[tuple[str, str]] = field(default_factory=list)  # (Job mode, commit)
+
+
+def watch_pull_heads(w: Any) -> PullHeads:
+    heads = PullHeads()
+    create, push = w.fake._pulls_create, w.fake.push
+
+    def pulls_create(repo: Any, params: Any, query: Any, body: dict[str, Any]) -> Any:
+        status, pull = create(repo, params, query, body)
+        heads.opened.append(str(pull["head"]["sha"]))
+        return status, pull
+
+    def pushed(repo: Any, branch: str, parents: Any = None, sha: Any = None) -> str:
+        made = push(repo, branch, parents, sha)
+        if any(pull.open and pull.branch == branch for pull in repo.pulls):
+            heads.moved.append(made)
+        # The harness pushes a Job's commits right after it ran the Job (`World.turn`).
+        heads.pushes.append((str(w.ran[-1]["mode"]) if w.ran else "", made))
+        return str(made)
+
+    w.fake._pulls_create, w.fake.push = pulls_create, pushed
+    return heads
 
 
 @requires_postgres
