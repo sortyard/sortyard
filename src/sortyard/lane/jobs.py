@@ -178,6 +178,7 @@ class Jobs(Protocol):
         stamp: str,
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
+        held: Callable[[], bool] | None = None,
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
         stamped with `stamp` as its token's mint time. ``credential``, given the Job the cluster
@@ -189,6 +190,12 @@ class Jobs(Protocol):
         True when this call created the Job, false when it was already there. A `brief` that is a
         function (Job -> str) is given the Job the cluster holds, so a call that lost the race
         to create it publishes the brief of the Job that won.
+
+        ``held``: whether the stay the Job is made for is open and held open now, asked after
+        the Job's UID is read and before its brief mount is published (and again before its
+        token is written). When it says no, nothing more is written: the Job, made but never
+        given its brief or secret, never starts, and its release collects it as never-started.
+        Asked on every call, a retry after a lost reply included.
         """
 
     def get(self, name: str) -> Mapping[str, Any] | None:
@@ -474,12 +481,17 @@ class KubeJobs:
         stamp: str,
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
+        held: Callable[[], bool] | None = None,
     ) -> bool:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
         current = created or self.get(name)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
+        if held is not None and not held():
+            # The stay closed since the Job was made (or before this retry): its brief mount is
+            # never published, so its pod never starts; its release collects it as such.
+            return created is not None
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
         labels = dict(job["metadata"].get("labels") or {})
@@ -491,14 +503,14 @@ class KubeJobs:
             {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
             absent=409,
         )
-        if self.secret_minted(name) is None:
+        if self.secret_minted(name) is None and (held is None or held()):
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
             secret["stringData"] = {TOKEN_KEY: token()}
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
         files = credential(current) if credential is not None else None
-        held = f"{name}-credential"
-        path = f"{self._core}/secrets/{held}"
+        copied = f"{name}-credential"
+        path = f"{self._core}/secrets/{copied}"
         if files and self._call("GET", path, absent=404, accept=METADATA_ONLY) is None:
             # The value the Job was chosen on, copied (R3: a pod cannot read the credentials
             # namespace, and the Job must run on that value, never on one written since):
@@ -506,7 +518,7 @@ class KubeJobs:
             copy: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             copy["immutable"] = True
             copy["metadata"] = {
-                "name": held,
+                "name": copied,
                 "labels": {**labels, CREDENTIAL_LABEL: "true"},
                 "ownerReferences": [owner],
             }

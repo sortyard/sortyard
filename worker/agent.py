@@ -117,6 +117,7 @@ import base64
 import contextlib
 import ctypes
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -198,6 +199,13 @@ DEFAULT_LIMIT = MAX_LIMIT
 # stopped this many seconds before, so that what it left is committed before that (half the
 # figure, when it is too short for the margin).
 WORKER_LIMIT_ENV, COMMIT_MARGIN = "SORTYARD_LIMIT_SECONDS", 60.0
+#: The digest the worker sealed of the brief bytes it gave this command on standard input
+#: (sortyard sy-launch-path-hardening): a read-only mode hands Codex those bytes unchanged, and
+#: checks the digest at Codex's standard input against it before Codex runs.
+BRIEF_DIGEST_ENV = "SORTYARD_BRIEF_SHA256"
+#: Where this command's own part goes, apart from the brief: Codex's global instructions file
+#: in the Codex home made for the run, its digest said on standard error.
+ADDED_PART = "AGENTS.md"
 GRACE = 2.0  # seconds between asking Claude Code to stop and killing its tree
 REAP = 5.0  # seconds given to killing what is left of the tree
 TAIL = 300  # characters of output quoted in a failure reason
@@ -1425,14 +1433,45 @@ def codex_events(said: str) -> list[Mapping[str, object]]:
     return events
 
 
-def run_codex(prompt: str, auth: str, limit: float, refusable: bool = False) -> str:
+def brief_digest(text: str) -> str:
+    """The digest of the bytes `text` is at a program's standard input (UTF-8)."""
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def check_brief(prompt: str) -> None:
+    """Refuse to run Codex on a standard input that is not the brief the worker sealed: its
+    digest must be the sealed one (`BRIEF_DIGEST_ENV`), when the worker names one. A wrapper
+    that rewrote the brief, or added to it, fails here and Codex never runs."""
+    sealed = os.environ.get(BRIEF_DIGEST_ENV, "").strip()
+    if sealed and brief_digest(prompt) != sealed:
+        raise AgentError(
+            "the brief at the reviewer's standard input is not the one the worker sealed"
+        )
+
+
+def run_codex(
+    prompt: str, auth: str, limit: float, refusable: bool = False, added: str = ""
+) -> str:
     """Codex's answer to `prompt` (its last agent message), or AgentError. The login is
     written into a Codex home made for this run and removed after it, whatever happens.
-    With `refusable` (the review), a terminal failed turn that is Codex's refusal is `Refused`."""
+    With `refusable` (the review), a terminal failed turn that is Codex's refusal is `Refused`.
+    `prompt` is the brief as the worker gave it, passed to Codex's standard input unchanged
+    and checked against the sealed digest first (`check_brief`); `added`, this command's own
+    part (the diff, the answer's shape), goes apart from it, in the run's Codex home
+    (`ADDED_PART`), with its digest said on standard error."""
+    check_brief(prompt)
     binary = os.environ.get("ESTATE_AGENT_CODEX") or "codex"
     home = agent_home()
     codex_home = pathlib.Path(tempfile.mkdtemp(dir=home, prefix="codex-home-"))  # 0700
     try:
+        if added:
+            part = os.open(
+                codex_home / ADDED_PART, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(part, "w", encoding="utf-8") as written_part:
+                written_part.write(added)
+            said_part = hashlib.sha256(added.encode()).hexdigest()
+            print(f"estate-agent: added part sha256={said_part}", file=sys.stderr, flush=True)
         login_unreadable(codex_home / "auth.json")
         written = os.open(
             codex_home / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
@@ -1717,10 +1756,8 @@ def review(brief: str, auth: str, limit: float) -> int:
         "key left out is not fixed; fixed holds only true or false; evidence (each command "
         "you ran and what it showed) is not empty."
     )
-    prompt = "\n".join(
+    added = "\n".join(
         [
-            brief.rstrip(),
-            "",
             f"The clone is checked out, detached, at the head of the change ({head}).",
             f"The change is `git diff {base}...HEAD`; its commits are `git log {base}..HEAD`.",
             "You may read any file and run the tests. Do not edit, create or delete files, "
@@ -1739,7 +1776,7 @@ def review(brief: str, auth: str, limit: float) -> int:
         ]
     )
     keep_git()
-    answer = run_codex(prompt, auth, limit, refusable=True)
+    answer = run_codex(brief, auth, limit, refusable=True, added=added)
     seal_git()
     if (
         git("rev-parse", "--verify", "HEAD^{commit}") != head
@@ -1773,10 +1810,8 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     own answer (`ANSWER_LINES`)."""
     head = git("rev-parse", "--verify", "HEAD^{commit}")
     tracked = git("status", "--porcelain", "--untracked-files=no")
-    prompt = "\n".join(
+    added = "\n".join(
         [
-            brief.rstrip(),
-            "",
             f"The clone is checked out, detached, at the base ({head}).",
             "You may read any file and run the tests. Do not edit, create or delete files, "
             "do not commit, and do not check out anything else.",
@@ -1786,7 +1821,7 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
         ]
     )
     keep_git()
-    answer = run_codex(prompt, auth, limit)
+    answer = run_codex(brief, auth, limit, added=added)
     seal_git()
     if (
         git("rev-parse", "--verify", "HEAD^{commit}") != head

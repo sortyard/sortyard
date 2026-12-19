@@ -294,6 +294,11 @@ def main():
     prompt = sys.stdin.read()
     if not prompt.strip():
         refuse("no prompt on standard input")
+    (LOG / "stdin.txt").write_text(prompt)  # exactly what reached the reviewer's stdin
+    if CODEX:  # the wrapper's own part, apart from the brief (its Codex home's AGENTS.md)
+        part = pathlib.Path(os.environ["CODEX_HOME"]) / "AGENTS.md"
+        if part.exists():
+            prompt = prompt + "\n" + part.read_text()
     (LOG / "prompt.txt").write_text(prompt)
     play_it()
 

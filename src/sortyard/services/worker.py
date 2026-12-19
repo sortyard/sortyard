@@ -179,6 +179,7 @@ from typing import Any
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
+from sortyard.lane import markers
 from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
@@ -1157,13 +1158,28 @@ def _write_durably(path: pathlib.Path, text: str) -> None:
             os.close(dir_fd)
 
 
-def _digest(key: str, status: str, answer: str, stats: Any = None, need: Any = None) -> str:
+# Where the agent command is told the digest of the brief bytes on its standard input, which
+# the sentinel seals (`brief`): a wrapper checks its reviewer's standard input against it.
+BRIEF_DIGEST_ENV = "SORTYARD_BRIEF_SHA256"
+
+
+def brief_digest(text: str) -> str:
+    """The digest of the brief as the bytes the agent command reads on standard input."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _digest(
+    key: str, status: str, answer: str, stats: Any = None, need: Any = None, brief: Any = None
+) -> str:
     """The seal over what the agent container hands push. A need's classification
     (`_classified`), when there is one, is sealed with a slot for the stats, so the shapes with
-    and without it never read alike; a result without it seals as before."""
+    and without it never read alike; a result without it seals as before. The brief's digest
+    (`brief_digest`), when there is one, is sealed in a slot of its own after them."""
     parts = [status, answer, *([stats] if stats else [])]
     if need is not None:
         parts = [status, answer, stats or None, {"need": need}]
+    if brief is not None:
+        parts = [status, answer, stats or None, {"need": need}, {"brief": brief}]
     sealed = json.dumps(parts, sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
@@ -1779,7 +1795,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
-    status, answer = "127", ""
+    status, answer, stdin_digest = "127", "", ""
     _stats(work)  # nothing left there before the command starts is taken for its report
     began = time.monotonic()
     # Whether the command's program was executed. Only then is the sentinel sealed: a sealed
@@ -1793,6 +1809,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         deadline = _deadline(limit)
         text = str(brief.get("text") or "") + changes + _deadline_said(deadline, brief.get("mode"))
         env = _agent_env(brief, work, deadline)
+        # The one rendering of the brief: these bytes go to the command's standard input, their
+        # digest is sealed with the answer, and a wrapper hands them to its reviewer unchanged,
+        # checking the digest at the reviewer's standard input against this one.
+        stdin_digest = brief_digest(text)
+        env[BRIEF_DIGEST_ENV] = stdin_digest
 
         handed = _hand_over(brief, work, key, CARRY_SECONDS)  # the Job's deadline bounds it too
 
@@ -1861,7 +1882,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 "answer": answer,
                 **({"stats": stats} if stats else {}),
                 **({"need": need} if need is not None else {}),
-                "digest": _digest(key, status, answer, stats, need),
+                "brief": stdin_digest,
+                "digest": _digest(key, status, answer, stats, need, stdin_digest),
             }
             _put(work / SENTINEL, json.dumps(sealed))
         else:
@@ -1962,11 +1984,14 @@ def _sealed(
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
         stats, need = sealed.get("stats"), sealed.get("need")
+        given = sealed.get("brief")
         if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
         if need is not None and not isinstance(need, dict):
             raise ValueError("not a classification")
-        sealed_with = _digest(key, status, answer, stats, need)
+        if given is not None and not isinstance(given, str):
+            raise ValueError("not a brief digest")
+        sealed_with = _digest(key, status, answer, stats, need, given)
         if not hmac.compare_digest(digest.encode(), sealed_with.encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -2784,12 +2809,30 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return final, _fit(final)
 
 
+# The result the step reported last (its termination message; "" for none): what its end
+# marker's digest is of.
+_REPORTED: list[str] = []
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
         from sortyard.services import claude_signin
 
         return claude_signin.main(args[1:])
+    # Every container's log opens with its start marker and closes with its end marker, which
+    # carries the digest of what it reported (`sortyard.lane.markers`): a log without its end
+    # marker is never read as the container's whole stream (R4).
+    name = args[0] if args and re.fullmatch(r"[a-z-]+", args[0]) else "unknown"
+    nonce = secrets.token_hex(8)
+    print(markers.start_line(name, nonce), flush=True)
+    _REPORTED.clear()
+    status = _main(args)
+    print(markers.end_line(name, nonce, _REPORTED[-1] if _REPORTED else ""), flush=True)
+    return status
+
+
+def _main(args: list[str]) -> int:
     step = args[:1]
     _PACKED_AT.clear()  # this step's packing alone is said
     # A conformance run's descriptor for `push` (none in a Job): taken first, so nothing the
@@ -2806,6 +2849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
             if said is not None:
                 _termination().write_text(json.dumps(said))
+                _REPORTED.append(json.dumps(said))
             return 0
         if step == ["probe"]:
             if brief.get("mode") != "probe":
@@ -2854,6 +2898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
     print(text, flush=True)
+    _REPORTED.append(text)
     _send_evidence(packing_fd, {PACKED_KEY: _PACKED_AT[-1]} if _PACKED_AT else {})
     if step == ["witness"]:
         return 0  # the witness's message is its record or none: never a report

@@ -2927,8 +2927,9 @@ class Launcher:
         chosen: Mapping[str, Any],
         work: Work,
         mint: Callable[[], str],
-    ) -> None:
-        """Create the Job `name` of the call's dispatch, running `chosen`."""
+    ) -> bool:
+        """Create the Job `name` of the call's dispatch, running `chosen`: whether its stay was
+        held open through it (False: nothing was made or published)."""
         # This attempt's own start key, which its credential-use record is sealed with: kept on
         # the Job's choice (an annotation the pod cannot read) and given to clone and push only.
         chosen = {**chosen, START_KEY: tokens.token_hex(32)}
@@ -3019,20 +3020,29 @@ class Launcher:
         # Secret of their own, never on its annotations: a capacity failover in place briefs
         # its Job with the same rounds (`_failover`), however long the bounded rounds are.
         history = json.dumps(made["history"], ensure_ascii=False) if "history" in made else None
-        with self._creating(tenant, name):  # no Job while a drain is in force (raises)
-            self._jobs.launch(
-                job,
-                brief=text,
-                token=mint,
-                stamp=str(int(self._clock())),
-                credential=self._credential_files,
-                history=history,
-            )
+        # The whole bootstrap (Job made, its UID read, its brief mount and secret published)
+        # runs under the hold of this dispatch's stay, the exact open one: the workflow closes
+        # it only after, and a stay closed before (a retry after a lost reply, say) or lost on
+        # the way publishes nothing, so the Job never starts and its release collects it.
+        with self._held(tenant, item, dispatch) as hold:
+            if not hold:
+                return False
+            with self._creating(tenant, name):  # no Job while a drain is in force (raises)
+                self._jobs.launch(
+                    job,
+                    brief=text,
+                    token=mint,
+                    stamp=str(int(self._clock())),
+                    credential=self._credential_files,
+                    history=history,
+                    held=hold.still,
+                )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
             facts["agent_seconds"] = made["agent_seconds"]
             self._traced.started(tenant, item, dispatch, attempt, name, facts)
+        return True
 
     def _project_agent(self, tenant: str, item: str, mode: str) -> str | None:
         """The project agent layer's source when the item's pinned stack composes it for `mode`."""

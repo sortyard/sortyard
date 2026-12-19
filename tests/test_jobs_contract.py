@@ -685,3 +685,93 @@ def test_case_3_sweeps_racing_the_first_release_record_it_once() -> None:
             assert _sweep(first) == []
             assert raced == [[]] and w.cluster.names("job") == []
             assert _deletions(connect, name) == [RESUMED]
+
+
+# sy-launch-path-hardening, outcome (1): a Job's bootstrap (its UID read, its brief mount and
+# secret published) happens under the hold of the exact open stay, on its first launch and on
+# every retry. A stay that closes before the mount is published leaves the Job unstarted, and the
+# item's release collects it as never-started, with its audit record.
+
+
+def _closing(w: Any, launcher: Any) -> list[bool]:
+    """The stay of dispatch 1 as the kernel reads it, open until the test closes it."""
+    from tests.test_lane_worker import TENANT
+
+    open_now = [True]
+
+    def current(tenant: str, item: str, dispatch: int) -> bool:
+        return open_now[0] and (tenant, item, dispatch) == (TENANT, "ITEM-1", 1)
+
+    launcher._current = current
+    return open_now
+
+
+def _close_at_the_job_create(w: Any, open_now: list[bool]) -> None:
+    """The stay closes once the launcher has asked for it and made the Job: before the Job's
+    UID is read back and its brief mount published."""
+
+    def close() -> None:
+        open_now[0] = False
+
+    w.cluster.before[("POST", "/jobs")] = close
+
+
+def _unpublished(w: Any, name: str) -> None:
+    assert w.cluster.names("job") == [name]
+    assert name not in w.cluster.names("configmap")  # no brief mount: its pod never starts
+    assert name not in w.cluster.names("secret")  # and no token was handed to it
+
+
+@requires_postgres
+def test_launch_path_case_1_a_stay_closing_before_the_mount_is_published_starts_no_job() -> None:
+    """CASE 1: the stay closes between the Job's UID verification and its brief mount's
+    publication: the Job never starts (no brief, no token), and the release collects it as a
+    Job whose pod never started, with its audit record."""
+    from tests import kernel_db
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            open_now = _closing(w, launcher)
+            _close_at_the_job_create(w, open_now)
+            assert launcher.launch(stay(1)) is None
+            name = job_name(*_ids(), 1)
+            _unpublished(w, name)
+            w.cluster.fail(name)  # never bound: it had nothing to start on
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _deletions(connect, name) == [NEVER]
+
+
+@requires_postgres
+def test_launch_path_case_2_a_lost_publication_reply_retried_after_the_stay_closed_starts_nothing() -> (  # noqa: E501
+    None
+):
+    """CASE 2: the brief's publication gets no reply; the engine retries the launch, and the
+    stay closes as the retry goes on (after its look at the stay): the retry publishes nothing,
+    so no Job starts, and the release collects it as never-started."""
+    from sortyard.lane.jobs import JobsError
+    from tests import kernel_db
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            open_now = _closing(w, launcher)
+            name = job_name(*_ids(), 1)
+            w.cluster.refuse_once[("POST", "configmap", name)] = 503
+            with pytest.raises(JobsError):
+                launcher.launch(stay(1))
+            _unpublished(w, name)
+            _close_at_the_job_create(w, open_now)
+            assert launcher.launch(stay(1)) is None
+            _unpublished(w, name)
+            assert launcher.launch(stay(1)) is None  # and any later retry: closed, nothing
+            _unpublished(w, name)
+            w.cluster.fail(name)
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _deletions(connect, name) == [NEVER]
+
+
+def _ids() -> tuple[str, str]:
+    from tests.test_lane_worker import TENANT
+
+    return TENANT, "ITEM-1"

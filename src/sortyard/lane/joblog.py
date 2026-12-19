@@ -40,6 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
+from sortyard.lane import markers
 from sortyard.lane.jobs import RUNNING, Jobs, JobStatus
 from sortyard.lane.worker import FAILOVERS, item_label, job_name
 
@@ -295,9 +296,27 @@ class LogCollector:
             # whose read was refused (the kubelet could not give it) is not collected.
             if not set(pod.messages) | set(pod.exits) <= answered:
                 return False
+            if not self._ended_whole(job, pod.name):
+                return False
         # Read to its end now: marked, so the collector, finding the Job gone, ends its log
         # whole rather than incomplete.
         self._logs.drained(tenant, item, dispatch, job)
+        return True
+
+    def _ended_whole(self, job: str, pod: str) -> bool:
+        """Whether every container of the pod that printed the worker's start marker printed
+        its matching end marker last (`sortyard.lane.markers`), on a fresh read to the end of
+        its log: a stream that ended without it is incomplete, never a complete short one, and
+        its Job is kept (pending). A log from before the markers (no start marker) is read as
+        before, and so is one longer than a read gives (its end is not in it)."""
+        read = self._jobs.logs(job, {}, READ_CAP, pod=pod)
+        if read is None:
+            return False
+        for text in read.values():
+            if len(text.encode()) >= READ_CAP or not markers.started(text):
+                continue
+            if not markers.complete(text):
+                return False
         return True
 
     def _kept_to(

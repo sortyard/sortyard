@@ -1,0 +1,70 @@
+"""The start and end markers every worker container prints (sy-launch-path-hardening, R4).
+
+Each step of `sortyard-worker` (clone, agent, push, witness, probe) prints, as its first line,
+a start marker naming its step and a nonce of its own run, and, as its last line, an end marker
+with the same step and nonce and the digest of the result it reported (its termination message,
+"" when it reports none). A container's log is complete only when it holds its start marker and,
+after it, its matching end marker: a stream that ends cleanly without one (cut short, or a
+container killed before its end line) is never read as the whole stream. A log with no start
+marker at all is of a worker from before the markers, read as before.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+
+START = "sortyard-worker: start"
+END = "sortyard-worker: end"
+
+_START = re.compile(r"^sortyard-worker: start (?P<step>[a-z-]+) (?P<nonce>[0-9a-f]{16})$")
+_END = re.compile(
+    r"^sortyard-worker: end (?P<step>[a-z-]+) (?P<nonce>[0-9a-f]{16})"
+    r" sha256=(?P<digest>[0-9a-f]{64})$"
+)
+
+# A Kubernetes log line, each led by the RFC 3339 time it was printed and a space.
+_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+ ")
+
+
+def digest(step: str, nonce: str, result: str) -> str:
+    """The digest an end marker carries: of the step, its run's nonce and its result."""
+    return hashlib.sha256(f"{step}\n{nonce}\n{result}".encode()).hexdigest()
+
+
+def start_line(step: str, nonce: str) -> str:
+    return f"{START} {step} {nonce}"
+
+
+def end_line(step: str, nonce: str, result: str) -> str:
+    return f"{END} {step} {nonce} sha256={digest(step, nonce, result)}"
+
+
+def _lines(text: str) -> list[str]:
+    return [_STAMP.sub("", line, count=1).rstrip("\r") for line in text.split("\n")]
+
+
+def started(text: str) -> bool:
+    """Whether the stream holds a worker's start marker (a worker from before them has none)."""
+    return any(_START.match(line) for line in _lines(text))
+
+
+def complete(text: str, result: str | None = None) -> bool:
+    """Whether the stream `text` (a container's log, with or without Kubernetes' time stamps)
+    ended whole: its last start marker is followed by the end marker of the same step and run,
+    and nothing but blank lines after it; with `result`, the end marker's digest is that of the
+    result the step reported. A stream without its end marker is never complete."""
+    lines = _lines(text)
+    begun = None
+    for index, line in enumerate(lines):
+        if found := _START.match(line):
+            begun = (index, found["step"], found["nonce"])
+    if begun is None:
+        return False
+    index, step, nonce = begun
+    tail = [line for line in lines[index + 1 :] if line.strip()]
+    if not tail or not (ended := _END.match(tail[-1])):
+        return False
+    if (ended["step"], ended["nonce"]) != (step, nonce):
+        return False
+    return result is None or ended["digest"] == digest(step, nonce, result)

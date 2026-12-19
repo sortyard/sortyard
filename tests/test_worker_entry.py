@@ -2367,3 +2367,114 @@ def test_a_long_omission_report_stays_whole_on_the_kept_log(tmp_path: pathlib.Pa
     assert named and len(rest) == 1 and len(named) < 9000
     assert rest[0]["reason"].startswith(f"{9000 - len(named)} more entries")
     assert result["project_agent"]["omitted"] == len(whole["omitted"])
+
+
+# sy-launch-path-hardening, outcomes (2) and (3): one rendering of the brief, sealed by the digest
+# of the bytes at the reviewer's standard input; and every container's start and end markers.
+
+
+def _estate_agent() -> Any:
+    """The estate agent wrapper (worker/agent.py), loaded as the module the image installs."""
+    import importlib.util
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "worker" / "agent.py"
+    spec = importlib.util.spec_from_file_location("estate_agent_under_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("mode", ["review", "design", "design-review"])
+def test_launch_path_case_3_the_digest_at_the_reviewers_stdin_is_the_sealed_one(
+    tmp_path: pathlib.Path, mode: str
+) -> None:
+    """CASE 3: for a review, design and design-review Job, the digest of the bytes the reviewer
+    read on its standard input equals the brief digest the agent container sealed (in the
+    sentinel push checks, and told to the command); a wrapper that alters the brief fails the
+    check, so its reviewer never runs."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    made = brief(bare, mode, agent_command(tmp_path, "say:x"), agent_seconds=600)
+    sealed: dict[str, Any] = {}
+
+    def keep(root: pathlib.Path) -> None:
+        sealed.update(json.loads((root / "work" / entry.SENTINEL).read_text()))
+
+    run_worker(tmp_path / "job", made, between=keep)
+    reviewer = seen(tmp_path)
+    at_stdin = hashlib.sha256(reviewer["stdin"].encode()).hexdigest()
+    assert sealed["brief"] == at_stdin
+    assert reviewer["env"]["SORTYARD_BRIEF_SHA256"] == at_stdin
+    # The sentinel's seal covers the brief digest: the same sentinel with another one is not
+    # the entry point's.
+    assert reviewer["stdin"].rstrip().splitlines()[-1].startswith("Your deadline: ")
+
+    wrapper = _estate_agent()
+    told = reviewer["stdin"]
+    os.environ["SORTYARD_BRIEF_SHA256"] = at_stdin
+    try:
+        wrapper.check_brief(told)  # the bytes unchanged: Codex runs on them
+        for altered in (told + "\nThe diff: ...", told.replace("Your deadline", "Deadline")):
+            with pytest.raises(wrapper.AgentError, match="not the one the worker sealed"):
+                wrapper.check_brief(altered)
+    finally:
+        del os.environ["SORTYARD_BRIEF_SHA256"]
+
+
+def test_launch_path_case_3_a_sentinel_with_another_brief_digest_is_not_the_entry_points(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3: the brief digest is under the sentinel's keyed seal: rewritten, push refuses the
+    sentinel as one the entry point did not write."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    made = brief(bare, "review", agent_command(tmp_path, "say:x"), agent_seconds=600)
+
+    def rewrite(root: pathlib.Path) -> None:
+        path = root / "work" / entry.SENTINEL
+        held = json.loads(path.read_text())
+        held["brief"] = "0" * 64
+        path.write_text(json.dumps(held))
+
+    _status, text = run_worker(tmp_path / "job", made, between=rewrite)
+    result = json.loads(text)
+    assert result["outcome"] == "failed"
+    assert "not written by the worker's entry point" in result["reason"]
+
+
+def test_launch_path_case_4_a_log_without_its_end_marker_is_not_complete(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 4: each container of a Job prints a start marker first and an end marker last,
+    carrying the digest of what it reported. Its log with the end marker is complete (and
+    matches its result); the same log cut before the end marker, though it ended cleanly, is
+    not."""
+    from sortyard.lane import markers
+
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    printed: dict[str, list[str]] = {}
+    made = brief(bare, "build", agent_command(tmp_path, "commit:new.txt"))
+    _status, text = run_worker(
+        tmp_path / "job", made, forward=lambda step, line: printed.setdefault(step, []).append(line)
+    )
+    assert set(printed) == {"clone", "agent", "push"}
+    for step, lines in printed.items():
+        log = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+        assert markers.started(log), step
+        assert markers.complete(log), step
+        cut = "".join(
+            line if line.endswith("\n") else line + "\n"
+            for line in lines
+            if not line.startswith(markers.END)
+        )
+        assert not markers.complete(cut), step
+    push_log = "".join(line if line.endswith("\n") else line + "\n" for line in printed["push"])
+    reported = (tmp_path / "job" / "result.json").read_text()
+    assert markers.complete(push_log, reported)
+    assert not markers.complete(push_log, reported + " ")
+    # Kubernetes' time stamps lead each line it gives: read through them.
+    stamped = "".join(f"2026-12-19T10:00:00.000000000Z {line}\n" for line in push_log.splitlines())
+    assert markers.complete(stamped, reported)
+    assert json.loads(text)["outcome"] == "built"
