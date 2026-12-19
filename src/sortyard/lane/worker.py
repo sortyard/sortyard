@@ -3424,7 +3424,10 @@ class Launcher:
         recorded = self._acted is not None or self._used is not None
         if recorded and stage in set(MODES.values()) and number.isdigit():
             self._audit(tenant, item, str(stage), int(number), name, status)
-        return bool(status.final), status, dispatch
+        # A Job whose pods were let go with no proof of collection (`JobStatus.lost`) has ended,
+        # but is deleted only on proof (`_pre_gate_collected`), never on that (R4).
+        lost = bool(getattr(status, "lost", False))
+        return bool(status.final) and not lost, status, dispatch
 
     def _deleted_unstarted(
         self, tenant: str, item: str, name: str, held: Mapping[str, Any] | None

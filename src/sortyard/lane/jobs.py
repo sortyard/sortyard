@@ -140,6 +140,11 @@ class JobStatus:
     #: interrupted after its pods were let go: no pod is left, and it is final. The next sweep
     #: deletes it (`Launcher.release`), recording that release once.
     released: bool = False
+    #: It ended with no pod listed while its pods are held, no release record, and a pod its
+    #: controller counted: that pod was let go with no proof that it was collected. Nothing
+    #: more can be read of it (`final`, so its log ends, incomplete), but it is not deleted on
+    #: that (R4): only on proof (`Launcher.release`).
+    lost: bool = False
 
 
 @dataclass(frozen=True)
@@ -609,7 +614,9 @@ class KubeJobs:
         uncounted = counts.get("uncountedTerminatedPods") or {}
         counted = counted or any(uncounted.get(key) for key in ("succeeded", "failed"))
         bare = not pods and quiet and held and record is None and not counted
-        final = released or bare or (bool(pods) and all(_pod_final(pod) for pod in pods))
+        # Counted: none listed is left to read, and none proven collected (`lost`).
+        lost = not pods and quiet and held and record is None and counted
+        final = released or bare or lost or (bool(pods) and all(_pod_final(pod) for pod in pods))
         # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
         # container, the first pod's that wrote something, and for push the first report.
         read: list[PodResult] = []
@@ -695,6 +702,7 @@ class KubeJobs:
             unstarted,
             tuple(read),
             released,
+            lost,
         )
 
     def _delete(self, path: str) -> None:
