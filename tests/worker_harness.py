@@ -341,10 +341,23 @@ elif action == "review-security-then-approve":
     if not marker.exists():
         marker.write_text("found")
         print(json.dumps({"verdict": "findings", "findings": [
-            {"key": "token-in-log", "text": "The change logs a token.", "kind": "security"}]}))
+            {"key": "token-in-log", "text": "The change logs a token.", "kind": "security",
+             "file": "feature.txt"}]}))
     else:
         print(json.dumps({"verdict": "approve", "checked": ["read the change"],
                           "evidence": ["git log: one commit"], "verified": ["token-in-log"]}))
+elif action == "review-other-then-approve":
+    # The first review finds a problem of no blocking kind; every later one approves, naming it
+    # "verified" (which changes nothing on the same commit).
+    marker = seen.with_name(seen.name + ".found")
+    if not marker.exists():
+        marker.write_text("found")
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "slow-loop", "text": "The loop reads the file twice.", "kind": "other",
+             "file": "feature.txt"}]}))
+    else:
+        print(json.dumps({"verdict": "approve", "checked": ["read the change"],
+                          "evidence": ["git log: one commit"], "verified": ["slow-loop"]}))
 elif action == "review":
     # Approves once the fix is in, as a reviewer reading the branch would.
     print("I read the change.")
@@ -398,7 +411,8 @@ elif action == "review-reraise-security-until-lead":
                           "evidence": ["ls: lead.txt"]}))
     else:
         print(json.dumps({"verdict": "findings", "findings": [
-            {"key": "token-in-log", "text": "The change logs a token.", "kind": "security"}]}))
+            {"key": "token-in-log", "text": "The change logs a token.", "kind": "security",
+             "file": "feature.txt"}]}))
 elif action == "review-reraise-anchored":
     # As review-reraise, its finding anchored in the item's repository and its text echoing a
     # Sortyard API token a check printed; an item whose branch ends -CLEAN is approved at once.

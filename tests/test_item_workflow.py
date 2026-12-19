@@ -3357,5 +3357,92 @@ def test_case_1_through_the_lane_runtime_a_same_head_approval_leaves_the_finding
             assert held["detail"]["cause"] == "unanswered-after-fix", held
             assert [f["kind"] for f in held["detail"]["findings"]] == ["security"], held
             assert held["detail"]["fix_diff"]["answered"] == [], held
+            with w.connect() as conn:  # the held finding as stored: unchanged, anchor kept
+                stored = [
+                    conn.execute(
+                        "SELECT detail->'findings' FROM sortyard.item_run"
+                        " WHERE item_id = 'ITEM-1' AND sequence = %s",
+                        (r["sequence"],),
+                    ).fetchall()[0][0]
+                    for r in (reviews[0], held)
+                ]
+            (raised,), (kept,) = stored
+            assert kept == raised and kept["file"] == "feature.txt", stored
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+@pytest.mark.parametrize("review_first", [False, True], ids=["shipped", "review-first"])
+def test_case_2_through_the_lane_runtime_a_carried_finding_stays_open_on_the_item(
+    tmp_path: pathlib.Path, review_first: bool
+) -> None:
+    """CASE 2, end to end on Postgres: as CASE 1 with a finding of no blocking kind. The review
+    of the rebuilt A approves (naming the finding 'verified'); A merges, and the finding is
+    carried forward unchanged (its kind and anchor kept), nothing marked answered, and the
+    item's findings still count it open."""
+    from sortyard.kernel.preflight import close_gap
+    from sortyard.kernel.store import PgGapRegistry
+    from tests.api_harness import WS
+    from tests.runtime_harness import Service, drive, world
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit-once:feature.txt",
+            "fix": "missing-once:repair.txt:service:cluster-api",
+            "review": "review-other-then-approve",
+        }
+        adopted = review_first_text() if review_first else None
+        async with world(tmp_path, adopted=adopted, actions=actions) as w:
+            seen = watch_reviews(w)
+            gaps = PgGapRegistry(w.connect)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            stopped = ("decision", "merged", "escalated", "withdrawn")
+            try:
+                await drive(w, service, lambda: bool(gaps.for_item(WS, "ITEM-1")), "a gap")
+                assert w.states()["ITEM-1"] == "waiting"
+                (gap,) = gaps.for_item(WS, "ITEM-1")
+                await close_gap(w.engine, gaps, gap.id)  # the service is up
+                await drive(
+                    w,
+                    service,
+                    lambda: len(seen) == 2 and w.states()["ITEM-1"] in stopped,
+                    "the second review's end",
+                )
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path.count("building") == 2 and "fixing" in path, path
+            assert w.states()["ITEM-1"] == "merged", path
+            _, again = seen
+            for absent in ("since", "recorded", "earlier", "pinned"):
+                assert absent not in again.brief, again.brief
+            assert "slow-loop" not in again.brief["text"], again.brief["text"]
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            reviews = [r for r in runs if r["from_state"] == "reviewing"]
+            assert reviews[0]["detail"]["head"] == reviews[-1]["detail"]["head"]  # built(A)
+            approval = max(reviews, key=lambda r: r["sequence"])
+            assert approval["state"] in ("merging", "checking-after-fix"), runs
+            assert approval["detail"]["fix_diff"]["answered"] == [], approval
+            assert len(approval["detail"]["findings"]) == 1, approval  # redacted as served
+            first = min(reviews, key=lambda r: r["sequence"])
+            with w.connect() as conn:  # the carried finding as stored: unchanged, anchor kept
+                stored = [
+                    conn.execute(
+                        "SELECT detail->'findings' FROM sortyard.item_run"
+                        " WHERE item_id = 'ITEM-1' AND sequence = %s",
+                        (r["sequence"],),
+                    ).fetchall()[0][0]
+                    for r in (first, approval)
+                ]
+            (raised,), (carried,) = stored
+            assert carried == raised and carried["file"] == "feature.txt", stored
+            assert carried.get("kind") in (None, "other"), carried
+            assert carried["key"] == "slow-loop", carried
+            found = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body
+            assert found["open"] == 1, found
+            assert found["rounds"][-1]["findings"] == [{"index": 0, "kind": None}], found
+            assert found["rounds"][-1]["verdict"] == "approved", found
 
     asyncio.run(scenario())

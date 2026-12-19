@@ -2095,6 +2095,44 @@ def test_case_1_a_re_raise_as_other_on_the_same_commit_keeps_the_kind_security()
     assert reply["detail"]["fix_diff"]["answered"] == []
 
 
+ANCHORED = {**SECURITY, "repository": "walwarden/app", "file": "src/log.py"}
+
+
+@pytest.mark.parametrize(
+    "again",
+    [
+        {"key": "token-in-log", "kind": "data-loss", "text": "rows are lost", "file": "db.py"},
+        {"key": "token-in-log", "kind": "other", "text": "fine now", "file": "other.py"},
+        {"key": "token-in-log", "kind": "security", "text": "still logged", "file": "x.py"},
+    ],
+    ids=["as-data-loss", "as-other", "as-security"],
+)
+def test_case_1_a_same_commit_re_raise_never_replaces_the_carried_finding(
+    again: dict[str, Any],
+) -> None:
+    """A review of the same commit re-raising the carried finding's key, under any kind, text or
+    anchor, replaces nothing: the carried finding is held exactly as recorded (text, anchor and
+    kind), and the re-raise is at most a new finding of its own."""
+    reply = _same_head_reply(
+        [ANCHORED], {"outcome": "findings", "finding": again["key"], "findings": [again]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    held = reply["detail"]["findings"]
+    assert held.count(ANCHORED) == 1, held
+    assert all(f == ANCHORED or f["text"] == again["text"] for f in held), held
+    new = [f for f in [*held, *reply["detail"]["noticed"]] if f != ANCHORED]
+    assert [f["kind"] for f in new] in ([again["kind"]], []), new
+    assert reply["detail"]["fix_diff"]["answered"] == []
+
+
+def test_case_2_a_carried_non_blocking_finding_stays_listed_beside_a_held_one() -> None:
+    """With a security and a non-blocking finding open on the same commit, the hold lists both:
+    the non-blocking one is not dropped by the hold (R9)."""
+    reply = _same_head_reply([ANCHORED, NAMING], {"outcome": "approved"})
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert reply["detail"]["findings"] == [ANCHORED, NAMING], reply
+
+
 @pytest.mark.parametrize("verified", [None, ["naming"]])
 def test_case_2_a_non_blocking_finding_is_carried_forward_and_stays_listed(
     verified: list[str] | None,

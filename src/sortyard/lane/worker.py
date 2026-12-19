@@ -1847,7 +1847,10 @@ def fix_diff_bounded(
     keys = [str(f.get("key")) for f in earlier]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
     rest = [i for i, key in enumerate(keys) if key not in raised]
-    carried = [dict(earlier[i]) for i in rest] if same_head else []  # open, as they were
+    # Of the same commit, every earlier finding is carried forward as it was recorded (text,
+    # anchor and kind), whatever keys or kinds the reply reports: a re-raise never replaces
+    # one, it is at most a new finding of its own, judged by its own kind.
+    carried = [dict(earlier[i]) for i in range(len(keys))] if same_head else []
     if same_head:  # the same commit: nothing was fixed, so nothing is answered
         rest = []
     record = {
@@ -1863,7 +1866,7 @@ def fix_diff_bounded(
     # open security finding, so the queue does not either). A re-raised earlier finding holds
     # by its kind now or by the kind the first review gave it, also when the scope moved it to
     # `noticed` (it was sent to the fix, so it is the item's).
-    graves = {str(f.get("key")) for f in earlier if f.get("kind") in BLOCKING}
+    graves = {str(f.get("key")) for f in earlier if f.get("kind") in BLOCKING and not same_head}
     shown = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
     reraised = [f for f in shown if str(f.get("key")) in graves]
     # Of the same commit: an earlier finding not raised again is still open, as the first review
@@ -1879,6 +1882,7 @@ def fix_diff_bounded(
     # review of the fix calls it now: what a person's direct hands the fix, and what the fix's
     # answer is judged by, is that kind.
     first = {str(f.get("key")): f.get("kind") for f in earlier if f.get("kind") in BLOCKING}
+    first = {} if same_head else first  # same commit: a re-raise is new, never the carried one
     held = [
         {**f, "kind": first[str(f.get("key"))]}
         if f.get("kind") not in BLOCKING and str(f.get("key")) in first
@@ -1914,7 +1918,7 @@ def fix_diff_bounded(
             **said,
             "rule": FIX_DIFF_RULE,
             "cause": UNANSWERED_AFTER_FIX,
-            "findings": held,
+            "findings": [*held, *listed],  # a carried non-blocking one stays open too (R9)
             "noticed": noticed,
             "fix_diff": record,
             "reason": why,
