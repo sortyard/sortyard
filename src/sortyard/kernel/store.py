@@ -615,17 +615,6 @@ class Items:
             return None
         return str(row[1])
 
-    def served_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
-        """The item's review, verify and fix rounds exactly as its redacted findings path
-        (getItemFindings) serves them: `finding_rounds` over each stay's `redacted` detail, the
-        one function every item read uses. What the plain review brief hands its reviewer, so
-        it holds nothing that path withholds (R7): no reviewer-written key, title or body."""
-        from sortyard.api.handlers import FINDING_RUNS, finding_rounds, redacted
-
-        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
-            rows = cursor.execute(FINDING_RUNS, (tenant, item)).fetchall()
-        return finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
-
     def briefed(self, tenant: str, item: str, dispatch: int, brief: str) -> None:
         """Record on the open stay of `dispatch` the brief its Job was given (`brief`: plain),
         which the runs API serves with the stay's detail (migration 0054)."""

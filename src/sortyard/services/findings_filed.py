@@ -634,6 +634,23 @@ def filed_from(conn: Any, tenant: str, entry: str) -> Mapping[str, Any] | None:
     return found if isinstance(found.get("item_id"), str) else None
 
 
+def served_findings(connect: Connect) -> Callable[[str, str], list[dict[str, Any]]]:
+    """(tenant, item) to the item's review, verify and fix rounds exactly as its redacted
+    findings path (getItemFindings) serves them: `finding_rounds` over each stay's `redacted`
+    detail, the one function every item read uses. What the plain review brief hands its
+    reviewer (sy-review-refusal-plain-brief), so it holds nothing that path withholds (R7): no
+    reviewer-written key, title or body."""
+
+    def read(tenant: str, item: str) -> list[dict[str, Any]]:
+        with connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(handlers.FINDING_RUNS, (tenant, item)).fetchall()
+        return handlers.finding_rounds(
+            [{**row, "detail": handlers.redacted(row["detail"])} for row in rows]
+        )
+
+    return read
+
+
 def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] | None]:
     """What an item admitted from an entry the filer made reads of its finding: (tenant, item)
     to the filer's references and the finding (`served`) exactly as the source item's redacted

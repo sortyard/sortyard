@@ -125,7 +125,7 @@ from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
-from sortyard.services.findings_filed import FindingFiler, source_finding, web_of
+from sortyard.services.findings_filed import FindingFiler, served_findings, source_finding, web_of
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -571,6 +571,8 @@ def assemble(
         tracer=tracer,
         meter=meter,
         filed=source_finding(connect),
+        # sy-review-refusal-plain-brief: the plain retry's findings, as the findings path serves.
+        served_findings=served_findings(connect),
         # sy-project-agent-layer: each item's pinned layer stack, composed per Job mode.
         layer_stack=pinned_layer_stack(connect),
         compose=compose_layers,

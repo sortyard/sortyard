@@ -360,6 +360,7 @@ def build(
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     compose: worker.Compose | None = None,
+    served_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -388,7 +389,10 @@ def build(
     the launcher runs its Job on that credential alone, or makes none (`worker.Launcher`).
     `layer_stack` reads the record of the layer stack an item is pinned to (tenant, item; None:
     the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
-    project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
+    project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it.
+    `served_findings` reads an item's review, verify and fix rounds (tenant, item) exactly as
+    its redacted findings path serves them, for the plain review brief after a refusal
+    (sy-review-refusal-plain-brief; R7); none: that brief names no recorded finding."""
     items, gaps = Items(connect), PgGapRegistry(connect)
     push = PushAdapter(github)  # the pull request of a pushed head (sy-branch-reuse-after-merge)
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
@@ -480,7 +484,7 @@ def build(
         reviewed_commit=items.reviewed_commit,
         refused_head=getattr(items, "refused_head", None),
         briefed=getattr(items, "briefed", None),
-        served_findings=getattr(items, "served_findings", None),
+        served_findings=served_findings,
         revoke=github.revoke,
         current=items.stay_open,
         holding=items.holding_open,
