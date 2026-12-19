@@ -1017,6 +1017,8 @@ def test_without_merge_queues_write_the_open_human_question_names_the_missing_gr
     async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any, settled: Any) -> Any:
         while _item_states(k.fakes)[-1:] != ["escalated"]:  # waits for a person
             await asyncio_sleep()
+        assert pull.queued is None and not pull.merged
+        assert _mutations(fake) == 0 and fake.seen("pulls/merge") == []
         return None
 
     pinned = _before_the_queue if pin == "pinned-before-the-queue" else None
