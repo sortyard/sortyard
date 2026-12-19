@@ -1942,7 +1942,7 @@ def _distinct_keys(detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any
     it, so one keyed answer never marks two findings fixed."""
     held: dict[str, list[Mapping[str, Any]]] = {}
     for f in carried:
-        held.setdefault(str(f.get("key")), []).append(f)
+        held.setdefault(_worker_key(str(f.get("key"))), []).append(f)
 
     def same(f: Mapping[str, Any], g: Mapping[str, Any]) -> bool:
         return all(f.get(k) is None or f.get(k) == g.get(k) for k in _REPORTED) and all(
@@ -1958,18 +1958,45 @@ def _distinct_keys(detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any
             if not isinstance(f, Mapping):
                 kept.append(f)
                 continue
-            key = str(f.get("key"))
+            key = _worker_key(str(f.get("key")))
             if any(same(f, g) for g in held.get(key, [])):
                 continue  # the same report again: one finding
             if key in held:
-                n = 1
-                while f"{key}-new-{n}" in held:
-                    n += 1
-                f = {**f, "key": f"{key}-new-{n}"}
+                f = {**f, "key": _new_key(key, held)}
             held.setdefault(str(f.get("key")), []).append(f)
             kept.append(f)
         out[part] = kept
     return out
+
+
+#: The longest key the result worker keeps (services/worker.py `_finding`): it slugs a reported
+#: key and cuts it to this many characters.
+KEY_LIMIT = 80
+
+
+def _worker_key(key: str) -> str:
+    """`key` as the result worker records it when a reviewer reports it (services/worker.py
+    `_finding`): lower case, each run of other characters one "-", no "-" at either end, cut to
+    `KEY_LIMIT` characters."""
+    return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:KEY_LIMIT]
+
+
+def _new_key(key: str, held: Mapping[str, Any]) -> str:
+    """A key of its own for a distinct finding reported under `key`, already held: `<key>-new-N`
+    with `key` cut so that the whole fits within `KEY_LIMIT` (R9). A reviewer that later copies
+    it from its brief reports it unchanged by the worker's normalization, so it is never read
+    back as the carried finding's key (or any other held one)."""
+    n = 1
+    while True:
+        suffix = f"-new-{n}"
+        new = f"{key[: KEY_LIMIT - len(suffix)].rstrip('-')}{suffix}"
+        if new not in held:
+            break
+        n += 1
+    # The key survives the worker's normalization as it is and names no held finding.
+    if _worker_key(new) != new or new in held:
+        raise AssertionError(f"a new finding key {new!r} would not stay distinct")
+    return new
 
 
 #: What the review of a fix's diff is told of the scope growth the fix's push found in its diff

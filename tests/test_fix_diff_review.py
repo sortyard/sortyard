@@ -2212,3 +2212,72 @@ def test_the_fix_diff_brief_redacts_the_stored_anchor_and_text() -> None:
         assert secret not in json.dumps(made), made["text"]
         assert "token-in-log" in made["text"] and "walwarden/app" in made["text"]
         assert w.findings["ITEM-1"] == [stored]  # kept as stored for carry-forward
+
+
+def _new_commit_reply(open_findings: list[dict[str, Any]], result: dict[str, Any]) -> Any:
+    """The launcher's reply to the fix-diff review of a new commit (the last verdict was given
+    on an earlier one), whose Job ended with `result`: launched and observed as the lane runs it."""
+    from sortyard.lane.worker import job_name
+    from tests import test_lane_worker as lane
+
+    with lane.world() as w:
+        w.verdicts["ITEM-1"] = "c" * 40
+        w.findings["ITEM-1"] = open_findings
+        detail = {"head": lane.HEAD, "outcomes": ["unanswered-after-fix"]}
+        review = lane.call("ITEM-1", "reviewing", 7, detail=detail)
+        launcher = w.launcher()
+        launcher.launch(review)
+        made = lane._brief(w, "ITEM-1", 7)
+        message = json.dumps({"head": lane.HEAD, **result}, separators=(",", ":"))
+        w.cluster.finish(job_name(lane.TENANT, "ITEM-1", 7), message)
+        return made, launcher.observe(review)
+
+
+def test_a_new_key_for_an_80_character_carried_key_survives_the_worker_and_holds() -> None:
+    """The key a distinct re-report under an 80-character carried key gets fits the result
+    worker's key limit: a reviewer that copies it from the next brief reports it unchanged by
+    the worker's normalization, never as the carried key. With a non-blocking original and a
+    security re-report, a later re-raise of the new key as `other` cannot approve (R9)."""
+    from sortyard.services.worker import _finding
+
+    long_key = "k" * 76 + "-end"
+    assert len(long_key) == 80
+    original = {"key": long_key, "kind": "other", "text": "the name says nothing"}
+    leak = {"key": long_key, "kind": "security", "text": "the token is logged", "file": "b.py"}
+    held = _same_head_reply(
+        [original], {"outcome": "findings", "finding": long_key, "findings": [leak]}
+    )
+    assert held["outcome"] == "unanswered-after-fix", held
+    every = held["detail"]["findings"]
+    assert original in every, every
+    (new,) = [f for f in every if f != original]
+    assert new["kind"] == "security" and new["key"] != long_key, new
+    assert len(new["key"]) <= 80, new["key"]
+    # The worker normalizes a key the reviewer copies from its brief: it stays the new key.
+    copied = _finding({"key": new["key"], "kind": "other", "text": "still logged"}, 180)
+    assert copied["key"] == new["key"], (copied, new)
+    # The fix-diff review of a new commit re-raises the new key as `other`: still security,
+    # never approved, and the security finding is not marked answered.
+    made, reply = _new_commit_reply(
+        every, {"outcome": "findings", "finding": copied["key"], "findings": [copied]}
+    )
+    assert new["key"] in made["text"], made["text"]
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    at = every.index(new)
+    assert at not in reply["detail"]["fix_diff"]["answered"], reply["detail"]["fix_diff"]
+    kinds = {f["key"]: f["kind"] for f in reply["detail"]["findings"]}
+    assert kinds.get(new["key"]) == "security", reply["detail"]
+
+
+@pytest.mark.parametrize("key", ["k" * 80, "k" * 73 + "-" + "k" * 6, "a" * 74 + "-new-1"])
+def test_every_new_key_is_its_own_after_the_worker_normalizes_it(key: str) -> None:
+    """Whatever the carried key's length or ending, each distinct re-report gets a key the
+    worker keeps as it is and that differs from every carried and earlier new key."""
+    from sortyard.lane.worker import _distinct_keys, _worker_key
+
+    carried = [{"key": key, "kind": "other", "text": "t0"}]
+    found = [{"key": key, "kind": "security", "text": f"t{n}"} for n in range(1, 4)]
+    out = _distinct_keys({"findings": found}, carried)
+    keys = [f["key"] for f in out["findings"]]
+    assert all(_worker_key(k) == k and len(k) <= 80 for k in keys), keys
+    assert len({key, *keys}) == 4, keys
