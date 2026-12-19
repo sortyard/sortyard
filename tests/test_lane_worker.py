@@ -630,7 +630,6 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
                 "head": HEAD,
                 "finding": "missing-fix-txt",
                 "findings": findings,
-                "dropped": 0,
             },
         }
         # Neither can be used, and nothing more will come from a Job that ended: the stay

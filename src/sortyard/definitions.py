@@ -51,7 +51,9 @@ from sortyard.kernel.preflight import CHECKER_OWNER
 from sortyard.lane.worker import (
     AGENT_SECURITY,
     DESIGN_OWNERS,
+    FIX,
     MODES,
+    REVIEW,
     REVIEWER_OWNER,
     SPEC_OWNER,
 )
@@ -102,12 +104,16 @@ LANE_FILE_ONLY = (
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
 #: The rules levels a stored table is admitted from: every level the workflow reads.
-READ = (8, states.RULES_IN_TABLE)
+READ = (8, states.RULES_IN_TABLE, states.AUTO_DIRECT_LEVEL)
 #: The deployment setting that names the highest rules level the registry adopts (chart value
 #: `definitions.adoptLevel`). A new level is read by one release and adopted once that release
 #: is the rollback floor: then this setting moves, not the code (SY-DEC-040, amended). Unset,
-#: every level this release reads is adopted.
+#: every level this release reads up to UNSET_TOP is adopted.
 ADOPT_LEVEL_ENV = "SORTYARD_ADOPT_LEVEL"
+#: The highest level adopted with the setting unset. Level 10 (`auto-direct`, a table answering
+#: direct itself: sy-fix-diff-hold-auto-direct) is off by default: a deployment names it in the
+#: setting once every kernel and worker that may run its items replays it (no rollback below).
+UNSET_TOP = states.RULES_IN_TABLE
 
 
 def item_kinds() -> tuple[str, ...]:
@@ -120,7 +126,7 @@ def adoptable() -> tuple[int, ...]:
     """The rules levels a table may be adopted at under this deployment's setting."""
     raw = os.environ.get(ADOPT_LEVEL_ENV, "").strip()
     if not raw:
-        return READ
+        return tuple(level for level in READ if level <= UNSET_TOP)
     try:
         top = int(raw)
     except ValueError:  # a setting that is no level adopts nothing, and each refusal names it
@@ -344,7 +350,7 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         state = body.get(name)
         why = (
             "the slice keeps it"
-            if level == states.RULES_IN_TABLE
+            if isinstance(level, int) and level >= states.RULES_IN_TABLE
             else ("the running workflow keys rules on it")
         )
         if not isinstance(state, Mapping):
@@ -418,7 +424,8 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         if not isinstance(state, Mapping) or not isinstance(state.get("next"), Mapping):
             continue
         nexts = state["next"]
-        if name == "reviewing" if level != states.RULES_IN_TABLE else "review" in state:
+        at_rules = isinstance(level, int) and level >= states.RULES_IN_TABLE
+        if name == "reviewing" if not at_rules else "review" in state:
             for verdict in ("approved", "findings"):
                 if verdict not in nexts:
                     errors.append(
@@ -450,6 +457,17 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         # sy-review-refusal-outcome). This holds for every state a review Job runs in (the lane
         # dispatches one by the state's name or owner) or that carries review rules, whether or
         # not the optional `review` metadata is present.
+        # A review's findings go to a fix, which works in fix mode (the mode its state's name
+        # gives): never a build (it starts the work over without the findings) or any other
+        # state. A table's own direct (`auto-direct`) and a person's direct send the held
+        # findings there too (sy-fix-diff-hold-auto-direct).
+        fix_to = nexts.get("findings")
+        if MODES.get(name) == REVIEW and "findings" in nexts and MODES.get(str(fix_to)) != FIX:
+            fixes = sorted(n for n, m in MODES.items() if m == FIX)
+            errors.append(
+                f"state {name!r}: next 'findings' = {fix_to!r} does not run in fix mode; a "
+                f"review's findings lead to one of {fixes}"
+            )
         reviews = "review" in state or REVIEWER_OWNER in (modes.get(name), state.get("owner"))
         if not reviews:
             continue

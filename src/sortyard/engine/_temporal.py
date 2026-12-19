@@ -100,6 +100,11 @@ class Context(Protocol):
         if none arrived in time.
         """
 
+    def patched(self, patch: str) -> bool:
+        """Whether this run takes the code path named `patch`: True on a run that reaches it
+        first under this code (the engine records it), False on a replay of a history recorded
+        before the path existed, so that history replays as it ran."""
+
     def drain_signals(self, name: str) -> list[Any]:
         """Take every signal `name` that has arrived and not been read, in arrival order.
 
@@ -238,6 +243,9 @@ class _WorkflowContext:
         except TimeoutError:
             raise TimeoutError(f"no signal {name!r} within {timeout}") from None
         return queue.popleft()
+
+    def patched(self, patch: str) -> bool:
+        return workflow.patched(patch)
 
     def drain_signals(self, name: str) -> list[Any]:
         queue = self._signals.setdefault(name, deque())

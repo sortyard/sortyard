@@ -114,7 +114,13 @@ characters, then the longest texts are cut in turn down to `TEXT_FLOOR` (80) cha
 every finding of a full review reaches the fix; only if they still do not fit are trailing
 findings dropped (and counted in `dropped`), and the leading finding's text is cut further
 until the result is under `RESULT_BUDGET` (2900) bytes. A
-verify result is under it by construction (`_verified`).
+verify result is under it by construction (`_verified`). Whether a review's report is whole is
+said only of the message as finally packed (`_packed`), after the accepted scope growth and
+stats are added and `_fit` has run: a message whose findings are not the whole report's says
+`clipped` and names the whole result's digest (`full`); `dropped: 0` alone is never on a cut one.
+A findings report never becomes a failed result: the digest is put on first and trailing
+findings leave the message until it fits; one whose digest alone does not fit (the accepted
+growth is over the budget) is sent as `result-unreadable`, naming the kept log, for a person.
 
 The agent command may report its own run in the file `SORTYARD_STATS_FILE` names (in the
 workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of whole
@@ -276,6 +282,9 @@ ANCHOR_LIMIT = 160
 FIXED_LIMIT, NEW_SHARE, VERIFY_FRAME = 1000, 300, 200
 BLOCKING = ("security", "data-loss")
 FAILED = "failed"
+# A review result that does not fit the termination message even as its digest (R9): the lane
+# puts it to a person as unreadable (sortyard.kernel.item.RESULT_UNREADABLE), never a failure.
+RESULT_UNREADABLE = "result-unreadable"
 # The exit status of an agent command whose model account is out of capacity (EX_TEMPFAIL).
 CAPACITY_STATUS = CAPACITY  # the agent command contract (sortyard.harness)
 # The exit status of a review agent command Codex refused, and the most of its reason kept.
@@ -551,6 +560,9 @@ def _verdict(
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
+        # Said whatever it is, 0 too: a report that counts what it leaves out is whole by count
+        # (the kernel's `whole`), where one before the count proves nothing.
+        "dropped": 0,
     }
     # Room for the digest, kept from the start: it is added below when anything was cut.
     digest = {"sha256": full_digest(whole), "findings": len(whole["findings"])}
@@ -2704,6 +2716,74 @@ def _fit(result: dict[str, Any]) -> str:
     )
 
 
+def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """`result` and its termination message (`_fit`), with a review's completeness established on
+    that final message (R9, sy-fix-diff-hold-auto-direct). Every result goes through here, so
+    whatever was added to a findings report after `_verdict` packed it (`_with_accepted`,
+    `_with_stats`) is counted: when the message's findings are not the report's own (a text
+    `_fit` cut, a finding left out), the report says so (`clipped`, `dropped` counted against
+    the whole report) and names the whole one's digest (`full`), which the lane reads back from
+    the Job's log; never `dropped: 0` alone on a cut report. A verify report ("fixed") is not a
+    findings report and is left as it is.
+
+    A findings report never becomes a generic failure (R9, review-result-lost-on-repack): the
+    digest is put on the message first and each candidate is checked to fit before it replaces
+    the findings message; trailing findings are left out of the message (the digest still
+    counts them) until one fits. When not even the digest message fits (the accepted growth
+    alone is over the budget), the message is `RESULT_UNREADABLE`, naming the digest and the
+    kept log the whole result is printed to, which the lane puts to a person as unreadable,
+    never as an ordinary failed review."""
+    text = _fit(result)
+    if result.get("outcome") != "findings" or "fixed" in result:
+        return result, text
+    sent = json.loads(text)
+    fits = sent.get("outcome") == "findings"
+    whole: Mapping[str, Any]
+    if isinstance(result, Whole):  # `_verdict` cut it already, and named the whole one
+        whole = result.whole
+    else:  # nothing cut before `_fit`: the report as it stood is the whole one
+        whole = masked({k: result[k] for k in ("outcome", "head", "finding", "findings")})
+        if fits and masked(sent.get("findings")) == whole["findings"]:
+            return result, text  # the message carries the report whole
+    if fits and result.get("clipped") is True and "full" in result:
+        return result, text
+    findings = whole.get("findings")
+    count = len(findings) if isinstance(findings, list) else 0
+    full = {"sha256": full_digest(whole), "findings": count}
+    packed = result.get("findings")
+    packed = list(packed) if isinstance(packed, list) else []
+    # The digest first; then each message, from every packed finding down to none, is checked
+    # to fit before it is the one sent.
+    for n in range(len(packed), -1, -1):
+        out = {
+            **result,
+            "findings": packed[:n],
+            "clipped": True,
+            "dropped": max(int(result.get("dropped") or 0), count - n),
+            "full": full,
+        }
+        text = _fit(out)
+        if json.loads(text).get("outcome") == "findings":
+            return Whole(out, whole), text
+    size = _size({**result, "full": full})
+    kept: dict[str, Any] = {
+        key: result[key] for key in ("pushed", "branch", "ran", "used") if key in result
+    }
+    unreadable: dict[str, Any] = {
+        "outcome": RESULT_UNREADABLE,
+        "head": result.get("head"),
+        "reason": (
+            f"the review's result ({count} findings, {size} bytes) does not fit the termination "
+            "message even as its digest; its whole result is in the Job's kept log"
+        ),
+        "log": {"container": "push", "marker": FULL_MARKER.strip()},
+        "full": full,
+        **kept,
+    }
+    final = Whole(unreadable, whole)
+    return final, _fit(final)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -2768,9 +2848,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # The branch it pushed to, which the lane records with the push: the item keeps that
         # branch (sortyard.kernel.store.PUSHED_BRANCH, sy-branch-reuse-after-merge).
         result["branch"] = to
+    # Whether a review's report is whole is decided here, on the message as packed last: after
+    # everything added to it (accepted scope growth, stats) and after `_fit` (R9).
+    result, text = _packed(result)
     if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
-    text = _fit(result)
     print(text, flush=True)
     _send_evidence(packing_fd, {PACKED_KEY: _PACKED_AT[-1]} if _PACKED_AT else {})
     if step == ["witness"]:

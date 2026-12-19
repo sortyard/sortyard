@@ -82,7 +82,9 @@ from sortyard.kernel import drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
     ASKED,
+    DIRECT,
     FIX,
+    FIX_MODE_STATES,
     ORIGIN,
     PLANNER_OWNER,
     RULES_IN_TABLE,
@@ -348,6 +350,13 @@ def _verified(
 CHECKING, REVIEWING = "checking", "reviewing"
 EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
+# The proof a review's findings report is whole (sy-fix-diff-hold-auto-direct, R9), which only
+# the lane's reading of a Job's result sets (sortyard.lane.worker.outcome_of and its read of the
+# kept log), never copied from what the Job wrote: read back whole from the kept log by its digest,
+# or reported with an explicit count of 0 left out by a worker that counts them. A report with
+# neither (a worker before the count trimmed texts and kept every key) proves nothing, and the
+# table never answers direct on it.
+WHOLE, WHOLE_BY_DIGEST, WHOLE_BY_COUNT = "whole", "digest", "count"
 OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
 RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the base head too (C3)
 # The head to merge is not the commit the item's last review saw, nor that commit with only merges
@@ -521,6 +530,8 @@ HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 # The work states a round of no progress stops (version 8, SY-DEC-034), and the cause it gives.
 PROGRESS, NO_PROGRESS = ("fixing", REVIEWING), "no-progress"
+#: The cause of the stop a person-only outcome holds an item at on a table with no decision.
+PERSON_STOP = "person-stop"
 # On a check's outcome (sy-unrelated-failure-base-merge-progress): the heads its head is, with
 # only merges of the base on top (the CI adapter's branch updates), nearest first. For the
 # progress guard such a head counts as each of them, by the rule `MergeAdapter._reviewed` holds.
@@ -658,6 +669,53 @@ def _held_review_findings(question: Payload) -> list[Any] | None:
     return [f for f in held["findings"] if isinstance(f, Mapping)]
 
 
+def _whole_held_findings(question: Payload) -> list[Any] | None:
+    """The held review's findings (`_held_review_findings`) only when its report is proven whole
+    (WHOLE: read back by its digest, or counted 0 left out by a worker that counts), names no
+    overflow slot and no earlier finding whose
+    answer is unknown. A report cut to fit may have left out a finding the next fix would never
+    be handed (R9): a person answers it, as before. None when not whole or none were held."""
+    held = _held_review_findings(question)
+    detail = _asked_detail(question)
+    dropped = detail.get("dropped")
+    record = detail.get("fix_diff")
+    unknown = record.get("unknown") if isinstance(record, Mapping) else None
+    # Proven whole (WHOLE): by its digest, or by a worker's explicit count of 0. A `dropped` of 0
+    # alone is no proof: a kernel before the proof recorded 0 for a report that said nothing.
+    proof = detail.get(WHOLE)
+    counted = proof == WHOLE_BY_COUNT and type(dropped) is int and dropped == 0
+    proven = proof == WHOLE_BY_DIGEST and not (type(dropped) is int and dropped > 0)
+    whole = (counted or proven) and not unknown and not detail.get("unknown")
+    if not held or not whole or any(f.get("key") == OVERFLOW_KEY for f in held):
+        return None
+    return held
+
+
+def _auto_direct_fix(table: StateTable, origin: State | None) -> str | None:
+    """The fix Job an automatic direct sends the item to: the state the review stay that raised
+    the hold sends its findings to (`origin`'s `findings`), when that is a work state an executor
+    owns; else None, and a person answers."""
+    fix = origin.next.get("findings") if origin is not None else None
+    found = table.states.get(fix) if isinstance(fix, str) else None
+    if found is None or found.decision or found.terminal or found.queue:
+        return None
+    return found.name if found.owner == EXECUTOR and found.name in FIX_MODE_STATES else None
+
+
+def _auto_direct_detail(question: Payload, held: list[Any]) -> dict[str, Any]:
+    """What the fix a table's own `direct` (`auto-direct`) sends the item to is handed: the head
+    the held review saw and its findings whole, as a person's direct with carry_held hands
+    them (the findings, as data, are the fix's to answer by key)."""
+    head = _asked_detail(question).get("head")
+    return {
+        "answered": {"answer": DIRECT, "auto": True},
+        **({"head": head} if isinstance(head, str) else {}),
+        "finding": f"{DIRECT}: one more fix round for the findings the review of the fix's diff"
+        f" held ({_asked_outcome(question)}), answered by the table (auto-direct)",
+        "findings": held,
+    }
+
+
 def _asked_needs(question: Payload) -> list[str]:
     """The needs the question a decision answers named (an unknown-need question's `needs`)."""
     held = _asked_detail(question)
@@ -767,7 +825,7 @@ class _Inputs:
                 if self.queue and outcome is not None and outcome[0] == QUEUED_OUTCOME:
                     self.queued = True  # sy-merge-queue-v3: noted, and passed over
                     continue
-                if outcome is not None and (outcome[0] in state.next or outcome[0] == ENDED):
+                if _takes(self._ctx, state, outcome):
                     return outcome
                 if outcome is not None and received.get(JOB_ENDED) is True:
                     why = f"the Job ended with {outcome[0]}, which {state.name} does not take"
@@ -775,6 +833,121 @@ class _Inputs:
             request = self._new_request(received)
             if request is not None:
                 return REQUESTED, request
+
+
+#: The workflow version patch (Context.patched) behind the person's stop on a person-only outcome
+#: and the person route forced for a held review (sy-fix-diff-hold-auto-direct): a history
+#: recorded before it replays as it ran. It is asked only where it changes what the item does.
+PERSON_STOP_PATCH = "sy-fix-diff-hold-person-stop"
+
+
+def _person_only(ctx: Context, outcome: tuple[str, Mapping[str, Any]] | None) -> bool:
+    """Whether an owner's outcome is one only a person answers (R9, review-result-lost-on-
+    repack): a PERSON_ONLY outcome, or one the lane marked PERSON_ONLY_MARK (a review result no
+    one could read whole, or a fix-diff hold on a table that does not take unanswered-after-fix,
+    whatever outcome name the pinned table gave it). Only on a run under PERSON_STOP_PATCH."""
+    if outcome is None:
+        return False
+    question = {"cause": "outcome", "outcome": outcome[0], "detail": outcome[1]}
+    return policies.person_only(question) and ctx.patched(PERSON_STOP_PATCH)
+
+
+#: The workflow version patch behind holding a person-only stop at its timer's expiry (R9,
+#: review-result-lost-on-repack): a stay entered before PERSON_STOP_PATCH (its timer armed) is
+#: held when that timer fires after this code is deployed; a history that took the default
+#: before it replays as it ran.
+EXPIRY_HOLD_PATCH = "sy-fix-diff-hold-expiry-hold"
+
+
+def _person_only_question(question: Mapping[str, Any]) -> bool:
+    """Whether a decision's question only a person answers (R9): one policies.person_only names
+    (PERSON_ONLY, or marked PERSON_ONLY_MARK). An outcome in no such form (a legacy record, say)
+    is not classified by shape: a fix it would send on with nothing to fix is held at dispatch
+    instead (`_unfounded_fix`)."""
+    return policies.person_only(question)
+
+
+#: The workflow version patch behind holding, at dispatch, a fix with nothing to fix (R9,
+#: review-result-lost-on-repack): a history that dispatched such a fix before replays as it ran.
+FIX_DISPATCH_HOLD_PATCH = "sy-fix-dispatch-hold"
+
+
+def _unfounded_fix(state: State, detail: Mapping[str, Any], directed: bool) -> bool:
+    """Whether entering `state` would dispatch a fixer with nothing to fix (R9): a fix-mode
+    work state whose stay is handed no finding (no `findings` entry, no `finding` text), not
+    sent by a person's direction or an owner (`directed`: a person's request answered the
+    decision that led here, or an owner's own outcome, a review's findings or a red check, the
+    table routes here).
+    Whatever route led here (a timer's default, a decision's, an on-repeat wait's, any table,
+    level or record shape), the item is held for a person instead."""
+    if state.owner != EXECUTOR or state.name not in FIX_MODE_STATES or directed:
+        return False
+    findings = detail.get("findings")
+    if isinstance(findings, list) and any(isinstance(f, Mapping) for f in findings):
+        return False
+    finding = detail.get("finding")
+    return not (isinstance(finding, str) and finding.strip())
+
+
+def _person_only_stay(detail: Mapping[str, Any]) -> bool:
+    """Whether a stay is a stop for a person-only question (R9): the question it waits on (an
+    escalation's `{"need": .., "question": ..}`) is a review result no one could read whole
+    (marked PERSON_ONLY_MARK, or PERSON_ONLY) or a review that held its head (a
+    fix-diff hold of a security or data-loss finding)."""
+    question = detail.get("question")
+    if not isinstance(question, Mapping) or question.get("cause") != "outcome":
+        return False
+    return (
+        _person_only_question(question)
+        or question.get("outcome") in HELD
+        or _asked_detail(question).get("rule") == FIX_DIFF_RULE
+    )
+
+
+def _takes(ctx: Context, state: State, outcome: tuple[str, Mapping[str, Any]] | None) -> bool:
+    """Whether `state`'s stay ends on `outcome`: one its table routes, the owner's ENDED, or a
+    person-only one (`_person_only`), which ends the stay at a person's stop whatever the
+    pinned table routes, so it is never passed over, nor turned into an ordinary failure."""
+    if outcome is None:
+        return False
+    return outcome[0] in state.next or outcome[0] == ENDED or _person_only(ctx, outcome)
+
+
+def _person_answer(state: State, table: StateTable) -> str | None:
+    """The decision's answer that puts the item to a person (a state the person owns): its
+    on-repeat answer when that leads to one, else `escalate`, else the first that does; None
+    when no answer does."""
+    assert state.default is not None
+    order = [state.default.on_repeat, "escalate", *state.next]
+    for answer in order:
+        found = table.states.get(state.next.get(answer or "", ""))
+        if found is not None and found.owner == PERSON_OWNER:
+            return answer
+    return None
+
+
+async def _hold_for_person(
+    inputs: _Inputs, state: State, dispatch: int
+) -> tuple[str, dict[str, Any]]:
+    """A person-only stop's stay (R9): no owner is dispatched and no limit runs, so neither the
+    state's default nor an on-repeat wait's ever moves the item on (a fixer sent without the
+    review's findings). Only a person leaves it: a decision request, or an answer the person
+    gives the state they own (an ask, on a table with no decision). Anything else is passed
+    over."""
+    while True:
+        outcome = await inputs.next(state, dispatch, None)
+        if outcome is None:  # no deadline: only on a signal it does not take; wait on
+            continue
+        if outcome[0] == REQUESTED:
+            return outcome
+        if state.owner == PERSON_OWNER and outcome[0] in state.next:
+            return outcome
+
+
+def _person_state(table: StateTable) -> str | None:
+    """The state a person's stop goes to on a table with no decision: the first the person owns
+    (an ask, sortyard.kernel.asks, whose stay gives the lane slot back)."""
+    return next((s.name for s in table.states.values() if s.owner == PERSON_OWNER), None)
 
 
 def _admin_waived_held(
@@ -939,6 +1112,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     failed_on: str | None = None
     recheck_of: str | None = None
     table_answered: list[list[Any]] = []  # the questions the table has answered
+    # The outcomes the table has answered direct itself on this item (`auto-direct`): each once.
+    auto_directed: set[str] = set()
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
     # outcome moves the item on, so only a decision that comes straight back repeats.
@@ -959,6 +1134,19 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
     reviewed = False  # a review stay gave its verdict (D3: where `@fix` leads)
+    # A person-only outcome on a table with no decision state: the item holds for a person.
+    person_stop = False
+    # A person-only hold (R9: a review result no one read whole, a held security or data-loss
+    # finding): the next stay entered is the person's stop. `held_stay` is that stay's dispatch,
+    # kept while a request interrupts and resumes it. See `_hold_for_person`.
+    person_hold = False
+    held_stay: int | None = None
+    # A person's request answered the last decision (its direction is for the work it leads to,
+    # through a queue's grant too): a fix it sends is never held as one with nothing to fix.
+    directed = False
+    # The last move was an owner's own outcome routed by the table (a review's findings, a red
+    # check, a merge conflict): that owner sent the work, not a timer, default or decision.
+    owner_routed = False
     # The findings the last stay was handed (a fix's): what a person's answer to its question
     # carries on (D3, `carry` in the decision's detail), so they are never dropped.
     handed: list[Any] = []
@@ -1024,6 +1212,41 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     origin = state
                 state = deciders[0]
                 continue
+        if (
+            not (resume is not None and resume[0] == state.name)
+            and _unfounded_fix(state, detail, directed or owner_routed)
+            and ctx.patched(FIX_DISPATCH_HOLD_PATCH)
+        ):
+            # The one place a fixer is dispatched from (R9, review-result-lost-on-repack): a fix
+            # stay never opens with nothing to fix and no person's direction, whatever route led
+            # here (a timer's default, a decision's, an on-repeat wait's, any table or level, any
+            # record shape). The item goes to the person's stop instead (the decision's person
+            # route, else the table's first person-owned state), held there with no timer and
+            # no default until a person answers (`_hold_for_person`); with neither, in place.
+            why = f"{state.name} would be sent with no finding to fix and no person's direction"
+            question = {
+                **who,
+                "state": origin.name if origin is not None else None,
+                "cause": move.get("cause"),
+                **{key: move.get(key) for key in ("outcome", "default", "action")},
+                "detail": detail,
+            }
+            routed = None
+            if deciders and deciders[0].default is not None:
+                answer_to = _person_answer(deciders[0], table)
+                routed = deciders[0].next.get(answer_to) if answer_to is not None else None
+            asked_of = routed if routed in table.states else _person_state(table)
+            detail = {"need": NEED, "question": question, "reason": why}
+            move = {**move, "cause": PERSON_STOP, "reason": why}
+            if asked_of is None:
+                person_stop = True  # no person-owned state: held in place, nothing dispatched
+            else:
+                person_hold = True
+                state = table.state(asked_of)
+                continue
+        if not state.decision and not state.queue:
+            directed = False  # a person's direction is for the work it leads to, once
+        owner_routed = False
         # The reason an owner's @ended reply gave (ENDED_REASON) is on the detail of the stay
         # it ended into, and so on its run and on a decision's question, and on no other: one
         # place every entry passes, so no stay entered any other way (a limit, a timed need's
@@ -1041,9 +1264,18 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             attempt[state.name] = attempt.get(state.name, 0) + 1
             dispatch = sequence
-            limit = _limit_for(state, tier, detail, entered)
+            if not state.decision:
+                # The one place a person-only stop's stay is opened (R9): with no limit, so no
+                # timer runs and no default (the table's, an on-repeat wait's) is ever applied;
+                # only a person's request leaves it (`_hold_for_person`).
+                held_stay = dispatch if person_hold else None
+                person_hold = False
+            limit = None
+            if not person_stop and held_stay != dispatch:
+                limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
+        held = held_stay == dispatch and not state.decision
         if not resumed and not state.decision and move.get("from_state") != state.name:
             # When the stay began: a resumed one keeps its own, and so does one its default
             # retried (the retry does not restart CI, so the ceiling counts from the first).
@@ -1132,6 +1364,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         )
         if state.terminal:
             return {**who, "state": state.name, "transitions": sequence}
+        while person_stop:
+            # A person's stop on a table with no decision (R9): the item stays where it is,
+            # with no owner sent and no limit, until a person acts on it outside the table.
+            await ctx.wait_signal(INPUT_SIGNAL, timeout=None)
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
         here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
@@ -1144,20 +1380,63 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 **{key: move.get(key) for key in ("outcome", "default", "action", "request")},
                 "detail": detail,
             }
-            try:
-                reply = await ctx.step(DECIDE_STEP, question)
-            except (StepFailed, LimitPassed):
-                reply = None
-            candidates: list[tuple[str, Any]] = [
-                ("policy", reply),
-                ("item", item_default),
-                # The loader checked that the table's own default qualifies.
-                ("table", {"answer": default.answer, "reverse": default.reverse}),
-            ]
-            source, chosen = next(c for c in candidates if _is_answer(c[1], state))
+            requested = question["cause"] == "request"
+            directed = requested
+            # Person-only first, always (R9): a question only a person answers (a result marked
+            # PERSON_ONLY_MARK, or a PERSON_ONLY outcome) is settled before any table entry,
+            # auto-direct, policy or default is read: it goes to a person whatever the table
+            # lists. No selection below may precede this branch.
+            only_person = not requested and _person_only_question(question)
+            # A question whose outcome the table answers direct itself (`auto-direct`,
+            # sy-fix-diff-hold-auto-direct), the first time on the item: one more fix round with
+            # the held review's findings, whole, as a person's direct with carry_held hands them.
+            # The decision step is not asked (it escalates a fix-diff hold, whatever a policy
+            # says): the table answers. Only a table that lists the outcome does, so an item
+            # pinned earlier replays alike; a second such question goes to a person.
+            # Only on a report read whole (R9: a cut one goes to a person) and only to the fix
+            # Job of the review that raised the hold, whatever else the table's direct names.
+            # Never where a person must answer whatever answers first: a cause the table may not
+            # answer (not-by-table) or always a person's (always-person), or a head the merge
+            # gate held.
+            auto_fix = _auto_direct_fix(table, origin)
+            auto_held = (
+                _whole_held_findings(question)
+                if not requested
+                and not only_person
+                and question["outcome"] in state.auto_direct
+                and question["outcome"] not in auto_directed
+                and question["cause"] not in rules.never_causes[state.name]
+                and question["cause"] not in rules.always_person[state.name]
+                and question["cause"] != UNAPPROVED
+                and state.next.get(DIRECT) == FIX
+                and auto_fix is not None
+                else None
+            )
+            source: str
+            chosen: Any
+            if auto_held:
+                source, chosen = (
+                    "table",
+                    {
+                        "answer": DIRECT,
+                        "reverse": "Send the item a decision request with a different answer.",
+                        "detail": _auto_direct_detail(question, auto_held),
+                    },
+                )
+            else:
+                try:
+                    reply = await ctx.step(DECIDE_STEP, question)
+                except (StepFailed, LimitPassed):
+                    reply = None
+                candidates: list[tuple[str, Any]] = [
+                    ("policy", reply),
+                    ("item", item_default),
+                    # The loader checked that the table's own default qualifies.
+                    ("table", {"answer": default.answer, "reverse": default.reverse}),
+                ]
+                source, chosen = next(c for c in candidates if _is_answer(c[1], state))
             answer: str = chosen["answer"]
             reverse: str = chosen["reverse"]
-            requested = question["cause"] == "request"
             # The question as a repetition compares it: an @ended reply's reason is for the
             # person to read, not a different question (two failures with other messages are
             # the same question asked again).
@@ -1168,9 +1447,30 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             again = again or question["cause"] in rules.never_causes[state.name]
             again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
+            escalate = escalate and not auto_held  # the table's own direct, given once (only
+            # on a cause no rule below gives a person: those are excluded from auto_held above)
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
             # A head the merge gate held (R9): a person answers, never a policy or the table.
             escalate = escalate or question["cause"] == UNAPPROVED
+            # A review result no one could read whole (R9, review-result-lost-on-repack), by
+            # whatever outcome name the pinned table takes it: a person answers, never a policy,
+            # the item's default or the table, so no fix is sent without the review's findings.
+            # A review that held its head (R9: a fix-diff hold, or a result no one read whole)
+            # that the table's own direct does not answer (its report is not proven whole, or
+            # the item had its one): a person answers, by the table's person route, never by
+            # an on-repeat answer that leads elsewhere (a build, say). Asked of the patch only
+            # for such a question, so other histories replay as they ran.
+            held_question = (
+                not requested
+                and not auto_held
+                and (
+                    question["outcome"] in HELD
+                    or _asked_detail(question).get("rule") == FIX_DIFF_RULE
+                    or _person_only_question(question)
+                )
+                and ctx.patched(PERSON_STOP_PATCH)
+            )
+            escalate = escalate or (held_question and only_person)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -1178,6 +1478,24 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 assert default.on_repeat is not None
                 source, answer = "escalation" if escalate else "repeat", default.on_repeat
                 reverse = "Close the need, or send the item a decision with a different answer."
+            routed_to = table.states.get(state.next.get(answer, ""))
+            if held_question and (routed_to is None or routed_to.owner != PERSON_OWNER):
+                # The person route; with none, the on-repeat wait, held for a person below.
+                person_answer = _person_answer(state, table) or default.on_repeat or answer
+                source, answer = "escalation", person_answer
+                reverse = "Close the need, or send the item a decision with a different answer."
+                # What a person must answer, as an escalation records it.
+                chosen = {"answer": answer, "reverse": reverse, "detail": {"need": NEED}}
+                chosen["detail"]["question"] = question
+            # A held review a person must answer (held_question: not the table's own direct, not
+            # a request) is a person-only stop wherever it leads (the person route, else the
+            # on-repeat wait): its stay has no timer and no default (`_hold_for_person`).
+            person_hold = held_question
+            # The table's own direct stands only as the final answer: one escalated (or turned
+            # into a repeat) goes to a person as today, and is not counted as the item's one.
+            auto = bool(auto_held) and source == "table" and answer == DIRECT
+            if auto:
+                auto_directed.add(str(question["outcome"]))
             if answer == default.on_repeat and (bounded or source == "repeat"):
                 detail = {"need": NEED, "question": question}  # what a person must answer
             elif isinstance(chosen.get("detail"), Mapping):
@@ -1255,6 +1573,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # escalation recorded, else the stay the decision came from. Only a table that
                 # names @asked has it, so an item on an older table replays as it ran.
                 target = asked_state(table, question)
+            elif auto and auto_fix is not None:  # the table's own direct: the review's fix
+                target = auto_fix
             elif target == FIX:  # a person's words for the work (D3): never a fix before review
                 target = fix_state(table, rules, question, reviewed)
             if target == ORIGIN and requested and interrupted is not None:
@@ -1325,7 +1645,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "deadline": None if deadline is None else deadline.isoformat(),
         }
         probing = False
-        if resumed and state.running is None:
+        if held:
+            outcome = await _hold_for_person(inputs, state, dispatch)
+        elif resumed and state.running is None:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
         elif resumed:
@@ -1377,7 +1699,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # decision, by id. Only the planning stage's wait names them, so an item on
                     # an older table replays unchanged.
                     added += [g for g in reply["gaps"] if isinstance(g, str) and g not in added]
-                if outcome is not None and outcome[0] not in state.next and outcome[0] != ENDED:
+                if outcome is not None and not _takes(ctx, state, outcome):
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is. The owner's `ENDED` (nothing more will come: a
                     # pushed head GitHub will not open a pull request for, say) ends the stay
@@ -1422,8 +1744,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # At the start window only a head's verdict (no run started for it, say)
                     # ends the stay; a run in progress or a pending head waits for the limit.
                     early = None
-                    if outcome is not None and outcome[0] not in state.next:
-                        outcome = None if outcome[0] != ENDED else outcome
+                    if outcome is not None and not _takes(ctx, state, outcome):
+                        outcome = None
                     if outcome is None:
                         left = deadline - ctx.now()
                         continue
@@ -1437,7 +1759,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     if later is not None:
                         deadline, left = later, later - ctx.now()
                         continue
-                if outcome is not None and outcome[0] not in state.next and outcome[0] != ENDED:
+                if outcome is not None and not _takes(ctx, state, outcome):
                     outcome = None
             break
         if outcome is None and probing:
@@ -1484,7 +1806,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 unprobed = 0
             deadline = ctx.now() + state.limit.duration
             outcome = await inputs.next(state, dispatch, deadline)
-        ended = None
+        ended, timed = None, False
         if outcome is not None and outcome[0] == ENDED:
             # The work ended with nothing this state can use: the stay ends now, by the table's
             # default, as at its limit when only its report was lost (route "retry"), else as an
@@ -1502,9 +1824,24 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                         "reason": ended[: rules.said],
                     }
                     history = [*history, failed][-rules.keep :]
+        if (
+            outcome is None
+            and not state.decision
+            and not state.terminal
+            and _person_only_stay(detail)
+            and ctx.patched(EXPIRY_HOLD_PATCH)
+        ):
+            # Checked at expiry, not only at entry (R9, review-result-lost-on-repack): a stop for
+            # a person-only question whose stay still has a timer (entered before the person's
+            # stop was opened timerless, PERSON_STOP_PATCH) takes no default when it passes: the
+            # item stays held, with no new timer, until a person answers (`_hold_for_person`).
+            # Asked of the patch only for such a stay, so a history that took the default
+            # before replays as it ran.
+            outcome = await _hold_for_person(inputs, state, dispatch)
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
+            timed = True  # the timer's, not an owner's
 
         origin = state
         if outcome is not None and outcome[0] == REQUESTED:
@@ -1524,6 +1861,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
+            # A person-only outcome (R9, review-result-lost-on-repack), read before any route.
+            person = _person_only(ctx, outcome)
             if state.name in rules.review and outcome[0] in VERDICTS:
                 reviewed = True
                 if recorded is None:  # the item's one full review: its findings are the record
@@ -1543,7 +1882,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 verdict_of[verdict_head], last_verdict = outcome[0], verdict_head
             elif (
                 (state.name in rules.review or state.owner == REVIEWER_OWNER)
-                and (outcome[0] in HELD or outcome[1].get("rule") == FIX_DIFF_RULE)
+                and (outcome[0] in HELD or person or outcome[1].get("rule") == FIX_DIFF_RULE)
                 and isinstance(verdict_head, str)
                 and HEAD.fullmatch(verdict_head)
             ):  # a review that held its head (a fix's diff with a security or data-loss finding
@@ -1578,7 +1917,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
                 here["left_detail"] = {**fault, "waiting": fault.get("reason")}
                 move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
-            if outcome[0] == RESULT_UNREADABLE:
+            if outcome[0] == RESULT_UNREADABLE or (
+                person and outcome[1].get("rule") != FIX_DIFF_RULE
+            ):
                 # A review whose whole result could not be read from the kept log: the review
                 # stay's run closes naming the cause, a fault of the pipeline; the table puts it
                 # to a person. Only a table that takes the outcome brings it.
@@ -1603,10 +1944,29 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     },
                 )
             stay_detail = detail
-            if state.queue and then:  # granted: on to the work the decision held
+            if person:
+                # A review result no one could read whole (R9, review-result-lost-on-repack):
+                # the person's stop comes before any route the pinned table gives the outcome
+                # (a fix straight away included) and before a held grant's work. It goes to the
+                # decision, which a person answers (policies.person_only); a table with no
+                # decision puts the item in a state the person owns (an ask, whose stay gives
+                # the lane slot back: a person withdraws or answers it there). No fixer is ever
+                # sent on without the review's findings.
+                detail = outcome[1]
+                asked_of = deciders[0].name if deciders else _person_state(table)
+                if asked_of is None:  # checkDefinition refuses such a table: held in place
+                    move = {**move, "cause": PERSON_STOP}
+                    person_stop = True
+                    continue
+                if not deciders:
+                    move = {**move, "cause": PERSON_STOP}
+                    person_hold = True  # the person's ask: no timer, no default
+                after = asked_of
+            elif state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+                owner_routed = not timed and not state.queue and outcome[0] != REQUESTED
                 after, detail, move = _rechecked(
                     table,
                     rules,

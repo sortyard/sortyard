@@ -109,6 +109,9 @@ from sortyard.kernel.item import (
     UNANSWERED_AFTER_FIX,
     UNRELATED,
     VERDICTS,
+    WHOLE,
+    WHOLE_BY_COUNT,
+    WHOLE_BY_DIGEST,
     Owner,
     Payload,
     log_of,
@@ -1844,7 +1847,7 @@ def fix_diff_bounded(
         "unanswered": [i for i, key in enumerate(keys) if key in raised],
         **({"unknown": rest} if cut else {}),
     }
-    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
+    said = {k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail}
     # A security or data-loss finding holds whether the fix introduced it or left it unanswered
     # (the lead's decision of 12-08 10:00 AM ET, refining 06:16: the lead never merges with an
     # open security finding, so the queue does not either). A re-raised earlier finding holds
@@ -1899,6 +1902,10 @@ def fix_diff_bounded(
             "noticed": noticed,
             "fix_diff": record,
             "reason": why,
+            # On a table that does not take unanswered-after-fix the hold is unrunnable, which
+            # the table may route anywhere (a fix, say): marked person-only, so the open
+            # security or data-loss findings stop for a person whatever it routes (R9).
+            **({policies.PERSON_ONLY_MARK: True} if outcome == UNRUNNABLE else {}),
         },
     }
 
@@ -2137,6 +2144,56 @@ def approved_design(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
+def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
+    """A review result no one can read whole, put to a person (R9): RESULT_UNREADABLE on a table
+    that takes it, which never answers it itself; one before it (table 9) takes
+    unanswered-after-fix, which it never answers either; only a table with neither gets
+    unrunnable. Each is marked person-only (policies.PERSON_ONLY_MARK). Never an ordinary failed
+    review, never the table's direct or a policy's."""
+    detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
+    takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
+    outcome = next(
+        (o for o in (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX) if o in (takes or ())),
+        UNRUNNABLE,
+    )
+    # Marked person-only whatever the name (policies.PERSON_ONLY_MARK): no policy, item default
+    # or table answers it, so the item never goes on (to a fix) without the review's findings.
+    detail = {"head": head, "reason": reason, policies.PERSON_ONLY_MARK: True}
+    return {"outcome": outcome, "detail": detail}
+
+
+def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Payload | None:
+    """A review Job's message that says its result does not fit even as its digest (the
+    worker's `result-unreadable`, review-result-lost-on-repack), as the person's stop
+    `_unreadable` gives, naming the kept log its whole result is printed to; None for any other
+    message, or one for another head than the stay's pin."""
+    if MODES.get(state) != REVIEW:
+        return None
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(result, Mapping) or result.get("outcome") != RESULT_UNREADABLE:
+        return None
+    head = result.get("head")
+    if not isinstance(head, str) or not _HEAD.fullmatch(head):
+        return None
+    detail = stay.get("detail")
+    pin: Mapping[str, Any] = detail if isinstance(detail, Mapping) else {}
+    if "recorded" in pin and (pin.get("head") or head) != head:
+        return None
+    full = result.get("full")
+    count = full.get("findings") if isinstance(full, Mapping) else None
+    said = str(result.get("reason") or "").replace("\x00", "").strip()[:500]
+    reason = (
+        f"the review's result ({count} findings) did not fit the termination message even as "
+        f"its digest; its whole result is in the kept log of {name}"
+        + (f" ({said})" if said else "")
+        + ". A person decides; the item never merges on part of it"
+    )
+    return _unreadable(stay, head, reason)
+
+
 def outcome_of(
     state: str,
     message: str,
@@ -2253,7 +2310,19 @@ def outcome_of(
                 else f
                 for f in findings
             ]
-        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        detail.update(finding=key, findings=findings)
+        # How many findings the report left out, only as the worker said it: a worker before
+        # the count never says, and its report may have been cut with every key kept (texts
+        # trimmed), so it is never read as 0. Only an explicit 0 proves it whole by count
+        # (WHOLE_BY_COUNT, sy-fix-diff-hold-auto-direct); the kernel reads none as cut nothing.
+        # A message the worker cut after packing (`clipped`) or that names its whole result
+        # (`full`) is never whole by count, whatever its count says: only the whole result read
+        # back by its digest proves it (`_whole`, WHOLE_BY_DIGEST).
+        if type(dropped := result.get("dropped")) is int and dropped >= 0:
+            detail["dropped"] = dropped
+            cut = result.get("clipped") is not None or "full" in result
+            if dropped == 0 and not cut:
+                detail[WHOLE] = WHOLE_BY_COUNT
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
@@ -3026,23 +3095,13 @@ class Launcher:
                 elif len(found) != count:
                     why = f"the full result has {len(found)} findings, the digest names {count}"
                 else:
-                    return got
-        takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-        # A person decides: a table that takes result-unreadable never answers it itself; one
-        # before it (table 9) takes unanswered-after-fix, which it never answers either; only a
-        # table with neither gets unrunnable.
-        outcome = next(
-            (o for o in (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX) if o in (takes or ())),
-            UNRUNNABLE,
-        )
+                    # Read back whole by its digest: proof that no finding was left out.
+                    return {**got, "detail": {**got["detail"], WHOLE: WHOLE_BY_DIGEST}}
         reason = (
             f"the review's whole result ({count} findings) could not be read from the kept "
             f"log of {name}: {why}. A person decides; the item never merges on part of it"
         )
-        return {
-            "outcome": outcome,
-            "detail": {"head": reply["detail"].get("head"), "reason": reason},
-        }
+        return _unreadable(stay, reply["detail"].get("head"), reason)
 
     def _spec_of_record(self, stay: Payload, name: str, reply: Payload) -> Payload | None:
         """A spec Job's result as the spec stage ends on it (SY-DEC-045): the spec it wrote,
@@ -3290,8 +3349,20 @@ class Launcher:
         pushed = status.exits.get(RESULT_CONTAINER)
         readable = status.phase == SUCCEEDED and pushed in (0, None)
         reply = None
+        recovered = False  # a review's findings read back whole from the kept log already
         if readable:
             reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+            if reply is None:  # a review result too big even for its digest (R9)
+                unread = unreadable_result(state, status.message, stay, name)
+                if unread is not None:
+                    # The whole report first, read back from the kept log by the digest the
+                    # message names, and answered from as any review's (the fix-diff rule
+                    # below); only one that cannot be read back is the person's stop, which
+                    # no policy answers (policies.PERSON_ONLY).
+                    reply = self._whole(stay, name, status.message, unread)
+                    if reply["outcome"] != "findings":
+                        return reply
+                    recovered = True
         if reply is None:
             size = len(status.message.encode())
             said = "" if _parses(status.message) else ", not JSON: cut short?"
@@ -3325,7 +3396,7 @@ class Launcher:
             return self._design_stop(stay, name, reply)  # SY-DEC-046
         given = reply.get("detail") or {}
         accepted = given.get("accepted_growth") if isinstance(given, Mapping) else None
-        if MODES.get(state) == REVIEW and reply["outcome"] == "findings":
+        if MODES.get(state) == REVIEW and reply["outcome"] == "findings" and not recovered:
             reply = self._whole(stay, name, status.message, reply)
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))

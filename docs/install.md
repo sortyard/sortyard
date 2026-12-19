@@ -366,7 +366,9 @@ one-pass contract (its agent is asked for the proof and the answers, and a build
 is `unproven`, a decision), or adopt the earlier table at the workspace through the definition
 registry (`POST .../definitions/state-table/versions`) to keep the verify-round flow.
 `definitions.adoptLevel` governs only which rules level an adoption may store; it does not pick
-the default. **The evidence is CI (owner intent I123).** From the release that carries it the worker runs no
+the default. Left empty it adopts levels up to 9: rules level 10 (a decision state's `auto-direct`,
+sy-fix-diff-hold-auto-direct) is adopted only when the setting names 10, once every kernel and
+worker image that may run its items reads it. **The evidence is CI (owner intent I123).** From the release that carries it the worker runs no
 proof of its own (T1's `proof` container and its `unproven` outcome are gone): a build or fix
 runs the project's tests as its own practice, writes the user-flow test that proves the item's
 outcome into the repository's CI, and pushes; the pull request's CI is the evidence. A lane

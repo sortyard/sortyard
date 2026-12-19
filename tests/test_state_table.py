@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from sortyard.kernel import states
 from sortyard.kernel.capabilities import CapabilityError, Lane
 from sortyard.kernel.capabilities import load as load_lane
 from sortyard.kernel.states import (
@@ -492,13 +493,13 @@ def test_the_shipped_and_derived_tables_load_with_history_on_building() -> None:
     current rules level with history on building, and the spec and design stage tables derived
     from it carry it too; the earlier shipped table, kept for pinned items, has none there."""
     from sortyard import definitions
-    from sortyard.kernel import states
 
     text = shipped_text()
     table = states.load(text)
     errors, record = definitions.check(definitions.STATE_TABLE, text)
     assert errors == [] and record is not None
-    assert table.version == max(definitions.READ) == 9
+    # The shipped table stays at level 9; level 10 (auto-direct) is read, adopted only by name.
+    assert table.version == definitions.UNSET_TOP == 9 and max(definitions.READ) == 10
     assert table.state("building").history
     assert {"building", "fixing", "fixing-checks"} <= {
         s.name for s in table.states.values() if s.history
@@ -508,6 +509,148 @@ def test_the_shipped_and_derived_tables_load_with_history_on_building() -> None:
         assert states.load(derived).state("building").history
     earlier = (pathlib.Path(__file__).parent / "item_states_v9_build_cold.toml").read_text()
     assert not load(earlier).state("building").history
+
+
+# sy-fix-diff-hold-auto-direct, CASE 5: the decision state's auto-direct key, a rules level 10
+# key no shipped table sets. A table without it escalates at the first hold
+# (tests/test_fix_diff_review.py); the loader, and so checkDefinition, takes it only at level 10,
+# only on a decision state and only for outcomes the table can bring to that decision.
+AUTO_DIRECT = 'auto-direct = ["unanswered-after-fix"]\n'
+_ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
+
+
+def _auto(text: str | None = None) -> str:
+    text = shipped_text() if text is None else text
+    return text.replace("\nversion = 9\n", "\nversion = 10\n").replace(
+        _ALWAYS, _ALWAYS + AUTO_DIRECT
+    )
+
+
+def _moved_auto_direct(onto: str) -> str:
+    text = _auto()
+    assert text.count(AUTO_DIRECT) == 1
+    text = text.replace(AUTO_DIRECT, "")
+    return text.replace(f"\n[states.{onto}]\n", f"\n[states.{onto}]\n{AUTO_DIRECT}", 1)
+
+
+def test_no_shipped_table_sets_auto_direct() -> None:
+    """Off by default: the shipped table, and the spec-stage and design-stage tables made from
+    it, stay at level 9 without the key; an item pinned to any of them replays unchanged."""
+    for text in (shipped_text(), states.spec_stage_text(), states.design_stage_text()):
+        assert "auto-direct" not in text.split("version = ", 1)[1]
+        table = load(text)
+        assert table.version == states.RULES_IN_TABLE
+        assert all(not s.auto_direct for s in table.states.values())
+
+
+def test_auto_direct_is_a_level_10_decision_states_key_for_outcomes_the_table_produces() -> None:
+    table = load(_auto())
+    assert table.version == states.AUTO_DIRECT_LEVEL
+    assert table.states["decision"].auto_direct == ("unanswered-after-fix",)
+    # Kept on the record an item pins, and absent from the record of a table without it.
+    assert from_record(to_record(table)).states["decision"].auto_direct == ("unanswered-after-fix",)
+    without = shipped()
+    assert without.states["decision"].auto_direct == ()
+    assert "auto_direct" not in to_record(without)["states"]["decision"]["rules"]
+    # At level 9 the key is refused: a release that cannot replay it never runs such a table.
+    with pytest.raises(StateTableError, match=r"'decision'.*auto-direct.*level 10"):
+        load(_auto().replace("\nversion = 10\n", "\nversion = 9\n"))
+    with pytest.raises(StateTableError, match=r"'reviewing'.*decision state's rules"):
+        load(_moved_auto_direct("reviewing"))
+    made_up = _auto().replace(AUTO_DIRECT, 'auto-direct = ["never-produced"]\n')
+    with pytest.raises(StateTableError, match=r"'decision'.*never-produced"):
+        load(made_up)
+
+
+def test_the_kernels_fix_mode_states_are_the_lanes() -> None:
+    from sortyard.lane.worker import FIX, MODES
+
+    assert set(states.FIX_MODE_STATES) == {n for n, m in MODES.items() if m == FIX}
+
+
+@pytest.fixture(scope="module")
+def definitions_api() -> Any:
+    from tests.api_harness import running_api
+
+    yield from running_api()
+
+
+@requires_postgres
+def test_check_definition_refuses_auto_direct_off_a_decision_or_for_an_unknown_outcome(
+    definitions_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sortyard import definitions
+
+    monkeypatch.setenv(definitions.ADOPT_LEVEL_ENV, str(states.AUTO_DIRECT_LEVEL))
+    check = "/definitions/state-table/check"
+    good = definitions_api.ws("POST", check, "operator", {"text": _auto()})
+    assert good.status == 200 and good.body == {"ok": True, "errors": []}, good.body
+    for text, named in (
+        (_moved_auto_direct("reviewing"), "'reviewing'"),
+        (_auto().replace(AUTO_DIRECT, 'auto-direct = ["never-produced"]\n'), "never"),
+        # The table's own direct to the terminal merged: never a fix Job (R9).
+        (_auto().replace('direct = "@fix"', 'direct = "merged"', 1), "@fix"),
+        # At level 9: the key is level 10's.
+        (_auto().replace("\nversion = 10\n", "\nversion = 9\n"), "level 10"),
+    ):
+        bad = definitions_api.ws("POST", check, "operator", {"text": text})
+        assert bad.status == 200 and bad.body["ok"] is False, bad.body
+        assert any(named in e and "auto-direct" in e for e in bad.body["errors"]), bad.body
+
+
+@requires_postgres
+def test_a_level_10_table_is_adopted_only_when_the_deployment_names_the_level(
+    definitions_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off by default: with the adopt setting unset a level 10 table (auto-direct) is refused,
+    naming the setting; once the deployment names level 10 (its kernels and workers replay
+    the key, no rollback below) it is adopted."""
+    from sortyard import definitions
+
+    check = "/definitions/state-table/check"
+    monkeypatch.delenv(definitions.ADOPT_LEVEL_ENV, raising=False)
+    refused = definitions_api.ws("POST", check, "operator", {"text": _auto()})
+    assert refused.status == 200 and refused.body["ok"] is False, refused.body
+    assert any(definitions.ADOPT_LEVEL_ENV in e for e in refused.body["errors"]), refused.body
+    shipped_ok = definitions_api.ws("POST", check, "operator", {"text": shipped_text()})
+    assert shipped_ok.body == {"ok": True, "errors": []}, shipped_ok.body
+    monkeypatch.setenv(definitions.ADOPT_LEVEL_ENV, str(states.AUTO_DIRECT_LEVEL))
+    adopted = definitions_api.ws("POST", check, "operator", {"text": _auto()})
+    assert adopted.body == {"ok": True, "errors": []}, adopted.body
+
+
+def test_auto_direct_resolves_only_to_a_fix_job() -> None:
+    """The table's own direct is one more fix round of the review that held (R9): a decision
+    whose direct names anything but @fix (a terminal merged, say), or a review whose findings
+    lead to no executor's work state in fix mode, is refused with the key."""
+    to_merged = _auto().replace('direct = "@fix"', 'direct = "merged"', 1)
+    assert to_merged != _auto()
+    with pytest.raises(StateTableError, match=r"'decision'.*auto-direct.*@fix"):
+        load(to_merged)
+    assert load(to_merged.replace(AUTO_DIRECT, "")).states["decision"].next["direct"] == "merged"
+    for to in ("merging", "building"):  # no fix Job: the merge adapter, or a build (not fix mode)
+        no_fix = _auto().replace('findings = "fixing", capacity', f'findings = "{to}", capacity')
+        assert no_fix != _auto()
+        with pytest.raises(StateTableError, match=r"'decision'.*'reviewing'.*no fix Job"):
+            load(no_fix)
+
+
+@requires_postgres
+def test_check_definition_refuses_review_findings_that_do_not_go_to_a_fix(
+    definitions_api: Any,
+) -> None:
+    """A review's findings lead to a state that runs in fix mode, whatever the table's level
+    and with or without auto-direct: never the build, which starts the work over."""
+    check = "/definitions/state-table/check"
+    to_build = shipped_text().replace(
+        'findings = "fixing", capacity', 'findings = "building", capacity'
+    )
+    assert to_build != shipped_text()
+    bad = definitions_api.ws("POST", check, "operator", {"text": to_build})
+    assert bad.status == 200 and bad.body["ok"] is False, bad.body
+    assert any(
+        "'reviewing'" in e and "fix mode" in e and "'building'" in e for e in bad.body["errors"]
+    ), bad.body
 
 
 # sy-escalated-slot-grace CASE 5: the key `slot = { release-after = "<duration>" }`.
