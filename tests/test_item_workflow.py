@@ -36,7 +36,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
-from sortyard.kernel.states import StateTable, load, shipped, shipped_text
+from sortyard.kernel.states import StateTable, load, shipped, shipped_text, to_record
 from sortyard.lane.jobs import BRIEF_KEY
 from sortyard.lane.worker import job_name
 from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
@@ -3277,24 +3277,163 @@ def test_case_1_through_the_workflow_the_same_head_is_reviewed_with_recorded_non
     assert "token-in-log" not in text and "Review the change on" in text
 
 
+def launched_review(
+    call: Mapping[str, Any], before: Reply | None, *, result: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any], Any]:
+    """The brief the launcher writes for the reviewing stay the interpreter dispatched (`call`,
+    as dispatched), the item's last verdict being the reply its review gave before (`before`,
+    what the store records of it: its head, and its findings left open); with `result`, also
+    the launcher's reply once that review's Job ends with it."""
+    with lane.world() as w:
+        if before is not None:
+            said = before.get("detail") or {}
+            w.verdicts["ITEM-1"] = said["head"]
+            w.findings["ITEM-1"] = list(said.get("findings") or [])
+        review = lane.call("ITEM-1", "reviewing", 1, detail=dict(call["detail"]))
+        launcher = w.launcher()
+        launcher.launch(review)
+        data = w.cluster.get("configmap", job_name(lane.TENANT, "ITEM-1", 1))["data"]
+        brief = dict(json.loads(data[BRIEF_KEY]))
+        if result is None:
+            return brief, None
+        head = call["detail"]["head"]
+        message = json.dumps({"head": head, **result}, separators=(",", ":"))
+        w.cluster.finish(job_name(lane.TENANT, "ITEM-1", 1), message)
+        return brief, launcher.observe(review)
+
+
+def run_shipped(
+    script: dict[str, list[Reply]], *, built_resets: bool = True, routes: bool = False
+) -> Fakes:
+    """`script` through the interpreter on the shipped table (it checks before its review),
+    started with BUILT_RESETS as every item is since #459, or (`built_resets=False`) as an item
+    started before it was."""
+    fakes = Fakes(script=script)
+    table = shipped()
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            if built_resets:
+                identifier = await k.start(table=table, merge_gate=routes)
+            else:
+                identifier = current_item.workflow_id("acme", "ITEM-1")
+                await k.engine.start(
+                    current_item.ITEM_WORKFLOW,
+                    identifier,
+                    {
+                        "item": "ITEM-1",
+                        "tenant": "acme",
+                        "risk_tier": "medium",
+                        "table": to_record(table),
+                        "decision_default": None,
+                        current_item.MERGE_QUEUE: True,
+                    },
+                )
+            await k.result(identifier)
+
+    asyncio.run(scenario())
+    return fakes
+
+
+GREEN_A = {"outcome": "green", "detail": {"head": BUILT_A, "checks": ["test"]}}
+GREEN_B = {"outcome": "green", "detail": {"head": FIXED_B, "checks": ["test"]}}
+FOUND_ON_A: Reply = {
+    "outcome": "findings",
+    "detail": {"head": BUILT_A, "finding": "token-in-log", "findings": [SECURITY_ON_A]},
+}
+
+
 def test_case_3_a_new_commit_after_an_approval_keeps_the_ordinary_review_of_the_diff_since() -> (
     None
 ):
-    """CASE 3: A approved (no open findings), the build continued to B: B's review is #459's
-    ordinary review of the diff since A; A rebuilt with nothing open is reviewed
-    as before."""
-    brief = rebuilt_review(FIXED_B, BUILT_A, [])
+    """CASE 3 through the interpreter on the check-first table, its real reviewing dispatch
+    handed to the launcher: A approved; the merge conflicts, the fix reports missing-dependency,
+    the wait closes and the build continues to a new commit B. B's review is #459's ordinary
+    review of the diff since A, not a fix-diff review and not a verify round."""
+    approved_a: Reply = {"outcome": "approved", "detail": {"head": BUILT_A}}
+    fakes = run_shipped(
+        {
+            "building": [
+                {"outcome": "built", "detail": {"head": BUILT_A}},
+                {"outcome": "built", "detail": {"head": FIXED_B}},
+            ],
+            "checking": [GREEN_A, GREEN_B],
+            "reviewing": [approved_a, {"outcome": "approved", "detail": {"head": FIXED_B}}],
+            "merging": [{"outcome": "conflict", "detail": {"head": BUILT_A}}],
+            "fixing": [{"outcome": "missing-dependency", "detail": {"head": BUILT_A}}],
+            "waiting": [{"outcome": "closed"}],
+        }
+    )
+    states = fakes.states()
+    assert states.count("building") == 2 and states[-1] == "merged", states
+    first, rebuilt = fakes.calls_for("reviewing")
+    assert first["detail"]["head"] == BUILT_A
+    assert rebuilt["detail"]["head"] == FIXED_B
+    assert rebuilt["detail"].get("recorded") is None, rebuilt["detail"]
+    brief, _ = launched_review(rebuilt, approved_a)
     assert brief["since"] == BUILT_A and "earlier" not in brief, brief
     assert f"git diff {BUILT_A} HEAD" in brief["text"]
-    assert "rule fix-diff-review" not in brief["text"]
-    same = rebuilt_review(BUILT_A, BUILT_A, [])
-    assert "since" not in same and "earlier" not in same, same
+    assert "rule fix-diff-review" not in brief["text"] and "A verify round" not in brief["text"]
+
+
+def test_case_3_a_fix_diff_review_of_a_new_commit_marks_the_findings_fixed_as_today() -> None:
+    """CASE 3, the fix-diff review: a security finding on A, the fix commits B; the review of B
+    the interpreter dispatches is handed A's finding (rule fix-diff-review, diff since A), and
+    its approval marks the finding answered and approves B, as before."""
+    fakes = run_shipped(
+        {
+            "building": [{"outcome": "built", "detail": {"head": BUILT_A}}],
+            "checking": [GREEN_A],
+            "reviewing": [FOUND_ON_A, {"outcome": "approved", "detail": {"head": FIXED_B}}],
+            "fixing": [{"outcome": "fixed", "detail": {"head": FIXED_B}}],
+            "checking-after-fix": [GREEN_B],
+        },
+        routes=True,  # the merge gate sends the head no review saw (B) to its review
+    )
+    first, fix_diff = fakes.calls_for("reviewing")
+    assert first["detail"]["head"] == BUILT_A
+    assert fix_diff["detail"]["head"] == FIXED_B, fix_diff["detail"]
+    approve = {
+        "outcome": "approved",
+        "evidence": ["git diff: the token is no longer logged"],
+        "acceptance": ["the item's tests pass"],
+    }
+    brief, reply = launched_review(fix_diff, FOUND_ON_A, result=approve)
+    assert brief["since"] == BUILT_A, brief
+    assert "rule fix-diff-review" in brief["text"] and "token-in-log" in brief["text"]
+    assert reply["outcome"] == "approved", reply
+    assert reply["detail"]["fix_diff"]["answered"] == [0], reply["detail"]
 
 
 def test_case_4_an_item_started_before_built_resets_replays_as_it_ran() -> None:
     """CASE 4: the workflow definition is unchanged (the fix is the lane's), so an item started
-    on the table before BUILT_RESETS replays as it ran; its rebuilt head is reviewed as before."""
-    case_3_rebuilt_after_an_approval(routes=False)
+    before BUILT_RESETS runs as it ran: its same-head rebuild after a security finding (the fix
+    reports missing-dependency, the wait closes, the build returns built(A)) is dispatched as a
+    verify round of the recorded finding, and the launcher writes a verify brief naming it.
+    Histories of the old code replay under the new code."""
+    fakes = run_shipped(
+        {
+            "building": [
+                {"outcome": "built", "detail": {"head": BUILT_A}},
+                {"outcome": "built", "detail": {"head": BUILT_A}},
+            ],
+            "checking": [GREEN_A, GREEN_A],
+            "reviewing": [FOUND_ON_A, {"outcome": "approved", "detail": {"head": BUILT_A}}],
+            "fixing": [{"outcome": "missing-dependency", "detail": {"head": BUILT_A}}],
+            "waiting": [{"outcome": "closed"}],
+        },
+        built_resets=False,
+    )
+    states = fakes.states()
+    assert states.count("building") == 2 and "planning" in states, states
+    first, again = fakes.calls_for("reviewing")
+    assert first["detail"].get("recorded") is None
+    assert again["detail"]["head"] == BUILT_A
+    recorded = again["detail"]["recorded"]  # a verify round of A's finding, as before #459
+    assert [f["key"] for f in recorded] == ["token-in-log"], again["detail"]
+    brief, _ = launched_review(again, FOUND_ON_A)
+    assert brief["recorded"] == ["token-in-log"], brief
+    assert "A verify round" in brief["text"] and "token-in-log" in brief["text"], brief["text"]
     test_a_workflow_started_on_the_old_code_replays_its_history_under_the_new_code()
 
 
