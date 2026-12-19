@@ -86,6 +86,7 @@ INFRASTRUCTURE = {
     "job_log",
     "job_log_line",
     "job_log_cursor",
+    "job_source_gap",
     "trace_job",
     "trace_sent",
     "trace_part_sent",
