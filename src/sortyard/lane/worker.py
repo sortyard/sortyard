@@ -3424,7 +3424,10 @@ class Launcher:
         recorded = self._acted is not None or self._used is not None
         if recorded and stage in set(MODES.values()) and number.isdigit():
             self._audit(tenant, item, str(stage), int(number), name, status)
-        return bool(status.final), status, dispatch
+        # A Job whose pods were let go with no proof of collection (`JobStatus.lost`) has ended,
+        # but is deleted only on proof (`_pre_gate_collected`), never on that (R4).
+        lost = bool(getattr(status, "lost", False))
+        return bool(status.final) and not lost, status, dispatch
 
     def _deleted_unstarted(
         self, tenant: str, item: str, name: str, held: Mapping[str, Any] | None
@@ -3438,6 +3441,20 @@ class Launcher:
         attempt = attempt_of(name, job_name(tenant, item, int(number)))
         unstarted = {"report": None, "pushed": None, "unstarted": True}
         self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
+
+    def _deleted_released(
+        self, tenant: str, item: str, name: str, held: Mapping[str, Any] | None
+    ) -> None:
+        """A release resumed (`release`): its Job (`held`, as read before) was deleted by this
+        sweep after an earlier one collected its results, let its pods go and was interrupted
+        before the delete. Recorded once, with nothing of its own left to collect."""
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
+        if self._acted is None or stage not in set(MODES.values()) or not number.isdigit():
+            return
+        attempt = attempt_of(name, job_name(tenant, item, int(number)))
+        released = {"report": None, "pushed": None, "released": True}
+        self._acted(tenant, item, str(stage), int(number), attempt, name, released)
 
     def _pre_gate_collected(
         self, tenant: str, item: str, number: int | None, job: str, status: JobStatus
@@ -3534,27 +3551,37 @@ class Launcher:
             except JobsError:
                 return False
             try:
-                self._jobs.delete_collected(job, status)
+                deleted = self._jobs.delete_collected(job, status)
             except Uncollected:  # a pod appeared or changed since the proof: kept
                 return False
-            self._deleted_collected(tenant, item, job, number, held)
+            if deleted is not False:  # recorded by the one sweep that deleted it
+                self._deleted_collected(tenant, item, job, number, held)
             return True
-        if not status.unstarted and self._drained is not None:
+        # A release interrupted after its pods were let go (`JobStatus.released`): its results
+        # were collected, and its log read to its end, before its release record was written
+        # and its pods let go (`KubeJobs._release`); none is left to read again. Deleted now,
+        # and that release recorded once, by the sweep whose delete it was.
+        resumed = bool(getattr(status, "released", False))
+        if not status.unstarted and not resumed and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):
                     return False
             except JobsError:
                 return False
         try:
-            held = self._jobs.get(job) if status.unstarted else None
+            held = self._jobs.get(job) if status.unstarted or resumed else None
         except JobsError:
             return False
         try:
-            self._jobs.delete_collected(job, status)
+            deleted = self._jobs.delete_collected(job, status)
         except Uncollected:  # a pod not collected as read: kept, collected again
             return False
+        if deleted is False:  # gone already, or another sweep deleted it: it records it
+            return True
         if status.unstarted:  # the one exception: recorded once it was deleted, and only then
             self._deleted_unstarted(tenant, item, job, held)
+        elif resumed:
+            self._deleted_released(tenant, item, job, held)
         return True
 
     def collect_only(self, tenant: str, item: str) -> None:
