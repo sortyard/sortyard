@@ -524,15 +524,16 @@ class Items:
         return None if row is None or not row[0] else str(row[0])
 
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
-        """The findings the item's last review sent to a fix (key, kind, text and its anchor:
-        repository, file), as the ledger recorded that transition: what a review of the fix's
-        diff checks the fix answers (rule fix-diff-review). A review that rule held counts: a
-        person's direct sends its held findings to the fix, so the review after that fix checks
-        those. Empty when no review sent findings to a fix, or when the last verdict was an
-        approval that carried none open (commits after it are no fix: their review is an
-        ordinary one). Empty too when a person's accepting answer at
-        a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
-        findings were the growth, now accepted, never findings a later fix answers."""
+        """The findings the item's last review sent to a fix (key, kind, text, its anchor:
+        repository, file, and every other field stored with it, such as a rule), as the ledger
+        recorded that transition: what a review of the fix's diff checks the fix answers (rule
+        fix-diff-review). A review that rule held counts: a person's direct sends its held
+        findings to the fix, so the review after that fix checks those. Empty when no review
+        sent findings to a fix, or when the last verdict was an approval that carried none open
+        (commits after it are no fix: their review is an ordinary one). Empty too when a
+        person's accepting answer at a scope-growth stop came after it
+        (sy-scope-waive-carries-to-merge): that hold's findings were the growth, now accepted,
+        never findings a later fix answers."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT findings FROM ("
@@ -551,13 +552,14 @@ class Items:
                 {"w": tenant, "i": item},
             ).fetchone()
         found = row[0] if row else None  # an approval's stay lists none: no fix round since
-        # The anchor (repository, file) is kept: a finding carried forward or held for a person
-        # names where it is, and so does whatever a person's direct forwards to a fixer.
+        # Every stored field is kept (the anchor, a doctrine rule): a finding carried forward or
+        # held for a person is the finding recorded, and so is whatever a person's direct
+        # forwards to a fixer. A brief gets it through the one redaction (the launcher, R7).
         return [
             {
-                k: str(f[k])
-                for k in ("key", "kind", "text", "repository", "file")
-                if f.get(k) is not None
+                k: str(v) if k in ("key", "kind", "text") else v
+                for k, v in f.items()
+                if v is not None
             }
             for f in (found if isinstance(found, list) else [])
             if isinstance(f, dict) and f.get("key")

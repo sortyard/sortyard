@@ -3368,6 +3368,7 @@ def test_case_1_through_the_lane_runtime_a_same_head_approval_leaves_the_finding
                 ]
             (raised,), (kept,) = stored
             assert kept == raised and kept["file"] == "feature.txt", stored
+            assert kept.get("rule") == "R9", stored  # every stored field, the rule included
 
     asyncio.run(scenario())
 

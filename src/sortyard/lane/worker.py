@@ -1839,6 +1839,9 @@ def fix_diff_bounded(
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return reply
     detail = dict(reply.get("detail") or {})
+    # One key, one finding (R9): what a person's direct hands a fixer is answered by key, so no
+    # two findings of the result share one. Of the same commit, a carried finding keeps its key.
+    detail = dict(_distinct_keys(detail, earlier if same_head else ()))
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
     # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
     # same; with a report cut to fit, a finding not seen may have been left out: unknown.
@@ -1924,6 +1927,49 @@ def fix_diff_bounded(
             "reason": why,
         },
     }
+
+
+#: The fields by which a reported finding is the same report as one already held.
+_REPORTED = ("kind", "text", "repository", "file")
+
+
+def _distinct_keys(detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any]]) -> Payload:
+    """`detail` with its reported findings (`findings`, then `noticed`) under distinct keys,
+    none of them a key of the `carried` findings unless it is the carried finding itself: a
+    report identical to one already held under its key (same kind and text, and the anchor it
+    gives) is dropped, and a distinct one under a key already held gets a new key of its own,
+    `<key>-new-N` (sy-rebuild-review-keeps-open-findings). The first finding under a key keeps
+    it, so one keyed answer never marks two findings fixed."""
+    held: dict[str, list[Mapping[str, Any]]] = {}
+    for f in carried:
+        held.setdefault(str(f.get("key")), []).append(f)
+
+    def same(f: Mapping[str, Any], g: Mapping[str, Any]) -> bool:
+        return all(f.get(k) is None or f.get(k) == g.get(k) for k in _REPORTED) and all(
+            f.get(k) is not None for k in ("kind", "text")
+        )
+
+    out: dict[str, Any] = dict(detail)
+    for part in ("findings", "noticed"):
+        if not isinstance(detail.get(part), list):
+            continue
+        kept: list[Any] = []
+        for f in detail[part]:
+            if not isinstance(f, Mapping):
+                kept.append(f)
+                continue
+            key = str(f.get("key"))
+            if any(same(f, g) for g in held.get(key, [])):
+                continue  # the same report again: one finding
+            if key in held:
+                n = 1
+                while f"{key}-new-{n}" in held:
+                    n += 1
+                f = {**f, "key": f"{key}-new-{n}"}
+            held.setdefault(str(f.get("key")), []).append(f)
+            kept.append(f)
+        out[part] = kept
+    return out
 
 
 #: What the review of a fix's diff is told of the scope growth the fix's push found in its diff
@@ -2027,6 +2073,29 @@ def repeat_finding(
             "history": _redact(history, mask),
             "reason": why,
         },
+    }
+
+
+#: The parts of a stay's detail that hold findings as data, which a brief serializes.
+FINDINGS_DATA = ("earlier", "findings", "recorded", "noticed", "history")
+
+
+def briefed_findings(detail: Mapping[str, Any], mask: Callable[[Any], Any] | None) -> Payload:
+    """`detail` with each finding in its findings data (`FINDINGS_DATA`) through `mask`, the
+    runtime's one redaction (R7): text and anchor (repository, file) as the item's redacted
+    findings path serves them; the key stays as it is, what an answer names. Without a mask
+    (none configured) `detail` is returned as it is."""
+    if mask is None:
+        return dict(detail)
+
+    def one(f: Any) -> Any:
+        if not isinstance(f, Mapping):
+            return mask(f)
+        return {k: v if k == "key" else mask(v) for k, v in f.items()}
+
+    return {
+        k: [one(f) for f in v] if k in FINDINGS_DATA and isinstance(v, list) else v
+        for k, v in detail.items()
     }
 
 
@@ -2915,6 +2984,9 @@ class Launcher:
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
+        # The brief boundary (R7): findings handed as data reach the brief through the one
+        # redaction, whatever read them (the stored anchors kept for carry-forward included).
+        call = {**call, "detail": briefed_findings(call.get("detail") or {}, self._mask)}
         layer = chosen[PROJECT_AGENT_KEY]
         made = brief(MODES[state], work, call, self._config, chosen["agent"], layer, False)
         # The approved team lessons (sy-brief-fidemra-lessons), read once for the launch: added

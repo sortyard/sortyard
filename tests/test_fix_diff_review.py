@@ -2146,3 +2146,69 @@ def test_case_2_a_non_blocking_finding_is_carried_forward_and_stays_listed(
     assert (fix_diff["answered"], fix_diff["unanswered"]) == ([], [0]), fix_diff
     assert reply["detail"]["findings"] == [NAMING]
     assert "verified" not in reply["detail"]
+
+
+# One key, one finding on the carry-forward path: an identical re-report is one finding, and a
+# distinct one under a carried key gets a key of its own, so one keyed answer (a person's direct
+# to a fixer) never marks two findings fixed (R9).
+def test_a_same_commit_identical_re_report_is_one_finding() -> None:
+    again = {k: v for k, v in ANCHORED.items() if k != "repository"}
+    reply = _same_head_reply(
+        [ANCHORED], {"outcome": "findings", "finding": again["key"], "findings": [again]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    every = [*reply["detail"]["findings"], *reply["detail"]["noticed"]]
+    assert every == [ANCHORED], every
+
+
+@pytest.mark.parametrize("kind", ["security", "other"])
+def test_a_distinct_report_under_a_carried_key_gets_a_key_of_its_own(kind: str) -> None:
+    new = {"key": "token-in-log", "kind": kind, "text": "a second leak", "file": "b.py"}
+    twice = {**new, "text": "a third leak", "file": "c.py"}
+    reply = _same_head_reply(
+        [ANCHORED], {"outcome": "findings", "finding": "token-in-log", "findings": [new, twice]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    every = [*reply["detail"]["findings"], *reply["detail"]["noticed"]]
+    keys = [f["key"] for f in every]
+    assert len(keys) == len(set(keys)) == 3, every
+    assert ANCHORED in every  # the carried finding keeps its key, text, anchor and kind
+    renamed = {f["text"]: f["key"] for f in every if f != ANCHORED}
+    assert renamed == {"a second leak": "token-in-log-new-1", "a third leak": "token-in-log-new-2"}
+
+
+def test_a_held_carried_finding_keeps_every_stored_field() -> None:
+    """The held copy of a carried finding is the stored one, its doctrine rule included."""
+    ruled = {**ANCHORED, "rule": "R9"}
+    reply = _same_head_reply([ruled], {"outcome": "approved"})
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert reply["detail"]["findings"] == [ruled], reply
+
+
+def test_the_fix_diff_brief_redacts_the_stored_anchor_and_text() -> None:
+    """The findings a new-commit review is handed reach its brief through the configured
+    redaction (R7): a stored anchor or text it masks never reaches the brief as stored."""
+    from sortyard.redaction import masked
+    from tests import test_lane_worker as lane
+
+    secret = "ghp_" + "A1b2C3d4" * 4
+    stored = {
+        "key": "token-in-log",
+        "kind": "security",
+        "text": f"logs {secret}",
+        "repository": "walwarden/app",
+        "file": f"conf/{secret}.env",
+        "rule": "R9",
+    }
+    with lane.world() as w:
+        w.verdicts["ITEM-1"] = "c" * 40  # the verdict was given on an earlier commit
+        w.findings["ITEM-1"] = [stored]
+        launcher = w.launcher()
+        launcher._mask = masked
+        review = lane.call("ITEM-1", "reviewing", 6, detail={"head": lane.HEAD})
+        launcher.launch(review)
+        made = lane._brief(w, "ITEM-1", 6)
+        assert "fix-diff-review" in made["text"], made["text"]
+        assert secret not in json.dumps(made), made["text"]
+        assert "token-in-log" in made["text"] and "walwarden/app" in made["text"]
+        assert w.findings["ITEM-1"] == [stored]  # kept as stored for carry-forward

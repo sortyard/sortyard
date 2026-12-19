@@ -342,7 +342,7 @@ elif action == "review-security-then-approve":
         marker.write_text("found")
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "token-in-log", "text": "The change logs a token.", "kind": "security",
-             "file": "feature.txt"}]}))
+             "file": "feature.txt", "rule": "R9"}]}))
     else:
         print(json.dumps({"verdict": "approve", "checked": ["read the change"],
                           "evidence": ["git log: one commit"], "verified": ["token-in-log"]}))
@@ -412,7 +412,7 @@ elif action == "review-reraise-security-until-lead":
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "token-in-log", "text": "The change logs a token.", "kind": "security",
-             "file": "feature.txt"}]}))
+             "file": "feature.txt", "rule": "R9"}]}))
 elif action == "review-reraise-anchored":
     # As review-reraise, its finding anchored in the item's repository and its text echoing a
     # Sortyard API token a check printed; an item whose branch ends -CLEAN is approved at once.
