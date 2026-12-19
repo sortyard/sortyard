@@ -3070,7 +3070,8 @@ class Launcher:
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
-        if self._plain(tenant, item, call.get("detail")):  # sy-plain-retry-fresh-review
+        if MODES[state] == REVIEW and self._plain(tenant, item, call.get("detail")):
+            # sy-plain-retry-fresh-review: the one review after a refusal of this same head
             plain = {k: v for k, v in (call.get("detail") or {}).items() if k in PLAIN_KEEPS}
             if "recorded" in (call.get("detail") or {}):  # its head pinned as any review's
                 plain["recorded"] = None  # (never a list: a verify round is not a plain one)
