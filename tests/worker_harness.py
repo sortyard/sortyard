@@ -213,6 +213,23 @@ elif action.startswith("commit-growth:"):
     git("add", str(path), str(code))
     git("commit", "-q", "-m", "add " + str(path))
     answer_the_brief()
+elif action.startswith("commit-growth-once:"):
+    # sy-scope-growth-cutoff-review-first: the first fix round grows the item as commit-growth:
+    # does; every later round commits a plain file of its own (no growth); then it answers.
+    path = pathlib.Path(action.split(":", 1)[1])
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("CREATE TABLE fix_attempts (id integer);\n-- retry the write on conflict\n")
+        code = pathlib.Path("fix_write.py")
+        code.write_text("for attempt in range(3):  # bounded\n    pass\n")
+        git("add", str(path), str(code))
+    else:
+        n = len(list(pathlib.Path(".").glob("plain_*.txt")))
+        plain = pathlib.Path(f"plain_{n}.txt")
+        plain.write_text("a plain repair\n")
+        git("add", str(plain))
+    git("commit", "-q", "-m", "fix round")
+    answer_the_brief()
 elif action == "commit-growth-unlisted-then-retry":
     # sy-scope-waive-carries-to-merge: the first fix round adds more migrations than the scan
     # lists (an `unlisted` entry past them, which no review accepts); every later round adds a
