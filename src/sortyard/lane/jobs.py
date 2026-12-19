@@ -610,12 +610,15 @@ class KubeJobs:
         # before the record): the Job is kept, never deleted on what was not proven collected
         # (R4). A failed count is no proof that the pod never started.
         counts = job.get("status") or {}
-        counted = any(counts.get(key) for key in ("active", "succeeded", "failed"))
+        # A pod terminating (`status.terminating`) has started too: its Job is kept, and not
+        # ended (its log open) until that pod's end is counted.
+        counted = any(counts.get(key) for key in ("active", "terminating", "succeeded", "failed"))
         uncounted = counts.get("uncountedTerminatedPods") or {}
         counted = counted or any(uncounted.get(key) for key in ("succeeded", "failed"))
         bare = not pods and quiet and held and record is None and not counted
         # Counted: none listed is left to read, and none proven collected (`lost`).
         lost = not pods and quiet and held and record is None and counted
+        lost = lost and not counts.get("terminating")
         final = released or bare or lost or (bool(pods) and all(_pod_final(pod) for pod in pods))
         # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
         # container, the first pod's that wrote something, and for push the first report.

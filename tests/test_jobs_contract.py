@@ -608,6 +608,31 @@ def test_case_2_a_job_with_no_collection_record_is_not_deleted_by_the_recovery(
             assert _deletions(connect, name) == []
 
 
+@requires_postgres
+def test_case_2_a_suspended_job_whose_started_pod_is_terminating_is_not_deleted() -> None:
+    """CASE 2 (R4): a suspended Job whose started pod moved from active to terminating between
+    the Job read and the pod list: the Job counts it terminating, none is listed, and there is
+    no collection record. It is not read as one that never started: every sweep keeps it and
+    records no deletion."""
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay)
+            w.cluster.write(name, "agent", "working\n")
+            w.cluster.finish(name, result("built"), condition=False)
+            held = w.cluster.objects[("job", name)]
+            held["spec"]["suspend"] = True
+            held["status"] = {"active": 0, "terminating": 1}
+            pod = w.cluster._pod_of(name)
+            w.cluster.objects.pop(("pod", pod["metadata"]["name"]))  # listed no more
+            assert _sweep(launcher) == [name]
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name]
+            assert _deletions(connect, name) == []
+
+
 def _race(raced: list[Any], second: Any) -> None:
     """Another kernel's sweep, run in full in between."""
     raced.append(_sweep(second))
