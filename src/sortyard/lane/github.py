@@ -623,6 +623,11 @@ class HttpGitHub:
             raise ValueError("base_url must be an http(s) URL")
         self._app_id, self._key, self._clock = app_id, key, clock
         self._base, self._timeout = base_url.rstrip("/"), timeout
+        # GitHub's GraphQL endpoint: `/graphql` under api.github.com's root, `/api/graphql` on
+        # a GitHub Enterprise Server, whose REST root is `/api/v3`.
+        self._graphql_base = self._base
+        if self._base.endswith("/api/v3"):
+            self._graphql_base = self._base[: -len("/v3")]
         self._sleep, self._retries = sleep, retries
         self._opener = urllib.request.build_opener(_NoRedirect)
         self._installations: dict[str, int] = {}
@@ -694,7 +699,8 @@ class HttpGitHub:
     ) -> Any:
         """One try; an error that may pass is raised as `Retryable` around its `GitHubError`."""
         path = urllib.parse.quote(path, safe="/")
-        url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        base = self._graphql_base if path == GRAPHQL else self._base
+        url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
         # What an error and the retry log name: the path, with any credential in it taken out.
         known = (bearer, *self._minted.copy())
         path = _redacted(path, known)
@@ -880,7 +886,10 @@ class HttpGitHub:
             first = errors[0] if isinstance(errors, list) and errors else {}
             said = str(first.get("message") if isinstance(first, Mapping) else first)
             known = (token.value, *self._minted.copy())
-            raise GitHubError(422, "POST", GRAPHQL, _redacted(said[:REDACTED_TEXT], known)[:300])
+            # A reply's text, redacted as a REST error's is (`reply`): it may echo a credential
+            # this client never held, opaque and of no known shape.
+            shown = _redacted(said[:REDACTED_TEXT], known, reply=True)
+            raise GitHubError(422, "POST", GRAPHQL, shown[:300])
         if not isinstance(reply, Mapping) or not isinstance(reply.get("data"), Mapping):
             raise GitHubError(0, "POST", GRAPHQL, "the reply does not have the shape")
         return reply["data"]
@@ -1272,6 +1281,13 @@ class Observation:
         if self.outcome is None:
             return None
         return {"outcome": self.outcome, "detail": dict(self.detail)}
+
+
+def _enqueued_here(stay: Mapping[str, Any], seen: Mapping[str, Any]) -> bool:
+    """Whether a merging stay's look found the head it enqueued in this stay still its to wait
+    on (the look holds QUEUED: in the queue, or out of it with no reason yet; sy-merge-queue-v3)."""
+    held = seen.get(QUEUED)
+    return isinstance(held, Mapping) and bool(held.get("head"))
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -2020,14 +2036,37 @@ class MergeAdapter(_Adapter):
     def observe(self, call: Payload) -> Observation:
         """A look, as every owner's; asked at the merging limit (`LIMIT_STATUS`, a table whose
         merging takes `no-progress`), a pull request GitHub's merge queue holds is `running`:
-        the stay goes on, a limit at a time, until GitHub merges or ejects it."""
-        if call.get("cause") == LIMIT_STATUS:
-            kept = self._saved(call) if self._saved is not None else None
-            if isinstance(kept, Mapping):
-                call = {**call, "detail": {**(call.get("detail") or {}), **kept}}
+        the stay goes on, a limit at a time, until GitHub merges or ejects it.
+
+        Every call reads the queue state the store saved for its stay (sy-merge-queue-v3): a
+        call delivered again after its first reply was lost, or the limit's probe, sees the head
+        it enqueued, and never enqueues it again after an operator removed it. The workflow's own
+        call of a marked stay whose head is enqueued (delivered again too) is answered
+        QUEUED_OUTCOME, so the workflow asks the queue at its limit instead of retrying the
+        merge; an observer's look (the stored stay, with `entered_at`) waits, as before."""
+        kept = self._saved(call) if self._saved is not None else None
+        if isinstance(kept, Mapping):
+            stay = call.get("detail") or {}
+            if call.get("cause") == LIMIT_STATUS:
+                call = {**call, "detail": {**stay, **kept}}
+            else:
+                queue_state = {k: kept[k] for k in (QUEUED, QUEUE_SEEN) if k in kept}
+                call = {**call, "detail": {**stay, **queue_state}}
         seen = super().observe(call)
         if call.get("cause") == LIMIT_STATUS and seen.outcome is None and QUEUED in seen.detail:
             return Observation(RUNNING, seen.detail)
+        stay = call.get("detail") or {}
+        # The workflow's own call (an observer's look is an open stay as the store reads it,
+        # with its `entered_at`), not its limit's probe.
+        owner = "entered_at" not in call and call.get("cause") != LIMIT_STATUS
+        if (
+            owner
+            and seen.outcome is None
+            and isinstance(stay, Mapping)
+            and stay.get(MERGE_QUEUE) is True
+            and _enqueued_here(stay, seen.detail)
+        ):
+            return Observation(QUEUED_OUTCOME, dict(seen.detail))
         return seen
 
     def _enqueue(
@@ -2053,6 +2092,7 @@ class MergeAdapter(_Adapter):
             return _waiting(
                 "not in the merge queue at the limit; not enqueued by the probe", **seen
             )
+        token: Token | None
         try:
             token = self._port.token(
                 repository, permissions_for(QUEUE_WRITES, target.workflow_files)
@@ -2060,8 +2100,12 @@ class MergeAdapter(_Adapter):
         except GitHubError as error:
             if error.status not in (403, 422):
                 raise
-            # The App's installation lacks the grant (sy-merge-queue-v3): nothing is enqueued,
-            # and only a person (granting it) can clear that.
+            token = None
+        # GitHub mints a token with the permissions the installation has, which may be fewer
+        # than asked: only a token it says may write the queue enqueues (sy-merge-queue-v3).
+        if token is None or token.permissions.get("merge_queues") != "write":
+            # The App's installation lacks the grant: nothing is enqueued, and only a person
+            # (granting it) can clear that.
             why = (
                 f"the GitHub App is not granted {MISSING_GRANT} on {repository}, which its"
                 " merge queue needs: not enqueued"
@@ -2072,7 +2116,12 @@ class MergeAdapter(_Adapter):
                 return Observation(
                     NO_PROGRESS, {**seen, "finding": why, "reason": why, "missing": MISSING_GRANT}
                 )
-            return _waiting(f"{why}; a person decides at the limit", **seen)
+            # A table whose merging takes no `no-progress` (pinned before the queue): the stay
+            # ends by its failure route, its reason (the missing grant) on the decision's
+            # question, rather than waiting out a limit whose question would not name it.
+            return Observation(
+                ENDED, {**seen, "reason": why, "route": "failure", "missing": MISSING_GRANT}
+            )
         try:
             entry: Queue = put(token, repository, queue.id, pull.head)
         except GitHubError as error:
@@ -2080,14 +2129,10 @@ class MergeAdapter(_Adapter):
                 raise
             # GitHub would not (the head moved, or it is not mergeable yet): looked at again.
             return _waiting(f"the merge queue did not take the head: {error.said}", **seen)
+        # A workflow that runs the queue's steps is told this stay's head is enqueued (`observe`
+        # answers its owner call QUEUED_OUTCOME): its merging limit then asks whether the queue
+        # still holds it (sy-merge-queue-v3).
         held = self._held(call, pull, entry, queue)
-        stay = call.get("detail") or {}
-        if isinstance(stay, Mapping) and stay.get(MERGE_QUEUE) is True:
-            # A workflow that runs the queue's steps is told this stay's head is enqueued: its
-            # merging limit then asks whether the queue still holds it (sy-merge-queue-v3).
-            return Observation(
-                QUEUED_OUTCOME, {"waiting": "enqueued in the merge queue", **seen, **held}
-            )
         return _waiting("enqueued in the merge queue", **seen, **held)
 
     def _held(
@@ -2141,7 +2186,11 @@ class MergeAdapter(_Adapter):
                     " merging limit; not enqueued again"
                 )
                 return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
-            return _waiting("out of the merge queue, unmerged: GitHub has not said why yet", **seen)
+            return _waiting(
+                "out of the merge queue, unmerged: GitHub has not said why yet",
+                **seen,
+                **{QUEUED: stay[QUEUED]},
+            )
         removed_at, said = fresh[-1]
         if not ejection(said):
             why = (
@@ -2154,10 +2203,13 @@ class MergeAdapter(_Adapter):
         ejections = len(queue.ejections())
         detail: dict[str, Any] = {**seen, "ejections": max(1, ejections), "said": said}
         finding = f"{QUEUE_EJECTED}{pull.head}"
-        enqueued = stay.get(QUEUED)
-        group = enqueued.get("said") if isinstance(enqueued, Mapping) else None
+        # The merge group the removal names comes first: GitHub rebuilds a group when one ahead
+        # of it leaves the queue, so the group the stay saved may not be the one that failed.
+        # The saved one only when the removal names none, or names the head itself.
+        group: Any = removed_at if removed_at != pull.head else None
         if not (isinstance(group, str) and HEAD.fullmatch(group)):
-            group = removed_at if removed_at != pull.head else None
+            enqueued = stay.get(QUEUED)
+            group = enqueued.get("said") if isinstance(enqueued, Mapping) else None
         if isinstance(group, str) and HEAD.fullmatch(group):
             detail["group"] = group
             names = target.checks
@@ -2275,6 +2327,19 @@ class MergeAdapter(_Adapter):
                 return Observation("moved", seen)
             return self._stuck("no review approved the head to merge", **seen)
         queue = self._queue(token, repository, pull)
+        probe = call.get("cause") == LIMIT_STATUS and (
+            stay.get(MERGE_QUEUE) is True or QUEUED in stay
+        )
+        if probe and queue is None:
+            # The merging limit's probe of a queue's stay only reads (sy-merge-queue-v3): a base
+            # that no longer requires a queue is never merged into, nor its branch updated, here.
+            why = (
+                f"head {pull.head} is not merged, and its base no longer requires the merge"
+                " queue it was enqueued in; the merging limit merges nothing"
+            )
+            if isinstance(takes, list) and NO_PROGRESS in takes:
+                return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
+            return _waiting(why, **seen)
         if queue is not None:
             looked = self._queued(call, target, token, pull, queue, stay, seen)
             if looked is not None:

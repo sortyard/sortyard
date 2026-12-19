@@ -27,7 +27,15 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
-from sortyard.kernel.item import MERGE_QUEUE, NO_PROGRESS, QUEUED_OUTCOME, rules_of
+from sortyard.kernel.item import (
+    ENDED,
+    LIMIT_STATUS,
+    MERGE_QUEUE,
+    NO_PROGRESS,
+    QUEUED_OUTCOME,
+    RUNNING,
+    rules_of,
+)
 from sortyard.kernel.states import load, shipped_text
 from sortyard.lane.github import (
     QUEUED,
@@ -41,6 +49,7 @@ from sortyard.lane.github import (
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.red_main import READ, ActionsGitHub
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
+from tests.pg import requires_postgres
 
 REPO = "walwarden/app"
 ALL = {"contents": "write", "pull_requests": "write", "checks": "read"}
@@ -631,6 +640,7 @@ def test_a_queue_ejection_sends_the_item_to_its_checks_naming_the_failing_check(
     fake.verify()
 
 
+@requires_postgres
 def test_without_a_queue_the_merge_step_is_unchanged() -> None:
     """CASE 3. Without a queue the merge adapter merges directly, as before."""
     with github() as (fake, port):
@@ -658,16 +668,26 @@ def _queue_flow(
     play: Callable[[Any, FakeGitHub, FakePull, Callable[[], Any], Callable[[], Any]], Any],
     *,
     grant: bool = True,
+    probe: Callable[[Callable[[Mapping[str, Any]], Any], Mapping[str, Any]], Any] | None = None,
 ) -> Any:
     """Run `play(kernel, fake, pull, observe, settled)` with an item waiting in its first
-    merging stay on an approved, green head of a pull request whose base requires a queue."""
+    merging stay on an approved, green head of a pull request whose base requires a queue.
+
+    Wired as the runtime wires it: the item's record is the kernel's Ledger on a real,
+    migrated Postgres; the merge adapter counts in, and reads back, the open stay's saved
+    detail through the store (`Items.count_in_stay`, `Items.stay_detail`); and `observe` is
+    the production observer's look at the open stay `Items.open_stays` reads. `probe`, given,
+    stands in for the merging limit's ask (its call, the adapter): a probe that fails, say.
+    Returns (play's result, the fakes, the item's runs as Postgres keeps them)."""
     import asyncio
 
     from sortyard.engine import Registry
     from sortyard.engine.testing import time_skipping_engine
-    from sortyard.kernel.item import register, send_outcome, start_item
+    from sortyard.kernel.item import LIMIT_STATUS, register, start_item
+    from sortyard.kernel.observer import Observer
     from sortyard.kernel.states import shipped
-    from tests.test_item_workflow import Fakes, Kernel
+    from sortyard.kernel.store import Items
+    from tests.test_item_workflow import Booked, Kernel, booked
 
     with github() as (fake, port):
         pull = _approved_green(fake, port, queue=True)
@@ -676,94 +696,82 @@ def _queue_flow(
         head = pull.head
         green = {"outcome": "green", "detail": {"head": head, "pull": pull.number}}
         approved = {"outcome": "approved", "detail": {"head": head}}
-        fakes = Fakes(
+        fakes = Booked(
             script={
                 "checking": [green],
                 "checking-after-fix": [green, green, green],
                 "reviewing": [approved, approved],
             }
         )
-        saved: dict[int, dict[str, Any]] = {}
+        with booked(fakes) as runs:
+            items = Items(fakes.books._connect)
+            adapter = MergeAdapter(
+                port,
+                _target,
+                count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+                saved=lambda stay: items.stay_detail(stay),
+            )
+            replies: list[Any] = []
 
-        def count(stay: Any, key: str, sha: str, said: str | None) -> int:
-            kept = saved.setdefault(int(stay["dispatch"]), {})
-            before = kept.get(key) or {}
-            n = 0 if said is None else int(before.get("count") or 0) + 1
-            kept[key] = {"head": sha, "count": n, "said": said}
-            return n
+            def merge_owner(call: Mapping[str, Any]) -> Any:
+                """The merge adapter as the item workflow's owner step runs it."""
+                fakes.calls.append(call)
+                if probe is not None and call.get("cause") == LIMIT_STATUS:
+                    return probe(adapter, call)
+                return adapter(call)
 
-        adapter = MergeAdapter(
-            port,
-            _target,
-            count=count,
-            saved=lambda stay: saved.get(int(stay["dispatch"])),
-        )
+            def look(stay: Mapping[str, Any]) -> Any:
+                reply = adapter(stay)
+                replies.append(reply)
+                return reply
 
-        def merge_owner(call: Mapping[str, Any]) -> Any:
-            """The merge adapter as the item workflow's owner step runs it: on the workflow's
-            own call, which carries none of the stay's saved detail (the runtime's)."""
-            fakes.calls.append(call)
-            return adapter(call)
+            table = shipped()
+            owners = {s.owner: fakes.owner for s in table.states.values() if s.owner is not None}
+            owners["merge-adapter"] = merge_owner
+            registry = Registry()
+            register(registry, owners=owners, decide=fakes.decide, record=fakes.record, table=table)
 
-        def look(call: Mapping[str, Any]) -> Any:
-            """The observer's look: the open stay as the store reads it back, its saved
-            detail included."""
-            stay = {
-                **call,
-                "detail": {**(call.get("detail") or {}), **saved.get(call["dispatch"], {})},
-            }
-            return adapter(stay)
+            async def scenario() -> Any:
+                async with time_skipping_engine() as skipping:
+                    worker = asyncio.create_task(skipping.engine.run_worker(registry))
+                    try:
+                        k = Kernel(skipping.engine, skipping.clock, fakes)
+                        observer = Observer(k.engine, items.open_stays, {"merge-adapter": look})
+                        identifier = await start_item(
+                            k.engine, ITEM, tenant="acme", table=table, merge_gate=True
+                        )
+                        if grant:  # without it the item leaves merging at once, for a person
+                            await k.idle_in(identifier, "merging")
 
-        table = shipped()
-        owners = {s.owner: fakes.owner for s in table.states.values() if s.owner is not None}
-        owners["merge-adapter"] = merge_owner
-        registry = Registry()
-        register(registry, owners=owners, decide=fakes.decide, record=fakes.record, table=table)
+                        async def observe() -> Any:
+                            """The production observer's look at the open merging stay, read
+                            from the store; the adapter's reply (its outcome sent on)."""
+                            (stay,) = [s for s in items.open_stays() if s["item"] == ITEM]
+                            assert stay["state"] == "merging", stay
+                            replies.clear()
+                            await observer.look(stay)
+                            return replies[-1] if replies else None
 
-        async def scenario() -> Any:
-            async with time_skipping_engine() as skipping:
-                worker = asyncio.create_task(skipping.engine.run_worker(registry))
-                try:
-                    k = Kernel(skipping.engine, skipping.clock, fakes)
-                    identifier = await start_item(
-                        k.engine, ITEM, tenant="walwarden", table=table, merge_gate=True
-                    )
-                    if grant:  # without it the item leaves merging at once, for a person
-                        await k.idle_in(identifier, "merging")
+                        async def settled() -> None:
+                            """Until the item waits in a merging stay its owner has answered."""
+                            await k.idle_in(identifier, "merging")
 
-                    async def observe() -> Any:
-                        """The runtime's look at the open merging stay; its outcome sent."""
-                        call = fakes.calls_for("merging")[-1]
-                        reply = look({**call, "cause": "look", "action": None})
-                        if reply is not None:
-                            await send_outcome(
-                                k.engine,
-                                identifier,
-                                state="merging",
-                                outcome=reply["outcome"],
-                                detail=reply["detail"],
-                                dispatch=call["dispatch"],
-                            )
-                        return reply
+                        return await play(k, fake, pull, observe, settled), identifier
+                    finally:
+                        worker.cancel()
+                        await asyncio.gather(worker, return_exceptions=True)
 
-                    async def settled() -> None:
-                        """Until the item waits in a merging stay its owner has answered."""
-                        await k.idle_in(identifier, "merging")
-
-                    return await play(k, fake, pull, observe, settled), identifier
-                finally:
-                    worker.cancel()
-                    await asyncio.gather(worker, return_exceptions=True)
-
-        result = asyncio.run(asyncio.wait_for(scenario(), 120))
+            result = asyncio.run(asyncio.wait_for(scenario(), 120))
+            kept = runs()
     fake.verify()
-    return result, fakes
+    return result, fakes, kept
 
 
 def _item_states(fakes: Any) -> list[str]:
     return [e["state"] for e in fakes.events if e["item"] == ITEM]
 
 
+@requires_postgres
 def test_an_approved_green_item_is_enqueued_stays_merging_and_is_merged_when_github_merges_it() -> (
     None
 ):
@@ -791,7 +799,7 @@ def test_an_approved_green_item_is_enqueued_stays_merging_and_is_merged_when_git
             await asyncio_sleep()
         return sha
 
-    _, fakes = _queue_flow(play)
+    _, fakes, _ = _queue_flow(play)
     states = _item_states(fakes)
     assert states[-1] == "merged", states
     assert "decision" not in states
@@ -802,6 +810,7 @@ def test_an_approved_green_item_is_enqueued_stays_merging_and_is_merged_when_git
     assert len({c["dispatch"] for c in fakes.calls_for("merging")}) == 1
 
 
+@requires_postgres
 def test_an_ejected_item_returns_to_checks_naming_the_check_and_a_second_ejection_waits_for_a_person() -> (  # noqa: E501
     None
 ):
@@ -834,7 +843,13 @@ def test_an_ejected_item_returns_to_checks_naming_the_check_and_a_second_ejectio
             await asyncio_sleep()
         return first
 
-    _, fakes = _queue_flow(play)
+    _, fakes, runs = _queue_flow(play)
+    # The item's record, as Postgres keeps it: the check stay the ejection sent it back to names
+    # the merge group's failed check, for a person (and the fix) to see.
+    (back,) = [r for r in runs if r["from_state"] == "merging" and r["cause"] == "outcome"]
+    assert back["state"] == "checking-after-fix", runs
+    assert back["detail"]["failed"] == ["test"], back
+    assert "checks failed: test" in back["detail"]["finding"], back
     states = _item_states(fakes)
     first_merging = states.index("merging")
     assert states[first_merging + 1] == "checking-after-fix", states
@@ -902,6 +917,7 @@ def _mutations(fake: FakeGitHub) -> int:
     return sum(1 for kind, *_ in fake.graphql if kind == "mutation")
 
 
+@requires_postgres
 def test_an_operator_removes_a_queued_pull_and_the_limit_probe_reports_no_progress() -> None:
     """CASE 4: an operator removes the queued pull request from the queue. At the merging
     limit the probe (the workflow's own call) reads the queue state the observer saved on the
@@ -919,7 +935,7 @@ def test_an_operator_removes_a_queued_pull_and_the_limit_probe_reports_no_progre
         assert pull.queued is None and _mutations(fake) == 1  # never enqueued again
         return None
 
-    _, fakes = _queue_flow(play)
+    _, fakes, _ = _queue_flow(play)
     states = _item_states(fakes)
     assert states[states.index("merging") :] == ["merging", "decision", "escalated"], states
     assert fakes.questions and fakes.questions[-1].get("cause") == NO_PROGRESS
@@ -927,6 +943,7 @@ def test_an_operator_removes_a_queued_pull_and_the_limit_probe_reports_no_progre
     assert len(asked) == 1 and asked[0]["detail"].get(MERGE_QUEUE) is True
 
 
+@requires_postgres
 def test_an_operator_dequeue_github_recorded_is_no_progress_at_the_limit_too() -> None:
     """CASE 4, with GitHub's removal event recorded (a person's dequeue): no-progress, not
     enqueued again."""
@@ -941,10 +958,11 @@ def test_an_operator_dequeue_github_recorded_is_no_progress_at_the_limit_too() -
         assert pull.queued is None and _mutations(fake) == 1
         return None
 
-    _, fakes = _queue_flow(play)
+    _, fakes, _ = _queue_flow(play)
     assert fakes.questions and fakes.questions[-1].get("cause") == NO_PROGRESS
 
 
+@requires_postgres
 def test_without_the_merge_queues_grant_merging_stops_for_a_person_and_nothing_is_enqueued() -> (
     None
 ):
@@ -959,7 +977,7 @@ def test_without_the_merge_queues_grant_merging_stops_for_a_person_and_nothing_i
         assert _mutations(fake) == 0 and fake.seen("pulls/merge") == []
         return None
 
-    _, fakes = _queue_flow(play, grant=False)
+    _, fakes, _ = _queue_flow(play, grant=False)
     states = _item_states(fakes)
     assert states[states.index("merging") :] == ["merging", "decision", "escalated"], states
     question = fakes.questions[-1]
@@ -976,7 +994,201 @@ def test_without_the_grant_the_merge_step_refuses_to_enqueue() -> None:
         takes = sorted(load(shipped_text()).state("merging").next)
         seen = _look(adapter, _merging(pull.head, outcomes=takes))
         assert seen.outcome == NO_PROGRESS and "merge_queues: write" in seen.detail["finding"]
+        # A table pinned before the queue (its merging takes no no-progress): the stay ends by
+        # its failure route, the missing grant its reason, which the decision's question names.
         pinned = _look(adapter, _merging(pull.head))
-        assert pinned.outcome is None and "merge_queues: write" in pinned.detail["waiting"]
+        assert pinned.outcome == ENDED and pinned.detail["route"] == "failure"
+        assert "merge_queues: write" in pinned.detail["reason"]
         assert pull.queued is None and _mutations(fake) == 0
         assert fake.seen("pulls/merge") == []
+
+
+class _Minted:
+    """A port whose installation tokens come back with what GitHub granted, which may be fewer
+    permissions than asked: here never merge_queues (a mint GitHub does not refuse)."""
+
+    def __init__(self, port: Any) -> None:
+        self._port = port
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
+    def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
+        token: Token = self._port.token(repository, permissions)
+        granted = {k: v for k, v in token.permissions.items() if k != "merge_queues"}
+        return Token(token.value, token.expires_at, granted)
+
+
+def test_a_token_minted_without_merge_queues_write_enqueues_nothing() -> None:
+    """CASE 6, the mint GitHub answers with fewer permissions than asked: the merge step reads
+    the token's permissions and refuses to enqueue without merge_queues: write."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        adapter = MergeAdapter(_Minted(port), _target)
+        takes = sorted(load(shipped_text()).state("merging").next)
+        seen = _look(adapter, _merging(pull.head, outcomes=takes, **{MERGE_QUEUE: True}))
+        assert seen.outcome == NO_PROGRESS and seen.detail["missing"] == "merge_queues: write"
+        pinned = _look(adapter, _merging(pull.head))
+        assert pinned.outcome == ENDED and "merge_queues: write" in pinned.detail["reason"]
+        assert pull.queued is None and _mutations(fake) == 0 and fake.seen("pulls/merge") == []
+    fake.verify()
+
+
+def _saving(port: Any) -> tuple[MergeAdapter, dict[str, Any]]:
+    """A merge adapter whose stay detail is saved as the store saves it (`count`, `saved`)."""
+    saved: dict[str, Any] = {}
+
+    def count(stay: Any, key: str, sha: str, said: str | None) -> int:
+        before = saved.get(key) or {}
+        n = 0 if said is None else int(before.get("count") or 0) + 1
+        saved[key] = {"head": sha, "count": n, "said": said}
+        return n
+
+    return MergeAdapter(port, _target, count=count, saved=lambda stay: dict(saved)), saved
+
+
+def test_a_redelivered_owner_call_reads_the_saved_queue_state_and_never_enqueues_again() -> None:
+    """The owner's call delivered again (its first reply lost): with the head in the queue it
+    answers queued, so the workflow arms its limit's probe; after an operator removed it, it
+    enqueues nothing, from the queue state the store saved, not the call's."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        adapter, _ = _saving(port)
+        takes = sorted(load(shipped_text()).state("merging").next)
+
+        def call() -> dict[str, Any]:  # the workflow's call, as dispatched: no saved state
+            return _merging(pull.head, outcomes=takes, **{MERGE_QUEUE: True})
+
+        assert adapter.observe(call()).outcome == QUEUED_OUTCOME and _mutations(fake) == 1
+        again = adapter.observe(call())  # delivered again: GitHub already holds the head
+        assert again.outcome == QUEUED_OUTCOME and _mutations(fake) == 1
+        pull.queued = None  # an operator dequeues; GitHub has recorded no removal yet
+        later = adapter.observe(call())
+        assert later.outcome == QUEUED_OUTCOME and _mutations(fake) == 1
+        assert pull.queued is None
+    fake.verify()
+
+
+def test_the_limit_probe_never_merges_or_updates_when_the_queue_is_no_longer_required() -> None:
+    """The queue is turned off after the head was enqueued and removed: the merging limit's
+    probe reads the saved queue state and merges nothing directly (no REST merge, no branch
+    update), on a table that takes no-progress and on a pinned one."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        repo = fake.repos[REPO]
+        adapter, _ = _saving(port)
+        takes = sorted(load(shipped_text()).state("merging").next)
+        enqueued = adapter.observe(_merging(pull.head, outcomes=takes, **{MERGE_QUEUE: True}))
+        assert enqueued.outcome == QUEUED_OUTCOME
+        pull.queued = None  # dequeued by an operator
+        repo.queue.discard("main")  # and the queue turned off
+        for outcomes in (takes, None):
+            probe = _merging(pull.head, **{MERGE_QUEUE: True})
+            if outcomes is not None:
+                probe["detail"]["outcomes"] = outcomes
+            probe["cause"] = LIMIT_STATUS
+            seen = adapter.observe(probe)
+            assert seen.outcome in (NO_PROGRESS, None) and seen.outcome != RUNNING
+            assert (seen.outcome == NO_PROGRESS) == (outcomes is not None)
+        assert not pull.merged and fake.seen("pulls/merge") == []
+        assert fake.seen("pulls/update-branch") == [] and _mutations(fake) == 1
+    fake.verify()
+
+
+def test_an_ejection_reads_the_group_the_removal_names_not_a_stale_saved_one() -> None:
+    """GitHub rebuilt the merge group after one ahead of it left the queue; the rebuilt group
+    failed before the stay looked again. The ejection names the check that failed on the group
+    GitHub's removal names, not on the group the stay saved."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        repo = fake.repos[REPO]
+        adapter, saved = _saving(port)
+        takes = sorted(load(shipped_text()).state("merging").next)
+        stay = _merging(pull.head, outcomes=takes, **{MERGE_QUEUE: True})
+        assert adapter.observe(stay).outcome == QUEUED_OUTCOME
+        old = pull.queued
+        assert old is not None and saved[QUEUED]["said"] == old
+        fake.check(repo, old, "test", "success")
+        rebuilt = fake.commit(repo, [repo.refs["refs/heads/main"], pull.head], by_github=True)
+        pull.queued = rebuilt
+        fake.check(repo, rebuilt, "test", "failure", output={"title": "T", "summary": "S"})
+        fake.eject(repo, pull, "FAILED_CHECKS")
+        seen = adapter.observe(stay)
+        assert seen.outcome == "moved", seen
+        assert seen.detail["group"] == rebuilt and seen.detail["failed"] == ["test"]
+    fake.verify()
+
+
+def test_a_graphql_error_shows_no_credential_and_enterprise_graphql_is_at_api_graphql() -> None:
+    """A GraphQL error (answered 200) echoing a credential no pattern knows is shown with it
+    taken out, as a REST error's is; and a GitHub Enterprise Server's REST root /api/v3 asks
+    GraphQL at /api/graphql."""
+    secret = "Zq8vN2pLx7Rk4Tw9Ym3Hs6Jd1Fc5Gb0Ae_Ux"
+    paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            paths.append(self.path)
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            found = self.path == "/api/graphql"
+            body = json.dumps(
+                {"errors": [{"message": f"Bad credentials for token {secret} here"}]}
+                if found
+                else {"message": "Not Found"}
+            ).encode()
+            self.send_response(200 if found else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}/api/v3"
+        client = HttpGitHub(APP_ID, PEM, base_url=base)
+        with pytest.raises(GitHubError) as caught:
+            client.merge_queue(Token("ghs_" + "a" * 36, "", {}), REPO, 1)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert paths == ["/api/graphql"]
+    assert caught.value.status == 422
+    assert secret not in str(caught.value) and secret not in caught.value.said
+    assert "[credential]" in caught.value.said
+
+
+@requires_postgres
+def test_a_queue_probe_that_fails_never_falls_back_to_the_merge_retry() -> None:
+    """The merging limit's probe of a queued stay fails (GitHub, or the store, unreadable):
+    the stay stays on its read-only path, a limit at a time, never the limit's merge retry
+    (a new dispatch that would enqueue the head again); unread three limits in a row, it is
+    no-progress, a person's."""
+    from datetime import timedelta
+
+    def failing(adapter: Any, call: Mapping[str, Any]) -> Any:
+        raise RuntimeError("the queue's state could not be read")
+
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any, settled: Any) -> Any:
+        assert pull.queued is not None and _mutations(fake) == 1
+        pull.queued = None  # an operator dequeues it
+        for _ in range(4):
+            await k.clock.advance(timedelta(minutes=31))
+            await asyncio_sleep()
+        while _item_states(k.fakes)[-1:] != ["escalated"]:
+            await k.clock.advance(timedelta(minutes=31))
+            await asyncio_sleep()
+        assert pull.queued is None and _mutations(fake) == 1  # never enqueued again
+        assert fake.seen("pulls/merge") == []
+        return None
+
+    _, fakes, _ = _queue_flow(play, probe=failing)
+    states = _item_states(fakes)
+    assert states[states.index("merging") :] == ["merging", "decision", "escalated"], states
+    assert len({c["dispatch"] for c in fakes.calls_for("merging")}) == 1
+    assert fakes.questions and fakes.questions[-1].get("cause") == NO_PROGRESS

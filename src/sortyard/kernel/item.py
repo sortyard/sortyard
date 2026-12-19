@@ -404,6 +404,9 @@ MERGE_QUEUE = "merge_queue"
 # only a note that this stay's repository requires a queue. A workflow without MERGE_QUEUE is
 # never sent it (its stays carry no mark), and one would pass it over as an unknown outcome.
 QUEUED_OUTCOME = "queued"
+# How many merging limits in a row a queued stay's probe may go unread (failed, timed out, no
+# answer) before the stay is a person's (no-progress): never the limit's merge retry.
+QUEUE_UNREAD = 3
 
 
 def merge_gate_routes() -> bool:
@@ -1439,6 +1442,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             break
         if outcome is None and probing:
             outcome = await inputs.next(state, dispatch, deadline)
+        unprobed = 0
         while (
             outcome is None
             and inputs.queued
@@ -1464,7 +1468,20 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 outcome = status
                 break
             if status is None or status[0] != RUNNING:
-                break
+                # The queue's state could not be read (the probe failed, timed out, or had no
+                # answer): the stay stays on this read-only path, a limit at a time, and is never
+                # left to the limit's default, whose retry would merge or enqueue the head anew
+                # (sy-merge-queue-v3). Unread QUEUE_UNREAD limits in a row are a person's.
+                unprobed += 1
+                if unprobed >= QUEUE_UNREAD:
+                    why = (
+                        f"the merge queue's state was not read at {unprobed} merging limits in a"
+                        " row; the head is not merged or enqueued again"
+                    )
+                    outcome = (NO_PROGRESS, {"finding": why, "reason": why})
+                    break
+            else:
+                unprobed = 0
             deadline = ctx.now() + state.limit.duration
             outcome = await inputs.next(state, dispatch, deadline)
         ended = None
