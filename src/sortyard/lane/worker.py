@@ -3917,6 +3917,7 @@ def probes(
     timeout: float = 5.0,
     choose: Callable[[str], Mapping[str, Any] | None] | None = None,
     gate: drain.Gate | None = None,
+    holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
 ) -> dict[str, Probe]:
     """The `secret`, `service` and `worker-image` probes of the preflight.
 
@@ -3963,7 +3964,12 @@ def probes(
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
     in_worker = WorkerProbe(
-        jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None), gate=gate
+        jobs,
+        config,
+        choose=choose,
+        fetch=getattr(credentials, "fetch", None),
+        gate=gate,
+        holding=holding,
     )
     return {
         SECRET: ForTenant(secret),
@@ -4094,8 +4100,14 @@ class WorkerProbe:
         clock: Callable[[], float] = time.monotonic,
         fetch: Callable[[str], Mapping[str, bytes]] | None = None,
         gate: drain.Gate | None = None,
+        holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._jobs, self._config, self._choose = jobs, config, choose
+        # The row-locking hold of the preflight dispatch's stay (`Items.holding_open`): the
+        # probe Job's bootstrap (made, its UID read, its brief and credential copy published)
+        # runs under it, as a work Job's does (`Launcher._held`), on its first launch and every
+        # retry; a stay closed before its brief is published leaves the probe unstarted.
+        self._holding = holding
         # Reads the value a stored credential was chosen on, copied into the probe's own
         # Secret at launch (`chosen_value`).
         self._fetch = fetch
@@ -4141,15 +4153,24 @@ class WorkerProbe:
             if self._gate is not None and tenant and not self._jobs.get(name)
             else nullcontext()
         )
+        holding = (
+            self._holding(tenant, item, dispatch)
+            if self._holding is not None and tenant
+            else nullcontext(None)
+        )
         try:
-            with gated:  # raises drain.Drained: no probe Job while a drain is in force
-                self._jobs.launch(
-                    job,
-                    brief=json.dumps(made),
-                    token=lambda: "",
-                    stamp=datetime.now(UTC).isoformat(),
-                    credential=lambda held: chosen_value(self._fetch, held, self._config),
-                )
+            with holding as hold:
+                if hold is not None and not hold:
+                    return failed(f"the stay of the probe Job {name} is closed: nothing launched")
+                with gated:  # raises drain.Drained: no probe Job while a drain is in force
+                    self._jobs.launch(
+                        job,
+                        brief=json.dumps(made),
+                        token=lambda: "",
+                        stamp=datetime.now(UTC).isoformat(),
+                        credential=lambda held: chosen_value(self._fetch, held, self._config),
+                        held=hold.still if hold is not None else None,
+                    )
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")
         until = self._clock() + self._wait

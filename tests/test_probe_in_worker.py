@@ -438,3 +438,60 @@ def test_a_retried_attempt_reads_the_result_the_first_one_waited_for(
         retry = WorkerProbe(jobs, config, sleep=lambda s: None, interval=0)
         assert retry.many([need], LANE, (TENANT, ITEM, 3))[need].passed
         assert w.ran == [probe_job_name(TENANT, ITEM, 3)]
+
+
+class _Stay:
+    """A stay hold as `Items.holding_open` gives one: true when open as it began, `still()`
+    asked again at each publication; `closes_after` asks answer open, then closed."""
+
+    def __init__(self, closes_after: int | None) -> None:
+        self.asked, self._after = 0, closes_after
+
+    def _open(self) -> bool:
+        self.asked += 1
+        return self._after is None or self.asked <= self._after
+
+    @contextmanager
+    def holding(self, tenant: str, item: str, dispatch: int) -> Iterator[Any]:
+        stay = self
+
+        class Hold:
+            open = stay._open()
+
+            def __bool__(self) -> bool:
+                return self.open
+
+            def still(self) -> bool:
+                return stay._open()
+
+        yield Hold()
+
+
+def test_a_probe_job_is_bootstrapped_under_its_stays_hold(tmp_path: pathlib.Path) -> None:
+    """The launch path, for a preflight's probe Job too: a stay already closed launches no
+    Job; a stay that closes after the Job is made publishes no brief (its pod never starts),
+    on the first launch and on a retry alike."""
+    with world(tmp_path) as w:
+        jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        need = Need.parse("tool:git")
+        name = probe_job_name(TENANT, ITEM, 3)
+        closed = _Stay(closes_after=0)
+
+        def probe(stay: _Stay) -> WorkerProbe:
+            return WorkerProbe(
+                jobs, config, sleep=lambda s: None, interval=0, wait=0, holding=stay.holding
+            )
+
+        found = probe(closed).many([need], LANE, (TENANT, ITEM, 3))[need]
+        assert not found.passed and "closed" in found.output
+        assert w.cluster.names("job") == []
+        closing = _Stay(closes_after=1)  # open as the hold begins, closed at the publication
+        assert not probe(closing).many([need], LANE, (TENANT, ITEM, 3))[need].passed
+        assert w.cluster.names("job") == [name]
+        assert name not in w.cluster.names("configmap")
+        assert name not in w.cluster.names("secret")
+        retry = _Stay(closes_after=1)
+        assert not probe(retry).many([need], LANE, (TENANT, ITEM, 3))[need].passed
+        assert name not in w.cluster.names("configmap")
+        assert w.ran == []
