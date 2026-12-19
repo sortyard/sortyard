@@ -512,7 +512,14 @@ def _pushed(
         except BlockingIOError:
             packed_at = None  # it said nothing
     log = capsysbinary.readouterr().out
-    assert log.splitlines() == [result.read_bytes()], log  # the message, and nothing after
+    # The message, and nothing after it but the container's end marker, which carries its digest
+    # (sy-launch-path-hardening); the start marker leads.
+    from sortyard.lane import markers
+
+    lines = log.splitlines()
+    assert lines[0].startswith(markers.START.encode()), log
+    assert lines[1:-1] == [result.read_bytes()], log
+    assert markers.complete(log.decode(), result.read_text()), log
     return code, conformance._result(tmp_path), packed_at
 
 
