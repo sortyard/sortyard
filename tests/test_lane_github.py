@@ -2507,7 +2507,7 @@ def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay
 # migration 0053), never by the stay or dispatch whose call saw it. Two items share one pull
 # request's head here (their targets name one branch), so each item's state is its own.
 
-TENANT = "walwarden"
+QUEUE_TENANT = "walwarden"
 
 
 def _enter(opener: Callable[..., Any], item: str, sequence: int, state: str) -> None:
@@ -2518,12 +2518,12 @@ def _enter(opener: Callable[..., Any], item: str, sequence: int, state: str) -> 
             "INSERT INTO sortyard.item_run (workspace_id, item_id, sequence, state, state_kind,"
             " reason, cause, entered_at, event_id, dispatch)"
             " VALUES (%s, %s, %s, %s, 'work', 'r', 'outcome', now(), %s, %s)",
-            (TENANT, item, sequence, state, f"ev-{item}-{sequence}", sequence),
+            (QUEUE_TENANT, item, sequence, state, f"ev-{item}-{sequence}", sequence),
         )
         conn.execute(
             "UPDATE sortyard.item SET sequence = %s, state = %s"
             " WHERE workspace_id = %s AND id = %s",
-            (sequence, state, TENANT, item),
+            (sequence, state, QUEUE_TENANT, item),
         )
 
 
@@ -2553,11 +2553,11 @@ def _queue_lane(
             conn.execute(
                 "INSERT INTO sortyard.installation (doc) VALUES (%s)", [Jsonb(INSTALLATION)]
             )
-            doc = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+            doc = {"id": QUEUE_TENANT, "installation_id": INSTALLATION["id"], "name": QUEUE_TENANT}
             conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(doc)])
         ledger = Ledger(opener)
         for item in ("ITEM-1", "ITEM-2"):
-            ledger.create_item(tenant=TENANT, item=item, project="p", title=item)
+            ledger.create_item(tenant=QUEUE_TENANT, item=item, project="p", title=item)
         items = Items(opener)
         with github() as (fake, port):
             pull = _approved_green(fake, port, queue=queue)
@@ -2581,7 +2581,7 @@ def _merge_call(
     from tests.test_github_contract import _merging
 
     call = _merging(head, outcomes=sorted(shipped().state("merging").next), **{MERGE_QUEUE: True})
-    call.update({"dispatch": dispatch, "item": item, "tenant": TENANT})
+    call.update({"dispatch": dispatch, "item": item, "tenant": QUEUE_TENANT})
     call.update(more)
     if observer:  # an observer's look: the open stay as the store reads it
         call["entered_at"] = "2026-12-18T10:00:00+00:00"
@@ -2618,8 +2618,8 @@ def test_a_retry_in_a_new_dispatch_reads_the_heads_queue_state_by_item_and_head(
         other = adapter.observe(_merge_call(head, 3, item="ITEM-2"))
         assert other.outcome == QUEUED_OUTCOME, other
         assert _enqueues(fake) == 2 and pull.queued is not None
-        assert items.queue_head(TENANT, "ITEM-2", head)["removed"] is None
-        assert items.queue_head(TENANT, "ITEM-1", head)["removed"]
+        assert items.queue_head(QUEUE_TENANT, "ITEM-2", head)["removed"] is None
+        assert items.queue_head(QUEUE_TENANT, "ITEM-1", head)["removed"]
 
 
 @requires_postgres
@@ -2701,6 +2701,6 @@ def test_without_a_merge_queue_the_merge_adapter_keeps_no_queue_state() -> None:
     """CASE 4: a lane whose base requires no queue merges as today; no queue state is kept."""
     with _queue_lane(queue=False) as (fake, pull, adapter, items, opener):
         assert adapter.observe(_merge_call(pull.head, 4)).outcome == "merged"
-        assert _enqueues(fake) == 0 and items.queue_head(TENANT, "ITEM-1", pull.head) is None
+        assert _enqueues(fake) == 0 and items.queue_head(QUEUE_TENANT, "ITEM-1", pull.head) is None
         with opener() as conn:
             assert conn.execute("SELECT count(*) FROM sortyard.merge_queue_head").fetchone() == (0,)

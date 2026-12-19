@@ -562,8 +562,8 @@ def build(
             count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
             reviewed_of=items.reviewed_commit,
             saved=lambda stay: items.stay_detail(stay),
-            queue_of=items.queue_head,
-            keep_queue=items.keep_queue,
+            queue_of=lambda tenant, item, head: items.queue_head(tenant, item, head),
+            keep_queue=lambda *kept: items.keep_queue(*kept),
         ),
     )
 
