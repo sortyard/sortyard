@@ -125,6 +125,7 @@ from sortyard.kernel.preflight import (
     capacity_wait,
 )
 from sortyard.kernel.states import StateTable
+from sortyard.lane import markers
 from sortyard.lane.github import (
     BRANCH_UNKNOWN,
     CHECKS_FAILED,
@@ -1597,7 +1598,9 @@ def manifest(
     `agent_seconds` of the deadline).
     """
     chosen = delivered(config, name, chosen)  # the annotation names only what the pod gets
-    note = {CHOSEN: json.dumps(chosen)}
+    # Its containers print the worker's start and end markers: the collector reads none of
+    # their logs as whole without its end marker (R4, `sortyard.lane.markers`).
+    note = {CHOSEN: json.dumps(chosen), markers.ANNOTATION: "true"}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
     brief = {"name": "brief", "mountPath": BRIEF_DIR, "readOnly": True}
     work = {"name": "work", "mountPath": WORK_DIR}
@@ -3020,22 +3023,24 @@ class Launcher:
         # Secret of their own, never on its annotations: a capacity failover in place briefs
         # its Job with the same rounds (`_failover`), however long the bounded rounds are.
         history = json.dumps(made["history"], ensure_ascii=False) if "history" in made else None
-        # The bootstrap (Job made, its UID read, its brief mount and secret published) asks
-        # again, after the UID is read and before each publication, whether this dispatch's
-        # stay is the exact open one: a stay closed by then (a retry after a lost reply, say)
-        # publishes nothing, so the Job never starts and its release collects it.
-        if self._closed(tenant, item, dispatch):
-            return False
-        with self._creating(tenant, name):  # no Job while a drain is in force (raises)
-            self._jobs.launch(
-                job,
-                brief=text,
-                token=mint,
-                stamp=str(int(self._clock())),
-                credential=self._credential_files,
-                history=history,
-                held=lambda: not self._closed(tenant, item, dispatch),
-            )
+        # The whole bootstrap (Job made, its UID read, its brief mount, secret and credential
+        # copy published) runs under the row-locking hold of this dispatch's stay, the exact
+        # open one: the workflow closes it only after the block, and a stay closed before (a
+        # retry after a lost reply, say) or a hold lost on the way publishes nothing more, so
+        # the Job never starts and its release collects it as never-started.
+        with self._held(tenant, item, dispatch) as hold:
+            if not hold:
+                return False
+            with self._creating(tenant, name):  # no Job while a drain is in force (raises)
+                self._jobs.launch(
+                    job,
+                    brief=text,
+                    token=mint,
+                    stamp=str(int(self._clock())),
+                    credential=self._credential_files,
+                    history=history,
+                    held=hold.still,
+                )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}

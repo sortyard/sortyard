@@ -874,7 +874,7 @@ class Review(Case):
             read = real_worker._verdict(done.stdout, head)
             self.assertEqual((read["outcome"], read["finding"]), ("findings", "wrong-greeting"))
 
-    def test_claude_is_given_the_brief_and_the_diff_against_the_base_branch(self):
+    def test_claude_is_given_the_brief_and_told_to_read_the_diff_with_git(self):
         head = self.checkout("review")
         done = self.run_agent("review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -882,8 +882,10 @@ class Review(Case):
         self.assertTrue(prompt.startswith(brief_text("review").rstrip()))
         self.assertIn("git diff origin/main...HEAD", prompt)
         self.assertIn(head, prompt)
-        self.assertIn("+++ b/hello.txt\n@@ -0,0 +1 @@\n+hello", prompt)  # the diff itself
-        self.assertNotIn("scratch", prompt.split("The diff:")[1])  # and only the change
+        # The change under review (repository-controlled text) is never in the reviewer's
+        # instructions (R10: the added part is Codex's global AGENTS.md): it reads it with git.
+        self.assertNotIn("+++ b/hello.txt", prompt)
+        self.assertNotIn("+hello", prompt)
 
     def test_an_answer_with_no_verdict_line_exits_non_zero_and_prints_no_answer(self):
         # must_catch: a review answer without a verdict line being reported as an approval.
@@ -1246,7 +1248,8 @@ class Review(Case):
         self.assertNotIn(CODEX_TOKEN, done.stdout + done.stderr)
 
     def test_a_change_that_is_not_utf8_is_still_reviewed(self):
-        # The change under review gains a Latin-1 file; the diff given to Claude holds it.
+        # The change under review gains a Latin-1 file; the reviewer reads it with git, never in
+        # its instructions (R10).
         self.git("checkout", "--quiet", "-B", "latin", f"refs/remotes/origin/{BRANCH}")
         (self.clone / "cafe.txt").write_bytes(b"caf\xe9 \xff\xfe not UTF-8\n")
         self.git("add", "--all")
@@ -1256,7 +1259,7 @@ class Review(Case):
         done = self.run_agent("review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_fake_accepted()
-        self.assertIn("+++ b/cafe.txt", (self.log / "prompt.txt").read_text(errors="replace"))
+        self.assertNotIn("cafe.txt", (self.log / "prompt.txt").read_text(errors="replace"))
         self.assertIsNotNone(worker_reads(done.stdout))
 
     def test_a_brief_or_clone_without_the_base_branch_is_a_failure(self):

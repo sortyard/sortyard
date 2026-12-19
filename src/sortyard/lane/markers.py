@@ -14,6 +14,11 @@ from __future__ import annotations
 import hashlib
 import re
 
+# The annotation of a Job whose containers print the markers (every Job this kernel makes): a
+# container of such a Job whose log does not end with its end marker is never read as whole. A
+# Job without it was made before the markers and is read as before.
+ANNOTATION = "sortyard.dev/end-markers"
+
 START = "sortyard-worker: start"
 END = "sortyard-worker: end"
 
@@ -68,3 +73,12 @@ def complete(text: str, result: str | None = None) -> bool:
     if (ended["step"], ended["nonce"]) != (step, nonce):
         return False
     return result is None or ended["digest"] == digest(step, nonce, result)
+
+
+def ended(text: str, step: str) -> bool:
+    """Whether the stream `text` (a read of a container's log to its end) ends with an end
+    marker of `step`: its last line that is not blank. A read that was cut by its byte cap does
+    not reach the end, so its caller never asks this of one."""
+    tail = [line for line in _lines(text) if line.strip()]
+    found = _END.match(tail[-1]) if tail else None
+    return found is not None and found["step"] == step

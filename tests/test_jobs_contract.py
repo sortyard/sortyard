@@ -743,6 +743,28 @@ def test_launch_path_case_1_a_stay_closing_before_the_mount_is_published_starts_
 
 
 @requires_postgres
+def test_launch_path_case_1_a_pod_bound_before_its_brief_was_published_is_never_started() -> None:
+    """CASE 1, the pod bound to a node before the stay closed: Kubernetes may bind it before the
+    brief exists, and with the brief never published no container of it starts. Its release
+    reads it, bound and waiting, as never-started and records that."""
+    from tests import kernel_db
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            open_now = _closing(w, launcher)
+            _close_at_the_job_create(w, open_now)
+            assert launcher.launch(stay(1)) is None
+            name = job_name(*_ids(), 1)
+            _unpublished(w, name)
+            pod = w.cluster._pod_of(name)
+            pod["spec"]["nodeName"] = "node-1"  # bound: the kubelet waits on the brief's mount
+            pod["status"] = {"phase": "Pending"}
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _deletions(connect, name) == [NEVER]
+
+
+@requires_postgres
 def test_launch_path_case_2_a_lost_publication_reply_retried_after_the_stay_closed_starts_nothing() -> (  # noqa: E501
     None
 ):

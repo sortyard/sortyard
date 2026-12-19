@@ -282,8 +282,11 @@ def result_line(message: str) -> str:
     return lines[-1] if len(lines) > 1 else message
 
 
-def _never_starts(pod: Mapping[str, Any]) -> bool:
-    """A pod bound to no node, in no phase past Pending, none of whose containers started."""
+def _never_starts(pod: Mapping[str, Any], unmounted: bool = False) -> bool:
+    """A pod in no phase past Pending, none of whose containers started, that is bound to no
+    node, or (`unmounted`) bound to one while its Job's brief, which every container mounts,
+    was never published (its stay closed first, and nothing is published for a closed stay),
+    so no kubelet can mount it and none ever starts."""
     held = pod.get("status") or {}
     began = any(
         (made.get("state") or {}).get("running") is not None
@@ -294,16 +297,21 @@ def _never_starts(pod: Mapping[str, Any]) -> bool:
         ]
     )
     bound = (pod.get("spec") or {}).get("nodeName")
-    return not bound and not began and held.get("phase") in (None, "Pending")
+    return (not bound or unmounted) and not began and held.get("phase") in (None, "Pending")
 
 
-def _pod_final(pod: Mapping[str, Any]) -> bool:
+def _waiting_bound(pod: Mapping[str, Any]) -> bool:
+    """A pod bound to a node that would never start were its mounts absent (`_never_starts`)."""
+    return bool((pod.get("spec") or {}).get("nodeName")) and _never_starts(pod, unmounted=True)
+
+
+def _pod_final(pod: Mapping[str, Any], unmounted: bool = False) -> bool:
     """Whether every container of the pod has its final result, read from the pod as it is
     now: it will never start, or its phase has ended (Succeeded or Failed, which never goes
     back) and no container of it, init or application, is running or unaccounted for. Each
     container the pod's spec names has a terminated status; one still waiting is final only
     in a pod an init container failed in (a failed clone): nothing after it ever starts."""
-    if _never_starts(pod):
+    if _never_starts(pod, unmounted):
         return True
     status = pod.get("status") or {}
     if status.get("phase") not in ("Succeeded", "Failed"):
@@ -560,6 +568,14 @@ class KubeJobs:
     def status(self, name: str) -> JobStatus | None:
         return self._status(name, containers=False)
 
+    def _unmounted(self, name: str) -> bool:
+        """Whether the Job's brief (its ConfigMap, which every container mounts) is not there,
+        read now: never published (the stay closed first; nothing is published for a closed
+        stay, `Jobs.launch`), so no kubelet ever mounted it and a pod of it bound to a node
+        starts no container. Its per-job secret is no such evidence: a sweep deletes it, which
+        a kubelet may have mounted before."""
+        return self._call("GET", f"{self._core}/configmaps/{name}", absent=404) is None
+
     def results(self, name: str) -> JobStatus | None:
         """The Job's status with what each of its pod's containers that has ended wrote,
         whatever its Job-level condition says (one still running reads them too): what a later
@@ -596,7 +612,8 @@ class KubeJobs:
         # (`spec.nodeName`, set once by the scheduler), so no kubelet mounted that secret, which
         # every container needs, and none ever can. A pod that never starts otherwise ends when
         # the Job's deadline does, which removes it: then the Job has ended with no pod.
-        never = [pod for pod in pods if _never_starts(pod)]
+        unmounted = any(_waiting_bound(pod) for pod in pods) and self._unmounted(name)
+        never = [pod for pod in pods if _never_starts(pod, unmounted)]
         # No pod listed is final only for a Job whose pods are held until collected
         # (`COLLECT_FINALIZER`): then it never had one. Of any other Job (one made before pods
         # were held) a pod may have been removed with its results unread: never final.
@@ -631,7 +648,12 @@ class KubeJobs:
         # Counted: none listed is left to read, and none proven collected (`lost`).
         lost = not pods and quiet and held and record is None and counted
         lost = lost and not counts.get("terminating")
-        final = released or bare or lost or (bool(pods) and all(_pod_final(pod) for pod in pods))
+        final = (
+            released
+            or bare
+            or lost
+            or (bool(pods) and all(_pod_final(pod, unmounted) for pod in pods))
+        )
         # Every pod of the Job is read and kept by pod (`pods`); the summary takes, for each
         # container, the first pod's that wrote something, and for push the first report.
         read: list[PodResult] = []
@@ -663,7 +685,7 @@ class KubeJobs:
                     meta.get("resourceVersion"),
                     said,
                     codes,
-                    _pod_final(pod),
+                    _pod_final(pod, unmounted),
                     str(status.get("phase") or ""),
                 )
             )
@@ -792,6 +814,7 @@ class KubeJobs:
             job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) or job
             suspended = True
         pods = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
+        unmounted = any(_waiting_bound(pod) for pod in pods) and self._unmounted(name)
         taken = {(pod.uid, pod.version) for pod in collected.pods if pod.final}
         # The pods an earlier release collected and let go (its `RELEASED` record).
         recorded = {str(u) for u in (_release_record(job or {}) or {}).get("pods") or ()}
@@ -806,7 +829,7 @@ class KubeJobs:
                 or (
                     # Suspended, its controller marks its pods for deletion: one that will never
                     # start, as read now, has nothing to collect.
-                    suspended and _never_starts(pod)
+                    suspended and _never_starts(pod, unmounted)
                 )
             )
             if not mine:

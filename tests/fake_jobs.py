@@ -39,6 +39,8 @@ from typing import Any
 
 from jsonschema import Draft4Validator  # type: ignore[import-untyped]
 
+from sortyard.lane import markers
+
 CONTRACT = pathlib.Path(__file__).parent / "contracts" / "kubernetes" / "openapi.json"
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 STATUS = "io.k8s.apimachinery.pkg.apis.meta.v1.Status"
@@ -807,6 +809,22 @@ class FakeCluster:
                     "restartCount": 0,
                     "state": {"terminated": terminated},
                 }
+
+            # As the worker does (`sortyard.lane.markers`), each container of a Job that prints
+            # the markers prints its end marker as its last line when it ends of itself.
+            noted = self.objects[("job", job)]["metadata"].get("annotations") or {}
+            if markers.ANNOTATION in noted:
+                every = [*pod["spec"].get("initContainers", ()), *pod["spec"]["containers"]]
+                for made in every:
+                    if made["name"] in running:
+                        continue
+                    kept = self.printed.setdefault((pod["metadata"]["name"], made["name"]), [])
+                    if kept and not kept[-1][1].endswith("\n"):
+                        kept[-1] = (kept[-1][0], kept[-1][1] + "\n")
+                    if not (kept and markers.ended(kept[-1][1], made["name"])):
+                        result = cut if made["name"] == container else said.get(made["name"], "")
+                        line = markers.end_line(made["name"], "0" * 16, result)
+                        kept.append((time.time(), line + "\n"))
 
             all_codes = [exit_code, *others.values()]
             pod["status"] = {

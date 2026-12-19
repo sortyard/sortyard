@@ -248,8 +248,14 @@ class LogCollector:
             # container has ended, read fresh now (`JobStatus.final`): a container still running
             # prints on, whatever the Job's condition says.
             ended = status is None or (status.phase != RUNNING and status.final)
+            unended: set[str] = set()
+            read = self._read(tenant, item, dispatch, name, status, final=ended, unended=unended)
+            if read is not None and ended and unended:
+                # A container of it ended without its end marker on this read to its end (R4):
+                # its stream is not read as whole, nor its Job drained. It stays pending, read
+                # again on the next pass, and its log is not ended.
+                ended = False
             running = running or not ended
-            read = self._read(tenant, item, dispatch, name, status, final=ended)
             if read is None:
                 lost = lost or ended  # its pod is gone: its last lines cannot be read
                 continue
@@ -284,40 +290,49 @@ class LogCollector:
         if not pods or not all(pod.final for pod in pods):
             return False
         self._logs.open(tenant, item, dispatch)
+        marked = self._marked(job)
         for pod in pods:
             reached: dict[str, Cursor] = {}
             answered: set[str] = set()
+            ends: set[str] = set()
             read = self._read_pod(
-                tenant, item, dispatch, job, pod.name, final=True, into=reached, answered=answered
+                tenant,
+                item,
+                dispatch,
+                job,
+                pod.name,
+                final=True,
+                into=reached,
+                answered=answered,
+                ends=ends,
             )
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
             # Every container that ran (each has ended, its result read) had its log read: one
             # whose read was refused (the kubelet could not give it) is not collected.
-            if not set(pod.messages) | set(pod.exits) <= answered:
+            ran = set(pod.messages) | set(pod.exits)
+            if not ran <= answered:
                 return False
-            if not self._ended_whole(job, pod.name):
+            # And, of a Job whose containers print the markers, each one's log, on this same
+            # read to its end (the lines it committed), ends with its end marker: one that does
+            # not (cut short, killed before its end line, or longer than a read gives) is
+            # incomplete, never a complete short stream, and its Job is kept (R4).
+            if marked and not ran <= ends:
                 return False
         # Read to its end now: marked, so the collector, finding the Job gone, ends its log
         # whole rather than incomplete.
         self._logs.drained(tenant, item, dispatch, job)
         return True
 
-    def _ended_whole(self, job: str, pod: str) -> bool:
-        """Whether every container of the pod that printed the worker's start marker printed
-        its matching end marker last (`sortyard.lane.markers`), on a fresh read to the end of
-        its log: a stream that ended without it is incomplete, never a complete short one, and
-        its Job is kept (pending). A log from before the markers (no start marker) is read as
-        before, and so is one longer than a read gives (its end is not in it)."""
-        read = self._jobs.logs(job, {}, READ_CAP, pod=pod)
-        if read is None:
-            return False
-        for text in read.values():
-            if len(text.encode()) >= READ_CAP or not markers.started(text):
-                continue
-            if not markers.complete(text):
-                return False
-        return True
+    def _marked(self, job: str) -> bool:
+        """Whether the Job's containers print the worker's start and end markers (its
+        annotation, `markers.ANNOTATION`): a Job made before them has none, and its log is read
+        as before. A Job not readable now is taken as marked: its end is never assumed."""
+        found = self._jobs.get(job)
+        if found is None:
+            return True
+        notes = (found.get("metadata") or {}).get("annotations") or {}
+        return markers.ANNOTATION in notes
 
     def _kept_to(
         self,
@@ -347,18 +362,26 @@ class LogCollector:
         status: JobStatus | None,
         *,
         final: bool,
+        unended: set[str] | None = None,
     ) -> int | None:
         """Keep what every pod of the Job printed since their cursors; None: no pod, or one
-        whose log could not be read (gone)."""
+        whose log could not be read (gone). `unended` is given, on a final read of a Job whose
+        containers print the markers, each container that ran (`pod/container`) whose read did
+        not end with its end marker."""
         pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
         if not pods:
             return None
+        marked = final and unended is not None and self._marked(job)
         kept = 0
         for pod in pods:
-            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final)
+            ends: set[str] = set()
+            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final, ends=ends)
             if read is None:
                 return None
             kept += read
+            if marked and unended is not None:
+                ran = set(getattr(pod, "messages", ()) or ()) | set(getattr(pod, "exits", ()) or ())
+                unended |= {f"{pod.name}/{step}" for step in ran - ends}
         return kept
 
     def _read_pod(
@@ -372,11 +395,13 @@ class LogCollector:
         final: bool,
         into: dict[str, Cursor] | None = None,
         answered: set[str] | None = None,
+        ends: set[str] | None = None,
     ) -> int | None:
         """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
         pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
         the last line read (whether the kept log took it or not); `answered`, the containers
-        whose log was read."""
+        whose log was read; `ends`, those whose read, not cut by its cap, ends with their end
+        marker (`markers.ended`): the same read whose lines are kept, never a second one."""
         key = f"{job}/{pod}"
         cursors = self._logs.cursors(tenant, item, dispatch, key)
         now = time.time()  # the pod's clock is a real one: so is this
@@ -390,6 +415,8 @@ class LogCollector:
         if answered is not None:
             answered |= set(read)
         for step, text in read.items():
+            if ends is not None and len(text.encode()) < READ_CAP and markers.ended(text, step):
+                ends.add(step)
             was = cursors.get(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)
             if cursor is not None and into is not None:
