@@ -874,6 +874,32 @@ class Review(Case):
             read = real_worker._verdict(done.stdout, head)
             self.assertEqual((read["outcome"], read["finding"]), ("findings", "wrong-greeting"))
 
+    def test_the_bytes_at_the_reviewers_stdin_are_the_sealed_brief(self):
+        # sy-launch-path-hardening CASE 3, through the command: the worker's sealed digest of
+        # the brief is that of the bytes the reviewer reads on its standard input.
+        self.checkout("review")
+        sealed = hashlib.sha256(brief_text("review").encode()).hexdigest()
+        done = self.run_agent(
+            "review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE, SORTYARD_BRIEF_SHA256=sealed
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_fake_accepted()
+        at_stdin = hashlib.sha256((self.log / "stdin.txt").read_bytes()).hexdigest()
+        self.assertEqual(at_stdin, sealed)
+
+    def test_a_brief_that_is_not_the_sealed_one_never_reaches_the_reviewer(self):
+        # CASE 3: a brief altered on its way (the digest sealed is of other bytes) is refused
+        # before the reviewer starts, and no answer is printed.
+        self.checkout("review")
+        other = hashlib.sha256(b"another brief").hexdigest()
+        done = self.run_agent(
+            "review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE, SORTYARD_BRIEF_SHA256=other
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(self.claude_ran())
+        self.assertIn("not the one the worker sealed", done.stderr)
+        self.assertIsNone(worker_reads(done.stdout))
+
     def test_claude_is_given_the_brief_and_told_to_read_the_diff_with_git(self):
         head = self.checkout("review")
         done = self.run_agent("review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE)
