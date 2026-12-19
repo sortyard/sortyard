@@ -669,6 +669,8 @@ def _queue_flow(
     *,
     grant: bool = True,
     probe: Callable[[Callable[[Mapping[str, Any]], Any], Mapping[str, Any]], Any] | None = None,
+    pinned: Callable[[Any], Any] | None = None,
+    wrap: Callable[[Any], Any] | None = None,
 ) -> Any:
     """Run `play(kernel, fake, pull, observe, settled)` with an item waiting in its first
     merging stay on an approved, green head of a pull request whose base requires a queue.
@@ -678,6 +680,8 @@ def _queue_flow(
     detail through the store (`Items.count_in_stay`, `Items.stay_detail`); and `observe` is
     the production observer's look at the open stay `Items.open_stays` reads. `probe`, given,
     stands in for the merging limit's ask (its call, the adapter): a probe that fails, say.
+    `pinned`, given, makes the table the item is started on (and carries) from the shipped
+    one: a table pinned before a change, say. `wrap`, given, wraps the port the adapter uses.
     Returns (play's result, the fakes, the item's runs as Postgres keeps them)."""
     import asyncio
 
@@ -706,7 +710,7 @@ def _queue_flow(
         with booked(fakes) as runs:
             items = Items(fakes.books._connect)
             adapter = MergeAdapter(
-                port,
+                port if wrap is None else wrap(port),
                 _target,
                 count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
                 saved=lambda stay: items.stay_detail(stay),
@@ -725,7 +729,7 @@ def _queue_flow(
                 replies.append(reply)
                 return reply
 
-            table = shipped()
+            table = shipped() if pinned is None else pinned(shipped())
             owners = {s.owner: fakes.owner for s in table.states.values() if s.owner is not None}
             owners["merge-adapter"] = merge_owner
             registry = Registry()
@@ -740,7 +744,7 @@ def _queue_flow(
                         identifier = await start_item(
                             k.engine, ITEM, tenant="acme", table=table, merge_gate=True
                         )
-                        if grant:  # without it the item leaves merging at once, for a person
+                        if grant and wrap is None:  # without the grant it leaves at once
                             await k.idle_in(identifier, "merging")
 
                         async def observe() -> Any:
@@ -983,6 +987,43 @@ def test_without_the_merge_queues_grant_merging_stops_for_a_person_and_nothing_i
     question = fakes.questions[-1]
     assert question.get("cause") == NO_PROGRESS
     assert "merge_queues: write" in json.dumps(question)
+
+
+def _before_the_queue(table: Any) -> Any:
+    """`table` as an item pinned before the merge queue carries it: its merging takes no
+    `no-progress`."""
+    from dataclasses import replace
+
+    merging = table.states["merging"]
+    taken = {k: v for k, v in merging.next.items() if k != NO_PROGRESS}
+    return replace(table, states={**table.states, "merging": replace(merging, next=taken)})
+
+
+@requires_postgres
+@pytest.mark.parametrize("minted", [False, True], ids=["mint-refused", "mint-without-grant"])
+def test_on_a_table_pinned_before_the_queue_the_persons_decision_names_the_missing_grant(
+    minted: bool,
+) -> None:
+    """sy-merge-queue-v3 review run 6, finding 5: an item pinned before the queue, whose App
+    lacks merge_queues: write (the mint refused, or a token minted without it), is not
+    enqueued; the person's decision names the missing grant, not a generic limit question."""
+
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any, settled: Any) -> Any:
+        while not k.fakes.questions:  # the person's decision is asked
+            await asyncio_sleep()
+        assert pull.queued is None and not pull.merged
+        assert _mutations(fake) == 0 and fake.seen("pulls/merge") == []
+        return None
+
+    # Refused: the installation lacks the grant, and GitHub refuses the mint that asks for it.
+    # Minted: GitHub mints the token, with fewer permissions than asked (no merge_queues).
+    wrap = _Minted if minted else None
+    _, fakes, _ = _queue_flow(play, grant=minted, pinned=_before_the_queue, wrap=wrap)
+    states = _item_states(fakes)
+    assert states[states.index("merging") :][:2] == ["merging", "decision"], states
+    question = fakes.questions[0]
+    assert question.get("cause") != "limit", question
+    assert "merge_queues: write" in json.dumps(question), question
 
 
 def test_without_the_grant_the_merge_step_refuses_to_enqueue() -> None:
