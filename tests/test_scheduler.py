@@ -31,7 +31,7 @@ from sortyard.lane.worker import item_label
 from tests.api_harness import OTHER_WS, WS
 from tests.kernel_db import PROJECTS, SPEC, Connect, admitted, database, enter, record, transition
 from tests.pg import requires_postgres
-from tests.runtime_harness import VERIFY_TABLE, Service, World, drive, world
+from tests.runtime_harness import CHECK, VERIFY_TABLE, Service, World, drive, world
 from tests.worker_harness import LANE
 
 TWO = replace(LANE, slots=2)
@@ -684,6 +684,15 @@ def _window_end(w: World, item: str, window: float) -> datetime:
     return end
 
 
+def _machine_time(w: World) -> datetime:
+    """The machine's time, as the database reads it under the controlled clock."""
+    with w.connect() as conn:
+        row = conn.execute("SELECT pg_catalog.clock_timestamp()").fetchone()
+    assert row is not None
+    now: datetime = row[0]
+    return now
+
+
 def _clock_at(w: World, item: str, window: float, by: float) -> None:
     """Set the controlled clock `by` seconds after the item's window ends (before it, if
     negative)."""
@@ -708,7 +717,10 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
     queued, is not dispatched). CASE 2: answered within the window, it goes on to the answer's
     state through admitted with no wait there and no second grant written. The window is on a
     controlled clock, set to the window's last second when E is answered, so no real-time wait
-    decides the outcome."""
+    decides the outcome. Answered in time, no window is left on the grant: with the clock moved
+    past that window while E is still checking, E keeps the slot and X stays queued (the pickup
+    preview and the timelines show it), and when E escalates again on the same grant, its
+    window is that stay's own, not the one it was answered in."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=GRACE_TABLE) as w:
@@ -719,11 +731,42 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 grants = _grants(w)
                 assert set(grants) == {"E", "H"}  # CASE 1: E keeps its grant
                 assert w.states()["X"] == "admitted" and _free(w) == 0
-                _clock_at(w, "E", GRACE_SECONDS, -1)  # the last second of E's window
+                end = _window_end(w, "E", GRACE_SECONDS)
+                _set_clock(w, end - timedelta(seconds=1))  # the last second of E's window
                 assert _free(w) == 0
+                # E's check is run again and has not reported: answered, E stays checking.
+                (head,) = [p.head for p in w.repo.pulls if p.branch == w.branch("E")]
+                w.ci_held = True
+                w.fake.check(w.repo, head, CHECK, None)
                 assert _answer(w, "E", "recheck") == 202
                 await _until_moved(w, service, "E", 3, "E through decision and admitted")
+                assert _after_escalated(w, "E") == ["decision", "admitted", "checking"]
                 assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
+                assert w.states()["X"] == "admitted" and "X" not in _grants(w)
+                # Past the window E was answered in, E still checking: no deadline is left on
+                # its grant, so the slot stays E's and X stays queued, as the pickup preview
+                # and both items' timelines show.
+                _set_clock(w, end + timedelta(seconds=GRACE_SECONDS))
+                for _ in range(5):
+                    await service.run_pass()
+                    await w.turn()
+                assert _free(w) == 0
+                assert _after_escalated(w, "E") == ["decision", "admitted", "checking"]
+                assert w.path("X")[-1] == "admitted"
+                assert _grants(w)["E"] == grants["E"] and "X" not in _grants(w)
+                # The stay E escalates into next is entered at the engine's time (the machine's
+                # clock), and its window is written from it: the controlled clock goes back to
+                # that time so the new window is read against the clock it was written on.
+                _set_clock(w, _machine_time(w))
+                w.ci_held = False
+                w.fake.check(w.repo, head, CHECK, "failure")  # E's check reports red again
+                # Answered in time, the grant is E's as any grant: no window is left armed on
+                # it. E, red again, escalates again on the same grant, and its window is that
+                # stay's own (its entry plus the window), not the one it was answered in.
+                await _until_moved(w, service, "E", 5, "E red again and escalated again")
+                assert _after_escalated(w, "E")[3:5] == ["decision", "escalated"]
+                assert _grants(w)["E"] == grants["E"]
+                assert _window_end(w, "E", GRACE_SECONDS) > end
                 assert w.states()["X"] == "admitted" and "X" not in _grants(w)
             finally:
                 await service.kill()

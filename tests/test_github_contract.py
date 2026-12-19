@@ -668,7 +668,10 @@ def _queue_flow(
     play: Callable[[Any, FakeGitHub, FakePull, Callable[[], Any], Callable[[], Any]], Any],
     *,
     grant: bool = True,
+    computing: int = 0,
     probe: Callable[[Callable[[Mapping[str, Any]], Any], Mapping[str, Any]], Any] | None = None,
+    pinned: Callable[[Any], Any] | None = None,
+    withheld: bool = False,
 ) -> Any:
     """Run `play(kernel, fake, pull, observe, settled)` with an item waiting in its first
     merging stay on an approved, green head of a pull request whose base requires a queue.
@@ -678,6 +681,9 @@ def _queue_flow(
     detail through the store (`Items.count_in_stay`, `Items.stay_detail`); and `observe` is
     the production observer's look at the open stay `Items.open_stays` reads. `probe`, given,
     stands in for the merging limit's ask (its call, the adapter): a probe that fails, say.
+    `pinned`, given, makes the table the item is started on (and carries) from the shipped
+    one: a table pinned before a change, say. `withheld`: GitHub mints the merge step's token
+    (the grant is there) but answers with fewer permissions than asked, none for the queue.
     Returns (play's result, the fakes, the item's runs as Postgres keeps them)."""
     import asyncio
 
@@ -691,8 +697,12 @@ def _queue_flow(
 
     with github() as (fake, port):
         pull = _approved_green(fake, port, queue=True)
+        # GitHub still calculating mergeability for this many reads of the pull request.
+        pull.computing = computing
         if not grant:  # the App's installation lacks merge_queues: write
             fake.granted["walwarden"].pop("merge_queues", None)
+        if withheld:
+            fake.withheld.add("merge_queues")
         head = pull.head
         green = {"outcome": "green", "detail": {"head": head, "pull": pull.number}}
         approved = {"outcome": "approved", "detail": {"head": head}}
@@ -710,6 +720,8 @@ def _queue_flow(
                 _target,
                 count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
                 saved=lambda stay: items.stay_detail(stay),
+                queue_of=items.queue_head,
+                keep_queue=items.keep_queue,
             )
             replies: list[Any] = []
 
@@ -725,7 +737,7 @@ def _queue_flow(
                 replies.append(reply)
                 return reply
 
-            table = shipped()
+            table = shipped() if pinned is None else pinned(shipped())
             owners = {s.owner: fakes.owner for s in table.states.values() if s.owner is not None}
             owners["merge-adapter"] = merge_owner
             registry = Registry()
@@ -740,7 +752,7 @@ def _queue_flow(
                         identifier = await start_item(
                             k.engine, ITEM, tenant="acme", table=table, merge_gate=True
                         )
-                        if grant:  # without it the item leaves merging at once, for a person
+                        if grant and not withheld:  # without the grant it leaves at once
                             await k.idle_in(identifier, "merging")
 
                         async def observe() -> Any:
@@ -985,6 +997,81 @@ def test_without_the_merge_queues_grant_merging_stops_for_a_person_and_nothing_i
     assert "merge_queues: write" in json.dumps(question)
 
 
+def _before_the_queue(table: Any) -> Any:
+    """`table` as an item pinned before the merge queue carries it: its merging takes no
+    `no-progress`."""
+    from dataclasses import replace
+
+    merging = table.states["merging"]
+    taken = {k: v for k, v in merging.next.items() if k != NO_PROGRESS}
+    return replace(table, states={**table.states, "merging": replace(merging, next=taken)})
+
+
+@requires_postgres
+@pytest.mark.parametrize("pin", ["shipped", "pinned-before-the-queue"])
+@pytest.mark.parametrize("minted", [False, True], ids=["mint-refused", "mint-without-grant"])
+def test_without_merge_queues_write_the_open_human_question_names_the_missing_grant(
+    minted: bool, pin: str
+) -> None:
+    """sy-merge-queue-v3 review run 6, finding 5: an item whose App lacks merge_queues: write
+    (GitHub refuses the mint that asks for it, or mints the token with fewer permissions than
+    asked) is never enqueued, on the shipped table and on one pinned before the queue (its
+    merging takes no no-progress). It waits for a person, and the question a person sees open
+    names the missing grant, not a generic limit question."""
+
+    async def play(k: Any, fake: FakeGitHub, pull: FakePull, observe: Any, settled: Any) -> Any:
+        while _item_states(k.fakes)[-1:] != ["escalated"]:  # waits for a person
+            await asyncio_sleep()
+        assert pull.queued is None and not pull.merged
+        assert _mutations(fake) == 0 and fake.seen("pulls/merge") == []
+        return None
+
+    pinned = _before_the_queue if pin == "pinned-before-the-queue" else None
+    # Refused: the installation lacks the grant, and GitHub refuses the mint that asks for it.
+    # Minted: GitHub mints the token (201) with fewer permissions than asked, none for the queue.
+    _, fakes, runs = _queue_flow(play, grant=minted, withheld=minted, pinned=pinned)
+    assert fakes.calls_for("merging"), "the merge step ran"
+    # The question a person sees open: the escalated stay, as Postgres keeps it (the last).
+    held = runs[-1]
+    assert held["state"] == "escalated", runs
+    question = held["detail"]["question"]
+    assert question["state"] == "merging", question
+    assert question.get("cause") != "limit", question
+    assert "merge_queues: write" in json.dumps(question["detail"]), question
+    states = _item_states(fakes)
+    assert states[-1] == "escalated" and "merged" not in states, states
+
+
+@pytest.mark.parametrize("minted", [False, True], ids=["mint-refused", "mint-without-grant"])
+def test_without_merge_queues_write_nothing_is_enqueued_on_either_pin(minted: bool) -> None:
+    """The merge step alone, through the real client against GitHub: with the mint refused, or
+    a 201 whose token lacks merge_queues, no enqueue mutation and no REST merge is sent, on the
+    shipped table (no-progress, naming the grant) and a pinned one (ended, naming it)."""
+    with github() as (fake, port):
+        pull = _approved_green(fake, port, queue=True)
+        if minted:
+            fake.withheld.add("merge_queues")
+        else:
+            fake.granted["walwarden"].pop("merge_queues", None)
+        adapter = MergeAdapter(port, _target)
+        takes = sorted(load(shipped_text()).state("merging").next)
+        seen = _look(adapter, _merging(pull.head, outcomes=takes, **{MERGE_QUEUE: True}))
+        assert seen.outcome == NO_PROGRESS and seen.detail["missing"] == "merge_queues: write"
+        pinned = _look(adapter, _merging(pull.head))
+        assert pinned.outcome == ENDED and "merge_queues: write" in pinned.detail["reason"]
+        assert pull.queued is None and _mutations(fake) == 0 and fake.seen("pulls/merge") == []
+        minted_tokens = [
+            r
+            for r in fake.replies
+            if r[0] == "apps/create-installation-access-token" and r[1] == 201
+        ]
+        if minted:  # GitHub granted the token, without the queue: the client read that reply
+            assert minted_tokens and all(
+                "merge_queues" not in r[2].get("permissions", {}) for r in minted_tokens
+            ), minted_tokens
+    fake.verify()
+
+
 def test_without_the_grant_the_merge_step_refuses_to_enqueue() -> None:
     """CASE 6, at the merge step itself: no token is minted for the queue, nothing enqueued."""
     with github() as (fake, port):
@@ -1001,37 +1088,6 @@ def test_without_the_grant_the_merge_step_refuses_to_enqueue() -> None:
         assert "merge_queues: write" in pinned.detail["reason"]
         assert pull.queued is None and _mutations(fake) == 0
         assert fake.seen("pulls/merge") == []
-
-
-class _Minted:
-    """A port whose installation tokens come back with what GitHub granted, which may be fewer
-    permissions than asked: here never merge_queues (a mint GitHub does not refuse)."""
-
-    def __init__(self, port: Any) -> None:
-        self._port = port
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._port, name)
-
-    def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
-        token: Token = self._port.token(repository, permissions)
-        granted = {k: v for k, v in token.permissions.items() if k != "merge_queues"}
-        return Token(token.value, token.expires_at, granted)
-
-
-def test_a_token_minted_without_merge_queues_write_enqueues_nothing() -> None:
-    """CASE 6, the mint GitHub answers with fewer permissions than asked: the merge step reads
-    the token's permissions and refuses to enqueue without merge_queues: write."""
-    with github() as (fake, port):
-        pull = _approved_green(fake, port, queue=True)
-        adapter = MergeAdapter(_Minted(port), _target)
-        takes = sorted(load(shipped_text()).state("merging").next)
-        seen = _look(adapter, _merging(pull.head, outcomes=takes, **{MERGE_QUEUE: True}))
-        assert seen.outcome == NO_PROGRESS and seen.detail["missing"] == "merge_queues: write"
-        pinned = _look(adapter, _merging(pull.head))
-        assert pinned.outcome == ENDED and "merge_queues: write" in pinned.detail["reason"]
-        assert pull.queued is None and _mutations(fake) == 0 and fake.seen("pulls/merge") == []
-    fake.verify()
 
 
 def _saving(port: Any) -> tuple[MergeAdapter, dict[str, Any]]:

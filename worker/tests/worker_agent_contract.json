@@ -50,7 +50,8 @@
             "key": "missing-test",
             "text": "src/a.py has no test for the empty case"
           }
-        ]
+        ],
+        "dropped": 0
       }
     },
     {
@@ -69,7 +70,8 @@
             "key": "c",
             "text": "two"
           }
-        ]
+        ],
+        "dropped": 0
       }
     },
     {

@@ -378,6 +378,7 @@ def test_a_review_checks_out_the_branch_head_and_reports_approved_or_findings_wi
             {"key": "missing-fix-txt", "text": "The change does not add fix.txt."},
             {"key": "style", "text": "Second finding."},
         ],
+        "dropped": 0,  # said, 0 too: whole by count (sy-fix-diff-hold-auto-direct)
     }
     assert (seen(tmp_path)["head"], seen(tmp_path)["branch"]) == (head, "HEAD")
     assert TOKEN not in json.dumps(seen(tmp_path)["env"])
@@ -632,7 +633,7 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
     # Both findings are kept: the long text is cut, the short one is not dropped (sortyard#267).
     assert result["finding"] == "k" and [f["key"] for f in result["findings"]] == ["k", "second"]
-    assert "dropped" not in result
+    assert result["dropped"] == 0  # none left out, and said so
     assert entry.TEXT_FLOOR <= len(result["findings"][0]["text"]) < 600
     assert set(result["findings"][0]["text"]) == {"漢"}
 
@@ -898,6 +899,7 @@ def real_findings(head: str) -> dict[str, Any]:
         "head": head,
         "finding": "real-finding",
         "findings": FOUND["findings"],
+        "dropped": 0,  # said, 0 too: whole by count (sy-fix-diff-hold-auto-direct)
     }
 
 

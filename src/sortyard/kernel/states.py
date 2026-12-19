@@ -32,6 +32,13 @@ ASKED = "@asked"
 FIX = "@fix"
 #: The decision targets that are not states, resolved by the workflow.
 RESOLVED = (ORIGIN, ASKED, FIX)
+#: The outcomes of a review that holds its head for a decision (R9): each must lead to one.
+HELD_OUTCOMES = ("unanswered-after-fix", "result-unreadable")
+#: The outcomes the lane gives a review result no one could read whole, in its order of
+#: preference (sortyard.lane.worker._unreadable): a review state takes one of them.
+UNREADABLE_FALLBACKS = ("result-unreadable", "unanswered-after-fix", "unrunnable")
+#: The owner of a review state.
+REVIEWER_OWNER = "reviewer"
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -46,6 +53,15 @@ _DEFAULT_KEYS = frozenset(
 
 #: The first rules level whose rules are all in the table (SY-DEC-040, amended 2026-12-06).
 RULES_IN_TABLE = 9
+#: The rules level that reads a decision state's `auto-direct` (sy-fix-diff-hold-auto-direct): a
+#: table names it only at this level or later, so a release that cannot replay the table's own
+#: direct never runs an item pinned to one, and a deployment adopts it only once its setting
+#: names this level (sortyard.definitions.ADOPT_LEVEL_ENV). The shipped tables stay below it.
+AUTO_DIRECT_LEVEL = 10
+#: The work states whose Jobs run in fix mode (sortyard.lane.worker.MODES; a test holds them
+#: equal): the only states a review's `findings` may lead to, so findings are handed to a fix,
+#: never to a build that starts the work over.
+FIX_MODE_STATES = ("fixing", "fixing-checks")
 _RULE_KEYS = frozenset(
     {
         "review",
@@ -57,8 +73,12 @@ _RULE_KEYS = frozenset(
         "always-person",
         "running",
         "answers",
+        "auto-direct",
     }
 )
+#: The answer a decision state's `auto-direct` gives (sy-fix-diff-hold-auto-direct): one more fix
+#: round, with the held review's findings.
+DIRECT = "direct"
 
 
 # The bounds of `slot = { release-after = "<duration>" }` (sy-escalated-slot-grace).
@@ -164,6 +184,10 @@ class State:
     #: On a decision state (D3): by the cause of a question, the answers a person may give it.
     #: Empty: the table names none, and any of its answers is asked for as before.
     answers: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: On a decision state (sy-fix-diff-hold-auto-direct): the outcomes the table answers `direct`
+    #: itself, once per item, handing the fix the held review's findings whole. A second such
+    #: question on the item goes to a person as before. Empty: none (a person answers).
+    auto_direct: tuple[str, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -416,13 +440,25 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
         for cause, words in rules["answers"].items():
             if unknown := sorted(set(words) - set(state.next)):
                 raise _fail(name, f"answers.{cause} names {unknown}, which are not its answers")
-    decides = {"not_by_table", "always_person", "answers"} & set(rules)
+    if "auto-direct" in raw:
+        rules["auto_direct"] = _words(name, "auto-direct", raw["auto-direct"])
+        if state.decision and state.next.get(DIRECT) != FIX:
+            # The table's own direct is one more fix round (R9): never a terminal, a merge or
+            # anything else a direct could name.
+            raise _fail(name, f"auto-direct answers {DIRECT}, which must lead to {FIX}")
+    decides = {"not_by_table", "always_person", "answers", "auto_direct"} & set(rules)
     if decides and not state.decision:
-        raise _fail(name, "not-by-table, always-person and answers are a decision state's rules")
+        raise _fail(
+            name,
+            "not-by-table, always-person, answers and auto-direct are a decision state's rules",
+        )
     if state.terminal and rules:
         raise _fail(name, "a terminal state has no rules")
     if state.decision and set(rules) - decides:
-        raise _fail(name, "a decision state takes only not-by-table, always-person and answers")
+        raise _fail(
+            name,
+            "a decision state takes only not-by-table, always-person, answers and auto-direct",
+        )
     return replace(state, **rules)
 
 
@@ -459,6 +495,12 @@ def _targets(state: State) -> set[str]:
 #: The owner of a planning stage (G3, I116's stage, plan P9): it resolves an item's needs and
 #: prerequisite items before the item takes a lane slot.
 PLANNER_OWNER = "dependency-planner"
+#: The owner of the build and fix Jobs: the fix an `auto-direct` leads to is one of its states.
+EXECUTOR_OWNER = "executor"
+#: The owner of a state only a person's decision request leaves (sortyard.kernel.item).
+PERSON_OWNER = "person"
+#: The outcome a held fix-diff review gives on a table without unanswered-after-fix.
+UNANSWERED_AFTER_FIX, UNRUNNABLE = "unanswered-after-fix", "unrunnable"
 #: The planner's outcome for a need the lane file does not declare: a table whose planning stage
 #: takes it leads it to a decision, which asks a person (G3).
 UNKNOWN_NEED = "unknown-need"
@@ -558,6 +600,60 @@ def load(text: str) -> StateTable:
                 raise _fail(
                     state.name, "a decision answers in one pass; it cannot lead to a decision"
                 )
+        # A review that held its head (R9: a fix's diff with a security or data-loss finding
+        # open, or a result not read whole) stops at a decision, which a person or the table's
+        # auto-direct answers with the held findings: never straight on to a fix (or any other
+        # work) that would be sent without them.
+        for held in HELD_OUTCOMES:
+            routed = state.next.get(held)
+            if routed is not None and (routed not in states or not states[routed].decision):
+                raise _fail(
+                    state.name,
+                    f"{held} must lead to a decision, not {routed!r}: a held review is never"
+                    " sent on without its findings",
+                )
+        # A review that takes none of the outcomes the lane gives a result no one could read
+        # whole (R9, review-result-lost-on-repack) ends that stay by its default: one that leads
+        # to a fix or a build would send the executor on without the review's findings.
+        fallen = state.default.to if state.default is not None else None
+        if (
+            (state.owner == REVIEWER_OWNER or state.review is not None)
+            and not any(o in state.next for o in UNREADABLE_FALLBACKS)
+            and fallen in states
+            and states[fallen].owner == EXECUTOR_OWNER
+        ):
+            raise _fail(
+                state.name,
+                f"a review that takes none of {', '.join(UNREADABLE_FALLBACKS)} may not default"
+                f" to {fallen!r}: a result no one read whole would send a fix without findings",
+            )
+        reviews = state.owner == REVIEWER_OWNER or state.review is not None
+        if reviews and UNANSWERED_AFTER_FIX not in state.next:
+            # A review of a fix's diff that holds a security or data-loss finding on a table
+            # without unanswered-after-fix gives unrunnable (sortyard.lane.worker
+            # fix_diff_bounded), and one with no route for it ends by its default: neither may
+            # send the executor on with the held findings open (R9).
+            fell = state.next.get(UNRUNNABLE) or (
+                state.default.to if state.default is not None else None
+            )
+            if fell in states and states[fell].owner == EXECUTOR_OWNER:
+                raise _fail(
+                    state.name,
+                    f"a review that does not take {UNANSWERED_AFTER_FIX} may not lead"
+                    f" {UNRUNNABLE} (or its default) to {fell!r}: a held security finding"
+                    " would go on to the executor without a person",
+                )
+        if (
+            reviews
+            and not any(s.decision for s in states.values())
+            and not any(s.owner == PERSON_OWNER for s in states.values())
+        ):
+            # A person-only review outcome on a table with no decision stops in a state a
+            # person owns (an ask, which gives the lane slot back): the table needs one.
+            raise _fail(
+                state.name,
+                "a table with a review and no decision needs a state the person owns",
+            )
         if state.owner == PLANNER_OWNER and not _asks_unknown(state, states):
             # The planner answers unknown-need for a need the lane file does not declare (one
             # a build found, too): only a person can say what the item does without it.
@@ -569,6 +665,42 @@ def load(text: str) -> StateTable:
             repeat_target = state.next[state.default.on_repeat]
             if repeat_target in RESOLVED or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
+            # An outcome the table answers direct itself must be one the table can bring here:
+            # an outcome of another state that leads to this decision.
+            brought = {
+                o
+                for s in states.values()
+                if not s.decision
+                for o, t in s.next.items()
+                if t == state.name
+            }
+            if unknown := sorted(set(state.auto_direct) - brought):
+                raise _fail(
+                    state.name,
+                    f"auto-direct names {unknown}, which no state's outcome leads here",
+                )
+            # Each state that brings such an outcome here is a review whose findings go to a fix
+            # Job: the table's own direct sends the item there, with the held findings.
+            for s in states.values():
+                if s.decision or not any(
+                    o in state.auto_direct and t == state.name for o, t in s.next.items()
+                ):
+                    continue
+                fix = states.get(s.next.get("findings", ""))
+                if (
+                    fix is None
+                    or fix.decision
+                    or fix.terminal
+                    or fix.queue
+                    or (fix.owner != EXECUTOR_OWNER)
+                    or fix.name not in FIX_MODE_STATES
+                ):
+                    raise _fail(
+                        state.name,
+                        f"auto-direct: state {s.name!r} brings {sorted(state.auto_direct)} here, "
+                        "and its findings lead to no fix Job (a work state the executor owns "
+                        f"that runs in fix mode: {list(FIX_MODE_STATES)})",
+                    )
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
@@ -600,6 +732,12 @@ def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> 
     keys = _RULE_KEYS & set(raw)
     if keys and version < RULES_IN_TABLE:
         raise _fail(name, f"{sorted(keys)}: rules level {RULES_IN_TABLE} keys (version = 9)")
+    if "auto-direct" in raw and version < AUTO_DIRECT_LEVEL:
+        raise _fail(
+            name,
+            f"auto-direct is a rules level {AUTO_DIRECT_LEVEL} key "
+            f"(version = {AUTO_DIRECT_LEVEL}); this table is level {version}",
+        )
     state = _state(name, {k: v for k, v in raw.items() if k not in _RULE_KEYS}, reasons)
     return _rules(name, raw, state) if keys else state
 
@@ -699,6 +837,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 states[state.name]["rules"]["answers"] = {
                     k: list(v) for k, v in state.answers.items()
                 }
+            if state.auto_direct:  # only when set, so an earlier record reads back the same
+                states[state.name]["rules"]["auto_direct"] = list(state.auto_direct)
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
@@ -727,6 +867,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "start": _duration(raw.get("start")),
         "release_after": _duration(raw.get("release_after")),
         "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
+        "auto_direct": tuple(raw.get("auto_direct") or ()),
     }
 
 

@@ -134,6 +134,23 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   `output-unavailable`, `unrelated-failure`, `unanswered-after-fix`, `result-unreadable`, and
   causes `no-progress`, `output-unavailable`;
 - `always-person` causes `no-progress`, `output-unavailable`;
+- no `auto-direct`: that key (sy-fix-diff-hold-auto-direct) is a rules level 10 key, set in no
+  shipped table (nor the spec-stage or design-stage tables made from it). A project's own level
+  10 table turns it on, adopted only once the deployment names level 10 in
+  `SORTYARD_ADOPT_LEVEL` (every kernel and worker that may run its items replays it). There the
+  first question on an item with a listed outcome (`unanswered-after-fix`) is answered `direct`
+  by the table itself, and the fix the held review's `findings` lead to (a state in fix mode,
+  never the build) is handed its findings whole, as a person's `direct` with `carry_held`. Only
+  on a report the lane proves whole (read back by its digest, or `dropped: 0` said by a worker
+  that counts on a message it did not cut: `whole` on the outcome; the worker decides this on
+  the message as finally packed, and one it cut says `clipped` and names its digest; a findings
+  report is never sent as a failure: the digest goes on first, trailing findings leave the message
+  until it fits, and one whose digest alone cannot fit is sent `result-unreadable`, naming the kept
+  log and the digest: the lane reads the report back whole by the digest first and answers from
+  it, and only one it cannot read back is put to a person), and only as the final answer: a cause under
+  `always-person` or `not-by-table`, a merge-gate hold, or a second such question on the item
+  goes to a person, as do findings left out, the overflow slot, or earlier findings of unknown
+  answer (R9). The checker refuses a review's `findings` that lead to no fix-mode state;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)
@@ -152,7 +169,8 @@ answer except `waive`, `defer` and `accept-out-of-scope` on a grave finding (tho
 
 [`decide`](../../../src/sortyard/lane/runtime.py#L650) runs in the kernel. A question whose detail carries the rule
 `fix-diff-review` is answered `escalate` before any policy is read (a held review of a fix's
-diff always goes to a person). Otherwise it reads the item's pinned policy (or the deployment's,
+diff goes to a person, except the first one on an item whose table lists its outcome in
+`auto-direct`, which the interpreter answers `direct` without asking this step). Otherwise it reads the item's pinned policy (or the deployment's,
 for an item admitted before pins), asks `Policy.decide`, and adds what a person's answer carries
 ([`policy.detail`](../../../src/sortyard/kernel/policy.py#L118): the head to go on from, findings closed or carried, a
 person's direction, an input version).
@@ -230,7 +248,39 @@ The request never reaches a running agent; it is a signal to the workflow betwee
 
 - [R9. No finding is dropped](../doctrine.md#r9-no-finding-is-dropped): `result-unreadable` and
   `unanswered-after-fix` are `not-by-table`, so they reach a person; a held fix-diff review is
-  escalated by the decision step whatever the policy says; closing a grave finding takes an
+  escalated by the decision step whatever the policy says, and so is `result-unreadable`, which
+  no policy answers (`PERSON_ONLY` in `kernel/policy.py`: its findings are not in hand, so the
+  fixer is never sent without them). On a table before `result-unreadable` the lane gives the
+  same stop as `unanswered-after-fix` (or `unrunnable`), marked `person_only`
+  (`PERSON_ONLY_MARK`), which no policy, item default or table answers either, `auto-direct`
+  included: the decision checks the mark first, before any table entry. A person-only
+  outcome ends its stay before any outcome filter or pinned route: it goes to the decision, or,
+  on a pinned table with no decision state, to the state a person owns (cause `person-stop`:
+  an ask, whose stay gives the lane slot back). A fix-diff hold on a table without
+  `unanswered-after-fix` is `unrunnable`, marked `person_only` too. A held review the table's
+  `auto-direct` does not answer goes by the decision's person route (an answer leading to a
+  state the person owns), never an on-repeat answer that leads elsewhere; a decision with no
+  person route sends it to its on-repeat answer. Wherever a person-only stop lands (the person
+  route, that on-repeat wait, or the ask on a table with no decision), its stay is opened in one
+  place with no limit and no default: no owner is dispatched, the state's timer and default and
+  any on-repeat fallback never move it, and only a person's request (or their answer to the ask
+  they own) leaves it (`_hold_for_person`). All of this is behind
+  the workflow patch `PERSON_STOP_PATCH`, so a history recorded before it replays as it ran.
+  The stop is checked at expiry too: a person-only stop entered before that patch (its timer
+  armed) takes no default when the timer fires after this code is deployed; the item stays held,
+  with no new timer, until a person answers. That branch is behind `EXPIRY_HOLD_PATCH`, so a
+  history whose timer already took the default replays as it ran. No record shape is
+  classified beyond that: one rule at fixer dispatch covers every other route. A fix stay
+  (`fixing`, `fixing-checks`) never opens with no finding to fix (no `findings` entry, no
+  `finding` text) and no person's direction (a person's request answering the decision that led
+  there). Whatever led there (a timer's default, a decision's, an on-repeat wait's, any table or
+  level, a legacy `unrunnable` recording only a head and reason), the item goes instead to the
+  person's stop (the decision's person route, else the table's first person-owned state), cause
+  `person-stop`, held there with no timer and no default (`_unfounded_fix`). That branch is
+  behind `FIX_DISPATCH_HOLD_PATCH`, so a history that dispatched such a fix replays as it ran.
+  checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
+  fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
+  executor, and a table with a review, no decision and no person's state. Closing a grave finding takes an
   admin ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); a person's answer carries open findings forward
   (`carry`, [item.py:813](../../../src/sortyard/kernel/item.py#L813)).
 - [R4. Collect before delete](../doctrine.md#r4-collect-before-delete): the workflow's record step

@@ -64,6 +64,9 @@ SCOPE_ACCEPTING = ("waive", "accept-out-of-scope")
 #: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.
 ADD_TO_SET = "add-to-set"
 DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
+#: The longest reason a directing answer carries (sy-direction-no-silent-cut): a person's words
+#: reach the agent whole up to it, and requestItemChange refuses a longer one (422), never cuts it.
+DIRECTION_LIMIT = 8000
 #: Where a person's answer to an unagreed design (SY-DEC-046) sends it, as its decision records.
 REDESIGN = {
     "continue": "design-review again, of the same design",
@@ -86,6 +89,34 @@ INTERVENING = (UNANSWERED_AFTER_FIX, UNRELATED_FAILURE)
 #: verdict is taken or the recheck ends at a decision: the head the held review saw, and that
 #: the review of a new head is a full review of the whole change (R9), never a fix-diff one.
 RECHECK_HELD, FULL_REVIEW = "recheck_held", "full_review"
+#: The outcomes no policy answers (R9, review-result-lost-on-repack): a review whose whole result
+#: could not be read (`result-unreadable`: not from the termination message even as its digest,
+#: nor back from the kept log by it). Its findings are not in hand, so any answer that sends the
+#: item on (a direct to a fix, a resume) would go on without them: a person decides, before any
+#: policy rule is read, as the table never answers it either (not-by-table).
+PERSON_ONLY = ("result-unreadable",)
+#: The mark the lane puts on such a result's outcome whatever name the item's pinned table takes
+#: it by (`result-unreadable`, or a table before it: `unanswered-after-fix`, else `unrunnable`):
+#: a question whose detail carries it is a person's, as a PERSON_ONLY outcome is. Only the lane
+#: sets it (sortyard.lane.worker._unreadable), never copied from what a Job wrote.
+PERSON_ONLY_MARK = "person_only"
+
+
+def person_only(question: Mapping[str, Any]) -> bool:
+    """Whether a decision's question is one no policy, item default or table answers: a
+    PERSON_ONLY outcome, or any outcome the lane marked PERSON_ONLY_MARK (R9)."""
+    if question.get("cause") != "outcome":
+        return False
+    detail = question.get("detail")
+    marked = isinstance(detail, Mapping) and detail.get(PERSON_ONLY_MARK) is True
+    return marked or question.get("outcome") in PERSON_ONLY
+
+
+#: How a person reverses the escalation of a person-only outcome.
+PERSON_ONLY_REVERSE = (
+    "A person reads the review's whole result from its kept log and sends the item a decision"
+    " request."
+)
 
 
 @dataclass(frozen=True)
@@ -93,6 +124,11 @@ class Policy:
     rules: tuple[Mapping[str, str], ...] = ()
 
     def decide(self, question: Mapping[str, Any]) -> dict[str, str] | None:
+        if person_only(question):
+            # A person-only outcome (PERSON_ONLY, or marked PERSON_ONLY_MARK): escalated before
+            # any rule is read, whatever the rules say. A person's request on it is a request,
+            # never this question.
+            return {"answer": "escalate", "reverse": PERSON_ONLY_REVERSE}
         request = question.get("request")
         request = request if isinstance(request, Mapping) else {}
         by = request.get("by")
@@ -244,8 +280,10 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
             **({"follow_up": request["follow_up"]} if request.get("follow_up") else {}),
         }
         return found
-    found["finding"] = f"{answer}: {reason}"[:1000]
-    found["direction"] = reason[:1000]
+    # Whole (R9 spirit: what a person decided reaches the agent whole): requestItemChange refuses
+    # a longer reason, so the bound only guards a request recorded before it did.
+    found["finding"] = f"{answer}: {reason[:DIRECTION_LIMIT]}"
+    found["direction"] = reason[:DIRECTION_LIMIT]
     if asked.get("outcome") == UNAGREED and answer in REDESIGN:
         # A design its one revision round did not agree (SY-DEC-046): the record says where the
         # answer sends it, continue to a new review of the same design, direct to the designer.
