@@ -797,3 +797,29 @@ def _ids() -> tuple[str, str]:
     from tests.test_lane_worker import TENANT
 
     return TENANT, "ITEM-1"
+
+
+@requires_postgres
+def test_launch_path_case_4_a_log_without_its_end_marker_keeps_the_job_pending() -> None:
+    """CASE 4, through the release: a Job whose containers ended, one of whose logs ends without
+    its end marker (cut short), is not read as collected whole: it is kept, pending. Once the
+    end marker is readable, the next sweep collects and deletes it."""
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+    from tests.test_two_party_audit_runs import _item_row, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_collector(connect, launcher)
+            _item_row(connect)
+            name = _launched(w, launcher, stay)
+            w.cluster.finish(name, result("built"))
+            pod = w.cluster._pod_of(name)["metadata"]["name"]
+            printed = w.cluster.printed[(pod, "agent")]
+            end = printed.pop()  # the agent's stream, cut before its end marker
+            # Not read as whole: the release keeps the Job (pending), to be read again.
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name]
+            printed.append(end)  # its end marker readable: whole
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
