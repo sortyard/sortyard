@@ -1425,7 +1425,7 @@ def brief(
         if layer is not None:
             made[PROJECT_AGENT_KEY] = layer
         lines = lines[:3] + _plain_review(made, work, detail)
-        made["head"] = None
+        made["head"] = detail.get("head") if "recorded" in detail else None  # pinned: v4 only
         made["text"] = "\n".join(lines) + "\n"
         return made
     lines += filed_finding(work.filed)  # a review finding filed in the backlog
@@ -3072,6 +3072,8 @@ class Launcher:
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
         if self._plain(tenant, item, call.get("detail")):  # sy-plain-retry-fresh-review
             plain = {k: v for k, v in (call.get("detail") or {}).items() if k in PLAIN_KEEPS}
+            if "recorded" in (call.get("detail") or {}):  # its head pinned as any review's
+                plain["recorded"] = None  # (never a list: a verify round is not a plain one)
             call = {**call, "detail": {**plain, PLAIN_BRIEF: True}}
         layer = chosen[PROJECT_AGENT_KEY]
         made = brief(MODES[state], work, call, self._config, chosen["agent"], layer, False)
