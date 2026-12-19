@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
+import pathlib
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
@@ -37,6 +39,7 @@ from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
 from tests.kernel_db import SPEC, enter
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.runtime_harness import Service, drive, world
 from tests.worker_harness import LANE
 
 A, B, C = ("a" * 40, "b" * 40, "c" * 40)
@@ -439,6 +442,58 @@ def test_a_long_direction_is_kept_whole_in_the_decision_record_and_handed_to_the
         assert detail["finding"] == f"direct: {long}"
     fix = [c for c in ran["calls"] if c["state"] == "fixing"][-1]
     assert fix["detail"]["direction"] == long
+
+
+@requires_postgres
+def test_a_direction_at_the_limit_is_kept_whole_on_the_fixing_stay_it_sent_and_in_its_brief(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-direction-no-silent-cut, through the production lane: a person directs a fix of a held
+    review with a reason of DIRECTION_LIMIT (8000) characters. The fixing stay that answer sent,
+    as GET /items/{id}/runs serves it and linked to the request by its id, records the direction
+    whole, and the fix's brief quotes it whole."""
+    words = "Keep the rule in one place; every caller goes through it. "
+    long = (words * (policies.DIRECTION_LIMIT // len(words) + 1))[: policies.DIRECTION_LIMIT - 5]
+    long += " END."
+    assert len(long) == policies.DIRECTION_LIMIT
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt",
+                   "review": "review-introduce-security"}  # fmt: skip
+        async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
+            admitted = w.admit("LONG-FIX", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+
+            def fixes() -> list[dict[str, Any]]:
+                return [b for b in w.ran if b["mode"] == "fix"]
+
+            try:
+                await drive(w, service, lambda: w.path("LONG-FIX")[-1:] == ["escalated"], "held")
+                assert fixes() and len(fixes()) == 1, w.path("LONG-FIX")
+                sent = {"answer": "direct", "reason": long}
+                reply = w.api.ws("POST", "/items/LONG-FIX/requests", "operator", sent)
+                assert reply.status == 202, reply.body
+                request_id = reply.body["id"]
+                await drive(w, service, lambda: len(fixes()) == 2, "the directed fix")
+            finally:
+                await service.kill()
+            runs = w.api.ws("GET", "/items/LONG-FIX/runs", "viewer")
+            assert runs.status == 200, runs.body
+            sent_by = [
+                r for r in runs.body["items"]
+                if r["state"] == "fixing"
+                and (r["detail"] or {}).get("answered", {}).get("request") == request_id
+            ]  # fmt: skip
+            assert len(sent_by) == 1, runs.body["items"]
+            (stay,) = sent_by
+            assert stay["detail"]["direction"] == long
+            # (Its `finding` is withheld from every read by `handlers.redacted`, whatever its
+            # length: the direction is what the record serves of a person's words.)
+            text = fixes()[1]["text"]
+            assert "A person's direction for this fix" in text and json.dumps(long) in text
+
+    asyncio.run(scenario())
 
 
 def test_the_answers_rules_match_only_a_request_checked_against_the_question() -> None:

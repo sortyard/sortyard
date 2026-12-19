@@ -317,8 +317,8 @@ LONG = (
     "1. Keep the rule in env.py alone. 2. job.py only calls it. 3. Name the Secret by label. "
     "4. Leave the widget's reset as it is. "
 )
-LONG = (LONG * (3000 // len(LONG) + 1))[:2990] + " THE END."
-assert len(LONG) == 2999 and LONG.endswith("THE END.")
+LONG = (LONG * (3000 // len(LONG) + 1))[:2991] + " THE END."
+assert len(LONG) == 3000 and LONG.endswith("THE END.")
 
 
 @pytest.fixture
@@ -353,6 +353,11 @@ def test_a_direction_over_the_limit_is_refused_422_and_the_item_is_unchanged(
                        {"answer": answer_, "reason": reason})  # fmt: skip
         assert reply.status == 422, reply.body
         assert "8000" in reply.body["detail"] and str(over) in reply.body["detail"]
+    # A blank reason over the limit is told the limit and its length too, not a generic 422.
+    blank = api.ws("POST", f"/items/{item}/requests", "operator",
+                   {"answer": "direct", "reason": " " * over})  # fmt: skip
+    assert blank.status == 422, blank.body
+    assert "8000" in blank.body["detail"] and str(over) in blank.body["detail"], blank.body
     assert api.signals is not None and api.signals.sent == []
     assert api.ws("GET", f"/items/{item}", "viewer").body == before
     assert requests_of(api, item).body["items"] == []
