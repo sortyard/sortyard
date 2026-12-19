@@ -32,6 +32,9 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    # A hung run ends here as a failure the CI adapter reads, instead of GitHub's 6h default.
+    # Normal runs take 24-32 min (2026-12-19); sy-hung-ci-caught-in-an-hour derives the stay ceiling.
+    timeout-minutes: 60
     # The migration + ledger tests (tests/test_migrations.py) need a real Postgres; they are
     # required here, never skipped.
     services:
