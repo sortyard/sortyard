@@ -13,11 +13,11 @@ behind the mark and the queue's answer).
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import Any
 
-from sortyard.engine.testing import time_skipping_engine
+from sortyard.engine import Registry
+from sortyard.engine.testing import replay_failure, time_skipping_engine
 from sortyard.kernel import item as current_item
 from sortyard.kernel.item import MERGE_QUEUE, QUEUED_OUTCOME, send_outcome, start_item
 from sortyard.kernel.states import shipped
@@ -30,38 +30,11 @@ H = "a" * 40
 async def _replay(engine: Any, identifier: str, code: Any) -> str | None:
     """Replay the workflow's recorded history under `code` (a module with `register`), as a
     worker of that release would on a rollback; the replay's failure, or None."""
-    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
-
-    from sortyard.engine import Registry
-    from sortyard.engine import _temporal as engine_module
-
-    async def run() -> str | None:
-        history = await engine._client.get_workflow_handle(identifier).fetch_history()
-        states = [*shipped().states.values()]
-        owners = {s.owner: (lambda call: None) for s in states if s.owner is not None}
-        registry = Registry()
-        code.register(registry, owners=owners, decide=lambda q: None, record=lambda e: None)
-        serving_code = engine_module._Serving(registry, ThreadPoolExecutor(1))
-
-        class Replaying(dict):  # type: ignore[type-arg]
-            """The replayer's own task queue serves `code`; a live worker's, its own."""
-
-            def __missing__(self, key: str) -> Any:
-                return serving_code
-
-        kept = engine_module._SERVING
-        engine_module._SERVING = Replaying(kept)
-        try:
-            replayer = Replayer(
-                workflows=[engine_module._SortyardWorkflow],
-                workflow_runner=UnsandboxedWorkflowRunner(),
-            )
-            result = await replayer.replay_workflow(history, raise_on_replay_failure=False)
-        finally:
-            engine_module._SERVING = kept
-        return None if result.replay_failure is None else str(result.replay_failure)
-
-    return await run()
+    states = [*shipped().states.values()]
+    owners = {s.owner: (lambda call: None) for s in states if s.owner is not None}
+    registry = Registry()
+    code.register(registry, owners=owners, decide=lambda q: None, record=lambda e: None)
+    return await replay_failure(engine, identifier, registry)
 
 
 def _run(item: str, merging: list[Any]) -> tuple[Fakes, str | None]:

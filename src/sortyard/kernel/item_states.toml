@@ -93,6 +93,11 @@
 #                       back to CI, naming the failed check; a second ejection of the same head,
 #                       or any other removal from the queue (by hand), is no-progress: a person
 #                       decides. A table whose merging takes no no-progress waits for its limit.
+#                       From sy-merge-queue-v3 the limit's ask runs only in an item started
+#                       with the merge queue's mark, in a stay whose head the adapter enqueued;
+#                       it reads the queue state the observer saved and never enqueues (a head
+#                       an operator removed is no-progress). An App not granted merge_queues:
+#                       write is no-progress too, naming the grant; nothing is enqueued.
 #
 # Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
 # so an operator who asks for them after the review gets checks and a review again; the table's
