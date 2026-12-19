@@ -1288,24 +1288,31 @@ def _plain_review(
     named: str,
     verify: bool,
     diff_only: bool,
+    mask: Callable[[Any], Any] | None = None,
 ) -> list[str]:
     """The plain review brief (`PLAIN_BRIEF`): `head`, the brief's first lines (item, branches,
     time), then the task, where the spec and earlier findings are read, and the answer.
 
     The spec and every finding the review answers by ID are not in the text: they are handed
-    whole as data in the brief's file, `item_data` (R8), which the agent reads (the sandbox has
-    no API access, R7), so no ID it must answer is left unresolvable (R9)."""
+    as data in the brief's file, `item_data` (R8), which the agent reads (the sandbox has no API
+    access), so no ID it must answer is left unresolvable (R9). All of `item_data` goes through
+    `mask`, the one redaction the item's redacted findings path uses (sortyard.redaction.masked,
+    R7), so the mounted copy holds no credential-shaped text that path would not; without it
+    each finding goes as its key and kind alone, its text withheld."""
     item, branch = made["item"], made["branch"]
     recorded = detail.get("recorded") if verify else None
     earlier = detail.get("earlier") if diff_only else None
     grown = detail.get("scope_growth") if diff_only else None
     found = [f for f in [*(recorded or ()), *(earlier or ())] if isinstance(f, Mapping)]
-    made["item_data"] = {
+    data = {
         "item": item,
-        "spec": work.spec,
-        "findings": found,
+        "spec": dict(work.spec),
+        "findings": [dict(f) for f in found]
+        if mask is not None
+        else [{k: f[k] for k in ("key", "kind") if k in f} for f in found],
         **({"scope_growth": grown} if isinstance(grown, list) and grown else {}),
     }
+    made["item_data"] = mask(data) if mask is not None else data
     lines = [
         *head,
         f"This is a code review of the change on {branch} against {work.base}.",
@@ -1364,9 +1371,11 @@ def brief(
     agent: Sequence[str] = (),
     layer: str | None = None,
     lessons: bool = True,
+    mask: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told.
     `layer`: the project agent layer's source when the Job gets it (`PROJECT_AGENT_KEY`).
+    `mask`: the one redaction (sortyard.redaction.masked) the plain brief's data goes through.
     `lessons`: with the approved team lessons block (`lessons_block`) when it fits; False: the
     ordinary brief (the launcher adds the block to the brief it writes)."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
@@ -1619,7 +1628,9 @@ def brief(
         if detail.get(PLAIN_BRIEF) is True:  # the one retry after a refusal of this head
             made["brief"] = PLAIN
             made["head"] = detail.get("head")  # pinned: only the refused commit is reviewed
-            lines = _plain_review(made, work, detail, lines[:3], answer, named, verify, diff_only)
+            lines = _plain_review(
+                made, work, detail, lines[:3], answer, named, verify, diff_only, mask
+            )
     elif mode == SPEC:
         lines += [SPEC_RULE.format(base=work.base)]
     elif mode == DESIGN:
@@ -1665,7 +1676,7 @@ def brief(
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
         again = detail | marker | ({"outcomes": given} if given is not None else {})
-        return brief(mode, work, {**call, "detail": again}, config, agent, layer, lessons)
+        return brief(mode, work, {**call, "detail": again}, config, agent, layer, lessons, mask)
     return with_lessons(made, lessons_block(mode, work, config)[0]) if lessons else made
 
 
@@ -3066,7 +3077,9 @@ class Launcher:
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
         layer = chosen[PROJECT_AGENT_KEY]
-        made = brief(MODES[state], work, call, self._config, chosen["agent"], layer, False)
+        made = brief(
+            MODES[state], work, call, self._config, chosen["agent"], layer, False, self._mask
+        )
         # The approved team lessons (sy-brief-fidemra-lessons), read once for the launch: added
         # to the brief written, or left off whole; a failed read never holds the Job.
         block, unavailable = lessons_block(MODES[state], work, self._config)
@@ -3122,6 +3135,7 @@ class Launcher:
                     agent,
                     held_layer,
                     False,
+                    self._mask,
                 )
                 again["trace"] = made["trace"]
             else:
@@ -3146,6 +3160,17 @@ class Launcher:
         # Secret of their own, never on its annotations: a capacity failover in place briefs
         # its Job with the same rounds (`_failover`), however long the bounded rounds are.
         history = json.dumps(made["history"], ensure_ascii=False) if "history" in made else None
+        # Its run records a plain brief before the Job is made (a launch retried after this one
+        # failed part way keeps the record): the brief of the Job there already when there is
+        # one (its annotation), else the one made here.
+        there = self._jobs.get(name)
+        if there is not None:
+            notes = there.get("metadata", {}).get("annotations") or {}
+            plain_before = notes.get(BRIEF_ANNOTATION) == PLAIN
+        else:
+            plain_before = made.get("brief") == PLAIN
+        if plain_before and self._briefed is not None:
+            self._briefed(tenant, item, dispatch, PLAIN)
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)
             self._jobs.launch(
                 job,
@@ -3156,7 +3181,7 @@ class Launcher:
                 history=history,
             )
         # Its run records the brief the held Job's ConfigMap carries, never one made and unused.
-        if given_plain == [True] and self._briefed is not None:
+        if given_plain == [True] and not plain_before and self._briefed is not None:
             self._briefed(tenant, item, dispatch, PLAIN)
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}

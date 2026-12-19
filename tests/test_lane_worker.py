@@ -84,6 +84,7 @@ from sortyard.lane.worker import (
     stored_wait,
 )
 from sortyard.lane.worker import brief as review_brief
+from sortyard.redaction import MASK, masked
 from tests.fake_jobs import FakeCluster
 from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
@@ -144,6 +145,8 @@ class World:
     #: recorded (tenant, item, dispatch, brief) (sy-review-refusal-plain-brief).
     refused: dict[str, str] = field(default_factory=dict)
     briefed: list[tuple[str, str, int, str]] = field(default_factory=list)
+    #: The findings each item's last review sent to a fix (rule fix-diff-review).
+    earlier: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -167,6 +170,8 @@ class World:
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
             refused_head=lambda tenant, item: self.refused.get(item),
             briefed=lambda *entry: self.briefed.append(entry),
+            last_findings=lambda tenant, item: self.earlier.get(item, []),
+            mask=masked,  # the one redaction, as the kernel service wires it
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
             layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
             compose=_compose if self.composing else None,
@@ -3321,7 +3326,7 @@ def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_findin
     detail = {"head": HEAD, "since": since, "earlier": earlier, "plain_brief": True}
     config = WorkerConfig(agents=AGENTS)
     reviewing = call("ITEM-1", "reviewing", 2, detail=detail)
-    made = review_brief("review", Work(LANE, "walwarden/app", SPEC), reviewing, config)
+    made = review_brief("review", Work(LANE, "walwarden/app", SPEC), reviewing, config, mask=masked)
     assert made["brief"] == "plain" and made["since"] == since
     assert '["e1"]' in made["text"] and "secret" not in made["text"]
     assert f"git diff {since} HEAD" in made["text"]
@@ -3390,3 +3395,92 @@ def test_the_review_after_a_refusal_is_briefed_plain_and_its_run_records_it(
         assert [r["detail"].get("brief") for r in reviews] == [None, "plain"], reviews
 
     asyncio.run(_run(tmp_path, 1, check))
+
+
+def test_a_credential_in_a_finding_is_masked_in_the_plain_briefs_mounted_configmap() -> None:
+    """R7: the plain brief's data (the spec and every finding it answers by ID) is mounted as
+    the item's redacted findings path serves it: through the one redaction. A synthetic
+    credential in a recorded finding (a verify round), in an earlier finding (a fix's diff),
+    in the spec, and in a held plain Job's brief written again, is masked in the ConfigMap the
+    Job mounts; each finding's ID and its text around the credential still resolve."""
+    leak = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    recorded = [{"key": "k1", "kind": "security", "text": f"logs the token {leak} on start"}]
+    earlier = [{"key": "e1", "kind": "security", "text": f"password={leak} is committed"}]
+    with world() as w:
+        for item in ("ITEM-1", "ITEM-2", "ITEM-3"):
+            w.refused[item] = HEAD
+        w.verdicts["ITEM-2"] = "cd" * 20  # a fix's diff since this commit
+        w.earlier["ITEM-2"] = earlier
+        w.repositories["ITEM-3"] = "walwarden/app"
+        w.lookup = lambda tenant, item: Work(  # type: ignore[method-assign]
+            LANE, "walwarden/app", {**SPEC, "outcome": f"no {leak} in logs"}
+        )
+        verify, diff = _briefs(
+            w,
+            [
+                ("ITEM-1", 1, {"head": HEAD, "recorded": recorded}),
+                ("ITEM-2", 2, {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": None}),
+            ],
+        )
+        # A launch retried for a plain Job whose brief is not written yet writes it again.
+        launcher = w.launcher()
+        launcher.launch(call("ITEM-3", "reviewing", 3, detail={"head": HEAD, "recorded": recorded}))
+        with w.cluster._lock:
+            w.cluster.objects.pop(("configmap", job_name(TENANT, "ITEM-3", 3)))
+        w.refused.pop("ITEM-3")  # the retry is told the Job's own (plain) brief by its annotation
+        w.launcher().launch(
+            call("ITEM-3", "reviewing", 3, detail={"head": HEAD, "recorded": recorded})
+        )
+        mounted = w.cluster.get("configmap", job_name(TENANT, "ITEM-3", 3))["data"][BRIEF_KEY]
+    again = json.loads(mounted)
+    for made in (verify, diff, again):
+        assert made["brief"] == "plain", made.get("brief")
+        # Everything but the item's own spec field, which every Job's brief carries as given.
+        assert leak not in json.dumps({k: v for k, v in made.items() if k != "spec"})
+        assert made["item_data"]["spec"]["outcome"] == f"no {MASK} in logs"
+    assert verify["item_data"]["findings"] == [
+        {"key": "k1", "kind": "security", "text": f"logs the token {MASK} on start"}
+    ]
+    assert again["item_data"] == verify["item_data"] | {"item": "ITEM-3"}
+    assert diff["item_data"]["findings"] == [
+        {"key": "e1", "kind": "security", "text": f"password={MASK} is committed"}
+    ]
+    assert '["e1"]' in diff["text"]
+
+
+def test_a_plain_brief_without_the_redaction_hands_each_finding_as_its_key_and_kind() -> None:
+    """With no redaction to read through (a launcher built without it), the plain brief's data
+    holds each finding's key and kind only: never text the redacted path would not serve."""
+    leak = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    recorded = [{"key": "k1", "kind": "security", "text": f"logs {leak}"}]
+    detail = {"head": HEAD, "recorded": recorded, "plain_brief": True}
+    made = review_brief(
+        "review",
+        Work(LANE, "walwarden/app", SPEC),
+        call("ITEM-1", "reviewing", 1, detail=detail),
+        WorkerConfig(agents=AGENTS),
+    )
+    assert made["item_data"]["findings"] == [{"key": "k1", "kind": "security"}]
+    assert leak not in json.dumps(made)
+
+
+def test_a_plain_brief_is_recorded_on_its_run_before_its_job_is_made() -> None:
+    """brief: plain is on the run before the Job is launched, so a launch that fails part way
+    and is retried still has it, and the retry records it once more, not otherwise."""
+    green = {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": None}
+    with world() as w:
+        w.refused["ITEM-1"] = HEAD
+        w.repositories["ITEM-1"] = "walwarden/app"
+        launcher = w.launcher()
+        seen: list[int] = []
+
+        def failing(*args: Any, **kwargs: Any) -> bool:
+            seen.append(len(w.briefed))
+            raise JobsError("POST jobs failed: OSError")
+
+        launcher._jobs.launch = failing  # type: ignore[method-assign]
+        with pytest.raises(JobsError):
+            launcher.launch(call("ITEM-1", "reviewing", 1, detail=green))
+        assert seen == [1] and w.briefed == [(TENANT, "ITEM-1", 1, "plain")]
+        w.launcher().launch(call("ITEM-1", "reviewing", 1, detail=green))
+        assert w.briefed == [(TENANT, "ITEM-1", 1, "plain")] * 2
