@@ -3328,3 +3328,174 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
             assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
 
     asyncio.run(scenario())
+
+
+# sy-rebuild-review-keeps-open-findings: a review of the same commit its last verdict's open
+# findings were raised on (a build that continued with no commit) closes none of them: each is
+# carried forward with its kind, never answered by omission or by a `verified` list (R9).
+def _same_head_reply(open_findings: list[dict[str, Any]], result: dict[str, Any]) -> Any:
+    """The launcher's reply to a review of the head its last verdict was given on, whose Job
+    ended with `result`: launched and observed as the lane runs it."""
+    from sortyard.lane.worker import job_name
+    from tests import test_lane_worker as lane
+
+    with lane.world() as w:
+        w.verdicts["ITEM-1"] = lane.HEAD
+        w.findings["ITEM-1"] = open_findings
+        detail = {"head": lane.HEAD, "recorded": None, "outcomes": ["unanswered-after-fix"]}
+        review = lane.call("ITEM-1", "reviewing", 6, detail=detail)
+        launcher = w.launcher()
+        launcher.launch(review)
+        message = json.dumps({"head": lane.HEAD, **result}, separators=(",", ":"))
+        w.cluster.finish(job_name(lane.TENANT, "ITEM-1", 6), message)
+        return launcher.observe(review)
+
+
+SECURITY = {"key": "token-in-log", "kind": "security", "text": "the token is logged"}
+NAMING = {"key": "naming", "kind": "other", "text": "the name says nothing"}
+
+
+@pytest.mark.parametrize("verified", [None, ["token-in-log"]])
+def test_case_1_an_approval_of_the_same_commit_leaves_the_security_finding_open(
+    verified: list[str] | None,
+) -> None:
+    """CASE 1 (and 5): the review of the rebuilt A approves, with or without naming the finding
+    'verified': no merge; unanswered-after-fix, for a person, the finding held as security and
+    recorded unanswered."""
+    said = {"verified": verified} if verified is not None else {}
+    reply = _same_head_reply([SECURITY], {"outcome": "approved", **said})
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert [f["key"] for f in reply["detail"]["findings"]] == ["token-in-log"]
+    assert reply["detail"]["findings"][0]["kind"] == "security"
+    fix_diff = reply["detail"]["fix_diff"]
+    assert (fix_diff["answered"], fix_diff["unanswered"]) == ([], [0]), fix_diff
+
+
+def test_case_1_a_re_raise_as_other_on_the_same_commit_keeps_the_kind_security() -> None:
+    """The same review raising the finding again as 'other' answers nothing: held as security."""
+    again = {**SECURITY, "kind": "other"}
+    reply = _same_head_reply(
+        [SECURITY], {"outcome": "findings", "finding": again["key"], "findings": [again]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert {f["kind"] for f in reply["detail"]["findings"]} == {"security"}
+    assert reply["detail"]["fix_diff"]["answered"] == []
+
+
+ANCHORED = {**SECURITY, "repository": "walwarden/app", "file": "src/log.py"}
+
+
+@pytest.mark.parametrize(
+    "again",
+    [
+        {"key": "token-in-log", "kind": "data-loss", "text": "rows are lost", "file": "db.py"},
+        {"key": "token-in-log", "kind": "other", "text": "fine now", "file": "other.py"},
+        {"key": "token-in-log", "kind": "security", "text": "still logged", "file": "x.py"},
+    ],
+    ids=["as-data-loss", "as-other", "as-security"],
+)
+def test_case_1_a_same_commit_re_raise_never_replaces_the_carried_finding(
+    again: dict[str, Any],
+) -> None:
+    """A review of the same commit re-raising the carried finding's key, under any kind, text or
+    anchor, replaces nothing: the carried finding is held exactly as recorded (text, anchor and
+    kind), and the re-raise is at most a new finding of its own."""
+    reply = _same_head_reply(
+        [ANCHORED], {"outcome": "findings", "finding": again["key"], "findings": [again]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    held = reply["detail"]["findings"]
+    assert held.count(ANCHORED) == 1, held
+    assert all(f == ANCHORED or f["text"] == again["text"] for f in held), held
+    new = [f for f in [*held, *reply["detail"]["noticed"]] if f != ANCHORED]
+    assert [f["kind"] for f in new] in ([again["kind"]], []), new
+    assert reply["detail"]["fix_diff"]["answered"] == []
+
+
+def test_case_2_a_carried_non_blocking_finding_stays_listed_beside_a_held_one() -> None:
+    """With a security and a non-blocking finding open on the same commit, the hold lists both:
+    the non-blocking one is not dropped by the hold (R9)."""
+    reply = _same_head_reply([ANCHORED, NAMING], {"outcome": "approved"})
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert reply["detail"]["findings"] == [ANCHORED, NAMING], reply
+
+
+@pytest.mark.parametrize("verified", [None, ["naming"]])
+def test_case_2_a_non_blocking_finding_is_carried_forward_and_stays_listed(
+    verified: list[str] | None,
+) -> None:
+    """CASE 2: as CASE 1 with a non-blocking finding: the approval stands, nothing is marked
+    answered, and the finding is carried unchanged on the approval (still listed on the item)."""
+    said = {"verified": verified} if verified is not None else {}
+    reply = _same_head_reply([NAMING], {"outcome": "approved", **said})
+    assert reply["outcome"] == "approved", reply
+    fix_diff = reply["detail"]["fix_diff"]
+    assert (fix_diff["answered"], fix_diff["unanswered"]) == ([], [0]), fix_diff
+    assert reply["detail"]["findings"] == [NAMING]
+    assert "verified" not in reply["detail"]
+
+
+# One key, one finding on the carry-forward path: an identical re-report is one finding, and a
+# distinct one under a carried key gets a key of its own, so one keyed answer (a person's direct
+# to a fixer) never marks two findings fixed (R9).
+def test_a_same_commit_identical_re_report_is_one_finding() -> None:
+    again = {k: v for k, v in ANCHORED.items() if k != "repository"}
+    reply = _same_head_reply(
+        [ANCHORED], {"outcome": "findings", "finding": again["key"], "findings": [again]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    every = [*reply["detail"]["findings"], *reply["detail"]["noticed"]]
+    assert every == [ANCHORED], every
+
+
+@pytest.mark.parametrize("kind", ["security", "other"])
+def test_a_distinct_report_under_a_carried_key_gets_a_key_of_its_own(kind: str) -> None:
+    new = {"key": "token-in-log", "kind": kind, "text": "a second leak", "file": "b.py"}
+    twice = {**new, "text": "a third leak", "file": "c.py"}
+    reply = _same_head_reply(
+        [ANCHORED], {"outcome": "findings", "finding": "token-in-log", "findings": [new, twice]}
+    )
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    every = [*reply["detail"]["findings"], *reply["detail"]["noticed"]]
+    keys = [f["key"] for f in every]
+    assert len(keys) == len(set(keys)) == 3, every
+    assert ANCHORED in every  # the carried finding keeps its key, text, anchor and kind
+    renamed = {f["text"]: f["key"] for f in every if f != ANCHORED}
+    assert renamed == {"a second leak": "token-in-log-new-1", "a third leak": "token-in-log-new-2"}
+
+
+def test_a_held_carried_finding_keeps_every_stored_field() -> None:
+    """The held copy of a carried finding is the stored one, its doctrine rule included."""
+    ruled = {**ANCHORED, "rule": "R9"}
+    reply = _same_head_reply([ruled], {"outcome": "approved"})
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert reply["detail"]["findings"] == [ruled], reply
+
+
+def test_the_fix_diff_brief_redacts_the_stored_anchor_and_text() -> None:
+    """The findings a new-commit review is handed reach its brief through the configured
+    redaction (R7): a stored anchor or text it masks never reaches the brief as stored."""
+    from sortyard.redaction import masked
+    from tests import test_lane_worker as lane
+
+    secret = "ghp_" + "A1b2C3d4" * 4
+    stored = {
+        "key": "token-in-log",
+        "kind": "security",
+        "text": f"logs {secret}",
+        "repository": "walwarden/app",
+        "file": f"conf/{secret}.env",
+        "rule": "R9",
+    }
+    with lane.world() as w:
+        w.verdicts["ITEM-1"] = "c" * 40  # the verdict was given on an earlier commit
+        w.findings["ITEM-1"] = [stored]
+        launcher = w.launcher()
+        launcher._mask = masked
+        review = lane.call("ITEM-1", "reviewing", 6, detail={"head": lane.HEAD})
+        launcher.launch(review)
+        made = lane._brief(w, "ITEM-1", 6)
+        assert "fix-diff-review" in made["text"], made["text"]
+        assert secret not in json.dumps(made), made["text"]
+        assert "token-in-log" in made["text"] and "walwarden/app" in made["text"]
+        assert w.findings["ITEM-1"] == [stored]  # kept as stored for carry-forward

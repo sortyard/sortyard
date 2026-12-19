@@ -130,6 +130,8 @@ class World:
     pool: CredentialPool | None = None
     reviewed: dict[str, str] = field(default_factory=dict)  # item -> its last verdict's head
     verdicts: dict[str, str] = field(default_factory=dict)  # last verdict's commit (T2)
+    #: The findings the item's last verdict left open (item -> findings: key, kind, text).
+    findings: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     #: The kept-log proof a sweep reads of a pre-gate Job (tenant, item, dispatch, job) -> True
     #: when the earlier kernel collected it whole; None: no collector, so no such proof.
     collected: dict[tuple[str, str, int, str], bool] = field(default_factory=dict)
@@ -160,6 +162,7 @@ class World:
             credentials=self.pool,
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
+            last_findings=lambda tenant, item: list(self.findings.get(item, [])),
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
             layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
             compose=_compose if self.composing else None,

@@ -2624,17 +2624,27 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
         # A review of a fix's diff that held findings for a person (rule fix-diff-review).
         held = row["state"] == "decision" and detail.get("rule") == policies.FIX_DIFF_RULE
-        verdict = verdict or held
+        # An approval lists no findings, except those a review of the same commit carried
+        # forward (rule fix-diff-review on a rebuilt head, sy-rebuild-review-keeps-open-findings),
+        # wherever the approval leads (merging, or the checks first): nothing answered them, so
+        # they are still open after it.
+        carried = (
+            row["cause"] == "outcome"
+            and row["state"] not in ("fixing", "decision")
+            and isinstance(detail.get("fix_diff"), dict)
+            and bool(detail.get("findings"))
+        )
+        verdict = verdict or held or carried
         if before["state"] != "reviewing" or not (verdict or row["cause"] == NO_PROGRESS):
             continue
         report = before["detail"] if isinstance(before["detail"], dict) else {}
-        found = _listed(detail.get("findings")) if row["state"] != "merging" else []
+        found = _listed(detail.get("findings")) if row["state"] != "merging" or carried else []
         entry = {
             "kind": "verify" if "fixed" in report else "review",
             "sequence": before["sequence"],
             "head": _head(report) or _head(detail),
             "at": _when(before["left_at"]),
-            "verdict": "findings" if found else "approved",
+            "verdict": "findings" if found and not carried else "approved",
             "findings": found,
             "open": len(found),
         }
