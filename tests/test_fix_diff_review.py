@@ -2284,19 +2284,20 @@ def test_every_new_key_is_its_own_after_the_worker_normalizes_it(key: str) -> No
     found.append({"key": "nf-r6-i1", "kind": "security", "text": "t4"})
     out, distinct = _distinct_keys({"findings": found}, carried, 6, True)
     keys = [f["key"] for f in out["findings"]]
-    if key == "nf-r6-i1":  # the carried key is one of this run's: no key of its own, held
-        assert not distinct, out
-        return
     assert distinct, out
-    assert keys == ["nf-r6-i0", "nf-r6-i1", "nf-r6-i2", "nf-r6-i3"], keys
+    if key == "nf-r6-i1":  # the carried key is one of this run's: the incoming are renamed past it
+        assert keys == ["nf-r6-i0", "nf-r6-i2", "nf-r6-i3", "nf-r6-i4"], keys
+    else:
+        assert keys == ["nf-r6-i0", "nf-r6-i1", "nf-r6-i2", "nf-r6-i3"], keys
     assert all(_worker_key(k) == k and masked(k) == k and len(k) <= 24 for k in keys), keys
     assert all(key not in k for k in keys if not key.startswith("nf-")), keys
     assert len({key, *keys}) == 5, keys
 
 
-def test_a_new_key_that_would_name_a_carried_finding_answers_nothing() -> None:
-    """A carried key of the same run and place as a new one (it cannot be given one of its
-    own): the reply answers nothing and a security finding stays held (R9)."""
+def test_a_new_key_that_would_name_a_carried_finding_renames_the_incoming_one() -> None:
+    """A carried key of the same run and place as a new one: the incoming finding is renamed
+    past it, the carried one keeps its key, the reply answers nothing and a security finding
+    stays held (R9)."""
     from sortyard.lane.worker import fix_diff_bounded
 
     carried = [{"key": "nf-r6-i0", "kind": "security", "text": "the token is logged"}]
@@ -2308,6 +2309,8 @@ def test_a_new_key_that_would_name_a_carried_finding_answers_nothing() -> None:
     assert out is not None and out["outcome"] == "unanswered-after-fix", out
     assert out["detail"]["fix_diff"]["answered"] == [], out
     assert carried[0] in out["detail"]["findings"], out
+    keys = [f["key"] for f in out["detail"]["findings"] + out["detail"]["noticed"]]
+    assert sorted(keys) == ["nf-r6-i0", "nf-r6-i1"], keys
 
 
 def _through_the_worker(head: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2357,3 +2360,60 @@ def test_a_credential_shaped_carried_key_and_a_re_raise_as_other_cannot_approve(
     assert every.index(new) not in reply["detail"]["fix_diff"]["answered"], reply["detail"]
     kinds = {f["key"]: f["kind"] for f in reply["detail"]["findings"]}
     assert kinds.get(new["key"]) == "security", reply["detail"]
+
+
+def _packed_result(head: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """The packed result a review Job's termination message carries for a reviewer's `findings`
+    verdict (the result worker's `_verdict`), read as the result itself: its keys as reported."""
+    from sortyard.services.worker import _verdict
+
+    out = _verdict("reviewed\n" + json.dumps({"verdict": "findings", "findings": findings}), head)
+    return {k: v for k, v in dict(out).items() if k != "full"}
+
+
+def _full_verdict(head: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """The whole result a review Job prints to its kept log, as the lane reads it back when the
+    packed one was cut (`full`): every finding through the result worker, its keys and texts
+    under full-verdict redaction."""
+    from sortyard.services.worker import Whole, _verdict
+
+    long = [{**f, "text": f["text"] + " " + "y" * 700} for f in findings]
+    out = _verdict("reviewed\n" + json.dumps({"verdict": "findings", "findings": long}), head)
+    assert isinstance(out, Whole), out  # cut to fit: the lane reads the whole one
+    return {k: v for k, v in out.whole.items() if k != "full"}
+
+
+@pytest.mark.parametrize("credential", ["leak-sk-" + "x" * 24, "sk-" + "q" * 30])
+def test_a_security_finding_held_from_a_packed_result_and_re_raised_redacted_stays_open(
+    credential: str,
+) -> None:
+    """A packed result keeps a credential-shaped key as reported; the whole result read back
+    from the kept log masks it. A security finding held from the packed result of a same-commit
+    review, re-raised in a redacted full verdict on the same head, stays open as security; and
+    the fix-diff review of a new commit that re-raises it, redacted, as `other` cannot approve
+    nor mark it answered (R9)."""
+    from sortyard.redaction import masked
+    from tests import test_lane_worker as lane
+
+    leak = {"key": credential, "kind": "security", "text": "the token is logged", "file": "a.py"}
+    packed = _packed_result(lane.HEAD, [leak])
+    assert packed["findings"][0]["key"] == credential, packed  # packed: kept as reported
+    held = _same_head_reply([NAMING], packed)
+    assert held["outcome"] == "unanswered-after-fix", held
+    every = held["detail"]["findings"]
+    (found,) = [f for f in every if f["kind"] == "security"]
+    # The same head, again: the same finding re-raised in a redacted full verdict.
+    full = _full_verdict(lane.HEAD, [{**leak, "kind": "other", "text": "still logged"}])
+    assert full["findings"][0]["key"] == masked(credential) != credential, full
+    again = _same_head_reply(every, full)
+    assert again["outcome"] == "unanswered-after-fix", again
+    assert found in again["detail"]["findings"], again["detail"]
+    assert again["detail"]["fix_diff"]["answered"] == [], again["detail"]
+    # The fix-diff review of a new commit re-raises it, redacted, as `other`: never approved.
+    still = again["detail"]["findings"]
+    _, reply = _new_commit_reply(still, full)
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert still.index(found) not in reply["detail"]["fix_diff"]["answered"], reply["detail"]
+    assert still.index(found) in reply["detail"]["fix_diff"]["unanswered"], reply["detail"]
+    kinds = [f["kind"] for f in reply["detail"]["findings"] if f["text"].startswith("still")]
+    assert kinds == ["security"], reply["detail"]
