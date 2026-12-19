@@ -616,9 +616,10 @@ class Items:
 
     def last_scope_growth(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The scope growth (sy-repeat-finding-redesign, CASE 2) the pushes of every fix round
-        since the item's diff was last approved (its last move from reviewing to merging, or a
-        person's closing answer at a scope-growth stop, which accepts the growth reported up to
-        it: sy-scope-waive-carries-to-merge) found,
+        since the item's diff was last approved (its last review whose recorded outcome is
+        approved, whatever state the table sends an approval to: sy-scope-growth-cutoff-review-
+        first; or a person's closing answer at a scope-growth stop, which accepts the growth
+        reported up to it: sy-scope-waive-carries-to-merge) found,
         as their outcomes recorded it, one entry per round's entry (an id already given out gets
         the later round's ordinal appended, counted up until no other entry has it): a review of
         a fix's diff covers every fix since, so it is told of all of their growth. Empty when
@@ -630,7 +631,9 @@ class Items:
                 "   AND r.cause = 'outcome'"
                 "   AND r.sequence > COALESCE((SELECT max(a.sequence) FROM sortyard.item_run AS a"
                 "     WHERE a.workspace_id = %(w)s AND a.item_id = %(i)s"
-                "       AND ((a.state = 'merging' AND a.from_state = 'reviewing')"
+                "       AND ((a.from_state = 'reviewing' AND a.cause = 'outcome'"
+                "           AND EXISTS (SELECT 1 FROM sortyard.event AS e WHERE e.id = a.event_id"
+                "             AND e.doc->'facts'->>'outcome' = 'approved'))"
                 "         OR (" + _SCOPE_ACCEPTED_RUN.format(a="a") + "))), 0)"
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
