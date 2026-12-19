@@ -484,6 +484,7 @@ def build(
         reviewed_commit=items.reviewed_commit,
         refused_head=getattr(items, "refused_head", None),
         briefed=getattr(items, "briefed", None),
+        issued=getattr(items, "plain_issued", None),
         served_findings=served_findings,
         revoke=github.revoke,
         current=items.stay_open,

@@ -3330,22 +3330,28 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
     asyncio.run(scenario())
 
 
-def test_a_fix_diff_finding_given_by_a_plain_id_is_the_earlier_finding_at_that_place() -> None:
+def test_a_fix_diff_finding_given_by_a_plain_id_is_read_only_through_the_issued_map() -> None:
     """sy-review-refusal-plain-brief CASE 4, the reply: a plain review of a fix's diff that
-    gives an earlier security finding again by the ID its brief named it by (round and index,
-    or place) leaves that finding unanswered, held for a person, never answered (R9)."""
-    from sortyard.lane.worker import fix_diff_bounded
+    gives an earlier security finding again by the ID its Job was issued leaves that finding
+    unanswered, held for a person (R9). The ID resolves only through the map issued at launch:
+    an issued ID equal to another finding's key is still the one it was issued for, and an ID
+    the map never issued is unreadable (None: a person's), never a new finding of its own."""
+    from sortyard.lane.worker import fix_diff_bounded, plain_map, plain_resolved
 
-    earlier = [{"key": "e0", "kind": "other"}, {"key": "e1", "kind": "security"}]
-    for plain_id in ("round-4-finding-1", "listed-finding-1"):
-        again = {"head": "a" * 40, "findings": [{"key": plain_id, "kind": "other"}]}
-        held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
-        assert held is not None and held["outcome"] == "unrunnable", held
-        assert held["detail"]["fix_diff"]["unanswered"] == [1]
-    # An ID past the findings sent names none of them: a new finding of its own kind.
+    earlier = [{"key": "round-4-finding-1", "kind": "other"}, {"key": "e1", "kind": "security"}]
+    served = [
+        {"round": 4, "kind": "review", "findings": [{"index": 0}, {"index": 1, "kind": "security"}]}
+    ]
+    issued = plain_map(earlier, served, False)
+    assert [e["id"] for e in issued] == ["round-4-finding-0", "round-4-finding-1"]
+    keys = [f["key"] for f in earlier]
+    again = {"head": "a" * 40, "findings": [{"key": "round-4-finding-1", "kind": "other"}]}
+    read = plain_resolved({"outcome": "findings", "detail": again}, issued, keys)
+    held = fix_diff_bounded(read, earlier, None)
+    assert held is not None and held["outcome"] == "unrunnable", held
+    assert held["detail"]["fix_diff"]["unanswered"] == [1]
     past = {"head": "a" * 40, "findings": [{"key": "round-4-finding-9", "kind": "other"}]}
-    new = fix_diff_bounded({"outcome": "findings", "detail": past}, earlier, None)
-    assert new is not None and new["outcome"] == "approved"
+    assert plain_resolved({"outcome": "findings", "detail": past}, issued, keys) is None
 
 
 @requires_postgres
@@ -3395,6 +3401,10 @@ def test_a_plain_fix_diff_review_after_a_refusal_resolves_every_earlier_finding_
         runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
         briefs = [r["detail"].get("brief") for r in runs if r["state"] == "reviewing"]
         assert briefs == [None, None, "plain"], briefs
+        # The IDs issued are on the plain run, served by blocking kind only: never the key (R7).
+        issued = [r["detail"].get("plain_ids") for r in runs if r["detail"].get("brief")]
+        assert issued == [[{"kind": "security"}]], issued
+        assert "token-in-log" not in json.dumps(runs)
 
     asyncio.run(_run(tmp_path, "review-security-refuse-fix-diff", check, adopted=None))
 

@@ -30,6 +30,7 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import ENDED, register, send_outcome, start_item, workflow_id
+from sortyard.kernel.policy import PERSON_ONLY_MARK
 from sortyard.kernel.preflight import (
     CAPACITY_MARGIN,
     ForTenant,
@@ -145,6 +146,9 @@ class World:
     #: recorded (tenant, item, dispatch, brief) (sy-review-refusal-plain-brief).
     refused: dict[str, str] = field(default_factory=dict)
     briefed: list[tuple[str, str, int, str]] = field(default_factory=list)
+    #: The plain IDs each plain Job was issued, as its run persisted them ((item, dispatch) ->
+    #: the map: each ID's source round, index and recorded key).
+    issued: dict[tuple[str, int], list[Any]] = field(default_factory=dict)
     #: The findings each item's last review sent to a fix (rule fix-diff-review).
     earlier: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     #: Each item's finding rounds as its redacted findings path serves them (getItemFindings).
@@ -152,6 +156,12 @@ class World:
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
+
+    def _brief_on_stay(
+        self, tenant: str, item: str, dispatch: int, brief: str, ids: list[Any]
+    ) -> None:
+        self.briefed.append((tenant, item, dispatch, brief))
+        self.issued[(item, dispatch)] = list(ids)
 
     def lookup(self, tenant: str, item: str) -> Work:
         assert tenant == TENANT, tenant
@@ -171,7 +181,8 @@ class World:
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
             refused_head=lambda tenant, item: self.refused.get(item),
-            briefed=lambda *entry: self.briefed.append(entry),
+            briefed=self._brief_on_stay,
+            issued=lambda tenant, item, dispatch: self.issued.get((item, dispatch)),
             served_findings=lambda tenant, item: self.served.get(item, []),
             last_findings=lambda tenant, item: self.earlier.get(item, []),
             mask=masked,  # the one redaction, as the kernel service wires it
@@ -3342,7 +3353,8 @@ def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_findin
     reviewing = call("ITEM-1", "reviewing", 2, detail=detail)
     made = review_brief("review", Work(LANE, "walwarden/app", SPEC), reviewing, config, mask=masked)
     assert made["brief"] == "plain" and made["since"] == since
-    assert '["listed-finding-0"]' in made["text"]  # no served round: by its place
+    assert '["unsourced-finding-0"]' in made["text"]  # no served round: by its place
+    assert [e["key"] for e in made.pop("plain_ids")] == ["e1"]  # kept for the run alone
     assert "secret" not in json.dumps(made) and '"e1"' not in json.dumps(made)
     assert f"git diff {since} HEAD" in made["text"]
     assert made["item_data"]["rounds"] == [] and made["head"] == HEAD  # pinned
@@ -3480,7 +3492,13 @@ def test_a_plain_brief_without_served_rounds_names_each_finding_by_its_place_alo
         call("ITEM-1", "reviewing", 1, detail=detail),
         WorkerConfig(agents=AGENTS),
     )
-    assert made["item_data"]["rounds"] == [] and made["recorded"] == ["listed-finding-0"]
+    assert made["item_data"]["rounds"] == [] and made["recorded"] == ["unsourced-finding-0"]
+    # The map of the IDs issued is kept for the run (persisted, never in the ConfigMap): the
+    # finding has no served place, so a reply to it goes to a person.
+    issued = made.pop("plain_ids")
+    assert issued == [
+        {"id": "unsourced-finding-0", "round": None, "index": None, "key": "k1", "kind": "security"}
+    ]
     assert leak not in json.dumps(made) and '"k1"' not in json.dumps(made)
 
 
@@ -3504,3 +3522,113 @@ def test_a_plain_brief_is_recorded_on_its_run_before_its_job_is_made() -> None:
         assert seen == [1] and w.briefed == [(TENANT, "ITEM-1", 1, "plain")]
         w.launcher().launch(call("ITEM-1", "reviewing", 1, detail=green))
         assert w.briefed == [(TENANT, "ITEM-1", 1, "plain")] * 2
+
+
+def _plain_stay(item: str, dispatch: int, detail: dict[str, Any]) -> dict[str, Any]:
+    return {**call(item, "reviewing", dispatch, detail=detail)}
+
+
+def test_a_verify_round_served_out_of_recorded_order_issues_each_id_by_its_source() -> None:
+    """The direction's second case (R9): a verify round served a new security finding before
+    the older unfixed one (its findings: fresh first), while the record holds the older one
+    first. The plain retry issues each recorded finding the ID of its own source round and
+    index, persists that map on its run before the Job is made, and reads its reply only
+    through it: `fixed` answers in recorded order, and a finding re-raised by an issued ID is
+    the recorded finding that ID was issued for."""
+    recorded = [
+        {"key": "old-leak", "kind": "security", "text": "older body"},
+        {"key": "new-leak", "kind": "security", "text": "newer body"},
+    ]
+    served = [
+        {"round": 1, "kind": "review", "findings": [{"index": 0, "kind": "security"}]},
+        {"round": 2, "kind": "fix", "findings": [{"index": 0, "kind": "security"}], "open": 1},
+        {"round": 3, "kind": "verify", "recorded": [{"index": 0, "kind": "security"}],
+         "findings": [{"index": 0, "kind": "security"}, {"index": 1, "kind": "security"}]},
+        {"round": 4, "kind": "fix", "findings": [], "open": 0},
+    ]  # fmt: skip
+    detail = {"head": HEAD, "recorded": recorded}
+    with world() as w:
+        w.refused["ITEM-1"] = HEAD
+        w.served["ITEM-1"] = served
+        (verify,) = _briefs(w, [("ITEM-1", 1, detail)])
+        issued = w.issued[("ITEM-1", 1)]
+        launcher = w.launcher()
+        stay = _plain_stay("ITEM-1", 1, detail)
+        # The older finding came from round 1, the newer from round 3's first place.
+        assert verify["recorded"] == ["round-1-finding-0", "round-3-finding-0"]
+        assert [(e["id"], e["key"]) for e in issued] == [
+            ("round-1-finding-0", "old-leak"),
+            ("round-3-finding-0", "new-leak"),
+        ]
+        assert "old-leak" not in json.dumps(verify) and "plain_ids" not in verify
+        again = {
+            "head": HEAD,
+            "fixed": "10",
+            "new": [{"key": "round-3-finding-0", "kind": "security"}],
+        }
+        read = launcher._plain_reply(
+            stay, TENANT, "ITEM-1", True, {"outcome": "findings", "detail": again}
+        )
+        assert read is not None and read["detail"]["new"] == [
+            {"key": "new-leak", "kind": "security"}
+        ]
+        assert read["detail"]["fixed"] == "10"
+
+
+def test_an_issued_plain_id_equal_to_another_findings_key_resolves_through_the_map() -> None:
+    """The direction's first case (R9): an issued plain ID that equals another recorded
+    finding's reviewer key never lets that key shadow it. A plain fix-diff reply re-raising
+    the security finding by its issued ID is that security finding, unanswered, held for a
+    person; and a reply naming an ID the map never issued, or answering a finding the map gave
+    no source, is unreadable: a person's, never approved."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    earlier = [
+        {"key": "round-4-finding-1", "kind": "other", "text": "an ordinary one"},
+        {"key": "token-in-log", "kind": "security", "text": "logs a token"},
+    ]
+    served = [
+        {
+            "round": 4,
+            "kind": "review",
+            "findings": [{"index": 0}, {"index": 1, "kind": "security"}],
+        },
+        {"round": 5, "kind": "fix", "findings": [{"index": 0}, {"index": 1}], "open": 0},
+    ]
+    detail = {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": None}
+    with world() as w:
+        w.refused["ITEM-1"] = HEAD
+        w.served["ITEM-1"] = served
+        w.verdicts["ITEM-1"] = "cd" * 20  # a fix's diff since this commit
+        w.earlier["ITEM-1"] = earlier
+        (diff,) = _briefs(w, [("ITEM-1", 1, detail)])
+        assert '["round-4-finding-0", "round-4-finding-1"]' in diff["text"]
+        assert [(e["id"], e["key"]) for e in w.issued[("ITEM-1", 1)]] == [
+            ("round-4-finding-0", "round-4-finding-1"),
+            ("round-4-finding-1", "token-in-log"),
+        ]
+        launcher = w.launcher()
+        stay = _plain_stay("ITEM-1", 1, detail)
+
+        def reply(*keys: str) -> Any:
+            found = [{"key": k, "kind": "other"} for k in keys]
+            given = {"outcome": "findings", "detail": {"head": HEAD, "findings": found}}
+            return launcher._plain_reply(stay, TENANT, "ITEM-1", False, given)
+
+        read = reply("round-4-finding-1")
+        assert read["detail"]["findings"] == [{"key": "token-in-log", "kind": "other"}]
+        held = fix_diff_bounded(read, earlier, None)
+        assert held is not None and held["outcome"] == "unrunnable", held
+        assert held["detail"]["fix_diff"]["unanswered"] == [1]
+        for unknown in ("round-4-finding-9", "round-9-finding-0", "unsourced-finding-0"):
+            person = reply(unknown)
+            assert person["outcome"] == "unrunnable", person
+            assert person["detail"][PERSON_ONLY_MARK] is True
+        # A map that gave a finding no source holds every reply for a person.
+        w.issued[("ITEM-1", 1)][1] = {**w.issued[("ITEM-1", 1)][1], "round": None}
+        approved = {"outcome": "approved", "detail": {"head": HEAD}}
+        person = launcher._plain_reply(stay, TENANT, "ITEM-1", False, approved)
+        assert person is not None and person["outcome"] == "unrunnable"
+        # A stay whose Job was not briefed plainly is read as before.
+        w.issued.clear()
+        assert reply("round-4-finding-1")["detail"]["findings"][0]["key"] == "round-4-finding-1"

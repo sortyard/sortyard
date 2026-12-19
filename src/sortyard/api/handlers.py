@@ -2040,7 +2040,8 @@ PRINTED = frozenset(
 # only, and only where that is one that blocks (sortyard.services.worker.BLOCKING); its `key`
 # and `text`, like anything else the reviewer wrote into it, are withheld, as is the `finding`
 # that names one of them, and whatever such a key holds that is not a list.
-FOUND = frozenset({"findings", "new", "noticed", "recorded", "outside"})
+# A plain brief's issued IDs (`plain_ids`: each one's source and recorded key) likewise.
+FOUND = frozenset({"findings", "new", "noticed", "recorded", "outside", "plain_ids"})
 BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
 # A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
 # checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's

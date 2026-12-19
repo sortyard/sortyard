@@ -14,6 +14,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
@@ -615,13 +616,32 @@ class Items:
             return None
         return str(row[1])
 
-    def briefed(self, tenant: str, item: str, dispatch: int, brief: str) -> None:
+    def briefed(
+        self, tenant: str, item: str, dispatch: int, brief: str, ids: list[Any] | None = None
+    ) -> None:
         """Record on the open stay of `dispatch` the brief its Job was given (`brief`: plain),
-        which the runs API serves with the stay's detail (migration 0054)."""
+        which the runs API serves with the stay's detail, and the plain IDs it issued (`ids`:
+        each ID's source round, index and recorded key; served by blocking kind only), the one
+        map its reply is read through (migration 0054)."""
         with self._connect() as conn:
             conn.execute(
-                "SELECT sortyard.brief_on_stay(%s, %s, %s, %s)", (tenant, item, dispatch, brief)
+                "SELECT sortyard.brief_on_stay(%s, %s, %s, %s, %s::jsonb)",
+                (tenant, item, dispatch, brief, json.dumps(list(ids or []))),
             )
+
+    def plain_issued(self, tenant: str, item: str, dispatch: int) -> list[Any] | None:
+        """The plain IDs the item's plain Job of `dispatch` was issued, as its run recorded them
+        (`briefed`), or None: no stay of that dispatch was briefed plainly."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail->'plain_ids' FROM sortyard.item_run AS r"
+                " JOIN sortyard.item AS i ON i.workspace_id = r.workspace_id AND i.id = r.item_id"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.dispatch = %s"
+                " AND r.detail->>'brief' = 'plain' AND r.detail ? 'plain_ids'"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item, dispatch),
+            ).fetchone()
+        return list(row[0]) if row is not None and isinstance(row[0], list) else None
 
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
