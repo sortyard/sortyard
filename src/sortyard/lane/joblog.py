@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
-from sortyard.lane.jobs import RUNNING, Jobs, JobStatus
+from sortyard.lane.jobs import RUNNING, Jobs, JobStatus, PodResult, killed
 from sortyard.lane.worker import FAILOVERS, item_label, job_name
 
 log = logging.getLogger("sortyard.lane.joblog")
@@ -283,6 +283,7 @@ class LogCollector:
         if not pods or not all(pod.final for pod in pods):
             return False
         self._logs.open(tenant, item, dispatch)
+        gaps: list[tuple[str, str, str, str]] = []
         for pod in pods:
             reached: dict[str, Cursor] = {}
             answered: set[str] = set()
@@ -292,13 +293,37 @@ class LogCollector:
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
             # Every container that ran (each has ended, its result read) had its log read: one
-            # whose read was refused (the kubelet could not give it) is not collected.
-            if not set(pod.messages) | set(pod.exits) <= answered:
-                return False
+            # whose read was refused (the kubelet could not give it) is not collected, unless
+            # its bytes are provably gone at the source (R4's source gap: `_source_gap`).
+            for container in sorted((set(pod.messages) | set(pod.exits)) - answered):
+                found = self._source_gap(pod, container)
+                if found is None:
+                    return False
+                gaps.append((pod.uid or pod.name, container, *found))
+        # Each gap recorded, durably and apart from the cap's flag, before the Job may go.
+        for uid, container, reason, evidence in gaps:
+            self._logs.source_gap(tenant, item, dispatch, job, uid, container, reason, evidence)
         # Read to its end now: marked, so the collector, finding the Job gone, ends its log
         # whole rather than incomplete.
         self._logs.drained(tenant, item, dispatch, job)
         return True
+
+    def _source_gap(self, pod: PodResult, container: str) -> tuple[str, str] | None:
+        """Why the ended container's log, which no read answered, can never be collected: a
+        fresh read now says it no longer exists at the source (`Jobs.log_gone`: the container
+        removed, its logs unretrievable), or its terminated state shows it was killed (OOMKilled,
+        or a signal exit with a kill reason) before its end. The reason and the evidence read;
+        None when neither holds, and the Job is kept (bytes still readable never qualify: a
+        container whose log a read answered never comes here)."""
+        gone = getattr(self._jobs, "log_gone", None)
+        said = gone(pod.name, container) if gone is not None else None
+        if said:
+            return "source-gone", said
+        reason = getattr(pod, "reasons", {}).get(container, "")
+        code = pod.exits.get(container)
+        if killed(reason, code):
+            return "killed", f"terminated: reason {reason}, exit code {code}"
+        return None
 
     def _kept_to(
         self,

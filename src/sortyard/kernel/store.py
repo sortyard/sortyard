@@ -901,6 +901,30 @@ _TRACES_READY = False
 Cursor = tuple[Any, int]
 
 
+def source_gaps(
+    conn: Conn, tenant: str, item: str, dispatch: int | None = None
+) -> list[dict[str, Any]]:
+    """The item's source-gap records (`JobLogs.source_gap`), of one dispatch when it is given,
+    oldest first; none before 0053."""
+    if not gaps_ready(conn):
+        return []
+    rows = conn.execute(
+        "SELECT dispatch, job, pod_uid, container, reason, evidence, at"
+        " FROM sortyard.job_source_gap WHERE (workspace_id, item_id) = (%s, %s)"
+        " AND (%s::integer IS NULL OR dispatch = %s)"
+        " ORDER BY at, dispatch, job, container",
+        (tenant, item, dispatch, dispatch),
+    ).fetchall()
+    keys = ("dispatch", "job", "pod_uid", "container", "reason", "evidence", "at")
+    return [dict(zip(keys, row, strict=True)) for row in rows]
+
+
+def gaps_ready(conn: Conn) -> bool:
+    """Whether the database keeps source-gap records (migration 0053)."""
+    row = conn.execute("SELECT to_regclass('sortyard.job_source_gap') IS NOT NULL").fetchone()
+    return bool(row and row[0])
+
+
 def logs_ready(conn: Conn) -> bool:
     """Whether the database keeps Job logs (migration 0026); once seen, kept."""
     global _LOGS_READY
@@ -1136,6 +1160,35 @@ class JobLogs:
                 f" WHERE {_KEY} AND NOT %s = ANY(drained)",
                 (job, tenant, item, dispatch, job),
             )
+
+    def source_gap(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        pod_uid: str,
+        container: str,
+        reason: str,
+        evidence: str,
+    ) -> None:
+        """Record that the container's log bytes are gone at the source (R4's exception: its
+        `reason`, `source-gone` or `killed`, and the `evidence` read), once; kept after the Job
+        is gone, apart from the cap's flag. An error when it cannot be written (before 0053):
+        the Job is then kept, never released unrecorded."""
+        with self._connect() as conn:
+            _open_log(conn, tenant, item, dispatch)
+            conn.execute(
+                "INSERT INTO sortyard.job_source_gap (workspace_id, item_id, dispatch, job,"
+                " pod_uid, container, reason, evidence) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT DO NOTHING",
+                (tenant, item, dispatch, job, pod_uid, container, reason, evidence),
+            )
+
+    def source_gaps(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """Every source-gap record of the item (`source_gap`), oldest first: its evidence."""
+        with self._connect() as conn:
+            return source_gaps(conn, tenant, item)
 
     def end(self, tenant: str, item: str, dispatch: int, *, incomplete: bool) -> None:
         """The dispatch's log ends: whole, or `incomplete` when its source was gone first."""

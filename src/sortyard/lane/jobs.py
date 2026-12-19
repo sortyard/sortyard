@@ -37,6 +37,7 @@ import base64
 import json
 import os
 import pathlib
+import re
 import ssl
 import urllib.error
 import urllib.parse
@@ -91,6 +92,23 @@ RELEASED = "sortyard.dev/released"
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
 LOG = "*/*"
+# What the kubelet answers, in place of a container's log, once the container runtime no longer
+# has it (the container removed, its log files gone): never a line of the log itself, which a
+# read with timestamps leads with the RFC 3339 time it was printed, so no container can print it.
+SOURCE_GONE = re.compile(
+    r"(unable to retrieve container logs for \S+"
+    r"|failed to try resolving symlinks in path \S+: lstat \S+: no such file or directory)\s*"
+)
+# The reasons Kubernetes gives a container it killed: `OOMKilled` whatever its exit; the others
+# only with a signal's exit status (above 128).
+KILLED, SIGNAL_KILLS = "OOMKilled", ("Killed", "ContainerStatusUnknown", "Evicted")
+
+
+def killed(reason: str, code: int | None) -> bool:
+    """Whether a container's terminated state shows it was killed (R4's source gap)."""
+    return reason == KILLED or (reason in SIGNAL_KILLS and code is not None and code > 128)
+
+
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
@@ -161,6 +179,9 @@ class PodResult:
     final: bool = False
     #: Its phase as read (`Succeeded`, `Failed`, `Running`, `Pending`).
     phase: str = ""
+    #: The reason Kubernetes gives for each of its containers that has ended (`OOMKilled`,
+    #: `Error`, `Completed`...), by name: what shows a container was killed before its end.
+    reasons: dict[str, str] = field(default_factory=dict)
 
 
 # Every credential Secret carries it (R1 recognises one by it, R3): a value of the credential
@@ -629,6 +650,7 @@ class KubeJobs:
             meta = pod.get("metadata") or {}
             said: dict[str, str] = {}
             codes: dict[str, int] = {}
+            why: dict[str, str] = {}
             inits |= {str(c.get("name")) for c in status.get("initContainerStatuses") or ()}
             for container in [
                 *(status.get("initContainerStatuses") or ()),
@@ -644,6 +666,8 @@ class KubeJobs:
                 if type(code := terminated.get("exitCode")) is int:
                     codes[cname] = code
                 said[cname] = str(terminated.get("message") or "")
+                if terminated.get("reason"):
+                    why[cname] = str(terminated["reason"])
             read.append(
                 PodResult(
                     str(meta.get("name") or ""),
@@ -653,6 +677,7 @@ class KubeJobs:
                     codes,
                     _pod_final(pod),
                     str(status.get("phase") or ""),
+                    why,
                 )
             )
         for result in read:
@@ -974,6 +999,37 @@ class KubeJobs:
             raw = self._raw(
                 "GET", f"{path}?{urllib.parse.urlencode(query)}", absent=400, accept=LOG
             )
-            if raw is not None:
+            # The kubelet's answer that the log is gone at its source is not the log: the
+            # container is not answered (`log_gone` reads why).
+            if raw is not None and not SOURCE_GONE.fullmatch(raw.decode(errors="replace")):
                 found[step] = raw.decode(errors="replace")
         return found
+
+    def log_gone(self, pod: str, container: str) -> str | None:
+        """A fresh read of the container's log in the pod `pod`: the kubelet's answer, when it
+        says the log no longer exists at its source (the container removed, its log files
+        gone: `SOURCE_GONE`); else None (readable, not started, or refused for another reason,
+        none of which proves a byte lost). The pod gone is no such proof either."""
+        query = {"container": container, "timestamps": "true", "limitBytes": "1024"}
+        path = f"{self._core}/pods/{urllib.parse.quote(pod)}/log?{urllib.parse.urlencode(query)}"
+        request = urllib.request.Request(
+            self.base_url + path,
+            headers={"Accept": LOG, "Authorization": f"Bearer {self.token()}"},
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=self._timeout, context=self.context
+            ) as response:
+                said = bytes(response.read(4096)).decode(errors="replace")
+        except urllib.error.HTTPError as error:
+            with error:
+                if error.code != 400:
+                    return None
+                body = bytes(error.read(4096)).decode(errors="replace")
+            try:
+                said = str((json.loads(body) or {}).get("message") or "")
+            except (ValueError, AttributeError):
+                said = body
+        except (OSError, ValueError):
+            return None
+        return said.strip() if SOURCE_GONE.fullmatch(said) else None
