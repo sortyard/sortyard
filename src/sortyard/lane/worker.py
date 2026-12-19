@@ -2145,6 +2145,16 @@ def approved_design(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
+def _any_killed(status: JobStatus) -> bool:
+    """Whether Kubernetes' terminated state shows a container of the Job's pods was killed
+    (`killed`): its result may have died with it (R4's source gap, R9)."""
+    return any(
+        killed(reason, pod.exits.get(container))
+        for pod in getattr(status, "pods", ()) or ()
+        for container, reason in (getattr(pod, "reasons", {}) or {}).items()
+    )
+
+
 def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
     """A review result no one can read whole, put to a person (R9): RESULT_UNREADABLE on a table
     that takes it, which never answers it itself; one before it (table 9) takes
@@ -3401,8 +3411,14 @@ class Launcher:
                     if reply["outcome"] != "findings":
                         return reply
                     recovered = True
-        if reply is None and MODES.get(state) == REVIEW and status.phase != SUCCEEDED:
-            # A review Job that failed: a result its message names by digest is recovered whole
+        if (
+            reply is None
+            and MODES.get(state) == REVIEW
+            and (status.phase != SUCCEEDED or (not readable and _any_killed(status)))
+        ):
+            # A review Job that failed, or whose result container did not exit 0 (killed with
+            # the Job's condition Complete all the same): a result its message names by digest
+            # is recovered whole
             # from the kept log; one lost with a container Kubernetes shows was killed (its log
             # a source gap, R4) is the person's result-unreadable, never the table's failure
             # route, and is answered before the Job may be released (R9).
@@ -3665,6 +3681,8 @@ class Launcher:
             # result, no evidence, lost to a delete).
             if not self._pre_gate_collected(tenant, item, number, job, status):
                 return False
+            if not self._disposed(tenant, item, job, status):
+                return False  # a killed review's result not yet answered durably: kept (R9)
             try:
                 held = self._jobs.get(job)  # its labels, read before it is deleted
             except JobsError:
@@ -3725,12 +3743,7 @@ class Launcher:
             return True
         if status.phase == SUCCEEDED and status.exits.get(RESULT_CONTAINER) in (0, None):
             return True
-        dead = any(
-            killed(reason, pod.exits.get(container))
-            for pod in getattr(status, "pods", ()) or ()
-            for container, reason in (getattr(pod, "reasons", {}) or {}).items()
-        )
-        if not dead:
+        if not _any_killed(status):
             return True
         if not number.isdigit() or self._answered is None:
             return False
