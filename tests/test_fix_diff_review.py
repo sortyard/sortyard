@@ -3330,6 +3330,24 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
     asyncio.run(scenario())
 
 
+def test_a_fix_diff_finding_given_by_a_plain_id_is_the_earlier_finding_at_that_place() -> None:
+    """sy-review-refusal-plain-brief CASE 4, the reply: a plain review of a fix's diff that
+    gives an earlier security finding again by the ID its brief named it by (round and index,
+    or place) leaves that finding unanswered, held for a person, never answered (R9)."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    earlier = [{"key": "e0", "kind": "other"}, {"key": "e1", "kind": "security"}]
+    for plain_id in ("round-4-finding-1", "listed-finding-1"):
+        again = {"head": "a" * 40, "findings": [{"key": plain_id, "kind": "other"}]}
+        held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
+        assert held is not None and held["outcome"] == "unrunnable", held
+        assert held["detail"]["fix_diff"]["unanswered"] == [1]
+    # An ID past the findings sent names none of them: a new finding of its own kind.
+    past = {"head": "a" * 40, "findings": [{"key": "round-4-finding-9", "kind": "other"}]}
+    new = fix_diff_bounded({"outcome": "findings", "detail": past}, earlier, None)
+    assert new is not None and new["outcome"] == "approved"
+
+
 @requires_postgres
 def test_a_refusal_of_the_plain_brief_still_escalates_with_the_refused_answers(
     tmp_path: pathlib.Path,
@@ -3357,9 +3375,10 @@ def test_a_plain_fix_diff_review_after_a_refusal_resolves_every_earlier_finding_
 ) -> None:
     """sy-review-refusal-plain-brief CASE 4, end to end: a security finding goes to its fix;
     Codex refuses the review of the fix's diff; the decision resumes it for the same head with
-    the plain brief, which names the earlier finding by ID only. The reviewer (with no API
-    access) resolves that ID whole from the data its brief file carries and answers it, and
-    the item merges on that answer; its finding's text is never in the brief's instructions."""
+    the plain brief, which names the earlier finding by round and index only. The reviewer
+    (with no API access) resolves that ID in the rounds its brief file carries, as the item's
+    redacted findings path serves them, and the item merges on its answer. Neither the
+    finding's reviewer-written key nor its text is anywhere in that brief (R7)."""
 
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "merged", path
@@ -3368,12 +3387,29 @@ def test_a_plain_fix_diff_review_after_a_refusal_resolves_every_earlier_finding_
         full, refused, plain = reviews
         assert "brief" not in full and "brief" not in refused and plain["brief"] == "plain"
         assert "The change logs a token." in refused["text"]  # the full fix-diff brief
-        assert "The change logs a token." not in plain["text"]
-        assert '["token-in-log"]' in plain["text"]
-        (finding,) = plain["item_data"]["findings"]
-        assert finding["key"] == "token-in-log" and finding["text"] == "The change logs a token."
+        whole = json.dumps(plain)
+        assert "The change logs a token." not in whole and "token-in-log" not in whole
+        served = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body["rounds"]
+        assert plain["item_data"]["rounds"] == served[: len(plain["item_data"]["rounds"])]
+        assert '["round-1-finding-0"]' in plain["text"], plain["text"]
         runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
         briefs = [r["detail"].get("brief") for r in runs if r["state"] == "reviewing"]
         assert briefs == [None, None, "plain"], briefs
 
     asyncio.run(_run(tmp_path, "review-security-refuse-fix-diff", check, adopted=None))
+
+
+@requires_postgres
+def test_an_earlier_finding_a_plain_fix_diff_review_raises_again_by_its_id_holds_the_item(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-review-refusal-plain-brief CASE 4: a plain review of a fix's diff that gives the
+    earlier security finding again, by the ID its brief named it by (round and index), leaves
+    that finding unanswered: the item goes to a person, never to merge (R9)."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert "merged" not in path and path[-1] == "escalated", path
+        plain = [b for b in w.ran if b["mode"] == "review"][-1]
+        assert plain["brief"] == "plain"
+
+    asyncio.run(_run(tmp_path, "review-security-refuse-fix-diff-unanswered", check, adopted=None))

@@ -520,7 +520,7 @@ elif action == "review-growth-first-only":
     else:
         print(json.dumps({"verdict": "approve", "checked": ["keep-me", "leak"],
                           "evidence": ["git diff"], "scope-growth-accepted": grown[:1]}))
-elif action == "review-security-refuse-fix-diff":
+elif action in ("review-security-refuse-fix-diff", "review-security-refuse-fix-diff-unanswered"):
     # sy-review-refusal-plain-brief CASE 4: the full review finds a security problem; Codex
     # refuses the review of the fix's diff once; the plain retry names the earlier findings by
     # ID only, and the reviewer resolves each from the brief file's `item_data` (it has no API),
@@ -538,15 +538,23 @@ elif action == "review-security-refuse-fix-diff":
         print(json.dumps({"refused": {"reason": "cyber"}}))
         sys.exit(76)
     else:
-        data = {f.get("key"): f for f in (handed.get("item_data") or {}).get("findings") or []}
-        found = data.get("token-in-log") or {}
-        if '["token-in-log"]' in text and found.get("text") and pathlib.Path("fix.txt").exists():
-            print(json.dumps({"verdict": "approve",
-                              "checked": ["token-in-log: " + found["text"]],
-                              "evidence": ["read item_data; ls: fix.txt"]}))
+        # The plain brief names each earlier finding by round and index; the reviewer resolves
+        # each in `item_data.rounds` (what GET /items/{id}/findings serves) and, under
+        # "...-unanswered" or without the fix, re-raises it by that ID.
+        said = text.split("leaves unanswered: ", 1)
+        ids = json.loads(said[1].splitlines()[0]) if len(said) == 2 else []
+        rounds = (handed.get("item_data") or {}).get("rounds") or []
+        served = {f"round-{r['round']}-finding-{f['index']}": f
+                  for r in rounds for f in r.get("findings") or []}
+        resolved = [served.get(i) for i in ids]
+        fixed = pathlib.Path("fix.txt").exists() and not action.endswith("-unanswered")
+        if ids and all(f and f.get("kind") == "security" for f in resolved) and fixed:
+            print(json.dumps({"verdict": "approve", "checked": ids,
+                              "evidence": ["read item_data.rounds; ls: fix.txt"]}))
         else:
             print(json.dumps({"verdict": "findings", "findings": [
-                {"key": "token-in-log", "text": "Unresolved.", "kind": "security"}]}))
+                {"key": i, "text": "Not answered by the fix.", "kind": "other"}
+                for i in ids or ["unresolved"]]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.

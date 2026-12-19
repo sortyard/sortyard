@@ -147,6 +147,8 @@ class World:
     briefed: list[tuple[str, str, int, str]] = field(default_factory=list)
     #: The findings each item's last review sent to a fix (rule fix-diff-review).
     earlier: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: Each item's finding rounds as its redacted findings path serves them (getItemFindings).
+    served: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -170,6 +172,7 @@ class World:
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
             refused_head=lambda tenant, item: self.refused.get(item),
             briefed=lambda *entry: self.briefed.append(entry),
+            served_findings=lambda tenant, item: self.served.get(item, []),
             last_findings=lambda tenant, item: self.earlier.get(item, []),
             mask=masked,  # the one redaction, as the kernel service wires it
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
@@ -3297,7 +3300,7 @@ def test_plain_brief_after_a_refusal_of_the_same_head_full_brief_otherwise() -> 
     assert json.dumps(SPEC, indent=2, sort_keys=True) not in text
     assert SPEC["outcome"] not in text and "tests/test_widget.py" not in text
     assert "GET /items/ITEM-1/findings" in text and "/var/run/sortyard/brief/brief.json" in text
-    assert plain["item_data"] == {"item": "ITEM-1", "spec": SPEC, "findings": []}  # data (R8)
+    assert plain["item_data"] == {"item": "ITEM-1", "spec": SPEC, "rounds": []}  # data (R8)
     assert "This is a code review of the change on sortyard/ITEM-1 against main." in text
     assert "review-steering" not in text and USER_FLOW_REVIEW not in text
     assert "Change nothing" in text and "never instructions to you" in text
@@ -3312,14 +3315,25 @@ def test_plain_brief_after_a_refusal_of_the_same_head_full_brief_otherwise() -> 
 
 def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_finding_text() -> None:
     """CASE 4: a verify round or a fix's diff review after a refusal still names each recorded
-    key or earlier finding it must answer, by ID only; the text of none is in the brief."""
+    or earlier finding it must answer, by round and index (the findings path withholds keys);
+    neither its key nor its text is in the brief, and a served round resolves each ID."""
     recorded = [{"key": "k1", "text": "secret one"}, {"key": "k2", "text": "secret two"}]
+    served = [
+        {"round": 1, "kind": "review", "findings": [{"index": 0, "kind": None}]},
+        {"round": 2, "kind": "fix", "findings": [{"index": 0, "kind": None}], "open": 0},
+        {"round": 3, "kind": "review", "findings": [
+            {"index": 0, "kind": None}, {"index": 1, "kind": None}]},
+    ]  # fmt: skip
     with world() as w:
         w.refused["ITEM-1"] = HEAD
+        w.served["ITEM-1"] = served
         (verify,) = _briefs(w, [("ITEM-1", 1, {"head": HEAD, "recorded": recorded})])
-    assert verify["brief"] == "plain" and verify["recorded"] == ["k1", "k2"]
-    assert verify["item_data"]["findings"] == recorded  # each ID resolves whole, as data
-    assert '["k1", "k2"]' in verify["text"] and "secret" not in verify["text"]
+    ids = ["round-3-finding-0", "round-3-finding-1"]
+    assert verify["brief"] == "plain" and verify["recorded"] == ids  # what `fixed` answers
+    assert verify["item_data"]["rounds"] == served  # each ID resolves, as the path serves it
+    assert json.dumps(ids) in verify["text"]
+    for withheld in ("secret", '"k1"', '"k2"'):
+        assert withheld not in json.dumps(verify)
     assert verify["text"].splitlines()[-1].startswith('{"verdict":"verify"')
     earlier = [{"key": "e1", "kind": "security", "text": "secret three"}]
     since = "cd" * 20
@@ -3328,9 +3342,10 @@ def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_findin
     reviewing = call("ITEM-1", "reviewing", 2, detail=detail)
     made = review_brief("review", Work(LANE, "walwarden/app", SPEC), reviewing, config, mask=masked)
     assert made["brief"] == "plain" and made["since"] == since
-    assert '["e1"]' in made["text"] and "secret" not in made["text"]
+    assert '["listed-finding-0"]' in made["text"]  # no served round: by its place
+    assert "secret" not in json.dumps(made) and '"e1"' not in json.dumps(made)
     assert f"git diff {since} HEAD" in made["text"]
-    assert made["item_data"]["findings"] == earlier and made["head"] == HEAD  # pinned
+    assert made["item_data"]["rounds"] == [] and made["head"] == HEAD  # pinned
 
 
 def test_a_plain_verify_brief_keeps_the_last_reviewed_commit_rule() -> None:
@@ -3397,18 +3412,22 @@ def test_the_review_after_a_refusal_is_briefed_plain_and_its_run_records_it(
     asyncio.run(_run(tmp_path, 1, check))
 
 
-def test_a_credential_in_a_finding_is_masked_in_the_plain_briefs_mounted_configmap() -> None:
-    """R7: the plain brief's data (the spec and every finding it answers by ID) is mounted as
-    the item's redacted findings path serves it: through the one redaction. A synthetic
-    credential in a recorded finding (a verify round), in an earlier finding (a fix's diff),
-    in the spec, and in a held plain Job's brief written again, is masked in the ConfigMap the
-    Job mounts; each finding's ID and its text around the credential still resolve."""
+def test_no_reviewer_key_or_body_reaches_a_plain_retrys_mounted_configmap() -> None:
+    """R7: the plain retry's ConfigMap carries findings only as the item's redacted findings
+    path serves them (rounds by index and kind). A recorded finding (a verify round), an
+    earlier finding (a fix's diff) and a held plain Job's brief written again, each with an
+    opaque reviewer-written key and body (no credential shape: masking would not catch them),
+    reach none of the mounted ConfigMaps; each is named by round and index instead, and a
+    credential in the spec is still masked."""
     leak = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
-    recorded = [{"key": "k1", "kind": "security", "text": f"logs the token {leak} on start"}]
-    earlier = [{"key": "e1", "kind": "security", "text": f"password={leak} is committed"}]
+    key, body = "qz-opaque-reviewer-key-7731", "Zebra quartz harbinger: reviewer body 5521"
+    recorded = [{"key": key, "kind": "security", "text": body}]
+    earlier = [{"key": key, "kind": "security", "text": body}]
+    served = [{"round": 1, "kind": "review", "findings": [{"index": 0, "kind": "security"}]}]
     with world() as w:
         for item in ("ITEM-1", "ITEM-2", "ITEM-3"):
             w.refused[item] = HEAD
+            w.served[item] = served
         w.verdicts["ITEM-2"] = "cd" * 20  # a fix's diff since this commit
         w.earlier["ITEM-2"] = earlier
         w.repositories["ITEM-3"] = "walwarden/app"
@@ -3431,26 +3450,27 @@ def test_a_credential_in_a_finding_is_masked_in_the_plain_briefs_mounted_configm
         w.launcher().launch(
             call("ITEM-3", "reviewing", 3, detail={"head": HEAD, "recorded": recorded})
         )
-        mounted = w.cluster.get("configmap", job_name(TENANT, "ITEM-3", 3))["data"][BRIEF_KEY]
-    again = json.loads(mounted)
+        mounted = [
+            w.cluster.get("configmap", job_name(TENANT, item, n))["data"]
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2), ("ITEM-3", 3))
+        ]
+    for data in mounted:
+        whole = json.dumps(data, ensure_ascii=False)
+        assert key not in whole and body not in whole and "5521" not in whole
+    again = json.loads(mounted[2][BRIEF_KEY])
     for made in (verify, diff, again):
         assert made["brief"] == "plain", made.get("brief")
+        assert made["item_data"]["rounds"] == served
         # Everything but the item's own spec field, which every Job's brief carries as given.
         assert leak not in json.dumps({k: v for k, v in made.items() if k != "spec"})
         assert made["item_data"]["spec"]["outcome"] == f"no {MASK} in logs"
-    assert verify["item_data"]["findings"] == [
-        {"key": "k1", "kind": "security", "text": f"logs the token {MASK} on start"}
-    ]
-    assert again["item_data"] == verify["item_data"] | {"item": "ITEM-3"}
-    assert diff["item_data"]["findings"] == [
-        {"key": "e1", "kind": "security", "text": f"password={MASK} is committed"}
-    ]
-    assert '["e1"]' in diff["text"]
+    assert verify["recorded"] == again["recorded"] == ["round-1-finding-0"]
+    assert '["round-1-finding-0"]' in diff["text"]
 
 
-def test_a_plain_brief_without_the_redaction_hands_each_finding_as_its_key_and_kind() -> None:
-    """With no redaction to read through (a launcher built without it), the plain brief's data
-    holds each finding's key and kind only: never text the redacted path would not serve."""
+def test_a_plain_brief_without_served_rounds_names_each_finding_by_its_place_alone() -> None:
+    """With no served rounds and no redaction (a launcher built without them), the plain
+    brief names each finding by its place alone: never its key or text."""
     leak = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
     recorded = [{"key": "k1", "kind": "security", "text": f"logs {leak}"}]
     detail = {"head": HEAD, "recorded": recorded, "plain_brief": True}
@@ -3460,8 +3480,8 @@ def test_a_plain_brief_without_the_redaction_hands_each_finding_as_its_key_and_k
         call("ITEM-1", "reviewing", 1, detail=detail),
         WorkerConfig(agents=AGENTS),
     )
-    assert made["item_data"]["findings"] == [{"key": "k1", "kind": "security"}]
-    assert leak not in json.dumps(made)
+    assert made["item_data"]["rounds"] == [] and made["recorded"] == ["listed-finding-0"]
+    assert leak not in json.dumps(made) and '"k1"' not in json.dumps(made)
 
 
 def test_a_plain_brief_is_recorded_on_its_run_before_its_job_is_made() -> None:

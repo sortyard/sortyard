@@ -480,6 +480,7 @@ def build(
         reviewed_commit=items.reviewed_commit,
         refused_head=getattr(items, "refused_head", None),
         briefed=getattr(items, "briefed", None),
+        served_findings=getattr(items, "served_findings", None),
         revoke=github.revoke,
         current=items.stay_open,
         holding=items.holding_open,
