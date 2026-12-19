@@ -2502,71 +2502,86 @@ def test_the_checking_owners_reply_naming_the_missing_pull_request_ends_the_stay
         assert not w.repo.pulls
 
 
-# sy-merge-queue-retry-reenqueue: the merge adapter reads the queue state of a head by item and
-# head (`queue_of`), not by the stay or dispatch that saved it.
+# sy-merge-queue-retry-reenqueue: the merge adapter keeps and reads the queue state of a head
+# by item and head, in the store on a migrated Postgres (Items.queue_head, Items.keep_queue,
+# migration 0053), never by the stay or dispatch whose call saw it. Two items share one pull
+# request's head here (their targets name one branch), so each item's state is its own.
+
+TENANT = "walwarden"
 
 
-class _HeadStore:
-    """The store as the merge adapter uses it: `count` writes into the detail of the stay of
-    the call's dispatch (as `Items.count_in_stay`), `queue_of` reads a head's saved queue state
-    from the item's latest stay of any dispatch that holds it (as `Items.head_detail`)."""
-
-    def __init__(self) -> None:
-        self.runs: dict[tuple[str, str, int], dict[str, Any]] = {}
-        self.asked: list[tuple[str, str, str]] = []
-
-    def count(self, stay: Mapping[str, Any], key: str, head: str, said: str | None) -> int:
-        detail = self.runs.setdefault((stay["tenant"], stay["item"], stay["dispatch"]), {})
-        before = detail.get(key) or {}
-        n = 0 if said is None else (int(before.get("count") or 0) + 1)
-        detail[key] = {"head": head, "count": n, **({} if said is None else {"said": said})}
-        return n
-
-    def saved(self, stay: Mapping[str, Any]) -> dict[str, Any]:
-        return dict(self.runs.get((stay["tenant"], stay["item"], stay["dispatch"]), {}))
-
-    def queue_of(self, tenant: str, item: str, head: str) -> dict[str, Any]:
-        from sortyard.lane.github import QUEUE_SEEN, QUEUED
-
-        self.asked.append((tenant, item, head))
-        found: dict[str, Any] = {}
-        for (t, i, _), detail in sorted(self.runs.items(), key=lambda r: -r[0][2]):
-            for key in (QUEUED, QUEUE_SEEN):
-                value = detail.get(key)
-                if (
-                    (t, i) == (tenant, item)
-                    and key not in found
-                    and isinstance(value, dict)
-                    and value.get("head") == head
-                ):
-                    found[key] = dict(value)
-        return found
-
-
-def _queue_lane() -> Iterator[tuple[Any, Any, Any, MergeAdapter, _HeadStore]]:
-    from tests.test_github_contract import _approved_green, _target, github
-
-    with github() as (fake, port):
-        pull = _approved_green(fake, port, queue=True)
-        store = _HeadStore()
-        adapter = MergeAdapter(
-            port,
-            _target,
-            count=store.count,
-            saved=store.saved,
-            queue_of=store.queue_of,
+def _enter(opener: Callable[..., Any], item: str, sequence: int, state: str) -> None:
+    """The item's workflow records a stay of `state` (as record_item_transition writes it)."""
+    with opener(autocommit=True) as conn, conn.transaction():
+        conn.execute("SELECT set_config('sortyard.recording_transition', 'on', true)")
+        conn.execute(
+            "INSERT INTO sortyard.item_run (workspace_id, item_id, sequence, state, state_kind,"
+            " reason, cause, entered_at, event_id, dispatch)"
+            " VALUES (%s, %s, %s, %s, 'work', 'r', 'outcome', now(), %s, %s)",
+            (TENANT, item, sequence, state, f"ev-{item}-{sequence}", sequence),
         )
-        yield fake, port, pull, adapter, store
-    fake.verify()
+        conn.execute(
+            "UPDATE sortyard.item SET sequence = %s, state = %s"
+            " WHERE workspace_id = %s AND id = %s",
+            (sequence, state, TENANT, item),
+        )
 
 
-def _merge_call(head: str, dispatch: int, *, observer: bool = False, **more: Any) -> dict[str, Any]:
+@contextmanager
+def _queue_lane(
+    queue: bool = True,
+) -> Iterator[tuple[Any, Any, MergeAdapter, Any, Callable[..., Any]]]:
+    """The fake GitHub with an approved, green pull request (its base requiring a merge queue
+    unless not `queue`), ITEM-1 and ITEM-2 in the store, and the merge adapter as the runtime
+    wires it to the store (`count`, `saved`, `queue_of`, `keep_queue`)."""
+    import functools
+
+    import psycopg
+    import psycopg.conninfo
+    from psycopg.types.json import Jsonb
+
+    from sortyard.kernel.ledger import Ledger
+    from sortyard.kernel.store import Items
+    from tests.api_harness import INSTALLATION
+    from tests.pg import migrated_database
+    from tests.test_github_contract import BRANCH, REPO, _approved_green, github
+
+    for db in migrated_database():
+        info = psycopg.conninfo.make_conninfo(dbname=db.name)
+        opener = functools.partial(psycopg.connect, info)
+        with opener(autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO sortyard.installation (doc) VALUES (%s)", [Jsonb(INSTALLATION)]
+            )
+            doc = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+            conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(doc)])
+        ledger = Ledger(opener)
+        for item in ("ITEM-1", "ITEM-2"):
+            ledger.create_item(tenant=TENANT, item=item, project="p", title=item)
+        items = Items(opener)
+        with github() as (fake, port):
+            pull = _approved_green(fake, port, queue=queue)
+            adapter = MergeAdapter(
+                port,
+                lambda tenant, item: Target(REPO, "main", branch=BRANCH),
+                count=items.count_in_stay,
+                saved=items.stay_detail,
+                queue_of=items.queue_head,
+                keep_queue=items.keep_queue,
+            )
+            yield fake, pull, adapter, items, opener
+        fake.verify()
+
+
+def _merge_call(
+    head: str, dispatch: int, *, item: str = "ITEM-1", observer: bool = False, **more: Any
+) -> dict[str, Any]:
     from sortyard.kernel.item import MERGE_QUEUE
     from sortyard.kernel.states import shipped
     from tests.test_github_contract import _merging
 
     call = _merging(head, outcomes=sorted(shipped().state("merging").next), **{MERGE_QUEUE: True})
-    call["dispatch"] = dispatch
+    call.update({"dispatch": dispatch, "item": item, "tenant": TENANT})
     call.update(more)
     if observer:  # an observer's look: the open stay as the store reads it
         call["entered_at"] = "2026-12-18T10:00:00+00:00"
@@ -2577,60 +2592,115 @@ def _enqueues(fake: Any) -> int:
     return sum(1 for kind, *_ in fake.graphql if kind == "mutation")
 
 
-def test_the_merge_adapter_reads_a_heads_queue_state_by_item_and_head_in_a_new_dispatch() -> None:
-    """CASE 1 and 2: an observer's look in one dispatch enqueues the head; the retry in a new
-    dispatch reads that head's queue state by item and head, answers queued, and enqueues
-    nothing; once an operator removed it, a further retry answers no-progress (a person's)
-    and still enqueues nothing."""
+@requires_postgres
+def test_a_retry_in_a_new_dispatch_reads_the_heads_queue_state_by_item_and_head() -> None:
+    """CASE 1 and 2: an observer's look in a dispatch whose stay the store no longer holds open
+    enqueues the head; the retry in a new dispatch reads that state by item and head, answers
+    queued, and enqueues nothing; once an operator removed it, every later retry answers
+    no-progress (a person's) and enqueues nothing. Another item with the same head has its own
+    state: it reads nothing of ITEM-1's, and is enqueued as normal."""
     from sortyard.kernel.item import NO_PROGRESS, QUEUED_OUTCOME
     from tests.test_github_contract import REPO
 
-    for fake, _, pull, adapter, store in _queue_lane():
+    with _queue_lane() as (fake, pull, adapter, items, _):
         head = pull.head
         assert adapter.observe(_merge_call(head, 4, observer=True)).outcome is None
         assert _enqueues(fake) == 1 and pull.queued is not None
         retry = adapter.observe(_merge_call(head, 5, action="update-branch"))
         assert retry.outcome == QUEUED_OUTCOME and _enqueues(fake) == 1
-        assert ("walwarden", "ITEM-1", head) in store.asked
         fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes it
-        again = adapter.observe(_merge_call(head, 6, action="update-branch"))
-        assert again.outcome == NO_PROGRESS and "not enqueued again" in again.detail["finding"]
+        for dispatch in (6, 7):
+            again = adapter.observe(_merge_call(head, dispatch, action="update-branch"))
+            assert again.outcome == NO_PROGRESS, again
+            assert "not enqueued again" in again.detail["finding"]
         assert _enqueues(fake) == 1 and pull.queued is None
-        # Another item's stay of the same commit reads nothing of this item's.
-        store.asked.clear()
-        assert store.queue_of("walwarden", "ITEM-2", head) == {}
+        # ITEM-2, at the same head: none of ITEM-1's state is its; it is enqueued.
+        other = adapter.observe(_merge_call(head, 3, item="ITEM-2"))
+        assert other.outcome == QUEUED_OUTCOME, other
+        assert _enqueues(fake) == 2 and pull.queued is not None
+        assert items.queue_head(TENANT, "ITEM-2", head)["removed"] is None
+        assert items.queue_head(TENANT, "ITEM-1", head)["removed"]
 
 
-def test_a_new_head_is_enqueued_as_normal_and_an_ejected_head_green_again_is_enqueued() -> None:
-    """CASE 3: a fix's new head has no queue state, and is enqueued; a head the queue ejected
-    for a failed check, sent back to its checks, is enqueued again from its next stay."""
+@requires_postgres
+def test_an_operator_removal_is_kept_even_when_the_head_is_queued_again_and_ejected() -> None:
+    """CASE 2: the operator's removal is kept for the item and head. Someone adds the pull
+    request to the queue again by hand and its checks there fail: the item still goes to a
+    person (no-progress), never back to its checks, and no retry enqueues the head."""
+    from sortyard.kernel.item import NO_PROGRESS
+    from tests.test_github_contract import REPO
+
+    with _queue_lane() as (fake, pull, adapter, _, _):
+        repo, head = fake.repos[REPO], pull.head
+        assert adapter.observe(_merge_call(head, 4)).outcome is not None
+        fake.eject(repo, pull, "MANUAL")
+        assert adapter.observe(_merge_call(head, 4, observer=True)).outcome == NO_PROGRESS
+        pull.queued = fake.commit(repo, [head])  # added again by hand
+        fake.check(repo, pull.queued, "test", "failure", output={"title": "T", "summary": "S"})
+        fake.eject(repo, pull, "FAILED_CHECKS")
+        for dispatch in (5, 6):
+            seen = adapter.observe(_merge_call(head, dispatch, action="update-branch"))
+            assert seen.outcome == NO_PROGRESS, seen
+        assert _enqueues(fake) == 1 and pull.queued is None
+
+
+@requires_postgres
+def test_an_ejected_head_is_enqueued_again_only_after_the_item_went_back_to_its_checks() -> None:
+    """The first ejection answers moved. A retry in a new dispatch before the item has
+    entered its checks answers moved again and enqueues nothing; once the item has been back
+    to its checks, the head, green again, is enqueued from its next merging stay (CASE 3: and
+    a new head, a fix pushed, is enqueued as normal)."""
     from tests.test_github_contract import BRANCH, REPO
 
-    for fake, _, pull, adapter, _ in _queue_lane():
+    with _queue_lane() as (fake, pull, adapter, _, opener):
         repo, first = fake.repos[REPO], pull.head
-        assert adapter.observe(_merge_call(first, 4)).outcome is not None  # queued
-        group = pull.queued
-        fake.check(repo, group, "test", "failure", output={"title": "T", "summary": "S"})
+        _enter(opener, "ITEM-1", 1, "merging")
+        assert adapter.observe(_merge_call(first, 1)).outcome is not None  # queued
+        fake.check(repo, pull.queued, "test", "failure", output={"title": "T", "summary": "S"})
         fake.eject(repo, pull, "FAILED_CHECKS")
-        assert adapter.observe(_merge_call(first, 4, observer=True)).outcome == "moved"
-        assert adapter.observe(_merge_call(first, 9)).outcome is not None
+        assert adapter.observe(_merge_call(first, 1, observer=True)).outcome == "moved"
+        _enter(opener, "ITEM-1", 2, "merging")  # the limit's retry, before the moved arrived
+        assert adapter.observe(_merge_call(first, 2, action="update-branch")).outcome == "moved"
+        assert _enqueues(fake) == 1 and pull.queued is None
+        _enter(opener, "ITEM-1", 3, "checking-after-fix")
+        _enter(opener, "ITEM-1", 4, "merging")
+        assert adapter.observe(_merge_call(first, 4)).outcome is not None
         assert _enqueues(fake) == 2 and pull.queued is not None  # enqueued again
         fake.eject(repo, pull, "MANUAL")
         fake.push(repo, BRANCH)  # a fix pushes a new head
         assert pull.head != first
         fake.check(repo, pull.head, "test")
-        assert adapter.observe(_merge_call(pull.head, 12)).outcome is not None
+        assert adapter.observe(_merge_call(pull.head, 6)).outcome is not None
         assert _enqueues(fake) == 3 and pull.queued is not None
 
 
-def test_without_a_merge_queue_the_merge_adapter_never_reads_queue_state() -> None:
-    """CASE 4: a lane whose base requires no queue merges as today; no queue state is read."""
-    from tests.test_github_contract import _approved_green, _target, github
+@requires_postgres
+def test_a_second_head_in_one_stay_leaves_the_first_heads_removal_in_place() -> None:
+    """Each head's state is its own: a second head enqueued in the same stay does not
+    overwrite the first's removal, so the branch back at the first head is not enqueued."""
+    from sortyard.kernel.item import NO_PROGRESS
+    from tests.test_github_contract import BRANCH, REPO
 
-    with github() as (fake, port):
-        pull = _approved_green(fake, port, queue=False)
-        store = _HeadStore()
-        adapter = MergeAdapter(port, _target, count=store.count, queue_of=store.queue_of)
+    with _queue_lane() as (fake, pull, adapter, _, _):
+        repo, first = fake.repos[REPO], pull.head
+        assert adapter.observe(_merge_call(first, 4)).outcome is not None
+        fake.eject(repo, pull, "MANUAL")
+        assert adapter.observe(_merge_call(first, 4, observer=True)).outcome == NO_PROGRESS
+        second = fake.push(repo, BRANCH)
+        fake.check(repo, second, "test")
+        assert adapter.observe(_merge_call(second, 4)).outcome is not None
+        assert _enqueues(fake) == 2
+        fake.eject(repo, pull, "MANUAL")
+        pull.head = repo.refs[f"refs/heads/{BRANCH}"] = first  # the branch back at the first
+        seen = adapter.observe(_merge_call(first, 4, action="update-branch"))
+        assert seen.outcome == NO_PROGRESS and _enqueues(fake) == 2
+
+
+@requires_postgres
+def test_without_a_merge_queue_the_merge_adapter_keeps_no_queue_state() -> None:
+    """CASE 4: a lane whose base requires no queue merges as today; no queue state is kept."""
+    with _queue_lane(queue=False) as (fake, pull, adapter, items, opener):
         assert adapter.observe(_merge_call(pull.head, 4)).outcome == "merged"
-        assert store.asked == [] and _enqueues(fake) == 0
-    fake.verify()
+        assert _enqueues(fake) == 0 and items.queue_head(TENANT, "ITEM-1", pull.head) is None
+        with opener() as conn:
+            assert conn.execute("SELECT count(*) FROM sortyard.merge_queue_head").fetchone() == (0,)

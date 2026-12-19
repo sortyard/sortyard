@@ -206,6 +206,9 @@ QUEUED = "queued"
 # installation lacks it.
 MISSING_GRANT = "merge_queues: write"
 QUEUE_SEEN = "queue-removals"  # the removals of the head GitHub had recorded when enqueued
+# An operator's removal of the head from the queue, once seen (the store keeps it by item and
+# head: sy-merge-queue-retry-reenqueue): the head is never enqueued again.
+QUEUE_REMOVED = "queue-removed"
 QUEUE_EJECTED = "ejected from the merge queue at head "
 GRAPHQL = "/graphql"
 # The permission GitHub asks of a token that enqueues (`enqueuePullRequest`): a token Sortyard
@@ -1973,15 +1976,17 @@ class MergeAdapter(_Adapter):
         reviewed_of: Callable[[str, str], str | None] | None = None,
         saved: Callable[[Payload], Mapping[str, Any] | None] | None = None,
         queue_of: Callable[[str, str, str], Mapping[str, Any] | None] | None = None,
+        keep_queue: Callable[..., None] | None = None,
     ) -> None:
         super().__init__(port, target_of)
         self._method, self._count = method, count
-        # The queue state the store saved for a head of an item (QUEUED, QUEUE_SEEN), read by
-        # tenant, item and head, from whichever stay or dispatch saved it
-        # (sy-merge-queue-retry-reenqueue): a retry of the merge in a new dispatch sees a head
-        # an earlier dispatch's look enqueued, and never enqueues it again once it left the
-        # queue unmerged. None: only the stay's own saved detail is read, as before.
-        self._queue_of = queue_of
+        # The queue state the store keeps of a head of an item (Items.queue_head and
+        # keep_queue: enqueued, the removals seen then, an operator's removal, an ejection
+        # answered), read and written by tenant, item and head, whatever stay or dispatch the
+        # call is (sy-merge-queue-retry-reenqueue): a retry of the merge in a new dispatch sees
+        # a head an earlier dispatch's look enqueued, and never enqueues it again once it left
+        # the queue unmerged. None: only the stay's own saved detail is read, as before.
+        self._queue_of, self._keep_queue = queue_of, keep_queue
         # The open stay's saved detail, as the store keeps it (what `count` wrote: the queue
         # state the observer's looks saved), or None when the item has left that stay. The
         # merging limit's probe is the workflow's call, which carries none of it: it reads
@@ -2149,11 +2154,35 @@ class MergeAdapter(_Adapter):
         commit) and, unless the stay `known`s it already, QUEUE_SEEN (the removals before)."""
         self._count(call, QUEUED, pull.head, entry.group or "")
         kept: dict[str, Any] = {QUEUED: {"head": pull.head, "said": entry.group or ""}}
+        removals: int | None = None
         if not known:
-            removals = str(len(queue.removed))
-            self._count(call, QUEUE_SEEN, pull.head, removals)
-            kept[QUEUE_SEEN] = {"head": pull.head, "said": removals}
+            removals = len(queue.removed)
+            self._count(call, QUEUE_SEEN, pull.head, str(removals))
+            kept[QUEUE_SEEN] = {"head": pull.head, "said": str(removals)}
+        self._keep(call, pull.head, "queued", entry.group or "", removals)
         return kept
+
+    def _keep(
+        self, call: Payload, head: str, kind: str, said: str | None = None, seen: int | None = None
+    ) -> None:
+        """Keep the queue state of the call's item's `head` in the store, by item and head
+        (`keep_queue`), whatever stay or dispatch the call is."""
+        tenant, item = call.get("tenant"), call.get("item")
+        if self._keep_queue is not None and tenant is not None and item is not None:
+            self._keep_queue(str(tenant), str(item), head, kind, said, seen)
+
+    def _operator_removed(
+        self, call: Payload, pull: Pull, said: str, takes: bool, seen: dict[str, Any]
+    ) -> Observation:
+        """The queue let go of the head by no check or conflict (an operator, the queue
+        cleared), unmerged: kept for the item and head, so no call of any stay or dispatch
+        enqueues it again; no progress, for a person (on a table whose merging takes no
+        `no-progress`, the stay waits for its limit, whose default ends at a decision)."""
+        self._keep(call, pull.head, "removed", said)
+        why = f"removed from the merge queue at head {pull.head}, {said}; not enqueued again"
+        if takes:
+            return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
+        return _waiting(f"{why}; a person decides at the limit", **seen)
 
     def _removed(
         self,
@@ -2188,11 +2217,9 @@ class MergeAdapter(_Adapter):
                 # At the limit, the saved queue state says this head was enqueued, and it is
                 # out of the queue, unmerged (sy-merge-queue-v3): no progress, for a person;
                 # never enqueued again.
-                why = (
-                    f"removed from the merge queue at head {pull.head}, unmerged, by the"
-                    " merging limit; not enqueued again"
+                return self._operator_removed(
+                    call, pull, "unmerged, by the merging limit", takes, seen
                 )
-                return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
             return _waiting(
                 "out of the merge queue, unmerged: GitHub has not said why yet",
                 **seen,
@@ -2200,13 +2227,8 @@ class MergeAdapter(_Adapter):
             )
         removed_at, said = fresh[-1]
         if not ejection(said):
-            why = (
-                f"removed from the merge queue at head {pull.head}, by no check or conflict:"
-                f" {said or 'no reason given'}; not enqueued again"
-            )
-            if takes:
-                return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
-            return _waiting(f"{why}; a person decides at the limit", **seen)
+            told = f"by no check or conflict: {said or 'no reason given'}"
+            return self._operator_removed(call, pull, told, takes, seen)
         ejections = len(queue.ejections())
         detail: dict[str, Any] = {**seen, "ejections": max(1, ejections), "said": said}
         finding = f"{QUEUE_EJECTED}{pull.head}"
@@ -2240,9 +2262,10 @@ class MergeAdapter(_Adapter):
             finding += f": {said or 'removed from the queue'}"
         detail["finding"] = finding
         if ejections < 2:
-            # Back to its checks: this enqueue is spent, so the head, green again, may be
-            # enqueued again from a later stay (the store's QUEUED of it cleared: `_of_head`).
-            self._count(call, QUEUED, pull.head, None)
+            # Back to its checks. The enqueue is spent only once the item has entered a checking
+            # stay after this answer (the store reads it so: `_of_head`): until then every call,
+            # a retry in a new dispatch too, answers this ejection again and enqueues nothing.
+            self._keep(call, pull.head, "ejected")
             return Observation("moved", detail)
         again = f"no progress: the merge queue ejected head {pull.head} again ({finding})"
         if takes:
@@ -2277,10 +2300,16 @@ class MergeAdapter(_Adapter):
                 **seen,
                 **self._held(call, pull, queue, queue, known=known),
             )
+        offered = stay.get("outcomes")
+        removed = stay.get(QUEUE_REMOVED)
+        if isinstance(removed, Mapping) and removed.get("head") == pull.head:
+            # An operator's removal of this head, seen by any earlier call: never enqueued
+            # again, whatever GitHub recorded since (sy-merge-queue-retry-reenqueue).
+            takes = isinstance(offered, list) and NO_PROGRESS in offered
+            return self._operator_removed(call, pull, str(removed.get("said")), takes, seen)
         enqueued = stay.get(QUEUED)
         if isinstance(enqueued, Mapping) and enqueued.get("head") == pull.head:
             return self._removed(call, target, token, pull, queue, stay, seen)
-        offered = stay.get("outcomes")
         if len(queue.ejections()) >= 2 and not (
             isinstance(offered, list) and NO_PROGRESS in offered
         ):
@@ -2290,9 +2319,10 @@ class MergeAdapter(_Adapter):
 
     def _of_head(self, call: Payload, stay: Mapping[str, Any], head: str) -> Mapping[str, Any]:
         """The stay's detail with the queue state the store keeps for the item's `head`
-        (`queue_of`: QUEUED and QUEUE_SEEN, by item and head, whatever stay or dispatch saved
-        them) on top. A QUEUED the store holds cleared (no `said`: an ejection already sent the
-        head back to its checks) leaves the head free to be enqueued again."""
+        (`queue_of`, by item and head, whatever stay or dispatch kept it) on top: QUEUED and
+        QUEUE_SEEN while its enqueue is not spent, QUEUE_REMOVED once an operator's removal was
+        seen. An enqueue spent (an ejection answered, and the item has been back to its checks
+        since) leaves the head free to be enqueued again."""
         tenant, item = call.get("tenant"), call.get("item")
         if self._queue_of is None or tenant is None or item is None:
             return stay
@@ -2300,16 +2330,19 @@ class MergeAdapter(_Adapter):
         if not isinstance(kept, Mapping) or not kept:
             return stay
         merged = dict(stay)
-        for key in (QUEUED, QUEUE_SEEN):
-            value = kept.get(key)
-            if isinstance(value, Mapping) and value.get("head") == head:
-                merged[key] = dict(value)
-        enqueued, own = kept.get(QUEUED), stay.get(QUEUED)
-        cleared_here = isinstance(own, Mapping) and own.get("head") == head and "said" not in own
-        if isinstance(enqueued, Mapping) and "said" not in enqueued and not cleared_here:
-            # Cleared by an earlier stay's ejection; in the stay that cleared it (a look before
-            # the item has left it) the head stays out of the queue's reach.
-            merged.pop(QUEUED, None)
+        removed = kept.get("removed")
+        if isinstance(removed, str):
+            merged[QUEUE_REMOVED] = {"head": head, "said": removed}
+        queued, seen = kept.get("queued"), kept.get("seen")
+        if kept.get("spent"):
+            for key in (QUEUED, QUEUE_SEEN):
+                own = merged.get(key)
+                if isinstance(own, Mapping) and own.get("head") == head:
+                    merged.pop(key)
+        elif isinstance(queued, str):
+            merged[QUEUED] = {"head": head, "said": queued}
+            if isinstance(seen, int):
+                merged[QUEUE_SEEN] = {"head": head, "said": str(seen)}
         return merged
 
     def _look(

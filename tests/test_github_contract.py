@@ -38,7 +38,6 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.states import load, shipped_text
 from sortyard.lane.github import (
-    QUEUE_SEEN,
     QUEUED,
     GitHubError,
     HttpGitHub,
@@ -714,9 +713,8 @@ def _queue_flow(
                 _target,
                 count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
                 saved=lambda stay: items.stay_detail(stay),
-                queue_of=lambda tenant, item, head: items.head_detail(
-                    tenant, item, head, (QUEUED, QUEUE_SEEN)
-                ),
+                queue_of=items.queue_head,
+                keep_queue=items.keep_queue,
             )
             replies: list[Any] = []
 

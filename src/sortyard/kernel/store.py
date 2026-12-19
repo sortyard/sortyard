@@ -339,6 +339,15 @@ def legacy_branch(item: str) -> str:
 _SCOPE_ACCEPTED_RUN = "{a}.cause = 'decision' AND {a}.detail ? 'scope_accepted'"
 
 
+# Whether the ejection a merge_queue_head row `q` answered is spent: the item has entered a
+# checking stay since (migration 0053), so its head went back through its checks.
+_SPENT = (
+    "(q.ejected_at IS NOT NULL AND EXISTS (SELECT 1 FROM sortyard.item_run AS s"
+    " WHERE s.workspace_id = q.workspace_id AND s.item_id = q.item_id"
+    "   AND s.sequence > q.ejected_at AND s.state IN ('checking', 'checking-after-fix')))"
+)
+
+
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -437,34 +446,71 @@ class Items:
             ).fetchone()
         return None if row is None or not isinstance(row[0], dict) else dict(row[0])
 
-    def head_detail(self, tenant: str, item: str, head: str, keys: Sequence[str]) -> dict[str, Any]:
-        """What the item's runs saved of `head` under each of `keys` (as `count_in_stay` wrote
-        it), from the latest run, of any stay or dispatch, whose detail holds that key for that
-        head; keys no run saved for it are left out (sy-merge-queue-retry-reenqueue: the merge
-        queue's state of a head is the item's and the head's, so a retry in a new dispatch reads
-        what an earlier dispatch's looks saved)."""
-        if not keys:
-            return {}
+    def queue_head(self, tenant: str, item: str, head: str) -> dict[str, Any] | None:
+        """What the merge adapter kept of the item's `head` in GitHub's merge queue (migration
+        0053), whatever stay or dispatch kept it, or None: nothing. `queued` (the merge group's
+        commit, or None: never enqueued), `seen` (the removals GitHub had recorded at the
+        enqueue), `removed` (an operator's removal, once seen) and `spent`: an ejection of the
+        head was answered and the item has entered a checking stay since, so its enqueue is
+        spent and the head, green again, may be enqueued again (sy-merge-queue-retry-reenqueue)."""
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT detail FROM sortyard.item_run"
-                " WHERE workspace_id = %s AND item_id = %s"
-                "   AND EXISTS (SELECT 1 FROM unnest(%s::text[]) AS k"
-                "               WHERE detail -> k ->> 'head' = %s)"
-                " ORDER BY sequence DESC",
-                (tenant, item, list(keys), head),
-            ).fetchall()
-        found: dict[str, Any] = {}
-        for (detail,) in rows:
-            if not isinstance(detail, dict):
-                continue
-            for key in keys:
-                value = detail.get(key)
-                if key not in found and isinstance(value, dict) and value.get("head") == head:
-                    found[key] = dict(value)
-            if len(found) == len(keys):
-                break
-        return found
+            row = conn.execute(
+                "SELECT q.queued, q.seen, q.removed, " + _SPENT + " AS spent"
+                " FROM sortyard.merge_queue_head AS q"
+                " WHERE q.workspace_id = %s AND q.item_id = %s AND q.head = %s",
+                (tenant, item, head),
+            ).fetchone()
+        if row is None:
+            return None
+        queued, seen, removed, spent = row
+        return {"queued": queued, "seen": seen, "removed": removed, "spent": bool(spent)}
+
+    def keep_queue(
+        self,
+        tenant: str,
+        item: str,
+        head: str,
+        kind: str,
+        said: str | None = None,
+        seen: int | None = None,
+    ) -> None:
+        """Keep what the merge adapter saw of the item's `head` in the merge queue (migration
+        0053), by item and head, whatever stay the item is in: `queued` (enqueued, or found in
+        the queue: `said` the merge group's commit, `seen` the removals before, kept from the
+        first enqueue unless that enqueue was spent), `removed` (an operator's removal: `said`,
+        kept for good) or `ejected` (an ejection answered, at the item's current sequence)."""
+        if kind == "queued":
+            sql = (
+                "INSERT INTO sortyard.merge_queue_head AS q"
+                " (workspace_id, item_id, head, queued, seen) VALUES (%(t)s, %(i)s, %(h)s,"
+                " %(said)s, %(seen)s)"
+                " ON CONFLICT (workspace_id, item_id, head) DO UPDATE SET"
+                "  queued = EXCLUDED.queued,"
+                "  seen = CASE WHEN " + _SPENT + " THEN EXCLUDED.seen"
+                "         ELSE COALESCE(q.seen, EXCLUDED.seen) END,"
+                "  ejected_at = CASE WHEN " + _SPENT + " THEN NULL ELSE q.ejected_at END,"
+                "  updated_at = now()"
+            )
+        elif kind == "removed":
+            sql = (
+                "INSERT INTO sortyard.merge_queue_head AS q"
+                " (workspace_id, item_id, head, removed) VALUES (%(t)s, %(i)s, %(h)s, %(said)s)"
+                " ON CONFLICT (workspace_id, item_id, head) DO UPDATE SET"
+                "  removed = COALESCE(q.removed, EXCLUDED.removed), updated_at = now()"
+            )
+        elif kind == "ejected":
+            sql = (
+                "INSERT INTO sortyard.merge_queue_head AS q"
+                " (workspace_id, item_id, head, ejected_at)"
+                " SELECT i.workspace_id, i.id, %(h)s, i.sequence FROM sortyard.item AS i"
+                " WHERE i.workspace_id = %(t)s AND i.id = %(i)s"
+                " ON CONFLICT (workspace_id, item_id, head) DO UPDATE SET"
+                "  ejected_at = COALESCE(q.ejected_at, EXCLUDED.ejected_at), updated_at = now()"
+            )
+        else:
+            raise ValueError(f"no queue state {kind!r}")
+        with self._connect() as conn:
+            conn.execute(sql, {"t": tenant, "i": item, "h": head, "said": said, "seen": seen})
 
     def count_in_stay(
         self, stay: Mapping[str, Any], key: str, head: str, said: str | None
