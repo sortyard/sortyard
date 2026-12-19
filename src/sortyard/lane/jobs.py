@@ -99,14 +99,37 @@ SOURCE_GONE = re.compile(
     r"(unable to retrieve container logs for \S+"
     r"|failed to try resolving symlinks in path \S+: lstat \S+: no such file or directory)\s*"
 )
+# Of those answers, the one that names the log file itself missing (its symlink resolves to no
+# file): the bytes are gone. "unable to retrieve container logs" is answered for any failed
+# runtime status lookup (a runtime outage too), so it proves nothing alone: only together with a
+# kill Kubernetes' terminated state shows in the same pod (`proven_gap`).
+FILE_GONE = re.compile(r"failed to try resolving symlinks in path \S+: lstat \S+: no such file")
 # The reasons Kubernetes gives a container it killed: `OOMKilled` whatever its exit; the others
-# only with a signal's exit status (above 128).
-KILLED, SIGNAL_KILLS = "OOMKilled", ("Killed", "ContainerStatusUnknown", "Evicted")
+# only with a signal's exit status (above 128). Never `ContainerStatusUnknown`: the kubelet
+# synthesises it, exit 137 included, when it has no status, which shows no kill.
+KILLED, SIGNAL_KILLS = "OOMKilled", ("Killed", "Evicted")
 
 
 def killed(reason: str, code: int | None) -> bool:
     """Whether a container's terminated state shows it was killed (R4's source gap)."""
     return reason == KILLED or (reason in SIGNAL_KILLS and code is not None and code > 128)
+
+
+def proven_gap(
+    said: str, container: str, reasons: Mapping[str, str], exits: Mapping[str, int]
+) -> str | None:
+    """R4's source gap of an ended container whose fresh read answered `said` (the kubelet's
+    source-gone answer, `SOURCE_GONE`): its reason, `killed` when its own terminated state shows
+    it was killed before its end, else `source-gone` when the answer names its log file missing,
+    or says its logs are unretrievable in a pod where Kubernetes shows a container killed (the
+    rest died with it); None when that proves no byte lost (the Job is kept)."""
+    if not SOURCE_GONE.fullmatch(said):
+        return None
+    if killed(reasons.get(container, ""), exits.get(container)):
+        return "killed"
+    if FILE_GONE.match(said) or any(killed(r, exits.get(c)) for c, r in reasons.items()):
+        return "source-gone"
+    return None
 
 
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
@@ -269,7 +292,8 @@ class Jobs(Protocol):
         that has started, by container name:
         each line led by the RFC 3339 time it was printed and a space, from `since[container]`
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
-        (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
+        (the first ones; all of it to end-of-file when `limit` is 0). None when the Job has no
+        pod (it is gone, or its pod is)."""
 
 
 def _owned(found: Mapping[str, Any], name: str) -> bool:
@@ -990,7 +1014,9 @@ class KubeJobs:
         found: dict[str, str] = {}
         for container in [*(spec.get("initContainers") or ()), *(spec.get("containers") or ())]:
             step = str(container.get("name"))
-            query = {"container": step, "timestamps": "true", "limitBytes": str(limit)}
+            query = {"container": step, "timestamps": "true"}
+            if limit > 0:  # 0: unbounded, to end-of-file (a final read before release, R4)
+                query["limitBytes"] = str(limit)
             if step in since:
                 query["sinceSeconds"] = str(max(1, int(since[step])))
             path = f"{self._core}/pods/{chosen['metadata']['name']}/log"
@@ -1005,11 +1031,11 @@ class KubeJobs:
                 found[step] = raw.decode(errors="replace")
         return found
 
-    def log_gone(self, pod: str, container: str) -> str | None:
-        """A fresh read of the container's log in the pod `pod`: the kubelet's answer, when it
-        says the log no longer exists at its source (the container removed, its log files
-        gone: `SOURCE_GONE`); else None (readable, not started, or refused for another reason,
-        none of which proves a byte lost). The pod gone is no such proof either."""
+    def log_gone(self, pod: str, container: str) -> tuple[bool, str] | None:
+        """A fresh read of the container's log in the pod `pod`: (True, the kubelet's answer)
+        when it says the log no longer exists at its source (`SOURCE_GONE`); (False, "") when
+        the log is readable now (bytes not yet kept: never a gap, the Job is kept and read
+        again); None when it is refused for another reason or not read (nothing proven)."""
         query = {"container": container, "timestamps": "true", "limitBytes": "1024"}
         path = f"{self._core}/pods/{urllib.parse.quote(pod)}/log?{urllib.parse.urlencode(query)}"
         request = urllib.request.Request(
@@ -1021,6 +1047,8 @@ class KubeJobs:
                 request, timeout=self._timeout, context=self.context
             ) as response:
                 said = bytes(response.read(4096)).decode(errors="replace")
+            if not SOURCE_GONE.fullmatch(said):
+                return False, ""  # readable: its bytes are there
         except urllib.error.HTTPError as error:
             with error:
                 if error.code != 400:
@@ -1032,4 +1060,4 @@ class KubeJobs:
                 said = body
         except (OSError, ValueError):
             return None
-        return said.strip() if SOURCE_GONE.fullmatch(said) else None
+        return (True, said.strip()) if SOURCE_GONE.fullmatch(said) else None

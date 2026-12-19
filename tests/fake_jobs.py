@@ -154,6 +154,11 @@ class FakeCluster:
     # (pod, container) whose log the container runtime no longer has (the container removed,
     # its log files gone): the kubelet answers 200 with its error as the body, no log line.
     gone_at_source: set[tuple[str, str]] = field(default_factory=set)
+    # Container names that end OOMKilled (their terminated reason) when they end non-zero.
+    oom_killed: set[str] = field(default_factory=set)
+    # (pod, container) -> how many more reads of its log are refused (400) before it reads:
+    # the kubelet failing for a while, the log still there.
+    refused_reads: dict[tuple[str, str], int] = field(default_factory=dict)
     # Whether that answer comes as the API server's 400 Status instead (the kubelet's error
     # before it began its answer), its message the same text.
     gone_as_status: bool = False
@@ -561,6 +566,9 @@ class FakeCluster:
         if (pod_name, container) in self.gone_at_source:  # as the kubelet answers it
             said = f"unable to retrieve container logs for containerd://{pod['metadata']['uid']}"
             return self._status(400, "BadRequest", said) if self.gone_as_status else (200, said)
+        if self.refused_reads.get((pod_name, container), 0) > 0:  # for a while
+            self.refused_reads[(pod_name, container)] -= 1
+            return self._status(400, "BadRequest", f"container {container!r}: log not readable")
         if (pod_name, container) in self.unreadable:  # the kubelet could not give it
             return self._status(400, "BadRequest", f"container {container!r}: log not readable")
         since = query.get("sinceSeconds")
@@ -802,6 +810,8 @@ class FakeCluster:
                     }
                 code = exit_code if made["name"] == container else others.get(made["name"], 0)
                 terminated = {"exitCode": code, "reason": "Completed" if code == 0 else "Error"}
+                if code and made["name"] in self.oom_killed:  # the kernel's OOM killer's
+                    terminated["reason"] = "OOMKilled"
                 if made["name"] == container:
                     terminated["message"] = cut
                 elif made["name"] in said:

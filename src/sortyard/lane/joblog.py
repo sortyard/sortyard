@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
-from sortyard.lane.jobs import RUNNING, Jobs, JobStatus, PodResult, killed
+from sortyard.lane.jobs import RUNNING, Jobs, JobStatus, PodResult, proven_gap
 from sortyard.lane.worker import FAILOVERS, item_label, job_name
 
 log = logging.getLogger("sortyard.lane.joblog")
@@ -248,11 +248,18 @@ class LogCollector:
             # prints on, whatever the Job's condition says.
             ended = status is None or (status.phase != RUNNING and status.final)
             running = running or not ended
-            read = self._read(tenant, item, dispatch, name, status, final=ended)
+            unread: set[str] = set()
+            read = self._read(tenant, item, dispatch, name, status, final=ended, unread=unread)
             if read is None:
                 lost = lost or ended  # its pod is gone: its last lines cannot be read
                 continue
             kept += read
+            if ended and unread:
+                # A container that ran and whose log no read answered: still to collect (R4),
+                # so the log stays open to take it when it reads again; never drained, never
+                # sealed on its absence while the Job is there.
+                running = True
+                continue
             if ended:
                 if status is not None and self._audit is not None:
                     self._audit(tenant, item, name)  # raises: not marked, read again
@@ -260,10 +267,13 @@ class LogCollector:
         if not stay_open and not running:  # a Job that outlived its stay is read until it ends
             drained = self._logs.state(tenant, item, dispatch).drained
             # Whole once each Job that is still there, and at least one, was read to its end.
+            # A source gap recorded for it (R4's exception) is never a whole log: it ends
+            # incomplete, the gap kept as its own record.
             whole = (
                 not lost
                 and bool(drained)
                 and set(self._chain(tenant, item, dispatch)) <= {*drained}
+                and not self._gapped(tenant, item, dispatch)
             )
             self._logs.end(tenant, item, dispatch, incomplete=not whole)
         return kept
@@ -288,7 +298,15 @@ class LogCollector:
             reached: dict[str, Cursor] = {}
             answered: set[str] = set()
             read = self._read_pod(
-                tenant, item, dispatch, job, pod.name, final=True, into=reached, answered=answered
+                tenant,
+                item,
+                dispatch,
+                job,
+                pod.name,
+                final=True,
+                into=reached,
+                answered=answered,
+                limit=0,  # unbounded, to end-of-file: no readable tail is left unread (R4)
             )
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
@@ -300,30 +318,42 @@ class LogCollector:
                 if found is None:
                     return False
                 gaps.append((pod.uid or pod.name, container, *found))
-        # Each gap recorded, durably and apart from the cap's flag, before the Job may go.
+        # Each gap recorded, durably and apart from the cap's flag, before the Job may go. A
+        # Job with one is not marked drained: its log, once the Job is gone, ends incomplete.
         for uid, container, reason, evidence in gaps:
             self._logs.source_gap(tenant, item, dispatch, job, uid, container, reason, evidence)
+        if gaps:
+            return True
         # Read to its end now: marked, so the collector, finding the Job gone, ends its log
         # whole rather than incomplete.
         self._logs.drained(tenant, item, dispatch, job)
         return True
 
+    def _gapped(self, tenant: str, item: str, dispatch: int) -> bool:
+        """Whether a source gap is recorded for the dispatch (`final_read`)."""
+        gaps = getattr(self._logs, "source_gaps", None)
+        if gaps is None:
+            return False
+        return any(gap.get("dispatch") == dispatch for gap in gaps(tenant, item))
+
     def _source_gap(self, pod: PodResult, container: str) -> tuple[str, str] | None:
-        """Why the ended container's log, which no read answered, can never be collected: a
-        fresh read now says it no longer exists at the source (`Jobs.log_gone`: the container
-        removed, its logs unretrievable), or its terminated state shows it was killed (OOMKilled,
-        or a signal exit with a kill reason) before its end. The reason and the evidence read;
-        None when neither holds, and the Job is kept (bytes still readable never qualify: a
-        container whose log a read answered never comes here)."""
+        """Why the ended container's log, which no read answered, can never be collected (R4):
+        a fresh read now answers that it no longer exists at the source (`Jobs.log_gone`), and
+        that answer is proof (`proven_gap`: its log file missing, or unretrievable with a kill
+        Kubernetes' terminated state shows). The reason and the evidence read; None when the
+        fresh read gives bytes (still readable: never a gap, the Job is kept and they are read
+        on the next look), is refused for any other reason, or proves nothing."""
         gone = getattr(self._jobs, "log_gone", None)
         said = gone(pod.name, container) if gone is not None else None
-        if said:
-            return "source-gone", said
-        reason = getattr(pod, "reasons", {}).get(container, "")
+        if not said or not said[0]:
+            return None
+        reasons = getattr(pod, "reasons", {})
+        reason = proven_gap(said[1], container, reasons, pod.exits)
+        if reason is None:
+            return None
+        why = reasons.get(container, "")
         code = pod.exits.get(container)
-        if killed(reason, code):
-            return "killed", f"terminated: reason {reason}, exit code {code}"
-        return None
+        return reason, f"{said[1]}; terminated: reason {why or 'none'}, exit code {code}"
 
     def _kept_to(
         self,
@@ -353,18 +383,26 @@ class LogCollector:
         status: JobStatus | None,
         *,
         final: bool,
+        unread: set[str] | None = None,
     ) -> int | None:
         """Keep what every pod of the Job printed since their cursors; None: no pod, or one
-        whose log could not be read (gone)."""
+        whose log could not be read (gone). `unread` is given each container (`pod/name`) that
+        ended, its result read, and whose log no read answered."""
         pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
         if not pods:
             return None
         kept = 0
         for pod in pods:
-            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final)
+            answered: set[str] = set()
+            read = self._read_pod(
+                tenant, item, dispatch, job, pod.name, final=final, answered=answered
+            )
             if read is None:
                 return None
             kept += read
+            if unread is not None:
+                ran = set(getattr(pod, "messages", {}) or {}) | set(getattr(pod, "exits", {}) or {})
+                unread |= {f"{pod.name}/{c}" for c in ran - answered}
         return kept
 
     def _read_pod(
@@ -378,6 +416,7 @@ class LogCollector:
         final: bool,
         into: dict[str, Cursor] | None = None,
         answered: set[str] | None = None,
+        limit: int | None = None,
     ) -> int | None:
         """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
         pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
@@ -389,7 +428,7 @@ class LogCollector:
         since = {
             step: math.ceil(now - at.timestamp()) + OVERLAP for step, (at, _) in cursors.items()
         }
-        read = self._jobs.logs(job, since, READ_CAP, pod=pod)
+        read = self._jobs.logs(job, since, READ_CAP if limit is None else limit, pod=pod)
         if read is None:
             return None
         kept = 0

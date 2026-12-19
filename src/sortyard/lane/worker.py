@@ -149,6 +149,7 @@ from sortyard.lane.jobs import (
     JobsError,
     JobStatus,
     Uncollected,
+    killed,
     result_line,
 )
 
@@ -3047,6 +3048,38 @@ class Launcher:
     def _credential_files(self, held: Mapping[str, Any]) -> dict[str, bytes] | None:
         return chosen_value(getattr(self._credentials, "fetch", None), held, self._config)
 
+    def _lost_review(self, stay: Payload, name: str, status: JobStatus) -> Payload | None:
+        """A failed review Job's result (R9): its findings read back whole by the digest its
+        message names (`_whole`), else the person-only result-unreadable; result-unreadable too
+        when its message names none and a container of it was killed (OOMKilled, or a signal
+        exit with a kill reason: `killed`), so its result fell inside its log's source gap.
+        None for any other failed review (the table's failure route)."""
+        try:
+            said = json.loads(status.message)
+        except ValueError:
+            said = None
+        said = said if isinstance(said, Mapping) else {}
+        pin = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
+        head = said.get("head") if isinstance(said.get("head"), str) else None
+        head = head or (pin.get("head") if isinstance(pin, Mapping) else None)
+        if "full" in said:
+            return self._whole(stay, name, status.message, {"detail": {"head": head}})
+        dead = sorted(
+            f"{container} ({reason}, exit {pod.exits.get(container)})"
+            for pod in getattr(status, "pods", ()) or ()
+            for container, reason in (getattr(pod, "reasons", {}) or {}).items()
+            if killed(reason, pod.exits.get(container))
+        )
+        if not dead:
+            return None
+        reason = (
+            f"the review Job {name} ended {status.phase} with a container killed before its end"
+            f" ({', '.join(dead)}) and no result its message names by digest: its result fell"
+            " in the log's source gap and cannot be recovered whole. A person decides; the item"
+            " never merges on part of it"
+        )
+        return _unreadable(stay, head, reason)
+
     def _whole(self, stay: Payload, name: str, message: str, reply: Payload) -> Payload:
         """A review's findings as its whole result has them, read from the Job's kept log when
         the termination message names one (`full`: its digest and how many findings); else the
@@ -3363,6 +3396,16 @@ class Launcher:
                     if reply["outcome"] != "findings":
                         return reply
                     recovered = True
+        if reply is None and MODES.get(state) == REVIEW and status.phase != SUCCEEDED:
+            # A review Job that failed: a result its message names by digest is recovered whole
+            # from the kept log; one lost with a container Kubernetes shows was killed (its log
+            # a source gap, R4) is the person's result-unreadable, never the table's failure
+            # route, and is answered before the Job may be released (R9).
+            lost = self._lost_review(stay, name, status)
+            if lost is not None:
+                if lost["outcome"] != "findings":
+                    return lost
+                reply, recovered = lost, True
         if reply is None:
             size = len(status.message.encode())
             said = "" if _parses(status.message) else ", not JSON: cut short?"
