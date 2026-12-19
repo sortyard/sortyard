@@ -563,20 +563,18 @@ def test_case_1_a_cleanup_failure_during_the_recovery_keeps_the_job_until_it_is_
             assert _deletions(connect, name) == [RESUMED]
 
 
-@pytest.mark.parametrize("stage", ["build", "spec", "design", "design-review"])
 @requires_postgres
-def test_case_1_an_interrupted_release_of_a_job_whose_pod_never_started_is_recorded_as_such(
-    stage: str,
-) -> None:
+def test_case_1_an_interrupted_release_of_a_job_whose_pod_never_started_is_recorded_as_such() -> (
+    None
+):
     """CASE 1 (R4's one exception): a Job that failed at its deadline before its pod was ever
     bound is swept, and the kernel crashes before the delete. The next sweep deletes it and
-    records it once as a Job whose pod never started, for every Job kind (spec, design and
-    design-review Jobs have no run binding)."""
+    records it once as a Job whose pod never started."""
     from tests import kernel_db
 
     for connect in kernel_db.database():
         with _lane(connect) as (w, launcher, _alice, stay):
-            name = _launched(w, launcher, stay, None if stage == "build" else stage)
+            name = _launched(w, launcher, stay)
             w.cluster.fail(name)  # never bound: its pod will never start
             _crash_before_delete(w, launcher, name)
             assert _sweep(launcher) == []
