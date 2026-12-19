@@ -19861,7 +19861,7 @@
                   },
                   "reason": {
                     "x-sortyard-api-defined": true,
-                    "description": "Why the change is asked for.",
+                    "description": "Why the change is asked for. With an answer that carries it as a direction (continue, choose, direct, change-spec, re-scope) it reaches the agent whole, and is at most 8000 characters: a longer one is refused with 422 (`reason_too_long`, the detail naming the limit and the length received), and nothing is recorded or sent.",
                     "type": "string",
                     "minLength": 1
                   },
