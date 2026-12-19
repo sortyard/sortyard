@@ -507,4 +507,5 @@ def test_every_ci_job_ends_within_an_hour() -> None:
     (sy-launch-path-hardening's run hung for hours on 2026-12-19)."""
     data: dict[Any, Any] = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
     for name, spec in data["jobs"].items():
-        assert 0 < spec.get("timeout-minutes", 0) <= 60, name
+        minutes = spec.get("timeout-minutes")
+        assert type(minutes) is int and 1 <= minutes <= 60, name
