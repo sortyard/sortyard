@@ -1382,6 +1382,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             }
             requested = question["cause"] == "request"
             directed = requested
+            # Person-only first, always (R9): a question only a person answers (a result marked
+            # PERSON_ONLY_MARK, or a PERSON_ONLY outcome) is settled before any table entry,
+            # auto-direct, policy or default is read: it goes to a person whatever the table
+            # lists. No selection below may precede this branch.
+            only_person = not requested and _person_only_question(question)
             # A question whose outcome the table answers direct itself (`auto-direct`,
             # sy-fix-diff-hold-auto-direct), the first time on the item: one more fix round with
             # the held review's findings, whole, as a person's direct with carry_held hands them.
@@ -1397,6 +1402,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             auto_held = (
                 _whole_held_findings(question)
                 if not requested
+                and not only_person
                 and question["outcome"] in state.auto_direct
                 and question["outcome"] not in auto_directed
                 and question["cause"] not in rules.never_causes[state.name]
@@ -1464,7 +1470,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 )
                 and ctx.patched(PERSON_STOP_PATCH)
             )
-            only_person = _person_only_question(question)
             escalate = escalate or (held_question and only_person)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):

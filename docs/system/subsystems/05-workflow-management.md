@@ -252,7 +252,8 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   no policy answers (`PERSON_ONLY` in `kernel/policy.py`: its findings are not in hand, so the
   fixer is never sent without them). On a table before `result-unreadable` the lane gives the
   same stop as `unanswered-after-fix` (or `unrunnable`), marked `person_only`
-  (`PERSON_ONLY_MARK`), which no policy, item default or table answers either. A person-only
+  (`PERSON_ONLY_MARK`), which no policy, item default or table answers either, `auto-direct`
+  included: the decision checks the mark first, before any table entry. A person-only
   outcome ends its stay before any outcome filter or pinned route: it goes to the decision, or,
   on a pinned table with no decision state, to the state a person owns (cause `person-stop`:
   an ask, whose stay gives the lane slot back). A fix-diff hold on a table without

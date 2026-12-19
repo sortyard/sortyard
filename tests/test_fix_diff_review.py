@@ -3172,3 +3172,28 @@ def test_a_table_default_into_fixing_with_no_findings_holds_the_item_for_a_perso
     assert states[-1] == "escalated", states
     escalated = [e for e in fakes.events if e.get("state") == "escalated"][-1]
     assert escalated["cause"] == "person-stop", escalated
+
+
+def test_a_person_only_result_goes_to_a_person_whatever_the_table_lists_for_auto_direct() -> None:
+    """R9 (person-only-auto-direct-bypass): person-only first, always. A level 10 table whose
+    decision lists unrunnable in auto-direct, and a newly recorded fix-diff result with a whole
+    security finding marked person_only: the decision checks the mark before auto-direct, any
+    policy or default, so no second fixer is dispatched and the item goes to a person. The same
+    for a marked unanswered-after-fix, which the table would otherwise answer direct."""
+    table = load(AUTO)
+    decision = table.states["decision"]
+    listed = replace(decision, auto_direct=("unanswered-after-fix", "unrunnable"))
+    table = replace(table, states={**table.states, "decision": listed})
+    assert table.version == AUTO_DIRECT_LEVEL
+    for outcome in ("unrunnable", "unanswered-after-fix"):
+        held = _held()
+        held["outcome"] = outcome
+        held["detail"][policies.PERSON_ONLY_MARK] = True
+        for policy in (_DIRECTS, None):
+            fakes, ended = _through_hold(table, held, policy=policy)
+            states = fakes.states()
+            assert ended == "escalated", states
+            assert states.count("fixing") == 1 and len(fakes.calls_for("fixing")) == 1, states
+    # Unmarked, the same table still answers the hold direct itself (CASE 1).
+    fakes, ended = _through_hold(table, _held())
+    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
