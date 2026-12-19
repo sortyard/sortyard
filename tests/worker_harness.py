@@ -520,6 +520,33 @@ elif action == "review-growth-first-only":
     else:
         print(json.dumps({"verdict": "approve", "checked": ["keep-me", "leak"],
                           "evidence": ["git diff"], "scope-growth-accepted": grown[:1]}))
+elif action == "review-security-refuse-fix-diff":
+    # sy-review-refusal-plain-brief CASE 4: the full review finds a security problem; Codex
+    # refuses the review of the fix's diff once; the plain retry names the earlier findings by
+    # ID only, and the reviewer resolves each from the brief file's `item_data` (it has no API),
+    # approving when every one is found whole and the fix is in, else raising it again.
+    handed = brief()
+    count = seen.with_name(seen.name + ".runs")
+    runs = int(count.read_text()) if count.exists() else 0
+    count.write_text(str(runs + 1))
+    text = handed.get("text", "")
+    if runs == 0:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "token-in-log", "text": "The change logs a token.", "kind": "security"}]}))
+    elif runs == 1:
+        print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+        print(json.dumps({"refused": {"reason": "cyber"}}))
+        sys.exit(76)
+    else:
+        data = {f.get("key"): f for f in (handed.get("item_data") or {}).get("findings") or []}
+        found = data.get("token-in-log") or {}
+        if '["token-in-log"]' in text and found.get("text") and pathlib.Path("fix.txt").exists():
+            print(json.dumps({"verdict": "approve",
+                              "checked": ["token-in-log: " + found["text"]],
+                              "evidence": ["read item_data; ls: fix.txt"]}))
+        else:
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "token-in-log", "text": "Unresolved.", "kind": "security"}]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.

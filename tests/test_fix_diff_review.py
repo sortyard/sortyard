@@ -3349,3 +3349,31 @@ def test_a_refusal_of_the_plain_brief_still_escalates_with_the_refused_answers(
         assert body["question"] == {"cause": "refused", "answers": answers}, body
 
     asyncio.run(_run(tmp_path, 5, check))
+
+
+@requires_postgres
+def test_a_plain_fix_diff_review_after_a_refusal_resolves_every_earlier_finding_it_answers(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-review-refusal-plain-brief CASE 4, end to end: a security finding goes to its fix;
+    Codex refuses the review of the fix's diff; the decision resumes it for the same head with
+    the plain brief, which names the earlier finding by ID only. The reviewer (with no API
+    access) resolves that ID whole from the data its brief file carries and answers it, and
+    the item merges on that answer; its finding's text is never in the brief's instructions."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        reviews = [b for b in w.ran if b["mode"] == "review"]
+        assert len(reviews) == 3, [b.get("brief") for b in reviews]
+        full, refused, plain = reviews
+        assert "brief" not in full and "brief" not in refused and plain["brief"] == "plain"
+        assert "The change logs a token." in refused["text"]  # the full fix-diff brief
+        assert "The change logs a token." not in plain["text"]
+        assert '["token-in-log"]' in plain["text"]
+        (finding,) = plain["item_data"]["findings"]
+        assert finding["key"] == "token-in-log" and finding["text"] == "The change logs a token."
+        runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+        briefs = [r["detail"].get("brief") for r in runs if r["state"] == "reviewing"]
+        assert briefs == [None, None, "plain"], briefs
+
+    asyncio.run(_run(tmp_path, "review-security-refuse-fix-diff", check, adopted=None))
