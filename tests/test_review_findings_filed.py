@@ -969,14 +969,16 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
     so the entry lists the security finding and is held, and pickup skips it.
 
     Deterministic, through the service's own filing loop (`kernel.serve` with the filer
-    `kernel.finding_filer` builds, on the database it connects to): until the write is in
-    progress the filer's connections are refused, so no pass files early and none is in flight
-    when it begins. Then the write commits only once a pass of the filer has either read the
-    stays (the order that filed a ready entry on the base) or is waiting on the writer's own
-    lock (`pg_blocking_pids`) in its read of the stays; neither within the deadline fails the
-    test, and the write is never committed then. Every pass of the filer is drained (its thread
-    has returned) before the write begins and after the service is killed, so no pass from
-    before the write files late and none still in flight wins the last pass's filing."""
+    `kernel.finding_filer` builds, on the database it connects to). Exactly one pass of the
+    filer ever reaches the database: the first to start once the write is in progress takes
+    the one admission, and every other pass, before or after it, is refused its connection.
+    The write commits only once that pass has either read the stays (the order that filed a
+    ready entry on the base) or is waiting on the writer's own lock (`pg_blocking_pids`) in
+    its read of the stays, observed before the deadline; otherwise the test fails and the
+    write is rolled back, never committed. The backlog outcome is that pass's own: it must
+    have filed the entry, and no other pass can have. Every thread the service's loop started
+    (the event loop's executor, joined) has ended before the entry is read."""
+    import concurrent.futures
     import threading
 
     import psycopg
@@ -986,41 +988,53 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
     read, go, opened = threading.Event(), threading.Event(), threading.Event()
     pids: list[int] = []
     readers: list[int] = []
-    flight = threading.Condition()
-    passing = [0]
+    admission = threading.Lock()
+    admitted: list[int] = []  # how many passes took the one admission (0 or 1)
+    ended = threading.Event()  # the admitted pass returned
+    outcome: list[Any] = []  # what the admitted pass returned
+    mine = threading.local()  # whether the pass running on this thread is the admitted one
     built = kernel.finding_filer
 
-    class Counted(ff.FindingFiler):
-        """The kernel's filer, with how many of its passes are in flight."""
+    class Admitted(ff.FindingFiler):
+        """The kernel's filer, of which only the first pass started once the write is in
+        progress reaches the database."""
 
         def run_pass(self) -> int:
-            with flight:
-                passing[0] += 1
+            with admission:
+                mine.admitted = opened.is_set() and not admitted
+                if mine.admitted:
+                    admitted.append(1)
+            if not mine.admitted:
+                return super().run_pass()  # refused its connection: files nothing
             try:
-                return super().run_pass()
+                result = super().run_pass()
+                outcome.append(result)
+                return result
+            except BaseException as error:
+                outcome.append(error)
+                raise
             finally:
-                with flight:
-                    passing[0] -= 1
-                    flight.notify_all()
+                mine.admitted = False
+                ended.set()
 
     def finding_filer(settings: Any) -> Any:
         def connect() -> Any:
-            if not opened.is_set():
+            if not getattr(mine, "admitted", False):
                 raise psycopg.OperationalError("injected: the database is away")
             conn = psycopg.connect(settings.conninfo)
             pids.append(conn.info.backend_pid)
             return _Paused(conn, read, go, readers)
 
-        return Counted(connect, ff.web_of(settings.github_api_url))
-
-    def drained() -> bool:
-        """Whether no pass of the filer is in flight, waiting up to the deadline for it."""
-        with flight:
-            return flight.wait_for(lambda: passing[0] == 0, timeout=30)
+        return Admitted(connect, ff.web_of(settings.github_api_url))
 
     monkeypatch.setattr(kernel, "finding_filer", finding_filer)
 
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        # The service's passes run on this executor, so every one of them, queued or running,
+        # is joined by its shutdown, however far it got.
+        executor = concurrent.futures.ThreadPoolExecutor()
+        loop.set_default_executor(executor)
         async with world(tmp_path, adopted=None, actions=_actions("review-outside-three")) as w:
             w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
             _admit(w, "ITEM-1")
@@ -1029,10 +1043,7 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
                 await _until(w, service, _merged(w, "ITEM-1"), "ended")
                 assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
                 await _passes(w, service, 0.5)  # the filer's passes, all refused
-                assert _of(w, "ITEM-1") == [] and pids == []
-                # The earlier passes drained: none in flight when the write begins.
-                assert await asyncio.to_thread(drained), "an earlier filing pass never ended"
-                assert pids == []
+                assert _of(w, "ITEM-1") == [] and pids == [] and not admitted
 
                 conninfo = w.settings().conninfo
                 # The finding write, in progress: the third finding's kind, uncommitted.
@@ -1049,8 +1060,8 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
                     blocker = writer.info.backend_pid
 
                     def blocked() -> list[int]:
-                        """The filer's connections waiting on the writer's lock in their read
-                        of the item's stays (no other statement's wait counts)."""
+                        """The admitted pass's connections waiting on the writer's lock in
+                        their read of the item's stays (no other statement's wait counts)."""
                         with psycopg.connect(conninfo, autocommit=True) as watch:
                             rows = watch.execute(
                                 "SELECT pid FROM pg_stat_activity WHERE pid = ANY(%s)"
@@ -1062,17 +1073,21 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
                             ).fetchall()
                         return [int(row[0]) for row in rows]
 
-                    opened.set()  # the service's filer reaches the database from here
-                    loop = asyncio.get_running_loop()
+                    opened.set()  # the next pass to start takes the one admission
                     until = loop.time() + 30
                     waiting: list[int] = []
-                    while not read.is_set():
+                    while True:
+                        # Never committed past the deadline: the finally rolls the write back.
+                        assert loop.time() < until, "no filing pass overlapped the write"
+                        if read.is_set():
+                            break
                         waiting = await asyncio.to_thread(blocked)
                         if waiting:
                             break
-                        # Never committed on the deadline: the finally rolls the write back.
-                        assert loop.time() < until, "no filing pass overlapped the write"
+                        assert not ended.is_set(), ("the pass ended without the read", outcome)
                         await asyncio.sleep(0.02)
+                    # Whichever way the overlap was seen, it was seen before the deadline.
+                    assert loop.time() < until, "the overlap was seen only after the deadline"
                     writer.commit()
                     if waiting:
                         # The pass that waited on the writer read the stays once it committed.
@@ -1081,14 +1096,20 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
                 finally:
                     go.set()
                     writer.close()
-                await _until(w, service, lambda: len(_of(w, "ITEM-1")) >= 1, "filed", FILED)
-                await _passes(w, service)
+                # The backlog outcome, established by the admitted pass alone: no other pass
+                # can reach the database, so none can have filed it in its place.
+                assert await asyncio.to_thread(ended.wait, FILED), "the admitted pass never ended"
+                assert outcome == [1], outcome
+                assert len(admitted) == 1 and set(readers) <= set(pids), (admitted, readers)
             finally:
                 await service.kill()
                 go.set()
-                # Killing the service cancels its loop, not a pass's thread: drain that too.
-                drained_after = await asyncio.to_thread(drained)
-            assert drained_after, "a filing pass of the killed service never ended"
+                # Killing the service cancels its loop, not a pass's thread, queued or
+                # running: join them all before the outcome is read.
+                # (joined from a thread of a fresh executor, not one of its own)
+                loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
+                await asyncio.to_thread(executor.shutdown, True)
+            assert len(admitted) == 1 and outcome == [1], (admitted, outcome)
             (entry,) = _of(w, "ITEM-1")
             spec = entry["spec"]
             assert "runner" not in spec, spec
