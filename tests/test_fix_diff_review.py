@@ -2174,7 +2174,7 @@ def test_a_distinct_report_under_a_carried_key_gets_a_key_of_its_own(kind: str) 
     assert len(keys) == len(set(keys)) == 3, every
     assert ANCHORED in every  # the carried finding keeps its key, text, anchor and kind
     renamed = {f["text"]: f["key"] for f in every if f != ANCHORED}
-    assert renamed == {"a second leak": "token-in-log-new-1", "a third leak": "token-in-log-new-2"}
+    assert renamed == {"a second leak": "nf-r6-i0", "a third leak": "nf-r6-i1"}
 
 
 def test_a_held_carried_finding_keeps_every_stored_field() -> None:
@@ -2251,8 +2251,7 @@ def test_a_new_key_for_an_80_character_carried_key_survives_the_worker_and_holds
     every = held["detail"]["findings"]
     assert original in every, every
     (new,) = [f for f in every if f != original]
-    assert new["kind"] == "security" and new["key"] != long_key, new
-    assert len(new["key"]) <= 80, new["key"]
+    assert new["kind"] == "security" and new["key"] == "nf-r6-i0", new
     # The worker normalizes a key the reviewer copies from its brief: it stays the new key.
     copied = _finding({"key": new["key"], "kind": "other", "text": "still logged"}, 180)
     assert copied["key"] == new["key"], (copied, new)
@@ -2269,15 +2268,92 @@ def test_a_new_key_for_an_80_character_carried_key_survives_the_worker_and_holds
     assert kinds.get(new["key"]) == "security", reply["detail"]
 
 
-@pytest.mark.parametrize("key", ["k" * 80, "k" * 73 + "-" + "k" * 6, "a" * 74 + "-new-1"])
+@pytest.mark.parametrize(
+    "key", ["k" * 80, "k" * 73 + "-" + "k" * 6, "a" * 74 + "-new-1", "nf-r6-i1", "nf-r5-i0"]
+)
 def test_every_new_key_is_its_own_after_the_worker_normalizes_it(key: str) -> None:
-    """Whatever the carried key's length or ending, each distinct re-report gets a key the
-    worker keeps as it is and that differs from every carried and earlier new key."""
+    """Whatever the carried key, each distinct re-report gets an opaque key of fixed safe parts,
+    `nf-r<run>-i<index>`, that the worker and full-verdict redaction keep as they are and that
+    differs from every carried and earlier new key; a reviewer's own key of that shape gets one
+    too, so no two findings share a key."""
     from sortyard.lane.worker import _distinct_keys, _worker_key
+    from sortyard.redaction import masked
 
     carried = [{"key": key, "kind": "other", "text": "t0"}]
     found = [{"key": key, "kind": "security", "text": f"t{n}"} for n in range(1, 4)]
-    out = _distinct_keys({"findings": found}, carried)
+    found.append({"key": "nf-r6-i1", "kind": "security", "text": "t4"})
+    out, distinct = _distinct_keys({"findings": found}, carried, 6, True)
     keys = [f["key"] for f in out["findings"]]
-    assert all(_worker_key(k) == k and len(k) <= 80 for k in keys), keys
-    assert len({key, *keys}) == 4, keys
+    if key == "nf-r6-i1":  # the carried key is one of this run's: no key of its own, held
+        assert not distinct, out
+        return
+    assert distinct, out
+    assert keys == ["nf-r6-i0", "nf-r6-i1", "nf-r6-i2", "nf-r6-i3"], keys
+    assert all(_worker_key(k) == k and masked(k) == k and len(k) <= 24 for k in keys), keys
+    assert all(key not in k for k in keys if not key.startswith("nf-")), keys
+    assert len({key, *keys}) == 5, keys
+
+
+def test_a_new_key_that_would_name_a_carried_finding_answers_nothing() -> None:
+    """A carried key of the same run and place as a new one (it cannot be given one of its
+    own): the reply answers nothing and a security finding stays held (R9)."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    carried = [{"key": "nf-r6-i0", "kind": "security", "text": "the token is logged"}]
+    reply = {
+        "outcome": "findings",
+        "detail": {"findings": [{"key": "nf-r6-i0", "kind": "other", "text": "something else"}]},
+    }
+    out = fix_diff_bounded(reply, carried, ["unanswered-after-fix"], same_head=True, run=6)
+    assert out is not None and out["outcome"] == "unanswered-after-fix", out
+    assert out["detail"]["fix_diff"]["answered"] == [], out
+    assert carried[0] in out["detail"]["findings"], out
+
+
+def _through_the_worker(head: str, findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """The result a review Job reports for a reviewer's `findings` verdict, as the lane reads it
+    back: the result worker's verdict path (`_verdict`: normalization, packing and the whole
+    result's full-verdict redaction), the whole result when one was kept beside the packed one."""
+    from sortyard.services.worker import Whole, _verdict
+
+    answer = json.dumps({"verdict": "findings", "findings": findings})
+    out = _verdict(f"reviewed\n{answer}", head)
+    whole = out.whole if isinstance(out, Whole) else out
+    return {k: v for k, v in whole.items() if k != "full"}
+
+
+@pytest.mark.parametrize(
+    "carried_key",
+    [
+        "a-sk-0123456789abcdefghi",  # a suffix to it would read as a credential
+        "logged-sk-" + "x" * 24,  # credential-shaped already
+        "k" * 80,  # the worker's key limit
+    ],
+)
+def test_a_credential_shaped_carried_key_and_a_re_raise_as_other_cannot_approve(
+    carried_key: str,
+) -> None:
+    """The same-commit rebuild's review reports a distinct security finding under the carried
+    key, through the complete worker verdict path (redaction included): it gets an opaque key
+    `nf-r<run>-i<index>`, the carried finding keeps its key, and both are held. The fix-diff
+    review of a new commit re-raises the new key as `other`, again through the worker: never
+    approved, and the security finding is not answered (R9)."""
+    from tests import test_lane_worker as lane
+
+    original = {"key": carried_key, "kind": "other", "text": "the name says nothing"}
+    leak = {"key": carried_key, "kind": "security", "text": "the token is logged", "file": "b.py"}
+    result = _through_the_worker(lane.HEAD, [leak])
+    held = _same_head_reply([original], result)
+    assert held["outcome"] == "unanswered-after-fix", held
+    every = held["detail"]["findings"]
+    assert original in every, every
+    (new,) = [f for f in every if f != original]
+    assert new["kind"] == "security" and new["key"] == "nf-r6-i0", new
+    again = _through_the_worker(lane.HEAD, [{"key": new["key"], "kind": "other", "text": "x"}])
+    assert again["findings"][0]["key"] == new["key"], again
+    made, reply = _new_commit_reply(every, again)
+    assert new["key"] in made["text"], made["text"]
+    assert reply["outcome"] == "unanswered-after-fix", reply
+    assert every.index(new) not in reply["detail"]["fix_diff"]["answered"], reply["detail"]
+    kinds = {f["key"]: f["kind"] for f in reply["detail"]["findings"]}
+    assert kinds.get(new["key"]) == "security", reply["detail"]

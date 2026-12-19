@@ -1820,6 +1820,7 @@ def fix_diff_bounded(
     earlier: Sequence[Mapping[str, Any]],
     takes: object,
     same_head: bool = False,
+    run: int = 0,
 ) -> Payload | None:
     """Rule fix-diff-review on the reply of a review of a fix's diff: it can only approve, or
     put the item to a person. Which of the `earlier` findings sent to the fix it re-raised (by
@@ -1841,7 +1842,10 @@ def fix_diff_bounded(
     detail = dict(reply.get("detail") or {})
     # One key, one finding (R9): what a person's direct hands a fixer is answered by key, so no
     # two findings of the result share one. Of the same commit, a carried finding keeps its key.
-    detail = dict(_distinct_keys(detail, earlier if same_head else ()))
+    # A distinct finding reported under a carried key gets an opaque key of its own, from the
+    # review `run` (its dispatch) and its place: when none can be given, nothing is answered.
+    shaped, distinct = _distinct_keys(detail, earlier if same_head else (), run, same_head)
+    detail = dict(shaped)
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
     # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
     # same; with a report cut to fit, a finding not seen may have been left out: unknown.
@@ -1849,6 +1853,7 @@ def fix_diff_bounded(
     raised = {str(f.get("key")) for f in seen}
     keys = [str(f.get("key")) for f in earlier]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
+    cut = cut or not distinct  # a finding without a key of its own: held as unknown (R9)
     rest = [i for i, key in enumerate(keys) if key not in raised]
     # Of the same commit, every earlier finding is carried forward as it was recorded (text,
     # anchor and kind), whatever keys or kinds the reply reports: a re-raise never replaces
@@ -1932,17 +1937,32 @@ def fix_diff_bounded(
 #: The fields by which a reported finding is the same report as one already held.
 _REPORTED = ("kind", "text", "repository", "file")
 
+#: The shape of a key `_new_key` gives (sy-rebuild-review-keeps-open-findings, R9).
+_NEW_KEY = re.compile(r"nf-r[0-9]+-i[0-9]+")
 
-def _distinct_keys(detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any]]) -> Payload:
+#: The longest key `_new_key` gives.
+NEW_KEY_LIMIT = 24
+
+
+def _distinct_keys(
+    detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any]], run: int, carry: bool
+) -> tuple[Payload, bool]:
     """`detail` with its reported findings (`findings`, then `noticed`) under distinct keys,
-    none of them a key of the `carried` findings unless it is the carried finding itself: a
-    report identical to one already held under its key (same kind and text, and the anchor it
-    gives) is dropped, and a distinct one under a key already held gets a new key of its own,
-    `<key>-new-N` (sy-rebuild-review-keeps-open-findings). The first finding under a key keeps
-    it, so one keyed answer never marks two findings fixed."""
+    none of them a key of the `carried` findings unless it is the carried finding itself, and
+    whether that held (False: a finding could not be given a key of its own, so nothing of the
+    reply may answer or approve). A report identical to one already held under its key (same
+    kind and text, and the anchor it gives) is dropped. A distinct one under a key already held
+    gets an opaque key of its own built only from the review `run` and its place in the reply,
+    `nf-r<run>-i<index>` (`_new_key`), never from the key it was reported under
+    (sy-rebuild-review-keeps-open-findings). When the reply's findings are recorded beside
+    `carried` ones (`carry`: the same commit), so does one whose key would not read back as it
+    is (one full-verdict redaction masked, or any the worker's normalization would change) and
+    one under a key of this run's new keys. The carried finding keeps its key, so one keyed
+    answer never marks two findings fixed."""
     held: dict[str, list[Mapping[str, Any]]] = {}
     for f in carried:
         held.setdefault(_worker_key(str(f.get("key"))), []).append(f)
+    carried_keys = set(held)
 
     def same(f: Mapping[str, Any], g: Mapping[str, Any]) -> bool:
         return all(f.get(k) is None or f.get(k) == g.get(k) for k in _REPORTED) and all(
@@ -1950,23 +1970,33 @@ def _distinct_keys(detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any
         )
 
     out: dict[str, Any] = dict(detail)
+    distinct = True
+    index = 0
     for part in ("findings", "noticed"):
         if not isinstance(detail.get(part), list):
             continue
         kept: list[Any] = []
         for f in detail[part]:
+            at = index
+            index += 1
             if not isinstance(f, Mapping):
                 kept.append(f)
                 continue
-            key = _worker_key(str(f.get("key")))
+            said = str(f.get("key"))
+            key = _worker_key(said)
             if any(same(f, g) for g in held.get(key, [])):
                 continue  # the same report again: one finding
-            if key in held:
-                f = {**f, "key": _new_key(key, held)}
+            unstable = said != key or key.startswith(f"nf-r{run}-")
+            if key in held or (carry and unstable):
+                new = _new_key(run, at)
+                if new is None or new in carried_keys or new in held:
+                    distinct = False  # no key of its own: the reply answers nothing (R9)
+                else:
+                    f = {**f, "key": new}
             held.setdefault(str(f.get("key")), []).append(f)
             kept.append(f)
         out[part] = kept
-    return out
+    return out, distinct
 
 
 #: The longest key the result worker keeps (services/worker.py `_finding`): it slugs a reported
@@ -1981,21 +2011,18 @@ def _worker_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:KEY_LIMIT]
 
 
-def _new_key(key: str, held: Mapping[str, Any]) -> str:
-    """A key of its own for a distinct finding reported under `key`, already held: `<key>-new-N`
-    with `key` cut so that the whole fits within `KEY_LIMIT` (R9). A reviewer that later copies
-    it from its brief reports it unchanged by the worker's normalization, so it is never read
-    back as the carried finding's key (or any other held one)."""
-    n = 1
-    while True:
-        suffix = f"-new-{n}"
-        new = f"{key[: KEY_LIMIT - len(suffix)].rstrip('-')}{suffix}"
-        if new not in held:
-            break
-        n += 1
-    # The key survives the worker's normalization as it is and names no held finding.
-    if _worker_key(new) != new or new in held:
-        raise AssertionError(f"a new finding key {new!r} would not stay distinct")
+def _new_key(run: int, index: int) -> str | None:
+    """The key of a distinct finding of review run `run` at place `index` of its reply:
+    `nf-r<run>-i<index>`, of fixed safe parts only (lower-case letters, digits and hyphens, at
+    most `NEW_KEY_LIMIT` characters, no reviewer or source text), or None when it cannot be one.
+    Digits between fixed letters cannot look like a credential, so full-verdict redaction
+    (sortyard.redaction) leaves it as it is, and the worker's normalization does too: a
+    reviewer that copies it from its brief reports it unchanged (R9)."""
+    if not isinstance(run, int) or not isinstance(index, int) or run < 0 or index < 0:
+        return None
+    new = f"nf-r{run}-i{index}"
+    if len(new) > NEW_KEY_LIMIT or _worker_key(new) != new or not _NEW_KEY.fullmatch(new):
+        return None
     return new
 
 
@@ -3473,7 +3500,8 @@ class Launcher:
             found = self._last_findings(tenant, item) if self._last_findings and same else []
             if same and found and not asked:
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
-                reply = fix_diff_bounded(reply, found, takes, same_head=True)
+                run = int(stay["dispatch"])  # the review run: new keys are its own
+                reply = fix_diff_bounded(reply, found, takes, same_head=True, run=run)
             elif not verify and not whole and earlier is not None:  # of a fix's diff (T2)
                 found = self._last_findings(tenant, item) if self._last_findings else []
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
@@ -3483,7 +3511,8 @@ class Launcher:
                 # the rule (R9): a security or data-loss finding, or a report cut to fit, is put
                 # to a person before its growth is judged, never sent to another fix.
                 if found or self._accepted_scope(tenant, item):
-                    bounded = fix_diff_bounded(reply, found, takes)
+                    run = int(stay["dispatch"])  # the review run: new keys are its own
+                    bounded = fix_diff_bounded(reply, found, takes, run=run)
                     again = None
                     if found:
                         rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
