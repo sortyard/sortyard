@@ -419,6 +419,28 @@ def test_direct_on_an_unresolved_question_carries_the_open_findings_to_the_fix()
     assert "carry" not in fix["detail"]
 
 
+@requires_postgres
+def test_a_long_direction_is_kept_whole_in_the_decision_record_and_handed_to_the_fix() -> None:
+    """sy-direction-no-silent-cut: a direct with a 3000-character reason (past the 1000 it was
+    cut at) is recorded whole, as the decision's finding and direction, and the fix is handed it
+    whole; a short one is recorded as before (`test_direct_on_an_unresolved_question_...`)."""
+    long = ("Point one of four, then two, three and four; " * 70)[:2995] + " END."
+    assert len(long) == 3000
+    script = {
+        **ESCALATES,
+        "fixing": [unresolved(B, 0, 1), {"outcome": "fixed", "detail": {"head": C}}],
+    }
+    ran = answered("direct-long", script, send("direct-long", "direct", reason=long), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    recorded = [d for _, d in ran["runs"] if isinstance(d, dict) and "direction" in d]
+    assert recorded, ran["runs"]
+    for detail in recorded:
+        assert detail["direction"] == long
+        assert detail["finding"] == f"direct: {long}"
+    fix = [c for c in ran["calls"] if c["state"] == "fixing"][-1]
+    assert fix["detail"]["direction"] == long
+
+
 def test_the_answers_rules_match_only_a_request_checked_against_the_question() -> None:
     """An item whose table lists no answers (admitted before them, decided by the deployment's
     policy) sends requests requestItemChange did not check: the rules for a person's answers do

@@ -3293,6 +3293,13 @@ def request_item_change(req: Request) -> Reply:
         raise unprocessable("answer names the decision asked for")
     if not isinstance(reason, str) or not reason.strip():
         raise unprocessable("reason says why the change is asked for")
+    if answer in policies.DIRECTING and len(reason) > policies.DIRECTION_LIMIT:
+        # A person's direction reaches the agent whole or not at all: never cut without notice.
+        raise unprocessable(
+            f"reason is a direction of at most {policies.DIRECTION_LIMIT} characters;"
+            f" {len(reason)} were received",
+            "reason_too_long",
+        )
     if req.signal_item is None:
         raise ApiError(
             503, "Service Unavailable", "this service runs without a workflow engine", "engine"

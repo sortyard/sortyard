@@ -64,6 +64,9 @@ SCOPE_ACCEPTING = ("waive", "accept-out-of-scope")
 #: from the lane capability file only (audit S2), so only that change, reviewed, adds the need.
 ADD_TO_SET = "add-to-set"
 DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
+#: The longest reason a directing answer carries (sy-direction-no-silent-cut): a person's words
+#: reach the agent whole up to it, and requestItemChange refuses a longer one (422), never cuts it.
+DIRECTION_LIMIT = 8000
 #: Where a person's answer to an unagreed design (SY-DEC-046) sends it, as its decision records.
 REDESIGN = {
     "continue": "design-review again, of the same design",
@@ -277,8 +280,10 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
             **({"follow_up": request["follow_up"]} if request.get("follow_up") else {}),
         }
         return found
-    found["finding"] = f"{answer}: {reason}"[:1000]
-    found["direction"] = reason[:1000]
+    # Whole (R9 spirit: what a person decided reaches the agent whole): requestItemChange refuses
+    # a longer reason, so the bound only guards a request recorded before it did.
+    found["finding"] = f"{answer}: {reason[:DIRECTION_LIMIT]}"
+    found["direction"] = reason[:DIRECTION_LIMIT]
     if asked.get("outcome") == UNAGREED and answer in REDESIGN:
         # A design its one revision round did not agree (SY-DEC-046): the record says where the
         # answer sends it, continue to a new review of the same design, direct to the designer.
