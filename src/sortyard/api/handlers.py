@@ -69,6 +69,7 @@ from sortyard.kernel.store import (
     read_log,
     scope_of,
     scope_ready,
+    source_gaps,
     stay_log,
 )
 from sortyard.models import schema
@@ -1995,6 +1996,17 @@ def get_item_log(req: Request) -> Reply:
             "next": lines[-1]["seq"] if lines else after,
             "complete": bool(read and read.complete),
             "incomplete": bool(read and read.incomplete),
+            # Containers whose log bytes were proven gone at the source before their Job was
+            # released (R4's exception): kept apart from the cap's flag.
+            "source_gaps": [
+                {**gap, "at": gap["at"].isoformat()}
+                for gap in (
+                    source_gaps(req.conn, req.workspace_id, item_id, dispatch)
+                    if dispatch is not None
+                    else []
+                )
+                if gap.pop("dispatch", None) is not None
+            ],
             # The item's trace (I123, traces): kept on the dispatch's log row, so a log whose
             # pod was gone before its first line still names it; else derived as getItem's.
             "trace_id": (read.trace_id if read and read.trace_id else None)

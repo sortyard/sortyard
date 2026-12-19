@@ -151,6 +151,12 @@ class FakeCluster:
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
     # (pod, container) whose log the kubelet cannot give (rotated away, its node gone): 400.
     unreadable: set[tuple[str, str]] = field(default_factory=set)
+    # (pod, container) whose log the container runtime no longer has (the container removed,
+    # its log files gone): the kubelet answers 200 with its error as the body, no log line.
+    gone_at_source: set[tuple[str, str]] = field(default_factory=set)
+    # Whether that answer comes as the API server's 400 Status instead (the kubelet's error
+    # before it began its answer), its message the same text.
+    gone_as_status: bool = False
     # Scripted interleavings, once: (method, path suffix) -> a callable run when the first such
     # request arrives, before the cluster acts on it (another client's requests in between: a
     # concurrent sweep).
@@ -552,6 +558,9 @@ class FakeCluster:
             return self._status(400, "BadRequest", f"container {container!r} is not valid")
         if (pod_name, container) not in self.printed and not self._began(pod, container):
             return self._status(400, "BadRequest", f"container {container!r} is waiting to start")
+        if (pod_name, container) in self.gone_at_source:  # as the kubelet answers it
+            said = f"unable to retrieve container logs for containerd://{pod['metadata']['uid']}"
+            return self._status(400, "BadRequest", said) if self.gone_as_status else (200, said)
         if (pod_name, container) in self.unreadable:  # the kubelet could not give it
             return self._status(400, "BadRequest", f"container {container!r}: log not readable")
         since = query.get("sinceSeconds")

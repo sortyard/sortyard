@@ -18749,6 +18749,47 @@
                       "description": "The log ended with a Job or its pod gone before its last lines were read, and this answer reaches its last kept line.",
                       "type": "boolean"
                     },
+                    "source_gaps": {
+                      "description": "The containers of the dispatch's Jobs whose log bytes were proven gone at the source before their Job was released (runner doctrine R4's exception): each with its Job, pod uid, container, reason (`source-gone`: a fresh read said the log no longer exists; `killed`: its terminated state shows it was killed before its end), the evidence read and when it was recorded. Apart from the cap's cut.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "job",
+                          "pod_uid",
+                          "container",
+                          "reason",
+                          "evidence",
+                          "at"
+                        ],
+                        "properties": {
+                          "job": {
+                            "type": "string"
+                          },
+                          "pod_uid": {
+                            "type": "string"
+                          },
+                          "container": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string",
+                            "enum": [
+                              "source-gone",
+                              "killed"
+                            ]
+                          },
+                          "evidence": {
+                            "type": "string"
+                          },
+                          "at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    },
                     "trace_id": {
                       "description": "The item's trace id (owner intent I123, the traces addendum), as getItem's `trace_id`: kept on the dispatch's log when it is opened, so a log that ended incomplete still names it.",
                       "type": "string",
