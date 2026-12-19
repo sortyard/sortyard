@@ -1602,8 +1602,14 @@ class ModelCapacity(Case):
             self.assertEqual(done.returncode, 0, (step, done.stdout, done.stderr))
             printed[step] = done.stdout
         result = json.loads((job / "result.json").read_text())
-        # The agent container echoes the command's output, then prints its own result line.
-        echoed, ended = printed["agent"].strip().rsplit("\n", 1)
+        # The agent container echoes the command's output, then prints its own result line,
+        # between its start and end markers (a worker from before them prints none).
+        unmarked = [
+            line
+            for line in printed["agent"].strip().splitlines()
+            if not line.startswith(("sortyard-worker: start ", "sortyard-worker: end "))
+        ]
+        echoed, ended = "\n".join(unmarked).rsplit("\n", 1)
         self.assertEqual(json.loads(ended), {"outcome": "agent-ended", "status": "75"})
         reset = capacity_line(subprocess.CompletedProcess([], 0, echoed, ""))
         # The run's numbers ride on the result when the worker reads them (SORTYARD_STATS_FILE).

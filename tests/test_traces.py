@@ -571,7 +571,12 @@ def test_the_worker_reports_the_agents_stats_and_its_logs_name_the_trace(
     own = {k: result["stats"].pop(k) for k in ("duration_ms", "agent_seconds")}
     assert result["stats"] == BUILD_STATS  # the junk is gone
     assert own["duration_ms"] >= 0 and 0 < own["agent_seconds"] <= 300  # the worker's own
-    first = next(line for step, line in printed if step == "clone")
+    # The clone's first line after its start marker (sy-launch-path-hardening) names the trace.
+    first = next(
+        line
+        for step, line in printed
+        if step == "clone" and not line.startswith("sortyard-worker: start ")
+    )
     assert first.strip() == f"sortyard-worker: trace_id={'ab' * 16} span_id={'cd' * 8}"
     seen = json.loads((tmp_path / "seen.json").read_text())
     assert seen["env"]["TRACEPARENT"] == f"00-{'ab' * 16}-{'cd' * 8}-01"
