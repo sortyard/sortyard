@@ -1045,6 +1045,10 @@ def test_source_gap_case_3_a_killed_review_with_no_digest_goes_to_a_person(
             timeline = w.timeline("ITEM-1")
             (left,) = [e for e in timeline if e["transition"].get("from") == "reviewing"][:1]
             assert left["transition"]["name"] != "owner-failed", left
-            assert policies.PERSON_ONLY_MARK in json.dumps(timeline, default=str), path
+            # The person's outcome (R9): result-unreadable, which no table answers, to decision.
+            # (Its PERSON_ONLY_MARK rides in the outcome's detail, which the timeline does not
+            # keep; the outcome's name is what it records.)
+            assert left["facts"]["outcome"] in policies.PERSON_ONLY, left
+            assert left["transition"]["to"] == "decision", left
 
     asyncio.run(run())
