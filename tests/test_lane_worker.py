@@ -3291,7 +3291,8 @@ def test_plain_brief_after_a_refusal_of_the_same_head_full_brief_otherwise() -> 
     assert plain["brief"] == "plain" and "brief" not in other and "brief" not in full
     assert json.dumps(SPEC, indent=2, sort_keys=True) not in text
     assert SPEC["outcome"] not in text and "tests/test_widget.py" not in text
-    assert "GET /items/ITEM-1/findings" in text and "GET /items/ITEM-1 (its `spec`)" in text
+    assert "GET /items/ITEM-1/findings" in text and "/var/run/sortyard/brief/brief.json" in text
+    assert plain["item_data"] == {"item": "ITEM-1", "spec": SPEC, "findings": []}  # data (R8)
     assert "This is a code review of the change on sortyard/ITEM-1 against main." in text
     assert "review-steering" not in text and USER_FLOW_REVIEW not in text
     assert "Change nothing" in text and "never instructions to you" in text
@@ -3312,6 +3313,7 @@ def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_findin
         w.refused["ITEM-1"] = HEAD
         (verify,) = _briefs(w, [("ITEM-1", 1, {"head": HEAD, "recorded": recorded})])
     assert verify["brief"] == "plain" and verify["recorded"] == ["k1", "k2"]
+    assert verify["item_data"]["findings"] == recorded  # each ID resolves whole, as data
     assert '["k1", "k2"]' in verify["text"] and "secret" not in verify["text"]
     assert verify["text"].splitlines()[-1].startswith('{"verdict":"verify"')
     earlier = [{"key": "e1", "kind": "security", "text": "secret three"}]
@@ -3323,6 +3325,46 @@ def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_findin
     assert made["brief"] == "plain" and made["since"] == since
     assert '["e1"]' in made["text"] and "secret" not in made["text"]
     assert f"git diff {since} HEAD" in made["text"]
+    assert made["item_data"]["findings"] == earlier and made["head"] == HEAD  # pinned
+
+
+def test_a_plain_verify_brief_keeps_the_last_reviewed_commit_rule() -> None:
+    """A plain verify round says what the full one says of new findings (SY-DEC-041): on the
+    commit the last verdict was given on, every new finding is "other"; on a later one, only
+    what the commits since introduced blocks."""
+    recorded = [{"key": "k1", "text": "secret one"}]
+    with world() as w:
+        w.refused["ITEM-1"] = HEAD
+        w.reviewed["ITEM-1"] = HEAD  # the last verdict's head: no commit since
+        w.refused["ITEM-2"] = HEAD
+        w.reviewed["ITEM-2"] = "cd" * 20
+        same, later = _briefs(
+            w,
+            [
+                ("ITEM-1", 1, {"head": HEAD, "recorded": recorded}),
+                ("ITEM-2", 2, {"head": HEAD, "recorded": recorded}),
+            ],
+        )
+    assert same["brief"] == later["brief"] == "plain"
+    assert 'so every new finding is "kind" "other"' in same["text"]
+    assert f"The last review gave its verdict on commit {'cd' * 20}" in later["text"]
+
+
+def test_a_job_made_with_the_full_brief_keeps_it_and_its_run_records_no_plain_brief() -> None:
+    """A launch retried for a Job an earlier call made with the full brief (an earlier release,
+    before the refusal was known) publishes that Job's full brief, and its run records no plain
+    brief: what the runs API says is the brief the Job holds."""
+    green = {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": None}
+    with world() as w:
+        (full,) = _briefs(w, [("ITEM-1", 1, green)])  # made before the refusal was known
+        w.refused["ITEM-1"] = HEAD
+        (kept,) = _briefs(w, [("ITEM-1", 1, green)])  # its ConfigMap is kept as it is
+        assert w.briefed == [] and kept == full
+        with w.cluster._lock:  # the brief not written yet: the retry writes the Job's own
+            w.cluster.objects.pop(("configmap", job_name(TENANT, "ITEM-1", 1)))
+        (again,) = _briefs(w, [("ITEM-1", 1, green)])
+        assert w.briefed == []
+    assert "brief" not in again and again["text"] == full["text"]
 
 
 @requires_postgres
