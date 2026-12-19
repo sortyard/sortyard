@@ -500,3 +500,12 @@ def test_a_pull_whose_empty_configuration_cannot_be_made_fails_and_pulls_nothing
         assert ran.code != 0, step.get("name")
         assert not ran.docker("pull"), step.get("name")
         assert runner.output.read_text() == "", step.get("name")
+
+
+def test_every_ci_job_ends_within_an_hour() -> None:
+    """A hung test run fails at 60 minutes rather than holding an item for GitHub's 6h default
+    (sy-launch-path-hardening's run hung for hours on 2026-12-19)."""
+    data: dict[Any, Any] = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
+    for name, spec in data["jobs"].items():
+        minutes = spec.get("timeout-minutes")
+        assert type(minutes) is int and 1 <= minutes <= 60, name
