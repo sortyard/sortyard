@@ -217,6 +217,7 @@ async def start_item(
             "decision_default": dict(decision_default) if decision_default else None,
             **({MERGE_GATE: True} if routed else {}),
             BUILT_RESETS: True,
+            MERGE_QUEUE: True,
         },
     )
     return identifier
@@ -395,11 +396,26 @@ MERGE_GATE = "merge_gate"
 MERGE_GATE_ENV = "SORTYARD_MERGE_GATE_ROUTES"
 # Marks a workflow whose built outcomes reset its review record (sy-review-before-ci): a head
 # built again after a review (a missing-dependency wait through planning, a rebuild) is reviewed
-# as a full review, or for its diff since the last verdict, never as a verify round of the
-# earlier review's findings. On a table whose build goes to its review first (building.built =
-# reviewing) that review would otherwise be a verify round, told of a CI run that never ran. An
-# item started before the mark replays as it ran.
+# whole (FULL_REVIEW: the change against the base, no baseline of an earlier verdict), never for
+# its diff since that verdict nor as a verify round of the earlier review's findings. On a table
+# whose build goes to its review first (building.built = reviewing) that review would otherwise
+# be a verify round, told of a CI run that never ran. An item started before the mark replays as
+# it ran.
 BUILT_RESETS = "built_resets_review"
+# Marks a workflow that runs the merge queue's steps (sy-merge-queue-v3): the kernel's own
+# versioning, as MERGE_GATE and BUILT_RESETS are. Only a workflow started with it sends a merging
+# stay the mark (so the merge adapter may answer QUEUED_OUTCOME), notes that answer, and asks the
+# merge adapter at the merging limit; and it asks only in a stay the adapter said it enqueued
+# (the repository requires a queue). A repository without a queue sees no new step, signal or
+# answer: its history is the one the kernel before it records, and replays there.
+MERGE_QUEUE = "merge_queue"
+# The merge adapter's answer once it enqueued the stay's head (sy-merge-queue-v3): not a move,
+# only a note that this stay's repository requires a queue. A workflow without MERGE_QUEUE is
+# never sent it (its stays carry no mark), and one would pass it over as an unknown outcome.
+QUEUED_OUTCOME = "queued"
+# How many merging limits in a row a queued stay's probe may go unread (failed, timed out, no
+# answer) before the stay is a person's (no-progress): never the limit's merge retry.
+QUEUE_UNREAD = 3
 
 
 def merge_gate_routes() -> bool:
@@ -750,6 +766,10 @@ class _Inputs:
         #: one whose question it answers, as requestItemChange read it) is taken only in that
         #: stay: once the item has moved on, the question it was checked against is gone.
         self.stay = 0
+        #: Whether the merge adapter said it enqueued this stay's head (QUEUED_OUTCOME), noted
+        #: only when `queue` (a workflow with MERGE_QUEUE); reset on entering a new stay.
+        self.queue = False
+        self.queued = False
 
     def _new_request(self, received: Any) -> dict[str, Any] | None:
         request = _request(received) if self._take_requests else None
@@ -762,6 +782,8 @@ class _Inputs:
         return request
 
     def enter(self, resuming: bool) -> None:
+        if not resuming:
+            self.queued = False
         arrived = [*self._kept, *self._ctx.drain_signals(INPUT_SIGNAL)]
         self._kept = []
         for received in arrived:
@@ -800,6 +822,9 @@ class _Inputs:
                 and received.get("dispatch") in (None, dispatch)
             ):
                 outcome = _outcome(received)
+                if self.queue and outcome is not None and outcome[0] == QUEUED_OUTCOME:
+                    self.queued = True  # sy-merge-queue-v3: noted, and passed over
+                    continue
                 if _takes(self._ctx, state, outcome):
                     return outcome
                 if outcome is not None and received.get(JOB_ENDED) is True:
@@ -1106,6 +1131,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     deciders = [first] if first is not None else []
     deciders += [s for s in table.states.values() if s.decision and s is not first]
     inputs = _Inputs(ctx, take_requests=bool(deciders))
+    inputs.queue = arg.get(MERGE_QUEUE) is True
     # The stay a request interrupted (state, dispatch, deadline), and the one to resume next.
     interrupted: tuple[str, int, datetime | None] | None = None
     resume: tuple[str, int, datetime | None] | None = None
@@ -1140,6 +1166,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     verdict_of: dict[str, str] = {}
     last_verdict: str | None = None
     built_resets = arg.get(BUILT_RESETS) is True
+    # A head built (with BUILT_RESETS) is reviewed whole until a review gives its verdict: the
+    # review after the build is a full one of the change against the base (FULL_REVIEW), with
+    # no baseline (`since`) of an earlier verdict, whichever stays (its checks, a `moved`) lead
+    # to it (sy-review-before-ci, "a rebuilt head is reviewed whole").
+    whole_review = False
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -1218,6 +1249,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             inputs.enter(resuming=resumed)
             if isinstance(detail.get("findings"), list):
                 handed = list(detail["findings"])
+        if _reviews(rules, state) and whole_review:
+            detail = {**detail, policies.FULL_REVIEW: True}
         if _reviews(rules, state) and detail.get(policies.FULL_REVIEW) is True:
             # A granted recheck of a review held as unanswered-after-fix, on a new head (R9):
             # the whole change against the base and the spec, a full verdict. No verify round
@@ -1254,6 +1287,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             sent = {**sent, "outcomes": sorted(state.next)}
         if _pull_at_approval(table, rules, state):
             sent = {**sent, PULL_AT_APPROVAL: True}
+        if inputs.queue and state.owner == MERGE_OWNER:
+            # sy-merge-queue-v3: the merge adapter may answer QUEUED_OUTCOME (a workflow
+            # started with MERGE_QUEUE only); an item started before replays unchanged.
+            sent = {**sent, MERGE_QUEUE: True}
         await ctx.step(
             RECORD_STEP,
             {
@@ -1604,6 +1641,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:
                 outcome = _outcome(reply)
+                if inputs.queue and outcome is not None and outcome[0] == QUEUED_OUTCOME:
+                    # The owner enqueued the head as it was dispatched (sy-merge-queue-v3).
+                    inputs.queued, outcome = True, None
                 answered = detail.get("answered")
                 if (
                     outcome is None
@@ -1680,6 +1720,48 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome = None
             break
         if outcome is None and probing:
+            outcome = await inputs.next(state, dispatch, deadline)
+        unprobed = 0
+        while (
+            outcome is None
+            and inputs.queued
+            and cause == "limit"
+            and state.owner == MERGE_OWNER
+            and NO_PROGRESS in state.next
+            and deadline is not None
+            and state.limit is not None
+            and state.limit.duration
+        ):
+            # A merging stay whose head GitHub's merge queue still holds is not late
+            # (sy-merge-queue-v2): at its limit the merge adapter is asked once; `running` (in
+            # the queue) extends the stay by one limit, and an outcome it has ends it. Only a
+            # table whose merging takes `no-progress` asks, so an item on an older one replays
+            # unchanged; and only a workflow started with MERGE_QUEUE, in a stay whose head the
+            # adapter said it enqueued (sy-merge-queue-v3): a repository with no queue schedules
+            # exactly what the kernel before it scheduled at this limit.
+            status = None
+            with suppress(LimitPassed, StepFailed):
+                ask = {**call, "cause": LIMIT_STATUS, "action": None, "running": True}
+                status = _outcome(await ctx.step(OWNER_STEP, ask, limit=STEP_TIMEOUT))
+            if status is not None and status[0] in state.next:
+                outcome = status
+                break
+            if status is None or status[0] != RUNNING:
+                # The queue's state could not be read (the probe failed, timed out, or had no
+                # answer): the stay stays on this read-only path, a limit at a time, and is never
+                # left to the limit's default, whose retry would merge or enqueue the head anew
+                # (sy-merge-queue-v3). Unread QUEUE_UNREAD limits in a row are a person's.
+                unprobed += 1
+                if unprobed >= QUEUE_UNREAD:
+                    why = (
+                        f"the merge queue's state was not read at {unprobed} merging limits in a"
+                        " row; the head is not merged or enqueued again"
+                    )
+                    outcome = (NO_PROGRESS, {"finding": why, "reason": why})
+                    break
+            else:
+                unprobed = 0
+            deadline = ctx.now() + state.limit.duration
             outcome = await inputs.next(state, dispatch, deadline)
         ended = None
         if outcome is not None and outcome[0] == ENDED:
@@ -1764,15 +1846,24 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # only a fresh approval or a checked admin waiver of the hold authorizes it
                 verdict_of[verdict_head] = HELD_VERDICT
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if outcome[0] == NO_PROGRESS and state.owner == MERGE_OWNER:
+                # An owner that found no progress itself (the merge queue ejected the same head
+                # again: sy-merge-queue-v2): the decision's cause is no-progress, a person's.
+                move = {**here, "cause": NO_PROGRESS, "outcome": outcome[0]}
             if outcome[0] == UNREVIEWED:
                 # Commits the last review did not see (T2): the next review is one of their diff
                 # (the merge adapter names the reviewed commit, `since`), a full verdict, never a
                 # verify round of the earlier findings; its findings are the record from here.
                 recorded = None
             if outcome[0] == "built" and built_resets:
-                # A build (a first one, or one after planning again) is reviewed whole, or for
-                # its diff since the last verdict, never as a verify round (BUILT_RESETS).
+                # A build (a first one, or one after planning again) is reviewed whole, never
+                # for its diff since an earlier verdict nor as a verify round (BUILT_RESETS).
                 recorded = None
+                # Only where the build goes to its review first: on a table that checks first
+                # the review after a rebuild keeps its baseline (rule fix-diff-review).
+                whole_review = _review_named(table, rules, state)
+            elif _reviews(rules, state) and outcome[0] in VERDICTS:
+                whole_review = False  # the whole review gave its verdict: reviews go on as before
             if outcome[0] == OUTPUT_UNAVAILABLE and outcome[1].get("fault") == "pipeline":
                 # A red head whose output was not read (sy-red-carries-failure): the decision's
                 # cause is output-unavailable, which the table puts to a person whatever a

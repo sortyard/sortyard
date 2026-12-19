@@ -424,6 +424,19 @@ class Items:
             with self._connect() as conn:
                 record_durations(conn, repository, base, head, kept)
 
+    def stay_detail(self, stay: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The saved detail of the open stay `stay` names (tenant, item, dispatch), as
+        `open_stays` reads it (what `count_in_stay` wrote included); None when the item has
+        left that stay (sy-merge-queue-v3: the merging limit's probe reads the queue state the
+        observer's looks saved)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT r.detail" + _OPEN_STAY_FROM + " AND i.workspace_id = %s AND i.id = %s"
+                " AND r.dispatch = %s",
+                (list(OPEN_KINDS), str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])),
+            ).fetchone()
+        return None if row is None or not isinstance(row[0], dict) else dict(row[0])
+
     def count_in_stay(
         self, stay: Mapping[str, Any], key: str, head: str, said: str | None
     ) -> int | None:

@@ -15,12 +15,14 @@ readable pytest failures and the item stopped as output-unavailable, fault pipel
 
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from sortyard.kernel.item import LIMIT_STATUS, OUTPUT_UNAVAILABLE, RED_ON_BASE
-from sortyard.lane.github import CHECKS_FAILED, CiAdapter, readable
+from sortyard.lane.github import CHECKS_FAILED, UNREAD_LOOKS, CiAdapter, readable
 from sortyard.lane.worker import FIX, Work, WorkerConfig, brief
 from sortyard.services.check_output import BEHIND, READS
 from tests.fake_github import Fault
@@ -689,3 +691,130 @@ def test_aggregate_own_read_outlasts_the_jobs_read_behind_it_while_one_is_unread
             # run, is read behind the aggregate again: its log is one of those not given).
             (result,) = [r for r in own if r["name"] == AGGREGATE]
             assert len([s for s in w.fake.seen(DOWNLOAD) if f"/{result['id']}/" in s.path]) == 1
+
+
+# sy-ci-output-read-long-pytest: run 50258533684 (job `test`, 19 minutes) failed one test, named
+# plainly at the end of its log, and the item stopped as output-unavailable. The run outlasted the
+# checking stay's first limit, which a run in progress extends (`running`) without the moved
+# deadline being saved: the observer's looks at the stay carried the passed one, and a passed
+# deadline left the read no time, look after look.
+MIGRATION = "tests/test_migrations.py::test_migrations_are_ordered_sql_files"
+LONG_TOTAL = "1 failed, 2994 passed, 14 skipped, 3 warnings in 1139.82s (0:18:59)"
+
+
+def long_run_log() -> bytes:
+    """A job log shaped like run 50258533684's: about 20 minutes of timestamped output (setup,
+    pytest-xdist's progress, the failure, the slowest durations), with the FAILED line and
+    the summary at its end."""
+    started = datetime(2026, 12, 18, 9, 20, tzinfo=UTC)
+    said = [
+        "##[group]Run pytest tests -n auto --durations=50",
+        "============================= test session starts ==============================",
+        "created: 4/4 workers",
+        "4 workers [3009 items]",
+    ]
+    said += [
+        "." * 72 + f" [{n * 100 // 3000:3d}%]" for n in range(0, 3000, 72)
+    ] * 40  # the run's progress, in xdist's dots, at the pace of a 19-minute run
+    said += [
+        "=================================== FAILURES ===================================",
+        "____________________ test_migrations_are_ordered_sql_files _____________________",
+        "[gw2] linux -- Python 3.11.11 /opt/hostedtoolcache/Python/3.11.11/x64/bin/python",
+        "    def test_migrations_are_ordered_sql_files() -> None:",
+        ">       assert len(numbers) == len(set(numbers)), 'duplicate migration number'",
+        "E       AssertionError: duplicate migration number",
+        "============================= slowest 50 durations =============================",
+        *(f"{300 - n}.01s call     tests/test_slow_{n}.py::test_it" for n in range(50)),
+        "=========================== short test summary info ============================",
+        f"FAILED {MIGRATION} - AssertionError: duplicate migration number",
+        *(f"SKIPPED [1] tests/test_pg_{n}.py:12: no Postgres" for n in range(14)),
+        f"=========== {LONG_TOTAL} ===========",
+        "##[error]Process completed with exit code 1.",
+    ]
+    step = timedelta(minutes=19) / len(said)
+    stamped = (
+        f"{(started + n * step).strftime('%Y-%m-%dT%H:%M:%S.%f')}0Z {line}\n"
+        for n, line in enumerate(said)
+    )
+    return ("﻿" + "".join(stamped)).encode()
+
+
+def observed(ci: CiAdapter, entered: datetime) -> Any:
+    """The observer's look at the checking stay, as the projection holds it: the deadline it
+    was entered with (a 10-minute limit from history), long passed, and no `limit_seconds`."""
+    return ci.observe(
+        {
+            **CALL,
+            "owner": "ci-adapter",
+            "cause": "outcome",
+            "detail": stay(),
+            "entered_at": entered,
+            "deadline": entered + timedelta(minutes=10),
+        }
+    )
+
+
+def test_long_case_1_a_20_minute_runs_log_names_its_failed_test_and_the_item_is_red() -> None:
+    log = long_run_log()
+    assert b"09:38:" in log[-400:] and log.rstrip().endswith(b"exit code 1.")
+    with world() as w:
+        _, head = red_world(w, ["test"], output={"title": "", "summary": ""}, log=log)
+        entered = datetime.now(UTC) - timedelta(minutes=20)
+        ci = ci_on(w, Looks())
+        red = observed(ci, entered)
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [MIGRATION]
+        assert read(red)["failed_tests"][0]["error"] == "AssertionError: duplicate migration number"
+        assert read(red)["summary_line"] == LONG_TOTAL and readable(red.detail["output"])
+        # The port's own read, as the CI adapter's `_red` makes it, names the test too.
+        token = w.port.token(REPO, {"checks": "read"})
+        said = w.port.failed_output(
+            token,
+            REPO,
+            head,
+            ["test"],
+            {
+                "owner": "ci-adapter",
+                "begun": time.monotonic(),
+                "deadline": entered + timedelta(minutes=10),
+            },
+        )
+        assert isinstance(said, dict), said
+        (entry,) = said["checks"]
+        assert [t["test"] for t in entry["failure"]["failed_tests"]] == [MIGRATION]
+        # Looked at again, it is still red: never output-unavailable.
+        assert observed(ci_on(w, Looks()), entered).outcome == "red"
+
+
+def test_long_case_2_a_stays_passed_saved_deadline_no_longer_leaves_the_read_no_time() -> None:
+    """The cause: a passed deadline in the observer's stay bounded the read, so no request was
+    made. The kernel's own call (with `limit_seconds`) is still bounded by its deadline."""
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*PYTEST))
+        entered = datetime.now(UTC) - timedelta(minutes=20)
+        red = observed(ci_on(w, Looks()), entered)
+        assert red.outcome == "red", red.detail
+        assert read(red)["tests"] == [ONE, TWO]
+        assert w.calls(DOWNLOAD) == 1
+    with world() as w:
+        red_world(w, ["test"], output={"title": "", "summary": ""}, log=actions_log(*PYTEST))
+        gone = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        call = {**CALL, "cause": "outcome", "detail": stay(), "deadline": gone, "limit_seconds": 0}
+        seen = ci_on(w, Looks()).observe(call)
+        assert seen.outcome is None and "read again next" in seen.detail["waiting"]
+        assert w.calls(DOWNLOAD) == 0
+
+
+def test_long_case_3_an_unreadable_log_is_still_output_unavailable_after_the_looks() -> None:
+    with world() as w:
+        red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=long_run_log())
+        w.fake.fail_next(*[Fault(404, message="Gone")] * UNREAD_LOOKS, operation=DOWNLOAD)
+        entered = datetime.now(UTC) - timedelta(minutes=20)
+        ci = ci_on(w, Looks())
+        for _ in range(UNREAD_LOOKS - 1):
+            first = observed(ci, entered)
+            assert first.outcome is None and "read again next" in first.detail["waiting"]
+        seen = observed(ci, entered)
+        assert seen.outcome == OUTPUT_UNAVAILABLE, seen.detail
+        assert seen.detail["fault"] == "pipeline" and seen.detail["failed"] == ["test"]
+        assert not readable(seen.detail["output"])

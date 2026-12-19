@@ -486,6 +486,27 @@ def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
     return made
 
 
+# The owners whose stays' saved deadlines can move past them (`stale`): the ci-adapter's checking
+# stays, extended while a run is in progress. A merging stay's deadline is fixed.
+MOVING = frozenset({"ci-adapter"})
+
+
+def stale(call: Payload, by: datetime) -> bool:
+    """Whether the deadline `by` of `call` is a stay's saved one that no longer bounds it
+    (sy-ci-output-read-long-pytest). A stay's saved deadline is the one it was entered with: a
+    stay whose run was still in progress there goes on past it, a limit at a time (`running`,
+    sy-checking-limit-from-history), without the moved deadline being saved. The observer's
+    look at it (a stay as the projection holds it, with no `limit_seconds`) brings that passed
+    deadline, so a long run's red would get no time to read its log, look after look, and end
+    output-unavailable. The kernel's own calls carry `limit_seconds` and their deadline, passed
+    or not, bounds them. Only a stay of an owner in `MOVING` can be stale: any other's deadline
+    (a merging stay's, which no running CI extends) is fixed and still bounds the look. A stale
+    deadline bounds nothing: the step's timeout does."""
+    if "limit_seconds" in call or call.get("owner") not in MOVING:
+        return False
+    return by <= datetime.now(by.tzinfo)
+
+
 def why(error: BaseException) -> str:
     """Why a read failed, for an entry."""
     return UNAVAILABLE + clip(getattr(error, "said", None) or type(error).__name__, 120)
@@ -631,7 +652,9 @@ class CheckOutput(HttpGitHub):
         within what the owner call `call` has left (`deadline`), counted from `begun`, the
         monotonic time the look began. Its `deadline` is the stay's (a datetime, its ISO text,
         or none: a retried step and a poller's stay both bring the same one); a call from before
-        `deadline` has `limit_seconds`, the seconds left when it began. The step's own timeout
+        `deadline` has `limit_seconds`, the seconds left when it began. A passed deadline on a
+        call with no `limit_seconds` (the observer's look at a checking stay a run in progress
+        outlasted; never a merging stay's) bounds nothing (`stale`). The step's own timeout
         less 10 s bounds it too. The field takes what the names and the finding (whole, as the
         lane makes them) and the rest of the detail leave under `TOTAL`, at most `CAP`."""
         finding = CHECKS_FAILED + ", ".join(names)
@@ -643,7 +666,7 @@ class CheckOutput(HttpGitHub):
         by = datetime.fromisoformat(by) if isinstance(by, str) else by
         if "deadline" not in call and isinstance(call.get("limit_seconds"), int | float):
             ends = begun + float(call["limit_seconds"])  # what the verdict spent counts
-        elif isinstance(by, datetime):
+        elif isinstance(by, datetime) and not stale(call, by):  # a stale one bounds nothing
             ends = time.monotonic() + (by - datetime.now(by.tzinfo)).total_seconds()
         else:
             ends = begun + 1e9

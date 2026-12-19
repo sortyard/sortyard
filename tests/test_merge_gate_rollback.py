@@ -18,16 +18,21 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
-from sortyard.engine import Recorded
+from sortyard.engine import Engine, Recorded
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import item as current_item
 from sortyard.kernel.item import APPROVED, MERGE_GATE_ENV, send_outcome, send_request, start_item
 from sortyard.kernel.states import shipped
+from sortyard.kernel.store import Items
+from sortyard.lane import runtime
 from sortyard.lane.github import MergeAdapter
+from sortyard.lane.worker import job_name
+from sortyard.services import kernel as kernel_service
 from tests import item_pre_merge_gate
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive
@@ -42,6 +47,7 @@ from tests.test_item_workflow import (
     case_3_rebuilt_after_an_approval,
     first,
     merged_once,
+    rebuilt_head_through_the_lane_runtime,
     replayed_to_the_end,
     review_first_text,
     run_review_first,
@@ -351,13 +357,19 @@ def test_case_3_a_rebuilt_head_is_reviewed_whole_with_the_routes_off_and_on(rout
     case_3_rebuilt_after_an_approval(routes=routes)
 
 
-@pytest.mark.skip(
-    reason=(
-        "quarantined 2026-12-18 under the two-strikes flake rule (I141): random failures"
-        " on runs 50294649580, 50306519769 and 50315920871; fix and cause (test timing"
-        " or CI on a non-fix head) in sy-flaky-merge-gate-case-2"
-    )
-)
+@requires_postgres
+@pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
+def test_case_3_through_the_lane_runtime_a_rebuilt_head_is_reviewed_whole(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, routes: bool
+) -> None:
+    """CASE 3 through the lane runtime with the gate's routes off and on: A approved, red on A,
+    the fix waits on a missing dependency, the item plans again and builds B. B's reviewer, from
+    the real launcher after A's verdict, is handed the whole change against the base (no
+    baseline of A, no verify round, no green-CI claim); B is approved, green, and merged."""
+    monkeypatch.setenv(MERGE_GATE_ENV, "true" if routes else "false")
+    rebuilt_head_through_the_lane_runtime(tmp_path)
+
+
 @requires_postgres
 @pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
 def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_merges(
@@ -374,6 +386,7 @@ def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_mer
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
         async with world_of(tmp_path, adopted=review_first_text(), actions=actions) as w:
             seen = watch_reviews(w)
+            heads = watch_pull_heads(w)
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
             try:
@@ -398,7 +411,99 @@ def test_case_2_through_the_lane_runtime_ci_runs_only_on_the_fix_head_github_mer
             assert fix_review.brief["since"] == built_a  # its diff since A
             assert f"git diff {built_a} HEAD" in fix_review.brief["text"]
             assert "CI found it green" not in fix_review.brief["text"]
-            head = merged_once(w)
-            assert head != built_a and list(w.repo.runs) == [head]  # CI ran on B only
+            pushed = {mode: sha for mode, sha in heads.pushes}
+            fix_b = pushed["fix"]  # the fix Job's own push
+            assert pushed["build"] == built_a and fix_b != built_a
+            # Read when it happened, not sampled after the next Jobs ran: the pull request
+            # opened on B, and no other head was ever on it.
+            assert heads.opened == [fix_b], (heads.opened, built_a)
+            assert heads.moved == []
+            assert list(w.repo.runs) == [fix_b]  # CI ran on B only
+            assert merged_once(w) == fix_b  # GitHub merged B, the head every merge ask named
+
+    asyncio.run(scenario())
+
+
+@dataclass
+class PullHeads:
+    """GitHub's pull requests of the world, as each event happened: the head each opened on, the
+    heads later pushed onto an open one, and every push to a branch by the Job that made it."""
+
+    opened: list[str] = field(default_factory=list)
+    moved: list[str] = field(default_factory=list)
+    pushes: list[tuple[str, str]] = field(default_factory=list)  # (Job mode, commit)
+
+
+def watch_pull_heads(w: Any) -> PullHeads:
+    heads = PullHeads()
+    create, push = w.fake._pulls_create, w.fake.push
+
+    def pulls_create(repo: Any, params: Any, query: Any, body: dict[str, Any]) -> Any:
+        status, pull = create(repo, params, query, body)
+        heads.opened.append(str(pull["head"]["sha"]))
+        return status, pull
+
+    def pushed(repo: Any, branch: str, parents: Any = None, sha: Any = None) -> str:
+        made = push(repo, branch, parents, sha)
+        if any(pull.open and pull.branch == branch for pull in repo.pulls):
+            heads.moved.append(made)
+        # The harness pushes a Job's commits right after it ran the Job (`World.turn`).
+        heads.pushes.append((str(w.ran[-1]["mode"]) if w.ran else "", made))
+        return str(made)
+
+    w.fake._pulls_create, w.fake.push = pulls_create, pushed
+    return heads
+
+
+@requires_postgres
+@pytest.mark.parametrize("routes", [False, True], ids=["routes-off", "routes-on"])
+def test_case_1_a_late_look_at_a_review_that_gave_findings_opens_no_pull_request(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, routes: bool
+) -> None:
+    """CASE 1 (sy-flaky-merge-gate-case-2), the cause, made deterministic: the observer's look
+    at the first review's stay passed its state check while the item was still reviewing, and
+    read the ended review Job only after that review's findings were recorded (a loaded pass
+    loses that race). Read against its own recorded findings, the Job's verdict became an
+    approval of a fix's diff, and the reviewer's look opened the pull request at approval: CI
+    started on A, the head the review had just given findings on, before the fix pushed B.
+    A look of a stay that closed while it read answers nothing and opens no pull request."""
+    monkeypatch.setenv(MERGE_GATE_ENV, "true" if routes else "false")
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
+        async with world_of(tmp_path, adopted=review_first_text(), actions=actions) as w:
+            w.held = {"ITEM-1:fix"}  # the item waits in fixing, its fix Job not run
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states() == {"ITEM-1": "reviewing"}, "review")
+                (stale,) = Items(w.connect).open_stays()  # the review's stay, as a pass read it
+                # The review Job is still there when the late look reads it (the fix's launch
+                # would sweep it): the cluster refuses to delete it meanwhile.
+                review_job = job_name(str(stale["tenant"]), "ITEM-1", int(stale["dispatch"]))
+                w.cluster.refuse_named[("DELETE", "job", review_job)] = 500
+                await drive(w, service, lambda: w.states() == {"ITEM-1": "fixing"}, "fixing")
+            finally:
+                await service.kill()
+            assert stale["state"] == "reviewing"
+            assert w.repo.pulls == []  # the observer's own looks opened none either
+            # The look passed its state check an instant before the findings were recorded.
+            monkeypatch.setattr(
+                runtime,
+                "_IN_STATE",
+                "SELECT 1 FROM sortyard.item WHERE (workspace_id, id) = (%s, %s) AND %s <> ''",
+            )
+            engine = await Engine.connect(w.target)
+            observer = kernel_service.assemble(w.settings()).observer(engine)
+            # The first review after a build is a whole one (sy-review-before-ci): the late look
+            # reads the Job's own verdict, never an approval of a fix's diff; a look that did
+            # read an approval of the closed stay would answer nothing (None).
+            late = await observer.look(stale)
+            assert late in (None, "findings"), late
+            assert w.repo.pulls == [] and w.fake.seen("pulls/create") == []
+            await w.turn()
+            assert w.repo.runs == {}  # no CI on A
+            assert w.states() == {"ITEM-1": "fixing"}
+            w.cluster.refuse_named.clear()
 
     asyncio.run(scenario())

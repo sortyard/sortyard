@@ -1686,7 +1686,9 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         # No time left in the owner call: no output request is made, and the verdict stands.
         listed = w.calls("checks/list-for-ref")
         logs = w.calls("actions/download-job-logs-for-workflow-run")
-        spent = ci(call("checking") | {"deadline": datetime.now(UTC).isoformat()})
+        spent = ci(
+            call("checking") | {"deadline": datetime.now(UTC).isoformat(), "limit_seconds": 0}
+        )
         assert spent is not None and spent["outcome"] == "red"
         assert w.calls("checks/list-for-ref") == listed + 6  # the verdict's own listing only
         assert w.calls("actions/download-job-logs-for-workflow-run") == logs
@@ -1899,16 +1901,44 @@ def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order()
     assert runs["A"]["id"] is None and runs["Z"]["id"] == 9
 
 
-def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
-    """collection never outlives the owner activity's deadline: a poller's stay carries a
-    datetime and a retried step an ISO text, both absolute"""
+def test_an_expired_owner_call_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
+    """collection never outlives the owner activity's deadline: a kernel call (it carries
+    `limit_seconds`) bounds it by its deadline, a datetime or an ISO text, both absolute"""
     with world() as w:
         ci, _ = red_world(w, ["test"])
         for gone in (datetime.now(UTC), datetime.now(UTC).isoformat()):
             logs = w.calls("actions/download-job-logs-for-workflow-run")
-            spent = ci(call("checking") | {"deadline": gone})
+            spent = ci(call("checking") | {"deadline": gone, "limit_seconds": 0})
             assert spent is not None and spent["outcome"] == "red"
             assert w.calls("actions/download-job-logs-for-workflow-run") == logs
+
+
+def test_the_observers_stay_past_its_saved_deadline_still_reads_the_log() -> None:
+    """sy-ci-output-read-long-pytest: the observer's stay (no `limit_seconds`) carries the
+    deadline the stay was entered with, which a run in progress outlasts (`running`): it is
+    no bound on the look, so the log is read within the step's own timeout"""
+    for gone in (datetime.now(UTC), datetime.now(UTC).isoformat()):
+        with world() as w:
+            ci, _ = red_world(w, ["test"], log=b"the job's last line\n")
+            seen = ci(call("checking") | {"deadline": gone})
+            assert seen is not None and seen["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            (entry,) = seen["detail"]["output"]["checks"]
+            assert entry["log"] == "the job's last line" and "failure" in entry
+
+
+def test_a_merging_stay_past_its_fixed_deadline_reads_no_log() -> None:
+    """sy-ci-output-read-long-pytest: only a checking stay's saved deadline can be passed by a
+    run in progress; a merging stay's is fixed, so the observer's look at a red merge stay
+    past it (no `limit_seconds`) makes no log request, as on main"""
+    for gone in (datetime.now(UTC), datetime.now(UTC).isoformat()):
+        with world() as w:
+            _, head = red_world(w, ["test"], log=b"the job's last line\n")
+            merge = MergeAdapter(w.port, w.target_of)
+            seen = merge(approved_call("merging", head=head) | {"deadline": gone})
+            assert seen is not None and seen["outcome"] == "conflict", seen
+            assert seen["detail"]["failed"] == ["test"]
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 0
 
 
 def test_a_name_lookup_runs_in_the_calling_thread_and_nothing_runs_after_the_call(
