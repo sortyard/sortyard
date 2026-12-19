@@ -107,6 +107,8 @@ KILLED, SIGNAL_KILLS = "OOMKilled", ("Killed", "ContainerStatusUnknown", "Evicte
 def killed(reason: str, code: int | None) -> bool:
     """Whether a container's terminated state shows it was killed (R4's source gap)."""
     return reason == KILLED or (reason in SIGNAL_KILLS and code is not None and code > 128)
+
+
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 

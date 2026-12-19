@@ -8,6 +8,7 @@ operation and each response matches the schema Kubernetes publishes for it.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import pathlib
@@ -754,9 +755,10 @@ def test_source_gap_case_1_an_oomkilled_job_whose_logs_are_unretrievable_is_rele
 ) -> None:
     """CASE 1 (the 2026-12-19 case): the agent container was OOMKilled, push died with it, the
     Job failed at its deadline, and the kubelet answers 'unable to retrieve container logs' for
-    every container (as its answer's body, or as a 400 status). The item's end releases the Job, and a source-gap record is written for
-    each container, with the evidence read; it survives (read back from the database by a
-    fresh read, CASE 4) and getItemLog lists it with the item's log."""
+    every container (as its answer's body, or as a 400 status). The item's end releases the
+    Job, and a source-gap record is written for each container, with the evidence read; it
+    survives (read back from the database by a fresh read, CASE 4) and getItemLog lists it
+    with the item's log."""
     from tests import kernel_db
     from tests.test_two_party_audit_runs import _with_collector
 
@@ -774,10 +776,10 @@ def test_source_gap_case_1_an_oomkilled_job_whose_logs_are_unretrievable_is_rele
             assert w.cluster.names("job") == []
             assert sorted(_gaps(connect)) == sorted((name, c, "source-gone") for c in every)
             with connect() as conn:
-                (evidence,) = conn.execute(
+                said = conn.execute(
                     "SELECT DISTINCT evidence FROM sortyard.job_source_gap"
-                ).fetchone()
-            assert evidence.startswith(GONE)
+                ).fetchall()
+            assert [str(row[0])[: len(GONE)] for row in said] == [GONE]
             assert _sweep(launcher) == []  # a sweep after it records nothing more
             assert len(_gaps(connect)) == len(every)
 
@@ -825,3 +827,72 @@ def test_source_gap_case_2_readable_logs_never_make_a_gap() -> None:
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == [] and _gaps(connect) == []
             assert ("agent", "working") in _kept_lines(connect, 1)
+
+
+@requires_postgres
+def test_source_gap_case_1_flow_the_merged_item_records_its_end(tmp_path: pathlib.Path) -> None:
+    """CASE 1, as a user flow through the kernel service: an item is admitted, and its build
+    Job's containers' logs become unretrievable at the source once its pod ended (the kubelet
+    answers 'unable to retrieve container logs'). The item still merges: its end releases the
+    Job with a source-gap record per container instead of keeping it (and the slot) forever."""
+    import asyncio
+
+    from sortyard.kernel.store import JobLogs
+    from tests.runtime_harness import Service, drive, world
+
+    async def run() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": "review"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            built: list[str] = []
+
+            def gone(brief: Any, text: str, status: int, agent: Any) -> Any:
+                if brief["mode"] == "build":
+                    built.extend(
+                        name
+                        for name in w.cluster.names("job")
+                        if json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])["mode"]
+                        == "build"
+                    )
+                return text, status, agent
+
+            def lost() -> None:  # once the build's pod ended: its logs are gone at the source
+                for name in built:
+                    with contextlib.suppress(KeyError, StopIteration):
+                        pod = w.cluster._pod_of(name)
+                        spec = pod["spec"]
+                        for made in [*spec.get("initContainers", ()), *spec["containers"]]:
+                            w.cluster.gone_at_source.add((pod["metadata"]["name"], made["name"]))
+
+            w.ends = gone
+            w.cluster.gone_as_status = True
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+
+                def ended() -> bool:
+                    lost()
+                    return w.states().get("ITEM-1") in {"merged", "escalated", "withdrawn"}
+
+                await drive(w, service, ended, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            assert w.path("ITEM-1")[-1] == "merged", w.path("ITEM-1")
+            assert built
+            gaps = [
+                gap
+                for tenant in {"ws-1", *_tenants(w.connect)}
+                for gap in JobLogs(w.connect).source_gaps(tenant, "ITEM-1")
+            ]
+            assert {gap["job"] for gap in gaps} == set(built), gaps
+            assert all(gap["reason"] == "source-gone" for gap in gaps), gaps
+            assert not any(name in w.cluster.names("job") for name in built)
+
+    asyncio.run(run())
+
+
+def _tenants(connect: Any) -> set[str]:
+    with connect() as conn:
+        return {
+            str(row[0]) for row in conn.execute("SELECT DISTINCT workspace_id FROM sortyard.item")
+        }
