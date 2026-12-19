@@ -874,8 +874,10 @@ FIX_DISPATCH_HOLD_PATCH = "sy-fix-dispatch-hold"
 
 def _unfounded_fix(state: State, detail: Mapping[str, Any], directed: bool) -> bool:
     """Whether entering `state` would dispatch a fixer with nothing to fix (R9): a fix-mode
-    work state whose stay is handed no finding (no `findings` entry, no `finding` text) and no
-    person's direction (`directed`: a person's request answered the decision that led here).
+    work state whose stay is handed no finding (no `findings` entry, no `finding` text), not
+    sent by a person's direction or an owner (`directed`: a person's request answered the
+    decision that led here, or an owner's own outcome, a review's findings or a red check, the
+    table routes here).
     Whatever route led here (a timer's default, a decision's, an on-repeat wait's, any table,
     level or record shape), the item is held for a person instead."""
     if state.owner != EXECUTOR or state.name not in FIX_MODE_STATES or directed:
@@ -1142,6 +1144,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # A person's request answered the last decision (its direction is for the work it leads to,
     # through a queue's grant too): a fix it sends is never held as one with nothing to fix.
     directed = False
+    # The last move was an owner's own outcome routed by the table (a review's findings, a red
+    # check, a merge conflict): that owner sent the work, not a timer, default or decision.
+    owner_routed = False
     # The findings the last stay was handed (a fix's): what a person's answer to its question
     # carries on (D3, `carry` in the decision's detail), so they are never dropped.
     handed: list[Any] = []
@@ -1209,7 +1214,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 continue
         if (
             not (resume is not None and resume[0] == state.name)
-            and _unfounded_fix(state, detail, directed)
+            and _unfounded_fix(state, detail, directed or owner_routed)
             and ctx.patched(FIX_DISPATCH_HOLD_PATCH)
         ):
             # The one place a fixer is dispatched from (R9, review-result-lost-on-repack): a fix
@@ -1241,6 +1246,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 continue
         if not state.decision and not state.queue:
             directed = False  # a person's direction is for the work it leads to, once
+        owner_routed = False
         # The reason an owner's @ended reply gave (ENDED_REASON) is on the detail of the stay
         # it ended into, and so on its run and on a decision's question, and on no other: one
         # place every entry passes, so no stay entered any other way (a limit, a timed need's
@@ -1795,7 +1801,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 unprobed = 0
             deadline = ctx.now() + state.limit.duration
             outcome = await inputs.next(state, dispatch, deadline)
-        ended = None
+        ended, timed = None, False
         if outcome is not None and outcome[0] == ENDED:
             # The work ended with nothing this state can use: the stay ends now, by the table's
             # default, as at its limit when only its report was lost (route "retry"), else as an
@@ -1830,6 +1836,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
+            timed = True  # the timer's, not an owner's
 
         origin = state
         if outcome is not None and outcome[0] == REQUESTED:
@@ -1954,6 +1961,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+                owner_routed = not timed and not state.queue and outcome[0] != REQUESTED
                 after, detail, move = _rechecked(
                     table,
                     rules,
