@@ -1,4 +1,4 @@
--- 0053 — a worker Job's log bytes provably gone at the source (R4's exception, sy-r4-source-gap-release).
+-- 0054 — a worker Job's log bytes provably gone at the source (R4's exception, sy-r4-source-gap-release).
 --
 -- R4 keeps a Job until its final results, its log among them, are collected. A container whose
 -- log no read can answer any more is released only on proof that its bytes are gone at the source:
@@ -10,10 +10,10 @@
 -- which says lines were cut by design, and it is kept after the Job is gone (the item's evidence).
 --
 -- Reverses with (the schema and its migration record in one transaction, so a later migrate.sh
--- applies 0053 again rather than skipping it):
+-- applies 0054 again rather than skipping it):
 --   BEGIN;
 --   DROP TABLE IF EXISTS sortyard.job_source_gap;
---   DELETE FROM sortyard.schema_migration WHERE version = '0053_job_source_gap';
+--   DELETE FROM sortyard.schema_migration WHERE version = '0054_job_source_gap';
 --   COMMIT;
 CREATE TABLE sortyard.job_source_gap (
     workspace_id text NOT NULL,
