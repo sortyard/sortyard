@@ -13,6 +13,7 @@ import functools
 import json
 import operator
 import pathlib
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -3506,6 +3507,8 @@ def test_case_1_through_the_lane_runtime_a_same_head_approval_leaves_the_finding
                     for r in (reviews[0], held)
                 ]
             (raised,), (kept,) = stored
+            # The held copy is the stored finding with its opaque held ID (R9).
+            assert re.fullmatch(r"h-r[0-9]+-i0", kept.pop("id")), stored
             assert kept == raised and kept["file"] == "feature.txt", stored
             assert kept.get("rule") == "R9", stored  # every stored field, the rule included
 
@@ -3577,6 +3580,7 @@ def test_case_2_through_the_lane_runtime_a_carried_finding_stays_open_on_the_ite
                     for r in (first, approval)
                 ]
             (raised,), (carried,) = stored
+            assert re.fullmatch(r"h-r[0-9]+-i0", carried.pop("id")), stored
             assert carried == raised and carried["file"] == "feature.txt", stored
             assert carried.get("kind") in (None, "other"), carried
             assert carried["key"] == "slow-loop", carried

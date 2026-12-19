@@ -528,9 +528,18 @@ def _verdict(
     if recorded is not None:
         return _verified(verdict, head, recorded, blocking, scope, repository)
     findings = verdict.get("findings")
+    # The held findings' IDs the review names fixed (sy-rebuild-review-keeps-open-findings):
+    # opaque IDs of fixed shape only, never reviewer text.
+    said = verdict.get("resolved")
+    resolved = (
+        sorted({s for s in said[:200] if isinstance(s, str) and HELD_ID.fullmatch(s)})
+        if isinstance(said, list)
+        else []
+    )
+    named = {"resolved": resolved} if resolved else {}
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
-        return {"outcome": "approved", "head": head}
+        return {"outcome": "approved", "head": head, **named}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
@@ -544,13 +553,20 @@ def _verdict(
     # lead, 12-08 10:52 AM ET: no finding is dropped silently, at any count). It is printed to
     # the Job's log (FULL_MARKER), which the kernel keeps; the termination message carries the
     # packed result and the whole one's digest, and the kernel reads the whole one back.
-    whole = {"outcome": "findings", "head": head, "finding": every[0]["key"], "findings": every}
+    whole = {
+        "outcome": "findings",
+        "head": head,
+        "finding": every[0]["key"],
+        "findings": every,
+        **named,
+    }
     whole = masked(whole)
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
+        **named,
     }
     # Room for the digest, kept from the start: it is added below when anything was cut.
     digest = {"sha256": full_digest(whole), "findings": len(whole["findings"])}
@@ -674,6 +690,8 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 
 # The name of a runner doctrine rule a review finding says it breaks (R1, R2, ...).
 RULE = re.compile(r"R[0-9]{1,2}")
+#: A held finding's opaque ID (the lane's `HELD_ID`, sy-rebuild-review-keeps-open-findings).
+HELD_ID = re.compile(r"h-r[0-9]{1,12}-i[0-9]{1,6}")
 
 
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:

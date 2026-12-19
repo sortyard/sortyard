@@ -576,8 +576,12 @@ FIX_DIFF_REVIEW = (
     '"security" or "data-loss" goes to a person, any other does not hold the merge); raise '
     'nothing new, except a security or data-loss problem the fix itself introduced ("kind" '
     '"security" or "data-loss": that goes to a person). Anything else you notice goes in your '
-    "answer's text, not in findings: it is recorded, and does not hold the merge. The "
-    "findings sent to the fix:\n"
+    "answer's text, not in findings: it is recorded, and does not hold the merge. A finding "
+    'below with an "id" is held on the item and is answered by that ID only: add "resolved":'
+    '["<id>", ...] to your verdict JSON for each one the fix answers, and re-raise one by giving '
+    "its ID as the key. One whose ID you do not list in resolved stays open, whatever else you "
+    "say. "
+    "The findings sent to the fix:\n"
 )
 
 
@@ -1834,46 +1838,64 @@ def fix_diff_bounded(
 
     `same_head` (a review of the same commit the findings were raised on: a build continued
     with no commit, sy-rebuild-review-keeps-open-findings): there is no fix to read, so no
-    earlier finding is answered, whatever the reply says (a `verified` list included). Each is
+    earlier finding is answered, whatever the reply says (a `resolved` list included). Each is
     carried forward unchanged, keeping its kind: an open security or data-loss one is held for
     a person (R9); any other stays listed on the item (`findings` of the approval), open for
     the fix-diff review of a new commit, the only review that can mark it fixed.
 
-    `mask` is the runtime's one redaction (sortyard.redaction.masked): keys are matched on their
-    redacted form (`_canon`), so a re-raise through a full verdict (masked) and through a packed
-    result (as reported) match the same finding (R9)."""
+    Held findings (`HELD_ID`): every finding a same-commit review leaves on the item (carried or
+    new) is given, when first held, an opaque ID of its own (`held_id`: the review `run`, its
+    dispatch, and its place; never its key, text or redacted form), stored with it. From then on
+    it is carried, briefed and resolved by that ID only: a later review answers it only by naming
+    its ID in `resolved`, re-raises it only by reporting its ID as a key, and nothing else (silence,
+    a key, a slug or a mask that reads alike) answers it. One both named fixed and re-raised stays
+    open. Keys are never matched for it, so no redaction or alias can collapse two (R9)."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return reply
     detail = dict(reply.get("detail") or {})
-    # One key, one finding (R9): what a person's direct hands a fixer is answered by key, so no
-    # two findings of the result share one. Of the same commit, a carried finding keeps its key.
-    # A distinct finding reported under a carried key gets an opaque key of its own, from the
-    # review `run` (its dispatch) and its place: when none can be given, nothing is answered.
-    shaped, distinct = _distinct_keys(detail, earlier if same_head else (), run, same_head, mask)
-    detail = dict(shaped)
+    # The same report twice within this one reply, every field alike: one finding. Never against
+    # another report or a held finding (sy-rebuild-review-keeps-open-findings, R9).
+    for part in ("findings", "noticed"):
+        if isinstance(detail.get(part), list):
+            detail[part] = _once(detail[part])
+    # Held findings (with an ID) resolve by ID only; the others as rule fix-diff-review always did.
+    ids = [_held(f) for f in earlier]
+    named = _named_fixed(detail.get("resolved"))
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
     # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
     # same; with a report cut to fit, a finding not seen may have been left out: unknown.
     seen = [*findings, *(f for f in detail.get("noticed") or [] if isinstance(f, Mapping))]
-    # Keys match on their redacted form (`_canon`): a key a packed result kept as it was and the
-    # same key a full verdict masked are one key, so a re-raise through either verdict path
-    # matches the finding it names (R9).
-    raised = {_canon(f.get("key"), mask) for f in seen}
-    keys = [_canon(f.get("key"), mask) for f in earlier]
+    raised = {str(f.get("key")) for f in seen}
+    keys = [str(f.get("key")) for f in earlier]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
-    cut = cut or not distinct  # a finding without a key of its own: held as unknown (R9)
-    rest = [i for i, key in enumerate(keys) if key not in raised]
-    # Of the same commit, every earlier finding is carried forward as it was recorded (text,
-    # anchor and kind), whatever keys or kinds the reply reports: a re-raise never replaces
-    # one, it is at most a new finding of its own, judged by its own kind.
-    carried = [dict(earlier[i]) for i in range(len(keys))] if same_head else []
-    if same_head:  # the same commit: nothing was fixed, so nothing is answered
-        rest = []
+    # A held finding is re-raised only under its own ID (reported as the key), and a report
+    # naming it so is that finding, carried as recorded, never a new one.
+    held_ids = {i for i in ids if i}
+    renamed = [f for f in seen if str(f.get("key")) in held_ids]
+    findings = [f for f in findings if f not in renamed]
+    detail["noticed"] = [
+        f for f in detail.get("noticed") or [] if not (isinstance(f, Mapping) and f in renamed)
+    ]
+    if not detail["noticed"]:
+        del detail["noticed"]
+
+    def open_(i: int) -> bool:
+        """Whether earlier finding `i` is still open after this reply."""
+        if same_head:
+            return True  # the same commit: nothing was fixed, so nothing is answered
+        if ids[i]:  # by its ID only: named fixed, and not re-raised under it
+            return ids[i] not in named or ids[i] in raised
+        return keys[i] in raised
+
+    rest = [i for i in range(len(keys)) if not open_(i)]
+    # Every held finding still open, and of the same commit every earlier finding, is carried
+    # forward as it was recorded (text, anchor, kind and ID), whatever the reply reports.
+    carried = [dict(earlier[i]) for i in range(len(keys)) if open_(i) and (same_head or ids[i])]
     record = {
         "rule": FIX_DIFF_RULE,
         "earlier": len(keys),
         "answered": [] if cut else rest,
-        "unanswered": [i for i, key in enumerate(keys) if key in raised or same_head],
+        "unanswered": [i for i in range(len(keys)) if open_(i)],
         **({"unknown": rest} if cut else {}),
     }
     said = {k: detail[k] for k in ("head", "dropped") if k in detail}
@@ -1881,33 +1903,29 @@ def fix_diff_bounded(
     # (the lead's decision of 12-08 10:00 AM ET, refining 06:16: the lead never merges with an
     # open security finding, so the queue does not either). A re-raised earlier finding holds
     # by its kind now or by the kind the first review gave it, also when the scope moved it to
-    # `noticed` (it was sent to the fix, so it is the item's).
+    # `noticed` (it was sent to the fix, so it is the item's). Held findings are not keyed.
     graves = {
-        _canon(f.get("key"), mask) for f in earlier if f.get("kind") in BLOCKING and not same_head
+        keys[i]
+        for i, f in enumerate(earlier)
+        if f.get("kind") in BLOCKING and not same_head and not ids[i]
     }
     shown = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
-    reraised = [f for f in shown if _canon(f.get("key"), mask) in graves]
-    # Of the same commit: an earlier finding not raised again is still open, as the first review
-    # gave it; a blocking one is held, any other stays listed on the item.
+    reraised = [f for f in shown if str(f.get("key")) in graves]
     silent = [f for f in carried if f.get("kind") in BLOCKING]
     listed = [f for f in carried if f.get("kind") not in BLOCKING]
+    keep = same_head or bool(held_ids)  # findings left on the item are held by ID
     if reply.get("outcome") == "approved" and not cut and not reraised and not silent:
-        kept = {"findings": listed} if listed else {}
+        kept = {"findings": _held_ids(listed, run)} if listed else {}
         return {**reply, "detail": {**detail, **kept, "fix_diff": record}}
-    held = [
-        f for f in findings if f.get("kind") in BLOCKING or _canon(f.get("key"), mask) in graves
-    ]
-    held += reraised + silent
+    held = [f for f in findings if f.get("kind") in BLOCKING or str(f.get("key")) in graves]
+    held += reraised
     # A re-raised earlier finding keeps the blocking kind the first review gave it, whatever the
     # review of the fix calls it now: what a person's direct hands the fix, and what the fix's
     # answer is judged by, is that kind.
-    first = {
-        _canon(f.get("key"), mask): f.get("kind") for f in earlier if f.get("kind") in BLOCKING
-    }
-    first = {} if same_head else first  # same commit: a re-raise is new, never the carried one
+    first = {keys[i]: f.get("kind") for i, f in enumerate(earlier) if keys[i] in graves}
     held = [
-        {**f, "kind": first[_canon(f.get("key"), mask)]}
-        if f.get("kind") not in BLOCKING and _canon(f.get("key"), mask) in first
+        {**f, "kind": first[str(f.get("key"))]}
+        if f.get("kind") not in BLOCKING and str(f.get("key")) in first
         else f
         for f in held
     ]
@@ -1916,8 +1934,8 @@ def fix_diff_bounded(
         *(f for f in findings if f not in held),
     ]
     # A report cut to fit may have left out a security or data-loss problem: unknown, so held.
-    if not held and not cut:
-        kept = {"findings": listed} if listed else {}
+    if not held and not silent and not cut:
+        kept = {"findings": _held_ids(listed, run)} if listed else {}
         return {
             "outcome": "approved",
             "detail": {**said, **kept, "noticed": noticed, "fix_diff": record},
@@ -1927,20 +1945,22 @@ def fix_diff_bounded(
         if isinstance(takes, list) and UNANSWERED_AFTER_FIX in takes
         else UNRUNNABLE
     )
+    count = len(held) + len(silent)
     why = (
         f"rule {FIX_DIFF_RULE}: after the item's one fix round, the review of the fix's diff "
-        f"found {len(held)} security or data-loss problem(s) open after it (introduced by the "
+        f"found {count} security or data-loss problem(s) open after it (introduced by the "
         "fix or left unanswered)"
         + (", and its report was cut, so one may have been left out" if cut else "")
         + ": a person decides; no further fix round"
     )
+    every = [*silent, *held, *listed]  # a carried non-blocking one stays open too (R9)
     return {
         "outcome": outcome,
         "detail": {
             **said,
             "rule": FIX_DIFF_RULE,
             "cause": UNANSWERED_AFTER_FIX,
-            "findings": [*held, *listed],  # a carried non-blocking one stays open too (R9)
+            "findings": _held_ids(every, run) if keep else every,
             "noticed": noticed,
             "fix_diff": record,
             "reason": why,
@@ -1948,138 +1968,51 @@ def fix_diff_bounded(
     }
 
 
-#: The fields by which a reported finding is the same report as one already held: every one
-#: must match exactly, the doctrine rule and the anchors included (an absent field matches only
-#: an absent one, never any value).
-_REPORTED = ("kind", "text", "rule", "repository", "file")
+#: The shape of a held finding's ID (`held_id`): fixed letters and digits only, so the worker's
+#: key normalization and full-verdict redaction leave it as it is.
+HELD_ID = re.compile(r"h-r[0-9]{1,12}-i[0-9]{1,6}")
 
-#: The shape of a key `_new_key` gives (sy-rebuild-review-keeps-open-findings, R9).
-_NEW_KEY = re.compile(r"nf-r[0-9]+-i[0-9]+")
-
-#: The longest key `_new_key` gives.
-NEW_KEY_LIMIT = 24
+#: The most held IDs a reply's `fixed` list is read for.
+FIXED_LIMIT = 200
 
 
-def _distinct_keys(
-    detail: Mapping[str, Any],
-    carried: Sequence[Mapping[str, Any]],
-    run: int,
-    carry: bool,
-    mask: Callable[[Any], Any] | None = None,
-) -> tuple[Payload, bool]:
-    """`detail` with its reported findings (`findings`, then `noticed`) under distinct keys,
-    none of them a key of the `carried` findings unless it is the carried finding itself, and
-    whether that held (it always does: the search for a free key has no cap). A report is
-    dropped as one already held under its key only when every identity field (`_REPORTED`:
-    kind, text, rule and anchors) matches exactly; an absent field matches only an absent one,
-    so when unsure both are kept. A distinct one under a key already held gets an opaque key of
-    its own built only from the review `run` and its place in the reply, `nf-r<run>-i<index>`
-    (`_new_key`; `_hashed_key` when no such key can be), never from the key it was reported under
-    (sy-rebuild-review-keeps-open-findings). When the reply's findings are recorded beside
-    `carried` ones (`carry`: the same commit), so does one whose key the worker's normalization
-    would change and one under a key of this run's new keys. Keys are compared on their redacted
-    form (`_canon`), so a key a packed result kept as reported and the same key a full verdict
-    masked are one key. When a new key would collide, the incoming finding is renamed past it;
-    the carried finding keeps its key, so one keyed answer never marks two findings fixed."""
-    held: dict[str, list[Mapping[str, Any]]] = {}
-    for f in carried:
-        held.setdefault(_canon(f.get("key"), mask), []).append(f)
-
-    def same(f: Mapping[str, Any], g: Mapping[str, Any]) -> bool:
-        """Whether `f` is `g` reported again: every identity field (`_REPORTED`) matches
-        exactly, the rule and anchors included; an absent field is no wildcard. When unsure,
-        both are kept."""
-        if not isinstance(f.get("text"), str) or not f["text"]:
-            return False
-        return all((k in f) == (k in g) and f.get(k) == g.get(k) for k in _REPORTED)
-
-    def free(at: int, f: Mapping[str, Any]) -> str:
-        """An opaque key no finding holds (on its redacted form) and that both verdict paths
-        keep as it is: the first `nf-r<run>-i<place>` from place `at` on, else (no such key
-        for this `run`) one from a short hash of the finding's identity. There is no cap on
-        the search: `held` is finite, so a free place is always reached. The incoming finding
-        is renamed, never the carried one."""
-        place = at
-        while True:
-            new = _new_key(run, place) or _hashed_key(f, place)
-            if _canon(new, mask) == new and new not in held:
-                return new
-            place += 1
-
-    out: dict[str, Any] = dict(detail)
-    distinct = True
-    index = 0
-    for part in ("findings", "noticed"):
-        if not isinstance(detail.get(part), list):
-            continue
-        kept: list[Any] = []
-        for f in detail[part]:
-            at = index
-            index += 1
-            if not isinstance(f, Mapping):
-                kept.append(f)
-                continue
-            said = str(f.get("key"))
-            key = _canon(said, mask)
-            if any(same(f, g) for g in held.get(key, [])):
-                continue  # the same report again: one finding
-            # A key the worker's normalization would change (a masked one among them), or one of
-            # this run's own new keys: on the same commit it gets an opaque key of its own.
-            unstable = said != _worker_key(said) or said.startswith(f"nf-r{run}-")
-            if key in held or (carry and unstable):
-                f = {**f, "key": free(at, f)}
-            held.setdefault(_canon(f.get("key"), mask), []).append(f)
-            kept.append(f)
-        out[part] = kept
-    return out, distinct
+def held_id(run: int, index: int) -> str:
+    """The opaque ID a finding is given when first held: `h-r<run>-i<index>`, from the review
+    run (its dispatch, unique on the item) and its place in that review's held findings; never
+    from its key, text or redacted form (sy-rebuild-review-keeps-open-findings, R9)."""
+    return f"h-r{int(run)}-i{int(index)}"
 
 
-#: The longest key the result worker keeps (services/worker.py `_finding`): it slugs a reported
-#: key and cuts it to this many characters.
-KEY_LIMIT = 80
+def _held(finding: Mapping[str, Any]) -> str | None:
+    """The held ID stored with `finding`, or None (a finding never held)."""
+    said = finding.get("id")
+    return said if isinstance(said, str) and HELD_ID.fullmatch(said) else None
 
 
-def _worker_key(key: str) -> str:
-    """`key` as the result worker records it when a reviewer reports it (services/worker.py
-    `_finding`): lower case, each run of other characters one "-", no "-" at either end, cut to
-    `KEY_LIMIT` characters."""
-    return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:KEY_LIMIT]
+def _held_ids(found: Sequence[Mapping[str, Any]], run: int) -> list[dict[str, Any]]:
+    """`found` each with its held ID: the one stored with it, else a new one of this `run`."""
+    out = []
+    for n, f in enumerate(found):
+        out.append({**f, "id": _held(f) or held_id(run, n)})
+    return out
 
 
-def _canon(key: Any, mask: Callable[[Any], Any] | None = None) -> str:
-    """`key` as findings are matched by it: as the worker records it (`_worker_key`), on its
-    redacted form (sortyard.redaction.masked). A packed result keeps a reported key as it is,
-    and the whole result read back from the kept log masks it; both read alike here, so a
-    finding held from one is matched by a re-raise through the other (R9). A key with a mask in
-    it already is matched as it is. `mask`: the runtime's one redaction (none: as it is)."""
-    said = str(key)
-    slug = _worker_key(said)
-    canon = said if "*" in said or not slug else slug
-    return str(mask(canon)) if mask is not None else canon
+def _named_fixed(said: Any) -> set[str]:
+    """The held IDs a reply names fixed (`resolved`: a list of IDs, or IDs mapped to true)."""
+    if isinstance(said, Mapping):
+        said = [k for k, v in said.items() if v is True]
+    if not isinstance(said, list):
+        return set()
+    return {s for s in said[:FIXED_LIMIT] if isinstance(s, str) and HELD_ID.fullmatch(s)}
 
 
-def _hashed_key(finding: Mapping[str, Any], index: int) -> str:
-    """The key of a distinct finding when `_new_key` cannot give one: `nf-h<hash>-i<index>`,
-    a short hash of its identity (`_REPORTED`) and its place, of fixed safe parts only (lower-case
-    hex digits and hyphens): unchanged by the worker's normalization and by full-verdict
-    redaction, like `_new_key`'s."""
-    said = json.dumps([finding.get(k) for k in _REPORTED], sort_keys=True, default=str)
-    return f"nf-h{hashlib.sha256(said.encode()).hexdigest()[:10]}-i{index}"
-
-
-def _new_key(run: int, index: int) -> str | None:
-    """The key of a distinct finding of review run `run` at place `index` of its reply:
-    `nf-r<run>-i<index>`, of fixed safe parts only (lower-case letters, digits and hyphens, at
-    most `NEW_KEY_LIMIT` characters, no reviewer or source text), or None when it cannot be one.
-    Digits between fixed letters cannot look like a credential, so full-verdict redaction
-    (sortyard.redaction) leaves it as it is, and the worker's normalization does too: a
-    reviewer that copies it from its brief reports it unchanged (R9)."""
-    if not isinstance(run, int) or not isinstance(index, int) or run < 0 or index < 0:
-        return None
-    new = f"nf-r{run}-i{index}"
-    if len(new) > NEW_KEY_LIMIT or _worker_key(new) != new or not _NEW_KEY.fullmatch(new):
-        return None
-    return new
+def _once(found: Sequence[Any]) -> list[Any]:
+    """`found` with a report given twice in it, every field alike, kept once."""
+    out: list[Any] = []
+    for f in found:
+        if f not in out:
+            out.append(f)
+    return out
 
 
 #: What the review of a fix's diff is told of the scope growth the fix's push found in its diff
@@ -2193,7 +2126,8 @@ FINDINGS_DATA = ("earlier", "findings", "recorded", "noticed", "history")
 def briefed_findings(detail: Mapping[str, Any], mask: Callable[[Any], Any] | None) -> Payload:
     """`detail` with each finding in its findings data (`FINDINGS_DATA`) through `mask`, the
     runtime's one redaction (R7): text and anchor (repository, file) as the item's redacted
-    findings path serves them; the key stays as it is, what an answer names. Without a mask
+    findings path serves them; the key and a held finding's ID (`HELD_ID`, opaque) stay as they
+    are, what an answer names. Without a mask
     (none configured) `detail` is returned as it is."""
     if mask is None:
         return dict(detail)
@@ -2201,7 +2135,7 @@ def briefed_findings(detail: Mapping[str, Any], mask: Callable[[Any], Any] | Non
     def one(f: Any) -> Any:
         if not isinstance(f, Mapping):
             return mask(f)
-        return {k: v if k == "key" else mask(v) for k, v in f.items()}
+        return {k: v if k in ("key", "id") else mask(v) for k, v in f.items()}
 
     return {
         k: [one(f) for f in v] if k in FINDINGS_DATA and isinstance(v, list) else v
@@ -2436,6 +2370,9 @@ def outcome_of(
             ):
                 return None
             detail["checked"] = [entry[:500] for entry in checked[:20]]
+    if result["outcome"] in ("approved", "findings") and "resolved" in result:
+        # The held IDs a review names fixed (sy-rebuild-review-keeps-open-findings): IDs only.
+        detail["resolved"] = sorted(_named_fixed(result.get("resolved")))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
     elif result["outcome"] == "findings":
