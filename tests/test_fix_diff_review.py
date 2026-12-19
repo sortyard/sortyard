@@ -3026,9 +3026,11 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
     assert recorded.defect is None, recorded
     assert recorded.status == "running", recorded
     states = fakes.states()
-    assert states[-1] == wait, states  # still held for a person
-    assert states.count("fixing") == 1, states  # only the first fix
-    assert len(fakes.calls_for("fixing")) == 1
+    # Still held for a person: in the wait (a marked person-only stop, held at expiry), or at
+    # the person's stop the fix's dispatch sends it to (the legacy form, which the expiry does
+    # not classify: its default's fix has nothing to fix, so it is held at dispatch).
+    assert states[-1] in (wait, "escalated"), states
+    assert len(fakes.calls_for("fixing")) == 1  # only the first fix: no second fixer
     assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
 
 
@@ -3082,3 +3084,91 @@ def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran(
     states = fakes.states()
     assert states.count("fixing") == 2, states  # the base's path: its default sent a fix
     assert states[states.index("waiting") + 1] == "fixing", states
+
+
+def test_a_legacy_unrunnable_on_a_review_with_no_review_metadata_is_held_when_its_timer_fires() -> (
+    None
+):
+    """R9 (review-result-lost-on-repack), the reviewer's case: a level 9 table accepted by
+    checkDefinition whose reviewing state is the reviewer's but names no review metadata (no
+    `review.blocking`). Under the base code (tests/item_pre_person_stop) its fix's diff review
+    gives the legacy unreadable form, unrunnable with only its head and reason, and the item
+    enters the decision's on-repeat wait, whose timer defaults to fixing. The current code is
+    deployed and the timer fires: no second fixer is dispatched, the item is held at a person's
+    stop, and no request is made on its behalf."""
+    from sortyard.engine.testing import local_engine
+    from sortyard.kernel import item as current_item
+    from sortyard.kernel.item import start_item
+    from tests import item_pre_person_stop
+    from tests.test_item_workflow import Kernel, serving
+
+    table = _level_9_timed_wait("waiting")
+    table = replace(
+        table, states={**table.states, "reviewing": replace(table.states["reviewing"], review=None)}
+    )
+    assert table.states["reviewing"].owner == "reviewer"
+    assert "reviewing" not in rules_of(table).review
+    held = dict(_LEGACY_UNREADABLE)
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                held,
+                dict(held),  # the base answers the first resume; the second reaches the wait
+            ],
+            "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, item_pre_person_stop):
+                identifier = await start_item(engine, "BASE", tenant="acme", table=table)
+                await old.idle_in(identifier, "waiting")
+            async with serving(engine, fakes, current_item):
+                await asyncio.sleep(_EXPIRY.total_seconds() * 2)  # the timer passes
+                return await engine.recorded(identifier)
+
+    recorded = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert recorded.defect is None, recorded
+    assert recorded.status == "running", recorded
+    states = fakes.states()
+    assert states[-1] == "escalated", states  # held at the person's stop
+    assert len(fakes.calls_for("fixing")) == 1, states  # only the first fix
+    assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
+
+
+def test_a_table_default_into_fixing_with_no_findings_holds_the_item_for_a_person() -> None:
+    """R9, at fixer dispatch: whatever route leads to a fix, a fix stay never opens with nothing
+    to fix and no person's direction. A table whose waiting stay defaults to fixing when its
+    timer passes, entered with an empty findings list: the item goes to the person's stop
+    (escalated) and stays there past any timer; no fixer is dispatched."""
+    table = shipped()
+    table = replace(
+        table,
+        states={**table.states, "waiting": _timed_to_fixing(table.states["waiting"])},
+    )
+    fakes = Fakes(
+        script={
+            # On to the wait, whose timer passes and whose default sends the item to fixing.
+            "building": [{"outcome": "capacity", "detail": {"head": LEAD, "findings": []}}],
+        }
+    )
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            await k.start(table=table)
+            for _ in range(2000):
+                if "escalated" in fakes.states() or fakes.calls_for("fixing"):
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(_TICK.total_seconds() * 6)  # well past any timer
+
+    asyncio.run(scenario())
+    states = fakes.states()
+    assert fakes.calls_for("fixing") == [], states  # no fixer with nothing to fix
+    assert states[-1] == "escalated", states
+    escalated = [e for e in fakes.events if e.get("state") == "escalated"][-1]
+    assert escalated["cause"] == "person-stop", escalated

@@ -859,50 +859,44 @@ def _person_only(ctx: Context, outcome: tuple[str, Mapping[str, Any]] | None) ->
 EXPIRY_HOLD_PATCH = "sy-fix-diff-hold-expiry-hold"
 
 
-#: The fallback outcome a review stay takes on a table that names neither result-unreadable nor
-#: unanswered-after-fix (sortyard.lane.worker._unreadable).
-UNRUNNABLE = "unrunnable"
-#: All a legacy unreadable review result records: the lane before PERSON_ONLY_MARK gave a review
-#: result no one could read whole as `unrunnable` with only these, no findings and no mark.
-_LEGACY_UNREADABLE_KEYS = frozenset({"head", "reason"})
-
-
-def _legacy_unreadable(question: Mapping[str, Any], reviews: Iterable[str]) -> bool:
-    """Whether a question is a legacy unreadable review result, recognised by its shape (R9,
-    review-result-lost-on-repack): an outcome `unrunnable` of a review stay (`reviews`) whose
-    detail records only the head the review saw and the reason, and no findings. Every other
-    `unrunnable` the lane gives records a `finding` (no credential, no branch, ...)."""
-    if question.get("cause") != "outcome" or question.get("outcome") != UNRUNNABLE:
-        return False
-    detail = question.get("detail")
-    if not isinstance(detail, Mapping) or set(detail) != _LEGACY_UNREADABLE_KEYS:
-        return False
-    head = detail.get("head")
-    return (
-        question.get("state") in set(reviews)
-        and isinstance(head, str)
-        and HEAD.fullmatch(head) is not None
-        and isinstance(detail.get("reason"), str)
-    )
-
-
-def _person_only_question(question: Mapping[str, Any], reviews: Iterable[str]) -> bool:
+def _person_only_question(question: Mapping[str, Any]) -> bool:
     """Whether a decision's question only a person answers (R9): one policies.person_only names
-    (PERSON_ONLY, or marked PERSON_ONLY_MARK), or a legacy unreadable result
-    (`_legacy_unreadable`), which carries no mark."""
-    return policies.person_only(question) or _legacy_unreadable(question, reviews)
+    (PERSON_ONLY, or marked PERSON_ONLY_MARK). An outcome in no such form (a legacy record, say)
+    is not classified by shape: a fix it would send on with nothing to fix is held at dispatch
+    instead (`_unfounded_fix`)."""
+    return policies.person_only(question)
 
 
-def _person_only_stay(detail: Mapping[str, Any], reviews: Iterable[str]) -> bool:
+#: The workflow version patch behind holding, at dispatch, a fix with nothing to fix (R9,
+#: review-result-lost-on-repack): a history that dispatched such a fix before replays as it ran.
+FIX_DISPATCH_HOLD_PATCH = "sy-fix-dispatch-hold"
+
+
+def _unfounded_fix(state: State, detail: Mapping[str, Any], directed: bool) -> bool:
+    """Whether entering `state` would dispatch a fixer with nothing to fix (R9): a fix-mode
+    work state whose stay is handed no finding (no `findings` entry, no `finding` text) and no
+    person's direction (`directed`: a person's request answered the decision that led here).
+    Whatever route led here (a timer's default, a decision's, an on-repeat wait's, any table,
+    level or record shape), the item is held for a person instead."""
+    if state.owner != EXECUTOR or state.name not in FIX_MODE_STATES or directed:
+        return False
+    findings = detail.get("findings")
+    if isinstance(findings, list) and any(isinstance(f, Mapping) for f in findings):
+        return False
+    finding = detail.get("finding")
+    return not (isinstance(finding, str) and finding.strip())
+
+
+def _person_only_stay(detail: Mapping[str, Any]) -> bool:
     """Whether a stay is a stop for a person-only question (R9): the question it waits on (an
     escalation's `{"need": .., "question": ..}`) is a review result no one could read whole
-    (marked, or in its legacy shape: `_legacy_unreadable`) or a review that held its head (a
+    (marked PERSON_ONLY_MARK, or PERSON_ONLY) or a review that held its head (a
     fix-diff hold of a security or data-loss finding)."""
     question = detail.get("question")
     if not isinstance(question, Mapping) or question.get("cause") != "outcome":
         return False
     return (
-        _person_only_question(question, reviews)
+        _person_only_question(question)
         or question.get("outcome") in HELD
         or _asked_detail(question).get("rule") == FIX_DIFF_RULE
     )
@@ -1145,6 +1139,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # kept while a request interrupts and resumes it. See `_hold_for_person`.
     person_hold = False
     held_stay: int | None = None
+    # A person's request answered the last decision (its direction is for the work it leads to,
+    # through a queue's grant too): a fix it sends is never held as one with nothing to fix.
+    directed = False
     # The findings the last stay was handed (a fix's): what a person's answer to its question
     # carries on (D3, `carry` in the decision's detail), so they are never dropped.
     handed: list[Any] = []
@@ -1210,6 +1207,40 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     origin = state
                 state = deciders[0]
                 continue
+        if (
+            not (resume is not None and resume[0] == state.name)
+            and _unfounded_fix(state, detail, directed)
+            and ctx.patched(FIX_DISPATCH_HOLD_PATCH)
+        ):
+            # The one place a fixer is dispatched from (R9, review-result-lost-on-repack): a fix
+            # stay never opens with nothing to fix and no person's direction, whatever route led
+            # here (a timer's default, a decision's, an on-repeat wait's, any table or level, any
+            # record shape). The item goes to the person's stop instead (the decision's person
+            # route, else the table's first person-owned state), held there with no timer and
+            # no default until a person answers (`_hold_for_person`); with neither, in place.
+            why = f"{state.name} would be sent with no finding to fix and no person's direction"
+            question = {
+                **who,
+                "state": origin.name if origin is not None else None,
+                "cause": move.get("cause"),
+                **{key: move.get(key) for key in ("outcome", "default", "action")},
+                "detail": detail,
+            }
+            routed = None
+            if deciders and deciders[0].default is not None:
+                answer_to = _person_answer(deciders[0], table)
+                routed = deciders[0].next.get(answer_to) if answer_to is not None else None
+            asked_of = routed if routed in table.states else _person_state(table)
+            detail = {"need": NEED, "question": question, "reason": why}
+            move = {**move, "cause": PERSON_STOP, "reason": why}
+            if asked_of is None:
+                person_stop = True  # no person-owned state: held in place, nothing dispatched
+            else:
+                person_hold = True
+                state = table.state(asked_of)
+                continue
+        if not state.decision and not state.queue:
+            directed = False  # a person's direction is for the work it leads to, once
         # The reason an owner's @ended reply gave (ENDED_REASON) is on the detail of the stay
         # it ended into, and so on its run and on a decision's question, and on no other: one
         # place every entry passes, so no stay entered any other way (a limit, a timed need's
@@ -1344,6 +1375,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "detail": detail,
             }
             requested = question["cause"] == "request"
+            directed = requested
             # A question whose outcome the table answers direct itself (`auto-direct`,
             # sy-fix-diff-hold-auto-direct), the first time on the item: one more fix round with
             # the held review's findings, whole, as a person's direct with carry_held hands them.
@@ -1422,11 +1454,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and (
                     question["outcome"] in HELD
                     or _asked_detail(question).get("rule") == FIX_DIFF_RULE
-                    or _person_only_question(question, rules.review)
+                    or _person_only_question(question)
                 )
                 and ctx.patched(PERSON_STOP_PATCH)
             )
-            only_person = _person_only_question(question, rules.review)
+            only_person = _person_only_question(question)
             escalate = escalate or (held_question and only_person)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
@@ -1785,7 +1817,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             outcome is None
             and not state.decision
             and not state.terminal
-            and _person_only_stay(detail, rules.review)
+            and _person_only_stay(detail)
             and ctx.patched(EXPIRY_HOLD_PATCH)
         ):
             # Checked at expiry, not only at entry (R9, review-result-lost-on-repack): a stop for

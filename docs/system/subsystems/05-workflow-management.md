@@ -268,10 +268,15 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   The stop is checked at expiry too: a person-only stop entered before that patch (its timer
   armed) takes no default when the timer fires after this code is deployed; the item stays held,
   with no new timer, until a person answers. That branch is behind `EXPIRY_HOLD_PATCH`, so a
-  history whose timer already took the default replays as it ran. A legacy unreadable result
-  (a review stay's `unrunnable` recording only its head and reason, no findings and no
-  person-only mark, as the lane gave it before the mark) is recognised by that shape, at expiry
-  and at the decision, and held for a person the same way.
+  history whose timer already took the default replays as it ran. No record shape is
+  classified beyond that: one rule at fixer dispatch covers every other route. A fix stay
+  (`fixing`, `fixing-checks`) never opens with no finding to fix (no `findings` entry, no
+  `finding` text) and no person's direction (a person's request answering the decision that led
+  there). Whatever led there (a timer's default, a decision's, an on-repeat wait's, any table or
+  level, a legacy `unrunnable` recording only a head and reason), the item goes instead to the
+  person's stop (the decision's person route, else the table's first person-owned state), cause
+  `person-stop`, held there with no timer and no default (`_unfounded_fix`). That branch is
+  behind `FIX_DISPATCH_HOLD_PATCH`, so a history that dispatched such a fix replays as it ran.
   checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
   fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
   executor, and a table with a review, no decision and no person's state. Closing a grave finding takes an
