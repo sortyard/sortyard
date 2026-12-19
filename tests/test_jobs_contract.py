@@ -1232,3 +1232,102 @@ def test_source_gap_case_3_a_killed_review_with_no_digest_goes_to_a_person(
                 assert ("reviewing", left["facts"]["outcome"]) in record, record
 
     asyncio.run(run())
+
+
+def _wire_disposition(connect: Any, launcher: Any) -> None:
+    """The sweep's own answer to a review result no stay answered, wired as the runtime wires
+    it (`JobLogs.review_disposition`, `JobLogs.review_disposed`)."""
+    from sortyard.kernel.store import Items, JobLogs
+
+    launcher._answered = Items(connect).stay_answered
+    launcher._disposition = JobLogs(connect).review_disposition
+    launcher._dispose = JobLogs(connect).review_disposed
+
+
+@pytest.mark.parametrize("how", ["killed", "failed-digest-unresolved"])
+@requires_postgres
+def test_source_gap_a_sweep_answers_a_review_its_expired_stay_never_did(how: str) -> None:
+    """R9 before R4's release, when a sweep first sees the review Job final after its stay
+    ended at its limit (no observation answered it): the sweep runs the same recovery as the
+    observation and records its answer before the Job goes. Its result container OOMKilled
+    with no digest, or the Job failed (no kill) with a message naming a whole result by a digest
+    the kept log cannot match: both are recorded result-unreadable, an open ask for a person,
+    and the Job is released, never kept for ever and never deleted with its digest
+    unresolved. A sweep whose record cannot be written keeps the Job."""
+    from sortyard.kernel import asks
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+    from tests.test_two_party_audit_runs import _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay, stage="review")
+            if how == "killed":
+                _ended_killed(w, name, oom="push")
+            else:
+                full = {"head": "a" * 40, "full": {"sha256": "0" * 64, "findings": 3}}
+                w.cluster.write(name, "push", "reviewing\n")
+                w.cluster.finish(name, json.dumps(full), exit_code=1, exits={"push": 1})
+                w.cluster.fail(name)
+            _wire_disposition(connect, launcher)
+
+            def refused(*_: Any) -> None:
+                raise RuntimeError("the database is away")
+
+            launcher._dispose = refused  # not recorded: kept, never deleted unanswered
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name]
+            _wire_disposition(connect, launcher)
+            assert _sweep(launcher) == []  # answered by the sweep, then released
+            assert w.cluster.names("job") == []
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT dispatch, job, outcome, detail FROM sortyard.job_review_disposition"
+                ).fetchall()
+                open_asks = asks.open_asks(conn, TENANT, "proj-a")
+            assert [(r[0], r[1], r[2]) for r in rows] == [(1, name, "result-unreadable")]
+            assert rows[0][3]["reason"]
+            assert [(a["item_id"], a["cause"]) for a in open_asks] == [
+                ("ITEM-1", "result-unreadable")
+            ]
+
+
+@requires_postgres
+def test_source_gap_a_fresh_read_kept_whole_past_a_cursor_another_collector_moved() -> None:
+    """R4: the fresh read gives the agent's whole log; between reading the kept cursor and
+    keeping it, another collector keeps only a prefix (the cursor moves). The keep refused at
+    the stale cursor is retried from the moved one with the bytes already read, so the kept
+    cursor reaches their end: the log disappearing after it loses none of them."""
+    from sortyard.kernel.store import JobLogs
+    from tests import kernel_db
+    from tests.test_two_party_audit_runs import _kept_lines, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            collector = _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay)
+            w.cluster.write(name, "agent", "one\ntwo\nthree\n")
+            pod = _ended_killed(w, name)
+            w.cluster.refused_reads[(pod, "agent")] = 1
+            logs: JobLogs = collector._logs
+            original = logs.keep
+            raced: list[int] = []
+
+            def racing(*args: Any, original: Any = original, raced: list[int] = raced) -> int:
+                container, lines = args[4], args[6]
+                if container == "agent" and not raced:  # another collector keeps a prefix
+                    first = lines[:1]
+                    raced.append(original(*args[:6], first, (first[0][0], 1)))
+                return int(original(*args))
+
+            logs.keep = racing  # type: ignore[method-assign]
+            assert _sweep(launcher) == [name]
+            assert raced == [1]
+            w.cluster.gone_at_source.add((pod, "agent"))
+            assert _sweep(launcher) == []
+            kept = _kept_lines(connect, 1)
+            for line in ("working", "one", "two", "three"):
+                assert ("agent", line) in kept, (line, kept)

@@ -10906,7 +10906,7 @@
                 "type": "array"
                },
                "cause": {
-                "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; or, specific to this response and absent from getItem, `blocker-withdrawn` for a queued item one of whose blocked_by items ended withdrawn (no answers: it is relinked through amendItem or a replacement, or withdrawn); null where its state table lists no answers or no question is open.",
+                "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; or, specific to this response and absent from getItem, `blocker-withdrawn` for a queued item one of whose blocked_by items ended withdrawn (no answers: it is relinked through amendItem or a replacement, or withdrawn), and `result-unreadable` for an item a review Job of which the sweep that released it answered result-unreadable after its stay had ended (R9: its result could not be recovered whole by digest; no answers: a person decides); null where its state table lists no answers or no question is open.",
                 "type": [
                  "string",
                  "null"

@@ -12,6 +12,7 @@
 -- Reverses with (the schema and its migration record in one transaction, so a later migrate.sh
 -- applies 0054 again rather than skipping it):
 --   BEGIN;
+--   DROP TABLE IF EXISTS sortyard.job_review_disposition;
 --   DROP TABLE IF EXISTS sortyard.job_source_gap;
 --   DELETE FROM sortyard.schema_migration WHERE version = '0054_job_source_gap';
 --   COMMIT;
@@ -28,4 +29,20 @@ CREATE TABLE sortyard.job_source_gap (
     PRIMARY KEY (workspace_id, item_id, dispatch, job, pod_uid, container),
     FOREIGN KEY (workspace_id, item_id, dispatch)
         REFERENCES sortyard.job_log (workspace_id, item_id, dispatch)
+);
+
+-- A killed or failed review Job whose result its stay's observation never answered (the stay
+-- ended at its limit first) is answered by the sweep that releases it (R9): its result recovered
+-- whole by the digest its message names (`recovered`, the findings kept here), or put to a person
+-- (`result-unreadable`, an open ask until a person answers it). One row per Job, before the Job
+-- may be deleted. Reversed with the table above: DROP TABLE IF EXISTS sortyard.job_review_disposition.
+CREATE TABLE sortyard.job_review_disposition (
+    workspace_id text NOT NULL,
+    item_id text NOT NULL,
+    dispatch integer NOT NULL,
+    job text NOT NULL,
+    outcome text NOT NULL CHECK (outcome IN ('recovered', 'result-unreadable')),
+    detail jsonb NOT NULL,
+    at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, item_id, dispatch, job)
 );

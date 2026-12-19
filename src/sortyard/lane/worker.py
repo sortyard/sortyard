@@ -2558,12 +2558,18 @@ class Launcher:
         layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
         compose: Compose | None = None,
         answered: Callable[[str, str, int], bool] | None = None,
+        disposition: Callable[[str, str, int, str], str | None] | None = None,
+        dispose: Callable[[str, str, int, str, str, Any], Any] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         # Whether the stay of (tenant, item, dispatch) was left by its observed outcome, on the
         # item's durable record (`ItemStore.stay_answered`): a killed review's Job is released
         # only once it was (R9). None: no record is read, so such a Job is kept.
         self._answered = answered
+        # A sweep's own answer to such a result when its stay never gave one (it ended at its
+        # limit first): read (`disposition`) and recorded once (`dispose`: recovered whole by
+        # digest, or result-unreadable put to a person), before the Job may go (R9).
+        self._disposition, self._dispose = disposition, dispose
         # The record of the layer stack an item is pinned to (tenant, item; None: the image's),
         # and the layers it composes for a Job mode (sy-project-agent-layer). No `compose`: no
         # Job gets the project agent layer.
@@ -3725,14 +3731,20 @@ class Launcher:
 
     def _disposed(self, tenant: str, item: str, job: str, status: JobStatus) -> bool:
         """R9 before R4's release: whether the ended Job `job` may go as far as its review's
-        result is concerned. Any Job but a review's, and a review Job that succeeded with its
-        result container's exit 0 (its result is in its termination message), may. A review
-        Job that did not, with a container Kubernetes shows was killed (`killed`: its result may
-        have died with it, in its log's source gap), goes only once its stay was left by the
-        outcome its observation gave (the result recovered whole by digest, or the person-only
-        result-unreadable: `_lost_review`), on the item's durable record (`answered`), whatever
-        path sees it final first (an observation's or an item's end sweep). A stay that ended
-        at its limit before the Job did leaves it kept, with no time limit, for a person."""
+        result is concerned. Any Job but a review's may, and a review Job whose result is whole
+        in its termination message (it succeeded with its result container's exit 0, and its
+        message names no whole result to read back by digest), or that failed with no container
+        killed and no result its message names by digest (the table's failure route: nothing to
+        recover). Any other review Job (a container Kubernetes shows was killed, its result
+        maybe in its log's source gap; or a result its message names by digest) goes only once
+        its result was answered durably: by the outcome its stay's observation gave
+        (`answered`: recovered whole by digest, or the person-only result-unreadable), or else
+        by this sweep, whatever path sees it final first (a stay that ended at its limit before
+        the Job did never observed it). The sweep runs the same recovery as the observation
+        (`_lost_review`, `_whole`) and records its answer once (`dispose`): the findings read
+        back whole by digest, or result-unreadable, an open ask for a person. Never kept for
+        ever, never deleted with its digest unresolved: a recovery or record that fails keeps
+        the Job, to be answered on the next look."""
         try:
             held = self._jobs.get(job)
         except JobsError:
@@ -3741,13 +3753,40 @@ class Launcher:
         number = str(labels.get(DISPATCH_LABEL, ""))
         if labels.get(STAGE_LABEL) != REVIEW:
             return True
-        if status.phase == SUCCEEDED and status.exits.get(RESULT_CONTAINER) in (0, None):
+        try:
+            message = json.loads(status.message)
+        except (TypeError, ValueError):
+            message = None
+        names = isinstance(message, Mapping) and "full" in message
+        readable = status.phase == SUCCEEDED and status.exits.get(RESULT_CONTAINER) in (0, None)
+        if not names and (readable or not _any_killed(status)):
             return True
-        if not _any_killed(status):
-            return True
-        if not number.isdigit() or self._answered is None:
+        if not number.isdigit():
             return False
-        return self._answered(tenant, item, int(number))
+        dispatch = int(number)
+        try:
+            if self._answered is not None and self._answered(tenant, item, dispatch):
+                return True
+            if self._disposition is None or self._dispose is None:
+                return False
+            if self._disposition(tenant, item, dispatch, job) is not None:
+                return True
+            state = next(s for s, mode in MODES.items() if mode == REVIEW)
+            stay = {"tenant": tenant, "item": item, "dispatch": dispatch, "state": state}
+            got: Payload | None = (
+                self._whole(stay, job, status.message, {"detail": {"head": None}})
+                if readable
+                else self._lost_review(stay, job, status)
+            )
+            if got is None:  # nothing named and nothing killed: excluded above
+                return False
+            whole = got["outcome"] == "findings" and got["detail"].get(WHOLE) == WHOLE_BY_DIGEST
+            outcome = "recovered" if whole else RESULT_UNREADABLE
+            detail = {"job": job, **dict(got["detail"])}
+            self._dispose(tenant, item, dispatch, job, outcome, detail)
+        except Exception:  # not answered durably now: kept, answered on the next look
+            return False
+        return True
 
     def collect_only(self, tenant: str, item: str) -> None:
         """A look after the item's last worker observation (its CI, its merge): every Job of the

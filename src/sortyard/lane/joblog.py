@@ -367,9 +367,7 @@ class LogCollector:
             # so a log that disappears before the next look loses none of what was read here.
             key = f"{job}/{pod.name}"
             was = self._logs.cursors(tenant, item, dispatch, key).get(container)
-            lines, cursor = take(said[1], was, final=True, mask=self._mask)
-            if cursor is not None:
-                self._logs.keep(tenant, item, dispatch, key, container, was, lines, cursor)
+            self._keep_read(tenant, item, dispatch, key, container, said[1], was, True)
             return None
         reasons = getattr(pod, "reasons", {})
         reason = proven_gap(said[1], container, reasons, pod.exits)
@@ -464,9 +462,38 @@ class LogCollector:
         final = final and limit == 0
         for step, text in read.items():
             was = cursors.get(step)
-            lines, cursor = take(text, was, final=final, mask=self._mask)
+            got, cursor = self._keep_read(tenant, item, dispatch, key, step, text, was, final)
             if cursor is not None and into is not None:
                 into[step] = cursor
-            if cursor is not None:
-                kept += self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
+            kept += got
         return kept
+
+    def _keep_read(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        key: str,
+        step: str,
+        text: str,
+        was: Cursor | None,
+        final: bool,
+    ) -> tuple[int, Cursor | None]:
+        """Keep what one read of the container `step` gave past its kept cursor `was`: how many
+        lines were kept, and the cursor of the last line read (None: nothing new). A keep the
+        store refuses because another collector moved the cursor since `was` was read (it kept
+        a prefix, say) is not the end of it (R4): the cursor is read again and the bytes already
+        read are kept from there, until the kept cursor reaches their end. Only a refusal that
+        leaves the cursor where it was (the log cut at its cap, or ended) stops it."""
+        lines, end = take(text, was, final=final, mask=self._mask)
+        cursor = end
+        while cursor is not None:
+            got = self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
+            if got:
+                return got, end
+            now = self._logs.cursors(tenant, item, dispatch, key).get(step)
+            if now == was:  # refused, the cursor unmoved: the log is done (cut, or ended)
+                break
+            was = now
+            lines, cursor = take(text, was, final=final, mask=self._mask)
+        return 0, end

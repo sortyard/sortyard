@@ -36,7 +36,7 @@ from typing import Any
 from psycopg.rows import dict_row
 
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER
+from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER, RESULT_UNREADABLE
 from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import Conn, pins_ready
@@ -127,6 +127,9 @@ def held(conn: Conn, tenant: str, item: str) -> list[str]:
 # - an ended item whose Job cleanup was refused past its limit (the lane runtime's escalation,
 #   which nothing later answers on the item): opened when that escalation was appended, which
 #   is past the cleanup's grace, not when the item ended (the date the Event carries).
+# - an item a review Job of which a sweep answered result-unreadable (its stay ended at its
+#   limit before the Job did, and its result could not be recovered whole by digest, R9): opened
+#   when that was recorded; its cause is `result-unreadable`. Nothing on the item answers it.
 # - a queued item with a direct blocker that ended withdrawn (terminal, not merged): opened
 #   when the first of them ended; it names them (`blockers`).
 # Each row carries its cause (`kind`: only the blocker ask has one of its own; the others' is
@@ -170,6 +173,15 @@ _OPEN = (
     "   AND e.doc -> 'facts' ? 'job_cleanup_refused'"
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
+    "SELECT i.id, i.title, i.state, i.reason, min(d.at),"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
+    "       %(unreadable)s, ARRAY[]::text[], false"
+    " FROM sortyard.item AS i JOIN sortyard.job_review_disposition AS d"
+    "   ON (d.workspace_id, d.item_id) = (i.workspace_id, i.id)"
+    " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
+    "   AND d.outcome = %(unreadable)s"
+    " GROUP BY i.workspace_id, i.id, i.project_id"
+    " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, min(b.entered_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
     "       %(withdrawn)s, array_agg(b.id ORDER BY b.id), false"
@@ -185,11 +197,16 @@ _OPEN = (
 )
 
 
-def _open(pinned: bool) -> str:
+def _open(pinned: bool, disposed: bool = True) -> str:
     """The open asks' query; a blocker's merged states are its pinned table's when items pin
     them, else the image's (as the scheduler reads them)."""
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
-    return _OPEN.replace("{merged}", merged)
+    query = _OPEN.replace("{merged}", merged)
+    if not disposed:  # before the table (0054): no such ask can be open
+        start = query.index(" UNION ALL SELECT i.id, i.title, i.state, i.reason, min(d.at)")
+        end = query.index(" UNION ALL ", start + 1)
+        query = query[:start] + query[end:]
+    return query
 
 
 def open_asks(
@@ -207,8 +224,13 @@ def open_asks(
             "capacity": CAPACITY_NEED,
             "merged": merged_states(),
             "withdrawn": BLOCKER_WITHDRAWN,
+            "unreadable": RESULT_UNREADABLE,
         }
-        rows = cursor.execute(_open(pins_ready(conn)), values).fetchall()
+        ready = cursor.execute(
+            "SELECT to_regclass('sortyard.job_review_disposition') IS NOT NULL AS ready"
+        ).fetchone()
+        disposed = bool(ready and ready["ready"])
+        rows = cursor.execute(_open(pins_ready(conn), disposed), values).fetchall()
     assert now is not None
     asks = [
         {

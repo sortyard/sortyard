@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
@@ -1212,6 +1213,36 @@ class JobLogs:
         """Every source-gap record of the item (`source_gap`), oldest first: its evidence."""
         with self._connect() as conn:
             return source_gaps(conn, tenant, item)
+
+    def review_disposed(
+        self, tenant: str, item: str, dispatch: int, job: str, outcome: str, detail: Any
+    ) -> None:
+        """Record, once, how a sweep answered the result of the review Job `job` that its stay
+        never answered (R9): `recovered` (whole by digest; the findings in `detail`) or
+        `result-unreadable` (put to a person, an open ask). Kept after the Job is gone. An error
+        when it cannot be written: the Job is then kept, never released unanswered."""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.job_review_disposition"
+                " (workspace_id, item_id, dispatch, job, outcome, detail)"
+                " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                (tenant, item, dispatch, job, outcome, Jsonb(detail)),
+            )
+
+    def review_disposition(self, tenant: str, item: str, dispatch: int, job: str) -> str | None:
+        """The outcome a sweep recorded for the review Job `job` (`review_disposed`), or None."""
+        with self._connect() as conn:
+            ready = conn.execute(
+                "SELECT to_regclass('sortyard.job_review_disposition') IS NOT NULL"
+            ).fetchone()
+            if not (ready and ready[0]):
+                return None
+            row = conn.execute(
+                "SELECT outcome FROM sortyard.job_review_disposition"
+                " WHERE (workspace_id, item_id, dispatch, job) = (%s, %s, %s, %s)",
+                (tenant, item, dispatch, job),
+            ).fetchone()
+        return None if row is None else str(row[0])
 
     def end(self, tenant: str, item: str, dispatch: int, *, incomplete: bool) -> None:
         """The dispatch's log ends: whole, or `incomplete` when its source was gone first."""
