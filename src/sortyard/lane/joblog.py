@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
-from sortyard.lane.jobs import RUNNING, Jobs, JobStatus, PodResult, proven_gap
+from sortyard.lane.jobs import RUNNING, Jobs, JobsError, JobStatus, PodResult, proven_gap
 from sortyard.lane.worker import FAILOVERS, item_label, job_name
 
 log = logging.getLogger("sortyard.lane.joblog")
@@ -483,8 +483,11 @@ class LogCollector:
         lines were kept, and the cursor of the last line read (None: nothing new). A keep the
         store refuses because another collector moved the cursor since `was` was read (it kept
         a prefix, say) is not the end of it (R4): the cursor is read again and the bytes already
-        read are kept from there, until the kept cursor reaches their end. Only a refusal that
-        leaves the cursor where it was (the log cut at its cap, or ended) stops it."""
+        read are kept from there, until the kept cursor reaches their end. A log that ended
+        (sealed by an older collector during a refused read) takes them too (`JobLogs.keep`
+        opens it again). Only the cap stops it (what is past it is not kept by design); any
+        other refusal that leaves the cursor short of their end raises `JobsError`: those bytes
+        are not collected, so no look may release the Job on them."""
         lines, end = take(text, was, final=final, mask=self._mask)
         cursor = end
         while cursor is not None:
@@ -492,8 +495,13 @@ class LogCollector:
             if got:
                 return got, end
             now = self._logs.cursors(tenant, item, dispatch, key).get(step)
-            if now == was:  # refused, the cursor unmoved: the log is done (cut, or ended)
-                break
+            if now == was:  # refused, the cursor unmoved
+                state = self._logs.state(tenant, item, dispatch)
+                if state.truncated or not state.kept:
+                    break  # cut at its cap (or no log kept at all): not kept, by design
+                raise JobsError(f"the kept log of {key}/{step} refused the lines read: not kept")
+            if now is not None and end is not None and now >= end:
+                return 0, end  # another collector kept them all
             was = now
             lines, cursor = take(text, was, final=final, mask=self._mask)
         return 0, end

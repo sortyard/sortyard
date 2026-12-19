@@ -2067,10 +2067,11 @@ def test_case_7_a_failover_running_after_the_dispatch_log_closed_keeps_its_job_u
 
 
 @requires_postgres
-def test_case_7_a_job_whose_lines_the_ended_log_cannot_take_is_kept() -> None:
-    """R4, one rule: a final Job whose log has lines the kept log did not take (its dispatch's
-    log ended before them, as a log ended before this rule could) is not deleted by any path:
-    the later dispatch's sweep and the item's end both keep it, and say so."""
+def test_case_7_lines_printed_after_the_log_ended_are_kept_before_the_job_goes() -> None:
+    """R4, one rule: a final Job whose log has lines its dispatch's ended log does not hold yet
+    (the log ended before them, as a log ended before this rule could, or sealed by an older
+    collector during a refused read) is deleted only once they are kept: the ended log takes
+    them (opened again), the kept cursor reaches their end, and only then the Job goes."""
     from sortyard.kernel.store import JobLogs
     from sortyard.lane.worker import job_name
     from tests import kernel_db
@@ -2092,9 +2093,9 @@ def test_case_7_a_job_whose_lines_the_ended_log_cannot_take_is_kept() -> None:
             w.cluster.write(name, "agent", "printed after the log ended\n")
             w.cluster.finish(name, result("built", pushed=HEAD))
             assert launcher.launch(stay(2)) is None
-            assert launcher._jobs.get(name) is not None
-            assert name in launcher.collect_all(TENANT, "ITEM-1")
-            assert launcher._jobs.get(name) is not None
+            assert ("agent", "printed after the log ended") in _kept_lines(connect, 1)
+            assert launcher._jobs.get(name) is None
+            assert name not in launcher.collect_all(TENANT, "ITEM-1")
 
 
 # User flows through the API, one per CASE of R2 and R4 (CASES 5 to 8): people sign in, set the

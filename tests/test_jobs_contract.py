@@ -1029,7 +1029,9 @@ def test_source_gap_a_killed_review_is_released_only_once_its_result_is_answered
             launcher._answered = Items(connect).stay_answered  # no run left by its outcome
             assert _sweep(launcher) == [name]
             assert _sweep(launcher) == [name]
-            assert w.cluster.names("job") == [name] and _gaps(connect) == []
+            # Collection first (R4), then the decision (R9): its log read to its end, or its
+            # gap proven and recorded, while the Job is kept for the answer.
+            assert w.cluster.names("job") == [name] and bool(_gaps(connect)) is gone
             launcher._answered = lambda tenant, item, dispatch: dispatch == 1
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == []
@@ -1331,3 +1333,170 @@ def test_source_gap_a_fresh_read_kept_whole_past_a_cursor_another_collector_move
             kept = _kept_lines(connect, 1)
             for line in ("working", "one", "two", "three"):
                 assert ("agent", line) in kept, (line, kept)
+
+
+def _wire_full_log(connect: Any, launcher: Any, collector: Any) -> list[int]:
+    """The review's whole-result reader, wired as the runtime wires it (`full_log`: the kept
+    log brought up to the Job's end first, then read back). The list it returns, given a count,
+    makes that many reads fail first (a transient database refusal)."""
+    from sortyard.kernel.store import JobLogs, read_log
+
+    fail: list[int] = []
+
+    def full_log(tenant: str, item: str, dispatch: int, job: str) -> list[tuple[str, str]]:
+        if fail and fail[0] > 0:
+            fail[0] -= 1
+            raise RuntimeError("the database is away")
+        JobLogs(connect).open(tenant, item, dispatch)
+        collector.collect(tenant, item, dispatch, stay_open=True)
+        lines: list[tuple[str, str]] = []
+        after = 0
+        with connect() as conn:
+            while page := read_log(conn, tenant, item, dispatch, after).lines:
+                lines += [(str(line["container"]), str(line["text"])) for line in page]
+                after = int(page[-1]["seq"])
+        return lines
+
+    launcher._full_log = full_log
+    return fail
+
+
+def _dispositions(connect: Any) -> list[tuple[str, str]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT job, outcome FROM sortyard.job_review_disposition ORDER BY job"
+        ).fetchall()
+    return [(str(r[0]), str(r[1])) for r in rows]
+
+
+@pytest.mark.parametrize("order", ["read-refused-first", "reader-failed-first"])
+@requires_postgres
+def test_source_gap_a_sweep_decides_a_review_only_after_its_final_read(order: str) -> None:
+    """R9 after R4, both orders: a failed review Job whose message names its whole result by a
+    digest its push log holds, its stay ended at its limit. The sweep's first look meets a
+    transient refusal (the push log's read refused, its fresh read giving the bytes; or the
+    result reader failing): it records nothing and keeps the Job. Never result-unreadable on
+    that: the next look, its collection finished, reads the result back whole by its digest,
+    records it recovered and releases the Job."""
+    from sortyard.services.worker import FULL_MARKER, canonical, full_digest, full_line
+    from tests import kernel_db
+    from tests.test_two_party_audit_runs import _with_collector
+
+    whole = {
+        "outcome": "findings",
+        "head": "a" * 40,
+        "finding": "k1",
+        "findings": [{"key": "k1", "kind": "correctness", "text": "a bug", "file": "a.py"}],
+    }
+    assert canonical(whole)
+    full = {"head": "a" * 40, "full": {"sha256": full_digest(whole), "findings": 1}}
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            collector = _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay, stage="review")
+            w.cluster.write(name, "push", FULL_MARKER + full_line(whole) + "\n")
+            w.cluster.finish(name, json.dumps(full), exit_code=1, exits={"push": 1})
+            w.cluster.fail(name)
+            pod = w.cluster._pod_of(name)["metadata"]["name"]
+            _wire_disposition(connect, launcher)
+            fail = _wire_full_log(connect, launcher, collector)
+            if order == "read-refused-first":
+                w.cluster.refused_reads[(pod, "push")] = 1
+            else:
+                fail.append(1)
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name]
+            assert _dispositions(connect) == []  # nothing decided on a read cut short
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _dispositions(connect) == [(name, "recovered")]
+
+
+@requires_postgres
+def test_source_gap_a_failed_review_with_no_digest_and_a_gone_log_goes_to_a_person() -> None:
+    """R9: a review Job that failed with no kill shown, its message naming no digest, and its
+    logs proven gone at the source (each container's own log file missing), its stay ended at
+    its limit: its result is unresolved. The sweep records it result-unreadable, an open ask for
+    a person, before the Job goes; never released with nothing answered."""
+    from sortyard.kernel import asks
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+    from tests.test_two_party_audit_runs import _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay, stage="review")
+            w.cluster.write(name, "push", "reviewing\n")
+            w.cluster.finish(name, "", exit_code=1, exits={"push": 1})
+            w.cluster.fail(name)
+            pod = w.cluster._pod_of(name)
+            spec = pod["spec"]
+            every = [c["name"] for c in [*spec.get("initContainers", ()), *spec["containers"]]]
+            w.cluster.files_gone |= {(pod["metadata"]["name"], c) for c in every}
+            _wire_disposition(connect, launcher)
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _dispositions(connect) == [(name, "result-unreadable")]
+            with connect() as conn:
+                open_asks = asks.open_asks(conn, TENANT, "proj-a")
+            assert [(a["item_id"], a["cause"]) for a in open_asks] == [
+                ("ITEM-1", "result-unreadable")
+            ]
+
+
+@pytest.mark.parametrize("order", ["sealed-before-the-read", "sealed-during-the-read"])
+@requires_postgres
+def test_source_gap_fresh_bytes_a_sealed_log_refused_are_kept_before_release(order: str) -> None:
+    """R4, both orders: an older collector sealed the dispatch's log (before this sweep read
+    its cursor, or between that and the keep) while the agent's final read was refused, and
+    the fresh read gives the agent's bytes. The sealed log takes them (opened again), the kept
+    cursor reaches their end, and only then, the source gone, does the gap release the Job:
+    none of what was readable is lost."""
+    from sortyard.kernel.store import JobLogs
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+    from tests.test_two_party_audit_runs import _kept_lines, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            collector = _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay)
+            w.cluster.write(name, "agent", "one\ntwo\nthree\n")
+            pod = _ended_killed(w, name)
+            w.cluster.refused_reads[(pod, "agent")] = 1
+            logs: JobLogs = collector._logs
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)
+            if order == "sealed-before-the-read":
+                logs.end(TENANT, "ITEM-1", 1, incomplete=True)
+            else:
+                original = logs.keep
+                sealed: list[bool] = []
+
+                def sealing(
+                    *args: Any,
+                    original: Any = original,
+                    sealed: list[bool] = sealed,
+                    logs: JobLogs = logs,
+                ) -> int:
+                    if args[4] == "agent" and not sealed:  # an older collector seals it now
+                        sealed.append(True)
+                        logs.end(TENANT, "ITEM-1", 1, incomplete=True)
+                    return int(original(*args))
+
+                logs.keep = sealing  # type: ignore[method-assign,assignment]
+            assert _sweep(launcher) == [name]
+            for line in ("working", "one", "two", "three"):
+                assert ("agent", line) in _kept_lines(connect, 1), line
+            w.cluster.gone_at_source.add((pod, "agent"))
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            kept = _kept_lines(connect, 1)
+            for line in ("working", "one", "two", "three"):
+                assert ("agent", line) in kept, (line, kept)
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=False)
+            reply = _item_log(connect, TENANT, 1)
+            assert (reply["complete"], reply["incomplete"]) == (False, True), reply

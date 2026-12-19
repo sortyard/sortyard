@@ -1081,20 +1081,23 @@ class JobLogs:
     ) -> int:
         """Keep `lines` (time, text already masked) the container of the Job printed after
         `was`, and move its cursor to `now`, in one transaction; nothing when the cursor is no
-        longer `was` (another collector kept them) or the log is done. Past the cap one marker
-        line is kept and the log is done. How many lines were kept."""
+        longer `was` (another collector kept them) or the log was cut at its cap. Past the cap
+        one marker line is kept and the log is done. A log that ended (sealed by a collector
+        whose read was refused, say) still takes lines a fresh read gives (R4: bytes still
+        readable are never discarded): it is opened again, to be ended again once its Jobs are
+        read to their end. How many lines were kept."""
         key = (tenant, item, dispatch)
         with self._connect() as conn:
             if not logs_ready(conn):
                 return 0
             _open_log(conn, *key)
             row = conn.execute(
-                "SELECT lines, bytes, truncated OR complete_at IS NOT NULL FROM sortyard.job_log"
+                "SELECT lines, bytes, truncated, complete_at IS NOT NULL FROM sortyard.job_log"
                 f" WHERE {_KEY} FOR UPDATE",
                 key,
             ).fetchone()
             assert row is not None
-            count, size, done = row
+            count, size, done, ended = row
             held = conn.execute(
                 f"SELECT at, seen FROM sortyard.job_log_cursor WHERE {_KEY} AND job = %s"
                 " AND container = %s",
@@ -1130,6 +1133,12 @@ class JobLogs:
                 f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
                 (count + len(kept), size, truncated, *key),
             )
+            if ended and kept and not truncated:  # lines after its end: open again
+                conn.execute(
+                    "UPDATE sortyard.job_log SET complete_at = NULL, incomplete = false"
+                    f" WHERE {_KEY}",
+                    key,
+                )
             return len(kept)
 
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:

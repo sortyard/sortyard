@@ -3069,7 +3069,9 @@ class Launcher:
     def _credential_files(self, held: Mapping[str, Any]) -> dict[str, bytes] | None:
         return chosen_value(getattr(self._credentials, "fetch", None), held, self._config)
 
-    def _lost_review(self, stay: Payload, name: str, status: JobStatus) -> Payload | None:
+    def _lost_review(
+        self, stay: Payload, name: str, status: JobStatus, *, strict: bool = False
+    ) -> Payload | None:
         """A failed review Job's result (R9): its findings read back whole by the digest its
         message names (`_whole`), else the person-only result-unreadable; result-unreadable too
         when its message names none and a container of it was killed (OOMKilled, or a signal
@@ -3084,7 +3086,12 @@ class Launcher:
         head = said.get("head") if isinstance(said.get("head"), str) else None
         head = head or (pin.get("head") if isinstance(pin, Mapping) else None)
         if "full" in said:
-            return self._whole(stay, name, status.message, {"detail": {"head": head}})
+            reply = {"detail": {"head": head}}
+            return (
+                self._whole_final(stay, name, status.message, reply)
+                if strict
+                else self._whole(stay, name, status.message, reply)
+            )
         dead = sorted(
             f"{container} ({reason}, exit {pod.exits.get(container)})"
             for pod in getattr(status, "pods", ()) or ()
@@ -3099,9 +3106,36 @@ class Launcher:
             " in the log's source gap and cannot be recovered whole. A person decides; the item"
             " never merges on part of it"
         )
+        if strict:
+            self._final_read(stay, name)
         return _unreadable(stay, head, reason)
 
-    def _whole(self, stay: Payload, name: str, message: str, reply: Payload) -> Payload:
+    def _final_read(self, stay: Payload, name: str) -> None:
+        """R4 before R9's person-only answer: the Job `name`'s log was read to its end into the
+        kept log, or its source gap proven (`drained`, asked now of its pods as read fresh), so
+        a result-unreadable is recorded only on the final kept log, never on a read a transient
+        refusal left short. Raises `JobsError` when not: no answer now, looked at again."""
+        if self._drained is None:
+            return  # no log is kept: nothing more to read
+        tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
+        results = getattr(self._jobs, "results", None)
+        status = results(name) if results is not None else self._jobs.status(name)
+        if status is None or not self._drained(tenant, item, dispatch, name, status):
+            raise JobsError(f"the log of {name} is not read to its end yet: no final read")
+
+    def _whole_final(self, stay: Payload, name: str, message: str, reply: Payload) -> Payload:
+        """`_whole`, strict (R4 before R9): a read that fails raises (no answer now), and a
+        result not recovered whole is decided only on the final kept log: the Job's log is read
+        to its end first (`_final_read`, raising when it is not yet), then read again."""
+        got = self._whole(stay, name, message, reply, strict=True)
+        if got is reply or got.get("outcome") == "findings":
+            return got
+        self._final_read(stay, name)
+        return self._whole(stay, name, message, reply, strict=True)
+
+    def _whole(
+        self, stay: Payload, name: str, message: str, reply: Payload, *, strict: bool = False
+    ) -> Payload:
         """A review's findings as its whole result has them, read from the Job's kept log when
         the termination message names one (`full`: its digest and how many findings); else the
         reply as it is (a worker before the whole result). A whole result that cannot be read,
@@ -3122,7 +3156,11 @@ class Launcher:
         try:
             lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None
         except Exception as error:  # the database or the pod could not be read
+            if strict:
+                raise  # no final read: no answer now (a sweep keeps the Job, reads again)
             lines, why = None, f"reading the log failed ({type(error).__name__})"
+        if strict and lines is None and self._full_log is not None and why is None:
+            raise JobsError("the Job's log could not be read: no final read")
         if not isinstance(digest, str) or not isinstance(count, int):
             why = "the result names a whole one without a well-formed digest"
         elif lines is None:
@@ -3413,7 +3451,10 @@ class Launcher:
                     # message names, and answered from as any review's (the fix-diff rule
                     # below); only one that cannot be read back is the person's stop, which
                     # no policy answers (policies.PERSON_ONLY).
-                    reply = self._whole(stay, name, status.message, unread)
+                    try:
+                        reply = self._whole_final(stay, name, status.message, unread)
+                    except Exception:  # no final read now: no outcome yet, looked at again
+                        return None
                     if reply["outcome"] != "findings":
                         return reply
                     recovered = True
@@ -3428,7 +3469,10 @@ class Launcher:
             # from the kept log; one lost with a container Kubernetes shows was killed (its log
             # a source gap, R4) is the person's result-unreadable, never the table's failure
             # route, and is answered before the Job may be released (R9).
-            lost = self._lost_review(stay, name, status)
+            try:
+                lost = self._lost_review(stay, name, status, strict=True)
+            except Exception:  # no final read now: no outcome yet, looked at again
+                return None
             if lost is not None:
                 if lost["outcome"] != "findings":
                     return lost
@@ -3467,7 +3511,10 @@ class Launcher:
         given = reply.get("detail") or {}
         accepted = given.get("accepted_growth") if isinstance(given, Mapping) else None
         if MODES.get(state) == REVIEW and reply["outcome"] == "findings" and not recovered:
-            reply = self._whole(stay, name, status.message, reply)
+            try:
+                reply = self._whole_final(stay, name, status.message, reply)
+            except Exception:  # no final read now: no outcome yet, looked at again
+                return None
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}
@@ -3705,14 +3752,17 @@ class Launcher:
         # and its pods let go (`KubeJobs._release`); none is left to read again. Deleted now,
         # and that release recorded once, by the sweep whose delete it was.
         resumed = bool(getattr(status, "released", False))
-        if not status.unstarted and not resumed and not self._disposed(tenant, item, job, status):
-            return False  # a killed review's result not yet answered durably: kept (R9)
+        # Collection first, then the decision (R4 before R9): the Job's log is read to its end
+        # into the kept log (or its source gap proven), so a review's result is judged on the
+        # final kept log, never on a read a transient refusal left short.
         if not status.unstarted and not resumed and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):
                     return False
             except JobsError:
                 return False
+        if not status.unstarted and not resumed and not self._disposed(tenant, item, job, status):
+            return False  # a review's result not yet answered durably: kept (R9)
         try:
             held = self._jobs.get(job) if status.unstarted or resumed else None
         except JobsError:
@@ -3733,18 +3783,20 @@ class Launcher:
         """R9 before R4's release: whether the ended Job `job` may go as far as its review's
         result is concerned. Any Job but a review's may, and a review Job whose result is whole
         in its termination message (it succeeded with its result container's exit 0, and its
-        message names no whole result to read back by digest), or that failed with no container
-        killed and no result its message names by digest (the table's failure route: nothing to
-        recover). Any other review Job (a container Kubernetes shows was killed, its result
-        maybe in its log's source gap; or a result its message names by digest) goes only once
-        its result was answered durably: by the outcome its stay's observation gave
-        (`answered`: recovered whole by digest, or the person-only result-unreadable), or else
-        by this sweep, whatever path sees it final first (a stay that ended at its limit before
-        the Job did never observed it). The sweep runs the same recovery as the observation
-        (`_lost_review`, `_whole`) and records its answer once (`dispose`): the findings read
-        back whole by digest, or result-unreadable, an open ask for a person. Never kept for
-        ever, never deleted with its digest unresolved: a recovery or record that fails keeps
-        the Job, to be answered on the next look."""
+        message names no whole result to read back by digest). Any other review Job (it failed,
+        or a container Kubernetes shows was killed, its result maybe in its log's source gap;
+        or a result its message names by digest) goes only once its result was answered
+        durably, asked only after `release` finished its collection (its log read to its end,
+        or its gap proven), so the answer is decided on the final kept log: by the outcome its
+        stay's observation gave (`answered`: recovered whole by digest, or the person-only
+        result-unreadable), or else by this sweep, whatever path sees it final first (a stay
+        that ended at its limit before the Job did never observed it). The sweep runs the same
+        recovery as the observation (`_lost_review`, `_whole_final`) and records its answer
+        once (`dispose`): the findings read back whole by digest, or result-unreadable, an open
+        ask for a person (a failed review whose message names no digest and that its stay never
+        answered too: its result is unresolved). Never kept for ever, never deleted with its
+        digest unresolved: a read, recovery or record that fails (a transient refusal) records
+        nothing and keeps the Job, to be answered on the next look."""
         try:
             held = self._jobs.get(job)
         except JobsError:
@@ -3759,8 +3811,8 @@ class Launcher:
             message = None
         names = isinstance(message, Mapping) and "full" in message
         readable = status.phase == SUCCEEDED and status.exits.get(RESULT_CONTAINER) in (0, None)
-        if not names and (readable or not _any_killed(status)):
-            return True
+        if not names and readable:
+            return True  # its result whole in its termination message
         if not number.isdigit():
             return False
         dispatch = int(number)
@@ -3773,13 +3825,26 @@ class Launcher:
                 return True
             state = next(s for s, mode in MODES.items() if mode == REVIEW)
             stay = {"tenant": tenant, "item": item, "dispatch": dispatch, "state": state}
+            # Read only after collection finished (`release`): a read that fails here is no
+            # answer (`strict`: it raises, the Job is kept and read again on the next look);
+            # result-unreadable is recorded only on what the final kept log holds.
             got: Payload | None = (
-                self._whole(stay, job, status.message, {"detail": {"head": None}})
+                self._whole_final(stay, job, status.message, {"detail": {"head": None}})
                 if readable
-                else self._lost_review(stay, job, status)
+                else self._lost_review(stay, job, status, strict=True)
             )
-            if got is None:  # nothing named and nothing killed: excluded above
-                return False
+            if got is None:
+                # A failed review whose message names no digest and that no stay answered: its
+                # result, if it had one, is unresolved (its log maybe a source gap). Never
+                # released so: a person decides (R9).
+                head = message.get("head") if isinstance(message, Mapping) else None
+                got = _unreadable(
+                    stay,
+                    head if isinstance(head, str) else None,
+                    f"the review Job {job} ended {status.phase} with no result its stay answered"
+                    " and none its message names by digest: its result cannot be recovered"
+                    " whole. A person decides; the item never merges on part of it",
+                )
             whole = got["outcome"] == "findings" and got["detail"].get(WHOLE) == WHOLE_BY_DIGEST
             outcome = "recovered" if whole else RESULT_UNREADABLE
             detail = {"job": job, **dict(got["detail"])}
