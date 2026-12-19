@@ -598,6 +598,31 @@ class Items:
             ).fetchone()
         return None if row is None or not row[0] else str(row[0])
 
+    def refused_head(self, tenant: str, item: str) -> str | None:
+        """The head of the item's last closed review when Codex refused it (its outcome
+        `refused`, as the ledger recorded the transition out of it), or None: no review closed,
+        or the last one ended any other way (sy-review-refusal-plain-brief). The review that
+        follows a refusal of its own head is briefed plainly."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT e.doc->'facts'->>'outcome', r.detail->>'head'"
+                " FROM sortyard.item_run AS r JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.from_state = 'reviewing'"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        if row is None or row[0] != "refused" or not row[1]:
+            return None
+        return str(row[1])
+
+    def briefed(self, tenant: str, item: str, dispatch: int, brief: str) -> None:
+        """Record on the open stay of `dispatch` the brief its Job was given (`brief`: plain),
+        which the runs API serves with the stay's detail (migration 0054)."""
+        with self._connect() as conn:
+            conn.execute(
+                "SELECT sortyard.brief_on_stay(%s, %s, %s, %s)", (tenant, item, dispatch, brief)
+            )
+
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
         recorded that transition: what a review of the fix's diff checks the fix answers (rule

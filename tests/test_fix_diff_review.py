@@ -3328,3 +3328,24 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
             assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_refusal_of_the_plain_brief_still_escalates_with_the_refused_answers(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-review-refusal-plain-brief CASE 3: the review after a refusal of the same head gets
+    the plain brief; when Codex refuses that one too, the item escalates to a person, who is
+    offered the decision's refused answers, as before; nothing merges and no fix runs."""
+    from tests.test_review_refused import _run
+
+    def check(w: Any, path: list[str]) -> None:
+        assert path[-1] == "escalated", path
+        assert "merging" not in path and "fixing" not in path, path
+        first, second = [b for b in w.ran if b["mode"] == "review"]
+        assert "brief" not in first and second["brief"] == "plain"
+        answers = list(shipped().states["decision"].answers["refused"])
+        body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+        assert body["question"] == {"cause": "refused", "answers": answers}, body
+
+    asyncio.run(_run(tmp_path, 5, check))

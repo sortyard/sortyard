@@ -478,6 +478,8 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
         reviewed_commit=items.reviewed_commit,
+        refused_head=getattr(items, "refused_head", None),
+        briefed=getattr(items, "briefed", None),
         revoke=github.revoke,
         current=items.stay_open,
         holding=items.holding_open,

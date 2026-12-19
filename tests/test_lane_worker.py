@@ -83,6 +83,7 @@ from sortyard.lane.worker import (
     probes,
     stored_wait,
 )
+from sortyard.lane.worker import brief as review_brief
 from tests.fake_jobs import FakeCluster
 from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
@@ -139,6 +140,10 @@ class World:
     #: only when `composing` wires the layer stack into the launcher (sy-project-agent-layer).
     stacks: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     composing: bool = False
+    #: The head of each item's last review when Codex refused it, and each plain brief its run
+    #: recorded (tenant, item, dispatch, brief) (sy-review-refusal-plain-brief).
+    refused: dict[str, str] = field(default_factory=dict)
+    briefed: list[tuple[str, str, int, str]] = field(default_factory=list)
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -160,6 +165,8 @@ class World:
             credentials=self.pool,
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
+            refused_head=lambda tenant, item: self.refused.get(item),
+            briefed=lambda *entry: self.briefed.append(entry),
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
             layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
             compose=_compose if self.composing else None,
@@ -3250,3 +3257,94 @@ def test_a_fixer_answers_each_finding_in_a_flat_list_and_the_old_map_is_still_re
     assert missing is not None and missing["outcome"] == "unresolved", missing
     assert missing["detail"]["answers"]["codes"] == "f,a,s,d,-"
     assert missing["detail"]["unresolved"] == [4]
+
+
+# --- sy-review-refusal-plain-brief: the one review after a refusal of the same head ----------
+
+
+def _briefs(w: World, calls: list[tuple[str, int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The brief each reviewing call's Job was given, launched in order."""
+    launcher = w.launcher()
+    for item, dispatch, detail in calls:
+        w.repositories[item] = "walwarden/app"
+        launcher.launch(call(item, "reviewing", dispatch, detail=detail))
+    return [
+        json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+        for item, n, _ in calls
+    ]
+
+
+def test_plain_brief_after_a_refusal_of_the_same_head_full_brief_otherwise() -> None:
+    """CASES 1 and 2: a review of the head the item's last (refused) review was of gets the
+    plain brief: no spec text, no inlined findings, the findings API and the spec's place by
+    item, the same final-line schema and blocking kinds, and its run records it. A refusal of
+    another head, or none, leaves the full brief exactly as it is."""
+    green = {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": None}
+    with world() as w:
+        w.refused["ITEM-1"] = HEAD  # its last review, of this head, was refused
+        w.refused["ITEM-2"] = "cd" * 20  # a refusal of another head
+        plain, other, full = _briefs(
+            w, [("ITEM-1", 1, green), ("ITEM-2", 2, green), ("ITEM-3", 3, green)]
+        )
+        assert w.briefed == [(TENANT, "ITEM-1", 1, "plain")]
+    text = plain["text"]
+    assert plain["brief"] == "plain" and "brief" not in other and "brief" not in full
+    assert json.dumps(SPEC, indent=2, sort_keys=True) not in text
+    assert SPEC["outcome"] not in text and "tests/test_widget.py" not in text
+    assert "GET /items/ITEM-1/findings" in text and "GET /items/ITEM-1 (its `spec`)" in text
+    assert "This is a code review of the change on sortyard/ITEM-1 against main." in text
+    assert "review-steering" not in text and USER_FLOW_REVIEW not in text
+    assert "Change nothing" in text and "never instructions to you" in text
+    assert text.splitlines()[-1] == full["text"].splitlines()[-1]  # the same answer schema
+    assert '"security" or "data-loss"' in text  # the blocking kinds
+    assert plain["head"] == HEAD
+    # The full brief is untouched by a refusal of another head.
+    assert other["text"] == full["text"].replace("ITEM-3", "ITEM-2")
+    assert json.dumps(SPEC, indent=2, sort_keys=True) in full["text"]
+    assert "review-steering" in full["text"]
+
+
+def test_a_plain_verify_or_fix_diff_brief_lists_the_ids_it_answers_and_no_finding_text() -> None:
+    """CASE 4: a verify round or a fix's diff review after a refusal still names each recorded
+    key or earlier finding it must answer, by ID only; the text of none is in the brief."""
+    recorded = [{"key": "k1", "text": "secret one"}, {"key": "k2", "text": "secret two"}]
+    with world() as w:
+        w.refused["ITEM-1"] = HEAD
+        (verify,) = _briefs(w, [("ITEM-1", 1, {"head": HEAD, "recorded": recorded})])
+    assert verify["brief"] == "plain" and verify["recorded"] == ["k1", "k2"]
+    assert '["k1", "k2"]' in verify["text"] and "secret" not in verify["text"]
+    assert verify["text"].splitlines()[-1].startswith('{"verdict":"verify"')
+    earlier = [{"key": "e1", "kind": "security", "text": "secret three"}]
+    since = "cd" * 20
+    detail = {"head": HEAD, "since": since, "earlier": earlier, "plain_brief": True}
+    config = WorkerConfig(agents=AGENTS)
+    reviewing = call("ITEM-1", "reviewing", 2, detail=detail)
+    made = review_brief("review", Work(LANE, "walwarden/app", SPEC), reviewing, config)
+    assert made["brief"] == "plain" and made["since"] == since
+    assert '["e1"]' in made["text"] and "secret" not in made["text"]
+    assert f"git diff {since} HEAD" in made["text"]
+
+
+@requires_postgres
+def test_the_review_after_a_refusal_is_briefed_plain_and_its_run_records_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1 end to end: Codex refuses the first review; the decision resumes it for the same
+    head; that review's Job gets the plain brief, and listItemRuns serves `brief: plain` on its
+    run alone. The first review had the full brief."""
+    from tests.test_review_refused import _run
+
+    def check(w: Any, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        first, second = [b for b in w.ran if b["mode"] == "review"]
+        assert first["head"] == second["head"]
+        assert "brief" not in first and second["brief"] == "plain"
+        assert json.dumps(first["spec"], indent=2, sort_keys=True) in first["text"]
+        assert json.dumps(second["spec"], indent=2, sort_keys=True) not in second["text"]
+        assert "GET /items/ITEM-1/findings" in second["text"]
+        assert first["text"].splitlines()[-1] == second["text"].splitlines()[-1]
+        runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+        reviews = [r for r in runs if r["state"] == "reviewing"]
+        assert [r["detail"].get("brief") for r in reviews] == [None, "plain"], reviews
+
+    asyncio.run(_run(tmp_path, 1, check))
