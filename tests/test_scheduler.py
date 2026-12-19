@@ -708,7 +708,8 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
     queued, is not dispatched). CASE 2: answered within the window, it goes on to the answer's
     state through admitted with no wait there and no second grant written. The window is on a
     controlled clock, set to the window's last second when E is answered, so no real-time wait
-    decides the outcome."""
+    decides the outcome. Answered in time, no window is left on the grant: when E escalates
+    again on the same grant, its window is that stay's own, not the one it was answered in."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=GRACE_TABLE) as w:
@@ -719,11 +720,20 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 grants = _grants(w)
                 assert set(grants) == {"E", "H"}  # CASE 1: E keeps its grant
                 assert w.states()["X"] == "admitted" and _free(w) == 0
-                _clock_at(w, "E", GRACE_SECONDS, -1)  # the last second of E's window
+                end = _window_end(w, "E", GRACE_SECONDS)
+                _set_clock(w, end - timedelta(seconds=1))  # the last second of E's window
                 assert _free(w) == 0
                 assert _answer(w, "E", "recheck") == 202
                 await _until_moved(w, service, "E", 3, "E through decision and admitted")
                 assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
+                assert w.states()["X"] == "admitted" and "X" not in _grants(w)
+                # Answered in time, the grant is E's as any grant: no window is left armed on
+                # it. E, red again, escalates again on the same grant, and its window is that
+                # stay's own (its entry plus the window), not the one it was answered in.
+                await _until_moved(w, service, "E", 5, "E red again and escalated again")
+                assert _after_escalated(w, "E")[3:5] == ["decision", "escalated"]
+                assert _grants(w)["E"] == grants["E"]
+                assert _window_end(w, "E", GRACE_SECONDS) > end
                 assert w.states()["X"] == "admitted" and "X" not in _grants(w)
             finally:
                 await service.kill()
