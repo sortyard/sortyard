@@ -888,8 +888,11 @@ class Booked(Fakes):
     books: Any = None
 
     def record(self, event: Mapping[str, Any]) -> None:
-        super().record(event)
+        # Postgres first: a test that waits on `events` reads the runs only once they are
+        # committed. The worker does not wait for a step still in its thread when cancelled,
+        # so a state seen in `events` first may not be in Postgres yet when the runs are read.
         self.books.record(event)
+        super().record(event)
 
 
 @contextmanager
