@@ -388,6 +388,10 @@ class FakeGitHub:
         self.repos: dict[str, FakeRepo] = {}
         self.granted: dict[str, dict[str, str]] = {}  # by owner: the installation's grant
         self.tokens: dict[str, tuple[set[str], dict[str, str], float]] = {}
+        # Permissions a mint leaves out of the token it grants though they were asked and the
+        # installation holds them: GitHub answers 201 with fewer permissions than asked, and
+        # the token (and its reply's `permissions`) carries only what was granted.
+        self.withheld: set[str] = set()
         self.revoked: set[str] = set()  # installation tokens revoked (refused from then on)
         self.revoke_refused: int | None = None  # a status every revocation is answered with
         # Operations whose next call is refused with a status, once (`refuse_once`).
@@ -977,12 +981,13 @@ class FakeGitHub:
         else:
             value = "ghs_" + seed.hexdigest()[:36]
         expires = self._clock() + 3600
-        self.tokens[value] = (names, dict(asked), expires)
+        given = {name: level for name, level in asked.items() if name not in self.withheld}
+        self.tokens[value] = (names, given, expires)
         self.minted_by[value] = app
         return 201, {
             "token": value,
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)),
-            "permissions": dict(asked),
+            "permissions": dict(given),
             "repository_selection": "selected" if "repositories" in body else "all",
             "repositories": [self._repository(name) for name in sorted(names)],
         }
