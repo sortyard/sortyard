@@ -827,6 +827,27 @@ def _person_only(ctx: Context, outcome: tuple[str, Mapping[str, Any]] | None) ->
     return policies.person_only(question) and ctx.patched(PERSON_STOP_PATCH)
 
 
+#: The workflow version patch behind holding a person-only stop at its timer's expiry (R9,
+#: review-result-lost-on-repack): a stay entered before PERSON_STOP_PATCH (its timer armed) is
+#: held when that timer fires after this code is deployed; a history that took the default
+#: before it replays as it ran.
+EXPIRY_HOLD_PATCH = "sy-fix-diff-hold-expiry-hold"
+
+
+def _person_only_stay(detail: Mapping[str, Any]) -> bool:
+    """Whether a stay is a stop for a person-only question (R9): the question it waits on (an
+    escalation's `{"need": .., "question": ..}`) is a review result no one could read whole or a
+    review that held its head (a fix-diff hold of a security or data-loss finding)."""
+    question = detail.get("question")
+    if not isinstance(question, Mapping) or question.get("cause") != "outcome":
+        return False
+    return (
+        policies.person_only(question)
+        or question.get("outcome") in HELD
+        or _asked_detail(question).get("rule") == FIX_DIFF_RULE
+    )
+
+
 def _takes(ctx: Context, state: State, outcome: tuple[str, Mapping[str, Any]] | None) -> bool:
     """Whether `state`'s stay ends on `outcome`: one its table routes, the owner's ENDED, or a
     person-only one (`_person_only`), which ends the stay at a person's stop whatever the
@@ -1642,6 +1663,20 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                         "reason": ended[: rules.said],
                     }
                     history = [*history, failed][-rules.keep :]
+        if (
+            outcome is None
+            and not state.decision
+            and not state.terminal
+            and _person_only_stay(detail)
+            and ctx.patched(EXPIRY_HOLD_PATCH)
+        ):
+            # Checked at expiry, not only at entry (R9, review-result-lost-on-repack): a stop for
+            # a person-only question whose stay still has a timer (entered before the person's
+            # stop was opened timerless, PERSON_STOP_PATCH) takes no default when it passes: the
+            # item stays held, with no new timer, until a person answers (`_hold_for_person`).
+            # Asked of the patch only for such a stay, so a history that took the default
+            # before replays as it ran.
+            outcome = await _hold_for_person(inputs, state, dispatch)
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)

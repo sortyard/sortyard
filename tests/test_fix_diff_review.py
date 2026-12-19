@@ -2942,3 +2942,122 @@ def test_a_person_only_stop_by_an_on_repeat_wait_defaulting_to_fixing_outlasts_i
     assert states_seen[-1] == "waiting", states_seen
     assert states_seen.count("fixing") == 1, states_seen  # only the first fix
     assert len(fakes.calls_for("fixing")) == 1
+
+
+_EXPIRY = timedelta(seconds=3)  # long enough to change the code serving the item before it fires
+
+
+def _level_9_timed_wait(wait: str) -> StateTable:
+    """A level 9 table accepted by checkDefinition (no result-unreadable): its decision's
+    on-repeat answer leads to `wait`, whose timer (_EXPIRY) defaults to fixing."""
+    table = _level_9_without_unreadable()
+    decision = table.states["decision"]
+    assert decision.default is not None
+    states = dict(table.states)
+    if wait != "escalated":
+        default = replace(decision.default, on_repeat="wait")
+        next_ = {a: (wait if to == "escalated" else to) for a, to in decision.next.items()}
+        states["decision"] = replace(decision, default=default, next=next_)
+    states[wait] = replace(
+        states[wait],
+        limit=Limit("duration", "3s", duration=_EXPIRY),
+        default=Default("to", "fixing", to="fixing"),
+    )
+    return replace(table, states=states)
+
+
+@pytest.mark.parametrize("wait", ["waiting", "escalated"])
+@pytest.mark.parametrize(
+    "held", [dict(_UNREADABLE), _held(dropped=None)], ids=["unreadable", "held"]
+)
+def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_fires_after(
+    wait: str, held: dict[str, Any]
+) -> None:
+    """R9 (review-result-lost-on-repack), checked at expiry: a level 9 item whose fix's diff
+    review is person-only (an unreadable result; a held security finding) entered its on-repeat
+    wait under the base code (tests/item_pre_person_stop), its timer armed, defaulting to
+    fixing. The current code is deployed, and the timer fires: the item stays in the wait, no
+    second fixer is dispatched and no request is made on its behalf. The history replays with
+    no defect."""
+    from sortyard.engine.testing import local_engine
+    from sortyard.kernel import item as current_item
+    from sortyard.kernel.item import start_item
+    from tests import item_pre_person_stop
+    from tests.test_item_workflow import Kernel, serving
+
+    table = _level_9_timed_wait(wait)
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                held,
+            ],
+            "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, item_pre_person_stop):
+                identifier = await start_item(engine, "BASE", tenant="acme", table=table)
+                await old.idle_in(identifier, wait)
+            async with serving(engine, fakes, current_item):
+                await asyncio.sleep(_EXPIRY.total_seconds() * 2)  # the timer passes
+                return await engine.recorded(identifier)
+
+    recorded = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert recorded.defect is None, recorded
+    assert recorded.status == "running", recorded
+    states = fakes.states()
+    assert states[-1] == wait, states  # still held for a person
+    assert states.count("fixing") == 1, states  # only the first fix
+    assert len(fakes.calls_for("fixing")) == 1
+    assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
+
+
+def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran() -> None:
+    """Replay safety of the expiry hold (EXPIRY_HOLD_PATCH): an item whose person-only wait's
+    timer took the default to fixing under the base code (tests/item_pre_person_stop) replays
+    that path under the current code, with no defect, and finishes."""
+    from sortyard.engine.testing import local_engine
+    from sortyard.kernel import item as current_item
+    from sortyard.kernel.item import send_outcome, start_item
+    from tests import item_pre_person_stop
+    from tests.test_item_workflow import SILENT, Kernel, replayed_to_the_end, serving
+
+    table = _level_9_timed_wait("waiting")
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                dict(_UNREADABLE),
+                {"outcome": "approved", "detail": {"head": REPAIRED}},
+            ],
+            "merging": [
+                {"outcome": "unreviewed", "detail": {"head": HELD}},
+                {"outcome": "unreviewed", "detail": {"head": REPAIRED}},
+                SILENT,
+            ],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, item_pre_person_stop):
+                identifier = await start_item(engine, "BASE", tenant="acme", table=table)
+                while len(fakes.calls_for("merging")) < 3:
+                    await asyncio.sleep(0.05)
+                await old.idle_in(identifier, "merging")
+            async with serving(engine, fakes, current_item):
+                await send_outcome(engine, identifier, state="merging", outcome="merged")
+                return await replayed_to_the_end(engine, identifier)
+
+    ended = asyncio.run(asyncio.wait_for(scenario(), 120))
+    assert (ended.status, ended.defect) == ("completed", None)
+    states = fakes.states()
+    assert states.count("fixing") == 2, states  # the base's path: its default sent a fix
+    assert states[states.index("waiting") + 1] == "fixing", states

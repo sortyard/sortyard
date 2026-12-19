@@ -265,6 +265,10 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   any on-repeat fallback never move it, and only a person's request (or their answer to the ask
   they own) leaves it (`_hold_for_person`). All of this is behind
   the workflow patch `PERSON_STOP_PATCH`, so a history recorded before it replays as it ran.
+  The stop is checked at expiry too: a person-only stop entered before that patch (its timer
+  armed) takes no default when the timer fires after this code is deployed; the item stays held,
+  with no new timer, until a person answers. That branch is behind `EXPIRY_HOLD_PATCH`, so a
+  history whose timer already took the default replays as it ran.
   checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
   fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
   executor, and a table with a review, no decision and no person's state. Closing a grave finding takes an
