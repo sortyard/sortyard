@@ -1323,7 +1323,7 @@ def test_source_gap_a_fresh_read_kept_whole_past_a_cursor_another_collector_move
                     raced.append(original(*args[:6], first, (first[0][0], 1)))
                 return int(original(*args))
 
-            logs.keep = racing  # type: ignore[method-assign]
+            logs.keep = racing  # type: ignore[method-assign,assignment]
             assert _sweep(launcher) == [name]
             assert raced == [1]
             w.cluster.gone_at_source.add((pod, "agent"))
