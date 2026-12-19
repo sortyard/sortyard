@@ -268,7 +268,10 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   The stop is checked at expiry too: a person-only stop entered before that patch (its timer
   armed) takes no default when the timer fires after this code is deployed; the item stays held,
   with no new timer, until a person answers. That branch is behind `EXPIRY_HOLD_PATCH`, so a
-  history whose timer already took the default replays as it ran.
+  history whose timer already took the default replays as it ran. A legacy unreadable result
+  (a review stay's `unrunnable` recording only its head and reason, no findings and no
+  person-only mark, as the lane gave it before the mark) is recognised by that shape, at expiry
+  and at the decision, and held for a person the same way.
   checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
   fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
   executor, and a table with a review, no decision and no person's state. Closing a grave finding takes an

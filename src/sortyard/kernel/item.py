@@ -834,15 +834,50 @@ def _person_only(ctx: Context, outcome: tuple[str, Mapping[str, Any]] | None) ->
 EXPIRY_HOLD_PATCH = "sy-fix-diff-hold-expiry-hold"
 
 
-def _person_only_stay(detail: Mapping[str, Any]) -> bool:
+#: The fallback outcome a review stay takes on a table that names neither result-unreadable nor
+#: unanswered-after-fix (sortyard.lane.worker._unreadable).
+UNRUNNABLE = "unrunnable"
+#: All a legacy unreadable review result records: the lane before PERSON_ONLY_MARK gave a review
+#: result no one could read whole as `unrunnable` with only these, no findings and no mark.
+_LEGACY_UNREADABLE_KEYS = frozenset({"head", "reason"})
+
+
+def _legacy_unreadable(question: Mapping[str, Any], reviews: Iterable[str]) -> bool:
+    """Whether a question is a legacy unreadable review result, recognised by its shape (R9,
+    review-result-lost-on-repack): an outcome `unrunnable` of a review stay (`reviews`) whose
+    detail records only the head the review saw and the reason, and no findings. Every other
+    `unrunnable` the lane gives records a `finding` (no credential, no branch, ...)."""
+    if question.get("cause") != "outcome" or question.get("outcome") != UNRUNNABLE:
+        return False
+    detail = question.get("detail")
+    if not isinstance(detail, Mapping) or set(detail) != _LEGACY_UNREADABLE_KEYS:
+        return False
+    head = detail.get("head")
+    return (
+        question.get("state") in set(reviews)
+        and isinstance(head, str)
+        and HEAD.fullmatch(head) is not None
+        and isinstance(detail.get("reason"), str)
+    )
+
+
+def _person_only_question(question: Mapping[str, Any], reviews: Iterable[str]) -> bool:
+    """Whether a decision's question only a person answers (R9): one policies.person_only names
+    (PERSON_ONLY, or marked PERSON_ONLY_MARK), or a legacy unreadable result
+    (`_legacy_unreadable`), which carries no mark."""
+    return policies.person_only(question) or _legacy_unreadable(question, reviews)
+
+
+def _person_only_stay(detail: Mapping[str, Any], reviews: Iterable[str]) -> bool:
     """Whether a stay is a stop for a person-only question (R9): the question it waits on (an
-    escalation's `{"need": .., "question": ..}`) is a review result no one could read whole or a
-    review that held its head (a fix-diff hold of a security or data-loss finding)."""
+    escalation's `{"need": .., "question": ..}`) is a review result no one could read whole
+    (marked, or in its legacy shape: `_legacy_unreadable`) or a review that held its head (a
+    fix-diff hold of a security or data-loss finding)."""
     question = detail.get("question")
     if not isinstance(question, Mapping) or question.get("cause") != "outcome":
         return False
     return (
-        policies.person_only(question)
+        _person_only_question(question, reviews)
         or question.get("outcome") in HELD
         or _asked_detail(question).get("rule") == FIX_DIFF_RULE
     )
@@ -1350,11 +1385,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and (
                     question["outcome"] in HELD
                     or _asked_detail(question).get("rule") == FIX_DIFF_RULE
-                    or policies.person_only(question)
+                    or _person_only_question(question, rules.review)
                 )
                 and ctx.patched(PERSON_STOP_PATCH)
             )
-            escalate = escalate or (held_question and policies.person_only(question))
+            only_person = _person_only_question(question, rules.review)
+            escalate = escalate or (held_question and only_person)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -1667,7 +1703,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             outcome is None
             and not state.decision
             and not state.terminal
-            and _person_only_stay(detail)
+            and _person_only_stay(detail, rules.review)
             and ctx.patched(EXPIRY_HOLD_PATCH)
         ):
             # Checked at expiry, not only at entry (R9, review-result-lost-on-repack): a stop for

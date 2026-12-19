@@ -2966,15 +2966,27 @@ def _level_9_timed_wait(wait: str) -> StateTable:
     return replace(table, states=states)
 
 
+#: The legacy form of an unreadable review result: the lane before PERSON_ONLY_MARK gave it as
+#: unrunnable (on a table naming neither result-unreadable nor unanswered-after-fix) with only
+#: the head and the reason, no findings and no mark.
+_LEGACY_UNREADABLE = {
+    "outcome": "unrunnable",
+    "detail": {"head": HELD, "reason": "the review's whole result could not be read"},
+}
+
+
 @pytest.mark.parametrize("wait", ["waiting", "escalated"])
 @pytest.mark.parametrize(
-    "held", [dict(_UNREADABLE), _held(dropped=None)], ids=["unreadable", "held"]
+    "held",
+    [dict(_UNREADABLE), _held(dropped=None), dict(_LEGACY_UNREADABLE)],
+    ids=["unreadable", "held", "legacy-unreadable"],
 )
 def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_fires_after(
     wait: str, held: dict[str, Any]
 ) -> None:
     """R9 (review-result-lost-on-repack), checked at expiry: a level 9 item whose fix's diff
-    review is person-only (an unreadable result; a held security finding) entered its on-repeat
+    review is person-only (an unreadable result; a held security finding; the legacy form of an
+    unreadable result, unrunnable with only its head and reason) entered its on-repeat
     wait under the base code (tests/item_pre_person_stop), its timer armed, defaulting to
     fixing. The current code is deployed, and the timer fires: the item stays in the wait, no
     second fixer is dispatched and no request is made on its behalf. The history replays with
@@ -2991,6 +3003,9 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
             "reviewing": [
                 {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
                 held,
+                # The legacy unreadable result: the base answers it resume (back to the review)
+                # and reaches the on-repeat wait when the review gives it again.
+                *([dict(held)] if held["outcome"] == "unrunnable" else []),
             ],
             "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
         }
@@ -3017,7 +3032,12 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
     assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
 
 
-def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran() -> None:
+@pytest.mark.parametrize(
+    "held", [dict(_UNREADABLE), dict(_LEGACY_UNREADABLE)], ids=["unreadable", "legacy-unreadable"]
+)
+def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran(
+    held: dict[str, Any],
+) -> None:
     """Replay safety of the expiry hold (EXPIRY_HOLD_PATCH): an item whose person-only wait's
     timer took the default to fixing under the base code (tests/item_pre_person_stop) replays
     that path under the current code, with no defect, and finishes."""
@@ -3032,7 +3052,8 @@ def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran() -> None
         script={
             "reviewing": [
                 {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                dict(_UNREADABLE),
+                held,
+                *([dict(held)] if held["outcome"] == "unrunnable" else []),  # resume, then again
                 {"outcome": "approved", "detail": {"head": REPAIRED}},
             ],
             "merging": [
