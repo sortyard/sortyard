@@ -1982,3 +1982,62 @@ def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_
                 assert path[at + 1] == "checking-after-fix", path
 
     asyncio.run(scenario())
+
+
+def _approved_to_guarded_checks() -> str:
+    """As _approved_to_checks, with the no-progress guard on checking-after-fix: an approval of
+    a head checking-after-fix already checked goes to the decision (cause no-progress)."""
+    text = _approved_to_checks()
+    at = text.index("[states.checking-after-fix]\n") + len("[states.checking-after-fix]\n")
+    return text[:at] + "progress = {}\n" + text[at:]
+
+
+@requires_postgres
+def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The finding scope-cutoff-skips-no-progress-approval: on a table whose reviewing sends an
+    approval to checking-after-fix, which stops a round of no progress, the review of the
+    growing fix's diff accepts and approves a head checking-after-fix already checked: the
+    approval is recorded, its move's cause is no-progress (a decision). A person directs another
+    fix, which adds nothing: the review of its diff is told of no growth."""
+    actions = {
+        "build": "commit:feature.txt",
+        "fix": "commit-growth-once:migrations/0002_fix_attempts.sql",
+        "review": "review-growth-accept",
+    }
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=_approved_to_guarded_checks(), actions=actions) as w:
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _stopped(w), "the no-progress stop")
+                item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+                assert item["question"]["cause"] == "no-progress", item["question"]
+                path = w.path("ITEM-1")
+                # The approval of the growing fix's diff, redirected by the progress guard.
+                assert path[path.index("fixing") :][:5] == [
+                    "fixing",
+                    "checking-after-fix",
+                    "merging",
+                    "reviewing",
+                    "decision",
+                ], path
+                held = len(path)
+                sent = {"answer": "direct", "reason": "One more fix."}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, _ended_after(w, held), "the directed fix reviewed")
+            finally:
+                await service.kill()
+            after = w.path("ITEM-1")[held:]
+            assert after.count("fixing") == 1 and "reviewing" in after, after
+            diffs = [b for b in w.ran if b["mode"] == "review" and "fix-diff-review" in b["text"]]
+            assert len(diffs) == 2, [r.get("scope_growth") for r in diffs]
+            grown = diffs[0]["scope_growth"]
+            assert {i.split(":", 1)[0] for i in grown} == {"migration", "new-table", "retry"}
+            # The directed fix adds nothing: its review is told of no growth.
+            assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
+
+    asyncio.run(scenario())
