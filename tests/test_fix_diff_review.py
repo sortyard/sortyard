@@ -15,7 +15,7 @@ import json
 import pathlib
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -25,6 +25,7 @@ from sortyard.kernel.item import MERGE_GATE_ENV, rules_of, send_request
 from sortyard.kernel.states import (
     AUTO_DIRECT_LEVEL,
     Default,
+    Limit,
     State,
     StateTable,
     StateTableError,
@@ -2842,3 +2843,102 @@ def test_a_history_the_base_workflow_recorded_replays_under_the_current_code() -
     ended = asyncio.run(asyncio.wait_for(scenario(), 120))
     assert (ended.status, ended.defect) == ("completed", None)
     assert fakes.states().count("fixing") == 2, fakes.states()  # the base's path, as it ran
+
+
+_TICK = timedelta(milliseconds=200)  # a stay limit that passes within the test
+
+
+def _timed_to_fixing(state: Any) -> Any:
+    """`state` with a short timer whose default sends the item to fixing."""
+    return replace(
+        state,
+        limit=Limit("duration", "200ms", duration=_TICK),
+        default=Default("to", "fixing", to="fixing"),
+    )
+
+
+def _after_timer(table: StateTable, held: dict[str, Any], stop: str) -> Fakes:
+    """An item on `table` whose fix's diff review holds `held`: run until it enters `stop`, then
+    well past `stop`'s timer."""
+    fakes = Fakes(
+        script={
+            "reviewing": [
+                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
+                held,
+                {"outcome": "approved", "detail": {"head": REPAIRED}},
+            ],
+            "merging": [
+                {"outcome": "unreviewed", "detail": {"head": HELD}},
+                {"outcome": "unreviewed", "detail": {"head": REPAIRED}},
+                {"outcome": "merged", "detail": {"head": REPAIRED}},
+            ],
+        }
+    )
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            await k.start(table=table)
+            for _ in range(2000):
+                if stop in fakes.states():
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(_TICK.total_seconds() * 6)  # the timer passes, several times
+
+    asyncio.run(scenario())
+    return fakes
+
+
+_UNREADABLE = {
+    "outcome": "unanswered-after-fix",
+    "detail": {"head": HELD, "reason": "unreadable", policies.PERSON_ONLY_MARK: True},
+}
+
+
+def test_a_person_only_stop_on_a_pin_with_no_decision_outlasts_its_timer() -> None:
+    """R9 (review-result-lost-on-repack): a level 9 pin with no decision state, accepted before
+    this fix, whose person-owned escalated stay times out to fixing. A person-only hold takes
+    the item reviewing -> escalated; the timer passes: still escalated, no fixer dispatched.
+    Only a person leaves that stay; its timer and default are not applied."""
+    table = _level_9_without_unreadable()
+    states = {
+        name: replace(s, decision=False, owner=None) if s.decision else s
+        for name, s in table.states.items()
+    }
+    states["escalated"] = _timed_to_fixing(states["escalated"])
+    table = replace(table, states=states)
+    fakes = _after_timer(table, dict(_UNREADABLE), "escalated")
+    states_seen = fakes.states()
+    assert states_seen[-1] == "escalated", states_seen
+    assert states_seen.count("fixing") == 1, states_seen  # only the first fix
+    assert len(fakes.calls_for("fixing")) == 1
+
+
+@pytest.mark.parametrize("held", [dict(_UNREADABLE), _held(dropped=None)])
+def test_a_person_only_stop_by_an_on_repeat_wait_defaulting_to_fixing_outlasts_its_timer(
+    held: dict[str, Any],
+) -> None:
+    """R9: a table whose decision has no person route, its on-repeat answer a wait whose timer
+    defaults to fixing. A person-only hold (an unreadable result; a held security finding the
+    table does not answer) goes reviewing -> decision -> that wait; the timer passes: still
+    waiting, no fixer dispatched."""
+    table = shipped()
+    decision = table.states["decision"]
+    assert decision.default is not None
+    default = replace(decision.default, on_repeat="wait")
+    next_ = {a: ("waiting" if to == "escalated" else to) for a, to in decision.next.items()}
+    states = {
+        **table.states,
+        "decision": replace(decision, default=default, next=next_),
+        "waiting": _timed_to_fixing(table.states["waiting"]),
+    }
+    table = replace(table, states=states)
+    assert not any(
+        table.states[to].owner == "person"
+        for to in decision.next.values()
+        if to in table.states and to != "escalated"
+    )
+    fakes = _after_timer(table, held, "waiting")
+    states_seen = fakes.states()
+    assert states_seen[-1] == "waiting", states_seen
+    assert states_seen.count("fixing") == 1, states_seen  # only the first fix
+    assert len(fakes.calls_for("fixing")) == 1

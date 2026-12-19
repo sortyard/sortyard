@@ -849,6 +849,24 @@ def _person_answer(state: State, table: StateTable) -> str | None:
     return None
 
 
+async def _hold_for_person(
+    inputs: _Inputs, state: State, dispatch: int
+) -> tuple[str, dict[str, Any]]:
+    """A person-only stop's stay (R9): no owner is dispatched and no limit runs, so neither the
+    state's default nor an on-repeat wait's ever moves the item on (a fixer sent without the
+    review's findings). Only a person leaves it: a decision request, or an answer the person
+    gives the state they own (an ask, on a table with no decision). Anything else is passed
+    over."""
+    while True:
+        outcome = await inputs.next(state, dispatch, None)
+        if outcome is None:  # no deadline: only on a signal it does not take; wait on
+            continue
+        if outcome[0] == REQUESTED:
+            return outcome
+        if state.owner == PERSON_OWNER and outcome[0] in state.next:
+            return outcome
+
+
 def _person_state(table: StateTable) -> str | None:
     """The state a person's stop goes to on a table with no decision: the first the person owns
     (an ask, sortyard.kernel.asks, whose stay gives the lane slot back)."""
@@ -1040,6 +1058,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     reviewed = False  # a review stay gave its verdict (D3: where `@fix` leads)
     # A person-only outcome on a table with no decision state: the item holds for a person.
     person_stop = False
+    # A person-only hold (R9: a review result no one read whole, a held security or data-loss
+    # finding): the next stay entered is the person's stop. `held_stay` is that stay's dispatch,
+    # kept while a request interrupts and resumes it. See `_hold_for_person`.
+    person_hold = False
+    held_stay: int | None = None
     # The findings the last stay was handed (a fix's): what a person's answer to its question
     # carries on (D3, `carry` in the decision's detail), so they are never dropped.
     handed: list[Any] = []
@@ -1117,9 +1140,18 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             attempt[state.name] = attempt.get(state.name, 0) + 1
             dispatch = sequence
-            limit = None if person_stop else _limit_for(state, tier, detail, entered)
+            if not state.decision:
+                # The one place a person-only stop's stay is opened (R9): with no limit, so no
+                # timer runs and no default (the table's, an on-repeat wait's) is ever applied;
+                # only a person's request leaves it (`_hold_for_person`).
+                held_stay = dispatch if person_hold else None
+                person_hold = False
+            limit = None
+            if not person_stop and held_stay != dispatch:
+                limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
+        held = held_stay == dispatch and not state.decision
         if not resumed and not state.decision and move.get("from_state") != state.name:
             # When the stay began: a resumed one keeps its own, and so does one its default
             # retried (the retry does not restart CI, so the ceiling counts from the first).
@@ -1311,13 +1343,17 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 reverse = "Close the need, or send the item a decision with a different answer."
             routed_to = table.states.get(state.next.get(answer, ""))
             if held_question and (routed_to is None or routed_to.owner != PERSON_OWNER):
-                person_answer = _person_answer(state, table)
-                if person_answer is not None:
-                    source, answer = "escalation", person_answer
-                    reverse = "Close the need, or send the item a decision with a different answer."
-                    # What a person must answer, as an escalation records it.
-                    chosen = {"answer": answer, "reverse": reverse, "detail": {"need": NEED}}
-                    chosen["detail"]["question"] = question
+                # The person route; with none, the on-repeat wait, held for a person below.
+                person_answer = _person_answer(state, table) or default.on_repeat or answer
+                source, answer = "escalation", person_answer
+                reverse = "Close the need, or send the item a decision with a different answer."
+                # What a person must answer, as an escalation records it.
+                chosen = {"answer": answer, "reverse": reverse, "detail": {"need": NEED}}
+                chosen["detail"]["question"] = question
+            # A held review a person must answer (held_question: not the table's own direct, not
+            # a request) is a person-only stop wherever it leads (the person route, else the
+            # on-repeat wait): its stay has no timer and no default (`_hold_for_person`).
+            person_hold = held_question
             # The table's own direct stands only as the final answer: one escalated (or turned
             # into a repeat) goes to a person as today, and is not counted as the item's one.
             auto = bool(auto_held) and source == "table" and answer == DIRECT
@@ -1472,7 +1508,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "deadline": None if deadline is None else deadline.isoformat(),
         }
         probing = False
-        if resumed and state.running is None:
+        if held:
+            outcome = await _hold_for_person(inputs, state, dispatch)
+        elif resumed and state.running is None:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
         elif resumed:
@@ -1716,6 +1754,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     continue
                 if not deciders:
                     move = {**move, "cause": PERSON_STOP}
+                    person_hold = True  # the person's ask: no timer, no default
                 after = asked_of
             elif state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

@@ -258,7 +258,12 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   an ask, whose stay gives the lane slot back). A fix-diff hold on a table without
   `unanswered-after-fix` is `unrunnable`, marked `person_only` too. A held review the table's
   `auto-direct` does not answer goes by the decision's person route (an answer leading to a
-  state the person owns), never an on-repeat answer that leads elsewhere. All of this is behind
+  state the person owns), never an on-repeat answer that leads elsewhere; a decision with no
+  person route sends it to its on-repeat answer. Wherever a person-only stop lands (the person
+  route, that on-repeat wait, or the ask on a table with no decision), its stay is opened in one
+  place with no limit and no default: no owner is dispatched, the state's timer and default and
+  any on-repeat fallback never move it, and only a person's request (or their answer to the ask
+  they own) leaves it (`_hold_for_person`). All of this is behind
   the workflow patch `PERSON_STOP_PATCH`, so a history recorded before it replays as it ran.
   checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
   fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
