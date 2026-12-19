@@ -2155,7 +2155,7 @@ def test_case_2_a_non_blocking_finding_is_carried_forward_and_stays_listed(
 # distinct one under a carried key gets a key of its own, so one keyed answer (a person's direct
 # to a fixer) never marks two findings fixed (R9).
 def test_a_same_commit_identical_re_report_is_one_finding() -> None:
-    again = {k: v for k, v in ANCHORED.items() if k != "repository"}
+    again = dict(ANCHORED)  # every identity field alike (one without an anchor is kept apart)
     reply = _same_head_reply(
         [ANCHORED], {"outcome": "findings", "finding": again["key"], "findings": [again]}
     )
@@ -2423,3 +2423,82 @@ def test_a_security_finding_held_from_a_packed_result_and_re_raised_redacted_sta
     assert still.index(found) in reply["detail"]["fix_diff"]["unanswered"], reply["detail"]
     kinds = [f["kind"] for f in reply["detail"]["findings"] if f["text"].startswith("still")]
     assert kinds == ["security"], reply["detail"]
+
+
+def test_a_new_key_is_found_past_more_than_a_thousand_occupied_ones() -> None:
+    """With every one of the first 1,001 opaque keys of the run carried, a distinct report under
+    a carried key still gets a key of its own, one that both verdict paths keep as it is: never
+    its original key, and the carried finding keeps its own; a security finding stays held (R9)."""
+    from sortyard.lane.worker import _distinct_keys, _worker_key, fix_diff_bounded
+    from sortyard.redaction import masked
+
+    carried = [{"key": f"nf-r6-i{n}", "kind": "other", "text": f"t{n}"} for n in range(1001)]
+    carried.append({"key": "token-in-log", "kind": "other", "text": "the name says nothing"})
+    leak = {"key": "token-in-log", "kind": "security", "text": "the token is logged"}
+    out, distinct = _distinct_keys({"findings": [leak]}, carried, 6, True, masked)
+    assert distinct, out
+    (new,) = out["findings"]
+    assert new["key"] == "nf-r6-i1001", new
+    assert _worker_key(new["key"]) == new["key"] and masked(new["key"]) == new["key"]
+    reply = {"outcome": "findings", "detail": {"findings": [leak]}}
+    held = fix_diff_bounded(
+        reply, carried, ["unanswered-after-fix"], same_head=True, run=6, mask=masked
+    )
+    assert held is not None and held["outcome"] == "unanswered-after-fix", held
+    keys = [f["key"] for f in held["detail"]["findings"]]
+    assert len(keys) == len(set(keys)) == len(carried) + 1, keys
+    assert {"key": "nf-r6-i1001", **{k: v for k, v in leak.items() if k != "key"}} in held[
+        "detail"
+    ]["findings"]
+
+
+def test_a_new_key_without_a_run_key_is_still_its_own() -> None:
+    """When the run gives no opaque key (an invalid run), the report still gets one of its own,
+    from a short hash of its identity, that both verdict paths keep as it is (R9)."""
+    from sortyard.lane.worker import _distinct_keys, _worker_key
+    from sortyard.redaction import masked
+
+    carried = [{"key": "token-in-log", "kind": "other", "text": "the name says nothing"}]
+    leak = {"key": "token-in-log", "kind": "security", "text": "the token is logged"}
+    out, distinct = _distinct_keys({"findings": [leak, {**leak, "text": "x"}]}, carried, -1, True)
+    keys = [f["key"] for f in out["findings"]]
+    assert distinct and len(set(keys)) == 2 and "token-in-log" not in keys, keys
+    assert all(_worker_key(k) == k and masked(k) == k and len(k) <= 24 for k in keys), keys
+
+
+@pytest.mark.parametrize(
+    "differs",
+    [
+        {"rule": "R7"},  # the same report under another doctrine rule
+        {"file": None},  # the same report without the carried finding's anchor
+        {"repository": "walwarden/app"},  # one with an anchor the carried finding lacks
+    ],
+)
+def test_two_reports_that_differ_only_by_rule_or_anchor_are_both_kept(
+    differs: dict[str, Any],
+) -> None:
+    """A report is dropped as one already held only when every identity field matches exactly,
+    the rule and anchors included: a missing anchor is no wildcard. A report that differs from
+    the carried security finding only by its rule or an anchor is kept, with a key of its own,
+    and both are held (R9)."""
+    from sortyard.lane.worker import fix_diff_bounded
+
+    carried = {
+        "key": "token-in-log",
+        "kind": "security",
+        "text": "the token is logged",
+        "rule": "R9",
+        "file": "a.py",
+    }
+    report = {k: v for k, v in {**carried, **differs}.items() if v is not None}
+    reply = {"outcome": "findings", "detail": {"findings": [report]}}
+    out = fix_diff_bounded(reply, [carried], ["unanswered-after-fix"], same_head=True, run=6)
+    assert out is not None and out["outcome"] == "unanswered-after-fix", out
+    every = out["detail"]["findings"]
+    assert carried in every, every
+    assert {**report, "key": "nf-r6-i0"} in every, every
+    assert len(every) == 2, every
+    # The same report exactly, every field alike, is one finding.
+    same = {"outcome": "findings", "detail": {"findings": [dict(carried)]}}
+    out = fix_diff_bounded(same, [carried], ["unanswered-after-fix"], same_head=True, run=6)
+    assert out is not None and out["detail"]["findings"] == [carried], out

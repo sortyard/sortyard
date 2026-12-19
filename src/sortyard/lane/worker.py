@@ -1948,8 +1948,10 @@ def fix_diff_bounded(
     }
 
 
-#: The fields by which a reported finding is the same report as one already held.
-_REPORTED = ("kind", "text", "repository", "file")
+#: The fields by which a reported finding is the same report as one already held: every one
+#: must match exactly, the doctrine rule and the anchors included (an absent field matches only
+#: an absent one, never any value).
+_REPORTED = ("kind", "text", "rule", "repository", "file")
 
 #: The shape of a key `_new_key` gives (sy-rebuild-review-keeps-open-findings, R9).
 _NEW_KEY = re.compile(r"nf-r[0-9]+-i[0-9]+")
@@ -1967,11 +1969,12 @@ def _distinct_keys(
 ) -> tuple[Payload, bool]:
     """`detail` with its reported findings (`findings`, then `noticed`) under distinct keys,
     none of them a key of the `carried` findings unless it is the carried finding itself, and
-    whether that held (False: a finding could not be given a key of its own, so nothing of the
-    reply may answer or approve). A report identical to one already held under its key (same
-    kind and text, and the anchor it gives) is dropped. A distinct one under a key already held
-    gets an opaque key of its own built only from the review `run` and its place in the reply,
-    `nf-r<run>-i<index>` (`_new_key`), never from the key it was reported under
+    whether that held (it always does: the search for a free key has no cap). A report is
+    dropped as one already held under its key only when every identity field (`_REPORTED`:
+    kind, text, rule and anchors) matches exactly; an absent field matches only an absent one,
+    so when unsure both are kept. A distinct one under a key already held gets an opaque key of
+    its own built only from the review `run` and its place in the reply, `nf-r<run>-i<index>`
+    (`_new_key`; `_hashed_key` when no such key can be), never from the key it was reported under
     (sy-rebuild-review-keeps-open-findings). When the reply's findings are recorded beside
     `carried` ones (`carry`: the same commit), so does one whose key the worker's normalization
     would change and one under a key of this run's new keys. Keys are compared on their redacted
@@ -1983,20 +1986,25 @@ def _distinct_keys(
         held.setdefault(_canon(f.get("key"), mask), []).append(f)
 
     def same(f: Mapping[str, Any], g: Mapping[str, Any]) -> bool:
-        return all(f.get(k) is None or f.get(k) == g.get(k) for k in _REPORTED) and all(
-            f.get(k) is not None for k in ("kind", "text")
-        )
+        """Whether `f` is `g` reported again: every identity field (`_REPORTED`) matches
+        exactly, the rule and anchors included; an absent field is no wildcard. When unsure,
+        both are kept."""
+        if not isinstance(f.get("text"), str) or not f["text"]:
+            return False
+        return all((k in f) == (k in g) and f.get(k) == g.get(k) for k in _REPORTED)
 
-    def free(at: int) -> str | None:
-        """The first opaque key from place `at` on that no finding holds (on its redacted
-        form): the incoming finding is renamed, never the carried one."""
-        for place in range(at, at + 1000):
-            new = _new_key(run, place)
-            if new is None:
-                return None
-            if _canon(new, mask) not in held:
+    def free(at: int, f: Mapping[str, Any]) -> str:
+        """An opaque key no finding holds (on its redacted form) and that both verdict paths
+        keep as it is: the first `nf-r<run>-i<place>` from place `at` on, else (no such key
+        for this `run`) one from a short hash of the finding's identity. There is no cap on
+        the search: `held` is finite, so a free place is always reached. The incoming finding
+        is renamed, never the carried one."""
+        place = at
+        while True:
+            new = _new_key(run, place) or _hashed_key(f, place)
+            if _canon(new, mask) == new and new not in held:
                 return new
-        return None
+            place += 1
 
     out: dict[str, Any] = dict(detail)
     distinct = True
@@ -2019,11 +2027,7 @@ def _distinct_keys(
             # this run's own new keys: on the same commit it gets an opaque key of its own.
             unstable = said != _worker_key(said) or said.startswith(f"nf-r{run}-")
             if key in held or (carry and unstable):
-                new = free(at)
-                if new is None:
-                    distinct = False  # no key of its own: the reply answers nothing (R9)
-                else:
-                    f = {**f, "key": new}
+                f = {**f, "key": free(at, f)}
             held.setdefault(_canon(f.get("key"), mask), []).append(f)
             kept.append(f)
         out[part] = kept
@@ -2052,6 +2056,15 @@ def _canon(key: Any, mask: Callable[[Any], Any] | None = None) -> str:
     slug = _worker_key(said)
     canon = said if "*" in said or not slug else slug
     return str(mask(canon)) if mask is not None else canon
+
+
+def _hashed_key(finding: Mapping[str, Any], index: int) -> str:
+    """The key of a distinct finding when `_new_key` cannot give one: `nf-h<hash>-i<index>`,
+    a short hash of its identity (`_REPORTED`) and its place, of fixed safe parts only (lower-case
+    hex digits and hyphens): unchanged by the worker's normalization and by full-verdict
+    redaction, like `_new_key`'s."""
+    said = json.dumps([finding.get(k) for k in _REPORTED], sort_keys=True, default=str)
+    return f"nf-h{hashlib.sha256(said.encode()).hexdigest()[:10]}-i{index}"
 
 
 def _new_key(run: int, index: int) -> str | None:
