@@ -1544,9 +1544,11 @@ def record_worker_acts(
     if run is None:
         # A stay with no run binding (spec, design, design-review; a model stage not bound):
         # its push, report and unstarted delete are not audited here, as before; a resumed
-        # release is, as every Job kind shares the one release path (`Launcher.release`): by
-        # the worker's service account on behalf of the workspace's system principal.
-        acts = {"released": acts.get("released")}
+        # release is (as never started, when its pods were let go as such), as every Job kind
+        # shares the one release path (`Launcher.release`): by the worker's service account on
+        # behalf of the workspace's system principal.
+        resumed = acts.get("released")
+        acts = {"released": resumed, "unstarted": acts.get("unstarted") if resumed else None}
         if not any(acts.values()):
             return []
     _audit_lock(conn, run.id if run else f"{workspace_id}:{item_id}", job)

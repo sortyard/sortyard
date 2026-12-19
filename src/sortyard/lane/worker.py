@@ -3430,16 +3430,22 @@ class Launcher:
         return bool(status.final) and not lost, status, dispatch
 
     def _deleted_unstarted(
-        self, tenant: str, item: str, name: str, held: Mapping[str, Any] | None
+        self,
+        tenant: str,
+        item: str,
+        name: str,
+        held: Mapping[str, Any] | None,
+        resumed: bool = False,
     ) -> None:
         """The one exception, recorded once its Job (`held`, as read before) was deleted
-        (`release`): its pod never started, so it was deleted with no result."""
+        (`release`): its pod never started, so it was deleted with no result. `resumed`: its
+        release was resumed (`JobStatus.released`), recorded so for every Job kind."""
         labels = (held or {}).get("metadata", {}).get("labels") or {}
         stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
         if self._acted is None or stage not in set(MODES.values()) or not number.isdigit():
             return
         attempt = attempt_of(name, job_name(tenant, item, int(number)))
-        unstarted = {"report": None, "pushed": None, "unstarted": True}
+        unstarted = {"report": None, "pushed": None, "unstarted": True, "released": resumed}
         self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
 
     def _deleted_released(
@@ -3579,7 +3585,7 @@ class Launcher:
         if deleted is False:  # gone already, or another sweep deleted it: it records it
             return True
         if status.unstarted:  # the one exception: recorded once it was deleted, and only then
-            self._deleted_unstarted(tenant, item, job, held)
+            self._deleted_unstarted(tenant, item, job, held, resumed)
         elif resumed:
             self._deleted_released(tenant, item, job, held)
         return True
