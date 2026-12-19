@@ -215,6 +215,7 @@ def _as_older_image(path: pathlib.Path | None = None) -> Any:
         sealed = json.loads(sentinel.read_text())
         assert "need" in sealed  # what this image seals, taken out
         sealed.pop("need")
+        sealed.pop("brief", None)  # an image before the brief's digest was sealed: none
         key = (root / "verify" / "agent-key").read_text()
         stats = sealed.get("stats")
         parts = [sealed["status"], sealed["answer"], *([stats] if stats else [])]
