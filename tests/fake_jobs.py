@@ -154,6 +154,9 @@ class FakeCluster:
     # (pod, container) whose log the container runtime no longer has (the container removed,
     # its log files gone): the kubelet answers 200 with its error as the body, no log line.
     gone_at_source: set[tuple[str, str]] = field(default_factory=set)
+    # (pod, container) whose log file itself is gone (its symlink resolves to no file): the
+    # kubelet's answer names that container's own log path.
+    files_gone: set[tuple[str, str]] = field(default_factory=set)
     # Container names that end OOMKilled (their terminated reason) when they end non-zero.
     oom_killed: set[str] = field(default_factory=set)
     # (pod, container) -> how many more reads of its log are refused (400) before it reads:
@@ -565,6 +568,16 @@ class FakeCluster:
             return self._status(400, "BadRequest", f"container {container!r} is waiting to start")
         if (pod_name, container) in self.gone_at_source:  # as the kubelet answers it
             said = f"unable to retrieve container logs for containerd://{pod['metadata']['uid']}"
+            return self._status(400, "BadRequest", said) if self.gone_as_status else (200, said)
+        if (pod_name, container) in self.files_gone:
+            where = (
+                f"/var/log/pods/{pod['metadata'].get('namespace', 'default')}_{pod_name}_"
+                f"{pod['metadata']['uid']}/{container}/0.log"
+            )
+            said = (
+                f'failed to try resolving symlinks in path "{where}": lstat {where}:'
+                " no such file or directory"
+            )
             return self._status(400, "BadRequest", said) if self.gone_as_status else (200, said)
         if self.refused_reads.get((pod_name, container), 0) > 0:  # for a while
             self.refused_reads[(pod_name, container)] -= 1

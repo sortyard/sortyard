@@ -249,7 +249,19 @@ class LogCollector:
             ended = status is None or (status.phase != RUNNING and status.final)
             running = running or not ended
             unread: set[str] = set()
-            read = self._read(tenant, item, dispatch, name, status, final=ended, unread=unread)
+            # An ended Job's read is unbounded, to end-of-file: only such a read takes a last
+            # line its container never ended (`_read_pod`), so a cap that cut a line never
+            # advances the cursor past it, and nothing after it is left unread when it drains.
+            read = self._read(
+                tenant,
+                item,
+                dispatch,
+                name,
+                status,
+                final=ended,
+                unread=unread,
+                limit=0 if ended else None,
+            )
             if read is None:
                 lost = lost or ended  # its pod is gone: its last lines cannot be read
                 continue
@@ -314,7 +326,7 @@ class LogCollector:
             # whose read was refused (the kubelet could not give it) is not collected, unless
             # its bytes are provably gone at the source (R4's source gap: `_source_gap`).
             for container in sorted((set(pod.messages) | set(pod.exits)) - answered):
-                found = self._source_gap(pod, container)
+                found = self._source_gap(tenant, item, dispatch, job, pod, container)
                 if found is None:
                     return False
                 gaps.append((pod.uid or pod.name, container, *found))
@@ -336,16 +348,28 @@ class LogCollector:
             return False
         return any(gap.get("dispatch") == dispatch for gap in gaps(tenant, item))
 
-    def _source_gap(self, pod: PodResult, container: str) -> tuple[str, str] | None:
+    def _source_gap(
+        self, tenant: str, item: str, dispatch: int, job: str, pod: PodResult, container: str
+    ) -> tuple[str, str] | None:
         """Why the ended container's log, which no read answered, can never be collected (R4):
         a fresh read now answers that it no longer exists at the source (`Jobs.log_gone`), and
-        that answer is proof (`proven_gap`: its log file missing, or unretrievable with a kill
-        Kubernetes' terminated state shows). The reason and the evidence read; None when the
-        fresh read gives bytes (still readable: never a gap, the Job is kept and they are read
-        on the next look), is refused for any other reason, or proves nothing."""
+        that answer is proof for this container (`proven_gap`: its own log file missing, or
+        unretrievable with a kill its own terminated state shows). The reason and the evidence
+        read; None when the fresh read gives bytes (still readable: never a gap; what it read is
+        kept now, while it is there, and the Job is kept to be read again on the next look), is
+        refused for any other reason, or proves nothing."""
         gone = getattr(self._jobs, "log_gone", None)
         said = gone(pod.name, container) if gone is not None else None
-        if not said or not said[0]:
+        if said is None:
+            return None
+        if not said[0]:
+            # Readable: its bytes go into collection now (the read was unbounded, to its end),
+            # so a log that disappears before the next look loses none of what was read here.
+            key = f"{job}/{pod.name}"
+            was = self._logs.cursors(tenant, item, dispatch, key).get(container)
+            lines, cursor = take(said[1], was, final=True, mask=self._mask)
+            if cursor is not None:
+                self._logs.keep(tenant, item, dispatch, key, container, was, lines, cursor)
             return None
         reasons = getattr(pod, "reasons", {})
         reason = proven_gap(said[1], container, reasons, pod.exits)
@@ -384,6 +408,7 @@ class LogCollector:
         *,
         final: bool,
         unread: set[str] | None = None,
+        limit: int | None = None,
     ) -> int | None:
         """Keep what every pod of the Job printed since their cursors; None: no pod, or one
         whose log could not be read (gone). `unread` is given each container (`pod/name`) that
@@ -395,7 +420,7 @@ class LogCollector:
         for pod in pods:
             answered: set[str] = set()
             read = self._read_pod(
-                tenant, item, dispatch, job, pod.name, final=final, answered=answered
+                tenant, item, dispatch, job, pod.name, final=final, answered=answered, limit=limit
             )
             if read is None:
                 return None
@@ -434,6 +459,9 @@ class LogCollector:
         kept = 0
         if answered is not None:
             answered |= set(read)
+        # Only a read to end-of-file (unbounded) of an ended container is final: one cut at a
+        # byte cap may end inside a line, which is held back, never kept as if whole (R4).
+        final = final and limit == 0
         for step, text in read.items():
             was = cursors.get(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)

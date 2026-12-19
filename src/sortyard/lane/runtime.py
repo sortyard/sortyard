@@ -503,6 +503,7 @@ def build(
         pinned_table=pinned_table,
         layer_stack=layer_stack,
         compose=compose,
+        answered=getattr(items, "stay_answered", None),
         # Masked as every kept line is; without the mask no log is kept, nor this line.
         note=None
         if mask is None

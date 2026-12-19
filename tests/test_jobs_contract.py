@@ -693,6 +693,7 @@ def test_case_3_sweeps_racing_the_first_release_record_it_once() -> None:
 # with the kernel's log collector wired as the runtime wires it (`log_drained`: a final read).
 
 GONE = "unable to retrieve container logs for containerd://"
+FILE_GONE = "failed to try resolving symlinks in path "
 
 
 def _gaps(connect: Any) -> list[tuple[str, str, str]]:
@@ -755,11 +756,12 @@ def test_source_gap_case_1_an_oomkilled_job_whose_logs_are_unretrievable_is_rele
 ) -> None:
     """CASE 1 (the 2026-12-19 case): the agent container was OOMKilled, push died with it, the
     Job failed at its deadline, and the kubelet answers 'unable to retrieve container logs' for
-    every container (as its answer's body, or as a 400 status). The item's end releases the
-    Job, and a source-gap record is written for each container, with the evidence read: the
-    agent's `killed` (its own terminated state), the rest `source-gone` (unretrievable in a pod
-    Kubernetes shows a kill in). It survives (read back from the database by a fresh read,
-    CASE 4), getItemLog lists it with the item's log, and the log ends incomplete, never whole."""
+    the agent and, for every other container, that its own log file is missing (as its answer's
+    body, or as a 400 status). The item's end releases the Job, and a source-gap record is
+    written for each container, with the evidence read: the agent's `killed` (its own terminated
+    state), the rest `source-gone` (each one's own log file named missing). It survives (read
+    back from the database by a fresh read, CASE 4), getItemLog lists it with the item's log,
+    and the log ends incomplete, never whole."""
     from tests import kernel_db
     from tests.test_two_party_audit_runs import _with_collector
 
@@ -771,7 +773,8 @@ def test_source_gap_case_1_an_oomkilled_job_whose_logs_are_unretrievable_is_rele
             pod = _ended_killed(w, name)
             spec = w.cluster.get("pod", pod)["spec"]
             every = [c["name"] for c in [*spec.get("initContainers", ()), *spec["containers"]]]
-            w.cluster.gone_at_source |= {(pod, c) for c in every}
+            w.cluster.gone_at_source.add((pod, "agent"))
+            w.cluster.files_gone |= {(pod, c) for c in every if c != "agent"}
             w.cluster.gone_as_status = answer == "status"
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == []
@@ -782,7 +785,12 @@ def test_source_gap_case_1_an_oomkilled_job_whose_logs_are_unretrievable_is_rele
                 said = conn.execute(
                     "SELECT DISTINCT evidence FROM sortyard.job_source_gap"
                 ).fetchall()
-            assert {str(row[0])[: len(GONE)] for row in said} == {GONE}
+            assert {
+                next(k for k in (GONE, FILE_GONE) if str(r[0]).startswith(k)) for r in said
+            } == {
+                GONE,
+                FILE_GONE,
+            }
             assert _sweep(launcher) == []  # a sweep after it records nothing more
             assert len(_gaps(connect)) == len(every)
             from tests.test_lane_worker import TENANT
@@ -828,6 +836,24 @@ def test_source_gap_unproven_answers_keep_the_job() -> None:
             w.cluster.unreadable.add((pod, "agent"))
             assert _sweep(launcher) == [name]
             assert w.cluster.names("job") == [name] and _gaps(connect) == []
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            # The agent OOMKilled and its log gone; push (exit 137, reason Error: no kill shown
+            # of it) answered 'unable to retrieve', which a transient lookup failure answers
+            # too: no proof for push itself, so no gap for it, and the Job is kept. Another
+            # container's log file named missing is no proof for push either.
+            _with_item(connect)
+            _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay)
+            pod = _ended_killed(w, name)
+            w.cluster.write(name, "push", "pushed\n")
+            w.cluster.gone_at_source |= {(pod, "agent"), (pod, "push")}
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name] and _gaps(connect) == []
+            w.cluster.gone_at_source.discard((pod, "push"))
+            assert _sweep(launcher) == []
+            assert ("push", "pushed") in _kept_lines(connect, 1)
+            assert [g[1:] for g in _gaps(connect)] == [("agent", "killed")]
 
 
 @requires_postgres
@@ -848,7 +874,8 @@ def test_source_gap_case_2_readable_logs_never_make_a_gap() -> None:
             w.cluster.refused_reads[(pod, "agent")] = 1  # the final read refused; then read
             assert _sweep(launcher) == [name]
             assert w.cluster.names("job") == [name] and _gaps(connect) == []
-            assert ("agent", "working") not in _kept_lines(connect, 1)
+            # What the fresh read gave is kept at once, while it is there (R4).
+            assert ("agent", "working") in _kept_lines(connect, 1)
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == [] and _gaps(connect) == []
             assert ("agent", "working") in _kept_lines(connect, 1)
@@ -889,6 +916,124 @@ def test_source_gap_the_final_read_reaches_the_end_of_a_log_past_the_read_cap(
             assert _sweep(launcher) == []
             kept = [text for container, text in _kept_lines(connect, 1) if container == "agent"]
             assert "line 39 of a long log" in kept and "working" in kept, kept
+
+
+@requires_postgres
+def test_source_gap_a_capped_read_never_keeps_a_cut_line_as_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4: the background collector's read of an ended Job is read to end-of-file: a last line
+    its container never ended, longer than a capped read's bytes, is kept whole, never a
+    fragment a cap cut (whose cursor would let the release's read skip the line)."""
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane import joblog
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+    from tests.test_two_party_audit_runs import _kept_lines, _with_collector
+
+    monkeypatch.setattr(joblog, "READ_CAP", 64)
+    whole = "a last line never ended " + "x" * 200
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            collector = _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay)
+            w.cluster.write(name, "agent", whole)
+            _ended_killed(w, name)
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)
+            assert collector.collect(TENANT, "ITEM-1", 1, stay_open=True) > 0
+            assert _sweep(launcher) == []
+            kept = [text for container, text in _kept_lines(connect, 1) if container == "agent"]
+            assert any(whole in text for text in kept), kept
+            assert not any(text and text in whole and text != whole for text in kept), kept
+
+
+@requires_postgres
+def test_source_gap_a_gap_found_after_the_log_was_sealed_marks_it_incomplete() -> None:
+    """CASE 4 / R4: a dispatch's log the collector sealed whole, whose Job's logs are then
+    found gone at the source, keeps its source-gap record and is listed incomplete, never
+    whole."""
+    from sortyard.kernel.store import JobLogs
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+    from tests.test_two_party_audit_runs import _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            collector = _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay)
+            pod = _ended_killed(w, name)
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=False)
+            assert _item_log(connect, TENANT, 1)["complete"] is True
+            spec = w.cluster.get("pod", pod)["spec"]
+            every = [c["name"] for c in [*spec.get("initContainers", ()), *spec["containers"]]]
+            w.cluster.gone_at_source.add((pod, "agent"))
+            w.cluster.files_gone |= {(pod, c) for c in every if c != "agent"}
+            assert _sweep(launcher) == []
+            reply = _item_log(connect, TENANT, 1)
+            assert (reply["complete"], reply["incomplete"]) == (False, True), reply
+            assert len(reply["source_gaps"]) == len(every)
+
+
+@requires_postgres
+def test_source_gap_bytes_a_fresh_read_gave_survive_the_log_going_after_it() -> None:
+    """R4: the final read is refused, the fresh read answers the agent's bytes, and the log is
+    gone before the next look: what the fresh read gave was kept at once, so the Job released
+    with its gap loses none of it."""
+    from tests import kernel_db
+    from tests.test_two_party_audit_runs import _kept_lines, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay)
+            pod = _ended_killed(w, name)
+            w.cluster.refused_reads[(pod, "agent")] = 1
+            assert _sweep(launcher) == [name]
+            w.cluster.gone_at_source.add((pod, "agent"))
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert ("agent", "working") in _kept_lines(connect, 1)
+            assert [g[1:] for g in _gaps(connect)] == [("agent", "killed")]
+
+
+@pytest.mark.parametrize("gone", [False, True])
+@requires_postgres
+def test_source_gap_a_killed_review_is_released_only_once_its_result_is_answered(
+    gone: bool,
+) -> None:
+    """R9 before R4's release: a review Job whose result container was OOMKilled, its stay
+    left with no outcome recorded (it ran past its limit, say), is kept by every sweep, its
+    logs readable or gone; once its stay is left by its observed outcome on the item's record
+    (`Items.stay_answered`: the result, or result-unreadable), the sweep releases it."""
+    from sortyard.kernel.store import Items
+    from tests import kernel_db
+    from tests.test_two_party_audit_runs import _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_item(connect)
+            _with_collector(connect, launcher)
+            name = _launched(w, launcher, stay, stage="review")
+            pod = _ended_killed(w, name, oom="push")
+            if gone:
+                spec = w.cluster.get("pod", pod)["spec"]
+                every = [c["name"] for c in [*spec.get("initContainers", ()), *spec["containers"]]]
+                w.cluster.gone_at_source.add((pod, "push"))
+                w.cluster.files_gone |= {(pod, c) for c in every if c != "push"}
+            launcher._answered = None  # no record read: kept
+            assert _sweep(launcher) == [name]
+            launcher._answered = Items(connect).stay_answered  # no run left by its outcome
+            assert _sweep(launcher) == [name]
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name] and _gaps(connect) == []
+            launcher._answered = lambda tenant, item, dispatch: dispatch == 1
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert bool(_gaps(connect)) is gone
 
 
 @requires_postgres
@@ -954,7 +1099,11 @@ def test_source_gap_case_1_flow_the_merged_item_records_its_end(tmp_path: pathli
                         pod = w.cluster._pod_of(name)
                         spec = pod["spec"]
                         for made in [*spec.get("initContainers", ()), *spec["containers"]]:
-                            w.cluster.gone_at_source.add((pod["metadata"]["name"], made["name"]))
+                            at = (pod["metadata"]["name"], made["name"])
+                            if made["name"] == "agent":  # unretrievable, its own kill shown
+                                w.cluster.gone_at_source.add(at)
+                            else:  # each one's own log file named missing
+                                w.cluster.files_gone.add(at)
                         for made in pod["status"].get("containerStatuses") or ():
                             ended = made["state"].get("terminated")
                             if made["name"] == "agent" and ended is not None:
@@ -1014,11 +1163,38 @@ def test_source_gap_case_3_a_killed_review_with_no_digest_goes_to_a_person(
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": "review"}
         async with world(tmp_path, adopted=None, actions=actions) as w:
             killed: list[str] = []
+            # What the item's record held when the killed review's Job was deleted, if it was.
+            at_release: list[list[Any]] = []
+
+            def released() -> None:
+                at_release.append(
+                    [
+                        (e["transition"].get("from"), e["facts"].get("outcome"))
+                        for e in w.timeline("ITEM-1")
+                    ]
+                )
 
             def kill(brief: Any, text: str, status: int, agent: Any) -> Any:
                 if brief["mode"] == "review" and not killed:
                     killed.append(brief["item"])
                     w.cluster.oom_killed = {"push"}  # its result container, exit 137
+                    # Its logs truly unreadable: push's unretrievable (its own kill shown), each
+                    # other container's own log file gone. No result can be read from them.
+                    for name in w.cluster.names("job"):
+                        made = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+                        if made["mode"] != "review":
+                            continue
+                        pod = w.cluster._pod_of(name)
+                        spec = pod["spec"]
+                        for c in [*spec.get("initContainers", ()), *spec["containers"]]:
+                            at = (pod["metadata"]["name"], c["name"])
+                            (
+                                w.cluster.gone_at_source
+                                if c["name"] == "push"
+                                else w.cluster.files_gone
+                            ).add(at)
+                        w.cluster.before[("DELETE", f"/jobs/{name}")] = released
+                        killed.append(name)
                     return "", 137, {}
                 w.cluster.oom_killed = set()
                 return text, status, agent
@@ -1050,5 +1226,9 @@ def test_source_gap_case_3_a_killed_review_with_no_digest_goes_to_a_person(
             # keep; the outcome's name is what it records.)
             assert left["facts"]["outcome"] in policies.PERSON_ONLY, left
             assert left["transition"]["to"] == "decision", left
+            assert len(killed) == 2, killed  # the review's Job, its logs made unreadable
+            # Released, if at all, only once the person's outcome was on the item's record (R9).
+            for record in at_release:
+                assert ("reviewing", left["facts"]["outcome"]) in record, record
 
     asyncio.run(run())

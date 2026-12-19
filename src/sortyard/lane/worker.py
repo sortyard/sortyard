@@ -2547,8 +2547,13 @@ class Launcher:
         note: Callable[[str, str, int, str], Any] | None = None,
         layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
         compose: Compose | None = None,
+        answered: Callable[[str, str, int], bool] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Whether the stay of (tenant, item, dispatch) was left by its observed outcome, on the
+        # item's durable record (`ItemStore.stay_answered`): a killed review's Job is released
+        # only once it was (R9). None: no record is read, so such a Job is kept.
+        self._answered = answered
         # The record of the layer stack an item is pinned to (tenant, item; None: the image's),
         # and the layers it composes for a Job mode (sy-project-agent-layer). No `compose`: no
         # Job gets the project agent layer.
@@ -3676,6 +3681,8 @@ class Launcher:
         # and its pods let go (`KubeJobs._release`); none is left to read again. Deleted now,
         # and that release recorded once, by the sweep whose delete it was.
         resumed = bool(getattr(status, "released", False))
+        if not status.unstarted and not resumed and not self._disposed(tenant, item, job, status):
+            return False  # a killed review's result not yet answered durably: kept (R9)
         if not status.unstarted and not resumed and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):
@@ -3697,6 +3704,37 @@ class Launcher:
         elif resumed:
             self._deleted_released(tenant, item, job, held)
         return True
+
+    def _disposed(self, tenant: str, item: str, job: str, status: JobStatus) -> bool:
+        """R9 before R4's release: whether the ended Job `job` may go as far as its review's
+        result is concerned. Any Job but a review's, and a review Job that succeeded with its
+        result container's exit 0 (its result is in its termination message), may. A review
+        Job that did not, with a container Kubernetes shows was killed (`killed`: its result may
+        have died with it, in its log's source gap), goes only once its stay was left by the
+        outcome its observation gave (the result recovered whole by digest, or the person-only
+        result-unreadable: `_lost_review`), on the item's durable record (`answered`), whatever
+        path sees it final first (an observation's or an item's end sweep). A stay that ended
+        at its limit before the Job did leaves it kept, with no time limit, for a person."""
+        try:
+            held = self._jobs.get(job)
+        except JobsError:
+            return False
+        labels = (held or {}).get("metadata", {}).get("labels") or {}
+        number = str(labels.get(DISPATCH_LABEL, ""))
+        if labels.get(STAGE_LABEL) != REVIEW:
+            return True
+        if status.phase == SUCCEEDED and status.exits.get(RESULT_CONTAINER) in (0, None):
+            return True
+        dead = any(
+            killed(reason, pod.exits.get(container))
+            for pod in getattr(status, "pods", ()) or ()
+            for container, reason in (getattr(pod, "reasons", {}) or {}).items()
+        )
+        if not dead:
+            return True
+        if not number.isdigit() or self._answered is None:
+            return False
+        return self._answered(tenant, item, int(number))
 
     def collect_only(self, tenant: str, item: str) -> None:
         """A look after the item's last worker observation (its CI, its merge): every Job of the

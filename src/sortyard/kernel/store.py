@@ -545,6 +545,23 @@ class Items:
             ).fetchone()
         return None if row is None else row[0]
 
+    def stay_answered(self, tenant: str, item: str, dispatch: int) -> bool:
+        """Whether the stay of `dispatch` was left by the outcome its Job's observation gave
+        (its next run entered with cause `outcome`: a review's result, or the person-only
+        result-unreadable, R9), durably on the item's record; never when it is still open, was
+        left at its limit, or by a person's or a withdraw's move. What a sweep asks before it
+        releases a killed review's Job whose result may have died with it (R4, R9)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT n.cause FROM sortyard.item_run AS r JOIN sortyard.item_run AS n"
+                "   ON (n.workspace_id, n.item_id, n.sequence)"
+                "    = (r.workspace_id, r.item_id, r.sequence + 1)"
+                " WHERE r.workspace_id = %s AND r.item_id = %s AND r.dispatch = %s"
+                " ORDER BY r.sequence DESC LIMIT 1",
+                (tenant, item, dispatch),
+            ).fetchone()
+        return row is not None and row[0] == "outcome"
+
     def reviewed_head(self, tenant: str, item: str, head: str) -> str | None:
         """The head the item's last review gave a verdict on: what a verify round of `head`
         judges new findings against (SY-DEC-041); `head` itself when nothing was added since.
@@ -1174,15 +1191,21 @@ class JobLogs:
     ) -> None:
         """Record that the container's log bytes are gone at the source (R4's exception: its
         `reason`, `source-gone` or `killed`, and the `evidence` read), once; kept after the Job
-        is gone, apart from the cap's flag. An error when it cannot be written (before 0053):
-        the Job is then kept, never released unrecorded."""
-        with self._connect() as conn:
+        is gone, apart from the cap's flag. The dispatch's log is marked incomplete in the same
+        transaction, whether it is still open or a read sealed it already (ended whole before
+        the gap was found): a log with a gap is never whole. An error when it cannot be written
+        (before 0053): the Job is then kept, never released unrecorded."""
+        with self._connect() as conn, conn.transaction():
             _open_log(conn, tenant, item, dispatch)
             conn.execute(
                 "INSERT INTO sortyard.job_source_gap (workspace_id, item_id, dispatch, job,"
                 " pod_uid, container, reason, evidence) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT DO NOTHING",
                 (tenant, item, dispatch, job, pod_uid, container, reason, evidence),
+            )
+            conn.execute(
+                f"UPDATE sortyard.job_log SET incomplete = true WHERE {_KEY}",
+                (tenant, item, dispatch),
             )
 
     def source_gaps(self, tenant: str, item: str) -> list[dict[str, Any]]:

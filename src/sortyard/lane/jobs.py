@@ -100,10 +100,11 @@ SOURCE_GONE = re.compile(
     r"|failed to try resolving symlinks in path \S+: lstat \S+: no such file or directory)\s*"
 )
 # Of those answers, the one that names the log file itself missing (its symlink resolves to no
-# file): the bytes are gone. "unable to retrieve container logs" is answered for any failed
-# runtime status lookup (a runtime outage too), so it proves nothing alone: only together with a
-# kill Kubernetes' terminated state shows in the same pod (`proven_gap`).
-FILE_GONE = re.compile(r"failed to try resolving symlinks in path \S+: lstat \S+: no such file")
+# file): the bytes are gone, for the container whose log directory it names. "unable to
+# retrieve container logs" is answered for any failed runtime status lookup (a runtime outage
+# too), so it proves nothing alone: only for a container Kubernetes' terminated state shows was
+# killed itself (`proven_gap`), never for a sibling of one.
+FILE_GONE = re.compile(r"failed to try resolving symlinks in path (\S+): lstat \S+: no such file")
 # The reasons Kubernetes gives a container it killed: `OOMKilled` whatever its exit; the others
 # only with a signal's exit status (above 128). Never `ContainerStatusUnknown`: the kubelet
 # synthesises it, exit 137 included, when it has no status, which shows no kill.
@@ -120,14 +121,17 @@ def proven_gap(
 ) -> str | None:
     """R4's source gap of an ended container whose fresh read answered `said` (the kubelet's
     source-gone answer, `SOURCE_GONE`): its reason, `killed` when its own terminated state shows
-    it was killed before its end, else `source-gone` when the answer names its log file missing,
-    or says its logs are unretrievable in a pod where Kubernetes shows a container killed (the
-    rest died with it); None when that proves no byte lost (the Job is kept)."""
+    it was killed before its end, else `source-gone` when the answer names its own log file
+    (the path of its own log directory, `/<container>/`) missing; None when that proves no byte
+    of it lost (the Job is kept). Proof is of the container itself: a kill shown for another
+    container of its pod proves nothing of this one's log, which a transient lookup failure
+    answers 'unable to retrieve' for as well."""
     if not SOURCE_GONE.fullmatch(said):
         return None
     if killed(reasons.get(container, ""), exits.get(container)):
         return "killed"
-    if FILE_GONE.match(said) or any(killed(r, exits.get(c)) for c, r in reasons.items()):
+    named = FILE_GONE.match(said)
+    if named is not None and f"/{container}/" in named.group(1):
         return "source-gone"
     return None
 
@@ -1033,10 +1037,11 @@ class KubeJobs:
 
     def log_gone(self, pod: str, container: str) -> tuple[bool, str] | None:
         """A fresh read of the container's log in the pod `pod`: (True, the kubelet's answer)
-        when it says the log no longer exists at its source (`SOURCE_GONE`); (False, "") when
-        the log is readable now (bytes not yet kept: never a gap, the Job is kept and read
-        again); None when it is refused for another reason or not read (nothing proven)."""
-        query = {"container": container, "timestamps": "true", "limitBytes": "1024"}
+        when it says the log no longer exists at its source (`SOURCE_GONE`); (False, its whole
+        log, read unbounded to end-of-file, each line led by its time) when the log is readable
+        now (never a gap: the caller keeps those bytes, and the Job is kept and read again);
+        None when it is refused for another reason or not read (nothing proven)."""
+        query = {"container": container, "timestamps": "true"}
         path = f"{self._core}/pods/{urllib.parse.quote(pod)}/log?{urllib.parse.urlencode(query)}"
         request = urllib.request.Request(
             self.base_url + path,
@@ -1046,9 +1051,9 @@ class KubeJobs:
             with urllib.request.urlopen(
                 request, timeout=self._timeout, context=self.context
             ) as response:
-                said = bytes(response.read(4096)).decode(errors="replace")
+                said = bytes(response.read()).decode(errors="replace")
             if not SOURCE_GONE.fullmatch(said):
-                return False, ""  # readable: its bytes are there
+                return False, said  # readable: its bytes, for the caller to keep
         except urllib.error.HTTPError as error:
             with error:
                 if error.code != 400:
