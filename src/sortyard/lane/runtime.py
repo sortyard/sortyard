@@ -127,6 +127,8 @@ from sortyard.lane.github import (
     CI_OWNER,
     DEPENDENCY,
     MERGE_OWNER,
+    QUEUE_SEEN,
+    QUEUED,
     BranchUnknown,
     CiAdapter,
     GitHub,
@@ -562,6 +564,9 @@ def build(
             count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
             reviewed_of=items.reviewed_commit,
             saved=lambda stay: items.stay_detail(stay),
+            queue_of=lambda tenant, item, head: items.head_detail(
+                tenant, item, head, (QUEUED, QUEUE_SEEN)
+            ),
         ),
     )
 

@@ -1972,9 +1972,16 @@ class MergeAdapter(_Adapter):
         count: Count = lambda call, key, head, said: None,
         reviewed_of: Callable[[str, str], str | None] | None = None,
         saved: Callable[[Payload], Mapping[str, Any] | None] | None = None,
+        queue_of: Callable[[str, str, str], Mapping[str, Any] | None] | None = None,
     ) -> None:
         super().__init__(port, target_of)
         self._method, self._count = method, count
+        # The queue state the store saved for a head of an item (QUEUED, QUEUE_SEEN), read by
+        # tenant, item and head, from whichever stay or dispatch saved it
+        # (sy-merge-queue-retry-reenqueue): a retry of the merge in a new dispatch sees a head
+        # an earlier dispatch's look enqueued, and never enqueues it again once it left the
+        # queue unmerged. None: only the stay's own saved detail is read, as before.
+        self._queue_of = queue_of
         # The open stay's saved detail, as the store keeps it (what `count` wrote: the queue
         # state the observer's looks saved), or None when the item has left that stay. The
         # merging limit's probe is the workflow's call, which carries none of it: it reads
@@ -2233,6 +2240,9 @@ class MergeAdapter(_Adapter):
             finding += f": {said or 'removed from the queue'}"
         detail["finding"] = finding
         if ejections < 2:
+            # Back to its checks: this enqueue is spent, so the head, green again, may be
+            # enqueued again from a later stay (the store's QUEUED of it cleared: `_of_head`).
+            self._count(call, QUEUED, pull.head, None)
             return Observation("moved", detail)
         again = f"no progress: the merge queue ejected head {pull.head} again ({finding})"
         if takes:
@@ -2256,6 +2266,7 @@ class MergeAdapter(_Adapter):
         takes no `no-progress`, is not enqueued again: the stay waits for its limit."""
         if queue.merged:
             return Observation("merged", {**seen, "sha": queue.merge_sha})
+        stay = self._of_head(call, stay, pull.head)
         if queue.head is not None and queue.head != pull.head:
             return _waiting("the head moved while the merge queue was read", **seen)
         if queue.entry is not None:  # in the queue: merged when GitHub says so
@@ -2276,6 +2287,30 @@ class MergeAdapter(_Adapter):
             why = f"no progress: the merge queue ejected head {pull.head} twice already"
             return _waiting(f"{why}; a person decides at the limit", **seen)
         return None
+
+    def _of_head(self, call: Payload, stay: Mapping[str, Any], head: str) -> Mapping[str, Any]:
+        """The stay's detail with the queue state the store keeps for the item's `head`
+        (`queue_of`: QUEUED and QUEUE_SEEN, by item and head, whatever stay or dispatch saved
+        them) on top. A QUEUED the store holds cleared (no `said`: an ejection already sent the
+        head back to its checks) leaves the head free to be enqueued again."""
+        tenant, item = call.get("tenant"), call.get("item")
+        if self._queue_of is None or tenant is None or item is None:
+            return stay
+        kept = self._queue_of(str(tenant), str(item), head)
+        if not isinstance(kept, Mapping) or not kept:
+            return stay
+        merged = dict(stay)
+        for key in (QUEUED, QUEUE_SEEN):
+            value = kept.get(key)
+            if isinstance(value, Mapping) and value.get("head") == head:
+                merged[key] = dict(value)
+        enqueued, own = kept.get(QUEUED), stay.get(QUEUED)
+        cleared_here = isinstance(own, Mapping) and own.get("head") == head and "said" not in own
+        if isinstance(enqueued, Mapping) and "said" not in enqueued and not cleared_here:
+            # Cleared by an earlier stay's ejection; in the stay that cleared it (a look before
+            # the item has left it) the head stays out of the queue's reach.
+            merged.pop(QUEUED, None)
+        return merged
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]

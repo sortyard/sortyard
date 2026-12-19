@@ -437,6 +437,35 @@ class Items:
             ).fetchone()
         return None if row is None or not isinstance(row[0], dict) else dict(row[0])
 
+    def head_detail(self, tenant: str, item: str, head: str, keys: Sequence[str]) -> dict[str, Any]:
+        """What the item's runs saved of `head` under each of `keys` (as `count_in_stay` wrote
+        it), from the latest run, of any stay or dispatch, whose detail holds that key for that
+        head; keys no run saved for it are left out (sy-merge-queue-retry-reenqueue: the merge
+        queue's state of a head is the item's and the head's, so a retry in a new dispatch reads
+        what an earlier dispatch's looks saved)."""
+        if not keys:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM sortyard.item_run"
+                " WHERE workspace_id = %s AND item_id = %s"
+                "   AND EXISTS (SELECT 1 FROM unnest(%s::text[]) AS k"
+                "               WHERE detail -> k ->> 'head' = %s)"
+                " ORDER BY sequence DESC",
+                (tenant, item, list(keys), head),
+            ).fetchall()
+        found: dict[str, Any] = {}
+        for (detail,) in rows:
+            if not isinstance(detail, dict):
+                continue
+            for key in keys:
+                value = detail.get(key)
+                if key not in found and isinstance(value, dict) and value.get("head") == head:
+                    found[key] = dict(value)
+            if len(found) == len(keys):
+                break
+        return found
+
     def count_in_stay(
         self, stay: Mapping[str, Any], key: str, head: str, said: str | None
     ) -> int | None:
