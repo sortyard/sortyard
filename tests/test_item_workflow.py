@@ -3199,3 +3199,102 @@ def rebuilt_head_through_the_lane_runtime(tmp_path: pathlib.Path) -> None:
             assert [c["conclusion"] for c in w.repo.runs[head]] == ["success"]
 
     asyncio.run(scenario())
+
+
+# sy-rebuild-review-keeps-open-findings: a build that continues the branch with no commit
+# returns built on the same head, and the review after it has recorded=None. The review of that
+# head is handed the findings the last verdict left open, each to be answered by key; a new
+# commit after an approval keeps #459's ordinary review of the diff since.
+SECURITY_ON_A = {"key": "token-in-log", "kind": "security", "text": "the token is logged"}
+
+
+def rebuilt_review(head: str, verdict: str, open_findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """The brief the launcher writes for a review of `head` (recorded=None: after a rebuild),
+    the item's last verdict having been given on `verdict` with `open_findings` left open."""
+    with lane.world() as w:
+        w.verdicts["ITEM-1"] = verdict
+        w.findings["ITEM-1"] = open_findings
+        detail = {"head": head, "recorded": None}
+        w.launcher().launch(lane.call("ITEM-1", "reviewing", 1, detail=detail))
+        data = w.cluster.get("configmap", job_name(lane.TENANT, "ITEM-1", 1))["data"]
+    return dict(json.loads(data[BRIEF_KEY]))
+
+
+def test_case_1_a_same_head_rebuild_after_a_security_finding_hands_the_review_the_open_finding() -> (  # noqa: E501
+    None
+):
+    """CASE 1: A got a security finding, the fix reported missing-dependency, the build went on
+    with no commit and returned built(A). The review of A is handed the open finding by key and
+    told it closes only when its verdict names it verified."""
+    brief = rebuilt_review(BUILT_A, BUILT_A, [SECURITY_ON_A])
+    text = brief["text"]
+    assert brief["pinned"] == ["token-in-log"], brief
+    assert "No commit was added since that review" in text, text
+    assert "token-in-log" in text and '"verified"' in text, text
+    assert "recorded" not in brief  # not a verify round of the workflow's own
+
+
+def test_case_1_through_the_workflow_the_same_head_is_reviewed_with_recorded_none() -> None:
+    """CASE 1 through the interpreter (shipped table with built -> reviewing): the security
+    finding on A, the fix's missing-dependency, the wait, the build returning built(A) again:
+    the second review of A is dispatched with recorded=None, so the launcher is what hands it
+    the open finding (above), and its approval is judged by the reply side."""
+    fakes = Fakes(
+        script={
+            "building": [
+                {"outcome": "built", "detail": {"head": BUILT_A}},
+                {"outcome": "built", "detail": {"head": BUILT_A}},
+            ],
+            "reviewing": [
+                {
+                    "outcome": "findings",
+                    "detail": {
+                        "head": BUILT_A,
+                        "finding": "token-in-log",
+                        "findings": [SECURITY_ON_A],
+                    },
+                },
+                {"outcome": "approved", "detail": {"head": BUILT_A}},
+            ],
+            "checking-after-fix": [
+                {"outcome": "green", "detail": {"head": BUILT_A, "checks": ["test"]}}
+            ],
+            "fixing": [{"outcome": "missing-dependency", "detail": {"head": BUILT_A}}],
+            "waiting": [{"outcome": "closed"}],
+        }
+    )
+    table = review_first_table()
+
+    async def scenario() -> None:
+        async with kernel(fakes, table) as k:
+            await k.result(await k.start(table=table))
+
+    asyncio.run(scenario())
+    reviews = fakes.calls_for("reviewing")
+    assert len(reviews) >= 2, fakes.states()
+    again = reviews[1]["detail"]
+    assert again["head"] == BUILT_A and again.get("recorded") is None, again
+    text = rebuilt_review(again["head"], BUILT_A, [SECURITY_ON_A])["text"]
+    assert "token-in-log" in text and "No commit was added since that review" in text
+
+
+def test_case_3_a_new_commit_after_an_approval_keeps_the_ordinary_review_of_the_diff_since() -> (
+    None
+):
+    """CASE 3: A approved (no open findings), the build continued to B: B's review is #459's
+    ordinary review of the diff since A, pinning nothing; A rebuilt with nothing open is reviewed
+    as before."""
+    brief = rebuilt_review(FIXED_B, BUILT_A, [])
+    assert brief["since"] == BUILT_A and "pinned" not in brief, brief
+    assert f"git diff {BUILT_A} HEAD" in brief["text"]
+    assert "No commit was added" not in brief["text"]
+    assert "rule fix-diff-review" not in brief["text"]
+    same = rebuilt_review(BUILT_A, BUILT_A, [])
+    assert "since" not in same and "pinned" not in same, same
+
+
+def test_case_4_an_item_started_before_built_resets_replays_as_it_ran() -> None:
+    """CASE 4: the workflow definition is unchanged (the fix is the lane's), so an item started
+    on the table before BUILT_RESETS replays as it ran; its rebuilt head is reviewed as before."""
+    case_3_rebuilt_after_an_approval(routes=False)
+    test_a_workflow_started_on_the_old_code_replays_its_history_under_the_new_code()
