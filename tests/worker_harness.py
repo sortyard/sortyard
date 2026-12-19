@@ -520,6 +520,33 @@ elif action == "review-growth-first-only":
     else:
         print(json.dumps({"verdict": "approve", "checked": ["keep-me", "leak"],
                           "evidence": ["git diff"], "scope-growth-accepted": grown[:1]}))
+elif action.startswith("review-security-refuse-plain:"):
+    # sy-plain-retry-fresh-review: review-security-refuse-plain:<plain>: the first review finds
+    # a security problem; the review of the fix's diff is refused; the plain retry after it
+    # (its brief says "a code review of the change") answers <plain>: approve, security (a new
+    # security finding of its own), or refuse (refused again). Every later review approves.
+    plain = action.split(":", 1)[1]
+    handed = brief()
+    text = handed.get("text", "")
+    approve = {"verdict": "approve", "checked": ["the change"], "evidence": ["git diff"]}
+    if handed.get("brief") == "plain" or "This is a code review of the change on" in text:
+        if plain == "refuse":
+            print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+            print(json.dumps({"refused": {"reason": "flagged again"}}))
+            sys.exit(76)
+        if plain == "security":
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "plain-new", "text": "The change opens a port.", "kind": "security"}]}))
+        else:
+            print(json.dumps(approve))
+    elif "fix-diff-review" in text:
+        print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+        print(json.dumps({"refused": {"reason": "flagged"}}))
+        sys.exit(76)
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "zz-earlier-key", "text": "EARLIER-FINDING-TEXT logs a token.",
+             "kind": "security"}]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.

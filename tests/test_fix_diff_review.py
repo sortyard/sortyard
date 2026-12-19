@@ -3328,3 +3328,24 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
             assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_refusal_of_the_plain_retry_escalates_with_the_refused_answers(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-plain-retry-fresh-review CASE 4: the review of the fix's diff is refused, the decision
+    resumes it with one plain brief, and that one is refused too: the item is escalated as a
+    second refusal is today, never merging, and the person is offered the refused answers."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated" and "merged" not in path, path
+        reviews = [b for b in w.ran if b["mode"] == "review"]
+        assert [b.get("brief") for b in reviews] == [None, None, "plain"], reviews
+        outcomes = [e["facts"].get("outcome") for e in w.timeline("ITEM-1")]
+        assert outcomes.count("refused") == 2, outcomes
+        body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+        answers = list(load(BEFORE_AUTO).states["decision"].answers["refused"])
+        assert body["question"] == {"cause": "refused", "answers": answers}, body
+
+    asyncio.run(_run(tmp_path, "review-security-refuse-plain:refuse", check))
