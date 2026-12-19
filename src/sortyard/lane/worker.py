@@ -148,7 +148,6 @@ from sortyard.lane.jobs import (
     Uncollected,
     result_line,
 )
-from sortyard.redaction import MASK, masked
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
@@ -1822,6 +1821,7 @@ def fix_diff_bounded(
     takes: object,
     same_head: bool = False,
     run: int = 0,
+    mask: Callable[[Any], Any] | None = None,
 ) -> Payload | None:
     """Rule fix-diff-review on the reply of a review of a fix's diff: it can only approve, or
     put the item to a person. Which of the `earlier` findings sent to the fix it re-raised (by
@@ -1837,7 +1837,11 @@ def fix_diff_bounded(
     earlier finding is answered, whatever the reply says (a `verified` list included). Each is
     carried forward unchanged, keeping its kind: an open security or data-loss one is held for
     a person (R9); any other stays listed on the item (`findings` of the approval), open for
-    the fix-diff review of a new commit, the only review that can mark it fixed."""
+    the fix-diff review of a new commit, the only review that can mark it fixed.
+
+    `mask` is the runtime's one redaction (sortyard.redaction.masked): keys are matched on their
+    redacted form (`_canon`), so a re-raise through a full verdict (masked) and through a packed
+    result (as reported) match the same finding (R9)."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return reply
     detail = dict(reply.get("detail") or {})
@@ -1845,7 +1849,7 @@ def fix_diff_bounded(
     # two findings of the result share one. Of the same commit, a carried finding keeps its key.
     # A distinct finding reported under a carried key gets an opaque key of its own, from the
     # review `run` (its dispatch) and its place: when none can be given, nothing is answered.
-    shaped, distinct = _distinct_keys(detail, earlier if same_head else (), run, same_head)
+    shaped, distinct = _distinct_keys(detail, earlier if same_head else (), run, same_head, mask)
     detail = dict(shaped)
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
     # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
@@ -1854,8 +1858,8 @@ def fix_diff_bounded(
     # Keys match on their redacted form (`_canon`): a key a packed result kept as it was and the
     # same key a full verdict masked are one key, so a re-raise through either verdict path
     # matches the finding it names (R9).
-    raised = {_canon(f.get("key")) for f in seen}
-    keys = [_canon(f.get("key")) for f in earlier]
+    raised = {_canon(f.get("key"), mask) for f in seen}
+    keys = [_canon(f.get("key"), mask) for f in earlier]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
     cut = cut or not distinct  # a finding without a key of its own: held as unknown (R9)
     rest = [i for i, key in enumerate(keys) if key not in raised]
@@ -1878,9 +1882,11 @@ def fix_diff_bounded(
     # open security finding, so the queue does not either). A re-raised earlier finding holds
     # by its kind now or by the kind the first review gave it, also when the scope moved it to
     # `noticed` (it was sent to the fix, so it is the item's).
-    graves = {_canon(f.get("key")) for f in earlier if f.get("kind") in BLOCKING and not same_head}
+    graves = {
+        _canon(f.get("key"), mask) for f in earlier if f.get("kind") in BLOCKING and not same_head
+    }
     shown = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
-    reraised = [f for f in shown if _canon(f.get("key")) in graves]
+    reraised = [f for f in shown if _canon(f.get("key"), mask) in graves]
     # Of the same commit: an earlier finding not raised again is still open, as the first review
     # gave it; a blocking one is held, any other stays listed on the item.
     silent = [f for f in carried if f.get("kind") in BLOCKING]
@@ -1888,16 +1894,20 @@ def fix_diff_bounded(
     if reply.get("outcome") == "approved" and not cut and not reraised and not silent:
         kept = {"findings": listed} if listed else {}
         return {**reply, "detail": {**detail, **kept, "fix_diff": record}}
-    held = [f for f in findings if f.get("kind") in BLOCKING or _canon(f.get("key")) in graves]
+    held = [
+        f for f in findings if f.get("kind") in BLOCKING or _canon(f.get("key"), mask) in graves
+    ]
     held += reraised + silent
     # A re-raised earlier finding keeps the blocking kind the first review gave it, whatever the
     # review of the fix calls it now: what a person's direct hands the fix, and what the fix's
     # answer is judged by, is that kind.
-    first = {_canon(f.get("key")): f.get("kind") for f in earlier if f.get("kind") in BLOCKING}
+    first = {
+        _canon(f.get("key"), mask): f.get("kind") for f in earlier if f.get("kind") in BLOCKING
+    }
     first = {} if same_head else first  # same commit: a re-raise is new, never the carried one
     held = [
-        {**f, "kind": first[_canon(f.get("key"))]}
-        if f.get("kind") not in BLOCKING and _canon(f.get("key")) in first
+        {**f, "kind": first[_canon(f.get("key"), mask)]}
+        if f.get("kind") not in BLOCKING and _canon(f.get("key"), mask) in first
         else f
         for f in held
     ]
@@ -1949,7 +1959,11 @@ NEW_KEY_LIMIT = 24
 
 
 def _distinct_keys(
-    detail: Mapping[str, Any], carried: Sequence[Mapping[str, Any]], run: int, carry: bool
+    detail: Mapping[str, Any],
+    carried: Sequence[Mapping[str, Any]],
+    run: int,
+    carry: bool,
+    mask: Callable[[Any], Any] | None = None,
 ) -> tuple[Payload, bool]:
     """`detail` with its reported findings (`findings`, then `noticed`) under distinct keys,
     none of them a key of the `carried` findings unless it is the carried finding itself, and
@@ -1966,7 +1980,7 @@ def _distinct_keys(
     the carried finding keeps its key, so one keyed answer never marks two findings fixed."""
     held: dict[str, list[Mapping[str, Any]]] = {}
     for f in carried:
-        held.setdefault(_canon(f.get("key")), []).append(f)
+        held.setdefault(_canon(f.get("key"), mask), []).append(f)
 
     def same(f: Mapping[str, Any], g: Mapping[str, Any]) -> bool:
         return all(f.get(k) is None or f.get(k) == g.get(k) for k in _REPORTED) and all(
@@ -1980,7 +1994,7 @@ def _distinct_keys(
             new = _new_key(run, place)
             if new is None:
                 return None
-            if _canon(new) not in held:
+            if _canon(new, mask) not in held:
                 return new
         return None
 
@@ -1998,21 +2012,19 @@ def _distinct_keys(
                 kept.append(f)
                 continue
             said = str(f.get("key"))
-            key = _canon(said)
+            key = _canon(said, mask)
             if any(same(f, g) for g in held.get(key, [])):
                 continue  # the same report again: one finding
-            # A key the worker's normalization would change (and no mask in it: a masked key
-            # is kept on its redacted form, which a later verdict of either path matches).
-            unstable = (MASK not in said and said != _worker_key(said)) or said.startswith(
-                f"nf-r{run}-"
-            )
+            # A key the worker's normalization would change (a masked one among them), or one of
+            # this run's own new keys: on the same commit it gets an opaque key of its own.
+            unstable = said != _worker_key(said) or said.startswith(f"nf-r{run}-")
             if key in held or (carry and unstable):
                 new = free(at)
                 if new is None:
                     distinct = False  # no key of its own: the reply answers nothing (R9)
                 else:
                     f = {**f, "key": new}
-            held.setdefault(_canon(f.get("key")), []).append(f)
+            held.setdefault(_canon(f.get("key"), mask), []).append(f)
             kept.append(f)
         out[part] = kept
     return out, distinct
@@ -2030,15 +2042,16 @@ def _worker_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:KEY_LIMIT]
 
 
-def _canon(key: Any) -> str:
+def _canon(key: Any, mask: Callable[[Any], Any] | None = None) -> str:
     """`key` as findings are matched by it: as the worker records it (`_worker_key`), on its
     redacted form (sortyard.redaction.masked). A packed result keeps a reported key as it is,
     and the whole result read back from the kept log masks it; both read alike here, so a
     finding held from one is matched by a re-raise through the other (R9). A key with a mask in
-    it already is matched as it is."""
+    it already is matched as it is. `mask`: the runtime's one redaction (none: as it is)."""
     said = str(key)
     slug = _worker_key(said)
-    return str(masked(said if MASK in said or not slug else slug))
+    canon = said if "*" in said or not slug else slug
+    return str(mask(canon)) if mask is not None else canon
 
 
 def _new_key(run: int, index: int) -> str | None:
@@ -3531,7 +3544,9 @@ class Launcher:
             if same and found and not asked:
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
                 run = int(stay["dispatch"])  # the review run: new keys are its own
-                reply = fix_diff_bounded(reply, found, takes, same_head=True, run=run)
+                reply = fix_diff_bounded(
+                    reply, found, takes, same_head=True, run=run, mask=self._mask
+                )
             elif not verify and not whole and earlier is not None:  # of a fix's diff (T2)
                 found = self._last_findings(tenant, item) if self._last_findings else []
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
@@ -3542,7 +3557,7 @@ class Launcher:
                 # to a person before its growth is judged, never sent to another fix.
                 if found or self._accepted_scope(tenant, item):
                     run = int(stay["dispatch"])  # the review run: new keys are its own
-                    bounded = fix_diff_bounded(reply, found, takes, run=run)
+                    bounded = fix_diff_bounded(reply, found, takes, run=run, mask=self._mask)
                     again = None
                     if found:
                         rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []

@@ -141,6 +141,8 @@ class World:
     #: only when `composing` wires the layer stack into the launcher (sy-project-agent-layer).
     stacks: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     composing: bool = False
+    #: The runtime's one redaction the launcher is given (sortyard.redaction.masked); None: none.
+    mask: Any = None
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -163,6 +165,7 @@ class World:
             reviewed=lambda tenant, item, head: self.reviewed.get(item),
             reviewed_commit=lambda tenant, item: self.verdicts.get(item),
             last_findings=lambda tenant, item: list(self.findings.get(item, [])),
+            mask=self.mask,
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
             layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
             compose=_compose if self.composing else None,

@@ -2046,7 +2046,9 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
 # sy-rebuild-review-keeps-open-findings: a review of the same commit its last verdict's open
 # findings were raised on (a build that continued with no commit) closes none of them: each is
 # carried forward with its kind, never answered by omission or by a `verified` list (R9).
-def _same_head_reply(open_findings: list[dict[str, Any]], result: dict[str, Any]) -> Any:
+def _same_head_reply(
+    open_findings: list[dict[str, Any]], result: dict[str, Any], mask: Any = None
+) -> Any:
     """The launcher's reply to a review of the head its last verdict was given on, whose Job
     ended with `result`: launched and observed as the lane runs it."""
     from sortyard.lane.worker import job_name
@@ -2055,6 +2057,7 @@ def _same_head_reply(open_findings: list[dict[str, Any]], result: dict[str, Any]
     with lane.world() as w:
         w.verdicts["ITEM-1"] = lane.HEAD
         w.findings["ITEM-1"] = open_findings
+        w.mask = mask
         detail = {"head": lane.HEAD, "recorded": None, "outcomes": ["unanswered-after-fix"]}
         review = lane.call("ITEM-1", "reviewing", 6, detail=detail)
         launcher = w.launcher()
@@ -2214,7 +2217,9 @@ def test_the_fix_diff_brief_redacts_the_stored_anchor_and_text() -> None:
         assert w.findings["ITEM-1"] == [stored]  # kept as stored for carry-forward
 
 
-def _new_commit_reply(open_findings: list[dict[str, Any]], result: dict[str, Any]) -> Any:
+def _new_commit_reply(
+    open_findings: list[dict[str, Any]], result: dict[str, Any], mask: Any = None
+) -> Any:
     """The launcher's reply to the fix-diff review of a new commit (the last verdict was given
     on an earlier one), whose Job ended with `result`: launched and observed as the lane runs it."""
     from sortyard.lane.worker import job_name
@@ -2223,6 +2228,7 @@ def _new_commit_reply(open_findings: list[dict[str, Any]], result: dict[str, Any
     with lane.world() as w:
         w.verdicts["ITEM-1"] = "c" * 40
         w.findings["ITEM-1"] = open_findings
+        w.mask = mask
         detail = {"head": lane.HEAD, "outcomes": ["unanswered-after-fix"]}
         review = lane.call("ITEM-1", "reviewing", 7, detail=detail)
         launcher = w.launcher()
@@ -2398,20 +2404,20 @@ def test_a_security_finding_held_from_a_packed_result_and_re_raised_redacted_sta
     leak = {"key": credential, "kind": "security", "text": "the token is logged", "file": "a.py"}
     packed = _packed_result(lane.HEAD, [leak])
     assert packed["findings"][0]["key"] == credential, packed  # packed: kept as reported
-    held = _same_head_reply([NAMING], packed)
+    held = _same_head_reply([NAMING], packed, masked)
     assert held["outcome"] == "unanswered-after-fix", held
     every = held["detail"]["findings"]
     (found,) = [f for f in every if f["kind"] == "security"]
     # The same head, again: the same finding re-raised in a redacted full verdict.
     full = _full_verdict(lane.HEAD, [{**leak, "kind": "other", "text": "still logged"}])
     assert full["findings"][0]["key"] == masked(credential) != credential, full
-    again = _same_head_reply(every, full)
+    again = _same_head_reply(every, full, masked)
     assert again["outcome"] == "unanswered-after-fix", again
     assert found in again["detail"]["findings"], again["detail"]
     assert again["detail"]["fix_diff"]["answered"] == [], again["detail"]
     # The fix-diff review of a new commit re-raises it, redacted, as `other`: never approved.
     still = again["detail"]["findings"]
-    _, reply = _new_commit_reply(still, full)
+    _, reply = _new_commit_reply(still, full, masked)
     assert reply["outcome"] == "unanswered-after-fix", reply
     assert still.index(found) not in reply["detail"]["fix_diff"]["answered"], reply["detail"]
     assert still.index(found) in reply["detail"]["fix_diff"]["unanswered"], reply["detail"]
