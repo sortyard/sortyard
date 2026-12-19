@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 
 from temporalio.testing import WorkflowEnvironment
 
-from sortyard.engine._temporal import DEFAULT_TASK_QUEUE, Engine
+from sortyard.engine._temporal import DEFAULT_TASK_QUEUE, Engine, Registry
 
 DEV_SERVER_VERSION = "v1.10.1"  # Temporal CLI; it reports Server 1.32.2
 TEST_SERVER_VERSION = "v1.36.0"  # the time-skipping test server
@@ -82,3 +82,34 @@ async def time_skipping_engine(
         yield TimeSkippingEngine(
             Engine(environment.client, task_queue), TestClock(environment), target
         )
+
+
+async def replay_failure(engine: Engine, workflow_id: str, registry: Registry) -> str | None:
+    """Replay the recorded history of `workflow_id` under the workflows of `registry`, as a
+    worker of another release would (a rollback); the replay's failure, or None."""
+    from concurrent.futures import ThreadPoolExecutor
+    from typing import Any
+
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+
+    from sortyard.engine import _temporal
+
+    history = await engine._client.get_workflow_handle(workflow_id).fetch_history()
+    serving = _temporal._Serving(registry, ThreadPoolExecutor(1))
+
+    class Replaying(dict):  # type: ignore[type-arg]
+        """The replayer's own task queue serves `registry`; a live worker's, its own."""
+
+        def __missing__(self, key: str) -> Any:
+            return serving
+
+    kept = _temporal._SERVING
+    _temporal._SERVING = Replaying(kept)
+    try:
+        replayer = Replayer(
+            workflows=[_temporal._SortyardWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+        )
+        result = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+    finally:
+        _temporal._SERVING = kept
+    return None if result.replay_failure is None else str(result.replay_failure)
