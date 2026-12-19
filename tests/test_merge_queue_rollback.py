@@ -22,6 +22,7 @@ from sortyard.kernel import item as current_item
 from sortyard.kernel.item import MERGE_QUEUE, QUEUED_OUTCOME, send_outcome, start_item
 from sortyard.kernel.states import shipped
 from tests import item_pre_merge_queue
+from tests.pg import requires_postgres
 from tests.test_item_workflow import SILENT, Fakes, Kernel, replayed_to_the_end, serving
 
 H = "a" * 40
@@ -96,3 +97,116 @@ def test_a_queued_merging_timeout_runs_the_new_step_which_the_kernel_before_cann
     asked = [c for c in fakes.calls_for("merging") if c.get("cause") == "limit-status"]
     assert len(asked) == 1, fakes.calls_for("merging")
     assert failure is not None
+
+
+# sy-merge-queue-retry-reenqueue: the queue state of a head is the item's and the head's. On a
+# queue-enabled lane the first merge call returns while GitHub is still calculating
+# mergeability; an observer's look then enqueues the head, and the merging limit passes with
+# the workflow told nothing of it, so the limit's default retries the merge in a new dispatch.
+# That retry reads what the earlier dispatch's look saved of the head: it never enqueues it
+# again. Run as the runtime wires it (tests.test_github_contract._queue_flow: the real merge
+# adapter, the store on a migrated Postgres, the production observer, the fake GitHub).
+
+
+def _retried(fake: Any, k: Any, pull: Any, observe: Any, settled: Any) -> Any:
+    """The first call waits on mergeability; an observer's look enqueues the head; the merging
+    limit passes and the merge is retried in a new dispatch. The calls before the retry."""
+    from tests.test_github_contract import asyncio_sleep
+
+    async def run() -> int:
+        await settled()
+        assert pull.queued is None and _enqueues(fake) == 0  # still calculating mergeability
+        assert await observe() is None  # the observer's look enqueues the head
+        assert pull.queued is not None and _enqueues(fake) == 1
+        first = len(k.fakes.calls_for("merging"))
+        await k.clock.advance(timedelta(minutes=31))
+        while len(k.fakes.calls_for("merging")) <= first:
+            await asyncio_sleep()
+        await settled()
+        return first
+
+    return run()
+
+
+def _enqueues(fake: Any) -> int:
+    return sum(1 for kind, *_ in fake.graphql if kind == "mutation")
+
+
+def _dispatches(fakes: Fakes) -> set[Any]:
+    return {c["dispatch"] for c in fakes.calls_for("merging") if c.get("cause") != "limit-status"}
+
+
+@requires_postgres
+def test_a_retry_in_a_new_dispatch_sees_the_head_an_observer_enqueued_and_waits_on_the_queue() -> (
+    None
+):
+    """CASE 1: the retry in a new dispatch sees the head enqueued and does not enqueue it again;
+    the item stays merging (asked at its next limit) until the queue merges it."""
+    from tests.test_github_contract import REPO, _item_states, _queue_flow, asyncio_sleep
+
+    async def play(k: Any, fake: Any, pull: Any, observe: Any, settled: Any) -> Any:
+        await _retried(fake, k, pull, observe, settled)
+        assert _enqueues(fake) == 1 and pull.queued is not None
+        await k.clock.advance(timedelta(minutes=31))  # the next limit asks the queue
+        await asyncio_sleep()
+        await settled()
+        assert _enqueues(fake) == 1
+        fake.queue_merges(fake.repos[REPO], pull)
+        assert (await observe())["outcome"] == "merged"
+        while _item_states(k.fakes)[-1:] != ["merged"]:
+            await asyncio_sleep()
+        return None
+
+    _, fakes, _ = _queue_flow(play, computing=1)
+    assert len(_dispatches(fakes)) == 2, fakes.calls_for("merging")  # the retry: a new dispatch
+    asked = [c for c in fakes.calls_for("merging") if c.get("cause") == "limit-status"]
+    assert asked, fakes.calls_for("merging")  # the retry answered queued: its limit asks
+    assert "decision" not in _item_states(fakes)
+
+
+@requires_postgres
+def test_a_retry_in_a_new_dispatch_never_re_enqueues_a_head_an_operator_removed() -> None:
+    """CASE 2: an operator removed the pull request from the queue before the retry. The retry
+    in a new dispatch does not enqueue it again, and the item reaches a person (no-progress)."""
+    from tests.test_github_contract import _item_states, _queue_flow, asyncio_sleep
+
+    async def play(k: Any, fake: Any, pull: Any, observe: Any, settled: Any) -> Any:
+        await settled()
+        assert await observe() is None and _enqueues(fake) == 1
+        pull.queued = None  # an operator dequeues it; GitHub has recorded no removal yet
+        for _ in range(4):
+            if _item_states(k.fakes)[-1:] == ["escalated"]:
+                break
+            await k.clock.advance(timedelta(minutes=31))
+            await asyncio_sleep()
+        while _item_states(k.fakes)[-1:] != ["escalated"]:
+            await asyncio_sleep()
+        assert pull.queued is None and _enqueues(fake) == 1  # never enqueued again
+        return None
+
+    _, fakes, _ = _queue_flow(play, computing=1)
+    assert len(_dispatches(fakes)) == 2, fakes.calls_for("merging")
+    states = _item_states(fakes)
+    assert states[states.index("merging") :] == ["merging", "merging", "decision", "escalated"]
+    assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
+
+
+@requires_postgres
+def test_a_retry_never_re_enqueues_a_head_whose_removal_github_recorded() -> None:
+    """CASE 2, GitHub's removal event recorded (a person's dequeue) before the retry: the
+    retry answers no-progress, for a person, and enqueues nothing."""
+    from tests.test_github_contract import REPO, _item_states, _queue_flow, asyncio_sleep
+
+    async def play(k: Any, fake: Any, pull: Any, observe: Any, settled: Any) -> Any:
+        await settled()
+        assert await observe() is None and _enqueues(fake) == 1
+        fake.eject(fake.repos[REPO], pull, "MANUAL")
+        await k.clock.advance(timedelta(minutes=31))
+        while _item_states(k.fakes)[-1:] != ["escalated"]:
+            await asyncio_sleep()
+        assert pull.queued is None and _enqueues(fake) == 1
+        return None
+
+    _, fakes, _ = _queue_flow(play, computing=1)
+    assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
+    assert "MANUAL" in str(fakes.questions[-1])

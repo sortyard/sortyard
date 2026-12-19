@@ -668,6 +668,7 @@ def _queue_flow(
     play: Callable[[Any, FakeGitHub, FakePull, Callable[[], Any], Callable[[], Any]], Any],
     *,
     grant: bool = True,
+    computing: int = 0,
     probe: Callable[[Callable[[Mapping[str, Any]], Any], Mapping[str, Any]], Any] | None = None,
     pinned: Callable[[Any], Any] | None = None,
     withheld: bool = False,
@@ -696,6 +697,8 @@ def _queue_flow(
 
     with github() as (fake, port):
         pull = _approved_green(fake, port, queue=True)
+        # GitHub still calculating mergeability for this many reads of the pull request.
+        pull.computing = computing
         if not grant:  # the App's installation lacks merge_queues: write
             fake.granted["walwarden"].pop("merge_queues", None)
         if withheld:
@@ -717,6 +720,8 @@ def _queue_flow(
                 _target,
                 count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
                 saved=lambda stay: items.stay_detail(stay),
+                queue_of=items.queue_head,
+                keep_queue=items.keep_queue,
             )
             replies: list[Any] = []
 
