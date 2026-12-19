@@ -3202,9 +3202,10 @@ def rebuilt_head_through_the_lane_runtime(tmp_path: pathlib.Path) -> None:
 
 
 # sy-rebuild-review-keeps-open-findings: a build that continues the branch with no commit
-# returns built on the same head, and the review after it has recorded=None. The review of that
-# head is handed the findings the last verdict left open, each to be answered by key; a new
-# commit after an approval keeps #459's ordinary review of the diff since.
+# returns built on the same head, and the review after it has recorded=None. That review is a
+# full one, handed no finding to answer (a same-commit rebuild closes none: the reply side
+# carries them forward); a new commit after an approval keeps #459's ordinary review of the
+# diff since.
 SECURITY_ON_A = {"key": "token-in-log", "kind": "security", "text": "the token is logged"}
 
 
@@ -3220,25 +3221,23 @@ def rebuilt_review(head: str, verdict: str, open_findings: list[dict[str, Any]])
     return dict(json.loads(data[BRIEF_KEY]))
 
 
-def test_case_1_a_same_head_rebuild_after_a_security_finding_hands_the_review_the_open_finding() -> (  # noqa: E501
-    None
-):
-    """CASE 1: A got a security finding, the fix reported missing-dependency, the build went on
-    with no commit and returned built(A). The review of A is handed the open finding by key and
-    told it closes only when its verdict names it verified."""
+def test_case_5_a_same_head_rebuild_brief_names_no_finding_to_verify() -> None:
+    """CASE 5: the review of the rebuilt A is a full review: no finding key, no ID, nothing to
+    verify, no diff since, not a verify round."""
     brief = rebuilt_review(BUILT_A, BUILT_A, [SECURITY_ON_A])
     text = brief["text"]
-    assert brief["pinned"] == ["token-in-log"], brief
-    assert "No commit was added since that review" in text, text
-    assert "token-in-log" in text and '"verified"' in text, text
-    assert "recorded" not in brief  # not a verify round of the workflow's own
+    for absent in ("pinned", "since", "recorded", "earlier"):
+        assert absent not in brief, brief
+    assert "token-in-log" not in text and "verified" not in text, text
+    assert "rule fix-diff-review" not in text and "Review the change on" in text
 
 
 def test_case_1_through_the_workflow_the_same_head_is_reviewed_with_recorded_none() -> None:
     """CASE 1 through the interpreter (shipped table with built -> reviewing): the security
     finding on A, the fix's missing-dependency, the wait, the build returning built(A) again:
-    the second review of A is dispatched with recorded=None, so the launcher is what hands it
-    the open finding (above), and its approval is judged by the reply side."""
+    the second review of A is dispatched with recorded=None, and the launcher hands it
+    nothing to answer (above), and its approval is judged by the reply side, which keeps the
+    finding open (tests/test_fix_diff_review.py; through Postgres below)."""
     fakes = Fakes(
         script={
             "building": [
@@ -3275,22 +3274,21 @@ def test_case_1_through_the_workflow_the_same_head_is_reviewed_with_recorded_non
     again = reviews[1]["detail"]
     assert again["head"] == BUILT_A and again.get("recorded") is None, again
     text = rebuilt_review(again["head"], BUILT_A, [SECURITY_ON_A])["text"]
-    assert "token-in-log" in text and "No commit was added since that review" in text
+    assert "token-in-log" not in text and "Review the change on" in text
 
 
 def test_case_3_a_new_commit_after_an_approval_keeps_the_ordinary_review_of_the_diff_since() -> (
     None
 ):
     """CASE 3: A approved (no open findings), the build continued to B: B's review is #459's
-    ordinary review of the diff since A, pinning nothing; A rebuilt with nothing open is reviewed
+    ordinary review of the diff since A; A rebuilt with nothing open is reviewed
     as before."""
     brief = rebuilt_review(FIXED_B, BUILT_A, [])
-    assert brief["since"] == BUILT_A and "pinned" not in brief, brief
+    assert brief["since"] == BUILT_A and "earlier" not in brief, brief
     assert f"git diff {BUILT_A} HEAD" in brief["text"]
-    assert "No commit was added" not in brief["text"]
     assert "rule fix-diff-review" not in brief["text"]
     same = rebuilt_review(BUILT_A, BUILT_A, [])
-    assert "since" not in same and "pinned" not in same, same
+    assert "since" not in same and "earlier" not in same, same
 
 
 def test_case_4_an_item_started_before_built_resets_replays_as_it_ran() -> None:
@@ -3298,3 +3296,66 @@ def test_case_4_an_item_started_before_built_resets_replays_as_it_ran() -> None:
     on the table before BUILT_RESETS replays as it ran; its rebuilt head is reviewed as before."""
     case_3_rebuilt_after_an_approval(routes=False)
     test_a_workflow_started_on_the_old_code_replays_its_history_under_the_new_code()
+
+
+@requires_postgres
+@pytest.mark.parametrize("review_first", [False, True], ids=["shipped", "review-first"])
+def test_case_1_through_the_lane_runtime_a_same_head_approval_leaves_the_finding_open(
+    tmp_path: pathlib.Path, review_first: bool
+) -> None:
+    """CASE 1, end to end on Postgres, on the shipped table and on one whose build goes to the
+    review first: the review finds a security problem on A; the fix reports a missing
+    dependency; the wait closes; the build continues with no commit and returns built(A). The
+    review of A is a full one handed no finding, and its approval (naming the finding
+    'verified') closes nothing: A is not merged, and the item goes to a person
+    (unanswered-after-fix) with the security finding open."""
+    from sortyard.kernel.preflight import close_gap
+    from sortyard.kernel.store import PgGapRegistry
+    from tests.api_harness import WS
+    from tests.runtime_harness import Service, drive, world
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit-once:feature.txt",
+            "fix": "missing-once:repair.txt:service:cluster-api",
+            "review": "review-security-then-approve",
+        }
+        adopted = review_first_text() if review_first else None
+        async with world(tmp_path, adopted=adopted, actions=actions) as w:
+            seen = watch_reviews(w)
+            gaps = PgGapRegistry(w.connect)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            stopped = ("decision", "merged", "escalated", "withdrawn")
+            try:
+                await drive(w, service, lambda: bool(gaps.for_item(WS, "ITEM-1")), "a gap")
+                assert w.states()["ITEM-1"] == "waiting"
+                (gap,) = gaps.for_item(WS, "ITEM-1")
+                await close_gap(w.engine, gaps, gap.id)  # the service is up
+                await drive(
+                    w,
+                    service,
+                    lambda: len(seen) == 2 and w.states()["ITEM-1"] in stopped,
+                    "the second review's end",
+                )
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path.count("building") == 2 and "fixing" in path, path
+            assert w.states()["ITEM-1"] in ("decision", "escalated"), path  # a person
+            assert not any(pull.merged for pull in w.repo.pulls)
+            _, again = seen
+            text = again.brief["text"]
+            for absent in ("since", "recorded", "earlier", "pinned"):
+                assert absent not in again.brief, again.brief
+            assert "token-in-log" not in text and "verified" not in text, text
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            reviews = [r for r in runs if r["from_state"] == "reviewing"]
+            assert reviews[0]["detail"]["head"] == reviews[-1]["detail"]["head"]  # built(A)
+            held = reviews[-1]
+            assert held["state"] == "decision", held
+            assert held["detail"]["cause"] == "unanswered-after-fix", held
+            assert [f["kind"] for f in held["detail"]["findings"]] == ["security"], held
+            assert held["detail"]["fix_diff"]["answered"] == [], held
+
+    asyncio.run(scenario())

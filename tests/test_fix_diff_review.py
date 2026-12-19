@@ -2044,8 +2044,8 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
 
 
 # sy-rebuild-review-keeps-open-findings: a review of the same commit its last verdict's open
-# findings were raised on (a build that continued with no commit) closes a finding only when
-# its verdict names it verified; one left out is unanswered, never answered by omission (R9).
+# findings were raised on (a build that continued with no commit) closes none of them: each is
+# carried forward with its kind, never answered by omission or by a `verified` list (R9).
 def _same_head_reply(open_findings: list[dict[str, Any]], result: dict[str, Any]) -> Any:
     """The launcher's reply to a review of the head its last verdict was given on, whose Job
     ended with `result`: launched and observed as the lane runs it."""
@@ -2068,10 +2068,15 @@ SECURITY = {"key": "token-in-log", "kind": "security", "text": "the token is log
 NAMING = {"key": "naming", "kind": "other", "text": "the name says nothing"}
 
 
-def test_case_1_an_approval_that_leaves_the_open_security_finding_out_goes_to_a_person() -> None:
-    """CASE 1: the review of the rebuilt A approves without answering the open security finding:
-    no merge; unanswered-after-fix, for a person, with the finding held as security."""
-    reply = _same_head_reply([SECURITY], {"outcome": "approved"})
+@pytest.mark.parametrize("verified", [None, ["token-in-log"]])
+def test_case_1_an_approval_of_the_same_commit_leaves_the_security_finding_open(
+    verified: list[str] | None,
+) -> None:
+    """CASE 1 (and 5): the review of the rebuilt A approves, with or without naming the finding
+    'verified': no merge; unanswered-after-fix, for a person, the finding held as security and
+    recorded unanswered."""
+    said = {"verified": verified} if verified is not None else {}
+    reply = _same_head_reply([SECURITY], {"outcome": "approved", **said})
     assert reply["outcome"] == "unanswered-after-fix", reply
     assert [f["key"] for f in reply["detail"]["findings"]] == ["token-in-log"]
     assert reply["detail"]["findings"][0]["kind"] == "security"
@@ -2079,46 +2084,27 @@ def test_case_1_an_approval_that_leaves_the_open_security_finding_out_goes_to_a_
     assert (fix_diff["answered"], fix_diff["unanswered"]) == ([], [0]), fix_diff
 
 
-def test_case_1_an_approval_that_names_the_finding_verified_answers_it() -> None:
-    """CASE 1: the same review naming the pinned key verified approves, recorded answered."""
-    reply = _same_head_reply([SECURITY], {"outcome": "approved", "verified": ["token-in-log"]})
-    assert reply["outcome"] == "approved", reply
-    assert reply["detail"]["fix_diff"]["answered"] == [0]
-
-
-def test_case_1_one_verified_key_never_answers_two_findings_that_share_it() -> None:
-    """Two open security findings under one key: naming it verified answers neither."""
-    twin = {**SECURITY, "text": "the token is logged again"}
+def test_case_1_a_re_raise_as_other_on_the_same_commit_keeps_the_kind_security() -> None:
+    """The same review raising the finding again as 'other' answers nothing: held as security."""
+    again = {**SECURITY, "kind": "other"}
     reply = _same_head_reply(
-        [SECURITY, twin], {"outcome": "approved", "verified": ["token-in-log"]}
+        [SECURITY], {"outcome": "findings", "finding": again["key"], "findings": [again]}
     )
     assert reply["outcome"] == "unanswered-after-fix", reply
-    assert reply["detail"]["fix_diff"]["unanswered"] == [0, 1]
+    assert {f["kind"] for f in reply["detail"]["findings"]} == {"security"}
+    assert reply["detail"]["fix_diff"]["answered"] == []
 
 
-def test_case_2_a_non_blocking_finding_left_out_is_recorded_unanswered_and_does_not_hold() -> None:
-    """CASE 2: as CASE 1 with a non-blocking finding: the approval stands, and the finding is
-    recorded unanswered, never answered, unless the verdict named it."""
-    reply = _same_head_reply([NAMING], {"outcome": "approved"})
+@pytest.mark.parametrize("verified", [None, ["naming"]])
+def test_case_2_a_non_blocking_finding_is_carried_forward_and_stays_listed(
+    verified: list[str] | None,
+) -> None:
+    """CASE 2: as CASE 1 with a non-blocking finding: the approval stands, nothing is marked
+    answered, and the finding is carried unchanged on the approval (still listed on the item)."""
+    said = {"verified": verified} if verified is not None else {}
+    reply = _same_head_reply([NAMING], {"outcome": "approved", **said})
     assert reply["outcome"] == "approved", reply
     fix_diff = reply["detail"]["fix_diff"]
     assert (fix_diff["answered"], fix_diff["unanswered"]) == ([], [0]), fix_diff
-    named = _same_head_reply([NAMING], {"outcome": "approved", "verified": ["naming"]})
-    assert named["detail"]["fix_diff"]["answered"] == [0], named
-
-
-def test_the_review_worker_keeps_only_the_pinned_keys_its_verdict_names_verified() -> None:
-    """The review Job's result carries `verified`: only keys its brief pinned."""
-    from sortyard.services.worker import _verdict, _with_verified
-
-    head = "c" * 40
-    answer = json.dumps(
-        {
-            "verdict": "approve",
-            "checked": ["the token is no longer logged"],
-            "evidence": ["grep token src: nothing"],
-            "verified": ["token-in-log", "made-up"],
-        }
-    )
-    result = _with_verified(_verdict(answer, head), answer, ["token-in-log", "naming"])
-    assert result == {"outcome": "approved", "head": head, "verified": ["token-in-log"]}
+    assert reply["detail"]["findings"] == [NAMING]
+    assert "verified" not in reply["detail"]

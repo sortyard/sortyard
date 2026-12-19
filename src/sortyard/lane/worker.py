@@ -568,18 +568,6 @@ USER_FLOW_SINCE = (
 # or the fix introduced it, goes to a person (UNANSWERED_AFTER_FIX; lead, 12-08 10:00 AM ET).
 FIX_DIFF_RULE = policies.FIX_DIFF_RULE
 FIX_DIFF_REVERSE = "A person decides: answer direct (words for one more fix), waive, or withdraw."
-#: The brief field naming the keys of the open findings a review of the same commit is handed
-#: (sy-rebuild-review-keeps-open-findings): each is answered only when the verdict names it in
-#: `verified`; one left out stays open (R9).
-OPEN_PINNED = "pinned"
-#: What such a review is told: no commit since, so each open finding is checked on this commit.
-SAME_HEAD_REVIEW = (
-    " No commit was added since that review: the build continued on the same commit. Check, on "
-    "this commit, each finding below, which is still open; it is answered only if you list its "
-    'key in "verified" (the finding is fixed here); a key you leave out stays open, and an open '
-    '"security" or "data-loss" finding goes to a person. Add "verified":["<key>", ...] to your '
-    "verdict line, approve or findings. The open findings:\n"
-)
 FIX_DIFF_REVIEW = (
     " This is the review of a fix's diff, after the item's one fix round (rule fix-diff-review): "
     "check only whether the fix answers each finding the last review sent to it (below). Give "
@@ -1478,8 +1466,6 @@ def brief(
         )
         if diff_only:
             made["since"] = since
-            if isinstance(pinned := detail.get(OPEN_PINNED), list):
-                made[OPEN_PINNED] = [str(k) for k in pinned]  # what `verified` may name
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
             made["recorded"] = [found["key"] for found in recorded]  # what `fixed` answers
         blocking = detail.get("blocking")  # the table's (level 9); before, the kinds of SY-DEC-024
@@ -1503,10 +1489,9 @@ def brief(
             + _since_rule(detail.get("since"), made)
             if verify
             else f"Review the change on {made['branch']} against {work.base} and the spec."
-            + (_diff_rule(str(since), work.base) if diff_only and OPEN_PINNED not in made else "")
+            + (_diff_rule(str(since), work.base) if diff_only else "")
             + (
-                (SAME_HEAD_REVIEW if isinstance(detail.get(OPEN_PINNED), list) else FIX_DIFF_REVIEW)
-                + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
+                FIX_DIFF_REVIEW + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
                 if diff_only and isinstance(detail.get("earlier"), list)
                 else ""
             )
@@ -1824,7 +1809,7 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
     if not outside:
         return reply
     if not kept:
-        approved = {k: detail[k] for k in ("head", "dropped", "verified") if k in detail}
+        approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
         return {"outcome": "approved", "detail": {**approved, "noticed": outside}}
     detail.update(findings=kept, finding=kept[0]["key"], noticed=outside)
     return {**reply, "detail": detail}
@@ -1834,7 +1819,7 @@ def fix_diff_bounded(
     reply: Payload | None,
     earlier: Sequence[Mapping[str, Any]],
     takes: object,
-    explicit: bool = False,
+    same_head: bool = False,
 ) -> Payload | None:
     """Rule fix-diff-review on the reply of a review of a fix's diff: it can only approve, or
     put the item to a person. Which of the `earlier` findings sent to the fix it re-raised (by
@@ -1845,10 +1830,12 @@ def fix_diff_bounded(
     `unanswered-after-fix` (a decision;
     `unrunnable` on a table whose reviewing state does not name it), never another fix round.
 
-    `explicit` (a review of the same commit the findings were raised on: no fix commit since,
-    sy-rebuild-review-keeps-open-findings): an earlier finding is answered only when the reply
-    names its key in `verified`, and that key is not shared by another earlier finding nor
-    raised again; any other is unanswered, so an open security or data-loss one is held (R9)."""
+    `same_head` (a review of the same commit the findings were raised on: a build continued
+    with no commit, sy-rebuild-review-keeps-open-findings): there is no fix to read, so no
+    earlier finding is answered, whatever the reply says (a `verified` list included). Each is
+    carried forward unchanged, keeping its kind: an open security or data-loss one is held for
+    a person (R9); any other stays listed on the item (`findings` of the approval), open for
+    the fix-diff review of a new commit, the only review that can mark it fixed."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return reply
     detail = dict(reply.get("detail") or {})
@@ -1860,19 +1847,17 @@ def fix_diff_bounded(
     keys = [str(f.get("key")) for f in earlier]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
     rest = [i for i, key in enumerate(keys) if key not in raised]
-    if explicit:  # only a finding the verdict names verified is answered; silence is not
-        named = detail.get("verified")
-        said_fixed = {str(k) for k in named} if isinstance(named, list) else set()
-        rest = [i for i in rest if keys[i] in said_fixed and keys.count(keys[i]) == 1]
-    unanswered = [i for i in range(len(keys)) if i not in rest]
+    carried = [dict(earlier[i]) for i in rest] if same_head else []  # open, as they were
+    if same_head:  # the same commit: nothing was fixed, so nothing is answered
+        rest = []
     record = {
         "rule": FIX_DIFF_RULE,
         "earlier": len(keys),
         "answered": [] if cut else rest,
-        "unanswered": unanswered,
+        "unanswered": [i for i, key in enumerate(keys) if key in raised or same_head],
         **({"unknown": rest} if cut else {}),
     }
-    said = {k: detail[k] for k in ("head", "dropped", "verified") if k in detail}
+    said = {k: detail[k] for k in ("head", "dropped") if k in detail}
     # A security or data-loss finding holds whether the fix introduced it or left it unanswered
     # (the lead's decision of 12-08 10:00 AM ET, refining 06:16: the lead never merges with an
     # open security finding, so the queue does not either). A re-raised earlier finding holds
@@ -1881,15 +1866,13 @@ def fix_diff_bounded(
     graves = {str(f.get("key")) for f in earlier if f.get("kind") in BLOCKING}
     shown = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
     reraised = [f for f in shown if str(f.get("key")) in graves]
-    # Of the same commit: a blocking earlier finding neither answered nor raised again is still
-    # open, and held as the first review gave it.
-    silent = [
-        dict(earlier[i])
-        for i in unanswered
-        if explicit and earlier[i].get("kind") in BLOCKING and keys[i] not in raised
-    ]
+    # Of the same commit: an earlier finding not raised again is still open, as the first review
+    # gave it; a blocking one is held, any other stays listed on the item.
+    silent = [f for f in carried if f.get("kind") in BLOCKING]
+    listed = [f for f in carried if f.get("kind") not in BLOCKING]
     if reply.get("outcome") == "approved" and not cut and not reraised and not silent:
-        return {**reply, "detail": {**detail, "fix_diff": record}}
+        kept = {"findings": listed} if listed else {}
+        return {**reply, "detail": {**detail, **kept, "fix_diff": record}}
     held = [f for f in findings if f.get("kind") in BLOCKING or str(f.get("key")) in graves]
     held += reraised + silent
     # A re-raised earlier finding keeps the blocking kind the first review gave it, whatever the
@@ -1908,9 +1891,10 @@ def fix_diff_bounded(
     ]
     # A report cut to fit may have left out a security or data-loss problem: unknown, so held.
     if not held and not cut:
+        kept = {"findings": listed} if listed else {}
         return {
             "outcome": "approved",
-            "detail": {**said, "noticed": noticed, "fix_diff": record},
+            "detail": {**said, **kept, "noticed": noticed, "fix_diff": record},
         }
     outcome = (
         UNANSWERED_AFTER_FIX
@@ -2311,8 +2295,6 @@ def outcome_of(
             for e in grown[:16]
             if isinstance(e, Mapping) and isinstance(e.get("id"), str)
         ]
-    if MODES.get(state) == REVIEW and isinstance(keys := result.get("verified"), list):
-        detail["verified"] = [str(k)[:200] for k in keys[:64] if isinstance(k, str)]
     if MODES.get(state) == REVIEW and isinstance(ids := result.get("accepted_growth"), list):
         detail["accepted_growth"] = [str(e)[:200] for e in ids[:32] if isinstance(e, str)]
     outcome = str(result["outcome"])
@@ -2913,22 +2895,18 @@ class Launcher:
         whole = detail.get(policies.FULL_REVIEW) is True
         if MODES[state] == REVIEW and not verify and not whole and self._reviewed_commit:
             since = self._reviewed_commit(tenant, item)
-            earlier = self._last_findings(tenant, item) if self._last_findings else []
-            same = since == detail.get("head")
-            # The same commit rebuilt (a build that continued with no commit returns built on
-            # it) with the last verdict's findings open: they are handed all the same, each to
-            # be answered by key (sy-rebuild-review-keeps-open-findings, R9). With none open,
-            # the same commit gets the full review it always had.
-            if since and _HEAD.fullmatch(since) and (not same or earlier):
+            if since and _HEAD.fullmatch(since) and since != detail.get("head"):
+                earlier = self._last_findings(tenant, item) if self._last_findings else []
                 judged = bool(earlier) or self._accepted_scope(tenant, item)
                 # A fix's diff (findings sent to a fix, or a person's acceptance at a scope-growth
                 # stop) is reviewed under rule fix-diff-review; commits after an approval (a head
                 # rebuilt after planning, sy-review-before-ci CASE 3) get an ordinary review of
                 # the diff since, whose new findings block as any review's do. The reply side
-                # (`_reply`) bounds the verdict on the same condition.
-                fix_diff: dict[str, Any] = {"earlier": earlier} if judged else {}
-                if same:  # each pinned by key: answered only when named fixed (R9)
-                    fix_diff[OPEN_PINNED] = [str(f.get("key")) for f in earlier]
+                # (`_reply`) bounds the verdict on the same condition. The same commit rebuilt (a
+                # build that continued with no commit) gets the full review, handed no finding:
+                # it cannot answer one (sy-rebuild-review-keeps-open-findings; the reply side
+                # carries the open findings forward, R9).
+                fix_diff = {"earlier": earlier} if judged else {}
                 call = {**call, "detail": {**detail, "since": since, **fix_diff}}
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
@@ -3378,7 +3356,22 @@ class Launcher:
             # A recheck's review of a new head is a full verdict (R9), never a fix-diff one.
             whole = isinstance(detail, Mapping) and detail.get(policies.FULL_REVIEW) is True
             earlier = self._reviewed_commit(tenant, item) if self._reviewed_commit else None
-            if not verify and not whole and earlier is not None:  # of a fix's diff (T2)
+            # The same commit the last verdict was given on (a build continued with no commit,
+            # or a recheck of it): no fix to read, so no open finding is answered; each is
+            # carried forward, whatever brief the Job was given, a full one included
+            # (sy-rebuild-review-keeps-open-findings, R9). Only a verify round the workflow
+            # handed recorded findings answers them as it always did.
+            told = reply.get("detail") if reply is not None else None
+            head_of = detail.get("head") if isinstance(detail, Mapping) else None
+            if not head_of and isinstance(told, Mapping):
+                head_of = told.get("head")
+            same = earlier is not None and head_of == earlier
+            asked = verify and bool(detail.get("recorded"))
+            found = self._last_findings(tenant, item) if self._last_findings and same else []
+            if same and found and not asked:
+                takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
+                reply = fix_diff_bounded(reply, found, takes, same_head=True)
+            elif not verify and not whole and earlier is not None:  # of a fix's diff (T2)
                 found = self._last_findings(tenant, item) if self._last_findings else []
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
                 # Only after a fix round (findings sent to it), or after a person's acceptance at
@@ -3387,14 +3380,7 @@ class Launcher:
                 # the rule (R9): a security or data-loss finding, or a report cut to fit, is put
                 # to a person before its growth is judged, never sent to another fix.
                 if found or self._accepted_scope(tenant, item):
-                    # The same commit the last verdict was given on (a build continued with
-                    # no commit): no fix to read, so each open finding is answered only when
-                    # the verdict names it verified, whichever brief the Job was given (R9).
-                    told = reply.get("detail") if reply is not None else None
-                    head_of = detail.get("head") if isinstance(detail, Mapping) else None
-                    if not head_of and isinstance(told, Mapping):
-                        head_of = told.get("head")
-                    bounded = fix_diff_bounded(reply, found, takes, explicit=head_of == earlier)
+                    bounded = fix_diff_bounded(reply, found, takes)
                     again = None
                     if found:
                         rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []

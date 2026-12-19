@@ -505,17 +505,6 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
     return done.stdout.strip()
 
 
-def _with_verified(result: Any, answer: str, pinned: Sequence[str]) -> Any:
-    """The review result with the open findings its verdict names `verified` (only keys the
-    brief pinned: sy-rebuild-review-keeps-open-findings). A key not named stays open (R9)."""
-    said = _last_json(answer)
-    named = said.get("verified") if isinstance(said, Mapping) else None
-    keys = [k for k in pinned if isinstance(named, list) and k in named]
-    if isinstance(result, Whole):
-        return Whole({**result, "verified": keys}, result.whole)  # the digest stays the whole's
-    return {**result, "verified": keys}
-
-
 def _verdict(
     answer: str,
     head: str,
@@ -2276,9 +2265,6 @@ def _report(
             scope if isinstance(scope, Mapping) else None,
             str(brief.get("repository") or ""),
         )
-        pinned = brief.get("pinned")  # a review of the same commit: its open findings' keys
-        if isinstance(pinned, list) and verdict.get("outcome") in ("approved", "findings"):
-            verdict = _with_verified(verdict, answer, [str(k) for k in pinned])
         accepted = _accepted_growth(answer) if brief.get("scope_growth") else None
         if accepted is not None and verdict.get("outcome") in ("approved", "findings"):
             return _with_accepted(verdict, accepted)
