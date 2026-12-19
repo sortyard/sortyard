@@ -14,28 +14,56 @@ driven as tests/test_decision_answers.py drives a request. Only the owners are s
 - CASE 5. Two requests on one item are oldest first, each with its own delivery; another item's
   request is not listed.
 - CASE 6. A viewer reads; a token confined to another project gets 403; no such item is 404.
+
+sy-direction-no-silent-cut: a person's direction (the reason of an answer that carries one)
+reaches the agent whole up to 8000 characters, through the real kernel, worker and briefs
+(tests/runtime_harness); a longer one is refused with 422 naming the limit and the length
+received, and the item is unchanged.
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Callable
+import json
+import pathlib
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import psycopg
+import pytest
 
 from sortyard.api import auth, handlers
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
+from sortyard.kernel import policy as policies
 from sortyard.kernel.item import register
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import shipped
 from sortyard.lane.traces import JobTraces
-from tests.api_harness import WS, Api, Response, role_binding, running_api
+from tests.api_harness import WS, Api, FakeSignals, FakeStarts, Response, role_binding, running_api
 from tests.kernel_harness import Owners
 from tests.pg import requires_postgres
-from tests.test_decision_answers import Running, admit_body, path_of, review, unresolved
+from tests.runtime_harness import Service, drive, world
+from tests.test_decision_answers import (
+    Running,
+    admit_body,
+    escalated_with,
+    held,
+    path_of,
+    review,
+    unresolved,
+)
+from tests.test_design_stage import (
+    APPROVED,
+    DESIGN,
+    DESIGN_TABLE,
+    REVISE,
+    RISKY,
+    _unagreed,
+    each,
+    said,
+)
 from tests.worker_harness import LANE
 
 A, B, C = ("a" * 40, "b" * 40, "c" * 40)
@@ -280,3 +308,121 @@ def test_the_requests_of_an_item_show_when_they_were_delivered_and_picked_up() -
         assert requests_of(api, "no-such-item").status == 404
 
     scenario(body)
+
+
+# --- sy-direction-no-silent-cut: a person's direction reaches the agent whole, or is refused ------
+
+#: A long direction, four points, 3000 characters: past the 1000 it was cut at before.
+LONG = (
+    "1. Keep the rule in env.py alone. 2. job.py only calls it. 3. Name the Secret by label. "
+    "4. Leave the widget's reset as it is. "
+)
+LONG = (LONG * (3000 // len(LONG) + 1))[:2991] + " THE END."
+assert len(LONG) == 3000 and LONG.endswith("THE END.")
+
+
+@pytest.fixture
+def held_api() -> Iterator[Api]:
+    """The API service, its item workflows faked: items are set in place (`held`)."""
+    signals = FakeSignals(set())
+    holder: dict[str, str] = {}
+    kernel = handlers.Kernel(
+        {LANE.name: LANE}, FakeStarts(), connect=lambda: psycopg.connect(holder["conninfo"])
+    )
+    serving = running_api(signal_item=signals, kernel=kernel)
+    made = next(serving)
+    holder["conninfo"] = made.conninfo
+    yield made
+    next(serving, None)
+
+
+@requires_postgres
+@pytest.mark.parametrize("over", [policies.DIRECTION_LIMIT + 1, 9000])
+def test_a_direction_over_the_limit_is_refused_422_and_the_item_is_unchanged(
+    held_api: Api, over: int
+) -> None:
+    api = held_api
+    """CASE 3: a reason over 8000 characters on an answer that carries a direction is refused
+    with 422 naming the limit and the length received; nothing is sent or recorded."""
+    item = f"long-{over}"
+    held(api, item, "escalated", escalated_with("outcome", "stuck"))
+    before = api.ws("GET", f"/items/{item}", "viewer").body
+    reason = "x" * over
+    for answer_ in ("direct", "continue"):
+        reply = api.ws("POST", f"/items/{item}/requests", "operator",
+                       {"answer": answer_, "reason": reason})  # fmt: skip
+        assert reply.status == 422, reply.body
+        assert "8000" in reply.body["detail"] and str(over) in reply.body["detail"]
+    # A blank reason over the limit is told the limit and its length too, not a generic 422.
+    blank = api.ws("POST", f"/items/{item}/requests", "operator",
+                   {"answer": "direct", "reason": " " * over})  # fmt: skip
+    assert blank.status == 422, blank.body
+    assert "8000" in blank.body["detail"] and str(over) in blank.body["detail"], blank.body
+    assert api.signals is not None and api.signals.sent == []
+    assert api.ws("GET", f"/items/{item}", "viewer").body == before
+    assert requests_of(api, item).body["items"] == []
+    # CASE 3 and 4: at the limit, and a short reason, are taken as before.
+    ok = api.ws("POST", f"/items/{item}/requests", "operator",
+                {"answer": "direct", "reason": "y" * policies.DIRECTION_LIMIT})  # fmt: skip
+    assert ok.status == 202, ok.body
+    assert api.signals.sent[-1][1]["request"]["reason"] == "y" * policies.DIRECTION_LIMIT
+
+
+@requires_postgres
+def test_a_long_direct_answer_reaches_the_next_designers_brief_whole(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: a direct answer with a 3000-character reason: the next dispatch's brief contains
+    the reason byte for byte (quoted as data)."""
+
+    async def scenario() -> None:
+        actions = {
+            "design": each({"design": DESIGN}, {"design": DESIGN}, {"design": DESIGN}),
+            "design-review": each(REVISE, REVISE, APPROVED),
+        }
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _unagreed(w, service, "LONG-1")
+                sent = {"answer": "direct", "reason": LONG}
+                reply = w.api.ws("POST", "/items/LONG-1/requests", "operator", sent)
+                assert reply.status == 202, reply.body
+                await drive(w, service, lambda: len(w.ran) >= 5, "the directed design")
+            finally:
+                await service.kill()
+            directed = w.ran[4]
+            assert directed["mode"] == "design"
+            assert LONG in directed["text"] and json.dumps(LONG) in directed["text"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_long_continue_on_needs_direction_reaches_the_designer_whole(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: continue on a needs-direction question with a 3000-character reason: the reason
+    reaches the designer whole."""
+
+    async def scenario() -> None:
+        actions = {
+            "design": each({"needs-direction": "which App?"}, {"design": DESIGN}),
+            "design-review": said(APPROVED),
+        }
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            service = Service(w)
+            try:
+                assert w.admit("LONG-2", spec=RISKY).status == 201
+                await drive(w, service, lambda: w.states().get("LONG-2") == "escalated", "asked")
+                sent = {"answer": "continue", "reason": LONG}
+                reply = w.api.ws("POST", "/items/LONG-2/requests", "operator", sent)
+                assert reply.status == 202, reply.body
+                await drive(w, service, lambda: len(w.ran) >= 2, "the second design")
+            finally:
+                await service.kill()
+            again = w.ran[1]
+            assert again["mode"] == "design"
+            assert "A person's direction for this design (continue)" in again["text"]
+            assert LONG in again["text"]
+
+    asyncio.run(scenario())
