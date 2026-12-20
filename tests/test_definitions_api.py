@@ -217,10 +217,11 @@ def test_a_project_follows_the_noncode_stage_and_an_item_admitted_after_pins_it(
         assert set(pinned.states) == set(table.states)
         # The pin kept in the ledger is the one later reads (getItem, the launcher) go by.
         with psycopg.connect(handle.conninfo) as conn:
-            (record,) = conn.execute(
+            row = conn.execute(
                 "SELECT table_record FROM sortyard.item_pin WHERE item_id = %s", ("ITEM-N",)
             ).fetchone()
-        kept = states.from_record(record)
+        assert row is not None
+        kept = states.from_record(row[0])
         assert states.noncode_route(kept) is not None and "delivered" in kept.states
         # A marked item admitted under it is admitted, and pins it too.
         marked = handle.ws(
