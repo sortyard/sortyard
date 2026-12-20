@@ -558,13 +558,14 @@ elif action == "review-growth-accept-then-refuse-plain":
 elif action == "review-growth-first-only":
     # The first review finds one ordinary thing; the review of the first fix's diff raises a
     # security problem (held: a person directs a second fix); the review of the second fix's
-    # diff approves and accepts only the first scope growth entry its brief names.
+    # diff approves and accepts only the first scope growth entry its brief names. (The second
+    # is the one whose earlier findings, handed as data, name the held `leak`.)
     handed = brief()
     grown = handed.get("scope_growth") or []
     if "fix-diff-review" not in handed.get("text", ""):
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
-    elif len(grown) < 2:
+    elif '"leak"' not in handed.get("text", ""):
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
     else:
