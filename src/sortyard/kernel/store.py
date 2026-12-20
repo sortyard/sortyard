@@ -1304,8 +1304,14 @@ class JobLogs:
                 return 0
             placed = _placed(lines)
             left: dict[int, list[list[Any]]] | None = None
-            if placed is not None and ready:
-                placed, left = _merged(conn, pend, was, now, placed)
+            if ready:
+                # Given without cursors, each line's is `now`: pending reads are merged alike,
+                # never let go by where they end alone.
+                given_at = (
+                    placed if placed is not None else [(line[0], now, line[-1]) for line in lines]
+                )
+                merged, left = _merged(conn, pend, was, now, given_at)
+                placed = merged if placed is not None or len(merged) != len(lines) else None
             given = placed if placed is not None else [(line[0], now, line[-1]) for line in lines]
             kept: list[tuple[int, str, Any, str]] = []
             truncated, reached = False, was
@@ -1361,13 +1367,6 @@ class JobLogs:
                             " to_seen = %s WHERE id = %s",
                             (Jsonb(rest), rest[-1][1], int(rest[-1][2]), ident),
                         )
-            elif ready and reached is not None and placed is None:
-                # Lines given without cursors: every pending read the cursor reaches is kept.
-                conn.execute(
-                    f"DELETE FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
-                    " AND container = %s AND (to_at, to_seen) <= (%s, %s)",
-                    (*pend, *reached),
-                )
             if ready:
                 # A reopened log whose every read is kept no longer reads incomplete; the
                 # collector ends it again by its own rules.
