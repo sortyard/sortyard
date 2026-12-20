@@ -10,8 +10,11 @@
 --
 -- One row per read: the cursor it was read from (`was_at`, `was_seen`; NULL: from the start)
 -- and the cursor after its last line (`to_at`, `to_seen`), and its lines as a JSON array of
--- [time printed, cursor time, cursor count, text]: each line's own cursor, so a retry against
--- a cursor that moved keeps exactly the lines after it.
+-- [time printed, cursor time, cursor count, text, held]: each line's own cursor, so a retry
+-- against a cursor that moved keeps exactly the lines after it, and a keep never moves a
+-- cursor past a pending line it did not keep. `held`: a line the read held back (one not
+-- ended yet, a credential's start), kept only once its source can give no more. A log cut at
+-- its cap keeps its cursor at its last line kept; what was read past it stays here.
 --
 -- While a dispatch has a pending read, its log does not end (whole or incomplete), is not
 -- proof that a Job was collected, and no gap may be recorded for it. A pending read on a log

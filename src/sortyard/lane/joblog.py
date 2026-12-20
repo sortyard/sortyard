@@ -168,14 +168,23 @@ def _records(lines: Sequence[Line]) -> list[Sequence[Line]]:
     start = 0
     while start < len(lines):
         stop = start + 1
-        while stop < len(lines) and (
-            _OPEN_VALUE.search(lines[stop - 1][1])
-            or _open_key("\n".join(text for _, text in lines[start:stop]))
-        ):
+        # Whether the run so far has a BEGIN line with no END line after it, line by line (no
+        # match spans a newline): each line once, however long the run.
+        opened = _still_open(False, lines[start][1])
+        while stop < len(lines) and (_OPEN_VALUE.search(lines[stop - 1][1]) or opened):
+            opened = _still_open(opened, lines[stop][1])
             stop += 1
         runs.append(lines[start:stop])
         start = stop
     return runs
+
+
+def _still_open(opened: bool, text: str) -> bool:
+    """Whether a private key is open after the line `text`, given whether it was before it."""
+    begins = [m.end() for m in _KEY_BEGIN.finditer(text)]
+    if begins:
+        return not _KEY_END.search(text, begins[-1])
+    return opened and not _KEY_END.search(text)
 
 
 def _open_key(text: str) -> bool:
