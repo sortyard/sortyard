@@ -19,6 +19,7 @@ import os
 import pathlib
 import re
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 import yaml
@@ -360,26 +361,41 @@ def pytest_log(*lines: str) -> bytes:
     ).encode()
 
 
+Run = tuple[str, str | None, bytes] | tuple[str, str | None, bytes, dict[str, Any]]
+
+
 def fix_brief(
-    state: str, detail: dict[str, Any], checks: list[tuple[str, str | None, bytes]]
+    state: str,
+    detail: dict[str, Any],
+    checks: list[Run],
+    *,
+    pull: bool = True,
+    arrange: Callable[[Any, str], None] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Launch the fix Job of an item whose pull request's head has `checks` (name, conclusion,
-    log), through the launcher wired to the lane's CI adapter, and give the brief it wrote."""
+    """Launch the fix Job of an item whose work branch head has `checks` (name, conclusion,
+    log, and the fake's other check arguments), through the launcher wired to the lane's CI
+    adapter over the deployed port (the `Apps` router over the GitHub App's client), and give
+    the brief it wrote. Each run is a job of workflow run 77, attempt 1, unless it says
+    otherwise. `pull`: the work branch has its pull request open (else it is only pushed)."""
     import json
 
-    from sortyard.lane.github import CiAdapter
+    from sortyard.lane.github import CiAdapter, branch_of
     from sortyard.lane.jobs import BRIEF_KEY
     from sortyard.lane.worker import job_name
+    from sortyard.services.github_apps import Apps
     from tests.test_lane_worker import TENANT, call
     from tests.test_lane_worker import world as cluster
     from tests.test_red_carries_failure import world as github
 
     with github() as g, cluster() as w:
         g.fake.granted["walwarden"]["actions"] = "read"
-        head = g.open().head
-        for name, conclusion, log in checks:
-            g.fake.check(g.repo, head, name, conclusion, log=log, again=True)
-        w.ci_failures = CiAdapter(g.port, g.target_of).head_failures
+        head = g.open().head if pull else g.fake.push(g.repo, branch_of("ITEM-1"))
+        for name, conclusion, log, *more in checks:
+            extra = {"workflow_run": 77, **(more[0] if more else {})}
+            g.fake.check(g.repo, head, name, conclusion, log=log, again=True, **extra)
+        if arrange is not None:
+            arrange(g, head)
+        w.ci_failures = CiAdapter(Apps(g.port), g.target_of).head_failures
         w.launcher().launch(call("ITEM-1", state, 5, detail=detail))
         written: dict[str, Any] = json.loads(
             w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
@@ -451,3 +467,96 @@ def test_case_4_no_finished_run_on_the_head_the_brief_says_so() -> None:
     assert made["ci"]["said"] == NO_FINISHED_RUN + head
     assert NO_FINISHED_RUN + head in made["text"]
     assert "failed_tests" not in made["ci"]
+
+
+def test_a_later_run_still_in_progress_does_not_hide_the_finished_red_one() -> None:
+    made, _ = fix_brief(
+        "fixing-checks",
+        {"finding": "checks failed: test", "failed": ["test"]},
+        [
+            ("pytest (1)", "failure", pytest_log(f"FAILED {ONE_TEST} - AssertionError")),
+            ("pytest (1)", None, b"", {"workflow_run": 78}),
+        ],
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+def test_a_partly_finished_run_is_said_not_finished() -> None:
+    made, _ = fix_brief(
+        "fixing-checks",
+        {"finding": "checks failed: test", "failed": ["test"]},
+        [
+            ("pytest (1)", "failure", pytest_log(f"FAILED {ONE_TEST} - AssertionError")),
+            ("pytest (2)", None, b""),
+        ],
+    )
+    assert made["ci"]["pending"] == ["pytest (2)"]
+    assert "not finished" in made["ci"]["said"]
+
+
+def test_a_cancelled_shard_s_logged_failures_are_listed() -> None:
+    made, _ = fix_brief(
+        "fixing-checks",
+        {"finding": "checks failed: test", "failed": ["test"]},
+        [("pytest (2)", "cancelled", pytest_log(f"FAILED {TWO_TEST} - KeyError"))],
+    )
+    assert made["ci"]["cancelled"] == ["pytest (2)"]
+    assert made["ci"]["failed_tests"] == [{"test": TWO_TEST, "job": "pytest (2)"}]
+
+
+def test_a_work_branch_without_a_pull_request_has_its_ci_read() -> None:
+    made, head = fix_brief(
+        "fixing",
+        {"findings": [{"key": "k", "text": "a review finding", "kind": "bug"}]},
+        [("pytest (1)", "failure", pytest_log(f"ERROR {ONE_TEST} - KeyError"))],
+        pull=False,
+    )
+    assert made["ci"]["head"] == head
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+def test_an_older_parse_kept_without_error_ids_is_read_again() -> None:
+    """A read an older release kept (its FAILED-only parse named no test) is read afresh."""
+
+    def kept_by_older_release(g: Any, head: str) -> None:
+        for run in g.repo.runs[head]:
+            g.port._reads[(g.repo.full_name, run["id"])] = ("", {"failed_tests": []})
+
+    made, _ = fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix", "answered": {"answer": "direct"}},
+        [("pytest (1)", "failure", pytest_log(f"ERROR {ONE_TEST} - KeyError"))],
+        arrange=kept_by_older_release,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+def test_the_ci_section_of_a_brief_with_hundreds_of_jobs_stays_small() -> None:
+    from sortyard.lane.github import CI_BYTES
+
+    made, _ = fix_brief(
+        "fixing-checks",
+        {"finding": "checks failed: test", "failed": ["test"]},
+        [(f"pytest ({n:03d}) " + "x" * 250, "cancelled", b"") for n in range(120)],
+    )
+    import json
+
+    assert len(json.dumps(made["ci"], indent=2, sort_keys=True)) <= CI_BYTES
+    assert "cancelled" in made["ci"]["more"]
+
+
+def test_the_deployed_router_forwards_the_ci_read_to_the_repository_s_app() -> None:
+    from sortyard.lane.github import Token
+    from sortyard.services.github_apps import Apps
+
+    seen: list[tuple[str, str]] = []
+
+    class Client:
+        def head_ci(self, token: Any, repository: str, branch: str) -> dict[str, Any]:
+            seen.append((repository, branch))
+            return {"head": None}
+
+    routed = Client()
+    apps: Apps[Any] = Apps(object(), {"routed": (["walwarden/*"], routed)})
+    assert apps.head_ci(Token("t", "", {}), "walwarden/x", "sy/a@a1") == {"head": None}
+    assert seen == [("walwarden/x", "sy/a@a1")]

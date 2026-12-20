@@ -159,6 +159,8 @@ NO_FINISHED_RUN = "no finished CI run on head "
 TIMED_OUT = "timed_out"
 CI_TESTS = 50  # failed tests listed at most
 CI_TEXT = 300  # characters of a test id or job name
+CI_JOBS = 50  # job names listed at most in each of its lists
+CI_BYTES = 32_768  # characters of the whole section as the brief serializes it, at most
 NO_RUN = "no check run started for head "
 # A head GitHub runs no check for because its pull request conflicts with the base branch
 # (GitHub starts no pull_request workflow then): red at once, for a fix that merges the base.
@@ -1481,8 +1483,32 @@ def base_green(port: GitHub, target: Target, detail: Mapping[str, Any]) -> bool 
     return None
 
 
-def _when(run: Check) -> tuple[str, int]:
-    return run.at, run.id
+def _ci_capped(made: dict[str, Any]) -> dict[str, Any]:
+    """The CI section held to `CI_TESTS` tests and `CI_JOBS` names per list, then to `CI_BYTES`
+    as the brief serializes it, by halving its longest list until it fits; what each list left
+    out is counted in `more` (sy-fix-brief-carries-ci-failures)."""
+    more: dict[str, int] = {}
+
+    def cut(key: str, keep: int) -> None:
+        if len(made[key]) > keep:
+            more[key] = more.get(key, 0) + len(made[key]) - keep
+            made[key] = made[key][:keep]
+
+    for key, value in list(made.items()):
+        if isinstance(value, list):
+            cut(key, CI_TESTS if key == "failed_tests" else CI_JOBS)
+    while len(json.dumps({**made, "more": more}, indent=2, sort_keys=True)) > CI_BYTES:
+        longest = max(
+            (k for k, v in made.items() if isinstance(v, list)),
+            key=lambda k: len(made[k]),
+            default=None,
+        )
+        if longest is None or not made[longest]:
+            break
+        cut(longest, len(made[longest]) // 2)
+    if more:
+        made["more"] = {key: f"{count} more, not listed" for key, count in more.items()}
+    return made
 
 
 class CiAdapter(_Adapter):
@@ -1550,56 +1576,52 @@ class CiAdapter(_Adapter):
         return {"pull": pull.number, "head": pull.head, **named, "checks": names}
 
     def head_failures(self, tenant: str, item: str) -> dict[str, Any]:
-        """What the newest finished CI on the item's pull request's head said, for its fix brief
-        (sy-fix-brief-carries-ci-failures): the lane reads CI as the GitHub App, the fixer never
-        does. Each check's latest run counts (a sharded job's shards each their own); a failed
-        one's own log is read for the failed test ids pytest's FAILED and ERROR lines name, each
-        with its job; jobs that ended by timeout or cancel are named. At most `CI_TESTS` tests.
-        No finished run on the head says so (`NO_FINISHED_RUN`). Read only: no write, no
-        re-run. Raises `GitHubError` when the pull request or its checks cannot be read."""
+        """What the newest finished CI on the item's work branch head (the commit its fixer
+        clones) said, for its fix brief (sy-fix-brief-carries-ci-failures): the lane reads CI
+        as the GitHub App, through the port's `head_ci` (the repository's routed App), the fixer
+        never does. The failed test ids pytest's FAILED and ERROR lines name in every job that
+        did not pass, each with its job; the jobs that ended by timeout or cancel; and the jobs
+        whose logs could not be read. Every list is capped (`CI_TESTS`, `CI_JOBS`, `CI_TEXT`)
+        and the whole is held to `CI_BYTES` serialized. No finished run on the head says so
+        (`NO_FINISHED_RUN`). Read only. Raises when the port cannot read CI or the read fails."""
         target = self._target_of(tenant, item)
         token = self._port.token(target.repository, HEAD_READS)
-        pull = self._port.find_pull(token, target.repository, target.branch_of(item))
-        if pull is None:
-            return {"data": CI_DATA, "head": None, "said": "no pull request for the work branch"}
-        latest: dict[str, Check] = {}
-        for run in sorted(self._port.checks(token, target.repository, pull.head), key=_when):
-            latest[run.name] = run
-        done = [run for run in latest.values() if run.done]
-        made: dict[str, Any] = {"data": CI_DATA, "head": pull.head}
-        if not done:
-            return {**made, "said": NO_FINISHED_RUN + pull.head}
-        read = getattr(self._port, "job_failure", None)
+        read = getattr(self._port, "head_ci", None)
+        if read is None:
+            raise GitHubError(0, "GET", "head_ci", "this GitHub port reads no CI")
+        said = read(token, target.repository, target.branch_of(item))
+        made: dict[str, Any] = {"data": CI_DATA, "head": said.get("head")}
+        if said.get("head") is None:
+            return {**made, "said": "the work branch is not on GitHub"}
+        head = str(said["head"])
+        jobs = [job for job in said.get("jobs") or () if isinstance(job, Mapping)]
+        if not jobs:
+            return {**made, "said": NO_FINISHED_RUN + head}
         tests: list[dict[str, str]] = []
-        unread: list[str] = []
-        for run in done:
-            if run.conclusion not in ("failure", TIMED_OUT) or read is None:
-                continue
-            try:
-                said = read(target.repository, int(run.id)) if run.id else None
-            except (GitHubError, ValueError, TypeError, KeyError, OSError):
-                said = None
-            if not isinstance(said, Mapping):
-                unread.append(run.name)
-                continue
-            for test in said.get("failed_tests") or ():
+        for job in jobs:
+            for test in job.get("failed_tests") or ():
                 if isinstance(test, Mapping) and test.get("test"):
-                    tests.append({"test": str(test["test"])[:CI_TEXT], "job": run.name[:CI_TEXT]})
-        kept = list({(t["test"], t["job"]): t for t in tests}.values())
-        made |= {
-            "failed_checks": sorted(run.name for run in done if run.failed),
-            "failed_tests": kept[:CI_TESTS],
-            "timed_out": sorted(run.name for run in done if run.conclusion == TIMED_OUT),
-            "cancelled": sorted(run.name for run in done if run.cancelled),
+                    entry = {"test": str(test["test"])[:CI_TEXT], "job": str(job["name"])[:CI_TEXT]}
+                    if entry not in tests:
+                        tests.append(entry)
+
+        def named(names: Any) -> list[str]:
+            return sorted({str(name)[:CI_TEXT] for name in names})
+
+        lists = {
+            "failed_checks": named(j["name"] for j in jobs if j.get("conclusion") not in PASSED),
+            "timed_out": named(j["name"] for j in jobs if j.get("conclusion") == TIMED_OUT),
+            "cancelled": named(j["name"] for j in jobs if j.get("conclusion") == "cancelled"),
+            "unread": named(j["name"] for j in jobs if j.get("read") is False),
+            "pending": named(said.get("pending") or ()),
         }
-        if len(kept) > CI_TESTS:
-            made["more"] = f"{len(kept) - CI_TESTS} more failed tests, not listed"
-        if unread:
-            made["unread"] = sorted(unread)  # failed, and their logs could not be read
-        pending = sorted(run.name for run in latest.values() if not run.done)
-        if pending:
-            made["pending"] = pending
-        return made
+        if not said.get("finished", True):
+            made["said"] = "the run on the head is not finished: what its finished jobs said"
+        made["failed_tests"] = tests
+        for key, names in lists.items():
+            if names or key in ("failed_checks", "timed_out", "cancelled"):
+                made[key] = names
+        return _ci_capped(made)
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:

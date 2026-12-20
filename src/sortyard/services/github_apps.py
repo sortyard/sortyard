@@ -136,6 +136,11 @@ class Apps(Generic[C]):
     ) -> dict[str, Any] | str:
         return self.of(repository).failed_output(token, repository, sha, names, call)
 
+    def head_ci(self, token: Token, repository: str, branch: str) -> dict[str, Any]:
+        """What CI said on a work branch's head, for its fix brief, read by the App that serves
+        the repository (sy-fix-brief-carries-ci-failures)."""
+        return self.of(repository).head_ci(token, repository, branch)
+
     def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
         self.of(repository).rerun_job(token, repository, run_id)
 

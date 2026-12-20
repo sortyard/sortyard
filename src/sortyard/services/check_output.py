@@ -144,6 +144,12 @@ EVIDENCE, WORKFLOW_BYTES = 20.0, 1_000_000
 # its caller's deadline leaves: a stalled database (a lock, a host that does not answer) costs a
 # look at most this much each time, and the look goes on as if nothing were kept.
 KEPT = 3.0
+# Seconds the whole CI read of a fix brief may take (`head_ci`: the branch, its checks, the
+# attempt's jobs and every log), shared by all its requests: the launcher reads it inside its
+# owner step, which must keep the time to make the Job after it.
+CI_SECONDS = 20.0
+# Conclusions of a job whose log is not read for a fix brief: it passed, or did not run.
+PASSED_JOBS = frozenset({"success", "skipped", "neutral"})
 # A workflow file's path: a `.yml` or `.yaml` file directly in `.github/workflows` (its name may
 # hold an `@`). A run's `path` names its workflow file, and may carry the ref it was read at after
 # an `@` (`.github/workflows/build.yml@main`): `workflow_file` reads it.
@@ -698,16 +704,110 @@ class CheckOutput(HttpGitHub):
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
 
-    def job_failure(self, repository: str, job: int, seconds: float = 60.0) -> dict[str, Any]:
-        """What one failed job's own log names (`failure`: its failed steps and tests), read
-        within `seconds` (sy-fix-brief-carries-ci-failures): the fix brief's CI failures, read by
-        the lane, never by the fixer. Raises when it cannot be read."""
+    def head_ci(
+        self, token: Token, repository: str, branch: str, seconds: float = CI_SECONDS
+    ) -> dict[str, Any]:
+        """What CI said on the head of `branch` (the commit the fixer clones), for the fix brief
+        (sy-fix-brief-carries-ci-failures): the lane reads it as the GitHub App, the fixer never
+        does. All of it is read within one `seconds` deadline, shared by every request.
+
+        The run read is a finished workflow attempt on that head: the attempt of the newest
+        completed check run (a later run still in progress never hides it), whose jobs are read
+        from that attempt's own listing, and which is finished only when every job listed in it
+        is (`pending` names those that are not). Without that listing (no workflow run behind
+        the checks), each check's newest completed run stands for its job. Every completed job
+        that did not pass (failed, timed out or cancelled: a cancelled shard may have logged
+        failures first) has its own log read afresh, never a parse kept from before, for the
+        test ids pytest's FAILED and ERROR lines name. Jobs whose logs were not read in time,
+        or not at all, are `unread`. `head` is None when the branch is not there. Raises
+        `GitHubError` when the branch or its checks cannot be read."""
         deadline = time.monotonic() + seconds
-        logs = self._logs_token(repository, deadline)
-        _, read = self._direct(logs, repository, job, deadline)
-        if read is None:
-            raise GitHubError(0, "GET", f"/repos/{repository}/actions/jobs/{job}/logs", "unread")
-        return dict(read)
+        path = f"/repos/{repository}/branches/{branch}"
+        try:
+            head = str(self._json(path, token, deadline)["commit"]["sha"])
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            return {"head": None}
+        runs = self._runs(token, repository, head, deadline)
+        done = sorted((run for run in runs if run.done), key=lambda run: (run.at, run.id))
+        if not done:
+            return {"head": head, "finished": False}
+        jobs: list[dict[str, Any]] = []
+        pending: list[str] = []
+        logs: Token | None = None
+        try:
+            logs = self._logs_token(repository, deadline)
+            newest = next((run for run in reversed(done) if run.failed), done[-1])
+            at = self._attempt(logs, repository, newest.id, deadline) if newest.id else None
+            if at is not None:
+                listed, whole = self._listed(logs, repository, at[0], at[1], deadline)
+                for each in listed:
+                    if not isinstance(each.get("id"), int):
+                        continue
+                    if each.get("status") != "completed":
+                        pending.append(clean(each.get("name")))
+                        continue
+                    jobs.append(
+                        {
+                            "name": clean(each.get("name")),
+                            "id": each["id"],
+                            "conclusion": each.get("conclusion"),
+                        }
+                    )
+                if not whole:
+                    pending.append("(jobs of the run not listed)")
+        except FAILED:
+            jobs, pending = [], []
+        if not jobs:  # no workflow attempt behind the checks: each name's newest finished run
+            latest = {run.name: run for run in done}
+            jobs = [
+                {"name": run.name, "id": run.id, "conclusion": run.conclusion}
+                for run in latest.values()
+            ]
+            pending = sorted({run.name for run in runs if not run.done} - set(latest))
+        for job in jobs:
+            if job["conclusion"] in PASSED_JOBS:
+                continue
+            job["read"] = False
+            if logs is None or not job["id"] or time.monotonic() >= deadline:
+                continue
+            try:
+                whole_log, tests, total = self._log(logs, repository, int(job["id"]), deadline)
+            except FAILED:
+                continue
+            job["read"], job["failed_tests"] = True, tests
+            made = {**failure("", []), "failed_tests": tests}
+            done_read = (
+                self._tail(whole_log),
+                {**made, **({"summary_line": total} if total else {})},
+            )
+            self._reads[(repository, int(job["id"]))] = done_read  # refreshes an older parse
+            self._keep(repository, int(job["id"]), done_read, deadline, refresh=True)
+        return {"head": head, "finished": not pending, "jobs": jobs, "pending": pending}
+
+    def _runs(self, token: Token, repository: str, sha: str, deadline: float) -> list[Check]:
+        """Every check run of `sha`, each page read within `deadline`."""
+        runs: list[Check] = []
+        path, page = f"/repos/{repository}/commits/{sha}/check-runs", 1
+        while True:
+            query = urllib.parse.urlencode({"per_page": 100, "page": page})
+            reply = json.loads(self._get(path, token, deadline, LISTING, query)[0])
+            got = [run for run in reply["check_runs"] if isinstance(run, dict)]
+            runs += [
+                Check(
+                    str(run["name"]),
+                    str(run["status"]),
+                    run["conclusion"],
+                    str(run.get("completed_at") or run.get("started_at") or ""),
+                    int(run.get("id") or 0),
+                    str(run.get("started_at") or ""),
+                )
+                for run in got
+            ]
+            if not got or len(runs) >= int(reply["total_count"]):
+                return runs
+            page += 1
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no
@@ -891,17 +991,25 @@ class CheckOutput(HttpGitHub):
             return None
         return str(row[0]), dict(row[1])
 
-    def _keep(self, repository: str, job: int, done: tuple[str, Read], deadline: float) -> None:
+    def _keep(
+        self,
+        repository: str,
+        job: int,
+        done: tuple[str, Read],
+        deadline: float,
+        refresh: bool = False,
+    ) -> None:
         """Keep a run's read in the database (the first one stays, unless it is a failed read
-        kept before failed reads were not); a failed or late write loses it."""
+        kept before failed reads were not, or `refresh`: a fresh read of the whole log replaces
+        a parse an older release kept); a failed or late write loses it."""
         try:
             with self._database(deadline) as conn:
                 conn.execute(
                     "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
                     " VALUES (%s, %s, %s, %s) ON CONFLICT (repository, run_id) DO UPDATE"
                     " SET tail = EXCLUDED.tail, failure = EXCLUDED.failure"
-                    " WHERE sortyard.check_run_read.failure = 'null'::jsonb",
-                    (repository, job, done[0], Jsonb(done[1])),
+                    " WHERE sortyard.check_run_read.failure = 'null'::jsonb OR %s",
+                    (repository, job, done[0], Jsonb(done[1]), refresh),
                 )
         except (psycopg.Error, TimeoutError):
             pass
