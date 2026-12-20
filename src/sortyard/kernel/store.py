@@ -1031,44 +1031,159 @@ def _placed(lines: Sequence[Any]) -> list[PendingLine] | None:
     return None
 
 
+def _aligned(old: Sequence[tuple[str, bool]], ref: Sequence[str], hint: int) -> int | None:
+    """Where in `ref` the first of `old` (text, held back) is (negative: before ref's first),
+    reading both as windows of the same lines at one time: the offset whose overlap matches
+    by text (a line held back, by the start of its rest), the ordinal one (`hint`) first,
+    else the one with the longest overlap. None: no overlap matches (rotation shifts a read's
+    counts, so a count alone never says two lines are one)."""
+
+    def one(line: tuple[str, bool], other: str) -> bool:
+        return line[0] == other or (line[1] and bool(line[0]) and other.startswith(line[0]))
+
+    def fits(at: int) -> int:
+        pairs = [(i, at + i) for i in range(len(old)) if 0 <= at + i < len(ref)]
+        if pairs and all(one(old[i], ref[j]) for i, j in pairs):
+            return len(pairs)
+        return 0
+
+    if fits(hint):
+        return hint
+    best, found = 0, None
+    for at in range(-len(old) + 1, len(ref)):
+        size = fits(at)
+        if size > best:
+            best, found = size, at
+    return found
+
+
+def _pending_line(line: Sequence[Any]) -> tuple[PendingLine, list[Any]]:
+    at, pos = datetime.fromisoformat(line[0]), (datetime.fromisoformat(line[1]), int(line[2]))
+    return (at, pos, str(line[3])), list(line)
+
+
+def _raw(texts: Sequence[str]) -> tuple[list[str], list[int]]:
+    """Records' lines (a record is lines joined by newlines), and the record each came from."""
+    out: list[str] = []
+    owner: list[int] = []
+    for n, text in enumerate(texts):
+        for part in text.split("\n"):
+            out.append(part)
+            owner.append(n)
+    return out, owner
+
+
 def _merged(
     conn: Conn,
     pend: tuple[str, str, int, str, str],
     was: Cursor | None,
     now: Cursor,
     lines: Sequence[PendingLine],
-) -> list[PendingLine]:
-    """`lines`, with every line of the container's pending reads after `was` and up to `now`
-    that no later read covers, in cursor order. A read covers its span, from its first line's
-    time to the cursor after its last: within it, its own lines are the line's copy (a record
-    an earlier read held back alone is part of a later read's whole record). A line outside
-    every later span (the prefix a read of a rotated log lacks) is kept from the read that
-    has it."""
-    found: dict[Cursor, PendingLine] = {pos: (at, pos, text) for at, pos, text in lines}
-    spans = [(lines[0][0], lines[-1][1])] if lines else []
+) -> tuple[list[PendingLine], dict[int, list[list[Any]]]]:
+    """`lines`, with every line of the container's pending reads (newest read first) that
+    neither they, a newer read, nor the kept log has and that is not past `now`, in log
+    order; and, by pending read, the lines of it still not kept (empty: all are).
+
+    What is kept (the kept log, then `lines`, then what older reads add) is one window of the
+    container's log: a pending line inside it is in it; one before its first time is a prefix
+    a later read lacked (rotated away) and is kept. At the window's first time a read's count
+    says nothing (a read of a rotated log counts from its own first line), so there its lines
+    are matched to the window's by text (`_aligned`): one that matches none is kept, never
+    taken for another line."""
+    merged: list[PendingLine] = list(lines)
     rows = conn.execute(
-        f"SELECT lines FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
-        " AND container = %s ORDER BY read_at DESC, to_at DESC, to_seen DESC",
+        f"SELECT id, lines FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
+        " AND container = %s ORDER BY read_at DESC, id DESC",
         pend,
     ).fetchall()
-    for (read,) in rows:
-        taken: list[PendingLine] = []
-        for at_text, pos_at, pos_seen, text, *_ in read:
-            at, pos = (
-                datetime.fromisoformat(at_text),
-                (datetime.fromisoformat(pos_at), int(pos_seen)),
-            )
-            if (was is not None and pos <= was) or pos > now or pos in found:
+    left: dict[int, list[list[Any]]] = {}
+    if not rows:
+        return merged, left
+    # The kept window's first time and its records then, and its end (the cursor).
+    start: Any = None
+    kept_first: list[str] = []
+    if was is not None:
+        # Where this Job's container was first kept; kept before it was recorded, the first
+        # line any pod's container of that name kept.
+        first = conn.execute(
+            "SELECT coalesce(c.first_at, (SELECT min(at) FROM sortyard.job_log_line AS l"
+            "  WHERE (l.workspace_id, l.item_id, l.dispatch)"
+            "  = (c.workspace_id, c.item_id, c.dispatch) AND l.container = c.container))"
+            " FROM sortyard.job_log_cursor AS c"
+            " WHERE (c.workspace_id, c.item_id, c.dispatch) = (%s, %s, %s)"
+            " AND c.job = %s AND c.container = %s",
+            pend,
+        ).fetchone()
+        start = first[0] if first else None
+        if start is not None:
+            kept_first = [
+                str(text)
+                for (text,) in conn.execute(
+                    f"SELECT text FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
+                    " AND at = %s ORDER BY seq",
+                    (*pend[:3], pend[4], start),
+                ).fetchall()
+            ]
+    for ident, read in rows:
+        rest: list[list[Any]] = []
+        olds = [_pending_line(raw) for raw in read]
+        begin = start if start is not None else (merged[0][0] if merged else None)
+        ends = [p for p in (was, merged[-1][1] if merged else None) if p is not None]
+        if begin is None or not ends:  # nothing kept, nothing given: each up to `now`
+            for line, whole in olds:
+                if line[1] > now:
+                    rest.append(whole)
+                else:
+                    merged.append(line)
+            merged.sort(key=lambda line: line[1])
+            left[int(ident)] = rest
+            continue
+        end = max(ends)
+        tied = [(line, whole) for line, whole in olds if line[0] == begin]
+        ref = kept_first + [line[2] for line in merged if line[0] == begin and start == begin]
+        if start is None:
+            ref = [line[2] for line in merged if line[0] == begin]
+        placed_before: list[PendingLine] = []
+        covered: set[int] = set()
+        if tied:
+            old_raw, owner = _raw([line[2] for line, _ in tied])
+            ref_raw, _ = _raw(ref)
+            held = [len(whole) > 4 and bool(whole[4]) for _, whole in tied]
+            where = _aligned([(t, held[owner[i]]) for i, t in enumerate(old_raw)], ref_raw, 0)
+            for i in range(len(old_raw)):
+                spot = None if where is None else where + i
+                if spot is not None and 0 <= spot < len(ref_raw):
+                    covered.add(owner[i])
+            if where is not None:
+                for n, (line, _) in enumerate(tied):
+                    parts = [i for i in range(len(old_raw)) if owner[i] == n]
+                    if n not in covered and all(where + i < 0 for i in parts):
+                        placed_before.append(line)
+                        covered.add(n)
+            else:  # matches nothing: kept, before the window's lines then
+                placed_before = [line for line, _ in tied]
+                covered = set(range(len(tied)))
+        ties = 0
+        for line, whole in olds:
+            if line[0] == begin:
+                n = ties
+                ties += 1
+                if n in covered:
+                    continue
+            elif line[0] < begin:
+                placed_before.append(line)
                 continue
-            if all(pos[0] < start or at > end[0] for start, end in spans):
-                taken.append((at, pos, str(text)))
-        if read:
-            first, last = read[0], read[-1]
-            spans.append(
-                (datetime.fromisoformat(first[0]), (datetime.fromisoformat(last[1]), int(last[2])))
-            )
-        found.update((line[1], line) for line in taken)
-    return [found[pos] for pos in sorted(found)]
+            # Past the window's first time: in the window up to its end; after it, kept up to
+            # `now`, the rest pending.
+            if line[1] <= end:
+                continue
+            if line[1] > now:
+                rest.append(whole)
+            else:
+                merged.append(line)
+        merged[0:0] = placed_before
+        left[int(ident)] = rest
+    return merged, left
 
 
 def _reopen(conn: Conn, key: tuple[str, str, int]) -> None:
@@ -1188,8 +1303,9 @@ class JobLogs:
             if done or (None if held is None else (held[0], int(held[1]))) != was:
                 return 0
             placed = _placed(lines)
+            left: dict[int, list[list[Any]]] | None = None
             if placed is not None and ready:
-                placed = _merged(conn, pend, was, now, placed)
+                placed, left = _merged(conn, pend, was, now, placed)
             given = placed if placed is not None else [(line[0], now, line[-1]) for line in lines]
             kept: list[tuple[int, str, Any, str]] = []
             truncated, reached = False, was
@@ -1221,13 +1337,32 @@ class JobLogs:
                     " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen",
                     (*key, job, container, *reached),
                 )
+                if ready and was is None and kept and kept[0][1] == container:
+                    # Where its kept window begins: its first line kept.
+                    conn.execute(
+                        "UPDATE sortyard.job_log_cursor SET first_at = %s"
+                        f" WHERE {_KEY} AND job = %s AND container = %s",
+                        (kept[0][2], *key, job, container),
+                    )
             conn.execute(
                 f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
                 (count + len(kept), size, truncated, *key),
             )
-            if ready and reached is not None:
-                # Every pending read the cursor reaches is kept now, in the same transaction;
-                # one it does not reach stays.
+            if ready and left is not None and not truncated:
+                # In the same transaction, each pending read merged keeps only its lines not
+                # kept (past `now`); one with none left is let go. Cut at the cap, every read
+                # stays pending as evidence.
+                for ident, rest in left.items():
+                    if not rest:
+                        conn.execute("DELETE FROM sortyard.job_log_pending WHERE id = %s", (ident,))
+                    else:
+                        conn.execute(
+                            "UPDATE sortyard.job_log_pending SET lines = %s, to_at = %s,"
+                            " to_seen = %s WHERE id = %s",
+                            (Jsonb(rest), rest[-1][1], int(rest[-1][2]), ident),
+                        )
+            elif ready and reached is not None and placed is None:
+                # Lines given without cursors: every pending read the cursor reaches is kept.
                 conn.execute(
                     f"DELETE FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
                     " AND container = %s AND (to_at, to_seen) <= (%s, %s)",
@@ -1275,29 +1410,30 @@ class JobLogs:
             if row[0]:
                 _reopen(conn, key)
             to = every[-1][1]
-            # The same end read again (a line not ended yet, longer now): the later read's.
+            body = [
+                [at.isoformat(), pos[0].isoformat(), pos[1], text, n >= len(lines)]
+                for n, (at, pos, text) in enumerate(every)
+            ]
+            # Every read its own row, never written over by another: a read of a rotated log
+            # may end where one holding its lost prefix does. The same read again is one row.
             conn.execute(
-                "INSERT INTO sortyard.job_log_pending AS p"
+                "INSERT INTO sortyard.job_log_pending"
                 " (workspace_id, item_id, dispatch, job, container, to_at, to_seen,"
                 "  was_at, was_seen, lines)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
-                " ON CONFLICT (workspace_id, item_id, dispatch, job, container, to_at, to_seen)"
-                " DO UPDATE SET was_at = EXCLUDED.was_at, was_seen = EXCLUDED.was_seen,"
-                "  lines = EXCLUDED.lines, read_at = now()"
-                " WHERE p.was_at IS NULL OR (EXCLUDED.was_at IS NOT NULL"
-                "  AND (EXCLUDED.was_at, EXCLUDED.was_seen) >= (p.was_at, p.was_seen))",
+                " SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s WHERE NOT EXISTS ("
+                f"  SELECT 1 FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
+                "   AND container = %s AND lines = %s)",
                 (
                     *key,
                     job,
                     container,
                     *to,
                     *(was if was is not None else (None, None)),
-                    Jsonb(
-                        [
-                            [at.isoformat(), pos[0].isoformat(), pos[1], text, n >= len(lines)]
-                            for n, (at, pos, text) in enumerate(every)
-                        ]
-                    ),
+                    Jsonb(body),
+                    *key,
+                    job,
+                    container,
+                    Jsonb(body),
                 ),
             )
             return True
