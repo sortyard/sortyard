@@ -524,6 +524,17 @@ elif action == "review-growth-accept-then-security":
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
+elif action == "review-growth-security":
+    # sy-scope-growth-record-not-hold: the first review finds one ordinary thing; the review of
+    # the fix's diff raises a security problem about the growth it is told of.
+    handed = brief()
+    if "fix-diff-review" in handed.get("text", "") and handed.get("scope_growth"):
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "growth-leak", "text": "The new migration grants a public role write.",
+             "kind": "security"}]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
 elif action == "review-growth-accept-then-refuse-plain":
     # sy-plain-retry-fresh-review, plain-scope-waive-bypasses-hold: as review-growth-accept,
     # until the review of a fix after the waive (its growth names no `unlisted` entry): it is

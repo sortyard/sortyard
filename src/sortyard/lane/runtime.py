@@ -253,9 +253,34 @@ def _ended_job(reply: Payload | None) -> Payload | None:
     return None if reply is None else {**reply, JOB_ENDED: True}
 
 
-def pull_body(spec: ItemSpec) -> str:
-    """The body of the item's pull request: it names the item."""
-    return f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
+#: The heading of the pull request body's list of the scope growth its fix rounds recorded
+#: (sy-scope-growth-record-not-hold, CASE 2).
+GROWTH_HEADING = "Scope growth noticed (recorded, not held)"
+
+
+def pull_body(spec: ItemSpec, growth: Sequence[Mapping[str, Any]] = ()) -> str:
+    """The body of the item's pull request: it names the item, and lists the scope growth its
+    fix rounds recorded as noticed (`growth`, `Items.recorded_growth`), if any."""
+    body = f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
+    if growth:
+        listed = "".join(f"- {g.get('kind')}: `{g.get('path')}`\n" for g in growth)
+        body += f"\n## {GROWTH_HEADING}\n\n{listed}"
+    return body
+
+
+def _growth(items: Any, spec: ItemSpec, reply: Payload | None = None) -> list[dict[str, str]]:
+    """The scope growth the item's fix rounds recorded, as its store reads it (none without),
+    and then what the fix's `reply` (not yet recorded) found, once per kind and path."""
+    read = getattr(items, "recorded_growth", None)
+    found = list(read(spec.tenant, spec.item)) if read is not None else []
+    detail = (reply or {}).get("detail")
+    new = detail.get("scope_growth") if isinstance(detail, Mapping) else None
+    seen = {(g.get("kind"), g.get("path")) for g in found}
+    for g in new if isinstance(new, list) else []:
+        if isinstance(g, Mapping) and (g.get("kind"), g.get("path")) not in seen:
+            seen.add((g.get("kind"), g.get("path")))
+            found.append({"kind": str(g.get("kind")), "path": str(g.get("path"))})
+    return found
 
 
 def _pull_at_approval(stay: Payload) -> bool:
@@ -265,15 +290,21 @@ def _pull_at_approval(stay: Payload) -> bool:
     return isinstance(detail, Mapping) and detail.get(PULL_AT_APPROVAL) is True
 
 
-def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
+def ensure_pull(
+    port: GitHub, spec: ItemSpec, items: Any = None, reply: Payload | None = None
+) -> None:
     """Open the item's pull request unless its branch (its admission's: `branch_of`) has one
-    that is open or merged."""
+    that is open or merged; an open one whose body does not yet list the scope growth the
+    item's fix rounds recorded (read from `items`, and the fix `reply` being opened for) gets
+    its body written again with it (sy-scope-growth-record-not-hold, CASE 2)."""
+    growth = _growth(items, spec, reply)
     PushAdapter(port).ensure(
         spec.repository,
         branch_of(spec.item, spec.admission, spec.pushed),
         base=spec.base,
         title=spec.title,
-        body=pull_body(spec),
+        body=pull_body(spec, growth),
+        refresh=bool(growth),
     )
 
 
@@ -620,7 +651,7 @@ def build(
                 f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
             )
         try:
-            ensure_pull(github, spec)
+            ensure_pull(github, spec, items, reply)
         except BranchUnknown as unknown:  # never guessed: the item stops for a person
             said = f"{unknown} (the Job reported {reply['outcome']})"
             return {"outcome": ENDED, "detail": {"reason": said[:500], "route": "failure"}}
@@ -672,7 +703,15 @@ def build(
         # branch cannot be read from its own push records stops for a person: none is guessed.
         try:
             to = target(tenant, item)
-            now = push.look(adapter, stay, to, title=spec.title, body=pull_body(spec))
+            growth = _growth(items, spec)
+            now = push.look(
+                adapter,
+                stay,
+                to,
+                title=spec.title,
+                body=pull_body(spec, growth),
+                refresh=bool(growth),
+            )
         except BranchUnknown as unknown:
             return {"outcome": ENDED, "detail": {"reason": str(unknown)[:500], "route": "failure"}}
         if not now.detail.get("closed") or stay.get("cause") == LIMIT_STATUS:
@@ -680,7 +719,7 @@ def build(
         why = "pull request closed unmerged again"  # opened again once only: no third one
         try:
             if now.detail["closed"] < 2:  # closed unmerged: opened again for the next pass
-                ensure_pull(github, spec)
+                ensure_pull(github, spec, items)
                 return None
         except GitHubError as error:  # GitHub will not open one (its branch is gone, say)
             if not refused(error):

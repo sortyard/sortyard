@@ -317,6 +317,7 @@ class FakePull:
     removed: list[tuple[str, str, str]] = field(default_factory=list)
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
+    body: str | None = None  # its description, as opened or last edited
 
 
 @dataclass
@@ -1018,17 +1019,20 @@ class FakeGitHub:
         pull = FakePull(
             len(repo.pulls) + 1, body["head"], body["base"], body.get("title", ""), head, base
         )
+        pull.body = body.get("body")
         repo.pulls.append(pull)
         return 201, self._pull(repo, pull, full=True)
 
     def _pulls_update(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
     ) -> Any:
-        """Only a state change is modelled: closing a merged pull request is refused, as
-        GitHub refuses it; reopening one whose branch is gone is refused too."""
+        """Only a state or body change is modelled: closing a merged pull request is refused,
+        as GitHub refuses it; reopening one whose branch is gone is refused too."""
         pull = self._find(repo, params)
-        if set(body) - {"state"}:
-            raise Refused(422, "only state is modelled by this fake")
+        if set(body) - {"state", "body"}:
+            raise Refused(422, "only state and body are modelled by this fake")
+        if "body" in body:
+            pull.body = body["body"]
         if body.get("state") == "closed":
             if pull.merged:
                 raise Refused(422, "Validation Failed")
@@ -1682,7 +1686,7 @@ class FakeGitHub:
             "node_id": f"PR_{pull.number}",
             "number": pull.number,
             "title": pull.title,
-            "body": None,
+            "body": pull.body,
             "state": "open" if pull.open else "closed",
             "locked": False,
             "user": self._user(owner),

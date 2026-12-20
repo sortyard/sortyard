@@ -529,16 +529,18 @@ def test_a_fix_that_grows_the_scope_is_reported_to_the_diff_reviewer_who_accepts
 
 
 @requires_postgres
-def test_scope_growth_the_diff_reviewer_does_not_accept_holds_the_item_for_a_person(
+def test_scope_growth_a_fix_makes_is_recorded_never_held_for_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 2: an approval of the fix's diff that does not accept the growth reported to it is
-    no acceptance: the item is held for a person, the growth as findings a direct would send."""
+    """sy-scope-growth-record-not-hold. CASE 1: a fix touching files its spec does not name
+    (more migrations than the scan lists, so an `unlisted` entry too), whose diff's reviewer
+    approves and accepts none of it, never stops for a person: the item goes on to merged.
+    CASE 2: the growth is listed on the item (its findings, as noticed) and in the PR body."""
 
     async def scenario() -> None:
         actions = {
             "build": "commit:feature.txt",
-            "fix": "commit-growth:migrations/0002_fix_attempts.sql",
+            "fix": "commit-growth-unlisted-then-retry",
             "review": "review-growth-silent",
         }
         async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
@@ -549,7 +551,57 @@ def test_scope_growth_the_diff_reviewer_does_not_accept_holds_the_item_for_a_per
             finally:
                 await service.kill()
             path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            assert "escalated" not in path and "decision" not in path, path
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            told = list(reviews[-1]["scope_growth"])
+            assert any(i.startswith("unlisted") for i in told), told
+            # On the item: the review of the fix's diff records each entry as noticed, by id on
+            # its run, and among its round's noticed findings (served by place, R7).
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            (seen,) = [
+                r["detail"]["scope_growth"]
+                for r in runs
+                if r["from_state"] == "reviewing" and "scope_growth" in r["detail"]
+            ]
+            assert seen["kept"] == told and seen["reported"] == told, seen
+            found = w.api.ws("GET", "/items/ITEM-1/findings", "viewer")
+            assert found.status == 200, found.body
+            last = found.body["rounds"][-1]
+            assert last["verdict"] == "approved" and len(last["noticed"]) == len(told), last
+            # In the PR body: the growth, by kind and path.
+            (pull,) = w.repo.pulls
+            body = pull.body or ""
+            assert "Scope growth noticed" in body, body
+            assert "migrations/0000_step.sql" in body and "unlisted" in body, body
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_security_finding_about_scope_growth_still_holds_for_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-scope-growth-record-not-hold: a security finding the review of a growing fix's diff
+    raises about that growth follows the existing finding rules (R9): it stops for a person
+    after the fix round, never sent to another automatic fix and never merged."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit-growth-unlisted-then-retry",
+            "review": "review-growth-security",
+        }
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _stopped(w), "the security stop")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
             assert path[-1] == "escalated" and path.count("fixing") == 1, path
+            assert "merged" not in path, path
             stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
             assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
 
@@ -670,15 +722,22 @@ def test_a_repeat_finding_never_drops_another_blocking_finding_or_a_cut_report()
     assert bare is not None and "leak" not in json.dumps(bare)  # no mask: no text
 
 
-def test_growth_the_scan_could_not_list_is_never_accepted() -> None:
-    """CASE 2: an `unlisted` entry (growth past the listed ones) holds even when accepted."""
+def test_growth_unaccepted_or_unlisted_is_recorded_as_noticed_never_held() -> None:
+    """sy-scope-growth-record-not-hold: an approval that accepts none of the growth, an
+    `unlisted` entry included, stays an approval, each entry a noticed finding; a reply that is
+    not an approval (a held security finding) is as it was."""
     from sortyard.lane.worker import growth_accepted
 
     grown = [{"id": "retry:a.py", "kind": "retry"}, {"id": "unlisted:3", "kind": "unlisted"}]
     reply = {"outcome": "approved", "detail": {"head": "a" * 40}}
-    held = growth_accepted(reply, grown, ["retry:a.py", "unlisted:3"], ["unanswered-after-fix"])
-    assert held is not None and held["outcome"] == "unanswered-after-fix"
-    assert held["detail"]["scope_growth"]["unaccepted"] == ["unlisted:3"]
+    kept = growth_accepted(reply, grown, [])
+    assert kept is not None and kept["outcome"] == "approved"
+    keys = [f["key"] for f in kept["detail"]["noticed"]]
+    assert keys == ["scope-growth:retry:a.py", "scope-growth:unlisted:3"], keys
+    assert all(f["kind"] == "other" for f in kept["detail"]["noticed"])
+    assert kept["detail"]["scope_growth"]["kept"] == ["retry:a.py", "unlisted:3"]
+    held = {"outcome": "unanswered-after-fix", "detail": {"findings": [{"kind": "security"}]}}
+    assert growth_accepted(held, grown, []) == held
 
 
 def test_scope_growth_reads_code_not_comments_and_the_spec_by_whole_words(
@@ -1669,29 +1728,9 @@ def test_the_fix_rounds_scope_scan_reports_only_what_the_branch_changes(
     asyncio.run(scenario())
 
 
-# --- sy-scope-waive-carries-to-merge: a person's waive at a scope-growth stop ---
-# (lead, 2026-12-17: sy-notify-email-v2 looped five times on a waived `unlisted` entry)
-
-GROWTH_ACTIONS = {
-    "build": "commit:feature.txt",
-    "fix": "commit-growth-unlisted-then-retry",
-    "review": "review-growth-accept",
-}
-
-
-async def _held_on_growth(w: World, service: Service) -> list[str]:
-    """The item's approved review of its fix's diff leaves the scan's `unlisted` entry (no
-    review accepts it): it stops for a person on the scope growth. Its growth ids, as told."""
-    assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature").status == 201
-    await drive(w, service, lambda: _stopped(w), "the scope-growth stop")
-    path = w.path("ITEM-1")
-    assert path[-1] == "escalated" and path.count("fixing") == 1, path
-    item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-    assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-    reviews = [b for b in w.ran if b["mode"] == "review"]
-    told = list(reviews[-1]["scope_growth"])
-    assert any(i.startswith("unlisted") for i in told), told
-    return told
+# --- sy-scope-waive-carries-to-merge: a person's answer to a scope-growth stop recorded before
+# sy-scope-growth-record-not-hold (no new review holds on growth; an installed history's stop is
+# still answered as before, R11) ---
 
 
 def _stopped(w: World) -> bool:
@@ -1711,40 +1750,6 @@ def _ended_after(w: World, held: int) -> Callable[[], bool]:
     return lambda: "decision" in w.path("ITEM-1")[held:] and _stopped(w)
 
 
-def _answer(w: World, answer: str, role: str = "operator") -> None:
-    sent = {"answer": answer, "reason": "the scope growth is the item's, accepted as is"}
-    reply = w.api.ws("POST", "/items/ITEM-1/requests", role, sent)
-    assert reply.status in (200, 201, 202), reply.body
-
-
-@requires_postgres
-def test_a_persons_waive_of_a_scope_growth_stop_merges_on_green_checks(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1: a person's waive at the scope-growth stop accepts the growth reported up to it
-    and the reviewed head: the item goes through its checks to merged, with no further review
-    and no second stop for the same entries."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=GROWTH_ACTIONS) as w:
-            service = Service(w)
-            try:
-                await _held_on_growth(w, service)
-                held = len(w.path("ITEM-1"))
-                _answer(w, "waive")
-                await drive(w, service, _ended_after(w, held), "merged")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after[-1] == "merged", after
-            assert "reviewing" not in after and "fixing" not in after, after
-            assert after[0] == "decision", after  # the waive's own pass
-            assert "decision" not in after[1:] and "escalated" not in after, after
-            assert len([b for b in w.ran if b["mode"] == "review"]) == 2
-
-    asyncio.run(scenario())
-
-
 def _red_waived_head(w: World) -> str:
     """The waived head fails its checks this time (a flaky run, say): a fix of them. The head."""
     (pull,) = [p for p in w.repo.pulls if p.open]
@@ -1753,89 +1758,6 @@ def _red_waived_head(w: World) -> str:
     w.fake.check(w.repo, pull.head, CHECK, "failure", output=failed, log=log)
     w.red_once.add("ITEM-1")
     return str(pull.head)
-
-
-def _told_after_waive(review: dict[str, Any], head: str) -> None:
-    """The review of the fix after the waive reviews the diff since the waived head, and is
-    handed none of the waived hold's entries as findings the fix was to answer."""
-    assert f"git diff {head}" in review["text"] or head in review["text"], review["text"][:3000]
-    assert '"scope-growth:' not in review["text"], review["text"][:3000]
-
-
-@requires_postgres
-@pytest.mark.parametrize("role", ["operator", "admin"])
-def test_a_fix_round_after_a_scope_waive_is_told_only_its_own_growth(
-    tmp_path: pathlib.Path, role: str
-) -> None:
-    """CASE 2: after the waive (an operator's or an admin's), the head fails its checks; the
-    fix of them adds new growth, which is reported to the review of its diff (and only it: the
-    waived entries are accepted) and judged as today: accepted, the item merges."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=GROWTH_ACTIONS) as w:
-            service = Service(w)
-            try:
-                waived = await _held_on_growth(w, service)
-                held = len(w.path("ITEM-1"))
-                head = _red_waived_head(w)
-                _answer(w, "waive", role)
-                await drive(w, service, _ended_after(w, held), "merged")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert after[-1] == "merged", json.dumps(item.get("stop"))[:1500]
-            assert after.count("fixing") == 1 and "reviewing" in after, after
-            reviews = [b for b in w.ran if b["mode"] == "review"]
-            assert len(reviews) == 3, len(reviews)
-            told = reviews[-1]["scope_growth"]
-            assert [i.split(":", 1)[0] for i in told] == ["retry"], told
-            assert not set(told) & set(waived), (told, waived)
-            _told_after_waive(reviews[-1], head)
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_growth_after_a_scope_waive_left_unaccepted_stops_the_item_for_it_alone(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2: the waive accepts only the growth reported up to it. The fix after it adds a
-    retry the review of its diff leaves unaccepted: the item stops again, for that retry
-    alone, never for the waived entries."""
-
-    async def scenario() -> None:
-        actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-but-retry"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            service = Service(w)
-            try:
-                waived = await _held_on_growth(w, service)
-                held = len(w.path("ITEM-1"))
-                head = _red_waived_head(w)
-                _answer(w, "waive")
-                await drive(w, service, _ended_after(w, held), "the retry's stop")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after[-1] == "escalated" and after.count("fixing") == 1, after
-            assert "merged" not in after, after
-            reviews = [b for b in w.ran if b["mode"] == "review"]
-            assert len(reviews) == 3, len(reviews)
-            told = reviews[-1]["scope_growth"]
-            assert [i.split(":", 1)[0] for i in told] == ["retry"], (told, waived)
-            _told_after_waive(reviews[-1], head)
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-            # The stop names the retry's entry, and none of the waived ones.
-            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
-            holds = [r for r in runs if r["state"] == "decision" and r["from_state"] == "reviewing"]
-            assert len(holds) == 2, holds
-            last = holds[-1]["detail"]
-            assert last["rule"] == "scope-growth" and last["scope_growth"]["unaccepted"] == told, (
-                last
-            )
-
-    asyncio.run(scenario())
 
 
 def test_only_waive_and_accept_out_of_scope_accept_a_scope_growth_stops_growth() -> None:
@@ -1860,103 +1782,6 @@ def test_only_waive_and_accept_out_of_scope_accept_a_scope_growth_stops_growth()
             detail = {"closed": {"answer": answer, "held": 7}, "head": head}
             taken = _scope_growth_waived(asked, detail, answer, "policy")
             assert taken is (answer != "defer"), (role, answer)
-
-
-@requires_postgres
-def test_a_direct_at_a_scope_growth_stop_sends_a_fix_and_the_entries_still_need_acceptance(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 3: a direct (not a waive) sends a fix as today; the review of its diff is told the
-    earlier entries too, which still need acceptance: the `unlisted` one, never accepted,
-    stops the item again."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=GROWTH_ACTIONS) as w:
-            service = Service(w)
-            try:
-                first = await _held_on_growth(w, service)
-                held = len(w.path("ITEM-1"))
-                _answer(w, "direct")
-                await drive(w, service, _ended_after(w, held), "the second stop")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after[-1] == "escalated" and after.count("fixing") == 1, after
-            reviews = [b for b in w.ran if b["mode"] == "review"]
-            assert len(reviews) == 3, len(reviews)
-            told = reviews[-1]["scope_growth"]
-            assert set(first) <= set(told), (first, told)
-            assert any(i.startswith("retry") for i in told), told
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_security_finding_a_fix_after_a_scope_waive_introduces_stops_for_a_person(
-    tmp_path: pathlib.Path,
-) -> None:
-    """R9 after the waive: the head fails its checks and the fix of them introduces a security
-    problem. The review of its diff is bounded by the fix-diff rule as any fix's: the item stops
-    for a person (`unanswered-after-fix`), never sent to another automatic fix."""
-
-    async def scenario() -> None:
-        actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-then-security"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            service = Service(w)
-            try:
-                await _held_on_growth(w, service)
-                held = len(w.path("ITEM-1"))
-                _red_waived_head(w)
-                _answer(w, "waive")
-                await drive(w, service, _ended_after(w, held), "the security stop")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after[-1] == "escalated" and after.count("fixing") == 1, after
-            assert "merged" not in after, after
-            assert len([b for b in w.ran if b["mode"] == "review"]) == 3
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_plain_retry_after_a_scope_waive_and_a_refusal_holds_its_security_finding(
-    tmp_path: pathlib.Path,
-) -> None:
-    """plain-scope-waive-bypasses-hold (R9): after the waive (which leaves no finding open),
-    the head fails its checks and is fixed; the review of the fix's diff is refused, and the
-    plain retry after it reports a security finding. The item has had its fix round, so the
-    finding goes to a person (`unanswered-after-fix`), never to another automatic fixer."""
-
-    async def scenario() -> None:
-        actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-then-refuse-plain"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            service = Service(w)
-            try:
-                await _held_on_growth(w, service)
-                held = len(w.path("ITEM-1"))
-                _red_waived_head(w)
-                _answer(w, "waive")
-                await drive(w, service, _ended_after(w, held), "the plain retry's stop")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after[-1] == "escalated" and after.count("fixing") == 1, after
-            assert "merged" not in after, after
-            reviews = [b for b in w.ran if b["mode"] == "review"]
-            assert [b.get("brief") for b in reviews].count("plain") == 1, reviews
-            assert reviews[-1].get("brief") == "plain", reviews[-1]
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
-            holds = [r for r in runs if r["detail"].get("cause") == "unanswered-after-fix"]
-            assert [f["kind"] for f in holds[-1]["detail"]["findings"]] == ["security"], holds
-
-    asyncio.run(scenario())
 
 
 def test_a_review_after_a_scope_waive_is_bounded_before_its_growth_is_judged() -> None:

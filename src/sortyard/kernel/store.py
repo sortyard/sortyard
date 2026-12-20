@@ -790,6 +790,26 @@ class Items:
                 seen[key] = {**e, "id": key}
         return list(seen.values())
 
+    def recorded_growth(self, tenant: str, item: str) -> list[dict[str, str]]:
+        """Every scope growth entry the pushes of the item's fix rounds recorded, over its whole
+        life, once per kind and path, oldest first (sy-scope-growth-record-not-hold, CASE 2):
+        what the item's pull request body lists as noticed. Empty when none."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.from_state = 'fixing'"
+                "   AND r.cause = 'outcome' AND jsonb_typeof(r.detail->'scope_growth') = 'array'"
+                " ORDER BY r.sequence",
+                {"w": tenant, "i": item},
+            ).fetchall()
+        seen: dict[tuple[str, str], dict[str, str]] = {}
+        for (found,) in rows:
+            for e in found if isinstance(found, list) else []:
+                if isinstance(e, dict):
+                    kind, path = str(e.get("kind") or ""), str(e.get("path") or "")
+                    seen.setdefault((kind, path), {"kind": kind, "path": path})
+        return list(seen.values())
+
     def pending_redesign(self, tenant: str, item: str) -> dict[str, Any] | None:
         """The detail a review's `repeat-finding` sent the item back to its designer with
         (sy-repeat-finding-redesign, CASE 1), while that redesign is not yet built: the item has

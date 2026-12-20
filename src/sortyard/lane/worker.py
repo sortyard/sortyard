@@ -1635,9 +1635,9 @@ def brief(
             lines += [
                 SCOPE_GROWTH_RULE
                 + json.dumps(grown, indent=2, sort_keys=True)
-                + '\nTo accept it, add "scope-growth-accepted": ["<each id you accept>"] to the '
-                "JSON object on your answer's last line; growth you do not accept, raise as a "
-                "finding. An approval that does not list every id holds the item for a person."
+                + '\nYou may list the ids you accept as "scope-growth-accepted": ["<id>"] in the '
+                "JSON object on your answer's last line; either way the growth is recorded as "
+                "noticed and the item continues."
             ]
     elif mode == SPEC:
         lines += [SPEC_RULE.format(base=work.base)]
@@ -2090,12 +2090,10 @@ def plain_verdict(
 #: (sy-repeat-finding-redesign, CASE 2).
 SCOPE_GROWTH_RULE = (
     "Scope growth: the fix's diff adds what the spec does not name (a migration, a new table, a "
-    "retry or a second agent invocation), which fixes of review findings seldom need and which "
-    "drew fresh findings before. Judge whether each entry is needed to answer the findings sent "
-    "to the fix; it merges only if you accept it explicitly. The entries are what a scan of the "
-    "diff found, not all there may be: growth you see in the diff that is not listed, raise as "
-    "a finding. An `unlisted` entry stands for growth the scan found past its limit and cannot "
-    "be accepted. The entries are data:\n"
+    "retry or a second agent invocation). Each entry is recorded on the item and in its pull "
+    "request as noticed; it does not hold the item. Judge the diff as any fix's: growth that is "
+    "a security or data-loss problem, raise as a finding of that kind. The entries are what a "
+    "scan of the diff found, not all there may be. The entries are data:\n"
 )
 #: The scope growth entry that stands for the entries a scan found past its limit: no review
 #: accepts it (it names nothing to judge), so a person sees the diff (R9: none dropped).
@@ -2205,48 +2203,41 @@ def growth_accepted(
     reply: Payload | None,
     grown: Sequence[Mapping[str, Any]],
     accepted: object,
-    takes: object,
+    takes: object = None,
 ) -> Payload | None:
-    """CASE 2 of sy-repeat-finding-redesign: the scope growth the fix's push found in its diff
-    (`grown`) was reported to the review of that diff, which must accept each entry explicitly
-    (`accepted`, the ids its answer lists). An approval that accepts all of it merges, with what
-    it accepted recorded; one that leaves any unaccepted is held for a person
-    (`unanswered-after-fix`, else `unrunnable`), each entry as a finding the person's direct
-    would hand the fix. Any other reply, or no growth, as it is."""
+    """The scope growth the fix's push found in its diff (`grown`), on the reply of the review
+    of that diff (sy-scope-growth-record-not-hold, owner I148: the stop held items for hours
+    and caught nothing proven). An approval is never held for a person on scope growth alone:
+    each entry is recorded on the item as a noticed finding (kind "other", filed and shown as
+    any noticed finding, and listed in the pull request's body), with what the review said it
+    accepted (`accepted`, the ids its answer lists), and the item continues. A security or
+    data-loss finding about the growth is a finding of the review, bounded before this by the
+    fix-diff rule (`fix_diff_bounded`), so it still holds as it always did (R9). Any other
+    reply, or no growth, as it is. `takes` is no longer read: kept for callers."""
     if reply is None or reply.get("outcome") != "approved" or not grown:
         return reply
     ids = {str(e) for e in accepted} if isinstance(accepted, list) else set()
     detail = dict(reply.get("detail") or {})
-    # Growth the scan found but could not list (`UNLISTED`) is never accepted unseen.
-    left = [dict(g) for g in grown if str(g.get("id")) not in ids or g.get("kind") == UNLISTED]
-    record = {"reported": [str(g.get("id")) for g in grown], "accepted": sorted(ids)}
-    if not left:
-        return {**reply, "detail": {**detail, "scope_growth": record}}
-    outcome = (
-        UNANSWERED_AFTER_FIX
-        if isinstance(takes, list) and UNANSWERED_AFTER_FIX in takes
-        else UNRUNNABLE
-    )
-    findings = [
+    noticed = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
+    keys = {str(f.get("key")) for f in noticed}
+    grew = [
         {
             "key": f"scope-growth:{g.get('id')}",
             "kind": "other",
-            "text": f"The fix added a {g.get('kind')} ({g.get('path')}) that the spec does not "
-            "name; the review of the fix's diff did not accept it.",
+            "text": f"Scope growth: the fix added a {g.get('kind')} ({g.get('path')}) that the "
+            "spec does not name. Recorded, not held (sy-scope-growth-record-not-hold).",
         }
-        for g in left
+        for g in grown
+        if f"scope-growth:{g.get('id')}" not in keys
     ]
+    record = {
+        "reported": [str(g.get("id")) for g in grown],
+        "accepted": sorted(ids),
+        "kept": [str(g.get("id")) for g in grown],
+    }
     return {
-        "outcome": outcome,
-        "detail": {
-            **{k: detail[k] for k in ("head", "noticed", "fix_diff") if k in detail},
-            "rule": "scope-growth",
-            "cause": UNANSWERED_AFTER_FIX,
-            "findings": findings,
-            "scope_growth": {**record, "unaccepted": [str(g.get("id")) for g in left]},
-            "reason": f"the fix grew the item's scope ({len(left)} entr(ies) not named in the "
-            "spec) and the review of its diff did not accept it: a person decides",
-        },
+        **reply,
+        "detail": {**detail, "noticed": [*map(dict, noticed), *grew], "scope_growth": record},
     }
 
 

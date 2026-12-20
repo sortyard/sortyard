@@ -311,6 +311,7 @@ class Pull:
     head_ref: str | None = None
     head_repository: str | None = None
     base_repository: str | None = None
+    body: str = ""  # its description, as GitHub serves it ('' when none)
 
 
 @dataclass(frozen=True)
@@ -475,6 +476,9 @@ class GitHub(Protocol):
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         """Close the pull request without merging it; its branch is kept."""
 
+    def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
+        """Write the pull request's description (its body) again."""
+
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         """Merge the pull request if its head is `head`; the merge commit."""
 
@@ -521,6 +525,7 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
         head_ref=raw["head"].get("ref"),
         head_repository=(raw["head"].get("repo") or {}).get("full_name"),
         base_repository=(raw["base"].get("repo") or {}).get("full_name"),
+        body=str(raw.get("body") or ""),
     )
 
 
@@ -880,6 +885,10 @@ class HttpGitHub:
         path = f"/repos/{repository}/pulls/{number}"
         self._call("PATCH", path, token.value, body={"state": "closed"})
 
+    def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
+        path = f"/repos/{repository}/pulls/{number}"
+        self._call("PATCH", path, token.value, body={"body": body})
+
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         def shape(reply: Any) -> str:
             if reply["merged"] is not True:
@@ -1123,15 +1132,23 @@ class PushAdapter:
         title: str,
         body: str,
         token: Token | None = None,
+        refresh: bool = False,
     ) -> None:
         """Open the branch's pull request unless it has one that is open or merged. Finding it
-        first, and looking again when GitHub refuses the create, keeps that to one."""
+        first, and looking again when GitHub refuses the create, keeps that to one. With
+        `refresh` (the body lists scope growth recorded since it was opened:
+        sy-scope-growth-record-not-hold), an open one whose body
+        text differs is given `body`."""
         token = token or self._port.token(
             repository, {"pull_requests": "write", "contents": "read"}
         )
 
         def there() -> bool:
             found = self._port.find_pull(token, repository, branch)
+            if found is not None and found.open and refresh and found.body != body:
+                edit = getattr(self._port, "edit_body", None)
+                if edit is not None:
+                    edit(token, repository, found.number, body)
             return found is not None and (found.open or found.merged)
 
         if there():
@@ -1146,7 +1163,14 @@ class PushAdapter:
                 raise
 
     def look(
-        self, adapter: _Adapter, call: Payload, target: Target, *, title: str, body: str
+        self,
+        adapter: _Adapter,
+        call: Payload,
+        target: Target,
+        *,
+        title: str,
+        body: str,
+        refresh: bool = False,
     ) -> Observation:
         """The adapter's look at the stay, and when it found no pull request for the item's
         branch, one opened for it: the stay waits for the next look. When GitHub refuses to open
@@ -1158,7 +1182,14 @@ class PushAdapter:
         if seen.outcome is not None or not isinstance(branch, str):
             return seen
         try:
-            self.ensure(target.repository, branch, base=target.base, title=title, body=body)
+            self.ensure(
+                target.repository,
+                branch,
+                base=target.base,
+                title=title,
+                body=body,
+                refresh=refresh,
+            )
         except GitHubError as error:
             if not refused(error):
                 return _waiting(
