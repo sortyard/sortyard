@@ -178,6 +178,7 @@ class Jobs(Protocol):
         stamp: str,
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
+        still: Callable[[], bool] | None = None,
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
         stamped with `stamp` as its token's mint time. ``credential``, given the Job the cluster
@@ -189,6 +190,13 @@ class Jobs(Protocol):
         True when this call created the Job, false when it was already there. A `brief` that is a
         function (Job -> str) is given the Job the cluster holds, so a call that lost the race
         to create it publishes the brief of the Job that won.
+
+        The Job is made suspended, so it makes no pod until its brief and secrets are there,
+        owned by the uid read back; then it is published (its suspension taken off, as the
+        version read) only when ``still()`` answers that the stay it is launched for is open
+        and held (the caller holds that stay across the call). Otherwise it stays suspended
+        and never starts: its release reads it as a Job whose pod never started. A retry
+        (after a lost reply, say) publishes a Job still suspended only on the same answer.
         """
 
     def get(self, name: str) -> Mapping[str, Any] | None:
@@ -474,12 +482,18 @@ class KubeJobs:
         stamp: str,
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
+        still: Callable[[], bool] | None = None,
     ) -> bool:
         name = job["metadata"]["name"]
-        created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
+        # Made suspended: its controller makes no pod until it is published (`_publish`), so a
+        # Job whose stay closed before that never starts, and its release reads it as one
+        # whose pod never started (no pod, suspended: `_status`).
+        spec = {**job["spec"], "suspend": True}
+        created = self._call("POST", f"{self._batch}/jobs", {**job, "spec": spec}, absent=409)
         current = created or self.get(name)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
+        # What follows is owned by the uid read here: the Job that is there now.
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
         labels = dict(job["metadata"].get("labels") or {})
@@ -521,7 +535,36 @@ class KubeJobs:
             kept["metadata"] = {**metadata, "name": f"{name}-history"}
             kept["stringData"] = {HISTORY_KEY: history}
             self._call("POST", f"{self._core}/secrets", kept, absent=409, accept=METADATA_ONLY)
+        self._publish(current, still)
         return created is not None
+
+    def _publish(self, current: Mapping[str, Any], still: Callable[[], bool] | None) -> None:
+        """Let the Job `current` (as read, with its brief and secrets in place) make its pod:
+        take its suspension off, as the version read and only while `still()` says the stay
+        it was launched for is open and held (the caller holds it across this call), so no
+        Job starts after its stay closed, on a first launch or a retry. A Job already running
+        (published, or made before Jobs were made suspended) is left as it is."""
+        meta = current.get("metadata") or {}
+        name, uid = str(meta.get("name")), meta.get("uid")
+        path = f"{self._batch}/jobs/{name}"
+        for _ in range(SWEEPS):
+            # Read again (its controller writes its status, which moves its version): the
+            # same uid, still suspended, still running, or nothing is done.
+            job = self.get(name)
+            held = (job or {}).get("metadata") or {}
+            if job is None or held.get("uid") != uid or _phase(job) != RUNNING:
+                return  # gone, made again by another, or ended: nothing to start
+            if _release_record(job) is not None:
+                return  # being released (suspended by `_release`): never started again
+            if not (job.get("spec") or {}).get("suspend"):
+                return  # published already (a retry after a lost reply), or never suspended
+            if still is not None and not still():
+                return  # its stay closed: it stays suspended, and is released as never started
+            patch = {"metadata": {"resourceVersion": held.get("resourceVersion")}}
+            patch["spec"] = {"suspend": False}
+            if self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH):
+                return
+        raise JobsError(f"PATCH {path} failed: its version kept moving")
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)

@@ -3198,15 +3198,23 @@ class Launcher:
         history = json.dumps(made["history"], ensure_ascii=False) if "history" in made else None
         if made.get("brief") == PLAIN and fresh and self._briefed is not None:  # before its Job
             self._briefed(tenant, item, dispatch, PLAIN)
-        with self._creating(tenant, name):  # no Job while a drain is in force (raises)
-            self._jobs.launch(
-                job,
-                brief=text,
-                token=mint,
-                stamp=str(int(self._clock())),
-                credential=self._credential_files,
-                history=history,
-            )
+        # Under the hold of this exact stay (the kernel share-locks the item's row, so the
+        # workflow cannot close it while the block runs): a stay closed already makes no Job,
+        # and a Job is published (let start) only while `still()` says it is open and held;
+        # one made before its stay closed stays suspended and is released as never started.
+        with self._held(tenant, item, dispatch) as hold:
+            if not hold:
+                return
+            with self._creating(tenant, name):  # no Job while a drain is in force (raises)
+                self._jobs.launch(
+                    job,
+                    brief=text,
+                    token=mint,
+                    stamp=str(int(self._clock())),
+                    credential=self._credential_files,
+                    history=history,
+                    still=hold.still,
+                )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}

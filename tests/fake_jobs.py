@@ -474,6 +474,8 @@ class FakeCluster:
                         self._serial += 1
                         pod["metadata"]["resourceVersion"] = str(self._serial)
                         self._remove("pod", other)
+            elif not self._pods_of(current):
+                self._make_pod(current)  # let go of its suspension: its controller makes one
             return 200, copy.deepcopy(current)
         if method == "PATCH":
             # A JSON merge patch (RFC 7386) of a Secret's labels, annotations and data: a null
@@ -611,31 +613,46 @@ class FakeCluster:
                 data[key] = base64.b64encode(value.encode()).decode()
             stored["data"] = data
         self.objects[(resource, name)] = stored
-        if resource == "job":
-            stored["status"] = {"active": 1}
-            template = stored["spec"]["template"]
-            self._serial += 1
-            pod_name = f"{name}-{self._serial:05d}"
-            self.objects[("pod", pod_name)] = {
-                "kind": "Pod",
-                "apiVersion": "v1",
-                "metadata": {
-                    "name": pod_name,
-                    "namespace": self.namespace,
-                    "uid": str(uuid.uuid4()),
-                    "labels": dict((template.get("metadata") or {}).get("labels") or {}),
-                    "ownerReferences": [self._owner(stored)],
-                    "resourceVersion": str(self._serial),
-                    **(
-                        {"finalizers": list(held)}
-                        if (held := (template.get("metadata") or {}).get("finalizers"))
-                        else {}
-                    ),
-                },
-                "spec": copy.deepcopy(template["spec"]),
-                "status": {"phase": "Pending"},
-            }
+        if resource == "job" and stored["spec"].get("suspend"):
+            stored["status"] = {}  # suspended: its controller makes no pod
+        elif resource == "job":
+            self._make_pod(stored)
         return 201, copy.deepcopy(stored)
+
+    def _make_pod(self, stored: dict[str, Any]) -> None:
+        """The Job controller makes the Job's pod (bound to no node yet, pending)."""
+        name = stored["metadata"]["name"]
+        stored["status"] = {**(stored.get("status") or {}), "active": 1}
+        template = stored["spec"]["template"]
+        self._serial += 1
+        pod_name = f"{name}-{self._serial:05d}"
+        self.objects[("pod", pod_name)] = {
+            "kind": "Pod",
+            "apiVersion": "v1",
+            "metadata": {
+                "name": pod_name,
+                "namespace": self.namespace,
+                "uid": str(uuid.uuid4()),
+                "labels": dict((template.get("metadata") or {}).get("labels") or {}),
+                "ownerReferences": [self._owner(stored)],
+                "resourceVersion": str(self._serial),
+                **(
+                    {"finalizers": list(held)}
+                    if (held := (template.get("metadata") or {}).get("finalizers"))
+                    else {}
+                ),
+            },
+            "spec": copy.deepcopy(template["spec"]),
+            "status": {"phase": "Pending"},
+        }
+
+    def _pods_of(self, job: dict[str, Any]) -> list[dict[str, Any]]:
+        uid = job["metadata"]["uid"]
+        return [
+            pod
+            for (kind, _), pod in self.objects.items()
+            if kind == "pod" and any(o["uid"] == uid for o in pod["metadata"]["ownerReferences"])
+        ]
 
     def _owner(self, job: dict[str, Any]) -> dict[str, Any]:
         meta = job["metadata"]

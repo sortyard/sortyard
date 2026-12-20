@@ -271,7 +271,9 @@ def test_a_launch_that_died_is_completed_by_the_next_and_an_ended_job_gets_nothi
             jobs.launch(job("sy-one-1"), brief='{"n":1}', token=token, stamp="100")
         assert minted[0] not in str(refused.value) and "403" in str(refused.value)
         assert cluster.names("job") == ["sy-one-1"] and "sy-one-1" not in cluster.names("secret")
-        assert cluster.unstartable("sy-one-1") == ["secret sy-one-1"]
+        # Made suspended and never published: it has no pod, and makes none.
+        assert cluster.get("job", "sy-one-1")["spec"]["suspend"] is True
+        assert not [pod for pod in cluster.names("pod") if pod.startswith("sy-one-1-")]
         cluster.refuse.clear()
         # The next launch completes it: still one Job, and now it can start.
         assert jobs.launch(job("sy-one-1"), brief='{"n":1}', token=token, stamp="100") is False
@@ -685,3 +687,131 @@ def test_case_3_sweeps_racing_the_first_release_record_it_once() -> None:
             assert _sweep(first) == []
             assert raced == [[]] and w.cluster.names("job") == []
             assert _deletions(connect, name) == [RESUMED]
+
+
+# sy-launch-under-stay-hold: a Job is made suspended and published (let start) only under the
+# hold of the exact open stay it is launched for, on its first launch and on every retry. The
+# kernel's hold share-locks the item's row (`Items.holding_open`), so the workflow cannot close
+# the stay inside it; here the hold is the test's, and the stay closes when the test says.
+
+
+class _Stay:
+    """The stay of dispatch 1, held as the kernel holds it: open until `close`."""
+
+    def __init__(self) -> None:
+        self.open = True
+
+    def close(self) -> None:
+        self.open = False
+
+    def holding(self, tenant: str, item: str, dispatch: int) -> Any:
+        import contextlib
+
+        stay = self
+
+        class Hold:
+            def __init__(self) -> None:
+                self._open = stay.open and dispatch == 1
+
+            def __bool__(self) -> bool:
+                return self._open
+
+            def still(self) -> bool:
+                return self._open and stay.open
+
+        return contextlib.nullcontext(Hold())
+
+
+def _pods(w: Any, name: str) -> list[str]:
+    return [pod for pod in w.cluster.names("pod") if pod.startswith(f"{name}-")]
+
+
+@requires_postgres
+def test_case_1_a_stay_closed_between_uid_verification_and_publication_never_starts_its_job() -> (
+    None
+):
+    """CASE 1: the stay closes after the Job was made and its uid read back (its brief written,
+    owned by that uid) and before it is published: the Job never makes a pod, and the item's
+    end releases it as a Job whose pod never started, with its audit record."""
+    from sortyard.lane.worker import STAGE_LABEL
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.before[("POST", "/configmaps")] = held.close
+            assert launcher.launch(stay(1)) is None
+            made = w.cluster.get("job", name)
+            assert made["spec"]["suspend"] is True and _pods(w, name) == []
+            uid = made["metadata"]["uid"]
+            owner = w.cluster.get("configmap", name)["metadata"]["ownerReferences"]
+            assert [o["uid"] for o in owner] == [uid]
+            assert made["metadata"]["labels"][STAGE_LABEL] == "build"
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == [] and _pods(w, name) == []
+            assert _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("closes", [True, False])
+@requires_postgres
+def test_case_2_a_lost_publication_reply_retried_after_the_stay_closed_starts_no_job(
+    closes: bool,
+) -> None:
+    """CASE 2: the publication's reply is lost (the request never answered), and the launch is
+    retried after the stay closed: no Job starts, and the item's end releases it as never
+    started. While the stay is open, the same retry publishes it."""
+    from sortyard.lane.jobs import JobsError
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.refuse_named[("PATCH", "job", name)] = 503
+            with pytest.raises(JobsError):
+                launcher.launch(stay(1))
+            del w.cluster.refuse_named[("PATCH", "job", name)]
+            assert _pods(w, name) == []
+            if closes:
+                held.close()
+            assert launcher.launch(stay(1)) is None
+            if not closes:  # held open: the retry publishes it
+                assert w.cluster.get("job", name)["spec"]["suspend"] is False
+                assert len(_pods(w, name)) == 1
+            else:
+                assert w.cluster.get("job", name)["spec"]["suspend"] is True
+                assert _pods(w, name) == []
+                assert _sweep(launcher) == []
+                assert w.cluster.names("job") == []
+                assert _deletions(connect, name) == [NEVER]
+
+
+@requires_postgres
+def test_case_3_a_bound_pod_whose_configmap_is_gone_is_not_released_as_never_started() -> None:
+    """CASE 3: a Job published while its stay was open, whose pod was bound to a node, and
+    whose brief ConfigMap is gone: it may have started, so it is not read as never started.
+    Every sweep keeps it and records no deletion."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            assert launcher.launch(stay(1)) is None
+            (pod,) = _pods(w, name)
+            w.cluster.objects[("pod", pod)]["spec"]["nodeName"] = "node-1"
+            w.cluster.objects.pop(("configmap", name))
+            held.close()
+            status = client(w.cluster).results(name)
+            assert status is not None and not status.unstarted and not status.final
+            assert _sweep(launcher) == [name]
+            assert _sweep(launcher) == [name]
+            assert w.cluster.names("job") == [name] and _pods(w, name) == [pod]
+            assert _deletions(connect, name) == []
