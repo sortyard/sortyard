@@ -681,6 +681,105 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     host.fake.verify()
 
 
+def smoke_function(name: str) -> str:
+    """One shell function of replica.sh, as its text."""
+    found = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SCRIPT.read_text(), re.M | re.S)
+    assert found is not None, name
+    return found[0]
+
+
+def merged_on_github(
+    url: str, item: str, position: str, pushed: str, records: int = 1, bound: int = 1
+) -> subprocess.CompletedProcess[str]:
+    """The smoke's own `merged_on_github ITEM`, with the database's answers given (the item's
+    admission position, how many push records it has and the branch the latest names, how many
+    run bindings it has) and GETs sent straight to the fake GitHub instead of through a
+    port-forward."""
+    script = "\n".join(
+        [
+            "set -euo pipefail",
+            "die() { printf 'replica: %s\\n' \"$*\" >&2; exit 1; }",
+            "psql_value() { case $1 in *'count(*) FROM sortyard.audit_log'*)"
+            ' printf %s "$RECORDS" ;; *run_binding*) printf %s "$BOUND" ;;'
+            ' *audit_log*) printf %s "$PUSHED" ;; *) printf %s "$POSITION" ;; esac; }',
+            'github_get() { "$PYTHON" -I -c "$GET" "$URL$1" || die "fake GitHub: GET $1 failed"; }',
+            smoke_function("admission_branch"),
+            smoke_function("merged_on_github"),
+            f"LANE_REPOSITORY={REPOSITORY} LANE_WORKSPACE=ws",
+            'merged_on_github "$ITEM"',
+        ]
+    )
+    return subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            **{"URL": url, "ITEM": item, "POSITION": position, "PUSHED": pushed},
+            **{"RECORDS": str(records), "BOUND": str(bound)},
+            # curl -fsS: the body, or failure on an HTTP error.
+            "PYTHON": sys.executable,
+            "GET": "import sys, urllib.request as u; print(u.urlopen(sys.argv[1]).read().decode())",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_the_smoke_finds_the_pull_request_of_the_admissions_branch(
+    github: tuple[str, Any], tmp_path: pathlib.Path
+) -> None:
+    """sy-replica-smoke-red-since-1216: a worker Job pushes the item's admission branch,
+    sy/<item>@a<admission> (#387), and the kernel opens and merges its pull request; the
+    smoke's check finds that pull request merged on the pushed commit. Its push record naming
+    any other branch fails the smoke."""
+    url, _host = github
+    client = CheckOutput(APP_ID, PEM, base_url=url)
+    lane = capabilities.load(
+        (REPLICA / "lane.toml").read_text().replace("__WORKER_IMAGE__", WORKER_IMAGE)
+    )
+    agent = [sys.executable, str(REPLICA / "worker" / "agent.py")]
+    config = WorkerConfig(
+        agents={mode: [*agent, mode] for mode in ("build", "fix", "review")},
+        git_url=f"{url}/git/{{repository}}.git",
+    )
+    branch = "sy/replica-1-a@a7"
+    work = Work(lane, REPOSITORY, {"outcome": "a change is made"}, branch=branch)
+    takes = sorted(shipped().state("building").next)
+    call = {"tenant": "ws", "item": "replica-1-a", "dispatch": 1, "detail": {"outcomes": takes}}
+    write = client.token(REPOSITORY, {"contents": "write"})
+    status, text = run_worker(tmp_path / "job", brief("build", work, call, config), write.value)
+    built = json.loads(text)
+    assert status == 0 and built["outcome"] == "built", built
+    pulls = client.token(REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    client.open_pull(pulls, REPOSITORY, branch=branch, base="main", title="a", body="")
+    pull = client.find_pull(pulls, REPOSITORY, branch)
+    assert pull is not None and pull.head == built["head"]
+    assert client.merge(pulls, REPOSITORY, pull.number, pull.head, "squash")
+
+    done = merged_on_github(url, "replica-1-a", "7", branch)
+    assert done.returncode == 0, done.stdout + done.stderr
+    said = re.fullmatch(r" +replica-1-a merged: (\{.*\})\n", done.stdout)
+    assert said is not None, done.stdout
+    report = json.loads(said[1])
+    assert report["branch"] == branch and report["head"] == built["head"]
+    assert report["merged"] is True and report["pushed"] is True and report["open"] is False
+
+    # A push record of another branch than the admission's is not taken.
+    done = merged_on_github(url, "replica-1-a", "7", "sortyard/replica-1-a")
+    assert done.returncode != 0 and "not its admission's sy/replica-1-a@a7" in done.stderr
+    # A push record naming no branch is not taken either.
+    done = merged_on_github(url, "replica-1-a", "7", "")
+    assert done.returncode != 0 and "names branch '', not its admission's" in done.stderr
+    # An item whose runs are unbound (the replica's operator is no workspace member) has no push
+    # record: its pull request is found on its admission's branch all the same.
+    done = merged_on_github(url, "replica-1-a", "7", "", records=0, bound=0)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert json.loads(done.stdout.split(" merged: ", 1)[1])["branch"] == branch
+    # A bound item with no push record is not taken.
+    done = merged_on_github(url, "replica-1-a", "7", "", records=0, bound=1)
+    assert done.returncode != 0 and "has a bound run (1) but no push record" in done.stderr
+
+
 @pytest.fixture
 def api() -> Iterator[Any]:
     yield from running_api()
@@ -763,6 +862,95 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
         == 1
     )
     assert capsys.readouterr().out.startswith("404 ")
+
+
+@requires_postgres
+def test_the_smoke_takes_the_admissions_branch_of_an_item_its_operator_admitted(
+    api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sy-replica-smoke-red-since-1216: the replica admits as its bootstrap operator, which is
+    no workspace member, so the item's runs are unbound and its worker's push leaves no push
+    record (`record_worker_acts`). The smoke's own `admission_branch`, reading this database as
+    it reads the replica's, names the admission's branch, sy/<item>@a<n>; once the item has a
+    push record, it is that record's branch that must match."""
+    from sortyard import credential_precedence
+    from sortyard.api import store
+
+    module = load_module("replica_admit", REPLICA / "admit.py")
+    script = SCRIPT.read_text()
+    workspace, project, binding, on_behalf_of = (
+        re.search(rf"^{name}=(\S+)$", script, re.MULTILINE).group(1)  # type: ignore[union-attr]
+        for name in ("LANE_WORKSPACE", "LANE_PROJECT", "LANE_BINDING", "LANE_ON_BEHALF_OF")
+    )
+    database = dict(part.split("=", 1) for part in api.conninfo.split())["dbname"]
+    for name, value in {
+        "SORTYARD_API_PORT": api.base.rsplit(":", 1)[1],
+        "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
+        "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),
+        "SORTYARD_DATABASE_NAME": database,
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert api_service.main(["--bootstrap", str(REPLICA / "bootstrap.toml")]) == 0
+    item = "replica-2-a"
+    args = ["admit.py", item, "example/app", "example", workspace, project, binding, on_behalf_of]
+    assert module.main(args) == 0
+    with api.db() as conn:
+        (position,) = conn.execute(
+            "SELECT position FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            [workspace, item],
+        ).fetchone()
+        # The lane runtime's record of the build stay: no member admitted it, so no binding;
+        # and its worker's push is then not recorded.
+        run = credential_precedence.record_stage_run(
+            conn, workspace_id=workspace, item_id=item, stage="build", dispatch=1
+        )
+        assert run is None
+        acts = {"pushed": "a" * 40, "branch": f"sy/{item}@a{position}", "report": "built"}
+        done = credential_precedence.record_worker_acts(
+            conn,
+            workspace_id=workspace,
+            item_id=item,
+            stage="build",
+            dispatch=1,
+            attempt=1,
+            job="job-1",
+            acts=acts,
+        )
+        assert done == []
+
+    def admission_branch() -> subprocess.CompletedProcess[str]:
+        lines = [
+            "set -euo pipefail",
+            "die() { printf 'replica: %s\\n' \"$*\" >&2; exit 1; }",
+            'psql_value() { psql -X -q -tA "$CONNINFO" -c "$1"; }',
+            smoke_function("admission_branch"),
+            f"LANE_WORKSPACE={workspace}",
+            f"admission_branch {item}",
+        ]
+        return subprocess.run(
+            ["bash", "-c", "\n".join(lines)],
+            env={**os.environ, "CONNINFO": api.conninfo},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    found = admission_branch()
+    assert found.returncode == 0, found.stderr
+    assert found.stdout == f"sy/{item}@a{position}"
+
+    # A push record naming no branch fails the smoke, as one naming another branch does.
+    with api.db() as conn:
+        (created,) = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND action = 'create'"
+            " AND doc -> 'object' ->> 'id' = %s",
+            [workspace, item],
+        ).fetchone()
+        unnamed = {**created, "id": "audit-unnamed-push", "action": "push"}
+        store.insert(conn, "audit_log", {**unnamed, "before": None, "after": {"head": "a" * 40}})
+    found = admission_branch()
+    assert found.returncode != 0
+    assert f"names branch '', not its admission's sy/{item}@a{position}" in found.stderr
 
 
 def test_the_smoke_test_checks_the_kernel_and_an_operator_read_through_the_api() -> None:
@@ -850,7 +1038,8 @@ def test_the_replica_admits_an_item_on_the_engine_on_postgres_and_sees_it_merged
     assert [item[-1] for item, _ in merged] == ["a", "b"], out
     for item, report in merged:
         told = json.loads(report)
-        assert told["branch"] == f"sortyard/{item}"
+        # Its admission's branch (#387): sy/<item>@a<admission>.
+        assert re.fullmatch(rf"sy/{item}@a\d+", told["branch"]), told
         assert told["merged"] is True and told["pushed"] is True and told["open"] is False
     # The kernel pod was deleted while the second item was in work, and another pod took over.
     # Mid-item: the script read the item in `building` with its build Job running, then deleted
