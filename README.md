@@ -577,7 +577,7 @@ lists the item's earlier build and fix rounds, oldest first: how each ended and 
 after it (the finding and the failing check's output, or the review's findings), and after the
 brief what each changed on the branch (its commit subjects and diffstat, read by the Job from
 its clone), all bounded and marked as data. A fix agent that cannot make progress, or whose fix
-needs something outside the item (a spec change, a person, room in a line budget), commits
+needs something outside the item (a spec change, a person), commits
 nothing and ends its answer with `{"outcome":"stuck","reason":"<why>"}` as the last line its own
 process writes. The worker pushes nothing and reports `stuck`; the item goes to a decision with
 that reason in the question, which the table never answers itself, so a person is asked. A

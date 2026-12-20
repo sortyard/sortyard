@@ -169,54 +169,27 @@ provenance; where they conflict, the amendment wins.
   provisional: it is one value in the data file, and changing it is a change to that file only.
   `tests/test_item_workflow.py` and `tests/test_state_table.py` hold the behaviour.
 
-## SY-DEC-010 — What the kernel size budget counts (2026-11-24)
+## SY-DEC-010 — What the kernel is and what it may import (2026-11-24)
 
-- **Context:** win criterion 10 of HARNESS-V3 section 5 is "Size of the hand-written kernel:
-  under 5,000 lines, against 37,797 in the conductor; a new failure class adds a table row, not
-  a module". Nothing said which files count or whether a comment counts, and nothing but the
-  builders' own `wc -l` measured it. On main at `125e827` that count stood at 4,998, before
-  the phase 2 release workflow is written (SY-V3-KERNEL-SIZE).
-- **The baseline's count:** 37,797 is raw lines, comments, docstrings and blank lines
-  included: `wc -l` over the 144 `.py` files under `control-plane/conductor` of k3s-harness at
-  `66a72b6` whose path does not contain `test`. Recounted on 2026-11-24 from that commit
-  (`git ls-tree -r`, then `git show` of each file into `wc -l`): 144 files, 37,797 lines.
-- **Options:**
-  1. Raw lines (`wc -l`) of the `.py` files of `engine`, `kernel` and `lane`. The same count
-     as the baseline's, so the two numbers of the criterion compare like for like. It charges
-     a line of explanation the same as a line of code.
-  2. Budget code lines instead (a blank line, a comment line and a docstring not counted),
-     with the raw figure beside it. Explaining why would cost nothing. Considered and not
-     taken: it drops the figure from 4,998 to 3,445 on the same commit, which is a change of
-     measure and not a reduction, and it would compare a code-line figure with a raw-line
-     baseline. The build team does not loosen a win criterion the owner agreed by changing
-     how it is measured.
-  3. Count fewer packages (the lane adapters out, as "not kernel"). It makes the most room and
-     measures the least: the adapters are hand-written and are where failure classes land.
-  4. Count the shipped data files (`.toml`) too. It would charge a new state or policy rule
-     against the budget, which is the opposite of what the criterion asks for (a table row,
-     not a module).
-- **Choice:** option 1, decided by the build team's lead.
-  - **Counted:** every line of the `.py` files of `src/sortyard/engine`, `src/sortyard/kernel`
-    and `src/sortyard/lane`, sub-packages included, as `wc -l` counts them.
-  - **The budget:** that figure stays under 5,000. `tests/test_kernel_size.py` fails when it
-    does not. *Superseded by SY-DEC-026 (2026-12-03): the figure is measured for the verdict
-    and no test fails on it.*
-  - **Reported beside it, gating nothing:** code lines, as `code_lines` in that file computes
-    them with the standard library (`tokenize`, `ast`): the physical lines that hold a token
-    of code. Blank lines, lines holding only a comment and docstrings (the string that opens
-    a module, class or function) are left out; any other string is in, SQL included. A
-    docstring that is executed (`exec(__doc__)`) would be left out too; nothing does that.
-  - **Data files do not count:** `item_states.toml`, `decision_policy.toml` and
-    `lane_example.toml` (260 lines today) are not Python and are where the criterion wants a
-    new failure class to go. A counted package may hold `.py` and `.toml` files only; any
-    other kind of file fails the test, so code cannot sit uncounted in a stub or a script.
-  - **One place:** the rule as values (`COUNTED`, `MAY_IMPORT`, `DATA_SUFFIXES`, `BUDGET`) is
-    in `tests/test_kernel_size.py`; the test fails when the rows marked counted in the
-    tables below are not the packages it counts. `python -m tests.test_kernel_size` prints
-    both figures by package.
-- **What keeps kernel code inside the count, and what does not:**
-  - A counted package may import only the standard library, the project's declared runtime
-    dependencies (`pyproject.toml`) and the counted packages. Anything else fails the test:
+*Amended by SY-DEC-048 (2026-12-20), which restates this boundary; the size rule this record
+first also set is removed, and its text is in this file's git history.*
+
+- **Context:** win criterion 10 of HARNESS-V3 section 5 asks that a new failure class add a
+  table row, not a module. Nothing said which packages are the hand-written kernel or what
+  that kernel may reach.
+- **Choice:** decided by the build team's lead.
+  - **The kernel:** the `.py` files of `src/sortyard/engine`, `src/sortyard/kernel` and
+    `src/sortyard/lane`, sub-packages included.
+  - **Data files:** `item_states.toml`, `decision_policy.toml` and `lane_example.toml` are
+    not Python and are where the criterion wants a new failure class to go. A kernel package
+    may hold `.py` and `.toml` files only; any other kind of file fails the test, so code
+    cannot sit outside the import scan in a stub or a script.
+  - **One place:** the rule as values (`COUNTED`, `MAY_IMPORT`, `DATA_SUFFIXES`) is in
+    `tests/test_kernel_size.py`; the test fails when the rows marked kernel in SY-DEC-048's
+    table are not the packages it names.
+- **What keeps kernel code inside the kernel, and what does not:**
+  - A kernel package may import only the standard library, the project's declared runtime
+    dependencies (`pyproject.toml`) and the kernel packages. Anything else fails the test:
     another `sortyard` package, a second package beside `sortyard` (and `src/` may hold only
     `sortyard`), `import sortyard` alone, and an `import_module` or `__import__` whose
     argument is not a literal. The list of other packages the kernel may import
@@ -227,55 +200,12 @@ provenance; where they conflict, the amendment wins.
     it has one place outside the kernel rather than a copy in it.
   - **The limit of that check:** it follows what the kernel imports, not what imports the
     kernel. `src/sortyard/services/kernel.py` imports `engine`, `kernel` and `lane` to start
-    them, so kernel logic written in `services` would be counted by nothing and seen by no
-    test here. The rule is therefore stated, and held by review: `services` holds wiring and
-    entry points only (read settings, build the runtime, run it, exit codes). A state, an
-    owner, an adapter, a decision or a retry belongs in a counted package. The same goes
-    for `api`, which calls admission and the ledger. The sizes of the uncounted packages are
-    given below so that growth there is visible.
-  - Nothing is moved out of the counted packages to make room.
-- **The figures.** On main at `125e827`, before this change:
-
-  | Package | In the budget | Raw lines (`wc -l`) | Code lines |
-  |---|---|---|---|
-  | `src/sortyard/engine` | counted | 722 | 438 |
-  | `src/sortyard/kernel` | counted | 2,715 | 1,917 |
-  | `src/sortyard/lane` | counted | 1,561 | 1,090 |
-  | Total counted | | 4,998 | 3,445 |
-
-  After the duplication removed with this record (SY-V3-KERNEL-SIZE), on main at `9b637f1`:
-
-  | Package | In the budget | Raw lines (`wc -l`) | Code lines |
-  |---|---|---|---|
-  | `src/sortyard/engine` | counted | 718 | 436 |
-  | `src/sortyard/kernel` | counted | 2,690 | 1,878 |
-  | `src/sortyard/lane` | counted | 1,553 | 1,076 |
-  | Total counted | | 4,961 | 3,390 |
-  | `src/sortyard/services` | not counted | 1,269 | 873 |
-  | `src/sortyard/api` | not counted | 2,740 | 2,173 |
-  | `src/sortyard/shadow` | not counted | 1,073 | 773 |
-  | `src/sortyard/models` | not counted | 2,541 | 1,775 |
-
-  `models` is 1,936 lines of generated code (`_generated.py`) and 605 hand-written.
-
-  The duplication removed is 37 raw lines (55 code lines): field lists written out twice, a
-  typed read repeated per call, one rule kept in three places. No behaviour changed and no
-  existing test was edited. It is small because the code repeats little: a scan for any
-  three lines repeated anywhere in the counted packages finds only import lines and the method
-  signatures that a Protocol and its implementations share.
-- **Consequences:**
-  - **The room is 38 lines** (4,999 less 4,961). That is enough for small fixes and for
-    nothing else. It is **not** enough for the phase 2 release workflow (canary, promote,
-    prober, live marks, leased rollback; HARNESS-V3 section 3.4), and no refactor of this
-    code makes it enough.
-  - **Open, not decided here:** where the release workflow's code lives and whether it counts
-    toward criterion 10. Section 3.4 makes it a workflow per product that starts where the
-    item workflow ends; whether that is "the kernel" of the criterion is to be settled when
-    phase 2 starts. Until then nothing is moved out of the counted packages to make room.
-  - A line of explanation costs a line of budget. The answer to that is to remove what
-    repeats, not to cut the explanation; a comment or docstring that says why stays.
-  - To reverse: set the rule's values in `tests/test_kernel_size.py` and amend this record in
-    the same change.
+    them, so kernel logic written in `services` would be seen by no test here. The rule is
+    therefore stated, and held by review: `services` holds wiring and entry points only (read settings, build the runtime, run it, exit codes). A state, an
+    owner, an adapter, a decision or a retry belongs in a kernel package. The same goes
+    for `api`, which calls admission and the ledger.
+- **To reverse:** set the rule's values in `tests/test_kernel_size.py` and amend this record in
+  the same change.
 
 ## SY-DEC-011 — What the Walwarden lane move accepts, and what guards a walwarden merge (2026-11-24)
 
@@ -555,10 +485,8 @@ provenance; where they conflict, the amendment wins.
 
 - **Context:** SORTYARD-204 (SY-V3-RED-MAIN-OWNED; SY-DEC-013 option 3) asks that a red default
   branch, or a failing scheduled run, of a lane repository be answered by exactly one kernel
-  triage item. Win criterion 10 (HARNESS-V3 section 6) keeps the counted kernel (`engine`,
-  `kernel`, `lane`) under 5,000 lines; on 2026-11-24 `main` counts 4,981, and those 19 lines are
-  SORTYARD-190's. The lead's placement decision on SORTYARD-204 (2026-11-24, origin: harness,
-  not an owner ask) puts the observer outside the counted packages.
+  triage item. The lead's placement decision on SORTYARD-204 (2026-11-24, origin: harness,
+  not an owner ask) puts the observer outside the kernel packages (`engine`, `kernel`, `lane`).
 - **Choice:** `sortyard-red-main` (`src/sortyard/services/red_main.py`), its own Deployment
   (`redMain.enabled`), is a client of the public API, as an operator tool is:
   - It reads GitHub as the App (one token per repository per pass, `actions: read` and
@@ -600,8 +528,7 @@ provenance; where they conflict, the amendment wins.
 - **What this changes in the rules:** AGENTS.md says `src/sortyard/services` holds wiring and
   entry points only. This module holds a decision (when a red run gets an item) and is the one
   recorded exception: it holds no item state, writes nothing but through the API, and could run
-  anywhere an operator token reaches the API. Moving it into the kernel would cost about 300
-  counted lines the budget does not have.
+  anywhere an operator token reaches the API.
 - **Limits, recorded:** the triage attempt limit and the CI-only re-run of CIH-001/002 are not
   in scope (ticket notes). A triage item withdrawn by hand while the run is still the newest red
   one is not admitted again (the API refuses a withdrawn id) until a newer red run. The agent
@@ -848,7 +775,7 @@ provenance; where they conflict, the amendment wins.
 - **Not here:** re-filing is the filer's step (for walwarden, whatever admits its items). Until
   it re-files with `replaces`, the items the withdrawn one blocked stay queued, named in the
   queue's `ended_blockers` and in getItem's `blocks`. The kernel cannot write the new spec.
-- **Kernel size:** `InMemoryGapRegistry` moved from `sortyard.kernel.preflight` to
+- **Kernel code:** `InMemoryGapRegistry` moved from `sortyard.kernel.preflight` to
   `tests/gap_registry.py`. Nothing the kernel runs used it (the service runs `PgGapRegistry`);
   it is the contract tests' reference implementation. The state table's record round trip was
   written more compactly. No behaviour, spec line or test was dropped.
@@ -1101,22 +1028,10 @@ provenance; where they conflict, the amendment wins.
 - **To reverse:** set the table's version back to 3 for new items; items already on version 4
   keep the rules they started on.
 
-## SY-DEC-026 — The kernel size is measured for the verdict, not gated per change (2026-12-03)
+## SY-DEC-026 — Withdrawn by SY-DEC-048 (2026-12-03)
 
-- **Context:** SY-DEC-010 put the HARNESS-V3 win criterion 10 figure (the hand-written kernel
-  under 5,000 lines) into `tests/test_kernel_size.py` as a test every pull request had to pass,
-  and item specs carried "net-zero" line rules on top. The criterion is a whole-project measure
-  for the day-28 verdict, written by the harness, not a rule the owner set for each change. On
-  2026-12-03 the count stood at 4,999 and the gate held back fix rounds, a refactor whose only
-  aim was room, and every item that needed a line; the owner called the limit arbitrary.
-- **Choice:** decided by the build team's coordinator (I42/I43).
-  - SY-DEC-010 now only defines how the size is measured (what is counted and how), for the
-    verdict. `tests/test_kernel_size.py` no longer fails on the figure: the budget test and the
-    per-package "no larger than the base" test are removed; the measure and its rules (what is
-    counted, what a counted package may import and hold) stay, and `python -m
-    tests.test_kernel_size` prints the figure.
-  - No item spec or review asks for net-zero lines or a line budget; the review brief says line
-    counts are not findings.
+*Withdrawn by SY-DEC-048 (2026-12-20). It amended a size rule for the kernel that SY-DEC-048
+removes; its text is in this file's git history.*
 
 ## SY-DEC-027 — The shadow conductor and the release side are removed (2026-12-03)
 
@@ -1761,8 +1676,8 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   SY-DEC-019 (a hold gives the slot back); SY-DEC-015/016 (nothing escalates per item or
   repeats); SY-DEC-012 (usage is part of the attested answer); SY-DEC-021 (project scope on
   budget writes); SY-DEC-024 (usage sits in a stay's detail beside `recorded`); SY-DEC-028
-  (principal, acting identity, credential kind and the extension style); SY-DEC-026 (this
-  adds kernel lines only in the build entries, which are measured, not gated per change).
+  (principal, acting identity, credential kind and the extension style); SY-DEC-010 (this
+  adds kernel code only in the build entries).
   SY-DEC-017's rollout rule holds: an item keeps the table it started on; an item whose table has
   no budget gate is never held.
 - **To reverse:** stop reading `usage` from the answer and remove the gate; the `usage` in
@@ -2235,8 +2150,8 @@ this record does not settle it.
   principal, credential uses included; admission by service-account token with `admitted_by` =
   system principal, operator tokens left to bootstrap and break-glass); SY-DEC-031 (its
   per-credential capacity marks are for a provider template's model credentials; the
-  error-source kinds are in no template and take no mark); SY-DEC-029 (same port, entry-point and strict-fake style); SY-DEC-010/026 (no
-  counted kernel lines; the release code is measured beside it).
+  error-source kinds are in no template and take no mark); SY-DEC-029 (same port, entry-point and strict-fake style); SY-DEC-010 (no
+  kernel code; the release code sits outside the kernel packages).
 - **To reverse:** remove `[errors]` from a product file and `[errors.check]` from its contract:
   the watch is not started and the probe records `errors: not configured`. Open triage items
   are withdrawn by request like any item. The credential kinds can stay unused.
@@ -2404,8 +2319,7 @@ the entry's existing spec that this record requires before it is admitted.
      summary, beyond the head the round before left; the base branch for the first) and `agent`
      gives it after the brief, also marked as data.
   2. **The fixer ends the loop.** Besides `fixed` and `no-change` a fix may answer `stuck` with
-     a reason (it cannot make progress, or the fix needs a spec change, a person, room in a line
-     budget): its answer's last line `{"outcome":"stuck","reason":"<why>"}`. Nothing is pushed.
+     a reason (it cannot make progress, or the fix needs a spec change or a person): its answer's last line `{"outcome":"stuck","reason":"<why>"}`. Nothing is pushed.
      `stuck` goes to the decision with the reason in the question's detail. The table never
      answers `stuck` itself (like the round budget before it), so it escalates to a person,
      whose escalation carries the question. A `no-change` round is not a stop: it goes back to
@@ -2421,12 +2335,8 @@ the entry's existing spec that this record requires before it is admitted.
   at all (no shipped table has one, and a record never meets the loader again); the tests build
   the old tables as their records were (`tests/old_tables.py`), and replay a version 6 history
   started on the code before this (`tests/item_v6.py`, `tests/item_states_v6.toml`).
-- **Line budget (SY-DEC-010, measured by `tests/test_kernel_size.py`):** raw lines before and
-  after: engine 709 -> 709, kernel 2696 -> 2704, lane 2040 -> 2057; total 5445 -> 5470. The
-  loader's repeat-finding code is gone; the workflow's cannot be deleted while items replay on
-  it. Not net zero: 25 lines over, for the history and the stuck outcome in the workflow and the
-  brief. No offset was found in the files touched that did not cut an explanation, join lines
-  or move kernel logic out of the counted packages. What reads the branch is in the worker entry
+- **Where it lives:** the loader's repeat-finding code is gone; the workflow's cannot be
+  deleted while items replay on it. What reads the branch is in the worker entry
   point (`sortyard.services.worker`), where the Job's git clone is; it was never kernel code.
 - **Replaces:** the round caps, by history in the fix brief, the fixer's `stuck` outcome and the
   time limits on hung work. **To reverse:** a table version 8 with a round limit again (the
@@ -2760,7 +2670,7 @@ the entry's existing spec that this record requires before it is admitted.
   `sy-onboard-quickstart-doc`, `sy-onboard-goldfish`); this record settles what they share so
   they do not each decide it. Origin of the 15-minute figure: the harness (the build
   coordinator's default), not the owner's words; it is kept unless evidence changes it. This
-  record is design only and adds no kernel lines.
+  record is design only and adds no kernel code.
 - **Choice:**
   1. **The path and its bar.** The path is four steps: install (`docs/install.md`, or the
      replica); connect a repository; add a subscription (SY-DEC-033's sign-in in Settings ›
@@ -3119,8 +3029,8 @@ the entry's existing spec that this record requires before it is admitted.
 - **Agrees with:** SY-DEC-022 (the router and its refusal rule are unchanged; it gains a second
   source of Apps); SY-DEC-021 (the starter item is admitted from a backlog entry, by an explicit
   `admitBacklogEntry` call); SY-DEC-024
-  (a one-file diff keeps the item's review short); SY-DEC-010 and SY-DEC-026 (the router stays
-  outside the counted packages, and no line budget applies); SY-DEC-027 (the replica's smoke
+  (a one-file diff keeps the item's review short); SY-DEC-010 (the router stays
+  outside the kernel packages); SY-DEC-027 (the replica's smoke
   test stays the proof of install); SY-DEC-028 (workspace-shared credential, admin's write,
   run binding, audit, bootstrap); SY-DEC-031 (Jobs read stored model credentials by the
   templates' kinds; the App kind is not one of them); SY-DEC-033 (step three's subscription
@@ -4709,8 +4619,8 @@ together, as definition keys with these defaults, before the other preventions.
 - **Extension boundary, port and strict fake, in one place** (the detail is in the points):
   - **Boundary:** a *notification channel adapter*, in the style of the credential store and
     SY-DEC-028's auth providers: the port `sortyard.notify.ports.NotifyChannel` defined in
-    `sortyard.notify` (outside the counted `engine`, `kernel` and `lane` packages, SY-DEC-010
-    and SY-DEC-026), adapters discovered as Python entry points in the group
+    `sortyard.notify` (outside the kernel packages `engine`, `kernel` and `lane`, SY-DEC-010),
+    adapters discovered as Python entry points in the group
     **`sortyard.notify_channels`**, enabled by name in configuration
     (`notify.channels`, `SORTYARD_NOTIFY_CHANNELS`, plus each adapter's own settings, its
     secrets by reference to the credential store). Neither the kernel, the API nor the
@@ -6359,7 +6269,7 @@ together, as definition keys with these defaults, before the other preventions.
     default deny and narrowed per channel only; a widening switch would make the weakest
     install the default (as SY-DEC-028 rejected a second-factor waiver).
   - *(5) The dispatcher inside the kernel service, or the vendor webhooks in the API:* the
-    kernel's budget (SY-DEC-026) and its rule of no vendor code; the API would hold vendor
+    kernel's rule of no vendor code (SY-DEC-010); the API would hold vendor
     secrets and SDKs. The SY-DEC-014 pattern (an API client outside the counted packages)
     keeps both out.
   - *(5) Resuming after the highest prepared `seq` alone, or re-reading a fixed window below
@@ -6386,10 +6296,9 @@ together, as definition keys with these defaults, before the other preventions.
   - *(6) Mocks of the vendor client in unit tests only:* they agree with the adapter by
     construction; a fake held to the vendor's published description catches a wrong field or
     endpoint, as the GitHub and Kubernetes fakes do.
-- **Agrees with:** SY-DEC-010 and SY-DEC-026 (`sortyard.notify` and the API are outside
-  `engine`, `kernel`, `lane`; the only counted lines are the item workflow's `stay` and
-  `bound` checks of (4).2, made by `sy-notify-answer-api` and measured for the verdict as
-  SY-DEC-026 says, not gated; this record adds none); SY-DEC-014 (an API client service; fixed
+- **Agrees with:** SY-DEC-010 (`sortyard.notify` and the API are outside `engine`,
+  `kernel`, `lane`; the only kernel code is the item workflow's `stay` and `bound` checks of
+  (4).2, made by `sy-notify-answer-api`; this record adds none); SY-DEC-014 (an API client service; fixed
   ids for idempotence; answers read back from the timeline); SY-DEC-015 and SY-DEC-019 (the
   state-entry Event of a person-owned stay is the trigger and SY-DEC-015's escalation
   Event that follows it resolves to the same stay, (2).1 and (2).3, a person answers by decision request, the
@@ -6828,7 +6737,7 @@ a build entry settles is listed as its open points; this record does not settle 
    `expires` passed, so its held deliveries are claimable), and an unsent row past its
    effective deadline settled by the outbox drain the same way (the group reopened unless
    its `expires` passed, never ended at the effective deadline); the
-   item workflow (counted `kernel` lines, SY-DEC-026) honours the
+   item workflow (kernel code, SY-DEC-010) honours the
    request's `stay` (decided only in that stay, else recorded `stale`), `bound` (an
    answer from any source outside it is not applied, the stay resumes, recorded
    `outside_bound`) and `authorization` (consumed by an activity in one statement keyed by
@@ -7382,3 +7291,36 @@ a build entry settles is listed as its open points; this record does not settle 
   is unchanged and holds again as written.
 - **To reverse:** a further relicensing needs a new owner decision and its own record; versions
   published under Apache-2.0 stay available under it.
+
+## SY-DEC-048 — The kernel has no size cap; its import boundary stays (2026-12-20)
+
+- **Context:** SY-DEC-010 also set a size cap for the hand-written kernel, from win
+  criterion 10 of HARNESS-V3, and SY-DEC-026 turned the cap from a gate into a measure.
+  `tests/test_kernel_size.py` still measured it, and the review brief still told reviewers
+  about it. Over the last seven days
+  of Pegasus data it cost no hours directly, but it drove trimming work and was cited in design
+  reviews, and it caught nothing. The owner on caps of this kind (I71): "That rule sucks"; under
+  I148 (2026-12-19, "question every rule") a rule stays only if its payoff beats the delivery
+  risk it creates.
+- **Choice:** decided by the lead under I148 (sy-kernel-size-budget-remove).
+  - No size of the kernel is kept, printed or asserted. `tests/test_kernel_size.py` measures
+    nothing and holds no cap; no brief, review or design prompt, decision record or doc sets or
+    cites one, and that test holds it for the briefs the launcher writes for each stage and for
+    every Markdown file in the repository.
+  - The import boundary stays, as SY-DEC-010 defined it: the kernel is the packages marked
+    kernel in the table below; a kernel package may import only the standard library, the
+    project's declared runtime dependencies, the kernel packages and the packages `MAY_IMPORT`
+    names (one: `sortyard.providers`, the provider kinds' one map, data that imports nothing);
+    `src/` holds only `sortyard`; a kernel package holds only `.py` and `.toml` files. The limit
+    of that check is unchanged: it does not see what imports the kernel, so `services` and
+    `api` hold wiring and entry points only, held by review.
+
+  | Package | Role |
+  |---|---|
+  | `src/sortyard/engine` | kernel |
+  | `src/sortyard/kernel` | kernel |
+  | `src/sortyard/lane` | kernel |
+
+- **Supersedes:** SY-DEC-010's size rule (and amends that record to the boundary alone) and
+  SY-DEC-026, which is withdrawn. Other size limits (results, logs, briefs) are not touched.
+- **To reverse:** a new record, owner-approved, that states the payoff of a size cap.
