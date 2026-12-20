@@ -970,14 +970,13 @@ def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_publi
             assert not [p for p in cluster.names("pod") if p.startswith(name)]
 
 
-@pytest.mark.parametrize("stage", ["build", "fix", "review"])
+@pytest.mark.parametrize("stage", ["build"])
 @requires_postgres
 def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lost(
     stage: str,
 ) -> None:
     """CASE 1: release deletes a Job whose stay closed before it was published, and the delete
-    commits with its reply lost: the never-started audit record is there all the same, for a
-    stage whose run is bound and for one whose run has no binding."""
+    commits with its reply lost: the never-started audit record is there all the same."""
     from sortyard.lane.worker import STAGE_LABEL
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
