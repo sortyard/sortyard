@@ -33,6 +33,7 @@ import io
 import json
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -362,6 +363,78 @@ def _steps_of(done: tuple[str, Read] | None) -> list[str]:
     return [str(step) for step in steps] if isinstance(steps, list) else []
 
 
+def _steps_said(said: object) -> list[str] | None:
+    """The failed steps a job's reply names; None when it carries no `steps` (a listing may
+    leave them out): unknown, never read as none failed."""
+    steps = said.get("steps") if isinstance(said, dict) else None
+    if not isinstance(steps, list):
+        return None
+    failed = [s for s in steps if isinstance(s, dict) and s.get("conclusion") in STEP_FAILED]
+    return [str(s.get("name")) for s in failed]
+
+
+# What goes with a read's failed tests: kept or replaced with them, never apart.
+WITH_TESTS = ("failed_tests", EVERY_TEST, "summary_line")
+
+
+def _merged(held: tuple[str, Read] | None, fresh: tuple[str, Read]) -> tuple[str, Read]:
+    """`fresh` merged into the read `held` for the same job (the same head), field by field:
+    the failed steps, and the failed tests (with their flag and summary line), are each
+    `held`'s when `fresh` names none of its own; every other field and the tail are `fresh`'s
+    (the tail `held`'s when `fresh` has none). Nothing `held` names is cleared."""
+    if held is None or held[1] is None or fresh[1] is None:
+        return fresh if fresh[1] is not None or held is None else held
+    old, made = held[1], {**held[1], **fresh[1]}
+    if not _steps_of(fresh) and "failed_steps" in old:
+        made["failed_steps"] = old["failed_steps"]
+    if not fresh[1].get("failed_tests") and old.get("failed_tests"):
+        for name in WITH_TESTS:
+            made.pop(name, None)
+            if name in old:
+                made[name] = old[name]
+    return fresh[0] or held[0], made
+
+
+def _nonempty(row: str, name: str) -> str:
+    """SQL: whether `row`'s failure has a non-empty array `name`."""
+    at = f"{row}.failure -> '{name}'"
+    return f"(jsonb_typeof({at}) = 'array' AND jsonb_array_length({at}) > 0)"
+
+
+def _held(name: str) -> str:
+    """SQL: the kept row's field `name`, as an object of it alone (empty without it)."""
+    return (
+        f"CASE WHEN kept.failure ? '{name}'"
+        f" THEN jsonb_build_object('{name}', kept.failure -> '{name}') ELSE '{{}}'::jsonb END"
+    )
+
+
+# Keep a run's read (`_keep`): a new row, or, over a failed read's row or on a refresh, the read
+# merged into the kept row as `_merged` merges in memory.
+_KEEP_STEPS = (
+    f"CASE WHEN {_nonempty('EXCLUDED', 'failed_steps')} THEN '{{}}'::jsonb"
+    f" ELSE {_held('failed_steps')} END"
+)
+_KEEP_TESTS = (
+    f"CASE WHEN {_nonempty('EXCLUDED', 'failed_tests')}"
+    f" OR NOT {_nonempty('kept', 'failed_tests')} THEN EXCLUDED.failure"
+    " ELSE EXCLUDED.failure - '"
+    + "' - '".join(WITH_TESTS)
+    + "' || "
+    + " || ".join(_held(name) for name in WITH_TESTS)
+    + " END"
+)
+MERGE = (
+    "INSERT INTO sortyard.check_run_read AS kept"
+    " (repository, run_id, tail, failure) VALUES (%s, %s, %s, %s)"
+    " ON CONFLICT (repository, run_id) DO UPDATE"
+    " SET tail = CASE WHEN EXCLUDED.tail <> '' THEN EXCLUDED.tail ELSE kept.tail END,"
+    " failure = CASE WHEN kept.failure = 'null'::jsonb THEN EXCLUDED.failure"
+    f" ELSE ({_KEEP_TESTS}) || {_KEEP_STEPS} END"
+    " WHERE kept.failure = 'null'::jsonb OR %s"
+)
+
+
 def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     """The failed `steps` (by name) and the failed tests (id or name, first error line) of a
     job's `log`: pytest's short test summary and node:test's failing-tests block, read by
@@ -609,6 +682,9 @@ class CheckOutput(HttpGitHub):
         # A failed check's own read (`_job_read`), apart from `_reads`: the jobs read behind an
         # aggregate (each run seen again while one of them is not given) do not push it out.
         self._owns: dict[tuple[str, int], tuple[str, Read]] = {}
+        # Held for every write to the caches above (`_publish`, `_job`): each merges into the
+        # entry it finds then, never into one read before a request or a database read.
+        self._lock = threading.RLock()
         self._connect = connect  # where each run's read is kept (sortyard.check_run_read)
 
     def attempt(self, repository: str, job: int, call: Payload) -> Attempt | None:
@@ -639,10 +715,7 @@ class CheckOutput(HttpGitHub):
             said = self._json(f"/repos/{repository}/actions/jobs/{int(job)}", token, deadline)
             if not isinstance(said, dict):
                 return None
-            if said.get("status") == "completed":
-                self._jobs[key] = said
-            while len(self._jobs) > READS:
-                self._jobs.pop(next(iter(self._jobs)))
+            self._job(repository, int(job), said)
             steps = tuple(
                 (str(step["name"]), step.get("conclusion")) for step in said.get("steps") or ()
             )
@@ -822,51 +895,55 @@ class CheckOutput(HttpGitHub):
         deadline: float,
     ) -> None:
         """Merge a fresh read of `job`'s whole log (its tail, tests and summary line) into the
-        kept read, in memory and in the database: never a replacement of it. The tests and
-        summary line are the fresh read's; the failed steps are the job's own when its reply
-        names any, else those kept already (in memory when the read is published, else in the
-        database), the evidence later red looks reuse once GitHub no longer gives the job. When
-        the job's reply cannot be read, nothing is changed; when the database's row cannot be
-        read, the memory entry is left as it was (an entry made then would shadow the steps the
-        database keeps, `_keep`), and only the database's row is merged into."""
+        kept read, in memory (`_publish`) and in the database (`_keep`): never a replacement
+        of it. The failed steps are the job's own when its reply names them; when the reply
+        cannot be read, or names no `steps`, they are unknown and the read carries none, so
+        the kept read's stay and none is ever recorded as empty for that reason. An entry in
+        memory without failed steps never shadows those the database keeps (`_with_steps`)."""
         whole_log, tests, total, every = read
-        key = (repository, job)
         own = self._own_steps(token, repository, job, deadline)
-        if own is None:  # the job's reply was not read: the kept read stays as it was
-            return
-        held, unread = self._reads.get(key), False
-        if not _steps_of(held):
-            try:
-                held = self._kept_row(repository, job, deadline) or held
-            except (psycopg.Error, TimeoutError):
-                unread = True
-        made = {**failure("", own or _steps_of(held)), "failed_tests": tests, EVERY_TEST: every}
+        made = {**failure("", own or ()), "failed_tests": tests, EVERY_TEST: every}
+        if own is None:
+            del made["failed_steps"]
         done = (self._tail(whole_log), {**made, **({"summary_line": total} if total else {})})
-        self._keep(repository, job, done, deadline, refresh=True)  # merged in SQL, steps kept
-        if unread:
-            return
-        if not own and (steps := _steps_of(self._reads.get(key))):  # a red look's, since
-            done = (done[0], {**done[1], "failed_steps": steps})
-        self._reads[key] = done
-        while len(self._reads) > READS:
-            self._reads.pop(next(iter(self._reads)))
+        self._keep(repository, job, done, deadline, refresh=True)  # merged in SQL
+        self._publish(self._reads, (repository, job), done)
+
+    def _publish(
+        self,
+        cache: dict[tuple[str, int], tuple[str, Read]],
+        key: tuple[str, int],
+        done: tuple[str, Read],
+    ) -> tuple[str, Read]:
+        """The one write to a cache of reads (`_reads`, `_owns`, `_aggregates`): under the
+        lock, `done` merged (`_merged`) into the entry the cache holds now, which is what it
+        gives. A read taken before a request or a database read is merged, never published
+        over what was cached meanwhile, and a read that failed in part clears nothing."""
+        with self._lock:
+            made = _merged(cache.get(key), done)
+            cache[key] = made
+            while len(cache) > READS:
+                cache.pop(next(iter(cache)))
+        return made
+
+    def _reply(self, token: Token, repository: str, job: int, deadline: float) -> Any:
+        """`job`'s reply with its steps: the one kept when it names them (a listing's may
+        not), else read now. Raises what the read raises."""
+        said = self._jobs.get((repository, job))
+        if _steps_said(said) is None:
+            said = self._json(f"/repos/{repository}/actions/jobs/{job}", token, deadline)
+            self._job(repository, job, said)
+        return said
 
     def _own_steps(
         self, token: Token, repository: str, job: int, deadline: float
     ) -> list[str] | None:
-        """The failed steps `job`'s reply names (kept, from its attempt's listing, or read
-        now); None when the reply cannot be read."""
+        """The failed steps `job`'s reply names (`_reply`); None when the reply cannot be
+        read or names no `steps`."""
         try:
-            said = self._jobs.get((repository, job)) or self._json(
-                f"/repos/{repository}/actions/jobs/{job}", token, deadline
-            )
+            return _steps_said(self._reply(token, repository, job, deadline))
         except FAILED:
             return None
-        if not isinstance(said, dict):
-            return None
-        self._job(repository, job, said)
-        steps = [s for s in (said.get("steps") or ()) if isinstance(s, dict)]
-        return [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
 
     def _with_steps(
         self, repository: str, job: int, done: tuple[str, Read], deadline: float
@@ -923,22 +1000,18 @@ class CheckOutput(HttpGitHub):
             done = self._direct(logs, repository, job, deadline)
         if done[1] is None:
             return done
-        self._owns[(repository, job)] = done
-        while len(self._owns) > READS:
-            self._owns.pop(next(iter(self._owns)))
-        if done[1].get("failed_tests"):
+        done = self._publish(self._owns, (repository, job), done)
+        if (own := done[1]) is None or own.get("failed_tests"):
             return done
         found, whole = self._behind(logs, repository, job, deadline)
         if found:
-            more = {**done[1], "failed_tests": found["failed_tests"]}
+            more = {**own, "failed_tests": found["failed_tests"]}
             more[EVERY_TEST] = found.get(EVERY_TEST) is True
             if "summary_line" not in more and found.get("summary_line"):
                 more["summary_line"] = found["summary_line"]
             done = (done[0], more)
         if whole:
-            self._aggregates[(repository, job)] = done
-            while len(self._aggregates) > READS:
-                self._aggregates.pop(next(iter(self._aggregates)))
+            done = self._publish(self._aggregates, (repository, job), done)
         return done
 
     def _direct(self, logs: Token, repository: str, job: int, deadline: float) -> tuple[str, Read]:
@@ -954,29 +1027,42 @@ class CheckOutput(HttpGitHub):
             done = self._kept(repository, job, deadline)
         if done is None:
             try:
-                said = self._jobs.get((repository, job)) or self._json(
-                    f"/repos/{repository}/actions/jobs/{job}", logs, deadline
-                )
-                steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
-                named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
+                said = self._jobs.get((repository, job))
+                if said is None:
+                    said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
+                    self._job(repository, job, said)
+                named = _steps_said(said)
+                if named is None:  # a listing's reply, without steps: the job's own, if read
+                    named = self._own_steps(logs, repository, job, deadline)
                 whole, tests, total, every = self._log(logs, repository, job, deadline)
-                made = {**failure("", named), "failed_tests": tests, EVERY_TEST: every}
+                made = {**failure("", named or ()), "failed_tests": tests, EVERY_TEST: every}
+                if named is None:  # a reply without steps: unknown, never recorded as none
+                    del made["failed_steps"]
                 done = (self._tail(whole), {**made, **({"summary_line": total} if total else {})})
             except FAILED as error:
                 return why(error), None
-            self._job(repository, job, said)
             self._keep(repository, job, done, deadline)
-        self._reads[(repository, job)] = done
-        while len(self._reads) > READS:
-            self._reads.pop(next(iter(self._reads)))
-        return done
+        elif (
+            done[1] is not None
+            and "failed_steps" not in done[1]  # kept with its steps unknown: the job's own
+            and (named := self._own_steps(logs, repository, job, deadline)) is not None
+        ):
+            done = (done[0], {**done[1], "failed_steps": failure("", named)["failed_steps"]})
+            self._keep(repository, job, done, deadline, refresh=True)
+        return self._publish(self._reads, (repository, job), done)
 
     def _job(self, repository: str, job: int, said: Any) -> None:
-        """Keep a completed job's reply (`READS`): it does not change once the job ends."""
-        if isinstance(said, dict) and said.get("status") == "completed":
+        """Keep a completed job's reply (`READS`): it does not change once the job ends. A
+        reply without `steps` (a listing's) keeps the steps of the reply kept before it."""
+        if not isinstance(said, dict) or said.get("status") != "completed":
+            return
+        with self._lock:
+            held = self._jobs.get((repository, job))
+            if _steps_said(said) is None and _steps_said(held) is not None:
+                said = {**said, "steps": held["steps"]}  # type: ignore[index]
             self._jobs[(repository, job)] = said
-        while len(self._jobs) > READS:
-            self._jobs.pop(next(iter(self._jobs)))
+            while len(self._jobs) > READS:
+                self._jobs.pop(next(iter(self._jobs)))
 
     def _listed(
         self, token: Token, repository: str, run: int, attempt: int, deadline: float
@@ -1115,27 +1201,13 @@ class CheckOutput(HttpGitHub):
         refresh: bool = False,
     ) -> None:
         """Keep a run's read in the database (the first one stays, unless it is a failed read
-        kept before failed reads were not, or `refresh`: a fresh read of the whole log replaces
-        a parse an older release kept, its failed steps merged: the refreshed read's own when
-        it names any, else the kept row's); a failed or late write loses it."""
+        kept before failed reads were not, or `refresh`: a fresh read of the whole log merged
+        into the kept row field by field, as `_merged` merges in memory, in one statement: the
+        row's failed steps, and its failed tests with their flag and summary line, are each
+        kept when the read names none of its own); a failed or late write loses it."""
         try:
             with self._database(deadline) as conn:
-                conn.execute(
-                    "INSERT INTO sortyard.check_run_read AS kept"
-                    " (repository, run_id, tail, failure) VALUES (%s, %s, %s, %s)"
-                    " ON CONFLICT (repository, run_id) DO UPDATE"
-                    " SET tail = EXCLUDED.tail, failure = CASE"
-                    " WHEN jsonb_typeof(EXCLUDED.failure -> 'failed_steps') = 'array'"
-                    " AND jsonb_array_length(EXCLUDED.failure -> 'failed_steps') > 0"
-                    " THEN EXCLUDED.failure"
-                    " WHEN jsonb_typeof(kept.failure -> 'failed_steps') = 'array'"
-                    " AND jsonb_array_length(kept.failure -> 'failed_steps') > 0"
-                    " THEN EXCLUDED.failure || jsonb_build_object("
-                    "'failed_steps', kept.failure -> 'failed_steps')"
-                    " ELSE EXCLUDED.failure END"
-                    " WHERE kept.failure = 'null'::jsonb OR %s",
-                    (repository, job, done[0], Jsonb(done[1]), refresh),
-                )
+                conn.execute(MERGE, (repository, job, done[0], Jsonb(done[1]), refresh))
         except (psycopg.Error, TimeoutError):
             pass
 

@@ -581,7 +581,8 @@ def test_a_refreshed_read_keeps_the_failed_steps_an_earlier_red_look_kept() -> N
 
 def test_a_red_read_cached_while_the_job_reply_fails_keeps_its_failed_steps() -> None:
     """A red look caches a job's read (its failed steps) while the brief reads that job's log;
-    the brief's refresh then cannot read the job's reply: the cached read stays as it was."""
+    the brief's refresh then cannot read the job's reply (its metadata): what the refresh did
+    read (the tests) is merged in, and the cached failed steps are kept."""
     from sortyard.lane.github import GitHubError
 
     log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
@@ -608,7 +609,9 @@ def test_a_red_read_cached_while_the_job_reply_fails_keeps_its_failed_steps() ->
 
     def survives(g: Any, head: str) -> None:
         for run in g.repo.runs[head]:
-            assert g.port._reads[(g.repo.full_name, run["id"])] == cached
+            read = g.port._reads[(g.repo.full_name, run["id"])][1]
+            assert read["failed_steps"] == ["Upload"]
+            assert [t["test"] for t in read["failed_tests"]] == [ONE_TEST]
 
     made, _ = fix_brief(
         "fixing",
@@ -663,10 +666,11 @@ def refreshed_in_database(connect: Callable[[], Any], blind: bool) -> None:
 
 
 @requires_postgres
-def test_a_database_read_failure_leaves_no_entry_and_the_next_read_has_the_kept_steps() -> None:
-    """The brief's refresh cannot read the database's row (a red look kept its failed steps
-    there): it leaves no entry in memory, and the next red look's read of the job gives the
-    steps the row kept, with the refreshed tests; so does one whose memory entry names none."""
+def test_a_database_read_failure_clears_nothing_and_the_next_read_has_the_kept_steps() -> None:
+    """The database's row cannot be read (a red look kept its failed steps there) while the
+    brief refreshes the job and a red look reads it: what they read (the tests) is published,
+    nothing is cleared, and the next red look's read of the job gives the steps the row kept,
+    with the refreshed tests; so does one whose memory entry names none."""
     from tests.kernel_db import database
 
     for connect in database():
@@ -674,7 +678,7 @@ def test_a_database_read_failure_leaves_no_entry_and_the_next_read_has_the_kept_
 
 
 def unreadable_in_database(connect: Callable[[], Any]) -> None:
-    """`test_a_database_read_failure_leaves_no_entry_and_the_next_read_has_the_kept_steps`, on
+    """`test_a_database_read_failure_clears_nothing_and_the_next_read_has_the_kept_steps`, on
     one database."""
     import json
     import time
@@ -701,10 +705,15 @@ def unreadable_in_database(connect: Callable[[], Any]) -> None:
         g.port._kept_row = unreadable
 
     def next_read(g: Any, head: str) -> None:
+        for run in g.repo.runs[head]:
+            key = (g.repo.full_name, run["id"])
+            _, read = g.port._job_read(key[0], key[1], time.monotonic() + 30)  # still away
+            assert read is not None
+            assert [t["test"] for t in read["failed_tests"]] == [ONE_TEST]
         del g.port._kept_row  # the database is back
         for run in g.repo.runs[head]:
             key = (g.repo.full_name, run["id"])
-            assert key not in g.port._reads
+            assert [t["test"] for t in g.port._reads[key][1]["failed_tests"]] == [ONE_TEST]
             shadows: list[tuple[str, dict[str, Any]] | None] = [
                 None,
                 ("", {"failed_steps": [], "failed_tests": []}),
@@ -728,6 +737,105 @@ def unreadable_in_database(connect: Callable[[], Any]) -> None:
         after=next_read,
     )
     assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+def test_a_red_read_that_snapshots_an_empty_entry_and_times_out_keeps_a_refresh_s_steps() -> None:
+    """A red look finds a job's entry in memory naming no failed steps or tests, and its look
+    for the steps the database keeps times out; meanwhile the brief's refresh caches the job's
+    failed steps and tests. The red look publishes its read merged into what the refresh
+    cached: the steps and the test ids are kept, in memory and in what the look gives."""
+    import time
+
+    from sortyard.lane.github import branch_of
+
+    def red_look(g: Any, head: str) -> None:
+        port = g.port
+        for run in g.repo.runs[head]:
+            key = (g.repo.full_name, run["id"])
+            port._reads[key] = ("", {"failed_steps": [], "failed_tests": []})
+            port._owns.pop(key, None)
+
+            def refresh_then_time_out(*args: Any) -> None:
+                reads = {"actions": "read", "checks": "read", "contents": "read"}
+                token = port._logs_token(g.repo.full_name, time.monotonic() + 30, reads)
+                port.head_ci(token, g.repo.full_name, branch_of("ITEM-1"))  # the refresh
+                return None  # the database look timed out (`_kept` gives none)
+
+            port._kept = refresh_then_time_out
+            _, read = port._job_read(key[0], key[1], time.monotonic() + 30)
+            for each in (read, port._reads[key][1]):
+                assert each is not None
+                assert each["failed_steps"] == [STEP[0]]
+                assert [t["test"] for t in each["failed_tests"]] == [ONE_TEST]
+
+    log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
+    made, _ = fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [("pytest (1)", "failure", log, {"steps": [STEP]})],
+        after=red_look,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+@requires_postgres
+def test_a_job_listing_without_steps_keeps_the_detailed_reply_s_steps() -> None:
+    """The run's job listing leaves out `steps` (GitHub's may): on a cold cache, the brief's
+    refresh keeps and persists the failed steps of each job's detailed reply (the one read for
+    its attempt, or read for the job when only the listing was had), never an empty list, and
+    a later red look's read gives them."""
+    from tests.kernel_db import database
+
+    for connect in database():
+        listed_without_steps(connect)
+
+
+def listed_without_steps(connect: Callable[[], Any]) -> None:
+    """`test_a_job_listing_without_steps_keeps_the_detailed_reply_s_steps`, on one database."""
+    import time
+
+    def cold(g: Any, head: str) -> None:
+        with connect() as conn:
+            for run in g.repo.runs[head]:
+                conn.execute("DELETE FROM sortyard.check_run_read WHERE run_id = %s", (run["id"],))
+        port, listed = g.port, g.port._listed
+
+        def without_steps(*args: Any) -> Any:
+            jobs, whole = listed(*args)
+            return [{k: v for k, v in job.items() if k != "steps"} for job in jobs], whole
+
+        port._listed = without_steps
+
+    def kept(g: Any, head: str) -> None:
+        for run in g.repo.runs[head]:
+            key = (g.repo.full_name, run["id"])
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT failure FROM sortyard.check_run_read WHERE run_id = %s", (run["id"],)
+                ).fetchone()
+            assert row is not None and row[0]["failed_steps"] == [STEP[0]], run["name"]
+            assert g.port._reads[key][1]["failed_steps"] == [STEP[0]], run["name"]
+        g.port._reads.clear()
+        g.port._jobs.clear()
+        g.port._owns.clear()
+        for run in g.repo.runs[head]:
+            key = (g.repo.full_name, run["id"])
+            _, read = g.port._job_read(key[0], key[1], time.monotonic() + 30)
+            assert read is not None and read["failed_steps"] == [STEP[0]], run["name"]
+
+    log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
+    made, _ = fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [
+            ("pytest (1)", "failure", log, {"steps": [STEP]}),
+            ("pytest (2)", "failure", log, {"steps": [STEP]}),
+        ],
+        arrange=cold,
+        connect=connect,
+        after=kept,
+    )
+    assert {t["job"] for t in made["ci"]["failed_tests"]} == {"pytest (1)", "pytest (2)"}
 
 
 @requires_postgres
