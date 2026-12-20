@@ -4711,12 +4711,14 @@ REFUSAL_STANDS = timedelta(hours=6)
 def lane_runners(req: Request, lane: str | None) -> tuple[str, ...]:
     """The runners whose entries `lane` takes: its capability file's `runners` (the feeder takes
     no other: `sortyard.services.feeder.fed_runners`); none for a lane this deployment has no
-    file for; for no lane named, those some lane here runs."""
+    file for; for no lane named, those some lane here runs (any known one where none is here)."""
     lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
     if lane is not None:
         found_lane = lanes.get(lane)
         return found_lane.runners if found_lane is not None else ()
     run = {runner for each in lanes.values() for runner in each.runners}
+    # A service with no lane files (no kernel): the lane is given at admission, elsewhere.
+    run = run or set(capabilities.KNOWN_RUNNERS)
     return tuple(runner for runner in capabilities.KNOWN_RUNNERS if runner in run)
 
 
@@ -4758,8 +4760,6 @@ def runner_problem(req: Request, entry: Mapping[str, Any]) -> str | None:
     runners = lane_runners(req, lane)
     if lane is not None and not runners:
         return f"spec.runner cannot be taken: lane {lane!r} has no capability file here"
-    if lane is None and not runners:
-        return "spec.runner cannot be taken: no lane runs here"
     where = "this lane runs" if lane is not None else "a lane runs one of"
     if runner is None or runner == "":
         return f"spec.runner missing; {where} {', '.join(runners)}"
