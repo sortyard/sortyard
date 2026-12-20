@@ -3541,6 +3541,13 @@ def test_plain_verdict_holds_or_keeps_what_it_noticed() -> None:
     assert unrun is not None and unrun["outcome"] == "unrunnable", unrun
     assert unrun["detail"]["findings"] == [*earlier, sec] and unrun["detail"]["noticed"] == [nit]
     assert unrun["detail"][policies.PERSON_ONLY_MARK] is True, unrun
+    # plain-scope-waive-bypasses-hold (R9): after the item's fix round no finding is open when a
+    # scope-growth waiver cleared them; its security finding is still held, never a first review's.
+    waived = plain_verdict(report, [], takes, fixed=True)
+    assert waived is not None and waived["outcome"] == "unanswered-after-fix", waived
+    assert waived["detail"]["findings"] == [sec] and waived["detail"]["noticed"] == [nit]
+    first = plain_verdict(report, [], takes, fixed=False)
+    assert first is not None and first["outcome"] == "findings", first
 
 
 def test_a_review_job_made_without_the_brief_annotation_is_a_normal_review() -> None:

@@ -505,6 +505,26 @@ elif action == "review-growth-accept-then-security":
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
+elif action == "review-growth-accept-then-refuse-plain":
+    # sy-plain-retry-fresh-review, plain-scope-waive-bypasses-hold: as review-growth-accept,
+    # until the review of a fix after the waive (its growth names no `unlisted` entry): it is
+    # refused; the plain retry after it reports a security problem of its own.
+    handed = brief()
+    grown = handed.get("scope_growth") or []
+    text = handed.get("text", "")
+    if handed.get("brief") == "plain" or "This is a code review of the change on" in text:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "plain-new", "text": "The change opens a port.", "kind": "security"}]}))
+    elif "fix-diff-review" not in text:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+    elif any(g.startswith("unlisted") for g in grown):
+        print(json.dumps({"verdict": "approve", "checked": ["keep-me"], "evidence": ["git diff"],
+                          "scope-growth-accepted": grown}))
+    else:
+        print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+        print(json.dumps({"refused": {"reason": "flagged"}}))
+        sys.exit(76)
 elif action == "review-growth-first-only":
     # The first review finds one ordinary thing; the review of the first fix's diff raises a
     # security problem (held: a person directs a second fix); the review of the second fix's

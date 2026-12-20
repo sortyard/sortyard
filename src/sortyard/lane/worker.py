@@ -1973,25 +1973,32 @@ def fix_diff_bounded(
 
 
 def plain_verdict(
-    reply: Payload | None, found: Sequence[Mapping[str, Any]], takes: object
+    reply: Payload | None,
+    found: Sequence[Mapping[str, Any]],
+    takes: object,
+    fixed: bool = False,
 ) -> Payload | None:
     """sy-plain-retry-fresh-review: the scoped reply of a plain retry, a fresh review that
     answers and closes no earlier finding. `found`: the findings the item's last review sent to
     its fix (`Items.last_findings`), all still open. Never matched to them by key or place.
+    `fixed`: whether the item has had its fix round, as its run history records it
+    (`Items.fix_rounds`), which a person's acceptance at a scope-growth stop does not clear
+    though it empties `found` (R9): a review after the fix round is never a first review.
 
     An approval, or a report with nothing blocking while earlier findings are open, is no
     verdict: the stay ends as one whose report was lost (`_ended`, route retry), so a normal
     round gives the verdict; the findings it noticed (`noticed`, outside the scope or not
     blocking) go on the ended reply, which the kernel keeps on the review's run for the filer.
-    With no earlier finding open its findings go on as a first review's. With earlier findings
-    open (after the item's one fix round), blocking findings, or a report cut to fit, are added
-    to them and held for a person (`unanswered-after-fix`; `unrunnable` marked person-only on a
-    table without it), so the held findings, which `last_findings` reads, are old and new."""
+    Before the item's fix round its findings go on as a first review's. After it (earlier
+    findings open, or `fixed`), blocking findings, or a report cut to fit, are added to the
+    open ones (none after a scope-growth waiver) and held for a person (`unanswered-after-fix`;
+    `unrunnable` marked person-only on a table without it), so the held findings, which
+    `last_findings` reads, are old and new."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
         return reply
     detail = dict(reply.get("detail") or {})
     noticed = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
-    if reply["outcome"] == "findings" and not found:
+    if reply["outcome"] == "findings" and not found and not fixed:
         return reply  # a first review's findings, to the fix
     findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
@@ -3586,10 +3593,14 @@ class Launcher:
             # round's verdict counts.
             # Earlier findings still open (sent to the item's one fix round) stay open: a report
             # of findings is added to them and held for a person, never sent to another fix.
+            # Whether that fix round was had is read from the run history (its fix rounds), never
+            # inferred from no open findings: a scope-growth waiver empties those (R9).
             found = self._last_findings(tenant, item) if self._last_findings else []
             asked = stay.get("detail")
             takes = asked.get("outcomes") if isinstance(asked, Mapping) else None
-            reply = plain_verdict(scoped(reply, self._lookup(tenant, item)), found, takes)
+            fixed = bool(self._fix_rounds(tenant, item)) if self._fix_rounds else False
+            fixed = fixed or self._accepted_scope(tenant, item)
+            reply = plain_verdict(scoped(reply, self._lookup(tenant, item)), found, takes, fixed)
         elif MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}
