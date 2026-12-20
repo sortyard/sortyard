@@ -542,3 +542,30 @@ def test_case_1_a_retry_after_a_lost_start_admits_the_id_it_reserved(
     assert reply.body["entry"]["item_id"] == "fd-lost-v2"
     assert [s[1] for s in starts.started].count("fd-lost-v2") == 1
     assert not any(s[1] == "fd-lost-v3" for s in starts.started)
+
+
+@requires_postgres
+def test_case_3_a_retry_recovers_the_busy_skipped_id_it_started_not_the_freed_one(
+    losing: tuple[Api, LosingStarts],
+) -> None:
+    """sy-admission-first-start-recovery CASE 3: `-v2` is busy, so `-v3` is chosen; the engine
+    takes its start and the answer times out; `-v2` frees. The retry recovers `-v3` (its pin,
+    reservation and run) and never starts `-v2`."""
+    api, starts = losing
+    withdrawn_item(api, "fd-busy")
+    entry(api, "fd-busy", 1.0)
+    with psycopg.connect(api.conninfo) as other:
+        other.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"admit:{WS}:fd-busy-v2"])
+        starts.lose = True
+        lost = admit_entry(api, "fd-busy")
+        other.rollback()  # -v2 frees
+    assert lost.status == 503, lost.body
+    assert [s[1] for s in starts.started].count("fd-busy-v3") == 1
+    assert states(api, "fd-busy") == {"fd-busy": "open"}
+    reply = admit_entry(api, "fd-busy")
+    assert reply.status == 201, reply.body
+    assert reply.body["item"]["id"] == "fd-busy-v3"
+    assert reply.body["entry"]["item_id"] == "fd-busy-v3"
+    assert [s[1] for s in starts.started].count("fd-busy-v3") == 1
+    assert not any(s[1] == "fd-busy-v2" for s in starts.started)
+    assert "fd-busy-v2" not in item_ids(api)

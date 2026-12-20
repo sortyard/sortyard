@@ -71,7 +71,7 @@ from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.auth import AuthConfigError
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
-from sortyard.kernel.item import start_item
+from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item
 from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import namespace_of
@@ -324,7 +324,14 @@ class Server(ThreadingHTTPServer):
                         )
                     )
 
-                self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start, self.connect)
+                # The markers `start_item` gives a start of this installation (the merge gate's
+                # routes): kept with an item's pin, so a retry starting otherwise is refused.
+                self.kernel = handlers.Kernel(
+                    load_lanes(config.lanes_dir),
+                    start,
+                    self.connect,
+                    lambda: {MERGE_GATE: merge_gate_routes()},
+                )
         super().__init__((config.host, config.port), Handler)
 
     def credential_store(self) -> secrets.CredentialStore:

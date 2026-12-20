@@ -13,7 +13,9 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import functools
+import hashlib
 import json
 import os
 import re
@@ -65,6 +67,7 @@ from sortyard.kernel.store import (
     longest_check,
     merged_of,
     open_stay_keys,
+    pin_requests_ready,
     pins_ready,
     read_log,
     scope_of,
@@ -90,6 +93,9 @@ class Kernel:
     #: Opens a connection of its own, to commit an item's pin before its start; None: the
     #: pin is not kept (a retry after a lost start then resolves again).
     connect: Callable[[], Conn] | None = None
+    #: The workflow markers a start made now carries (`sortyard.kernel.item.MERGE_GATE`, ...):
+    #: kept with the pin, so a retry the installation would start otherwise is refused.
+    markers: Callable[[], Mapping[str, Any]] = lambda: {}
 
 
 @dataclass
@@ -3945,9 +3951,17 @@ def admission_request(body: Doc) -> AdmissionRequest:
 
 
 _PIN = (
-    "SELECT definitions, table_record, merged_states, decision_policy FROM sortyard.item_pin"
-    " WHERE workspace_id = %s AND item_id = %s"
+    "SELECT definitions, table_record, merged_states, decision_policy, {kept} FROM"
+    " sortyard.item_pin WHERE workspace_id = %s AND item_id = %s"
 )
+
+
+def request_digest(asked: admission.Admission) -> str:
+    """What an admission request asks for, as one digest: the pin kept before its start
+    records it, and a retry that asks for anything else is refused (migration 0054)."""
+    fields = dataclasses.asdict(asked)
+    text = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=list)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def pin_for(
@@ -3967,9 +3981,13 @@ def pin_for(
     known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
     admitted = req.conn.execute(known, (asked.tenant, asked.item)).fetchone() is not None
     ready = pins_ready(req.conn)  # before migration 0021 nothing is pinned or read back
-    earlier = req.conn.execute(_PIN, (asked.tenant, asked.item)).fetchone() if ready else None
+    kept = "request, markers" if ready and pin_requests_ready(req.conn) else "NULL, NULL"
+    pin = _PIN.format(kept=kept)
+    earlier = req.conn.execute(pin, (asked.tenant, asked.item)).fetchone() if ready else None
     if earlier is not None:
-        refs, record, merged, rules = earlier
+        refs, record, merged, rules, request, markers = earlier
+        if not admitted:  # an admission whose start may have been taken: only the same request
+            conflicting(req, asked, request, markers)
         pinned = admission.Pinned(refs, tuple(merged), rules)
         return states.from_record(record), pinned, False
     if admitted:  # admitted before items were pinned: it keeps the table it started on
@@ -3998,6 +4016,28 @@ def pin_for(
         dict(found[definitions.DECISION_POLICY].record),
     )
     return table, pinned, True
+
+
+def conflicting(
+    req: Request, asked: admission.Admission, request: str | None, markers: Any
+) -> None:
+    """Refuse, before anything is written, a retry of an admission whose pin (and perhaps
+    started workflow) was kept for another request, or that the installation would start with
+    other workflow markers: the engine's run is the first request's, and stays as it is. A pin
+    kept before migration 0054 records neither and is not checked."""
+    assert req.kernel is not None
+    if request is not None and request != request_digest(asked):
+        raise conflict(
+            f"{asked.item!r} was asked for with other content and its workflow may have started:"
+            " retry the same request, or admit under another id",
+            "different_request",
+        )
+    if markers is not None and dict(markers) != dict(req.kernel.markers()):
+        raise conflict(
+            f"{asked.item!r} was started with workflow markers {dict(markers)!r}; this"
+            f" installation now starts with {dict(req.kernel.markers())!r}",
+            "different_markers",
+        )
 
 
 def legacy_table(req: Request, asked: admission.Admission) -> StateTable:
@@ -4039,10 +4079,12 @@ def keep_pin(
     if req.kernel.connect is None:
         return
     with req.kernel.connect() as conn:
+        requested = pin_requests_ready(conn)
         conn.execute(
             "INSERT INTO sortyard.item_pin (workspace_id, item_id, definitions, table_record,"
-            " merged_states, decision_policy) VALUES (%s, %s, %s, %s, %s, %s)"
-            " ON CONFLICT DO NOTHING",
+            " merged_states, decision_policy"
+            + (", request, markers) VALUES (%s, %s, " if requested else ") VALUES (")
+            + "%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             (
                 asked.tenant,
                 asked.item,
@@ -4050,6 +4092,34 @@ def keep_pin(
                 Jsonb(states.to_record(table)),
                 list(pinned.merged_states),
                 Jsonb(dict(pinned.decision_policy or {})),
+                *([request_digest(asked), Jsonb(dict(req.kernel.markers()))] if requested else []),
+            ),
+        )
+
+
+def keep_legacy_pin(
+    req: Request, asked: admission.Admission, table: StateTable, pinned: admission.Pinned
+) -> None:
+    """Correct, once, the pin `keep_pin` kept to the legacy start the engine kept instead (one
+    that landed between this admission's pin read and its start): the engine's run is the
+    truth, so the pin names what it runs on (migration 0054). Before 0054 the pin stays."""
+    assert req.kernel is not None
+    if req.kernel.connect is None:
+        return
+    with req.kernel.connect() as conn:
+        if not pin_requests_ready(conn):
+            return
+        conn.execute(
+            "UPDATE sortyard.item_pin SET definitions = %s, table_record = %s,"
+            " merged_states = %s, decision_policy = %s, legacy_start = true"
+            " WHERE workspace_id = %s AND item_id = %s AND NOT legacy_start",
+            (
+                Jsonb(dict(pinned.definitions)),
+                Jsonb(states.to_record(table)),
+                list(pinned.merged_states),
+                Jsonb(dict(pinned.decision_policy or {})),
+                asked.tenant,
+                asked.item,
             ),
         )
 
@@ -4149,7 +4219,9 @@ def admit(
                 tuple(merged_states()),
                 None,
             )
-            created = admit_under(req, asked, legacy_table(req, asked), legacy)
+            kept = legacy_table(req, asked)
+            created = admit_under(req, asked, kept, legacy)
+            keep_legacy_pin(req, asked, kept, legacy)
     except (EngineUnavailable, TimeoutError):
         raise ApiError(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"

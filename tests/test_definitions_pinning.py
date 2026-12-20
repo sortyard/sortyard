@@ -349,6 +349,120 @@ def test_a_retry_after_a_lost_start_pins_what_the_workflow_runs_on(
     assert merged == (["merged"],)
 
 
+# --- first-start recovery (sy-admission-first-start-recovery) ---------------------------------
+
+
+class RacingStarts(LosingStarts):
+    """`LosingStarts`, and `race`: a start no pin was kept for (an admission from before pins)
+    lands just before the next one, which the engine then refuses as already started."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lost = False
+        self.race = False
+
+    def __call__(self, tenant: str, item: str, risk_tier: str, table: states.StateTable) -> None:
+        if self.race:
+            self.race = False
+            FakeStarts.__call__(self, tenant, item, risk_tier, states.shipped())
+        super().__call__(tenant, item, risk_tier, table)
+
+
+@pytest.fixture
+def recovering() -> Iterator[tuple[Api, RacingStarts, dict[str, bool]]]:
+    """The API as deployed (pins committed on a connection of their own), whose installation's
+    workflow markers a test may flip."""
+    starts = RacingStarts()
+    markers = {"merge_gate": False}
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel({LANE.name: LANE}, starts, connect, lambda: dict(markers))
+    for api in running_api(kernel=kernel):
+        where["dsn"] = api.conninfo
+        yield api, starts, markers
+
+
+def kept_pin(api: Api, item: str) -> Any:
+    with api.db() as conn:
+        return conn.execute(
+            "SELECT table_record, definitions FROM sortyard.item_pin WHERE item_id = %s", [item]
+        ).fetchone()
+
+
+@requires_postgres
+def test_case_1_a_lost_start_retried_identically_is_the_same_item_and_run(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]],
+) -> None:
+    api, starts, _ = recovering
+    starts.lost = True
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    again = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert again.status == 201, again.body
+    assert again.body["id"] == "ITEM-1"
+    assert [s[1] for s in starts.started] == ["ITEM-1"]  # no second start
+
+
+@requires_postgres
+def test_case_2_a_lost_start_retried_with_another_spec_is_refused_and_writes_nothing(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]],
+) -> None:
+    api, starts, _ = recovering
+    starts.lost = True
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    started_on = states.to_record(starts.tables["ITEM-1"])
+    pinned = kept_pin(api, "ITEM-1")
+    other = {**body("ITEM-1"), "spec": {**SPEC, "outcome": "Something else entirely."}}
+    refused = api.ws("POST", "/items", "operator", other)
+    assert refused.status == 409, refused.body
+    assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404  # nothing written
+    assert kept_pin(api, "ITEM-1") == pinned
+    assert [s[1] for s in starts.started] == ["ITEM-1"]  # the engine's run is unchanged
+    assert states.to_record(starts.tables["ITEM-1"]) == started_on
+    # The request the engine's run was started for is still admitted as that run.
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
+
+
+@requires_postgres
+def test_case_2_a_lost_start_retried_under_flipped_markers_is_refused_and_writes_nothing(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]],
+) -> None:
+    api, starts, markers = recovering
+    starts.lost = True
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    markers["merge_gate"] = True  # the installation turned the merge gate's routes on since
+    refused = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert refused.status == 409, refused.body
+    assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404
+    assert [s[1] for s in starts.started] == ["ITEM-1"]
+    markers["merge_gate"] = False  # flipped back: the same request recovers its run
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
+    assert [s[1] for s in starts.started] == ["ITEM-1"]
+
+
+@requires_postgres
+def test_case_4_a_legacy_start_landing_before_ours_survives_and_the_pin_matches_it(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]],
+) -> None:
+    api, starts, _ = recovering
+    adopt(api, THIRTY, project="proj-a")  # a new start would run on a table of its own
+    starts.race = True
+    admit_ok(api, "ITEM-1")
+    assert [s[1] for s in starts.started] == ["ITEM-1"]  # one run: the legacy start's
+    survived = states.to_record(starts.tables["ITEM-1"])
+    assert survived == states.to_record(states.shipped())
+    record, refs = kept_pin(api, "ITEM-1")
+    assert record == survived  # the pin names what the engine's run runs on
+    assert refs["state-table"]["scope"] == "default"
+    item = api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]["state-table"]
+    assert item["scope"] == "default"
+    # An identical retry is the same item, still on the run the engine kept.
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 200
+    assert [s[1] for s in starts.started] == ["ITEM-1"]
+
+
 @requires_postgres
 def test_an_identical_retry_is_the_same_item_whatever_was_adopted_since(
     api: Api, starts: FakeStarts

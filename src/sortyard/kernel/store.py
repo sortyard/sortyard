@@ -77,6 +77,22 @@ def pins_ready(conn: Conn) -> bool:
     return _PINS_READY
 
 
+_PIN_REQUESTS_READY = False
+
+
+def pin_requests_ready(conn: Conn) -> bool:
+    """Whether an item's pin records the request and workflow markers it was kept for, and may
+    be corrected once to a legacy start the engine kept (migration 0054); once seen, kept."""
+    global _PIN_REQUESTS_READY
+    if not _PIN_REQUESTS_READY:
+        row = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema ="
+            " 'sortyard' AND table_name = 'item_pin' AND column_name = 'legacy_start')"
+        ).fetchone()
+        _PIN_REQUESTS_READY = bool(row and row[0])
+    return _PIN_REQUESTS_READY
+
+
 _INPUTS_READY = False
 _DURATIONS_READY = False
 _SCOPE_READY = False
