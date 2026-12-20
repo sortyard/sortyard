@@ -523,6 +523,42 @@ def test_case_1_a_release_interrupted_before_the_delete_is_finished_by_the_next_
             assert _deletions(connect, name) == [RESUMED]
 
 
+@pytest.mark.parametrize("stage", ["spec", "design", "design-review"])
+@requires_postgres
+def test_case_1_an_unbound_jobs_resumed_release_is_audited_by_the_worker_for_its_own_stage(
+    stage: str,
+) -> None:
+    """CASE 1 (review run 6, finding 3): a spec, design or design-review Job has no run
+    binding, yet the production audit recorder (`credential_precedence.worker_acts`, as the
+    kernel wires it) still records its resumed release: one `delete` entry by the worker's
+    service account on behalf of the workspace's system principal, naming the Job's own stage
+    and no run."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay, stage)
+            w.cluster.finish(name, result("built"), condition=False)
+            w.cluster.fail(name)
+            _crash_before_delete(w, launcher, name)
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+                    " AND doc -> 'after' ->> 'job' = %s",
+                    [TENANT, name],
+                ).fetchall()
+            docs = [row[0] for row in rows]
+            assert [doc["action"] for doc in docs] == ["delete"], docs
+            (doc,) = docs
+            assert doc["actor"] == {"id": "sortyard-worker", "kind": "agent"}
+            assert doc["on_behalf_of"] == {"id": "system", "kind": "system"}
+            assert doc["after"]["stage"] == stage and doc["after"]["reason"] == RESUMED
+            assert doc.get("run_id") is None
+
+
 @requires_postgres
 def test_case_1_a_completed_job_whose_let_go_pod_is_still_listed_is_finished_and_recorded() -> None:
     """CASE 1: a Job that completed is swept and the kernel crashes before the delete; its pod,
@@ -566,24 +602,79 @@ def test_case_1_a_cleanup_failure_during_the_recovery_keeps_the_job_until_it_is_
             assert _deletions(connect, name) == [RESUMED]
 
 
+@pytest.mark.parametrize("stage", ["build", "spec", "design", "design-review"])
 @requires_postgres
-def test_case_1_an_interrupted_release_of_a_job_whose_pod_never_started_is_recorded_as_such() -> (
-    None
-):
+def test_case_1_an_interrupted_release_of_a_job_whose_pod_never_started_is_recorded_as_such(
+    stage: str,
+) -> None:
     """CASE 1 (R4's one exception): a Job that failed at its deadline before its pod was ever
     bound is swept, and the kernel crashes before the delete. The next sweep deletes it and
-    records it once as a Job whose pod never started."""
+    records it once as a Job whose pod never started, for every Job kind: a spec, design or
+    design-review Job (no run binding) by the worker's service account on behalf of the
+    workspace's system principal, naming its own stage and no run."""
     from tests import kernel_db
 
     for connect in kernel_db.database():
         with _lane(connect) as (w, launcher, _alice, stay):
-            name = _launched(w, launcher, stay)
+            name = _launched(w, launcher, stay, None if stage == "build" else stage)
             w.cluster.fail(name)  # never bound: its pod will never start
             _crash_before_delete(w, launcher, name)
+            # Recorded before the Job's delete is sent (`Jobs.delete`): a delete that fails
+            # leaves the Job, released, and the next sweep records nothing more.
+            assert _deletions(connect, name) == [NEVER]
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == []
             assert _sweep(launcher) == []
             assert _deletions(connect, name) == [NEVER]
+            if stage != "build":
+                _assert_unbound_deletion(connect, name, stage, NEVER)
+
+
+PRE_GATE = "an earlier kernel collected it whole"
+
+
+@pytest.mark.parametrize("stage", ["build", "spec", "design", "design-review"])
+@requires_postgres
+def test_case_1_a_pre_gate_job_collected_whole_is_deleted_and_recorded_for_every_stage(
+    stage: str,
+) -> None:
+    """CASE 1 (the shared release path's other deletion with nothing of its own to collect): a
+    Job an earlier kernel made and collected whole, its pod since removed, is deleted on that
+    proof and the deletion recorded once, for every Job kind, an unbound one included."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT, _pre_gate_job
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, _stay):
+            name = _pre_gate_job(w, "ITEM-1", 1, stage)
+            proven = {(TENANT, "ITEM-1", 1, name)}  # the earlier kernel collected it whole
+            launcher._collected_log = lambda *job, proven=proven: job in proven
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _sweep(launcher) == []
+            assert _deletions(connect, name) == [PRE_GATE]
+            if stage != "build":
+                _assert_unbound_deletion(connect, name, stage, PRE_GATE)
+
+
+def _assert_unbound_deletion(connect: Any, name: str, stage: str, reason: str) -> None:
+    """The Job `name` of an unbound stay has exactly one audit entry: its `delete`, by the
+    worker's service account on behalf of the workspace's system principal, naming its stage,
+    the reason, and no run."""
+    from tests.test_lane_worker import TENANT
+
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+            " AND doc -> 'after' ->> 'job' = %s",
+            [TENANT, name],
+        ).fetchall()
+    (doc,) = [row[0] for row in rows]
+    assert doc["action"] == "delete"
+    assert doc["actor"] == {"id": "sortyard-worker", "kind": "agent"}
+    assert doc["on_behalf_of"] == {"id": "system", "kind": "system"}
+    assert doc["after"]["stage"] == stage and doc["after"]["reason"] == reason
+    assert doc.get("run_id") is None
 
 
 @pytest.mark.parametrize("ended", ["succeeded", "failed"])

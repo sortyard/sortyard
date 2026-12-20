@@ -1516,6 +1516,19 @@ def record_credential_use(
     return True
 
 
+# The deletions of a worker Job `Launcher.release` records (R4), by the act it hands the
+# recorder, with the reason each is audited under: for every stay, bound to a run or not.
+DELETIONS: dict[str, str] = {
+    # The one Job deleted with no result collected: its pod was known never to start.
+    "unstarted": "its pod never started",
+    # A release resumed: its results were collected and its pods let go before the delete was
+    # interrupted; the next sweep deleted it.
+    "released": "its release was resumed after its results were collected",
+    # A pre-gate Job an earlier kernel collected whole (its kept log closed complete).
+    "collected": "an earlier kernel collected it whole",
+}
+
+
 def record_worker_acts(
     conn: Conn,
     *,
@@ -1530,25 +1543,28 @@ def record_worker_acts(
     """What a worker Job attempt's own result shows it did on its stay's run (SY-DEC-028
     (4).1): its push, when the result names the head it pushed (a failed result's too: a build
     stopped at its limit pushes, then fails), its report of the outcome, and the deletion of a
-    Job whose pod was known never to start (``delete``: the one Job deleted with no result
-    collected, SY-DEC-028 (4).1). Each is an AuditLog entry (action ``push``, ``report`` or
+    Job (``delete``, `DELETIONS`: one whose pod was known never to start, the one Job deleted
+    with no result collected, SY-DEC-028 (4).1; a resumed release; a pre-gate Job collected
+    whole). Each is an AuditLog entry (action ``push``, ``report`` or
     ``delete``) and its Event, by the worker's service account on
     behalf of the principal the run is bound to, with its acting identity and the run, from the
-    run's stored binding; recorded once per attempt. Nothing for a stay whose run has no
-    binding; answers the actions recorded."""
+    run's stored binding; recorded once per attempt. For a stay whose run has no binding, only
+    its deletion, on behalf of the workspace's system principal; answers the actions recorded."""
     run = (
         get_run(conn, run_id_of(workspace_id, item_id, stage, dispatch))
         if stage in MODEL_STAGES
         else None
     )
     if run is None:
-        # A stay with no run binding (spec, design, design-review; a build, fix or review not
-        # bound): its push and report are not audited here, as before; every deletion of a Job
-        # with no result collected is (its pod never started: R4's recorded exception; a
-        # release resumed), as every Job kind shares the one release path (`Launcher.release`):
-        # bound to the item and its dispatch, by the worker's service account on behalf of the
-        # workspace's system principal.
-        acts = {"released": acts.get("released"), "unstarted": acts.get("unstarted")}
+        # A stay with no run binding: its push and report are not audited here, as before. A
+        # spec, design or design-review stay never has one, so every deletion of its Job is
+        # (R4), as every Job kind shares the one release path (`Launcher.release`): the one
+        # exception (its pod never started), a resumed release and a pre-gate Job collected
+        # whole. A build, fix or review not bound has its resumed release and its never-started
+        # deletion (R4's recorded exception) recorded, bound to the item and its dispatch. Each
+        # by the worker's service account on behalf of the workspace's system principal.
+        kept = DELETIONS if stage not in MODEL_STAGES else ("released", "unstarted")
+        acts = {act: acts.get(act) for act in kept}
         if not any(acts.values()):
             return []
     _audit_lock(conn, run.id if run else f"{workspace_id}:{item_id}", job)
@@ -1563,15 +1579,10 @@ def record_worker_acts(
         # With the branch the result names (the item keeps it: `store.PUSHED_BRANCH`).
         ("push", {"head": pushed, **branch} if isinstance(pushed, str) and pushed else None),
         ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
-        # The one Job deleted with no result collected: its pod was known never to start.
-        ("delete", {"reason": "its pod never started"} if acts.get("unstarted") else None),
-        # A release resumed: its results were collected and its pods let go before the delete
-        # was interrupted; the next sweep deleted it (`Launcher.release`).
-        (
-            "delete",
-            {"reason": "its release was resumed after its results were collected"}
-            if acts.get("released")
-            else None,
+        # Each deletion `Launcher.release` records (`DELETIONS`), with its reason.
+        *(
+            ("delete", {"reason": reason} if acts.get(act) else None)
+            for act, reason in DELETIONS.items()
         ),
     ):
         if after is None:
