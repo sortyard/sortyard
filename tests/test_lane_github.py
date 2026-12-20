@@ -2697,6 +2697,73 @@ def test_a_second_head_in_one_stay_leaves_the_first_heads_removal_in_place() -> 
 
 
 @requires_postgres
+@pytest.mark.parametrize("answer", ["late", "lost"])
+def test_a_head_removed_before_the_enqueues_save_is_never_enqueued_by_the_retry(
+    answer: str,
+) -> None:
+    """sy-merge-queue-retry-reenqueue, review run 6 finding 0: GitHub takes dispatch 4's
+    observer's enqueue; before that call's save lands (`late`: its answer comes after; `lost`:
+    its answer never comes) the stay closes, dispatch 5 opens and an operator removes the head.
+    The retry of dispatch 5 (and of 6) answers no-progress and never sends a second enqueue."""
+    from sortyard.kernel.item import NO_PROGRESS
+    from tests.test_github_contract import REPO
+
+    with _queue_lane() as (fake, pull, adapter, items, opener):
+        head, port = pull.head, adapter._port
+        sent = port.enqueue  # type: ignore[attr-defined]
+        retries: list[Any] = []
+
+        def put(*args: Any) -> Any:
+            entry = sent(*args)  # GitHub took it; this call has saved nothing after it yet
+            assert pull.queued is not None and _enqueues(fake) == 1
+            _enter(opener, "ITEM-1", 5, "merging")  # dispatch 4's stay closes
+            fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes the head
+            retries.append(adapter.observe(_merge_call(head, 5, action="update-branch")))
+            if answer == "lost":
+                raise GitHubError(0, "POST", "/graphql", "connection reset")
+            return entry
+
+        port.enqueue = put  # type: ignore[attr-defined]
+        _enter(opener, "ITEM-1", 4, "merging")
+        if answer == "lost":
+            with pytest.raises(GitHubError):
+                adapter.observe(_merge_call(head, 4, observer=True))
+        else:
+            assert adapter.observe(_merge_call(head, 4, observer=True)).outcome is None
+        (retry,) = retries
+        assert retry.outcome == NO_PROGRESS, retry
+        assert "not enqueued again" in retry.detail["finding"]
+        _enter(opener, "ITEM-1", 6, "merging")
+        again = adapter.observe(_merge_call(head, 6, action="update-branch"))
+        assert again.outcome == NO_PROGRESS, again
+        assert _enqueues(fake) == 1 and pull.queued is None
+        assert items.queue_head(QUEUE_TENANT, "ITEM-1", head)["removed"]
+
+
+@requires_postgres
+def test_an_enqueue_github_refuses_leaves_the_head_free_to_be_enqueued() -> None:
+    """GitHub answers that it did not take the head (422): the head is not kept as enqueued,
+    and the next look enqueues it."""
+    from sortyard.kernel.item import QUEUED_OUTCOME
+
+    with _queue_lane() as (fake, pull, adapter, items, _):
+        head, port = pull.head, adapter._port
+        sent = port.enqueue  # type: ignore[attr-defined]
+
+        def refused(*args: Any) -> Any:
+            port.enqueue = sent  # type: ignore[attr-defined]
+            raise GitHubError(422, "POST", "/graphql", "not mergeable yet")
+
+        port.enqueue = refused  # type: ignore[attr-defined]
+        first = adapter.observe(_merge_call(head, 4, observer=True))
+        assert first.outcome is None and "did not take" in first.detail["waiting"], first
+        kept = items.queue_head(QUEUE_TENANT, "ITEM-1", head) or {}
+        assert _enqueues(fake) == 0 and kept.get("queued") is None, kept
+        assert adapter.observe(_merge_call(head, 4)).outcome == QUEUED_OUTCOME
+        assert _enqueues(fake) == 1 and pull.queued is not None
+
+
+@requires_postgres
 def test_without_a_merge_queue_the_merge_adapter_keeps_no_queue_state() -> None:
     """CASE 4: a lane whose base requires no queue merges as today; no queue state is kept."""
     with _queue_lane(queue=False) as (fake, pull, adapter, items, opener):
