@@ -1,17 +1,24 @@
 """Acceptance: CI runs the repo's own checks on every pull request (design draft §9), and main
-gates on exactly one required status check (policies/placement-defaults.yaml#gates).
+gates on exactly one required status check, `test` (policies/placement-defaults.yaml#gates).
 
-The conductor's merge gate observes required checks. `ci.yml` therefore runs one job, `test`,
-on every pull request to main and on push to main, and that job is the one required, strict
-(up to date with main) check on main. main runs no other check, so no check main runs goes
-unproven on the pull request. The slow suite (the kind replica boot) runs outside the gate, in
-`slow.yml`, nightly and on demand. The one other job on main is `publish.yml`, which pushes the
-image and can never run for a pull request (`tests/test_workflows.py` holds what it may do).
+Owner intent I150: a pull request is gated by fast checks and by the tests of what it changed,
+and its CI ends within 20 minutes; the full suite runs off its path, on every push to main and
+nightly, where a red run is answered by the red-main service. `ci.yml` therefore runs, for a pull
+request and a merge group, `checks` (lint, typecheck, console, spec, chart, image), `select` and
+the `pytest` shards of the selected tests (scripts/ci/select_tests.py) and, for a pull request,
+`base` (the I123 guard), all in parallel; on main, nightly and by hand, `checks` and
+`full-suite`. `test` is the one required check: it passes only when every job that must run for
+the event passed. The slow suite (the kind replica boot) runs in `slow.yml`. The one other job
+on main is `publish.yml`, which pushes the image and can never run for a pull request
+(`tests/test_workflows.py` holds what it may do).
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
+import re
+import subprocess
 from typing import Any
 
 import yaml
@@ -51,18 +58,40 @@ def refused_events(path: pathlib.Path, on: dict[str, Any]) -> set[str]:
     return (gated if path == PUBLISH else gated | {"push"}) & set(on)
 
 
+PULL = ("pull_request", "merge_group")
+MAIN = ("push", "schedule", "workflow_dispatch")
+
+
+def jobs() -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = load()["jobs"]
+    return found
+
+
 def gate() -> dict[str, Any]:
-    job: dict[str, Any] = load()["jobs"][REQUIRED_CHECK]
-    return job
+    return jobs()[REQUIRED_CHECK]
+
+
+def runs_on(job: dict[str, Any], event: str) -> bool:
+    """Whether a job's `if` lets it run for this event (the forms ci.yml uses)."""
+    condition = job.get("if")
+    if condition is None:
+        return True
+    if condition == "always()":
+        return True
+    if condition.startswith("needs."):
+        return True  # decided by the selection, on the events its need runs for
+    named = set(re.findall(r"github\.event_name == '([a-z_]+)'", condition))
+    assert named, condition
+    return event in named
 
 
 def run_lines(job: dict[str, Any]) -> str:
     return "\n".join(step.get("run", "") for step in job["steps"])
 
 
-def test_runs_on_every_pull_request_to_main_and_on_push_to_main() -> None:
+def test_runs_on_pull_requests_merge_groups_main_nightly_and_by_hand() -> None:
     on = triggers(WORKFLOW)
-    assert set(on) == {"pull_request", "push", "merge_group"}
+    assert set(on) == {"pull_request", "push", "merge_group", "schedule", "workflow_dispatch"}
     # A merge queue's group runs the same required job (sy-ci-merge-group), so a queue can merge.
     assert (on["merge_group"] or {}).get("types", ["checks_requested"]) == ["checks_requested"]
     pr = on["pull_request"] or {}
@@ -70,22 +99,87 @@ def test_runs_on_every_pull_request_to_main_and_on_push_to_main() -> None:
     assert pr.get("branches", ["main"]) == ["main"]
     assert on["push"]["branches"] == ["main"]
     assert "paths" not in on["push"] and "paths-ignore" not in on["push"]
+    # Nightly (I150): the full suite on main even on a day nothing merged.
+    assert [entry["cron"] for entry in on["schedule"]]
 
 
-def test_ci_has_exactly_one_job_and_it_is_the_required_check() -> None:
-    jobs = load()["jobs"]
-    assert list(jobs) == [REQUIRED_CHECK], "one job: the one required status check on main"
+def test_the_required_check_is_one_job_that_needs_every_other() -> None:
     job = gate()
     # The status-check context is the job's name; it must stay exactly the required one.
-    assert job.get("name", REQUIRED_CHECK) == REQUIRED_CHECK
-    # A gating job never passes on a failure it swallowed, and never fans out into contexts.
-    assert "continue-on-error" not in job and "strategy" not in job and "if" not in job
-    assert not any(step.get("continue-on-error") for step in job["steps"])
+    assert job["name"] == REQUIRED_CHECK
+    assert sorted(job["needs"]) == sorted(name for name in jobs() if name != REQUIRED_CHECK)
+    # It runs whatever the others did: skipped, a required check would count as passed.
+    assert job["if"] == "always()"
+    assert "continue-on-error" not in job and "strategy" not in job
+    for name, other in jobs().items():
+        assert "continue-on-error" not in other, name
+        assert not any(step.get("continue-on-error") for step in other["steps"]), name
+        if name != REQUIRED_CHECK:
+            assert other.get("name", name) != REQUIRED_CHECK, name
+
+
+def judge(results: dict[str, str], event: str, mode: str = "some") -> int:
+    """Runs the required check's script as the runner would, with these job results."""
+    (step,) = gate()["steps"]
+    env = {
+        "PATH": os.environ["PATH"],
+        "EVENT": event,
+        "MODE": mode,
+        "CHECKS": results.get("checks", "success"),
+        "SELECT": results.get("select", "success" if event in PULL else "skipped"),
+        "PYTEST": results.get("pytest", "success" if event in PULL else "skipped"),
+        "BASE": results.get("base", "success" if event == "pull_request" else "skipped"),
+        "FULL": results.get("full-suite", "skipped" if event in PULL else "success"),
+    }
+    return subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]], env=env, capture_output=True, check=False
+    ).returncode
+
+
+def test_the_required_check_passes_only_when_every_job_the_event_runs_passed() -> None:
+    for event in (*PULL, *MAIN):
+        assert judge({}, event) == 0, event
+        assert judge({"checks": "failure"}, event) == 1, event
+        assert judge({"checks": "cancelled"}, event) == 1, event
+        assert judge({"checks": "skipped"}, event) == 1, event
+    for event in PULL:
+        for result in ("failure", "cancelled", "skipped"):
+            assert judge({"select": result}, event) == 1, (event, result)
+            assert judge({"pytest": result}, event) == 1, (event, result)
+        # A selection of no test file skips pytest, and only then may it be skipped.
+        assert judge({"pytest": "skipped"}, event, mode="none") == 0, event
+        assert judge({"pytest": "success"}, event, mode="none") == 1, event
+        assert judge({"full-suite": "success"}, event) == 1, event
+    for result in ("failure", "cancelled", "skipped"):
+        assert judge({"base": result}, "pull_request") == 1, result
+    assert judge({"base": "success"}, "merge_group") == 1
+    for event in MAIN:
+        for result in ("failure", "cancelled", "skipped"):
+            assert judge({"full-suite": result}, event) == 1, (event, result)
+
+
+def test_the_pull_request_path_runs_the_selected_tests_and_main_the_full_suite() -> None:
+    every = jobs()
+    for name in ("select", "pytest"):
+        assert all(runs_on(every[name], event) for event in PULL), name
+    assert not any(runs_on(every["select"], event) for event in MAIN)
+    assert every["pytest"]["needs"] == "select"
+    assert every["pytest"]["if"] == "needs.select.outputs.mode != 'none'"
+    assert every["pytest"]["strategy"]["fail-fast"] is False
+    shard = run_lines(every["pytest"])
+    assert "scripts/ci/select_tests.py" in shard and "--shard" in shard
+    assert 'pytest "${files[@]}" -n auto' in shard
+    assert "--summary" in run_lines(every["select"])
+    full = every["full-suite"]
+    assert all(runs_on(full, event) for event in MAIN)
+    assert not any(runs_on(full, event) for event in PULL)
+    assert "pytest tests -n auto" in run_lines(full)
+    assert all(runs_on(every["checks"], event) for event in (*PULL, *MAIN))
 
 
 def test_no_other_workflow_runs_on_pull_requests_or_main() -> None:
-    # main-stays-green: every check main runs is the required one; no non-gating checks. The
-    # one exception is by name: the image publish, on push to main and never for a pull request.
+    # Every check main runs is in ci.yml. The one exception is by name: the image publish, on
+    # push to main and never for a pull request.
     for path in sorted(WORKFLOWS.glob("*.y*ml")):
         if path == WORKFLOW:
             continue
@@ -104,14 +198,16 @@ def test_the_other_workflow_rule_reads_every_form_of_on() -> None:
         assert not refused_events(SLOW, as_triggers(yaml.safe_load(text)[True])), text
 
 
-def test_the_required_check_runs_lint_typecheck_tests_spec_chart_and_image() -> None:
-    runs = run_lines(gate())
+def test_checks_run_lint_typecheck_spec_chart_and_image() -> None:
+    runs = run_lines(jobs()["checks"])
     for check in (
         "python -m sortyard.models.codegen --check",
         "ruff check",
         "ruff format --check",
         "mypy",
-        "pytest tests",
+        "npm run typecheck",
+        "npx vitest run",
+        "pytest worker/tests",
         "pytest spec",
         "helm lint",
         "helm template",
@@ -121,20 +217,33 @@ def test_the_required_check_runs_lint_typecheck_tests_spec_chart_and_image() -> 
 
 
 def test_chart_and_database_tests_are_required_in_ci_not_skipped() -> None:
-    job = gate()
-    # The official image, from Docker Hub or Google's Docker Hub mirror (hosted runners hit
-    # Docker Hub's anonymous pull limit).
-    image = job["services"]["postgres"]["image"].removeprefix("mirror.gcr.io/library/")
-    assert image.startswith("postgres:")
-    assert job["env"]["SORTYARD_REQUIRE_HELM"] == "1"
-    assert job["env"]["SORTYARD_REQUIRE_POSTGRES"] == "1"
-    assert job["env"]["PGHOST"]
+    env = load()["env"]
+    assert env["SORTYARD_REQUIRE_HELM"] == "1"
+    assert env["SORTYARD_REQUIRE_POSTGRES"] == "1"
+    assert env["SORTYARD_REQUIRE_CONSOLE"] == "1"
+    assert env["PGHOST"]
+    for name in ("checks", "pytest", "base", "full-suite"):
+        job = jobs()[name]
+        # The official image, from Docker Hub or Google's Docker Hub mirror (hosted runners hit
+        # Docker Hub's anonymous pull limit).
+        image = job["services"]["postgres"]["image"].removeprefix("mirror.gcr.io/library/")
+        assert image.startswith("postgres:"), name
+        # The jobs that run the tests build the console bundle they read (the guard builds the
+        # base's itself).
+        if name in ("pytest", "full-suite"):
+            assert "npm run build" in run_lines(job), name
+
+
+def test_the_pull_request_path_ends_within_20_minutes_and_the_full_suite_within_an_hour() -> None:
+    """I150: a pull request's CI ends in under 20 minutes; a regression fails it."""
+    for name, job in jobs().items():
+        assert job["timeout-minutes"] == (60 if name == "full-suite" else 20), name
 
 
 def test_brief_names_the_one_required_check() -> None:
     brief = (ROOT / "AGENTS.md").read_text()
     assert f"one required status check on `main` is `{REQUIRED_CHECK}`" in brief
-    assert "strict" in brief
+    assert "scripts/ci/select_tests.py" in brief
 
 
 def test_slow_suite_boots_the_one_command_replica_outside_the_gate() -> None:
@@ -174,7 +283,7 @@ def test_the_slow_suite_runs_the_kernel_acceptance_against_the_booted_replica() 
 
 
 def test_the_image_smoke_runs_the_kernel_and_worker_entry_points_and_git() -> None:
-    runs = run_lines(gate())
+    runs = run_lines(jobs()["checks"])
     for command in ("sortyard-api --help", "git --version"):
         assert f"sortyard:ci {command}" in runs, command
     assert "sortyard-kernel; test $? -eq 2" in runs
@@ -184,15 +293,17 @@ def test_the_image_smoke_runs_the_kernel_and_worker_entry_points_and_git() -> No
 
 
 def test_the_required_check_holds_new_tests_to_fail_on_the_base() -> None:
-    """Owner intent I123: in the one job, on a pull request, the base commit's copy of the
-    guard runs the change's new or changed test files against the base, which they must fail."""
-    job = gate()
+    """Owner intent I123: on a pull request, in its own job in parallel with the tests (I150),
+    the base commit's copy of the guard runs the change's new or changed test files against the
+    base, which they must fail."""
+    job = jobs()["base"]
+    assert job["if"] == "github.event_name == 'pull_request'"
     (step,) = [s for s in job["steps"] if s.get("name") == "New tests fail on the base (I123)"]
-    assert step["if"] == "github.event_name == 'pull_request'"
     assert step["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}"
     assert (
         'git show "$BASE:$guard"' in step["run"] and 'git cat-file -e "$BASE:$guard"' in step["run"]
     )
     assert 'guard.py" "$BASE" HEAD' in step["run"]
     checkout = job["steps"][0]
+    assert jobs()["select"]["steps"][0]["with"]["fetch-depth"] == 0
     assert checkout["uses"].startswith("actions/checkout@") and checkout["with"]["fetch-depth"] == 0
