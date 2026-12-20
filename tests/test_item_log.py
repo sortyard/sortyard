@@ -8,14 +8,18 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 
 import psycopg
+import pytest
 
 from sortyard.kernel import states
-from sortyard.kernel.store import LOG_TRUNCATED, NOTE_CAP, JobLogs, PendingRead
+from sortyard.kernel.store import LOG_TRUNCATED, NOTE_CAP, JobLogs
 from sortyard.lane.joblog import LogCollector
 from sortyard.lane.jobs import KubeJobs
 from sortyard.redaction import masked
@@ -108,30 +112,56 @@ def test_the_objection_is_kept_on_a_log_its_jobs_filled_to_the_cap() -> None:
 
 
 # -- sy-joblog-fresh-read-durable: bytes a collector read are durable before anything depends
-# on them. Through the real collector against the Kubernetes fake, a migrated database, and the
-# item's log as GET /items/{item}/log serves it.
+# on them. Through real collectors (sortyard.lane.joblog.LogCollector, as the kernel runs them)
+# against the Kubernetes fake and a migrated database, and the item's log as GET
+# /items/{item}/log serves it. Faults are the environment's: a database connection that drops
+# under a statement, a second collector whose statements land between this one's, a pod whose
+# log the kubelet rotated or no longer serves, an older collector's writes (an earlier
+# release, which knows no pending reads, as SQL).
+
+DROPPED = "server closed the connection unexpectedly"
+KEEP = "SELECT lines, bytes, truncated"  # a keep's first statement: its log row, locked
+CURSOR = "INSERT INTO sortyard.job_log_cursor"
+PEND = "INSERT INTO sortyard.job_log_pending"
+PENDING = "SELECT job, container, was_at"  # what is pending, read
 
 
-class Dropping(JobLogs):
-    """The kernel's log writer, whose keep's connection drops, or whose cursor another
-    collector moves (`before`), as scripted, then keeps as it would."""
+class Hooks:
+    """What the database does under each statement of a collector's connections: `before`
+    and `after` are (statement prefix, action) pairs, each run once, in order."""
 
-    def __init__(self, connect: Any, script: list[Any]) -> None:
-        super().__init__(connect)
-        self.script = script
+    def __init__(
+        self,
+        before: list[tuple[str, Callable[[], None]]] | None = None,
+        after: list[tuple[str, Callable[[], None]]] | None = None,
+    ) -> None:
+        self.before, self.after = list(before or []), list(after or [])
 
-    def keep(self, *args: Any) -> int:
-        if self.script:
-            step = self.script.pop(0)
-            if step == "drop":
-                raise psycopg.OperationalError("server closed the connection unexpectedly")
-            step(self, *args)  # another collector, before this keep lands
-        return super().keep(*args)
+    def connect(self, conninfo: str) -> Callable[[], psycopg.Connection[Any]]:
+        hooks = self
+
+        class Hooked(psycopg.Connection):
+            def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+                hooks._run(hooks.before, str(query))
+                done = super().execute(query, *args, **kwargs)
+                hooks._run(hooks.after, str(query))
+                return done
+
+        return lambda: Hooked.connect(conninfo)
+
+    @staticmethod
+    def _run(script: list[tuple[str, Callable[[], None]]], query: str) -> None:
+        if script and query.startswith(script[0][0]):
+            script.pop(0)[1]()
 
 
-def _collector(api: Api, cluster: FakeCluster, logs: JobLogs, stays: list[Any]) -> LogCollector:
+def _drop() -> None:
+    raise psycopg.OperationalError(DROPPED)
+
+
+def _collector(cluster: FakeCluster, connect: Callable[[], Any], stays: list[Any]) -> LogCollector:
     jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-    return LogCollector(jobs=jobs, logs=logs, stays=lambda: stays, mask=masked)
+    return LogCollector(jobs=jobs, logs=JobLogs(connect), stays=lambda: stays, mask=masked)
 
 
 def _served(api: Api) -> dict[str, Any]:
@@ -144,116 +174,266 @@ def _texts(api: Api) -> list[str]:
     return [str(line["text"]) for line in _served(api)["lines"]]
 
 
-def _reached(logs: JobLogs, read: PendingRead) -> bool:
-    """Whether the committed cursor reaches the end of the read."""
-    cursor = logs.cursors(WS, SEEDED, 1, read.job).get(read.container)
-    return cursor is not None and cursor >= read.to
+def _pod(cluster: FakeCluster, job: str) -> str:
+    return str(cluster._pod_of(job)["metadata"]["name"])
 
 
-def _prefix(logs: JobLogs, *args: Any) -> None:
-    """Another collector keeps only the read's first line, moving the cursor past it."""
-    (read,) = logs.pending(WS, SEEDED, 1)
-    at, cursor, text = read.lines[0]
-    JobLogs.keep(logs, WS, SEEDED, 1, read.job, read.container, read.was, [(at, text)], cursor)
+def _settled(api: Api) -> bool:
+    """Nothing read is left uncommitted: every cursor reaches the end of every byte read."""
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute("SELECT count(*) FROM sortyard.job_log_pending").fetchone()
+    return bool(row and row[0] == 0)
+
+
+def _sealed(api: Api) -> tuple[bool, bool] | None:
+    """The log row's (ended, incomplete): whether a gap or an end was recorded."""
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT complete_at IS NOT NULL, incomplete FROM sortyard.job_log"
+            " WHERE (workspace_id, item_id, dispatch) = (%s, %s, 1)",
+            (WS, SEEDED),
+        ).fetchone()
+    return None if row is None else (bool(row[0]), bool(row[1]))
 
 
 @requires_postgres
 def test_case_1_a_read_whose_keep_lost_its_connection_is_kept_by_the_next_sweep() -> None:
-    """CASE 1. A fresh read succeeds, then the keep's connection drops: the next sweep commits
-    the same bytes (the pod's log can no longer be read) and the cursor reaches their end."""
+    """CASE 1. A fresh read of every container succeeds, then the keep's connection drops on the
+    first container: the next sweep, the pod's log no longer readable, commits the same bytes of
+    every container, and the cursors reach their end; the log then ends whole."""
     for api in running_api():
-        connect = partial(psycopg.connect, api.conninfo)
         with FakeCluster() as cluster:
             job = launched(cluster)
+            cluster.write(job, "clone", "cloned\n")
             cluster.write(job, "agent", "one\ntwo\n")
+            cluster.write(job, "push", "pushed\n")
             cluster.finish(job, '{"outcome":"built"}')
-            first = Dropping(connect, ["drop"])
-            assert _collector(api, cluster, first, [STAY]).run_pass() == 0
-            (read,) = first.pending(WS, SEEDED, 1)
-            assert not _reached(first, read) and _texts(api) == []
+            dropping = Hooks(before=[(CURSOR, _drop)]).connect(api.conninfo)
+            assert _collector(cluster, dropping, [STAY]).run_pass() == 0
+            assert _texts(api) == [] and not _settled(api)
             cluster.refuse[("GET", "podlog")] = 500  # the pod's log is no longer readable
-            logs = JobLogs(connect)
-            _collector(api, cluster, logs, [STAY]).run_pass()  # its read refused
-            assert _texts(api) == ["one", "two"]
-            assert _reached(logs, read) and logs.pending(WS, SEEDED, 1) == []
+            connect = partial(psycopg.connect, api.conninfo)
+            _collector(cluster, connect, []).run_pass()
+            assert sorted(_texts(api)) == ["cloned", "one", "pushed", "two"]
+            assert _texts(api).index("one") < _texts(api).index("two")
+            assert _settled(api)
 
 
 @requires_postgres
 def test_case_2_a_prefix_another_collector_kept_first_is_followed_by_the_rest() -> None:
-    """CASE 2. Another collector commits only a prefix of the read first: the retry against the
-    new cursor keeps the rest, each line once."""
+    """CASE 2. Another collector, which read only the first line, commits it first: this one's
+    keep is refused, and its retry against the new cursor keeps the rest, each line once."""
     for api in running_api():
-        connect = partial(psycopg.connect, api.conninfo)
         with FakeCluster() as cluster:
             job = launched(cluster)
-            cluster.write(job, "agent", "one\ntwo\nthree\n")
-            logs = Dropping(connect, [_prefix])
-            _collector(api, cluster, logs, [STAY]).run_pass()
-            assert _texts(api) == ["one", "two", "three"]
-            assert logs.pending(WS, SEEDED, 1) == []
+            cluster.write(job, "agent", "one\n")
+            paused, go = threading.Event(), threading.Event()
+
+            def hold() -> None:
+                paused.set()  # noqa: B023
+                assert go.wait(30)  # noqa: B023
+
+            other = _collector(cluster, Hooks(before=[(KEEP, hold)]).connect(api.conninfo), [STAY])
+            thread = threading.Thread(target=other.run_pass)
+            thread.start()
+            assert paused.wait(30)  # it read "one" and is about to keep it
+            cluster.write(job, "agent", "two\nthree\n")
+
+            def let_it_land() -> None:
+                go.set()  # noqa: B023
+                thread.join(30)  # noqa: B023
+
+            this = Hooks(before=[(KEEP, let_it_land)]).connect(api.conninfo)
+            _collector(cluster, this, [STAY]).run_pass()
+            assert _texts(api) == ["one", "two", "three"] and _settled(api)
+
+
+@requires_postgres
+def test_a_prefix_only_a_rotated_away_read_had_is_never_passed_by_the_cursor() -> None:
+    """R4: two collectors start at the same cursor. This one reads lines one and two and its
+    keep drops; the kubelet rotates line one away, and the other reads two and three from that
+    cursor and keeps them first: line one, read and pending, is kept before them, never passed
+    over by the cursor."""
+    for api in running_api():
+        with FakeCluster() as cluster:
+            job = launched(cluster)
+            cluster.write(job, "agent", "one\n")
+            time.sleep(0.01)
+            cluster.write(job, "agent", "two\n")
+            paused, go = threading.Event(), threading.Event()
+
+            def hold() -> None:
+                paused.set()  # noqa: B023
+                assert go.wait(30)  # noqa: B023
+
+            # The other has found nothing pending, and is about to read the pod.
+            hooks = Hooks(after=[(PENDING, lambda: None), (PENDING, hold)])
+            other = _collector(cluster, hooks.connect(api.conninfo), [STAY])
+            thread = threading.Thread(target=other.run_pass)
+            thread.start()
+            assert paused.wait(30)
+            dropping = Hooks(before=[(CURSOR, _drop)]).connect(api.conninfo)
+            _collector(cluster, dropping, [STAY]).run_pass()
+            assert _texts(api) == [] and not _settled(api)
+            time.sleep(0.01)
+            cluster.write(job, "agent", "three\n")
+            cluster.printed[(_pod(cluster, job), "agent")].pop(0)  # rotated away at the source
+            go.set()
+            thread.join(30)
+            assert _texts(api) == ["one", "two", "three"] and _settled(api)
 
 
 @requires_postgres
 def test_case_3_a_log_sealed_during_a_refused_read_reopens_until_its_bytes_are_kept() -> None:
-    """CASE 3. An older collector kept a prefix and sealed the log while this one's read was
-    refused: the fresh bytes are kept, and the log reads incomplete until the cursor reaches
-    them; then it ends whole."""
-
-    def older(logs: JobLogs, *args: Any) -> None:
-        _prefix(logs)
-        with psycopg.connect(api.conninfo) as conn:  # an older collector: no pending reads
-            conn.execute(
-                "UPDATE sortyard.job_log SET complete_at = now(), incomplete = false,"
-                " drained = array_append(drained, %s)"
-                " WHERE (workspace_id, item_id, dispatch) = (%s, %s, 1)",
-                (job, WS, SEEDED),
-            )
-        raise psycopg.OperationalError("server closed the connection unexpectedly")
-
+    """CASE 3. An older collector keeps the first line and seals the log while this one's keep
+    is refused (its connection lost): the fresh bytes stay pending, the log reopens (it is
+    unfinished, and the Job is not proven collected), a reader following it is told neither
+    that it is whole nor that its source is gone; the next sweep, the pod no longer readable,
+    keeps the bytes, and the log ends whole."""
     for api in running_api():
-        connect = partial(psycopg.connect, api.conninfo)
         with FakeCluster() as cluster:
             job = launched(cluster)
             cluster.write(job, "agent", "one\ntwo\nthree\n")
             cluster.finish(job, '{"outcome":"built"}')
-            logs = Dropping(connect, [older])
-            _collector(api, cluster, logs, [STAY]).run_pass()
+            pod = _pod(cluster, job)
+
+            def older() -> None:
+                printed = cluster.printed[(pod, "agent")][0][0]  # noqa: B023
+                with psycopg.connect(api.conninfo) as conn:  # noqa: B023
+                    key = (WS, SEEDED)
+                    conn.execute(
+                        "INSERT INTO sortyard.job_log_line"
+                        " (workspace_id, item_id, dispatch, seq, container, at, text)"
+                        " VALUES (%s, %s, 1, 1, 'agent', to_timestamp(%s), 'one')",
+                        (*key, printed),
+                    )
+                    conn.execute(
+                        "INSERT INTO sortyard.job_log_cursor"
+                        " (workspace_id, item_id, dispatch, job, container, at, seen)"
+                        " VALUES (%s, %s, 1, %s, 'agent', to_timestamp(%s), 1)",
+                        (*key, f"{job}/{pod}", printed),  # noqa: B023
+                    )
+                    conn.execute(
+                        "UPDATE sortyard.job_log SET lines = 1, bytes = 3,"
+                        " complete_at = now(), incomplete = false,"
+                        " drained = array_append(drained, %s)"
+                        " WHERE (workspace_id, item_id, dispatch) = (%s, %s, 1)",
+                        (job, *key),  # noqa: B023
+                    )
+                _drop()
+
+            refused = Hooks(before=[(KEEP, older)]).connect(api.conninfo)
+            logs = JobLogs(partial(psycopg.connect, api.conninfo))
+            _collector(cluster, refused, [STAY]).run_pass()
             served = _served(api)
             assert [line["text"] for line in served["lines"]] == ["one"]
-            assert served["complete"] is False and served["incomplete"] is True
+            assert served["complete"] is False and served["incomplete"] is False
+            assert _sealed(api) == (True, False) and not _settled(api)
             assert logs.unfinished() == [(WS, SEEDED, 1)]
             assert not logs.collected(WS, SEEDED, 1, job)
-            (read,) = logs.pending(WS, SEEDED, 1)
             cluster.refuse[("GET", "podlog")] = 500
-            _collector(api, cluster, JobLogs(connect), []).run_pass()
+            _collector(cluster, partial(psycopg.connect, api.conninfo), []).run_pass()
             served = _served(api)
             assert [line["text"] for line in served["lines"]] == ["one", "two", "three"]
-            assert _reached(logs, read) and logs.pending(WS, SEEDED, 1) == []
+            assert _settled(api) and logs.unfinished() == []
             assert served["complete"] is True and served["incomplete"] is False
 
 
 @requires_postgres
 def test_case_4_no_gap_is_recorded_while_a_read_is_pending() -> None:
-    """CASE 4. The Job's pod is gone and its stay has closed, but a read of it is not kept yet:
-    the log neither ends incomplete (a gap) nor whole, by the collector or a direct call, until
-    the cursor reaches the read's end; then the gap is recorded."""
+    """CASE 4. Another collector has read the pod and written its read, not committed yet, when
+    the pod goes and this collector's sweep, the stay closed, ends the log: the end waits for the
+    read and records no gap while it is uncommitted (the other's keep then drops); the next
+    sweep keeps the read and only then records the gap, after it."""
     for api in running_api():
-        connect = partial(psycopg.connect, api.conninfo)
         with FakeCluster() as cluster:
             job = launched(cluster)
             cluster.write(job, "agent", "one\n")
-            logs = Dropping(connect, ["drop", "drop"])
-            _collector(api, cluster, logs, [STAY]).run_pass()
-            cluster.write(job, "agent", "two, never read\n")
-            cluster.fail(job, gone=True)  # its pod is gone: what it printed last is lost
-            _collector(api, cluster, logs, []).run_pass()  # the keep drops again
-            logs.end(WS, SEEDED, 1, incomplete=True)
-            logs.end(WS, SEEDED, 1, incomplete=False)
+            pended = threading.Event()
+
+            def slow_commit() -> None:
+                pended.set()  # noqa: B023
+                time.sleep(1.5)  # the read is written, its transaction still open
+
+            # Its keep then drops: its read stays pending, uncommitted to the kept log.
+            hooks = Hooks(before=[(CURSOR, _drop)], after=[(PEND, slow_commit)])
+            other = _collector(cluster, hooks.connect(api.conninfo), [STAY])
+            thread = threading.Thread(target=other.run_pass)
+            thread.start()
+            assert pended.wait(30)
+            cluster.fail(job, gone=True)  # the pod is gone: what it printed is no longer read
+            connect = partial(psycopg.connect, api.conninfo)
+            _collector(cluster, connect, []).run_pass()
+            thread.join(30)
+            assert _texts(api) == [] and not _settled(api)
             served = _served(api)
             assert served["incomplete"] is False and served["complete"] is False
-            assert logs.unfinished() == [(WS, SEEDED, 1)] and logs.pending(WS, SEEDED, 1)
+            assert _sealed(api) == (False, False)
+            _collector(cluster, connect, []).run_pass()
+            assert _texts(api) == ["one"]
+            assert _settled(api) and _sealed(api) == (True, True)
+            assert _served(api)["incomplete"] is True
+
+
+@requires_postgres
+def test_a_line_not_ended_when_the_pod_went_is_kept_before_the_gap() -> None:
+    """R4: a running container's last line, not ended yet, is held back from the kept log but
+    durable; the pod goes before it ends: the log keeps what was read of it, then the gap."""
+    for api in running_api():
+        with FakeCluster() as cluster:
+            job = launched(cluster)
+            cluster.write(job, "agent", "one\nhalf a li")
+            connect = partial(psycopg.connect, api.conninfo)
+            _collector(cluster, connect, [STAY]).run_pass()
+            assert _texts(api) == ["one"] and not _settled(api)
+            cluster.write(job, "agent", "ne\ntwo\n")
+            _collector(cluster, connect, [STAY]).run_pass()
+            assert _texts(api) == ["one", "half a line", "two"] and _settled(api)
+            cluster.write(job, "agent", "cut sh")
+            _collector(cluster, connect, [STAY]).run_pass()
+            cluster.fail(job, gone=True)
+            _collector(cluster, connect, []).run_pass()
+            assert _texts(api) == ["one", "half a line", "two", "cut sh"]
+            assert _settled(api) and _served(api)["incomplete"] is True
+
+
+@requires_postgres
+def test_a_read_past_the_cap_stays_pending_and_the_cursor_says_what_was_kept() -> None:
+    """R4: a keep that reaches the cap keeps a prefix and the marker; its cursor stays at the
+    last line kept, and the rest of the read stays durable (pending), never deleted."""
+    for api in running_api():
+        with FakeCluster() as cluster:
+            job = launched(cluster)
+            cluster.write(job, "agent", "".join(f"{n:04d}{'x' * 96}\n" for n in range(30)))
+            connect = partial(psycopg.connect, api.conninfo)
+            jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+            logs = JobLogs(connect, cap=1000)
+            LogCollector(jobs=jobs, logs=logs, stays=lambda: [STAY], mask=masked).run_pass()
+            texts = _texts(api)
+            assert texts[-1] == LOG_TRUNCATED and len(texts) == 11
             (read,) = logs.pending(WS, SEEDED, 1)
-            _collector(api, cluster, logs, []).run_pass()
-            served = _served(api)
-            assert [line["text"] for line in served["lines"]] == ["one"]
-            assert _reached(logs, read) and served["incomplete"] is True
+            cursor = logs.cursors(WS, SEEDED, 1, read.job)["agent"]
+            assert cursor < read.to and len(read.lines) == 30
+            assert read.lines[9][1] == cursor  # the tenth line, the last one kept
+
+
+@requires_postgres
+def test_a_final_read_with_nothing_new_still_keeps_a_pending_read_first() -> None:
+    """R4: a final read whose keep dropped leaves its read pending; the kubelet then has nothing
+    more to give (rotated away): the next final read, finding nothing new, lets the Job go only
+    once the pending read is kept."""
+    for api in running_api():
+        with FakeCluster() as cluster:
+            job = launched(cluster)
+            cluster.write(job, "agent", "one\ntwo\n")
+            cluster.finish(job, '{"outcome":"built"}')
+            jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+            status = jobs.results(job)
+            assert status is not None
+            dropping = Hooks(before=[(CURSOR, _drop)]).connect(api.conninfo)
+            with pytest.raises(psycopg.OperationalError):
+                _collector(cluster, dropping, [STAY]).final_read(WS, SEEDED, 1, job, status)
+            cluster.printed[(_pod(cluster, job), "agent")].clear()  # rotated away
+            collector = _collector(cluster, partial(psycopg.connect, api.conninfo), [STAY])
+            assert collector.final_read(WS, SEEDED, 1, job, status) is True
+            assert _texts(api) == ["one", "two"] and _settled(api)
