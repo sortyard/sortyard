@@ -340,3 +340,114 @@ def test_the_required_check_holds_new_tests_to_fail_on_the_base() -> None:
     checkout = job["steps"][0]
     assert jobs()["select"]["steps"][0]["with"]["fetch-depth"] == 0
     assert checkout["uses"].startswith("actions/checkout@") and checkout["with"]["fetch-depth"] == 0
+
+
+# Acceptance (sy-fix-brief-carries-ci-failures): whenever an item enters fixing and its head has a
+# finished CI run, the fix brief the launcher writes lists that run's failed test ids (pytest's
+# FAILED and ERROR lines, every job, shards included) with their jobs, and the jobs that ended by
+# timeout or cancel. The lane reads CI as the GitHub App; the fixer never does.
+
+ONE_TEST = "tests/test_widget.py::test_counts_to_ten"
+TWO_TEST = "tests/test_gadget.py::test_opens[slow]"
+
+
+def pytest_log(*lines: str) -> bytes:
+    """A job log as Actions serves it, with pytest's short test summary."""
+    return (
+        "﻿2026-12-20T09:00:00.0000000Z ============ short test summary info ============\n"
+        + "".join(f"2026-12-20T09:00:01.0000000Z {line}\n" for line in lines)
+        + "2026-12-20T09:00:02.0000000Z ======= 1 failed, 12 passed in 1.00s =======\n"
+    ).encode()
+
+
+def fix_brief(
+    state: str, detail: dict[str, Any], checks: list[tuple[str, str | None, bytes]]
+) -> tuple[dict[str, Any], str]:
+    """Launch the fix Job of an item whose pull request's head has `checks` (name, conclusion,
+    log), through the launcher wired to the lane's CI adapter, and give the brief it wrote."""
+    import json
+
+    from sortyard.lane.github import CiAdapter
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import job_name
+    from tests.test_lane_worker import TENANT, call
+    from tests.test_lane_worker import world as cluster
+    from tests.test_red_carries_failure import world as github
+
+    with github() as g, cluster() as w:
+        g.fake.granted["walwarden"]["actions"] = "read"
+        head = g.open().head
+        for name, conclusion, log in checks:
+            g.fake.check(g.repo, head, name, conclusion, log=log, again=True)
+        w.ci_failures = CiAdapter(g.port, g.target_of).head_failures
+        w.launcher().launch(call("ITEM-1", state, 5, detail=detail))
+        written: dict[str, Any] = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
+        )
+        return written, head
+
+
+def test_case_1_red_checks_failed_across_shards_the_brief_names_both_tests_and_their_jobs() -> None:
+    red = {"finding": "checks failed: test", "failed": ["test"]}
+    made, head = fix_brief(
+        "fixing-checks",
+        red,
+        [
+            ("pytest (1)", "failure", pytest_log(f"FAILED {ONE_TEST} - AssertionError: 9 != 10")),
+            ("pytest (2)", "failure", pytest_log(f"ERROR {TWO_TEST} - KeyError: 'x'")),
+            ("checks", "success", b"ok\n"),
+            ("test", "failure", b"one of the jobs failed\n"),
+        ],
+    )
+    ci = made["ci"]
+    assert ci["head"] == head
+    assert {(t["test"], t["job"]) for t in ci["failed_tests"]} == {
+        (ONE_TEST, "pytest (1)"),
+        (TWO_TEST, "pytest (2)"),
+    }
+    text = made["text"]
+    for said in (ONE_TEST, TWO_TEST, "pytest (1)", "pytest (2)", "no GitHub access"):
+        assert said in text
+
+
+def test_case_2_a_directed_fix_carries_the_earlier_red_runs_failures() -> None:
+    directed = {
+        "finding": "a person's direction",
+        "direction": "make the widget count to ten",
+        "answered": {"answer": "direct"},
+    }
+    made, _ = fix_brief(
+        "fixing",
+        directed,
+        [("pytest (1)", "failure", pytest_log(f"FAILED {ONE_TEST} - AssertionError: 9 != 10"))],
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+    assert "make the widget count to ten" in made["text"] and ONE_TEST in made["text"]
+
+
+def test_case_3_a_job_ended_by_timeout_is_named_as_timed_out() -> None:
+    made, _ = fix_brief(
+        "fixing-checks",
+        {"finding": "checks failed: test", "failed": ["test"]},
+        [
+            ("pytest (1)", "timed_out", b"2026-12-20T09:00:00Z running\n"),
+            ("pytest (2)", "cancelled", b"2026-12-20T09:00:00Z running\n"),
+            ("pytest (3)", "success", b"ok\n"),
+        ],
+    )
+    assert made["ci"]["timed_out"] == ["pytest (1)"]
+    assert made["ci"]["cancelled"] == ["pytest (2)"]
+    assert '"timed_out": [\n    "pytest (1)"' in made["text"]
+
+
+def test_case_4_no_finished_run_on_the_head_the_brief_says_so() -> None:
+    from sortyard.lane.github import NO_FINISHED_RUN
+
+    made, head = fix_brief(
+        "fixing",
+        {"findings": [{"key": "k", "text": "a review finding", "kind": "bug"}]},
+        [("pytest (1)", None, b"")],
+    )
+    assert made["ci"]["said"] == NO_FINISHED_RUN + head
+    assert NO_FINISHED_RUN + head in made["text"]
+    assert "failed_tests" not in made["ci"]

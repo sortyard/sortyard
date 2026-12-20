@@ -90,7 +90,7 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # The control characters but a tab: removed before a log line's indentation is read.
 KEEP_INDENT = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
-FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
+FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # The line a run of tests ends with (sy-ci-readable-failure-not-unavailable): pytest's final
 # count (`== 2 failed, 12 passed in 1.00s ==`), or node:test's counts (`# fail 2`, TAP; the
 # information sign and `fail 2`, spec reporter), joined into one line. The last one in the
@@ -697,6 +697,17 @@ class CheckOutput(HttpGitHub):
                     run = {"output": {"title": text, "summary": ""}}
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
+
+    def job_failure(self, repository: str, job: int, seconds: float = 60.0) -> dict[str, Any]:
+        """What one failed job's own log names (`failure`: its failed steps and tests), read
+        within `seconds` (sy-fix-brief-carries-ci-failures): the fix brief's CI failures, read by
+        the lane, never by the fixer. Raises when it cannot be read."""
+        deadline = time.monotonic() + seconds
+        logs = self._logs_token(repository, deadline)
+        _, read = self._direct(logs, repository, job, deadline)
+        if read is None:
+            raise GitHubError(0, "GET", f"/repos/{repository}/actions/jobs/{job}/logs", "unread")
+        return dict(read)
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no
