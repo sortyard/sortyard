@@ -39,7 +39,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from sortyard.kernel import capabilities
+from sortyard.kernel import capabilities, states
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, plans, shipped
@@ -500,7 +500,9 @@ def declared_holds(spec: Mapping[str, Any]) -> list[str]:
     R2 is not holding it, and "Holds: none" holds none. A design the workflow wrote (`design`)
     is not the item's declaration and is not read."""
     found = held_rules(spec.get("holds"))
-    for text in _strings({k: v for k, v in spec.items() if k not in ("holds", "design")}):
+    for text in _strings(
+        {k: v for k, v in spec.items() if k not in ("holds", DESIGN_KEY, DELIVERABLE_KEY)}
+    ):
         for line in _HOLDS_LINE.findall(text):
             found += [rule for rule in held_rules(line) if rule not in found]
     return found
@@ -513,11 +515,36 @@ def designs_risky(table: StateTable | None) -> bool:
     if table is None:
         return False
     queued = [state for state in table.states.values() if state.queue]
-    return bool(queued) and all(
-        target in table.states and table.states[target].owner == DESIGNER_OWNER
-        for state in queued
-        for target in state.next.values()
-    )
+
+    def designer(target: str) -> bool:
+        # The non-code workflow's drafting sends an unmarked item on by `change` (sy-noncode-route):
+        # the designer it leads to is the grant's, as if the grant led there itself.
+        state = table.states.get(target)
+        if state is not None and state.owner == states.AUTHOR_OWNER:
+            state = table.states.get(state.next.get(states.CHANGE, ""))
+        return state is not None and state.owner == DESIGNER_OWNER
+
+    return bool(queued) and all(designer(t) for state in queued for t in state.next.values())
+
+
+def noncode_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[str]:
+    """Every reason a spec marked non-code (`"workflow": "noncode"`) is not admitted under `table`
+    (sy-noncode-route): it declares a doctrine hold (`declared_holds`, the one rule of what is
+    risky: held work goes through the change or design workflow, never drafting), or the table
+    has no non-code route (`states.noncode_route`). An unmarked spec gives none."""
+    if not states.noncode(spec):
+        return []
+    reasons = [
+        f"noncode-holds: the spec holds doctrine rule {rule}; a non-code item holds none (held"
+        " work goes through the change or design workflow)"
+        for rule in declared_holds(spec)
+    ]
+    if states.noncode_route(table) is None:
+        reasons.append(
+            "no-noncode-stage: a non-code item (workflow noncode) is admitted only under a state"
+            " table with the non-code workflow (follow noncode-stage)"
+        )
+    return reasons
 
 
 #: The runner a risky item is given instead of `platform` (SORTYARD-280): one a person runs.
@@ -576,6 +603,8 @@ def local_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[str
 #: The spec key the design workflow alone writes (SY-DEC-046): a spec given at admission or by an
 #: amendment that carries it is refused, so no caller's text is ever taken for a design.
 DESIGN_KEY = "design"
+#: And the one the non-code workflow alone writes (sy-noncode-route).
+DELIVERABLE_KEY = "deliverable"
 #: The bounds of a design (SY-DEC-046): each text, each list, and the whole, as JSON.
 DESIGN_TEXT, DESIGN_LIST, DESIGN_BYTES = 2000, 40, 32768
 
@@ -583,9 +612,17 @@ DESIGN_TEXT, DESIGN_LIST, DESIGN_BYTES = 2000, 40, 32768
 def reserved_reasons(spec: Mapping[str, Any]) -> list[str]:
     """Why a spec a caller gives (admission, an amendment) is refused: it carries `design`, which
     only the design workflow writes (SY-DEC-046)."""
+    reasons = []
     if DESIGN_KEY in spec:
-        return ["reserved-design: a spec's design is written by the design workflow, never given"]
-    return []
+        reasons.append(
+            "reserved-design: a spec's design is written by the design workflow, never given"
+        )
+    if DELIVERABLE_KEY in spec:
+        reasons.append(
+            "reserved-deliverable: a spec's deliverable is written by the non-code workflow,"
+            " never given"
+        )
+    return reasons
 
 
 def design_reasons(design: Any, holds: list[str]) -> list[str]:
@@ -708,13 +745,15 @@ def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     cases = spec.get("cases")
     entries = [c for c in cases if isinstance(c, str)] if isinstance(cases, list) else []
     reasons: list[str] = []
-    if not any(entry.startswith("CASE") for entry in entries):
+    if states.noncode(spec):  # a non-code item is bounded by its deliverable, not by cases
+        pass
+    elif not any(entry.startswith("CASE") for entry in entries):
         reasons.append(
             "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
             " with no finite list of cases, like D2) is refused"
         )
     scope = [entry for entry in entries if _is_scope(entry)]
-    if not scope:
+    if not scope and not states.noncode(spec):
         reasons.append(
             "no-out-of-scope: a platform spec must state what it will not do"
             " (an OUT OF SCOPE entry)"
@@ -803,7 +842,10 @@ def check(
     reasons.extend(reserved_reasons(asked.spec))
     reasons.extend(feasibility_reasons(asked.spec, known))
     reasons.extend(consistency_reasons(asked.spec))
-    reasons.extend(local_reasons(asked.spec, table))
+    if states.noncode(asked.spec):
+        reasons[:0] = noncode_reasons(asked.spec, table)
+    else:
+        reasons.extend(local_reasons(asked.spec, table))
     reasons.extend(risk_tier_reasons(asked.risk_tier, table))
     lane = lanes.get(asked.lane)
     if lane is None:

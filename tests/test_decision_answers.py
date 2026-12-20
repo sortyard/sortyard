@@ -795,3 +795,114 @@ def test_re_scope_of_an_undeclared_need_carries_only_the_findings_the_new_scope_
     assert sent.status == 202, sent.body
     (signal,) = api.signals.sent
     assert signal[1]["request"]["carries"] == [0, 1, 3]
+
+
+# sy-noncode-route, CASE 13: no build path for a non-code item.
+NONCODE_SPEC = {
+    "workflow": "noncode",
+    "outcome": "a written answer",
+    "acceptance": [{"test": "artifact:answer", "name": "the answer"}],
+}
+
+
+@requires_postgres
+def test_a_noncode_item_at_its_drafting_limit_is_offered_no_build_fix_or_check(api: Api) -> None:
+    """A non-code item at the decision after drafting's limit (cause limit) is offered no answer
+    that routes to building, checking, checking-after-fix or a fix: restart, rebuild, recheck
+    and direct are refused 422 as answers not offered."""
+    made = api.ws(
+        "POST",
+        "/definitions/state-table/versions",
+        "operator",
+        {"follow": "noncode-stage", "project_id": "proj-a", "reason": "non-code work"},
+    )
+    assert made.status == 201, made.body
+    reply = api.ws("POST", "/items", "operator", {**admit_body("nc-q"), "spec": NONCODE_SPEC})
+    assert reply.status == 201, reply.body
+    assert api.signals is not None
+    api.signals.running.add(workflow_id(WS, "nc-q"))
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    enter(connect, "nc-q", "admitted")
+    asked: dict[str, Any] = {
+        "state": "drafting",
+        "cause": "limit",
+        "outcome": None,
+        "action": None,
+        "detail": {},
+    }
+    enter(connect, "nc-q", "escalated", detail={"need": "a-different-answer", "question": asked})
+    got = api.ws("GET", "/items/nc-q", "viewer").body["question"]
+    assert got["cause"] == "limit"
+    offered = got["answers"]
+    assert offered and set(offered) <= {"continue", "withdraw", "wait"}, offered
+    for answer in ("restart", "rebuild", "recheck", "direct", "relink"):
+        refused = api.ws("POST", "/items/nc-q/requests", "admin",
+                         {"answer": answer, "reason": "build it"})  # fmt: skip
+        assert refused.status == 422, (answer, refused.body)
+        assert refused.body["reason_code"] == "answer" and refused.body["answers"] == offered
+    assert api.signals.sent == []
+    # A build stay opened for it all the same answered unrunnable and escalated: continue and
+    # relink would go back to building through the recorded question (@asked), so neither is
+    # offered or taken.
+    built: dict[str, Any] = {
+        "state": "building",
+        "cause": "outcome",
+        "outcome": "unrunnable",
+        "action": None,
+        "detail": {"finding": "the item is non-code"},
+    }
+    enter(connect, "nc-q", "escalated", detail={"need": "a-different-answer", "question": built})
+    again = api.ws("GET", "/items/nc-q", "viewer").body["question"]["answers"]
+    assert "continue" not in again and "relink" not in again and "resume" not in again, again
+    for answer in ("continue", "relink", "resume"):
+        refused = api.ws("POST", "/items/nc-q/requests", "admin",
+                         {"answer": answer, "reason": "go on"})  # fmt: skip
+        assert refused.status == 422, (answer, refused.body)
+    assert api.signals.sent == []
+    # The same question on an ordinary item offers the shipped answers, restart among them.
+    held(api, "plain-q", "escalated", escalated_with("limit", action="narrow-or-split"))
+    plain = api.ws("GET", "/items/plain-q", "viewer").body["question"]["answers"]
+    assert "restart" in plain and "direct" in plain
+
+
+def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
+    """If a build or fix stay is opened for a non-code item all the same, the launch answers
+    unrunnable and makes no Job (the launcher has no cluster to make one on)."""
+    from sortyard.kernel import states
+    from sortyard.lane.worker import Launcher, Work, WorkerConfig
+
+    noncode_table = states.load(states.noncode_stage_text())
+    launcher = Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC),
+        tokens=lambda repository, permissions: "token",
+        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
+        choose=lambda tenant, mode: ("codex", "", None),
+        pinned_table=lambda tenant, item: noncode_table,
+    )
+    for state in ("building", "fixing", "fixing-checks"):
+        got = launcher.launch({"tenant": WS, "item": "nc-q", "state": state, "dispatch": 3})
+        assert got is not None and got["outcome"] == "unrunnable", (state, got)
+    # The marker alone does not activate the route: an item pinned to the ordinary table whose
+    # spec says workflow noncode (admitted before the marker meant anything) is built as ever;
+    # its launch goes on past the guard (to the Jobs port, which this launcher has none of).
+    ordinary = Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC),
+        tokens=lambda repository, permissions: "token",
+        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
+        choose=lambda tenant, mode: ("codex", "", None),
+        pinned_table=lambda tenant, item: states.shipped(),
+    )
+    with pytest.raises(AttributeError):
+        ordinary.launch({"tenant": WS, "item": "old", "state": "building", "dispatch": 3})
+    # An ordinary item passes the non-code author at once, with no Job.
+    plain = Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: Work(LANE, "walwarden/app", SPEC),
+        tokens=lambda repository, permissions: "token",
+        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
+        choose=lambda tenant, mode: ("codex", "", None),
+    )
+    passed = plain.author({"tenant": WS, "item": "x", "state": "drafting", "dispatch": 2})
+    assert passed is not None and passed["outcome"] == "change"
