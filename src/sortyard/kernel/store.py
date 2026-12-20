@@ -759,7 +759,8 @@ class Items:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
-                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.from_state = 'fixing'"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "   AND r.from_state IN ('fixing', 'fixing-checks')"
                 "   AND r.cause = 'outcome'"
                 "   AND r.sequence > COALESCE((SELECT max(a.sequence) FROM sortyard.item_run AS a"
                 "     WHERE a.workspace_id = %(w)s AND a.item_id = %(i)s"
@@ -797,7 +798,8 @@ class Items:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT r.detail->'scope_growth' FROM sortyard.item_run AS r"
-                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.from_state = 'fixing'"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "   AND r.from_state IN ('fixing', 'fixing-checks')"
                 "   AND r.cause = 'outcome' AND jsonb_typeof(r.detail->'scope_growth') = 'array'"
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},

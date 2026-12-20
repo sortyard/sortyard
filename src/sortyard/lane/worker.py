@@ -2506,11 +2506,16 @@ def outcome_of(
             detail[key] = result[key]
     # sy-repeat-finding-redesign (CASE 2): the scope growth a fix's push found in its diff, and
     # what a review of a fix's diff accepted of it, each a bounded list.
-    if state == "fixing" and isinstance(grown := result.get("scope_growth"), list):
+    # Both fix routes record it (`fixing`, and `fixing-checks`, the fix of a red check:
+    # sy-scope-growth-record-not-hold), with its paths as a list the item page shows.
+    if MODES.get(state) == FIX and isinstance(grown := result.get("scope_growth"), list):
         detail["scope_growth"] = [
             {k: str(e[k])[:200] for k in ("id", "kind", "path", "added") if k in e}
             for e in grown[:16]
             if isinstance(e, Mapping) and isinstance(e.get("id"), str)
+        ]
+        detail["scope_growth_paths"] = [
+            f"{e.get('kind')}: {e.get('path')}" for e in detail["scope_growth"]
         ]
     if MODES.get(state) == REVIEW and isinstance(ids := result.get("accepted_growth"), list):
         detail["accepted_growth"] = [str(e)[:200] for e in ids[:32] if isinstance(e, str)]

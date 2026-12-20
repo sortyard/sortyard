@@ -295,6 +295,30 @@ class Token:
     permissions: Mapping[str, str]
 
 
+#: The markers around the one section of a pull request's description Sortyard writes after
+#: it opened it (sy-scope-growth-record-not-hold, CASE 2); nothing outside them is rewritten.
+SECTION_START = "<!-- sortyard:noticed:start -->"
+SECTION_END = "<!-- sortyard:noticed:end -->"
+
+
+def owned_section(body: str) -> str | None:
+    """The section of `body` between Sortyard's markers, markers included; None without."""
+    start = body.find(SECTION_START)
+    end = body.find(SECTION_END, start + len(SECTION_START)) if start >= 0 else -1
+    return None if start < 0 or end < 0 else body[start : end + len(SECTION_END)]
+
+
+def with_section(current: str, section: str) -> str:
+    """`current` (a description as GitHub serves it) with Sortyard's section replaced by
+    `section`, or `section` appended when it has none; every other byte kept."""
+    start = current.find(SECTION_START)
+    end = current.find(SECTION_END, start + len(SECTION_START)) if start >= 0 else -1
+    if start < 0 or end < 0:
+        joined = current.rstrip("\n")
+        return f"{joined}\n\n{section}\n" if joined else f"{section}\n"
+    return current[:start] + section + current[end + len(SECTION_END) :]
+
+
 @dataclass(frozen=True)
 class Pull:
     """A pull request, as far as the adapters read it. `head` is the head commit."""
@@ -1145,10 +1169,8 @@ class PushAdapter:
 
         def there() -> bool:
             found = self._port.find_pull(token, repository, branch)
-            if found is not None and found.open and refresh and found.body != body:
-                edit = getattr(self._port, "edit_body", None)
-                if edit is not None:
-                    edit(token, repository, found.number, body)
+            if found is not None and found.open and refresh:
+                self._refresh(token, repository, found, body)
             return found is not None and (found.open or found.merged)
 
         if there():
@@ -1161,6 +1183,25 @@ class PushAdapter:
             # Refused because another pass opened it a moment ago: then it is there now.
             if error.status != 422 or not there():
                 raise
+
+    def _refresh(self, token: Token, repository: str, found: Pull, body: str) -> None:
+        """Write the section Sortyard owns (`owned_section` of `body`) into the open pull
+        request's description, leaving every other byte of it as it is (a maintainer's notes,
+        checklists, edits): only the text between its markers is replaced, or the section is
+        appended when the description has none. Best effort: a refused edit never fails the
+        caller (a fix's outcome stays what it was); each later look writes it again from the
+        item's saved record."""
+        section = owned_section(body)
+        if section is None:
+            return
+        wanted = with_section(found.body, section)
+        edit = getattr(self._port, "edit_body", None)
+        if wanted == found.body or edit is None:
+            return
+        try:
+            edit(token, repository, found.number, wanted)
+        except GitHubError:
+            return
 
     def look(
         self,

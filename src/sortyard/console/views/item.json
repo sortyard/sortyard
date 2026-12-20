@@ -38,6 +38,7 @@
                   {"label": "Attempt", "key": "attempt"},
                   {"label": "Pull request", "key": "detail/pull", "kind": "pull_request"},
                   {"label": "Checks", "key": "detail/checks", "kind": "list"},
+                  {"label": "Scope growth noticed", "key": "detail/scope_growth_paths", "kind": "list"},
                   {"label": "Verdict", "key": "verdict"}
                 ]
               },

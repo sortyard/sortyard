@@ -83,6 +83,17 @@ def inside(scope: Mapping[str, Any], repository: str, finding: Any) -> bool:
     return any(_matches(path, str(p).strip().strip("/")) for p in paths)
 
 
+def path_listed(scope: Mapping[str, Any], path: str) -> bool:
+    """Whether a changed `path` is one the item's `scope` lists (every path is, when the scope
+    lists no paths): what a fix's diff touches outside it is scope growth
+    (sy-scope-growth-record-not-hold, CASE 1)."""
+    paths = scope.get("paths") if isinstance(scope, Mapping) else None
+    if not paths:
+        return True
+    path = path.strip().removeprefix("./")
+    return any(_matches(path, str(p).strip().strip("/")) for p in paths)
+
+
 def split(
     scope: Mapping[str, Any], repository: str, findings: Sequence[Any]
 ) -> tuple[list[Any], list[Any]]:

@@ -579,6 +579,60 @@ def test_scope_growth_a_fix_makes_is_recorded_never_held_for_a_person(
 
 
 @requires_postgres
+def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_and_pr(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-scope-growth-record-not-hold, as a caller sees it. An item admitted with explicit
+    `scope.paths` whose fix commits ordinary files outside them (one named with a backtick and
+    markup) is never stopped for a person: it reviews and merges. CASE 2: each path is shown
+    on the item (its runs, the item page's field) and listed in the PR body as inert text,
+    and a maintainer's own edit of that body is kept (only Sortyard's section is written)."""
+    from sortyard.lane.github import SECTION_END, SECTION_START
+
+    plain, odd = "docs/notes.md", "docs/a`b<i>c.md"
+    files = json.dumps({plain: "a note\n", odd: "odd\n"})
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": f"commit-files:{files}",
+            "review": "review-growth-silent",
+        }
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
+            scope = {"repositories": ["walwarden/app"], "paths": ["feature.txt", "src/"]}
+            made = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], scope=scope)
+            assert made.status == 201, made.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: bool(w.repo.pulls), "the pull request")
+                (pull,) = w.repo.pulls
+                note = "Maintainer note: keep this checklist.\n- [x] looked"
+                pull.body = f"{pull.body or ''}\n{note}\n"
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            assert "escalated" not in path and "decision" not in path, path
+            # On the item: the fix's run lists each outside path, and the item page shows it.
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            shown = [p for r in runs for p in r["detail"].get("scope_growth_paths") or []]
+            assert f"outside-scope: {plain}" in shown and f"outside-scope: {odd}" in shown, shown
+            page = pathlib.Path(__file__).parents[1] / "src/sortyard/console/views/item.json"
+            assert '"detail/scope_growth_paths"' in page.read_text()
+            # In the PR body: the paths, inert, inside Sortyard's section; the note kept.
+            body = pull.body or ""
+            assert note in body, body
+            start, end = body.index(SECTION_START), body.index(SECTION_END)
+            section = body[start:end]
+            assert json.dumps(plain) in section, section
+            assert "`" not in section and "<i>" not in section, section
+            assert body.count(SECTION_START) == 1, body
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_a_security_finding_about_scope_growth_still_holds_for_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -3247,3 +3301,80 @@ def test_a_refusal_of_the_plain_retry_escalates_with_the_refused_answers(
         assert body["question"] == {"cause": "refused", "answers": answers}, body
 
     asyncio.run(_run(tmp_path, "review-security-refuse-plain:refuse", check))
+
+
+def test_scope_growth_lists_every_changed_path_outside_the_listed_scope(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-scope-growth-record-not-hold, CASE 1: with the item's `scope.paths`, every path the
+    fix's diff adds, changes or deletes outside them is growth (`outside-scope`), whatever it
+    holds; paths inside them, or a scope listing no paths, add none."""
+    import subprocess
+
+    from sortyard.services.worker import scope_growth
+
+    def git(*args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    who = ("-c", "user.name=t", "-c", "user.email=t@t")
+    git("init", "-q")
+    (tmp_path / "old.txt").write_text("x\n")
+    git("add", ".")
+    git(*who, "commit", "-q", "-m", "0")
+    before = git("rev-parse", "HEAD")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "in.py").write_text("x = 1\n")
+    (tmp_path / "README.md").write_text("words\n")
+    (tmp_path / "old.txt").unlink()
+    git("add", "-A")
+    git(*who, "commit", "-q", "-m", "1")
+    head = git("rev-parse", "HEAD")
+    scope = {"repositories": ["o/r"], "paths": ["src/"]}
+    found = scope_growth(tmp_path, before, head, {"outcome": "a widget"}, None, scope)
+    outside = sorted(e["path"] for e in found if e["kind"] == "outside-scope")
+    assert outside == ["README.md", "old.txt"], found
+    assert not scope_growth(tmp_path, before, head, {"outcome": "a widget"}, None, {"x": 1})
+
+
+def test_a_refused_pr_body_edit_keeps_the_rest_and_never_fails_the_caller() -> None:
+    """sy-scope-growth-record-not-hold: only Sortyard's marked section of an open pull
+    request's description is written (a maintainer's text kept, the section replaced in
+    place); GitHub refusing the edit never fails `ensure` (a fix's outcome stands)."""
+    from sortyard.lane.github import (
+        SECTION_END,
+        SECTION_START,
+        GitHubError,
+        Pull,
+        PushAdapter,
+        Token,
+    )
+
+    section = f"{SECTION_START}\nnew\n{SECTION_END}"
+    edits: list[str] = []
+
+    class Port:
+        refuse = False
+
+        def token(self, repository: str, permissions: Any) -> Token:
+            return Token("t", "2999-01-01T00:00:00Z", {})
+
+        def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
+            body = f"mine\n{SECTION_START}\nold\n{SECTION_END}\ntail"
+            return Pull(1, "h", "b", True, False, None, "clean", None, body=body)
+
+        def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
+            if self.refuse:
+                raise GitHubError(422, "PATCH", "/pulls/1", "Validation Failed")
+            edits.append(body)
+
+    port = Port()
+    PushAdapter(port).ensure(  # type: ignore[arg-type]
+        "o/r", "b", base="main", title="t", body=f"generated\n{section}\n", refresh=True
+    )
+    assert edits == [f"mine\n{section}\ntail"], edits
+    port.refuse = True
+    PushAdapter(port).ensure(  # type: ignore[arg-type]
+        "o/r", "b", base="main", title="t", body=f"generated\n{section}\n", refresh=True
+    )

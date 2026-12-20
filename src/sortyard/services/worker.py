@@ -2333,7 +2333,10 @@ def _report(
         return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     base = _current_base(url, origin, brief.get("base"))
-    grown = scope_growth(origin, before, head, brief.get("spec"), base)
+    scope = brief.get("scope")
+    grown = scope_growth(
+        origin, before, head, brief.get("spec"), base, scope if isinstance(scope, Mapping) else None
+    )
     return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
 
 
@@ -2410,8 +2413,17 @@ def _names(phrase: str, spec: str) -> bool:
     return False
 
 
+#: The scope growth kind of a path the fix changed outside the item's listed `scope.paths`.
+OUTSIDE_SCOPE = "outside-scope"
+
+
 def scope_growth(
-    origin: pathlib.Path, before: str, head: str, spec: object, base: str | None = None
+    origin: pathlib.Path,
+    before: str,
+    head: str,
+    spec: object,
+    base: str | None = None,
+    scope: Mapping[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """What the fix's diff (`before`..`head`, read in the trusted bare clone, never the agent's
     workspace) adds of `GROWTH_KINDS` that the item's `spec` does not name: one entry per kind
@@ -2424,6 +2436,9 @@ def scope_growth(
     base with it are read (sy-scope-scan-branch-changes-only): a file the fix's diff carries
     only because the branch merged the base (a test main gained since) is never growth, and
     never needs a person. When the merge base cannot be read, every path is read, as before.
+    With the item's `scope` listing paths, every path the fix's diff changes (adds, modifies,
+    deletes or renames) outside them is growth of kind `outside-scope`, whatever its content
+    (sy-scope-growth-record-not-hold, CASE 1).
     Empty when none, or when the diff cannot be read (the review then reads the diff as it
     always did)."""
     named = json.dumps(spec if isinstance(spec, Mapping) else {}).lower()
@@ -2481,6 +2496,21 @@ def scope_growth(
             if by_line and re.search(by_line, code, re.IGNORECASE):
                 note(kind, code)
     read_hunk()
+    if scope is not None and scope.get("paths"):
+        try:
+            names = _git_bytes(
+                "diff", "--no-renames", "--name-only", "-z", f"{before}..{head}", cwd=origin
+            )
+        except WorkerError:
+            names = b""
+        for part in names.split(b"\0"):
+            path = part.decode("utf-8", "surrogateescape")
+            if not path or (changed is not None and path not in changed):
+                continue
+            if not scopes.path_listed(scope, path):
+                found.setdefault(
+                    (OUTSIDE_SCOPE, path), {"kind": OUTSIDE_SCOPE, "path": path, "added": ""}
+                )
     # A path that is growth by its name alone (a migrations/ file) adding only what the spec
     # names (the new table it names) is the item's.
     for key in by_path_only:

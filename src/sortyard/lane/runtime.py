@@ -71,6 +71,7 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -127,6 +128,8 @@ from sortyard.lane.github import (
     CI_OWNER,
     DEPENDENCY,
     MERGE_OWNER,
+    SECTION_END,
+    SECTION_START,
     BranchUnknown,
     CiAdapter,
     GitHub,
@@ -263,9 +266,21 @@ def pull_body(spec: ItemSpec, growth: Sequence[Mapping[str, Any]] = ()) -> str:
     fix rounds recorded as noticed (`growth`, `Items.recorded_growth`), if any."""
     body = f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
     if growth:
-        listed = "".join(f"- {g.get('kind')}: `{g.get('path')}`\n" for g in growth)
-        body += f"\n## {GROWTH_HEADING}\n\n{listed}"
+        # Each path as inert text: JSON-quoted (no line break, quote or control character
+        # survives) with every character Markdown or HTML could read escaped, in an indented
+        # code block, so a filename can never become markup, a link or Sortyard's markers.
+        listed = "".join(f"    {_inert(g.get('kind'))}: {_inert(g.get('path'))}\n" for g in growth)
+        body += f"\n{SECTION_START}\n## {GROWTH_HEADING}\n\n{listed}{SECTION_END}\n"
     return body
+
+
+def _inert(value: object) -> str:
+    """`value` as a JSON string with `<`, `>`, `&` and the backtick escaped too: one line of
+    text no Markdown or HTML renderer reads as markup."""
+    text = json.dumps(str(value), ensure_ascii=True)
+    for char in "<>&`":
+        text = text.replace(char, f"\\u{ord(char):04x}")
+    return text
 
 
 def _growth(items: Any, spec: ItemSpec, reply: Payload | None = None) -> list[dict[str, str]]:
