@@ -355,6 +355,12 @@ def clean(text: object) -> str:
     return CONTROL.sub("", ANSI.sub("", str(text))).strip()
 
 
+def _steps_of(done: tuple[str, Read] | None) -> list[str]:
+    """The failed steps a kept read names (none without one)."""
+    steps = ((done[1] if done else None) or {}).get("failed_steps")
+    return [str(step) for step in steps] if isinstance(steps, list) else []
+
+
 def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     """The failed `steps` (by name) and the failed tests (id or name, first error line) of a
     job's `log`: pytest's short test summary and node:test's failing-tests block, read by
@@ -778,44 +784,74 @@ class CheckOutput(HttpGitHub):
             except FAILED:
                 continue
             job["read"], job["failed_tests"] = True, tests
-            key = (repository, int(job["id"]))
-            before = self._reads.get(key) or self._kept(repository, key[1], deadline)
-            steps = self._steps(logs, repository, key[1], deadline, before)
-            made = {**failure("", steps), "failed_tests": tests}
-            done_read = (
-                self._tail(whole_log),
-                {**made, **({"summary_line": total} if total else {})},
-            )
-            self._reads[key] = done_read  # refreshes an older parse, its failed steps kept
-            self._keep(repository, key[1], done_read, deadline, refresh=True)
+            self._refresh(logs, repository, int(job["id"]), (whole_log, tests, total), deadline)
         return {"head": head, "finished": not pending, "jobs": jobs, "pending": pending}
 
-    def _steps(
+    def _refresh(
         self,
         token: Token,
         repository: str,
         job: int,
+        read: tuple[str, list[dict[str, Any]], str],
         deadline: float,
-        before: tuple[str, Read] | None,
-    ) -> list[str]:
-        """The failed steps a refreshed read of `job` keeps: those a read kept `before` named
-        (the evidence later red looks reuse once GitHub no longer gives the job), else those of
-        the job's reply (kept, from its attempt's listing, or read now). None when the reply
-        cannot be read (`_keep` keeps the database row's own steps over none)."""
-        kept = list(((before[1] if before else None) or {}).get("failed_steps") or ())
-        if kept:
-            return kept
+    ) -> None:
+        """Merge a fresh read of `job`'s whole log (its tail, tests and summary line) into the
+        kept read, in memory and in the database: never a replacement of it. The tests and
+        summary line are the fresh read's; the failed steps are the job's own when its reply
+        names any, else those kept already (in memory when the read is published, else in the
+        database), the evidence later red looks reuse once GitHub no longer gives the job. When
+        the job's reply cannot be read, nothing is changed; when the database's row cannot be
+        read, the memory entry is left as it was (an entry made then would shadow the steps the
+        database keeps, `_keep`), and only the database's row is merged into."""
+        whole_log, tests, total = read
+        key = (repository, job)
+        own = self._own_steps(token, repository, job, deadline)
+        if own is None:  # the job's reply was not read: the kept read stays as it was
+            return
+        held, unread = self._reads.get(key), False
+        if not _steps_of(held):
+            try:
+                held = self._kept_row(repository, job, deadline) or held
+            except (psycopg.Error, TimeoutError):
+                unread = True
+        made = {**failure("", own or _steps_of(held)), "failed_tests": tests}
+        done = (self._tail(whole_log), {**made, **({"summary_line": total} if total else {})})
+        self._keep(repository, job, done, deadline, refresh=True)  # merged in SQL, steps kept
+        if unread:
+            return
+        if not own and (steps := _steps_of(self._reads.get(key))):  # a red look's, since
+            done = (done[0], {**done[1], "failed_steps": steps})
+        self._reads[key] = done
+        while len(self._reads) > READS:
+            self._reads.pop(next(iter(self._reads)))
+
+    def _own_steps(
+        self, token: Token, repository: str, job: int, deadline: float
+    ) -> list[str] | None:
+        """The failed steps `job`'s reply names (kept, from its attempt's listing, or read
+        now); None when the reply cannot be read."""
         try:
             said = self._jobs.get((repository, job)) or self._json(
                 f"/repos/{repository}/actions/jobs/{job}", token, deadline
             )
         except FAILED:
-            return []
-        self._job(repository, job, said)
+            return None
         if not isinstance(said, dict):
-            return []
+            return None
+        self._job(repository, job, said)
         steps = [s for s in (said.get("steps") or ()) if isinstance(s, dict)]
         return [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
+
+    def _with_steps(
+        self, repository: str, job: int, done: tuple[str, Read], deadline: float
+    ) -> tuple[str, Read]:
+        """A read kept in memory, with the failed steps the database's row keeps when it has
+        none of its own: an entry in memory without steps never shadows those (`_refresh`)."""
+        if done[1] is None or _steps_of(done):
+            return done
+        if steps := _steps_of(self._kept(repository, job, deadline)):
+            return done[0], {**done[1], "failed_steps": steps}
+        return done
 
     def _runs(self, token: Token, repository: str, sha: str, deadline: float) -> list[Check]:
         """Every check run of `sha`, each page read within `deadline`."""
@@ -853,8 +889,12 @@ class CheckOutput(HttpGitHub):
         GitHub no longer gives its log; so does any check's own read."""
         logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
         if (known := self._aggregates.get((repository, job))) is not None:
-            return known
-        done = self._owns.get((repository, job)) or self._direct(logs, repository, job, deadline)
+            return self._with_steps(repository, job, known, deadline)
+        done = self._owns.get((repository, job))
+        if done is not None:
+            done = self._with_steps(repository, job, done, deadline)
+        else:
+            done = self._direct(logs, repository, job, deadline)
         if done[1] is None:
             return done
         self._owns[(repository, job)] = done
@@ -880,7 +920,11 @@ class CheckOutput(HttpGitHub):
         and no `failure`) is not kept: the run seen again is asked for again, so a transient
         failure does not stand for the run's output (sy-red-carries-failure). A kept read is
         private Actions output: it is given only once a token that reads Actions is had now."""
-        done = self._reads.get((repository, job)) or self._kept(repository, job, deadline)
+        done = self._reads.get((repository, job))
+        if done is not None:  # one without failed steps falls through to the database's
+            done = self._with_steps(repository, job, done, deadline)
+        else:
+            done = self._kept(repository, job, deadline)
         if done is None:
             try:
                 said = self._jobs.get((repository, job)) or self._json(
@@ -1010,14 +1054,21 @@ class CheckOutput(HttpGitHub):
         """A run's read kept in the database; none without one, or when it cannot be read within
         `KEPT` seconds and `deadline` (`_database`)."""
         try:
-            with self._database(deadline) as conn:
-                row = conn.execute(
-                    "SELECT tail, failure FROM sortyard.check_run_read"
-                    " WHERE repository = %s AND run_id = %s",
-                    (repository, job),
-                ).fetchone()
+            return self._kept_row(repository, job, deadline)
         except (psycopg.Error, TimeoutError):
             return None
+
+    def _kept_row(self, repository: str, job: int, deadline: float) -> tuple[str, Read] | None:
+        """`_kept`, raising when the database is there but its row cannot be read in time;
+        none without a database."""
+        if self._connect is None:
+            return None
+        with self._database(deadline) as conn:
+            row = conn.execute(
+                "SELECT tail, failure FROM sortyard.check_run_read"
+                " WHERE repository = %s AND run_id = %s",
+                (repository, job),
+            ).fetchone()
         if row is None or row[1] is None:  # a failed read kept before reads that failed weren't
             return None
         return str(row[0]), dict(row[1])
@@ -1032,8 +1083,8 @@ class CheckOutput(HttpGitHub):
     ) -> None:
         """Keep a run's read in the database (the first one stays, unless it is a failed read
         kept before failed reads were not, or `refresh`: a fresh read of the whole log replaces
-        a parse an older release kept, never its failed steps, which the kept row's stay when
-        it named any); a failed or late write loses it."""
+        a parse an older release kept, its failed steps merged: the refreshed read's own when
+        it names any, else the kept row's); a failed or late write loses it."""
         try:
             with self._database(deadline) as conn:
                 conn.execute(
@@ -1041,6 +1092,9 @@ class CheckOutput(HttpGitHub):
                     " (repository, run_id, tail, failure) VALUES (%s, %s, %s, %s)"
                     " ON CONFLICT (repository, run_id) DO UPDATE"
                     " SET tail = EXCLUDED.tail, failure = CASE"
+                    " WHEN jsonb_typeof(EXCLUDED.failure -> 'failed_steps') = 'array'"
+                    " AND jsonb_array_length(EXCLUDED.failure -> 'failed_steps') > 0"
+                    " THEN EXCLUDED.failure"
                     " WHEN jsonb_typeof(kept.failure -> 'failed_steps') = 'array'"
                     " AND jsonb_array_length(kept.failure -> 'failed_steps') > 0"
                     " THEN EXCLUDED.failure || jsonb_build_object("

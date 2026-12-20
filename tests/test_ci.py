@@ -570,10 +570,53 @@ def test_a_refreshed_read_keeps_the_failed_steps_an_earlier_red_look_kept() -> N
 
     log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
     direction = {"finding": "a person's direction", "direction": "fix"}
-    run: Run = ("pytest (1)", "failure", log, {"steps": [STEP]})
-    made, _ = fix_brief("fixing", direction, [run], arrange=kept_by_red_look, after=holds([gone]))
+    bare: Run = ("pytest (1)", "failure", log)
+    made, _ = fix_brief("fixing", direction, [bare], arrange=kept_by_red_look, after=holds([gone]))
     assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+    run: Run = ("pytest (1)", "failure", log, {"steps": [STEP]})
+    fix_brief("fixing", direction, [run], arrange=kept_by_red_look, after=holds([STEP[0]]))
     fix_brief("fixing", direction, [run], after=holds([STEP[0]]))
+
+
+def test_a_red_read_cached_while_the_job_reply_fails_keeps_its_failed_steps() -> None:
+    """A red look caches a job's read (its failed steps) while the brief reads that job's log;
+    the brief's refresh then cannot read the job's reply: the cached read stays as it was."""
+    from sortyard.lane.github import GitHubError
+
+    log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
+    cached = ("red", {"failed_steps": ["Upload"], "failed_tests": []})
+
+    def red_look_while_reading(g: Any, head: str) -> None:
+        port, read = g.port, g.port._log
+        port._job = lambda *args: None  # the job's reply is asked for, not kept from the listing
+
+        def log_then_red_look(token: Any, repository: str, job: int, deadline: float) -> Any:
+            found = read(token, repository, job, deadline)
+            port._reads[(repository, job)] = cached  # a concurrent red look's read
+            fetch = port._json
+
+            def failing(path: str, *args: Any) -> Any:
+                if path.endswith(f"/actions/jobs/{job}"):
+                    raise GitHubError(502, "GET", path, "bad gateway")
+                return fetch(path, *args)
+
+            port._json = failing
+            return found
+
+        port._log = log_then_red_look
+
+    def survives(g: Any, head: str) -> None:
+        for run in g.repo.runs[head]:
+            assert g.port._reads[(g.repo.full_name, run["id"])] == cached
+
+    made, _ = fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [("pytest (1)", "failure", log)],
+        arrange=red_look_while_reading,
+        after=survives,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
 
 
 def refreshed_in_database(connect: Callable[[], Any], blind: bool) -> None:
@@ -614,6 +657,74 @@ def refreshed_in_database(connect: Callable[[], Any], blind: bool) -> None:
         arrange=kept_by_red_look,
         connect=connect,
         after=in_database,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+@requires_postgres
+def test_a_database_read_failure_leaves_no_entry_and_the_next_read_has_the_kept_steps() -> None:
+    """The brief's refresh cannot read the database's row (a red look kept its failed steps
+    there): it leaves no entry in memory, and the next red look's read of the job gives the
+    steps the row kept, with the refreshed tests; so does one whose memory entry names none."""
+    from tests.kernel_db import database
+
+    for connect in database():
+        unreadable_in_database(connect)
+
+
+def unreadable_in_database(connect: Callable[[], Any]) -> None:
+    """`test_a_database_read_failure_leaves_no_entry_and_the_next_read_has_the_kept_steps`, on
+    one database."""
+    import json
+    import time
+
+    import psycopg
+
+    def kept_by_red_look(g: Any, head: str) -> None:
+        with connect() as conn:
+            for run in g.repo.runs[head]:
+                conn.execute("DELETE FROM sortyard.check_run_read WHERE run_id = %s", (run["id"],))
+                conn.execute(
+                    "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
+                    " VALUES (%s, %s, 'old', %s)",
+                    (
+                        g.repo.full_name,
+                        run["id"],
+                        json.dumps({"failed_steps": ["Upload"], "failed_tests": []}),
+                    ),
+                )
+
+        def unreadable(*args: Any) -> Any:
+            raise psycopg.OperationalError("the database went away")
+
+        g.port._kept_row = unreadable
+
+    def next_read(g: Any, head: str) -> None:
+        del g.port._kept_row  # the database is back
+        for run in g.repo.runs[head]:
+            key = (g.repo.full_name, run["id"])
+            assert key not in g.port._reads
+            shadows: list[tuple[str, dict[str, Any]] | None] = [
+                None,
+                ("", {"failed_steps": [], "failed_tests": []}),
+            ]
+        for shadow in shadows:
+            g.port._owns.pop(key, None)
+            if shadow is not None:
+                g.port._reads[key] = shadow
+            _, read = g.port._job_read(key[0], key[1], time.monotonic() + 30)
+            assert read is not None
+            assert read["failed_steps"] == ["Upload"]
+            tests = [ONE_TEST] if shadow is None else []  # the row's, else the entry's
+            assert [t["test"] for t in read["failed_tests"]] == tests
+
+    made, _ = fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [("pytest (1)", "failure", pytest_log(f"ERROR {ONE_TEST} - KeyError"))],
+        arrange=kept_by_red_look,
+        connect=connect,
+        after=next_read,
     )
     assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
 
