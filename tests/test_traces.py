@@ -22,6 +22,8 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -471,6 +473,79 @@ def test_an_attribute_is_a_name_a_number_or_a_flag() -> None:
     assert trace == telemetry.trace_id(WS, ITEM) != telemetry.trace_id(WS, "TRACE-2")
     assert len(trace) == 32 and len(telemetry.span_id(WS, ITEM, "job", 3)) == 16
     assert telemetry.span_id(WS, ITEM, "job", 3) != telemetry.span_id(WS, ITEM, "stay", 3)
+
+
+def test_a_batch_the_collector_never_takes_is_retried_a_bounded_number_of_times(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CASE X (lead, 2026-12-20): an exporter's retries are bounded. A batch the collector has
+    refused `RETRIES` sends in a row is dropped, counted and logged, and the next send has
+    nothing left to retry; one the collector takes before then is sent whole."""
+    now = datetime.now(UTC)
+    with collecting() as otlp:
+        otlp.refusing = True
+        down = telemetry.Tracer("t", otlp.url + "/v1/traces", interval=3600)
+        for n in range(2):
+            down.span(
+                "stay building",
+                trace=telemetry.trace_id(WS, ITEM),
+                span=telemetry.span_id(WS, ITEM, "stay", n),
+                start=now,
+                end=now,
+                attributes={},
+            )
+        for _ in range(telemetry.RETRIES - 1):
+            down.flush()
+        assert (down.failed, down.dropped) == (telemetry.RETRIES - 1, 0)  # still kept
+        down.flush()
+        assert (down.failed, down.dropped, down.exported) == (telemetry.RETRIES, 2, 0)
+        assert f"failed {telemetry.RETRIES} times in a row: 2 spans dropped" in caplog.text
+        otlp.refusing = False
+        down.flush()  # nothing is left to send again
+        assert (down.failed, down.exported, otlp.spans) == (telemetry.RETRIES, 0, [])
+        assert down.close() == 0
+
+
+_SILENT_COLLECTOR_PROCESS = """
+import logging, socket, sys, threading, time
+from datetime import UTC, datetime
+from sortyard import telemetry
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
+silent = socket.socket()  # takes a connection and never answers: every send hangs
+silent.bind(("127.0.0.1", 0))
+silent.listen(64)
+url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+tracer = telemetry.Tracer("t", url + "/v1/traces")
+meter = telemetry.Meter("t", url + "/v1/metrics")
+now = datetime.now(UTC)
+for n in range(3):
+    tracer.span("s", trace="ab" * 16, span=f"{n:016x}", start=now, end=now, attributes={})
+meter.add("sortyard.items", 2, unit="1", attributes={})
+threading.Thread(target=tracer.flush, daemon=True).start()  # a send under way at exit
+time.sleep(0.5)
+print(f"shutdown {time.monotonic()}", flush=True)
+"""
+
+
+def test_a_process_that_used_the_exporter_exits_within_seconds_and_logs_what_it_dropped(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE X (lead, 2026-12-20): with a collector that never answers, a process that queued
+    spans and points, one send still under way, exits within a few seconds of the end of its
+    work, and its log says how many spans and points it dropped."""
+    script = tmp_path / "exits.py"
+    script.write_text(_SILENT_COLLECTOR_PROCESS)
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False
+    )
+    ended = time.monotonic()
+    assert done.returncode == 0, done.stderr
+    shutdown = float(done.stdout.split()[-1])
+    assert ended - shutdown < telemetry.SHUTDOWN + 4.0, (ended - started, done.stderr)
+    assert "trace export to http://127.0.0.1" in done.stderr
+    assert "3 spans not sent, dropped" in done.stderr, done.stderr
+    assert "1 points not sent, dropped" in done.stderr, done.stderr
 
 
 def test_an_export_that_fails_never_reaches_the_kernel_and_is_sent_again(

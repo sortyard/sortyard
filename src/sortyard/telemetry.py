@@ -16,7 +16,11 @@ reached only over the tailnet). Unset, no span is built at all. A
 queued span waits in a bounded outbox (`OUTBOX`; full, the oldest is dropped and counted) and one
 daemon thread sends it in batches: nothing the kernel does waits on the collector, a failed
 export is logged by its kind and its endpoint's host only (a header or a URL may carry a
-credential) and dropped, and no redirect is followed. The prior work of #180 is where the sender
+credential), and no redirect is followed. Retries are bounded (lead, 2026-12-20: an exporter that
+retried an unreachable collector forever kept a process from exiting): a batch the collector has
+not taken after `RETRIES` sends in a row is dropped and the count logged, and when the process
+exits, or `close` is called, the sender stops within `SHUTDOWN` seconds, dropping what it could
+not send and logging how many spans or points that was. The prior work of #180 is where the sender
 comes from.
 
 Metrics (SY-DEC-036 item 13) go the same way beside them, from a `Meter`: OTLP/HTTP JSON to
@@ -38,6 +42,7 @@ The ids and the worker's `stats` contract (`STATS`, `clean_stats`) are in
 
 from __future__ import annotations
 
+import atexit
 import collections
 import json
 import logging
@@ -46,6 +51,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -76,6 +82,8 @@ BATCH = 256
 REPLY_BYTES = 64 * 1024  # of a collector's reply, at most this much is read
 TIMEOUT = 10.0  # seconds, per connect, read or write of one export
 INTERVAL = 5.0  # seconds between two sends of what the outbox holds
+RETRIES = 3  # sends in a row a batch is given before it is dropped
+SHUTDOWN = 3.0  # seconds, at most, a sender takes to stop at exit or `close`
 INT64_MAX = 2**63 - 1  # an OTLP int (an attribute's intValue, a sum's asInt) is an int64
 FIXED64_MAX = 2**64 - 1  # a time is a fixed64 of nanoseconds since the epoch
 
@@ -261,7 +269,11 @@ class _Sender:
         self._outbox: collections.deque[dict[str, Any]] = collections.deque(maxlen=outbox)
         self._lock, self._sending = threading.Lock(), threading.Lock()
         self._wake, self._interval = threading.Event(), interval
+        self._closed = threading.Event()
+        self._failures = 0  # sends in a row the front batch has failed
+        self._pending = 0  # records taken from the outbox for a send that has not ended
         self.exported = self.dropped = self.failed = 0
+        _LIVE.add(self)
         threading.Thread(target=self._run, name=f"{self.KIND}-export", daemon=True).start()
 
     def _queue(self, record: dict[str, Any]) -> None:
@@ -276,39 +288,96 @@ class _Sender:
     def payload(self, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         raise NotImplementedError
 
-    def flush(self) -> None:
+    def flush(self, timeout: float = TIMEOUT) -> None:
         """Send everything queued so far, a batch at a time; raises nothing. A batch the
         collector did not take (refused, unreachable) goes back to the front of the outbox and
         this flush stops: the next one, an interval later, sends it again. An item's spans are
         queued once (`sortyard.trace_sent`), so a send that failed once must not lose them (seen
         on pegasus 12-08: no item's trace reached SigNoz between 13:19Z and 14:46Z). Spans are
-        dropped only when the outbox is full: the oldest go."""
+        dropped when the outbox is full (the oldest go), and when a batch has failed `RETRIES`
+        sends in a row (the collector is gone; retrying it forever would keep the process
+        alive), each drop counted and logged. Once the sender is closed, nothing more is sent."""
         with self._sending:
-            while True:
+            while not self._closed.is_set():
                 with self._lock:
                     batch = [self._outbox.popleft() for _ in range(min(BATCH, len(self._outbox)))]
+                    self._pending = len(batch)  # out of the outbox, not yet sent
                 if not batch:
                     return
-                if not self._export(batch):
-                    self._requeue(batch)
-                    return
+                sent = self._export(batch, timeout)
+                with self._lock:
+                    if self._closed.is_set():
+                        return  # `close` counted the batch dropped, and said so
+                    self._pending = 0
+                    if sent:
+                        self._failures = 0
+                        continue
+                    self._failures += 1
+                    retried = self._failures < RETRIES
+                    if retried:
+                        self._requeue_locked(batch)
+                    else:
+                        self._failures = 0
+                        self.dropped += len(batch)
+                if not retried:
+                    log.warning(
+                        "%s export to %s failed %d times in a row: %d %s dropped",
+                        self.KIND,
+                        self._shown,
+                        RETRIES,
+                        len(batch),
+                        self.UNIT,
+                    )
+                return
 
-    def _requeue(self, batch: list[dict[str, Any]]) -> None:
+    def _requeue_locked(self, batch: list[dict[str, Any]]) -> None:
         """Put a batch that was not sent back in front of what was queued since, oldest first;
-        what no longer fits is dropped from the oldest end."""
-        with self._lock:
-            kept = [*batch, *self._outbox]
-            room = self._outbox.maxlen or len(kept)
-            lost = max(0, len(kept) - room)
-            self.dropped += lost
-            self._outbox.clear()
-            self._outbox.extend(kept[lost:])
+        what no longer fits is dropped from the oldest end. The caller holds `_lock`."""
+        kept = [*batch, *self._outbox]
+        room = self._outbox.maxlen or len(kept)
+        lost = max(0, len(kept) - room)
+        self.dropped += lost
+        self._outbox.clear()
+        self._outbox.extend(kept[lost:])
 
-    def close(self, timeout: float = 30.0) -> None:
-        """Send what is queued before the process stops, for at most `timeout` seconds."""
-        done = threading.Thread(target=self.flush, name=f"{self.KIND}-close", daemon=True)
+    def close(self, timeout: float = SHUTDOWN) -> int:
+        """Send what is queued before the process stops, for at most `timeout` seconds, then
+        stop: what was not sent by then (still queued, or in a send that has not answered) is
+        dropped and its count logged. Returns that count; a second close does nothing. Called
+        at process exit for every sender not closed before (`_close_all`)."""
+        if self._closed.is_set():
+            return 0
+        deadline = time.monotonic() + max(0.0, timeout)
+
+        def last() -> None:
+            # The send already under way (the daemon's) ends first: within the time left,
+            # one more pass with each export's timeout cut to what remains.
+            if self._sending.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                self._sending.release()
+                left = deadline - time.monotonic()
+                if left > 0:
+                    self.flush(timeout=left)
+
+        done = threading.Thread(target=last, name=f"{self.KIND}-close", daemon=True)
         done.start()
-        done.join(timeout)
+        done.join(max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            self._closed.set()
+            self._wake.set()
+            lost = len(self._outbox) + self._pending
+            self._outbox.clear()
+            self._pending = 0
+            self.dropped += lost
+        _LIVE.discard(self)
+        if lost:
+            log.warning(
+                "%s export to %s stopped: %d %s not sent, dropped",
+                self.KIND,
+                self._shown,
+                lost,
+                self.UNIT,
+            )
+        return lost
 
     def request(self, batch: list[dict[str, Any]]) -> urllib.request.Request:
         """The export of `batch`, pointed at the proxy when there is one. Its Host header is
@@ -328,13 +397,15 @@ class _Sender:
             request.set_proxy(self._proxy, "http")
         return request
 
-    def _export(self, batch: list[dict[str, Any]]) -> bool:
+    def _export(self, batch: list[dict[str, Any]], timeout: float = TIMEOUT) -> bool:
         """Send one batch; False when the collector did not take it (to be sent again)."""
         try:
             request = self.request(batch)
-            with self._opener.open(request, timeout=TIMEOUT) as reply:
+            with self._opener.open(request, timeout=timeout) as reply:
                 body = reply.read(REPLY_BYTES)
         except Exception as failure:  # refused, unreachable, a redirect, a bad endpoint
+            if self._closed.is_set():
+                return False  # `close` has counted it dropped, and said so
             log.warning(
                 "%s export to %s failed (%s): %d %s kept to send again",
                 self.KIND,
@@ -355,10 +426,28 @@ class _Sender:
         return True
 
     def _run(self) -> None:
-        while True:
+        while not self._closed.is_set():
             self._wake.wait(self._interval)
             self._wake.clear()
             self.flush()
+
+
+_LIVE: weakref.WeakSet[_Sender] = weakref.WeakSet()
+
+
+@atexit.register
+def _close_all() -> None:
+    """At process exit, every sender not yet closed stops within `SHUTDOWN` seconds (all of
+    them together), dropping what it could not send and logging how much that was."""
+    senders = list(_LIVE)
+    closing = [
+        threading.Thread(target=sender.close, name=f"{sender.KIND}-exit", daemon=True)
+        for sender in senders
+    ]
+    for thread in closing:
+        thread.start()
+    for thread in closing:
+        thread.join(SHUTDOWN + 1.0)
 
 
 class Tracer(_Sender):
