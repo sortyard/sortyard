@@ -201,6 +201,7 @@ class Jobs(Protocol):
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
         still: Callable[[], bool] | None = None,
+        stay: tuple[str, int | str] | None = None,
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
         stamped with `stamp` as its token's mint time. ``credential``, given the Job the cluster
@@ -221,7 +222,11 @@ class Jobs(Protocol):
         stays suspended and never starts: its release reads it as a Job whose pod never
         started. A retry (after a lost reply, say) is this same call: it reads the Job that is
         there, briefs it from that Job's own choice, and publishes it only on the same terms.
-        This is the only way a Job is published: there is no other entry point.
+        This is the only way a Job is published: there is no other entry point. ``stay`` is
+        the stay the caller holds (its item label and dispatch; by default the manifest's item
+        and dispatch labels, which the caller writes from it): a Job is published only when its
+        item and dispatch labels and its stay-version are each there and equal to that stay's,
+        never on what a Job that is there says of itself.
         """
 
     def close_stay(self, item: str, dispatch: int) -> None:
@@ -387,6 +392,22 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _held_stay(labels: Mapping[str, Any], stay: tuple[str, int | str] | None) -> tuple[str, str]:
+    """The stay a launch is made under, as the caller holds it: `stay` (its item label and
+    dispatch), or else the item and dispatch labels of the manifest the caller made for it.
+    Neither, or a manifest labelled for another stay than `stay`: nothing is launched."""
+    if stay is None:
+        item, dispatch = labels.get(ITEM_LABEL), labels.get(DISPATCH_LABEL)
+        if item is None or dispatch is None:
+            raise JobsError("not launched: no stay is held for it (no item or dispatch label)")
+        return str(item), str(dispatch)
+    held = (str(stay[0]), str(stay[1]))
+    for label, value in zip((ITEM_LABEL, DISPATCH_LABEL), held, strict=True):
+        if label in labels and str(labels[label]) != value:
+            raise JobsError(f"not launched: its {label} is not the held stay's")
+    return held
+
+
 def _holds(still: Callable[[], bool] | None) -> bool:
     """Whether the stay a publication is made for is open and held now (`still`): no answer
     (its hold's connection lost, so the stay may have closed since) is not held."""
@@ -547,9 +568,14 @@ class KubeJobs:
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
         still: Callable[[], bool] | None = None,
+        stay: tuple[str, int | str] | None = None,
     ) -> bool:
         name = job["metadata"]["name"]
         labels = dict(job["metadata"].get("labels") or {})
+        # The stay the caller holds (its item label and dispatch), never read off a Job that is
+        # there: the Job is published only when it carries exactly these (`_publish`).
+        held_stay = _held_stay(labels, stay)
+        labels[ITEM_LABEL], labels[DISPATCH_LABEL] = held_stay
         # Under the hold of the exact open stay (the caller holds it across this call: the
         # kernel share-locks the item's row). A stay closed before it makes no Job, no brief.
         if not _holds(still):
@@ -561,12 +587,10 @@ class KubeJobs:
         if current is None:
             text = brief(job) if callable(brief) else brief
             # Bound to its brief: published only while an owned brief holds this text.
-            meta = dict(job["metadata"])
+            meta = {**job["metadata"], "labels": labels}
             annotations = {**(meta.get("annotations") or {}), BRIEF_DIGEST: _digest(text)}
             # Bound to its stay: published only under the hold of that exact stay.
-            stay = labels.get(DISPATCH_LABEL)
-            if stay is not None:
-                annotations[STAY_VERSION] = str(stay)
+            annotations[STAY_VERSION] = held_stay[1]
             meta["annotations"] = annotations
             # Made suspended, before its brief: its controller makes no pod until it is
             # published (`_publish`), so a Job whose stay closed before that never starts, and
@@ -577,7 +601,6 @@ class KubeJobs:
             current = created or self.get(name)
             if current is None:
                 return created is not None  # gone again: nothing is put back
-        stay = ((current.get("metadata") or {}).get("labels") or {}).get(DISPATCH_LABEL)
         if created is None:
             # Found, not made here: its brief is rendered from that Job's own choice (its
             # credential, its layer), and only when it is the one that Job was made for (R2):
@@ -631,9 +654,9 @@ class KubeJobs:
             except JobsError:
                 # Not needed to start: its rounds are read back from the brief (`history`).
                 # The Job is published all the same, and the failure is raised after.
-                self._publish(current, still, stay)
+                self._publish(current, still, held_stay)
                 raise
-        self._publish(current, still, stay)
+        self._publish(current, still, held_stay)
         return created is not None
 
     def _brief(
@@ -667,7 +690,7 @@ class KubeJobs:
         self,
         current: Mapping[str, Any],
         still: Callable[[], bool] | None,
-        stay: int | str | None = None,
+        stay: tuple[str, str],
     ) -> None:
         """Let the Job `current` (as read, with its brief and secrets in place) make its pod:
         take its suspension off, as the version read and only while `still()` says the stay
@@ -697,9 +720,19 @@ class KubeJobs:
             annotations = held.get("annotations") or {}
             if STAY_CLOSED in annotations:
                 return  # its stay closed: it stays suspended, and is released as never started
-            if stay is not None and annotations.get(STAY_VERSION) != str(stay):
-                # Made for another stay (or before Jobs carried theirs): never started here.
-                raise JobsError(f"{name} not published: it was not made for stay {stay}")
+            # Of the stay the caller holds, as `close_stay` selects it (its item label and its
+            # dispatch label) and as it was made for (its stay-version): each present and equal
+            # to the held stay's, or it is never started here. A Job missing one, or of another
+            # dispatch, could be passed over by that stay's close, so its publication would not
+            # be fenced by it.
+            marks = held.get("labels") or {}
+            found = (
+                marks.get(ITEM_LABEL),
+                marks.get(DISPATCH_LABEL),
+                annotations.get(STAY_VERSION),
+            )
+            if tuple(None if v is None else str(v) for v in found) != (*stay, stay[1]):
+                raise JobsError(f"{name} not published: it was not made for the stay held")
             if not _holds(still):
                 return  # its stay closed: it stays suspended, and is released as never started
             patch = {"metadata": {"resourceVersion": held.get("resourceVersion")}}
@@ -810,6 +843,14 @@ class KubeJobs:
         # were held) a pod may have been removed with its results unread: never final.
         template = ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
         held = COLLECT_FINALIZER in (template.get("finalizers") or ())
+        # A Job proven never published (a probe's, whose pods are not held): made suspended for
+        # its stay (its stay-version), still suspended, and marked stay-closed, so nothing can
+        # publish it (`_publish` refuses, and the mark moved the version any earlier read had).
+        # Its controller has made no pod, and never will: read as one whose pods are held.
+        notes = (job.get("metadata") or {}).get("annotations") or {}
+        unpublished = bool((job.get("spec") or {}).get("suspend")) and phase == RUNNING
+        unpublished = unpublished and STAY_CLOSED in notes and STAY_VERSION in notes
+        held = held or unpublished
         # A container still running (or not yet terminated, an init container too) is not
         # final, whatever the pod's phase says: each pod is read with its containers' own
         # states, fresh (`_pod_final`).

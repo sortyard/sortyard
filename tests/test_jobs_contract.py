@@ -239,7 +239,7 @@ def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> No
         with pytest.raises(JobsError, match="422"):
             jobs.launch(misspelt, brief="{}", token=mint, stamp="100")
         assert cluster.names("job") == [] and len(cluster.violations) == 1
-        long_name = {**good, "metadata": {"name": "x" * 64}}
+        long_name = {**good, "metadata": {**good["metadata"], "name": "x" * 64}}
         with pytest.raises(JobsError, match="422"):
             jobs.launch(long_name, brief="{}", token=mint, stamp="100")
         auth = {"Authorization": f"Bearer {cluster.token}", "Content-Type": "application/json"}
@@ -1409,3 +1409,92 @@ def test_case_2_a_running_job_an_earlier_release_made_is_briefed_from_itself_on_
         config = cluster.get("configmap", name)
         assert json.loads(config["data"]["brief.json"]) == {"credential": "a"}
         assert cluster.get("job", name)["spec"]["suspend"] is False
+
+
+@pytest.mark.parametrize(
+    "tampered",
+    ["no dispatch label", "no item label", "no stay-version", "another dispatch's label"],
+)
+def test_a_job_whose_stay_labels_are_not_the_held_stay_s_is_never_published(
+    tampered: str,
+) -> None:
+    """Publication takes the stay from the caller's hold, never from the Job that is there: a
+    Job whose dispatch label, item label or stay-version is missing, or names another dispatch,
+    is refused on a retried launch under the held stay, and never unsuspended (no pod)."""
+    from sortyard.lane.jobs import STAY_VERSION
+
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        held = iter([True, False])  # made, then the hold reads closed: made suspended
+        jobs.launch(job("sy-tag-1"), brief="{}", token=mint, stamp="1", still=lambda: next(held))
+        meta = cluster.objects[("job", "sy-tag-1")]["metadata"]
+        assert cluster.get("job", "sy-tag-1")["spec"]["suspend"] is True
+        if tampered == "no dispatch label":
+            del meta["labels"][DISPATCH_LABEL]
+        elif tampered == "no item label":
+            del meta["labels"][ITEM_LABEL]
+        elif tampered == "no stay-version":
+            del meta["annotations"][STAY_VERSION]
+        else:
+            meta["labels"][DISPATCH_LABEL] = "2"
+            meta["annotations"][STAY_VERSION] = "2"
+        with pytest.raises(JobsError, match="not made for the stay held"):
+            jobs.launch(job("sy-tag-1"), brief="{}", token=mint, stamp="1", still=lambda: True)
+        assert cluster.get("job", "sy-tag-1")["spec"]["suspend"] is True
+        assert not [pod for pod in cluster.names("pod") if pod.startswith("sy-tag-1-")]
+        # And a caller holding another stay than its manifest's makes nothing at all.
+        with pytest.raises(JobsError, match="held stay"):
+            jobs.launch(job("sy-tag-3"), brief="{}", token=mint, stamp="1", stay=("tag", 4))
+        assert "sy-tag-3" not in cluster.names("job")
+
+
+@requires_postgres
+def test_a_probe_whose_stay_closed_while_it_was_provisioned_is_collected_as_never_started() -> None:
+    """A probe Job whose stay closes while its brief is written stays suspended (never
+    published), and the item's end collects it as never started: the probe Job, its brief and
+    its copy of the stored credential all deleted, with an audit record."""
+    from sortyard.kernel.capabilities import Need
+    from sortyard.lane.jobs import STAY_CLOSED
+    from sortyard.lane.worker import WorkerProbe, credential_secret, probe_job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    chosen = {
+        "provider": "openai",
+        "agent": ["codex"],
+        "secrets": [],
+        "kinds": ["other"],
+        "credential": {
+            "secret": "stored-1",
+            "key": "token",
+            "file": "STORED_TOKEN",
+            "ref": "stored-1",
+            "slot": "other/one",
+        },
+    }
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, _stay):
+            held = _Stay()
+            probe = WorkerProbe(
+                client(w.cluster),
+                CONFIG,
+                choose=lambda tenant: chosen,
+                wait=0,
+                sleep=lambda s: None,
+                fetch=lambda ref: {"token": b"stored-77d2"},
+                holding=held.holding,
+            )
+            name = probe_job_name(TENANT, "ITEM-1", 1)
+            w.cluster.before[("POST", "/configmaps")] = _closer(w, held)
+            need = Need.parse("tool:git")
+            assert not probe.many([need], LANE, (TENANT, "ITEM-1", 1))[need].passed
+            made = w.cluster.get("job", name)
+            assert made["metadata"]["annotations"][STAY_CLOSED] == "1"
+            assert made["spec"]["suspend"] is True and _pods(w, name) == []
+            assert w.cluster.names("configmap") == [name]
+            assert credential_secret(name) in w.cluster.names("secret")
+            assert _sweep(launcher) == []
+            assert name not in w.cluster.names("job") and _pods(w, name) == []
+            assert name not in w.cluster.names("configmap")
+            assert credential_secret(name) not in w.cluster.names("secret")
+            assert _deletions(connect, name) == [NEVER]

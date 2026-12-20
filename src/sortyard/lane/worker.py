@@ -3214,6 +3214,7 @@ class Launcher:
                     credential=self._credential_files,
                     history=history,
                     still=hold.still,
+                    stay=(item_label(tenant, item), dispatch),
                 )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
@@ -3742,9 +3743,11 @@ class Launcher:
         (`release`): its pod never started, so it was deleted with no result."""
         labels = (held or {}).get("metadata", {}).get("labels") or {}
         stage, number = labels.get(STAGE_LABEL), str(labels.get(DISPATCH_LABEL, ""))
-        if self._acted is None or stage not in set(MODES.values()) or not number.isdigit():
+        kinds = {*MODES.values(), PROBE}  # a probe never published is audited as any Job
+        if self._acted is None or stage not in kinds or not number.isdigit():
             return
-        attempt = attempt_of(name, job_name(tenant, item, int(number)))
+        first = job_name(tenant, item, int(number))
+        attempt = 0 if stage == PROBE else attempt_of(name, first)
         unstarted = {"report": None, "pushed": None, "unstarted": True}
         self._acted(tenant, item, str(stage), int(number), attempt, name, unstarted)
 
@@ -4362,6 +4365,9 @@ class WorkerProbe:
         tenant, item, dispatch = key
         name = probe_job_name(tenant, item, dispatch)
         labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(int(dispatch))}
+        # Its stage, so that a probe its stay closed on before it was published is collected
+        # as never started with an audit record (`Launcher._deleted_unstarted`), as any Job is.
+        labels[STAGE_LABEL] = PROBE
         job = probe_manifest(
             name,
             lane,
@@ -4399,6 +4405,7 @@ class WorkerProbe:
                     stamp=datetime.now(UTC).isoformat(),
                     credential=lambda held: chosen_value(self._fetch, held, self._config),
                     still=None if hold is None else hold.still,
+                    stay=(item_label(tenant, item), int(dispatch)),
                 )
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")
