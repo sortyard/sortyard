@@ -171,6 +171,9 @@ provenance; where they conflict, the amendment wins.
 
 ## SY-DEC-010 — What the kernel size budget counts (2026-11-24)
 
+*Superseded by SY-DEC-048 (2026-12-20): no line count is kept; the import boundary below
+stays, restated there.*
+
 - **Context:** win criterion 10 of HARNESS-V3 section 5 is "Size of the hand-written kernel:
   under 5,000 lines, against 37,797 in the conductor; a new failure class adds a table row, not
   a module". Nothing said which files count or whether a comment counts, and nothing but the
@@ -1102,6 +1105,8 @@ provenance; where they conflict, the amendment wins.
   keep the rules they started on.
 
 ## SY-DEC-026 — The kernel size is measured for the verdict, not gated per change (2026-12-03)
+
+*Superseded by SY-DEC-048 (2026-12-20): the measure is removed too.*
 
 - **Context:** SY-DEC-010 put the HARNESS-V3 win criterion 10 figure (the hand-written kernel
   under 5,000 lines) into `tests/test_kernel_size.py` as a test every pull request had to pass,
@@ -7382,3 +7387,35 @@ a build entry settles is listed as its open points; this record does not settle 
   is unchanged and holds again as written.
 - **To reverse:** a further relicensing needs a new owner decision and its own record; versions
   published under Apache-2.0 stay available under it.
+
+## SY-DEC-048 — The kernel line budget is removed; the kernel's import boundary stays (2026-12-20)
+
+- **Context:** SY-DEC-010 set the hand-written kernel's size (win criterion 10 of HARNESS-V3)
+  as a line budget, and SY-DEC-026 turned it from a gate into a measure. The measure still
+  lived in `tests/test_kernel_size.py`, and the review brief still told reviewers about line
+  counts and size budgets. Over the last seven days of Pegasus data it cost no hours directly,
+  but it drove trimming work and was cited in design reviews, and it caught nothing. The owner
+  on line caps (I71): "That rule sucks"; under I148 (2026-12-19, "question every rule") a rule
+  stays only if its payoff beats the delivery risk it creates.
+- **Choice:** decided by the lead under I148 (sy-kernel-size-budget-remove).
+  - No line count of the kernel is kept, printed or asserted. `tests/test_kernel_size.py` no
+    longer measures raw or code lines and holds no budget value; no brief, review prompt or
+    contributor doc mentions a kernel line budget, and a test holds that for the review briefs
+    and `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `DESIGN.md` and `README.md`.
+  - The import boundary stays, as SY-DEC-010 defined it: the kernel is the packages marked
+    kernel in the table below; a kernel package may import only the standard library, the
+    project's declared runtime dependencies, the kernel packages and the packages `MAY_IMPORT`
+    names (one: `sortyard.providers`, the provider kinds' one map, data that imports nothing);
+    `src/` holds only `sortyard`; a kernel package holds only `.py` and `.toml` files. The limit
+    of that check is unchanged: it does not see what imports the kernel, so `services` and
+    `api` hold wiring and entry points only, held by review.
+
+  | Package | Role |
+  |---|---|
+  | `src/sortyard/engine` | kernel |
+  | `src/sortyard/kernel` | kernel |
+  | `src/sortyard/lane` | kernel |
+
+- **Supersedes:** SY-DEC-010's budget and measure (what was counted, the figures) and
+  SY-DEC-026. Other size limits (results, logs, briefs) are not touched.
+- **To reverse:** a new record, owner-approved, that states the payoff of a line cap.

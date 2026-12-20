@@ -37,7 +37,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 |---|---|
 | Whole system | SY-DEC-001 (stack), SY-DEC-005 (kernel scope), SY-DEC-036 (deterministic substrate, one API, concierge and tuning outside) |
 | [1 Job runner](components/01-job-runner.md) | SY-DEC-012, SY-DEC-028 (4).1, SY-DEC-031, SY-DEC-037, SY-DEC-040, SY-DEC-044 |
-| [2 Orchestration](components/02-orchestration.md) | SY-DEC-007, SY-DEC-009, SY-DEC-010, SY-DEC-016, SY-DEC-019, SY-DEC-026, SY-DEC-040 |
+| [2 Orchestration](components/02-orchestration.md) | SY-DEC-007, SY-DEC-009, SY-DEC-010, SY-DEC-016, SY-DEC-019, SY-DEC-026, SY-DEC-040, SY-DEC-048 |
 | [3 Runtime harness](components/03-runtime-harness.md) | SY-DEC-012, SY-DEC-034, SY-DEC-037, SY-DEC-043 |
 | [4 Synthetics](components/04-synthetics.md) | SY-DEC-014, SY-DEC-018, SY-DEC-020, SY-DEC-032; `red-run-policy.md` |
 | [5 Workflow system](components/05-workflow-system.md) | SY-DEC-009, SY-DEC-015, SY-DEC-016, SY-DEC-019, SY-DEC-024, SY-DEC-034, SY-DEC-040, SY-DEC-041, SY-DEC-043; `design-workflow.md`, `workflow-noncode.md` |
@@ -68,7 +68,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [SY-DEC-007](../../DECISIONS.md#sy-dec-007--durable-workflow-engine-2026-11-23) | 2026-11-23 | Durable workflow engine | 2 | In force |
 | [SY-DEC-008](../../DECISIONS.md#sy-dec-008--signing-the-github-app-token-cryptography-2026-11-23) | 2026-11-23 | Signing the GitHub App token: `cryptography` | 17 | In force |
 | [SY-DEC-009](../../DECISIONS.md#sy-dec-009--a-merge-that-never-happens-is-decided-not-re-armed-for-ever-2026-11-24) | 2026-11-24 | A merge that never happens is decided, not re-armed for ever | 5 | In force |
-| [SY-DEC-010](../../DECISIONS.md#sy-dec-010--what-the-kernel-size-budget-counts-2026-11-24) | 2026-11-24 | What the kernel size budget counts | 2, 17 | In force |
+| [SY-DEC-010](../../DECISIONS.md#sy-dec-010--what-the-kernel-size-budget-counts-2026-11-24) | 2026-11-24 | What the kernel size budget counts | 2, 17 | Superseded by SY-DEC-048 |
 | [SY-DEC-011](../../DECISIONS.md#sy-dec-011--what-the-walwarden-lane-move-accepts-and-what-guards-a-walwarden-merge-2026-11-24) | 2026-11-24 | What the Walwarden lane move accepts, and what guards a walwarden merge | lanes | In force |
 | [SY-DEC-012](../../DECISIONS.md#sy-dec-012--the-agent-ended-sentinel-and-the-review-answer-are-sealed-with-a-per-job-key-2026-11-24) | 2026-11-24 | The agent-ended sentinel and the review answer are sealed with a per-Job key | 1, 3 | In force |
 | [SY-DEC-013](../../DECISIONS.md#sy-dec-013--who-owns-the-walwarden-boards-alert-and-decision-items-after-the-lane-move-2026-11-24) | 2026-11-24 | Who owns the Walwarden board's alert and decision items after the lane move | lanes | In force |
@@ -83,7 +83,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [SY-DEC-022](../../DECISIONS.md#sy-dec-022--a-repositorys-github-calls-are-made-as-the-app-that-names-it-2026-12-01) | 2026-12-01 | A repository's GitHub calls are made as the App that names it | 17 | In force |
 | [SY-DEC-023](../../DECISIONS.md#sy-dec-023--the-console-renders-a2ui-views-with-shadcnui-components-2026-12-01) | 2026-12-01 | The console renders A2UI views with shadcn/ui components | 11 | In force |
 | [SY-DEC-024](../../DECISIONS.md#sy-dec-024--one-full-review-per-item-every-later-review-verifies-2026-12-03) | 2026-12-03 | One full review per item; every later review verifies | 5 | In force |
-| [SY-DEC-026](../../DECISIONS.md#sy-dec-026--the-kernel-size-is-measured-for-the-verdict-not-gated-per-change-2026-12-03) | 2026-12-03 | The kernel size is measured for the verdict, not gated per change | 2 | In force |
+| [SY-DEC-026](../../DECISIONS.md#sy-dec-026--the-kernel-size-is-measured-for-the-verdict-not-gated-per-change-2026-12-03) | 2026-12-03 | The kernel size is measured for the verdict, not gated per change | 2 | Superseded by SY-DEC-048 |
 | [SY-DEC-027](../../DECISIONS.md#sy-dec-027--the-shadow-conductor-and-the-release-side-are-removed-2026-12-03) | 2026-12-03 | The shadow conductor and the release side are removed | — | Removal done |
 | [SY-DEC-028](../../DECISIONS.md#sy-dec-028--sortyard-is-multi-player-extensible-authentication-principals-and-acting-identities-shared-and-personal-credentials-two-party-audit-2026-12-03) | 2026-12-03 | Sortyard is multi-player: extensible authentication, principals and acting identities, shared and personal credentials, two-party audit | 13, 10, 9 | Partly built (entries 7 and 8 not built) |
 | [SY-DEC-029](../../DECISIONS.md#sy-dec-029--usage-is-recorded-per-stay-in-the-outcome-priced-from-a-data-file-a-spent-budget-pauses-dispatch-2026-12-03) | 2026-12-03 | Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch | 15, 16 | Decided, not built |
@@ -102,6 +102,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [SY-DEC-042](../../DECISIONS.md#sy-dec-042--notifications-a-channel-port-outside-the-kernel-one-tap-answers-that-move-work-forward-or-hold-it-the-console-for-anything-destructive-2026-12-06) | 2026-12-06 | Notifications: a channel port outside the kernel, one-tap answers that move work forward or hold it, the console for anything destructive | 17, 8 | Decided, not built |
 | [SY-DEC-043](../../DECISIONS.md#sy-dec-043--the-one-pass-workflow-local-proof-one-review-one-fix-round-that-answers-every-finding-2026-12-07) | 2026-12-07 | The one-pass workflow: local proof, one review, one fix round that answers every finding | 5 | In force |
 | [SY-DEC-044](../../DECISIONS.md#sy-dec-044--the-estate-worker-image-ghcriononcelogicwalwarden-worker-is-built-for-every-worker-touching-pin-by-a-workflow-the-follower-dispatches-2026-12-10-the-original-sy-dec-032-number-collided-with-the-product-errors-record-on-main) | 2026-12-10 | The estate worker image (ghcr.io/noncelogic/walwarden-worker) is built for every worker-touching pin, by a workflow the follower dispatches | 14, ops | Built; held on package visibility |
+| [SY-DEC-048](../../DECISIONS.md#sy-dec-048--the-kernel-line-budget-is-removed-the-kernels-import-boundary-stays-2026-12-20) | 2026-12-20 | The kernel line budget is removed; the kernel's import boundary stays | 2, 17 | In force |
 
 SY-DEC-002, -003 and -025 do not appear in the log. SY-DEC-044 was first numbered SY-DEC-032,
 which collided with the product-errors record.
