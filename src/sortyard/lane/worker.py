@@ -3983,7 +3983,7 @@ class Launcher:
             return
         with self._held(tenant, item, dispatch) as hold:
             if hold and publish is not None:
-                publish(name, hold.still)
+                publish(name, hold.still, dispatch)
 
     @contextmanager
     def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[Any]:

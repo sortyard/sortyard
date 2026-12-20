@@ -1195,3 +1195,131 @@ def test_case_1_release_never_claims_a_job_published_after_it_was_read_as_never_
             jobs.delete_collected("sy-race-1", collected)
         assert cluster.names("job") == ["sy-race-1"]
         assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is False
+
+
+# The stay's close is Kubernetes-first: before it commits in PostgreSQL, its record step marks
+# every Job of the stay (`STAY_CLOSED`), which moves each Job's resourceVersion. A publication
+# made as a version read before the mark fails 409 at the API server, whenever it lands; one
+# read after it refuses; and a Job is published only for the exact stay it was made for.
+
+
+def _closing(cluster: FakeCluster) -> Any:
+    """The record step's Kubernetes write for a stay's close (`runtime.build`'s `closing`), the
+    test item R's stay standing in for ITEM-1's dispatch 1, whose Job the launch makes."""
+    from sortyard.lane.worker import item_label
+    from tests.test_lane_worker import TENANT
+
+    def closing(tenant: str, item: str, dispatch: int) -> None:
+        client(cluster).close_stay(item_label(TENANT, "ITEM-1"), 1)
+
+    return closing
+
+
+def _close(connect: Any, cluster: FakeCluster, holds: list[Any] | None = None) -> None:
+    """The workflow's record step closes item R's stay (its hold's connection lost first, when
+    `holds` is given), through the kernel's ledger with its Kubernetes-first close."""
+    from sortyard.kernel.ledger import Ledger
+    from tests.kernel_db import transition
+
+    if holds:
+        with connect() as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", (holds[-1]._conn.info.backend_pid,))
+    Ledger(connect, _closing(cluster)).record(transition(connect, "R", "reviewing"))
+
+
+@requires_postgres
+def test_case_1_a_close_between_the_publications_read_and_its_patch_gives_409_and_no_pod() -> None:
+    """CASE 1: the launch reads the Job and asks its hold (the stay open), then the hold is lost
+    and the workflow closes the stay before the publication's PATCH reaches the API server. The
+    close marked the Job first, so the PATCH, made as the version read, is answered 409; the Job
+    is read again, marked, and never published: no pod, released as never started."""
+    from sortyard.lane.jobs import STAY_CLOSED
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            items, building, holds = _kernel_stay(connect, launcher)
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.before[("PATCH", f"/jobs/{name}")] = functools.partial(
+                _close, connect, w.cluster, holds
+            )
+            import contextlib
+
+            import psycopg
+
+            with contextlib.suppress(psycopg.OperationalError):  # the hold's connection, gone
+                launcher.launch(stay(1))
+            assert not items.stay_open("ws-a", "R", building)
+            publications = [
+                e.status
+                for e in w.cluster.exchanges
+                if e.method == "PATCH" and e.path.endswith(f"/jobs/{name}") and "spec" in e.request
+            ]
+            assert publications == [409]
+            made = w.cluster.get("job", name)
+            assert made["metadata"]["annotations"][STAY_CLOSED] == "1"
+            assert made["spec"]["suspend"] is True and _pods(w, name) == []
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == [] and _deletions(connect, name) == [NEVER]
+
+
+@requires_postgres
+def test_case_2_a_close_whose_kubernetes_write_fails_leaves_the_stay_open() -> None:
+    """CASE 2: the close's mark of the stay's Job is refused: the close is not recorded (the
+    stay stays open, its record step retried), and the Job is unmarked. Retried once the write
+    goes through, the stay closes with its Job marked, and a publication retried after it (a
+    lost reply's) starts nothing."""
+    from sortyard.lane.jobs import STAY_CLOSED, JobsError
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            items, building, _holds = _kernel_stay(connect, launcher)
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.refuse_named[("PATCH", "job", name)] = 503
+            with pytest.raises(JobsError):
+                launcher.launch(stay(1))  # its publication's reply lost
+            with pytest.raises(JobsError):
+                _close(connect, w.cluster)
+            assert items.stay_open("ws-a", "R", building)
+            made = w.cluster.get("job", name)
+            assert STAY_CLOSED not in (made["metadata"].get("annotations") or {})
+            del w.cluster.refuse_named[("PATCH", "job", name)]
+            _close(connect, w.cluster)  # retried under the record step's backoff
+            assert not items.stay_open("ws-a", "R", building)
+            assert w.cluster.get("job", name)["metadata"]["annotations"][STAY_CLOSED] == "1"
+            client(w.cluster).publish(name, lambda: True)  # even a hold that says open
+            assert w.cluster.get("job", name)["spec"]["suspend"] is True and _pods(w, name) == []
+
+
+@requires_postgres
+def test_case_2_a_publication_of_a_job_made_for_another_stay_is_refused() -> None:
+    """CASE 2: a retried launch of dispatch 1 finds its Job suspended, but marked as made for
+    another stay: it is refused and never starts; published for its own stay, it starts."""
+    from sortyard.lane.jobs import STAY_VERSION, JobsError
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.refuse_named[("PATCH", "job", name)] = 503
+            with pytest.raises(JobsError):
+                launcher.launch(stay(1))
+            del w.cluster.refuse_named[("PATCH", "job", name)]
+            made = w.cluster.objects[("job", name)]
+            assert made["metadata"]["annotations"][STAY_VERSION] == "1"
+            made["metadata"]["annotations"][STAY_VERSION] = "2"
+            with pytest.raises(JobsError, match="stay 1"):
+                launcher.launch(stay(1))
+            with pytest.raises(JobsError, match="stay 1"):
+                client(w.cluster).publish(name, lambda: True, 1)
+            assert w.cluster.get("job", name)["spec"]["suspend"] is True and _pods(w, name) == []
+            made["metadata"]["annotations"][STAY_VERSION] = "1"
+            assert launcher.launch(stay(1)) is None
+            assert w.cluster.get("job", name)["spec"]["suspend"] is False
+            assert len(_pods(w, name)) == 1

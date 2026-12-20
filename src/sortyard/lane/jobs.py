@@ -96,6 +96,14 @@ FENCED = "sortyard.dev/publication-fenced"
 # while its brief ConfigMap holds exactly that text (`KubeJobs._publish`), so a retry's Job is
 # never started on an earlier attempt's brief, made for another choice (R2).
 BRIEF_DIGEST = "sortyard.dev/brief-digest"
+# On a worker Job: the version of the stay it was made for (its dispatch), set as it is made;
+# it is published only under the hold of that exact stay (`KubeJobs._publish`).
+STAY_VERSION = "sortyard.io/stay-version"
+# On a worker Job: written by its stay's closing before the close commits in PostgreSQL
+# (`KubeJobs.close_stay`, `Ledger.record`), so it moves the Job's resourceVersion: a
+# publication made as a version read before it fails 409 at the API server, whenever it lands,
+# and one read after it sees the annotation and refuses. Nothing starts after its stay closed.
+STAY_CLOSED = "sortyard.io/stay-closed"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -215,11 +223,19 @@ class Jobs(Protocol):
         (after a lost reply, say) publishes a Job still suspended only on the same answer.
         """
 
-    def publish(self, name: str, still: Callable[[], bool] | None) -> None:
+    def publish(
+        self, name: str, still: Callable[[], bool] | None, stay: int | str | None = None
+    ) -> None:
         """Publish the Job `name` when it is still suspended as its launch made it (one whose
         publication failed, or was never tried: a launch's reply lost), on the same terms as
         `launch` does: only while `still()` says its stay is open and held, never one being
-        released. A Job gone, ended or already published is left as it is."""
+        released, never one its stay's closing marked (`STAY_CLOSED`), and only one made for
+        the stay `stay` (its dispatch; None: the one its labels name). A Job gone, ended or
+        already published is left as it is."""
+
+    def close_stay(self, item: str, dispatch: int) -> None:
+        """Before the item's stay of `dispatch` closes: mark each of its Jobs (`item`: the
+        item's label) so none is published after (`STAY_CLOSED`). Raises when it cannot."""
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         """The Job's manifest as the cluster holds it, or nothing when no Job has the name."""
@@ -550,6 +566,10 @@ class KubeJobs:
         # Bound to its brief: published only while the brief holds this text (`_publish`).
         meta = dict(job["metadata"])
         meta["annotations"] = {**(meta.get("annotations") or {}), BRIEF_DIGEST: _digest(text)}
+        # Bound to its stay: published only under the hold of that exact stay (`_publish`).
+        stay = labels.get(DISPATCH_LABEL)
+        if stay is not None:
+            meta["annotations"][STAY_VERSION] = str(stay)
         job = {**job, "metadata": meta}
         # Made suspended: its controller makes no pod until it is published (`_publish`), so a
         # Job whose stay closed before that never starts, and its release reads it as one
@@ -600,9 +620,9 @@ class KubeJobs:
             except JobsError:
                 # Not needed to start: its rounds are read back from the brief (`history`).
                 # The Job is published all the same, and the failure is raised after.
-                self._publish(current, still)
+                self._publish(current, still, stay)
                 raise
-        self._publish(current, still)
+        self._publish(current, still, stay)
         return created is not None
 
     def _brief(
@@ -634,12 +654,37 @@ class KubeJobs:
                 return
         raise JobsError(f"PATCH {path} failed: its version kept moving")
 
-    def publish(self, name: str, still: Callable[[], bool] | None) -> None:
+    def publish(
+        self, name: str, still: Callable[[], bool] | None, stay: int | str | None = None
+    ) -> None:
         current = self.get(name)
         if current is not None:
-            self._publish(current, still)
+            if stay is None:  # the stay it was made for, as its labels name it
+                stay = ((current.get("metadata") or {}).get("labels") or {}).get(DISPATCH_LABEL)
+            self._publish(current, still, stay)
 
-    def _publish(self, current: Mapping[str, Any], still: Callable[[], bool] | None) -> None:
+    def close_stay(self, item: str, dispatch: int) -> None:
+        """Mark every Job of the item's stay of `dispatch` (labelled with `item`, its item
+        label, and the dispatch) as of a closed stay (`STAY_CLOSED`), before that stay's close
+        commits: the write moves each Job's resourceVersion, so a publication made as a version
+        read before it fails 409, and one read after it refuses. Raises when a write fails:
+        then the stay does not close (its close is retried)."""
+        for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
+            meta = job.get("metadata") or {}
+            if str((meta.get("labels") or {}).get(DISPATCH_LABEL, "")) != str(dispatch):
+                continue
+            if (meta.get("annotations") or {}).get(STAY_CLOSED) == str(dispatch):
+                continue  # marked already (a retried close): its version moved then
+            path = f"{self._batch}/jobs/{meta.get('name')}"
+            mark = {"metadata": {"annotations": {STAY_CLOSED: str(dispatch)}}}
+            self._call("PATCH", path, mark, absent=404, content=MERGE_PATCH)
+
+    def _publish(
+        self,
+        current: Mapping[str, Any],
+        still: Callable[[], bool] | None,
+        stay: int | str | None = None,
+    ) -> None:
         """Let the Job `current` (as read, with its brief and secrets in place) make its pod:
         take its suspension off, as the version read and only while `still()` says the stay
         it was launched for is open and held (the caller holds it across this call), so no
@@ -659,6 +704,12 @@ class KubeJobs:
                 return  # being released (suspended by `_release`): never started again
             if not (job.get("spec") or {}).get("suspend"):
                 return  # published already (a retry after a lost reply), or never suspended
+            annotations = held.get("annotations") or {}
+            if STAY_CLOSED in annotations:
+                return  # its stay closed: it stays suspended, and is released as never started
+            if stay is not None and annotations.get(STAY_VERSION) != str(stay):
+                # Made for another stay (or before Jobs carried theirs): never started here.
+                raise JobsError(f"{name} not published: it was not made for stay {stay}")
             if not _holds(still):
                 return  # its stay closed: it stays suspended, and is released as never started
             # Its brief, as made for it (`BRIEF_DIGEST`), or it is not published: a retry that

@@ -26,7 +26,7 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel import asks
 from sortyard.kernel.item import Payload
 from sortyard.kernel.states import merged_states
-from sortyard.kernel.store import Conn, merged_of, pins_ready
+from sortyard.kernel.store import OPEN_KINDS, Conn, merged_of, pins_ready
 
 LIFECYCLE_RECORD_TYPE = "harness.lifecycle.v1"
 #: The kinds of harness.lifecycle.v1 (k3s-harness control-plane/conductor/lifecycle_events.py).
@@ -205,8 +205,17 @@ def audit_for(transition: Mapping[str, Any], run: Mapping[str, Any]) -> dict[str
 class Ledger:
     """Writes to the projection. `connect` opens a connection; each call is one transaction."""
 
-    def __init__(self, connect: Callable[[], Conn]) -> None:
+    def __init__(
+        self,
+        connect: Callable[[], Conn],
+        closing: Callable[[str, str, int], None] | None = None,
+    ) -> None:
+        """``closing(tenant, item, dispatch)``: what a stay's close writes outside PostgreSQL
+        before it commits (`KubeJobs.close_stay`: each of its Jobs marked, so none is published
+        after). When it raises, the transition is not recorded: the stay stays open and the
+        workflow's record step is retried under its backoff."""
         self._connect = connect
+        self._closing = closing
 
     def create_item(
         self,
@@ -270,10 +279,18 @@ class Ledger:
                 (transition.get("tenant"), transition.get("item")),
             ).fetchone()
             fresh = row is not None and int(transition["sequence"]) > int(row[0] or 0)
+            tenant, item = transition.get("tenant"), transition.get("item")
+            held = _open_dispatch(conn, tenant, item) if fresh and self._closing else None
             conn.execute(
                 "SELECT sortyard.record_item_transition(%s, %s)",
                 (Jsonb(dict(transition)), Jsonb(event_for(transition, run))),
             )
+            if held is not None and _open_dispatch(conn, tenant, item) != held:
+                # This transition closes the stay of `held` (the item's row locked FOR UPDATE:
+                # no launch holds it now). Kubernetes first: every Job of that stay is marked
+                # before the close commits, or it does not commit (the stay stays open).
+                assert self._closing is not None
+                self._closing(str(tenant), str(item), held)
             if then is not None and fresh:
                 then(conn)
             if run:  # its AuditLog entry, in the same transaction, once
@@ -298,6 +315,17 @@ class Ledger:
             ask = {"asked": list(asks.ROUTE[:1]), "held": len(behind), "held_ids": behind}
             event["facts"] = {**ask, **dict(facts)}
             conn.execute(_APPEND_ONCE, [Jsonb(event)])
+
+
+def _open_dispatch(conn: Conn, tenant: Any, item: Any) -> int | None:
+    """The dispatch of the item's open stay (as `store.Hold` reads it), or None: none open."""
+    row = conn.execute(
+        "SELECT r.dispatch FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+        "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+        " WHERE i.workspace_id = %s AND i.id = %s AND i.state_kind = ANY(%s)",
+        (tenant, item, list(OPEN_KINDS)),
+    ).fetchone()
+    return None if row is None or row[0] is None else int(row[0])
 
 
 # The columns of an item that the queue gives as they are stored.

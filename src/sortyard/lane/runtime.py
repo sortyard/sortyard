@@ -780,7 +780,15 @@ def build(
         return moved
 
     owners = {name: moving(owner) for name, owner in owners.items()}
-    ledger = Ledger(connect)
+
+    def closing(tenant: str, item: str, dispatch: int) -> None:
+        """Before a stay's close commits: each of its Jobs is marked as of a closed stay, so
+        none is published after it (`KubeJobs.close_stay`); a failure keeps the stay open."""
+        close = getattr(jobs, "close_stay", None)
+        if close is not None:
+            close(worker.item_label(tenant, item), dispatch)
+
+    ledger = Ledger(connect, closing)
 
     def bound(tenant: str, item: str, transition: Payload) -> Payload:
         """The transition with its stage run's binding and resolution (SY-DEC-028 (3))."""
