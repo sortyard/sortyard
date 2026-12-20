@@ -854,6 +854,35 @@ def _block_sigterm() -> None:
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 
 
+# An agent command that only prepares a sealed-brief Job's reviewer (sy-review-seal-at-stdin).
+PREPARE_ONLY = (
+    "import json, sys; sys.stdin.read(); print(json.dumps({'reviewer': {'added': '', 'env': {}}}))"
+)
+REVIEWER_SHIM = r"""#!{python}
+import json, os, sys
+argv, env = json.loads({said!r})
+os.execve(argv[0], argv, {{**env, **os.environ}})
+"""
+
+
+def reviewer_standin(root: pathlib.Path, brief: dict[str, Any], env: dict[str, str]) -> None:
+    """In a review, design or design-review Job the worker starts the reviewer itself
+    (`SORTYARD_REVIEWER`), and the agent command only prepares. A test whose agent command is a
+    reviewer stand-in, with no reviewer of its own set, has that command started as the
+    reviewer, on the sealed brief, with the agent's environment; the agent command prepares."""
+    if brief.get("mode") not in ("review", "design", "design-review"):
+        return
+    if "SORTYARD_REVIEWER" in env:
+        return
+    shim = root / "reviewer-shim"
+    said = json.dumps([[str(part) for part in brief["agent"]], env])
+    shim.write_text(REVIEWER_SHIM.format(python=sys.executable, said=said))
+    shim.chmod(0o755)
+    env["SORTYARD_REVIEWER"] = str(shim)
+    made = {**brief, "agent": [sys.executable, "-c", PREPARE_ONLY]}
+    (root / "brief.json").write_text(json.dumps(made))
+
+
 def worker_env(
     root: pathlib.Path, brief: dict[str, Any], token: str = TOKEN, *, token_in: str = "file"
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -872,6 +901,8 @@ def worker_env(
         "SORTYARD_RESULT": str(root / "result.json"),
         # The memory-backed volume `clone` hands the sealing key to `agent` through (R10).
         "SORTYARD_SEAL_DIR": str(root / "seal"),
+        # The reviewer program a sealed-brief Job's worker starts (a test's stand-in for Codex).
+        **{k: v for k, v in os.environ.items() if k == "SORTYARD_REVIEWER"},
     }
     trusted = {
         **shared,
@@ -885,6 +916,7 @@ def worker_env(
         trusted["SORTYARD_GITHUB_TOKEN_FILE"] = str(root / "token")
     else:
         trusted["SORTYARD_GITHUB_TOKEN"] = untrusted["SORTYARD_GITHUB_TOKEN"] = token
+    reviewer_standin(root, brief, untrusted)
     return trusted, untrusted
 
 

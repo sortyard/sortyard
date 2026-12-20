@@ -1264,6 +1264,7 @@ def _start(
     started: Callable[[], None] | None = None,
     sealed: Mapping[str, Any] | None = None,
     wrote: list[dict[str, Any]] | None = None,
+    added: bytes = b"",
 ) -> Any:
     """Start the agent command with `text` on its standard input, fed from a thread.
     `about_to_exec` is called the instant before the program is executed, while nothing can yet
@@ -1281,7 +1282,14 @@ def _start(
     end. Push fails such a Job as tampered (`_brief_held`)."""
     if about_to_exec is not None:
         about_to_exec()  # seal the use-record BEFORE exec: durable before the credential is live
-    child = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=stdout, cwd=cwd, env=env)
+    child = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.PIPE,
+        stdout=stdout,
+        cwd=cwd,
+        env=env,
+        start_new_session=sealed is not None,  # the reviewer, in a process group of its own
+    )
     if started is not None:
         started()  # its program was executed: a command that could not be is OSError
 
@@ -1299,6 +1307,16 @@ def _start(
                     view = view[count:]
                 if sealed is not None:
                     _brief_written(child, sealed, digest.hexdigest(), written, wrote)
+                if added:
+                    # The part the preparer added: written after the brief, digested apart.
+                    rest, part, size = memoryview(added), hashlib.sha256(), 0
+                    while rest:
+                        count = os.write(stdin.fileno(), rest)
+                        part.update(rest[:count])
+                        size += count
+                        rest = rest[count:]
+                    if wrote is not None:
+                        wrote.append({"sha256": part.hexdigest(), "bytes": size})
         except OSError:
             # The command did not read its input to the end: what it was given is what was
             # written, short of the brief, so a sealed brief's check fails.
@@ -1436,6 +1454,8 @@ def _run(
     started: Callable[[], None] | None = None,
     sealed: Mapping[str, Any] | None = None,
     wrote: list[dict[str, Any]] | None = None,
+    added: bytes = b"",
+    output_limit: int | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -1447,8 +1467,11 @@ def _run(
     confirms it ran (`_start`). `sealed` and `wrote`: the brief seal the bytes the worker writes
     to its stdin are checked against, and where the seal of those bytes is put (`_start`)."""
     until = None if limit is None else time.monotonic() + limit
-    with AttestedOutput(echo=sys.stdout.buffer) as output:
-        child = _start(argv, text, cwd, output.child_fd, env, about_to_exec, started, sealed, wrote)
+    bounded = {} if output_limit is None else {"limit": output_limit}
+    with AttestedOutput(echo=sys.stdout.buffer, **bounded) as output:
+        child = _start(
+            argv, text, cwd, output.child_fd, env, about_to_exec, started, sealed, wrote, added
+        )
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
@@ -1465,6 +1488,165 @@ def _run(
             if feeder is not None:
                 feeder.join(timeout=grace)
     return str(child.returncode), answer.decode(errors="replace")
+
+
+# The reviewer the worker starts itself (sy-review-seal-at-stdin, lead decision 2026-12-20): in a
+# review, design or design-review Job the agent command only prepares (`PREPARE_ENV` is set; it
+# may write the reviewer's home and login and say what it adds to the reviewer's input), and the
+# worker runs the verdict program, Codex with this fixed argv (estate-agent's, worker/agent.py
+# imports it), on a pipe it owns: the sealed brief first, digested as written, then the
+# preparer's part, digested apart. Only that process's attested output is the answer.
+PREPARE_ENV = "SORTYARD_PREPARE"
+REVIEWER_ENV = "SORTYARD_REVIEWER"  # the worker's own (the Job's), never the preparer's
+REVIEWER_ARGS = (
+    "exec",
+    "--json",
+    "-m",
+    "gpt-6.2-sol",
+    "-c",
+    "model_reasoning_effort=high",
+    "-s",
+    "read-only",
+    "--skip-git-repo-check",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--color",
+    "never",
+    "-c",
+    "project_doc_max_bytes=0",
+    "-",
+)
+# What of the preparer's environment the reviewer is given (an allow-list): where it keeps its
+# home, caches and login; never a credential, a loader or a path to programs.
+REVIEWER_ENV_KEYS = re.compile(
+    r"(HOME|CODEX_HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|npm_config_cache|TMPDIR|GIT_ATTR_SOURCE"
+    r"|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)"
+)
+# The most of the reviewer's output kept: its end, where its verdict is.
+REVIEWER_OUTPUT_LIMIT = 1 << 20
+# Of the worker's own environment, what the reviewer keeps (an allow-list too).
+REVIEWER_BASE_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", DEADLINE_ENV, LIMIT_ENV, "TRACEPARENT")
+
+
+def reviewer_argv(brief: Mapping[str, Any]) -> list[str]:
+    """The verdict program: Codex, with `REVIEWER_ARGS`. The binary is the Job's
+    (`REVIEWER_ENV`, a test's stand-in), never anything the agent command says."""
+    del brief  # the argv is fixed: nothing the Job's command or brief text names changes it
+    return [os.environ.get(REVIEWER_ENV) or "codex", *REVIEWER_ARGS]
+
+
+def _reviewer_env(env: Mapping[str, str], asked: Mapping[str, Any]) -> dict[str, str]:
+    """The reviewer's environment: the allow-listed part of the agent's (no credential), and of
+    what the preparer asked only the allow-listed keys holding text."""
+    made = {k: v for k, v in env.items() if k in REVIEWER_BASE_KEYS}
+    for key, value in asked.items():
+        if isinstance(key, str) and isinstance(value, str) and REVIEWER_ENV_KEYS.fullmatch(key):
+            made[key] = value
+    return made
+
+
+def _reviewer_answer(status: str, said: str) -> tuple[str, str]:
+    """The answer in what the reviewer said: with `codex exec --json` events, its last agent
+    message when its turn completed (a failed turn is a failed result); with none, the
+    plain text it printed."""
+    events = []
+    for line in said.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue  # a line the bounded tail cut, or not an event
+        if isinstance(event, Mapping) and isinstance(event.get("type"), str):
+            events.append(event)
+    if not events:
+        return status, said
+    failed = [
+        str(event["error"].get("message", ""))[:REFUSED_REASON]
+        for event in events
+        if event.get("type") == "turn.failed" and isinstance(event.get("error"), Mapping)
+    ]
+    messages = [
+        event["item"]["text"]
+        for event in events
+        if event.get("type") == "item.completed"
+        and isinstance(event.get("item"), Mapping)
+        and event["item"].get("type") == "agent_message"
+        and isinstance(event["item"].get("text"), str)
+    ]
+    if failed or status != "0":
+        return (status if status != "0" else "1"), f"the reviewer failed: {failed[-1:]}"
+    if not messages or not any(event.get("type") == "turn.completed" for event in events):
+        return "1", "the reviewer gave no answer"
+    return status, messages[-1]
+
+
+def _reviewed(
+    argv: Sequence[str],
+    reviewer: Sequence[str],
+    text: str,
+    cwd: pathlib.Path,
+    env: dict[str, str],
+    limit: float | None,
+    grace: float,
+    about_to_exec: Callable[[], None] | None,
+    started: Callable[[], None] | None,
+    sealed: Mapping[str, Any],
+    wrote: list[dict[str, Any]],
+    output_limit: int = REVIEWER_OUTPUT_LIMIT,
+) -> tuple[str, str, bool]:
+    """A sealed-brief Job's run: the agent command prepares (`PREPARE_ENV`), then the worker
+    starts `reviewer` with the sealed brief and the preparer's part on its stdin (`_start`).
+    The exit status, the answer (only the reviewer's) and whether the reviewer ran. A preparer
+    that fails, or names no reviewer part, gives a failed result with no verdict."""
+    until = None if limit is None else time.monotonic() + limit
+    status, said = _run(
+        argv, text, cwd, {**env, PREPARE_ENV: "1"}, limit, grace, about_to_exec, started
+    )
+    if status != "0":
+        # The preparer's own end: a failure, capacity, the limit, or tampered (it found what it
+        # was given was not the sealed brief); never a reviewer's refusal.
+        kept = status if status != REFUSED_STATUS else "1"
+        return kept, said, False
+    asked = _said(said, "reviewer")
+    if not isinstance(asked, Mapping):
+        return "1", "the agent command prepared no reviewer (no reviewer line)", False
+    added, asked_env = asked.get("added", ""), asked.get("env", {})
+    if not isinstance(added, str) or not isinstance(asked_env, Mapping):
+        return "1", "the agent command's reviewer line is not text and an environment", False
+    renv = _reviewer_env(env, asked_env)
+    try:
+        status, said = _run(
+            reviewer,
+            text,
+            cwd,
+            renv,
+            _left(until),
+            grace,
+            None,
+            None,
+            sealed,
+            wrote,
+            added.encode(),
+            output_limit,
+        )
+    finally:
+        _remove_reviewer_home(renv)
+    if status != "0" and not status.isdigit():
+        return status, said, True  # stopped at its limit
+    status, answer = _reviewer_answer(status, said)
+    return status, answer, True
+
+
+def _remove_reviewer_home(env: Mapping[str, str]) -> None:
+    """The reviewer's Codex home, which holds its login, is removed when it ends: only a
+    `codex-home-*` directory directly in its HOME."""
+    home, codex_home = env.get("HOME"), env.get("CODEX_HOME")
+    if not home or not codex_home:
+        return
+    path = pathlib.Path(codex_home)
+    ours = path.parent == pathlib.Path(home) and path.name.startswith("codex-home-")
+    if ours and path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> int:
@@ -1863,6 +2045,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     unrun: Exception | None = None
     brief_sealed: dict[str, Any] | None = None
     wrote: list[dict[str, Any]] = []
+    reviewer_ran = False
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
@@ -1890,18 +2073,32 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             ran.append(True)  # its program was executed (`Popen` returned): a real use
 
         try:
-            status, answer = _run(
-                argv,
-                text,
-                work / CLONE_DIR,
-                env,
-                limit,
-                grace,
-                seal_before_exec,
-                began_on_credential,
-                brief_sealed,
-                wrote,
-            )
+            if brief_sealed is not None:
+                # The worker starts the reviewer itself; the agent command only prepares.
+                status, answer, reviewer_ran = _reviewed(
+                    argv,
+                    reviewer_argv(brief),
+                    text,
+                    work / CLONE_DIR,
+                    env,
+                    limit,
+                    grace,
+                    seal_before_exec,
+                    began_on_credential,
+                    brief_sealed,
+                    wrote,
+                )
+            else:
+                status, answer = _run(
+                    argv,
+                    text,
+                    work / CLONE_DIR,
+                    env,
+                    limit,
+                    grace,
+                    seal_before_exec,
+                    began_on_credential,
+                )
         finally:
             if not ran:
                 # The program was not executed: either it was sealed just before `exec` and that
@@ -1942,7 +2139,12 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             if brief_sealed is not None:
                 # The seal of the bytes this process wrote to the reviewer's stdin (`_start`):
                 # None when it could not finish writing them.
-                brief_sealed = {**brief_sealed, "stdin": wrote[0] if wrote else None}
+                brief_sealed = {
+                    **brief_sealed,
+                    "stdin": wrote[0] if wrote else None,
+                    "added": wrote[1] if len(wrote) > 1 else None,
+                    "reviewer": reviewer_ran,
+                }
             sealed = {
                 "status": status,
                 "answer": answer,
@@ -2032,6 +2234,8 @@ def _brief_held(status: str, answer: str, brief_sealed: Any) -> None:
     and one whose command said its own input was not the sealed brief (`TAMPERED_STATUS`), is
     failed as tampered, whatever it answered."""
     seal = brief_sealed if isinstance(brief_sealed, Mapping) else {}
+    if seal.get("reviewer") is False and status != "0":
+        return  # the preparer failed and no reviewer ran: a failed result, never a verdict
     wrote = seal.get("stdin")
     whole = {"sha256": seal.get("sha256"), "bytes": seal.get("bytes")}
     if wrote != whole:

@@ -145,6 +145,8 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
+    PREPARE_ENV,
+    REVIEWER_ARGS,
     AttestedOutput,
     brief_check,
 )
@@ -173,25 +175,7 @@ CODEX_REQUIREMENTS = "/etc/codex/requirements.toml"
 # No configuration but this command line: no user config.toml (--ignore-user-config; the Codex
 # home is new for each run anyway), no execpolicy rules (--ignore-rules), no project instructions
 # from the repository under review (AGENTS.md: project_doc_max_bytes=0), no session files.
-CODEX_ARGS = (
-    "exec",
-    "--json",
-    "-m",
-    REVIEW_MODEL,
-    "-c",
-    f"model_reasoning_effort={REVIEW_EFFORT}",
-    "-s",
-    "read-only",
-    "--skip-git-repo-check",
-    "--ephemeral",
-    "--ignore-user-config",
-    "--ignore-rules",
-    "--color",
-    "never",
-    "-c",
-    "project_doc_max_bytes=0",
-    "-",
-)
+CODEX_ARGS = REVIEWER_ARGS  # the worker starts Codex with these (sortyard `_reviewed`)
 # The worker Job's deadline is the limit of the state the item is in, and the shortest is 30
 # minutes (sortyard src/sortyard/kernel/item_states.toml: reviewing, and the lowest tier of
 # building and fixing). A limit given here (--limit, ESTATE_AGENT_LIMIT) is at most 1500 s: the
@@ -658,6 +642,40 @@ def codex_input(given: bytes) -> int:
         os.close(fd)
         raise
     return fd
+
+
+class Prepared(AgentError):
+    """A sealed mode's preparation is done: the worker starts Codex itself (sortyard
+    `_reviewed`), on the sealed brief and the part this command said it adds."""
+
+    status = 0
+
+
+def prepare_codex(prompt: str, auth: str) -> None:
+    """In a sealed mode under the worker (`PREPARE_ENV`): write Codex's home and login, and
+    say, on the last line, the part this command adds after the brief and Codex's environment.
+    The worker runs Codex, writes it the brief it sealed and then this part, and removes the
+    home when Codex ends; this command never sees Codex's input or answer."""
+    brief = SEALED["brief"].decode("utf-8", "replace")
+    if not prompt.startswith(brief):
+        raise AgentError("the prompt does not start with the sealed brief")
+    home = agent_home()
+    codex_home = pathlib.Path(tempfile.mkdtemp(dir=home, prefix="codex-home-"))  # 0700
+    try:
+        login_unreadable(codex_home / "auth.json")
+        written = os.open(
+            codex_home / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        with os.fdopen(written, "w") as login:
+            login.write(auth)
+    except BaseException:
+        shutil.rmtree(codex_home, ignore_errors=True)
+        raise
+    env = codex_env(home, codex_home)
+    kept = ("HOME", "CODEX_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "npm_config_cache", "TMPDIR")
+    said = {k: v for k, v in env.items() if k in kept or k.startswith("GIT_")}
+    print(json.dumps({"reviewer": {"added": prompt[len(brief) :], "env": said}}), flush=True)
+    raise Prepared("prepared")
 
 
 class TimeLimit(AgentError):
@@ -1506,6 +1524,8 @@ def run_codex(prompt: str, auth: str, limit: float, refusable: bool = False) -> 
     """Codex's answer to `prompt` (its last agent message), or AgentError. The login is
     written into a Codex home made for this run and removed after it, whatever happens.
     With `refusable` (the review), a terminal failed turn that is Codex's refusal is `Refused`."""
+    if os.environ.get(PREPARE_ENV) and SEALED:
+        prepare_codex(prompt, auth)  # the worker runs Codex (sortyard `_reviewed`)
     binary = os.environ.get("ESTATE_AGENT_CODEX") or "codex"
     home = agent_home()
     codex_home = pathlib.Path(tempfile.mkdtemp(dir=home, prefix="codex-home-"))  # 0700
@@ -2036,6 +2056,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode in READ_ONLY:
             return spec(brief, auth, args.limit, args.mode)
         return work(args.mode, brief, args.model, args.limit)
+    except Prepared:
+        return 0
     except AgentError as error:
         print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)
         if isinstance(error, Capacity):  # the worker reads this last line (SORTYARD-258)

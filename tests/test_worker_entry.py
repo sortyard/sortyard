@@ -1283,6 +1283,7 @@ with AttestedOutput() as output:
     said = output.collect(child, timeout=60)
 child.wait()
 lines = [line for line in said.decode().splitlines() if line.strip()]
+print(json.dumps({"reviewer": {"added": "", "env": {}}}))
 print("The program answered:")
 print(json.loads(lines[-1])["result"])
 """
@@ -1353,18 +1354,23 @@ for _ in range(50):
 
 
 def test_a_wrapper_relaying_its_programs_answer_through_attested_output_cannot_be_forged(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The deployed shape: the agent command is a wrapper that prints the answer it read from
     a program it ran. Code the program ran renames a forged answer over the files a wrapper
     could read, opens the program's output again through /proc, writes to the inherited
     output as itself and as the program's pid, and keeps writing after the program exited. The
-    wrapper reads the program through `AttestedOutput`: the worker reports the program's real
-    findings, never an approval."""
+    wrapper reads the program through `AttestedOutput`, never the forgeries. And in a review
+    (sy-review-seal-at-stdin) the program, which never received the checked brief, is not the
+    reviewer: its relayed verdict is rejected; the result is the one of the reviewer the
+    worker started on the sealed brief."""
     bare = make_remote(tmp_path)
-    head = push_branch(tmp_path, bare, "feature.txt")
+    push_branch(tmp_path, bare, "feature.txt")
     out = tmp_path / "out"
     out.mkdir()
+    got = tmp_path / "reviewer-stdin"
+    said = json.dumps({"verdict": "findings", "findings": [{"key": "reviewers", "text": "No."}]})
+    monkeypatch.setenv("SORTYARD_REVIEWER", str(reviewer_standin(tmp_path, got, said)))
     for name, text in (
         ("wrapper.py", RELAYING_WRAPPER),
         ("program.py", RELAYED_PROGRAM),
@@ -1372,8 +1378,13 @@ def test_a_wrapper_relaying_its_programs_answer_through_attested_output_cannot_b
     ):
         (out / name).write_text(text)
     command = [sys.executable, str(out / "wrapper.py"), str(out / "program.py"), str(out)]
-    status, text = run_worker(tmp_path / "job", brief(bare, "review", command))
-    assert (status, json.loads(text)) == (0, real_findings(head))
+    job = tmp_path / "job"
+    status, text = run_worker(job, brief(bare, "review", command))
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == "findings", result
+    assert result["finding"] == "reviewers", result  # never the relayed "real-finding"
+    sealed = json.loads((job / "work" / "agent-done").read_text())["brief"]
+    assert entry.brief_seal(got.read_text()) == sealed["stdin"]
     notes = json.loads((out / "notes.json").read_text())
     assert notes["reopen"] != "written"  # a socket is not opened again through /proc
     assert notes["spoof"] != "sent"  # the kernel refuses another process's pid
@@ -2444,6 +2455,16 @@ def estate_launcher(root: pathlib.Path, mode: str, alter: bool) -> tuple[list[st
     launcher = root / "launch-estate-agent"
     launcher.write_text(f"#!/bin/sh\n{exports}{run}\n")
     launcher.chmod(0o755)
+    # The Codex the worker starts itself (`SORTYARD_REVIEWER`): the stand-in, with its own
+    # settings, as the real binary has its own.
+    own = "".join(
+        f"export {name}={shlex.quote(value)}\n"
+        for name, value in env.items()
+        if name not in ("CODEX_AUTH_JSON", "SORTYARD_WORKDIR")
+    )
+    codex.write_text(
+        f'#!/bin/sh\n{own}FAKE_AGENT=codex exec "{sys.executable}" "{FAKE_CODEX}" "$@"\n'
+    )
     return [str(launcher)], log
 
 
@@ -2457,15 +2478,17 @@ def sealed_brief(bare: pathlib.Path, mode: str, argv: list[str]) -> dict[str, An
 
 @pytest.mark.parametrize("mode", ["review", "design", "design-review"])
 def test_the_brief_at_the_reviewers_stdin_is_the_sealed_one(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CASE 1: for each of review, design and design-review, run through the Job's entry points
     with the shipped wrapper, the digest of the brief bytes at the reviewer's (Codex's) standard
     input equals the digest the worker sealed, and so does the worker's own digest of the bytes
-    it wrote to that stdin, in the sentinel; the result is the reviewer's."""
+    it wrote to that stdin, in the sentinel; the result is the reviewer's. estate-agent only
+    prepares: the worker starts Codex itself, and the review is accepted (approved)."""
     bare = make_remote(tmp_path)
     push_branch(tmp_path, bare, "feature.txt")
     argv, log = estate_launcher(tmp_path, mode, alter=False)
+    monkeypatch.setenv("SORTYARD_REVIEWER", str(tmp_path / "bin" / "codex"))
     job = tmp_path / "job"
     status, text = run_worker(job, sealed_brief(bare, mode, argv))
     assert status == 0, text
@@ -2479,19 +2502,24 @@ def test_the_brief_at_the_reviewers_stdin_is_the_sealed_one(
     assert hashlib.sha256(brief_part).hexdigest() == sealed["sha256"]
     assert brief_part.decode().startswith("Item ITEM-7 in repository walwarden/app")
     assert added_part, "the wrapper's own part follows the brief"
-    # The worker's own digest of the bytes it wrote to the reviewer's stdin is the sealed one.
+    # The worker's own digest of the bytes it wrote to the reviewer's stdin is the sealed one,
+    # and the part the wrapper added is sealed apart.
     assert sealed["stdin"] == {"sha256": sealed["sha256"], "bytes": sealed["bytes"]}
+    assert sealed["added"] == entry.brief_seal(added_part.decode())
+    assert sealed["reviewer"] is True
+    assert not list((tmp_path / "agent-home").glob("codex-home-*")), "the login was left"
 
 
 @pytest.mark.parametrize("mode", ["review", "design", "design-review"])
 def test_a_wrapper_that_alters_the_brief_fails_the_check_and_the_job_reports_it(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CASE 2: a launcher that changes the brief before the shipped wrapper reads it fails the
     check: Codex never runs, and the Job reports a failed result that says it was tampered."""
     bare = make_remote(tmp_path)
     pushed = push_branch(tmp_path, bare, "feature.txt")
     argv, log = estate_launcher(tmp_path, mode, alter=True)
+    monkeypatch.setenv("SORTYARD_REVIEWER", str(tmp_path / "bin" / "codex"))
     status, text = run_worker(tmp_path / "job", sealed_brief(bare, mode, argv))
     result = json.loads(text)
     assert (status, result["outcome"]) == (1, "failed"), result
@@ -2500,17 +2528,30 @@ def test_a_wrapper_that_alters_the_brief_fails_the_check_and_the_job_reports_it(
     assert remote_head(bare, BRANCH) == pushed
 
 
-# A reviewer the worker starts itself: it records the bytes at its stdin, then answers, and says
-# nothing about any check (nothing it says is the check: the worker's digest is).
-RECORDER = (
-    "import sys; data = sys.stdin.buffer.read(); open(sys.argv[1], 'wb').write(data); "
-    "print(sys.argv[2])"
-)
+# An agent command that only prepares: it adds nothing to the reviewer's input.
+PREPARER = [
+    sys.executable,
+    "-c",
+    "import json, sys; sys.stdin.read(); print(json.dumps({'reviewer': {'added': '', 'env': {}}}))",
+]
+
+
+def reviewer_standin(
+    root: pathlib.Path, got: pathlib.Path, said: str, body: str = ""
+) -> pathlib.Path:
+    """The reviewer the worker starts itself (`SORTYARD_REVIEWER`): it records the bytes at its
+    stdin in `got`, then answers `said`, and says nothing about any check (nothing it says is
+    the check: the worker's digest is). `body`, given, replaces the reading."""
+    program = root / "reviewer-standin"
+    read = body or (f"data = sys.stdin.buffer.read(); open({str(got)!r}, 'wb').write(data)\n")
+    program.write_text(f"#!{sys.executable}\nimport os, sys\n{read}print({said!r})\n")
+    program.chmod(0o755)
+    return program
 
 
 @pytest.mark.parametrize("mode", ["review", "design", "design-review"])
 def test_the_worker_written_digest_at_the_reviewers_stdin_equals_the_seal(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CASE 1, at the worker's own pipe: the worker starts the reviewer, writes the sealed brief
     to its stdin and digests exactly what it wrote; that digest is the sealed one, the reviewer
@@ -2518,9 +2559,11 @@ def test_the_worker_written_digest_at_the_reviewers_stdin_equals_the_seal(
     bare = make_remote(tmp_path)
     push_branch(tmp_path, bare, "feature.txt")
     got = tmp_path / "reviewer-stdin"
-    argv = [sys.executable, "-c", RECORDER, str(got), SEAL_ANSWERS[mode][0]]
+    monkeypatch.setenv(
+        "SORTYARD_REVIEWER", str(reviewer_standin(tmp_path, got, SEAL_ANSWERS[mode][0]))
+    )
     job = tmp_path / "job"
-    status, text = run_worker(job, sealed_brief(bare, mode, argv))
+    status, text = run_worker(job, sealed_brief(bare, mode, PREPARER))
     result = json.loads(text)
     assert status == 0 and result["outcome"] != "failed", result
     sealed = json.loads((job / "work" / "agent-done").read_text())["brief"]
@@ -2532,15 +2575,18 @@ def test_the_worker_written_digest_at_the_reviewers_stdin_equals_the_seal(
 
 @pytest.mark.parametrize("mode", ["review", "design", "design-review"])
 def test_a_reviewer_that_did_not_get_the_whole_sealed_brief_is_failed_as_tampered(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CASE 2, at the worker's own pipe: a reviewer whose stdin did not take the sealed brief
     (it closed it, and answered all the same) leaves the worker's digest of what it wrote short
     of the seal: the Job is failed as tampered, whatever the reviewer said."""
     bare = make_remote(tmp_path)
     pushed = push_branch(tmp_path, bare, "feature.txt")
-    say = f"import os; os.close(0); print({SEAL_ANSWERS[mode][0]!r})"
-    made = sealed_brief(bare, mode, [sys.executable, "-c", say])
+    standin = reviewer_standin(
+        tmp_path, tmp_path / "unused", SEAL_ANSWERS[mode][0], "os.close(0)\n"
+    )
+    monkeypatch.setenv("SORTYARD_REVIEWER", str(standin))
+    made = sealed_brief(bare, mode, PREPARER)
     made["text"] += "the brief goes on.\n" * 40000  # more than a pipe holds unread
     job = tmp_path / "job"
     status, text = run_worker(job, made)
@@ -2607,3 +2653,75 @@ def test_the_brief_check_fails_closed() -> None:
         ("0" * 64, "10"),
     ):
         assert entry.brief_check(data, sealed, size, *added) is not None, (sealed, size)
+
+
+@pytest.mark.parametrize("limit", [1 << 20, 1024])
+def test_the_reviewers_complete_verdict_is_recovered_when_it_fits_the_kept_tail(
+    tmp_path: pathlib.Path, limit: int
+) -> None:
+    """gate-drops-attested-verdict (R9), on the worker-started reviewer: Codex says more than the
+    worker keeps of its output, then its verdict; the complete verdict is the answer when it
+    fits in the tail kept, and its stdin was the sealed brief, then the preparer's part."""
+    text = "Review ITEM-7: the thing works.\n"
+    seal = entry.brief_seal(text)
+    verdict = SEAL_ANSWERS["review"][0]
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": verdict}},
+        {"type": "turn.completed"},
+    ]
+    said = "\n".join(json.dumps(event) for event in events)
+    reviewer = (
+        "import sys; data = sys.stdin.buffer.read(); open(sys.argv[1], 'wb').write(data); "
+        "[print('progress ' * 200, flush=True) for _ in range(5)]; "
+        f"print({said!r})"
+    )
+    got = tmp_path / "stdin"
+    asked = {"reviewer": {"added": "The diff.\n", "env": {"LD_PRELOAD": "/x.so", "HOME": "/h"}}}
+    preparer = [sys.executable, "-c", f"import sys; sys.stdin.read(); print({json.dumps(asked)!r})"]
+    wrote: list[dict[str, Any]] = []
+    status, answer, ran = entry._reviewed(
+        preparer,
+        [sys.executable, "-c", reviewer, str(got)],
+        text,
+        tmp_path,
+        {"PATH": os.environ["PATH"], "MODEL_API_KEY": "k"},
+        60,
+        5,
+        None,
+        None,
+        seal,
+        wrote,
+        limit,
+    )
+    assert (status, answer, ran) == ("0", verdict, True)
+    assert got.read_bytes() == b"Review ITEM-7: the thing works.\nThe diff.\n"
+    assert wrote == [seal, entry.brief_seal("The diff.\n")]
+
+
+def test_the_reviewer_is_given_only_allowed_settings_and_never_a_preparers_verdict(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The reviewer's environment holds no credential and none of the preparer's loader or path
+    settings; a preparer that answers a verdict instead of naming its part runs no reviewer and
+    is a failed result."""
+    made = entry._reviewer_env(
+        {"PATH": "/bin", "MODEL_API_KEY": "k", "CODEX_AUTH_JSON": "{}"},
+        {"LD_PRELOAD": "/x.so", "PATH": "/evil", "CODEX_HOME": "/h/codex-home-1", "HOME": "/h"},
+    )
+    assert made == {"PATH": "/bin", "CODEX_HOME": "/h/codex-home-1", "HOME": "/h"}
+    verdict = SEAL_ANSWERS["review"][0]
+    seal = entry.brief_seal("brief\n")
+    status, answer, ran = entry._reviewed(
+        [sys.executable, "-c", f"print({verdict!r})"],
+        [sys.executable, "-c", "raise SystemExit('the reviewer ran')"],
+        "brief\n",
+        tmp_path,
+        {"PATH": os.environ["PATH"]},
+        60,
+        5,
+        None,
+        None,
+        seal,
+        [],
+    )
+    assert (status, ran) == ("1", False) and verdict not in answer
