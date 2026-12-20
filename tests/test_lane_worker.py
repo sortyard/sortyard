@@ -3585,3 +3585,69 @@ def test_a_review_job_made_without_the_brief_annotation_is_a_normal_review() -> 
         recorded_plain = {**gone, "detail": {"head": HEAD, "brief": "plain"}}
         assert said._given_brief(gone, "sy-no-such-job") is False
         assert said._given_brief(recorded_plain, "sy-no-such-job") is True
+
+
+# --- sy-noncode-delivery-jobs, CASE 13-14: the draft and delivery review Jobs -----------------
+
+NONCODE_SPEC = {
+    "outcome": "a memo that answers the owner's question",
+    "workflow": "noncode",
+    "runner": "platform",
+    "acceptance": [{"name": "the memo answers the question", "test": "artifact:memo"}],
+}
+
+
+def _noncode_launcher(w: World) -> tuple[Launcher, list[tuple[str, str]]]:
+    """A launcher whose item is marked non-code and pinned to the non-code table, with every
+    Launcher call a Job goes through (launch, _serial, release) recorded."""
+    from sortyard.kernel import states
+
+    table = states.load(states.noncode_stage_text())
+    launcher = w.launcher()
+    launcher._lookup = lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC)
+    launcher._pinned_table = lambda tenant, item: table
+    seen: list[tuple[str, str]] = []
+    for method in ("launch", "release", "_serial"):
+        inner = getattr(launcher, method)
+
+        def spy(*args: Any, _inner: Any = inner, _name: str = method, **kw: Any) -> Any:
+            seen.append((_name, str(args[1] if _name != "launch" else args[0]["state"])))
+            return _inner(*args, **kw)
+
+        setattr(launcher, method, spy)
+    return launcher, seen
+
+
+def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path() -> None:
+    """CASE 13: the launch guard answers a build or fix of a non-code item unrunnable, with no
+    Job. CASE 14: the draft and delivery review Jobs go through the Launcher's launch and its
+    item lock, read-only, with no stored credential, and are deleted only by `release`, once
+    they ended and were collected."""
+    config = WorkerConfig(agents={**AGENTS, "draft": ["writer"], "delivery-review": ["reader"]})
+    with world(config) as w:
+        launcher, seen = _noncode_launcher(w)
+        for state in ("building", "fixing"):
+            refused = launcher.launch(call("NC-1", state, 1))
+            assert refused is not None and refused["outcome"] == "unrunnable", refused
+        assert w.cluster.names("job") == []
+        owners = launcher.owners()
+        assert owners["author"](call("NC-1", "drafting", 2, owner="author")) is None
+        draft = job_name(TENANT, "NC-1", 2)
+        assert w.cluster.names("job") == [draft]
+        assert ("launch", "drafting") in seen and ("_serial", "NC-1") in seen
+        # Read-only, as a design Job's: its token reads, and no stored credential is mounted.
+        assert all(permissions.get("contents") == "read" for _, permissions in w.tokens.minted)
+        made = json.dumps(w.cluster.get("job", draft))
+        assert "credential" not in json.loads(made)["metadata"].get("annotations", {}).get(
+            "sortyard.dev/choice", "{}"
+        )
+        w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
+        reviewer = owners["delivery-reviewer"]
+        assert reviewer(call("NC-1", "delivery-review", 3, owner="delivery-reviewer")) is None
+        review = job_name(TENANT, "NC-1", 3)
+        assert ("launch", "delivery-review") in seen
+        assert ("release", "NC-1") in seen  # the draft Job, swept by the next launch
+        assert draft not in w.cluster.names("job") and review in w.cluster.names("job")
+        w.cluster.finish(review, result("accepted"))
+        assert launcher.collect_all(TENANT, "NC-1") == []
+        assert w.cluster.names("job") == []

@@ -238,7 +238,9 @@ PACKED_KEY = "packed_at"
 _PACKED_AT: list[int] = []
 # The work this worker does, by the brief's mode: the spec stage's (SY-DEC-045) and the design
 # workflow's two (SY-DEC-046) read and answer, like a review.
-WORKS = ("build", "fix", "review", "spec", "design", "design-review")
+WORKS = ("build", "fix", "review", "spec", "design", "design-review", "draft", "delivery-review")
+# The non-code workflow's two (sy-noncode-delivery-jobs) read and answer as the design's do.
+NONCODE_WORKS = ("draft", "delivery-review")
 # A finding's text in a review's whole result (printed to the Job's log, not the message).
 WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
@@ -656,6 +658,40 @@ def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
     )
 
 
+def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
+    """The non-code workflow's result in the agent's answer (sy-noncode-delivery-jobs), or
+    `WorkerError` when its last line is not one the mode answers. A draft:
+    `{"deliverable": {"artifact": .., "text": ..}}` (printed whole to the Job's log, its digest in
+    the message, when too big for it) or `{"needs-direction": "<why>"}`. A delivery review:
+    `{"delivery-review": "accepted" | "revise" | "unaccepted", "reason": ..}`. The kernel judges
+    what it says."""
+    said = _last_json(answer)
+    if not isinstance(said, Mapping):
+        raise WorkerError(f"the {mode} answer does not end with a JSON object")
+    if mode == "delivery-review":
+        verdict = said.get("delivery-review")
+        if verdict not in ("accepted", "revise", "unaccepted"):
+            raise WorkerError('the delivery review answer names no "delivery-review" verdict')
+        result: dict[str, Any] = {"outcome": verdict, "head": head}
+        if isinstance(said.get("reason"), str):
+            result["reason"] = said["reason"][:TEXT_LIMIT]
+        return dict(masked(result))
+    if isinstance(why := said.get("needs-direction"), str) and why.strip():
+        return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
+    if not isinstance(said.get("deliverable"), Mapping):
+        raise WorkerError(
+            'the draft answer is neither {"deliverable": ..} nor {"needs-direction": ..}'
+        )
+    whole: dict[str, Any] = masked(
+        {"outcome": "drafted", "head": head, "deliverable": dict(said["deliverable"])}
+    )
+    if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
+        return whole
+    return Whole(
+        {"outcome": "drafted", "head": head, "full": {"sha256": full_digest(whole)}}, whole
+    )
+
+
 def _last_json(answer: str) -> Any:
     """The JSON value on the answer's last non-empty line, or None."""
     lines = [line for line in answer.splitlines() if line.strip()]
@@ -890,7 +926,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         git("checkout", "--quiet", "-B", branch, start, cwd=workspace)
     elif mode == "review":
         git("checkout", "--quiet", "--detach", reviewed, cwd=workspace)
-    elif mode in ("spec", "design", "design-review"):  # read the base the build will start from
+    elif mode in ("spec", "design", "design-review", *NONCODE_WORKS):  # read the base
         git(
             "checkout", "--quiet", "--detach", f"refs/remotes/origin/{brief['base']}", cwd=workspace
         )
@@ -2265,6 +2301,8 @@ def _report(
         return _spec_result(answer, before)
     if mode in ("design", "design-review"):  # likewise (SY-DEC-046)
         return _design_result(mode, answer, before)
+    if mode in NONCODE_WORKS:  # likewise (sy-noncode-delivery-jobs): nothing is pushed
+        return _noncode_result(mode, answer, before)
     if mode == "review":
         kinds = brief.get("blocking")
         blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING

@@ -107,7 +107,14 @@ from sortyard.kernel.preflight import (
     TaskNeeds,
 )
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
-from sortyard.kernel.states import StateTable, from_record, merged_states, noncode_active
+from sortyard.kernel.states import (
+    AUTHOR_OWNER,
+    DELIVERY_REVIEWER_OWNER,
+    StateTable,
+    from_record,
+    merged_states,
+    noncode_active,
+)
 from sortyard.kernel.store import (
     Connect,
     Items,
@@ -455,6 +462,32 @@ def build(
                 conn, tenant, item, design, based_on, {"stage": "designing"}, "the item's design"
             )
 
+    def write_deliverable(
+        tenant: str,
+        item: str,
+        dispatch: int,
+        deliverable: Mapping[str, Any],
+        based_on: Mapping[str, Any],
+    ) -> int | None:
+        """The non-code workflow's one delivery writer (sy-noncode-delivery-jobs): a draft's
+        deliverable, or its acceptance stamp, on the item's spec as its next input version,
+        inside `Items.holding_open`'s transaction (its FOR SHARE item-row lock held through
+        commit) and under the `based_on` guard. None: the stay closed, or the spec moved on."""
+        with items.holding_open(tenant, item, dispatch) as hold:
+            if not hold:
+                return None
+            by = {"stage": "drafting", "dispatch": dispatch}
+            return admission.designed(
+                hold.conn,
+                tenant,
+                item,
+                deliverable,
+                based_on,
+                by,
+                "the item's deliverable",
+                key="deliverable",
+            )
+
     def pinned_table(tenant: str, item: str) -> StateTable | None:
         """The state table the item is pinned to (`sortyard.item_pin`), or None when it has
         none: before migration 0021, or admitted before items were pinned."""
@@ -502,6 +535,7 @@ def build(
         gate=gate,
         write_spec=write_spec,
         write_design=write_design,
+        write_deliverable=write_deliverable,
         pinned_table=pinned_table,
         layer_stack=layer_stack,
         compose=compose,
@@ -752,6 +786,9 @@ def build(
         SPEC_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DESIGNER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DESIGN_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        # The non-code workflow's Jobs (sy-noncode-delivery-jobs): observed as design Jobs are.
+        AUTHOR_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        DELIVERY_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         CI_OWNER: collecting(
             # The limit's probe too: a pushed head with no pull request is never left there.
             lambda stay: reopened(ci, stay)

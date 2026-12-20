@@ -120,8 +120,8 @@ def test_a_risky_change_item_goes_drafting_then_designing_with_no_draft_job(
 def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A marked item's planning writes no ref; it reaches drafting with no Job (its draft Job
-    is part B); drafting's limit puts it to a person, who is offered no build, fix or check
+    """A marked item's planning writes no ref; it reaches drafting (its draft Job held here, so
+    it never runs); drafting's limit puts it to a person, who is offered no build, fix or check
     answer, and whose restart, rebuild, recheck or direct is refused 422."""
     quick = states.noncode_stage_text().replace(
         'limit = "30m"\ndefault = { to = "decision" }\nreason = "draft-in-progress"',
@@ -131,6 +131,7 @@ def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=quick) as w:
+            w.held.add("NC-1:draft")  # its draft Job never runs: the limit is reached
             assert w.admit("NC-1", spec=NONCODE_SPEC).status == 201
             service = Service(w)
             try:
@@ -140,7 +141,7 @@ def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
             path = w.path("NC-1")
             assert "drafting" in path
             assert not {"building", "checking", "reviewing", "fixing"} & set(path)
-            assert w.ran == []  # no Job made for it, and none built
+            assert w.ran == []  # its draft Job never ran, and nothing was built
             assert ref_writes(w) == []  # planning read the repository and wrote no ref
             got = w.api.ws("GET", "/items/NC-1", "viewer").body["question"]
             offered = got["answers"]
