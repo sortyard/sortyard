@@ -3450,3 +3450,113 @@ def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record
         answered = launcher.observe(normal)
         assert answered is not None and answered["outcome"] == "approved", answered
         assert "plain" not in answered["detail"], answered
+
+
+def test_a_verify_rounds_plain_retry_is_judged_by_the_workflow_with_its_own_findings() -> None:
+    """plain-verify-discards-new-security-finding: a verify stay with an empty recorded list (a
+    merge-conflict fix after an approval) whose retry is plain, and whose plain retry reports a
+    security finding: the lane hands the workflow a verify report whose `new` holds it, so the
+    workflow's own judgment (`_verified`) blocks it; never an approval of that head. A plain
+    approval of a verify round with recorded findings fixes none of them."""
+    from sortyard.kernel.item import _verified
+
+    takes = ["approved", "findings", "unanswered-after-fix"]
+    found = [{"key": "port", "text": "The change opens a port.", "kind": "security"}]
+    with world() as w:
+        launcher = w.launcher()
+        launcher._refused_head = lambda tenant, item: HEAD
+        launcher._last_findings = lambda tenant, item: []
+        recorded: dict[str, list[dict[str, Any]]] = {
+            "ITEM-1": [],
+            "ITEM-2": [{"key": "k-old", "kind": "security", "text": "t"}],
+        }
+        made = {
+            item: call(
+                item, "reviewing", 6, detail={"head": HEAD, "recorded": r, "outcomes": takes}
+            )
+            for item, r in recorded.items()
+        }
+        for each in made.values():
+            launcher.launch(each)
+        w.cluster.finish(
+            job_name(TENANT, "ITEM-1", 6), result("findings", finding="port", findings=found)
+        )
+        approve = result("approved", checked=["the change"], evidence=["git diff"])
+        w.cluster.finish(job_name(TENANT, "ITEM-2", 6), approve)
+        held = launcher.observe(made["ITEM-1"])
+        approved = launcher.observe(made["ITEM-2"])
+    assert held is not None and held["detail"]["new"] == found, held
+    outcome, _ = _verified([], dict(held["detail"]))
+    assert outcome[0] == "findings" and outcome[1]["findings"] == found, outcome
+    assert approved is not None and approved["detail"]["fixed"] == "0", approved
+    outcome, _ = _verified(list(recorded["ITEM-2"]), dict(approved["detail"]))
+    assert outcome[0] == "findings" and outcome[1]["finding"] == "k-old", outcome
+
+
+def test_a_review_job_made_without_the_brief_annotation_is_a_normal_review() -> None:
+    """plain-verdict-reclassified-on-resume: a normal verify retry already running when the
+    kernel upgraded carries no brief annotation, and its stay no `brief`. A refusal of its head
+    on the record now does not make it plain: its verify report is read as one. A Job no longer
+    readable is plain only when its stay's run records `brief: plain`."""
+    takes = ["approved", "findings", "unanswered-after-fix"]
+    recorded = [{"key": "k1", "kind": "security", "text": "t"}]
+    refused: dict[str, str | None] = {"ITEM-1": None}
+    with world() as w:
+        launcher = w.launcher()
+        launcher._refused_head = lambda tenant, item: refused[item]
+        launcher._last_findings = lambda tenant, item: recorded
+        review = call(
+            "ITEM-1", "reviewing", 6, detail={"head": HEAD, "recorded": recorded, "outcomes": takes}
+        )
+        launcher.launch(review)
+        name = job_name(TENANT, "ITEM-1", 6)
+        with w.cluster._lock:  # made by the kernel before plain briefs: no brief on its choice
+            notes = w.cluster.objects[("job", name)]["metadata"]["annotations"]
+            chosen = json.loads(notes[CHOSEN])
+            chosen.pop("brief_given")
+            notes[CHOSEN] = json.dumps(chosen)
+        refused["ITEM-1"] = HEAD  # the record now shows a refusal of its head
+        w.cluster.finish(name, result("approved", fixed="1", new=[]))
+        said = w.launcher()
+        said._refused_head = lambda tenant, item: refused[item]
+        said._last_findings = lambda tenant, item: recorded
+        verdict = said.observe(review)
+        assert verdict is not None and verdict["detail"]["fixed"] == "1", verdict
+        assert "plain" not in verdict["detail"], verdict
+        gone = {"tenant": TENANT, "item": "ITEM-1", "detail": {"head": HEAD}}
+        recorded_plain = {**gone, "detail": {"head": HEAD, "brief": "plain"}}
+        assert said._given_brief(gone, "sy-no-such-job") is False
+        assert said._given_brief(recorded_plain, "sy-no-such-job") is True
+
+
+def test_a_plain_hold_and_the_fix_it_is_handed_tell_every_key_apart() -> None:
+    """plain-hold-shares-fix-answer-key: the plain retry's own security finding reuses the key
+    of an earlier non-blocking one. The held list tells them apart, and so does the directed
+    fix's list of answers, so one answer by key settles exactly one finding."""
+    from sortyard.lane.worker import plain_bounded
+
+    earlier = [
+        {"key": "same", "kind": "other", "text": "a nit"},
+        {"key": "sec", "kind": "security", "text": "a token in logs"},
+    ]
+    own = {"key": "same", "kind": "security", "text": "opens a port"}
+    reply = {"outcome": "findings", "detail": {"head": HEAD, "findings": [own]}}
+    held = plain_bounded(reply, earlier, True, ["unanswered-after-fix"])
+    assert held is not None and held["outcome"] == "unanswered-after-fix", held
+    keys = [f["key"] for f in held["detail"]["findings"]]
+    assert keys == ["same", "sec", "same#2"], keys
+    assert [f["text"] for f in held["detail"]["findings"]][2] == "opens a port"
+    with world() as w:
+        launcher = w.launcher()
+        detail = {  # however the held list reached the fix
+            **held["detail"],
+            "findings": [*earlier, own],
+            "outcomes": ["fixed", "replied", "unresolved"],
+        }
+        launcher.launch(call("ITEM-1", "fixing", 7, detail=detail))
+        brief_ = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 7))["data"][BRIEF_KEY]
+        )
+    answers = [a["key"] for a in brief_["answers"]]
+    assert answers == ["same", "sec", "same#2"], brief_["answers"]
+    assert [f["key"] for f in brief_["finding"]["findings"]] == answers

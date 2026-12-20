@@ -192,10 +192,20 @@ _HANDING = ("approved", "findings", "unanswered-after-fix")
 
 def _hands(stay: Mapping[str, Any]) -> bool:
     """Whether `stay` is a review's verdict, so its findings are those the next review of a
-    fix's diff numbers its `fix_diff` places by (as last_findings reads them)."""
+    fix's diff numbers its `fix_diff` places by: the rule last_findings reads them by
+    (`sortyard.kernel.store.HANDING_RUN`). A hold on a table without unanswered-after-fix is
+    `unrunnable` with that cause; a plain retry's approval with earlier findings open hands
+    nothing (sy-plain-retry-fresh-review): they stay the ones handed."""
     if stay.get("from_state") != "reviewing" or stay.get("cause", "outcome") != "outcome":
         return False
-    return stay.get("outcome", "findings") in _HANDING
+    detail = _mapping(stay.get("detail"))
+    opened = _mapping(detail.get("plain")).get("open")
+    if type(opened) is int and opened > 0:
+        return False
+    outcome = stay.get("outcome", "findings")
+    return outcome in _HANDING or (
+        outcome == "unrunnable" and detail.get("cause") == "unanswered-after-fix"
+    )
 
 
 def records(

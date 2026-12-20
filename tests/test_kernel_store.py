@@ -310,3 +310,32 @@ def test_refusals_counted_at_once_each_count_and_a_resumed_stay_takes_its_count_
     (new,) = [s for s in items.open_stays() if s["item"] == "M"]
     assert new["dispatch"] == fresh and "refusals" not in new["detail"]
     assert items.count_in_stay(stay, "refusals", head, "no") is None  # left: unchanged
+
+
+@requires_postgres
+def test_last_findings_hands_a_plain_hold_and_skips_a_plain_approval(connect: Connect) -> None:
+    """sy-plain-retry-fresh-review (plain-hold-drops-findings-from-triage): the plain retry's
+    hold recorded `unrunnable` on a table without unanswered-after-fix is what a person's
+    direct hands the fix, so the next review of the fix's diff checks its held list, the new
+    blocker included. A plain approval with earlier findings open hands nothing."""
+    first = [{"key": "a", "kind": "other", "text": "A."}]
+    held = [*first, {"key": "port", "kind": "security", "text": "Opens a port."}]
+    admitted(connect, LANES, "P", lane=LANE.name)
+    items = Items(connect)
+    enter(connect, "P", "admitted")
+    enter(connect, "P", "reviewing", detail={"head": "a1" * 20})
+    enter(connect, "P", "fixing", outcome="findings", detail={"findings": first})
+    assert items.last_findings(WS, "P") == first
+    enter(connect, "P", "reviewing", detail={"head": "b2" * 20})
+    hold = {
+        "rule": "fix-diff-review",
+        "cause": "unanswered-after-fix",
+        "plain": {"brief": "plain", "earlier": 1, "answered": []},
+        "findings": held,
+    }
+    enter(connect, "P", "decision", outcome="unrunnable", detail=hold)
+    assert items.last_findings(WS, "P") == held
+    enter(connect, "P", "reviewing", detail={"head": "b2" * 20})
+    plain = {"brief": "plain", "earlier": 2, "answered": [], "open": 2}
+    enter(connect, "P", "merging", outcome="approved", detail={"plain": plain})
+    assert items.last_findings(WS, "P") == held

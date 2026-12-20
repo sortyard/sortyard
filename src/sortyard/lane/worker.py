@@ -1357,7 +1357,8 @@ def plain_bounded(
             "cause": UNANSWERED_AFTER_FIX,
             # Every earlier finding still open, as its record has it (blocking or not: none is
             # answered here), then its own blocking ones.
-            "findings": [*(dict(f) for f in earlier), *own],
+            # Keys told apart: the plain retry's own may reuse an earlier one's (`distinct_keys`).
+            "findings": distinct_keys([*(dict(f) for f in earlier), *own]),
             "noticed": [
                 *(detail.get("noticed") or []),
                 *(f for f in findings if f not in own),
@@ -1367,6 +1368,49 @@ def plain_bounded(
             **({policies.PERSON_ONLY_MARK: True} if outcome == UNRUNNABLE else {}),
         },
     }
+
+
+def plain_as_verify(reply: Payload | None, recorded: Sequence[Any]) -> Payload | None:
+    """A verify round's plain verdict (sy-plain-retry-fresh-review) in the shape the workflow
+    judges a verify round's by (`sortyard.kernel.item._verified`, which reads only `fixed` and
+    `new`): every finding it reports is `new`, so a security or data-loss one blocks as any
+    verify round's new one does, and it marks none of the round's `recorded` findings fixed
+    (each "0"): it answers none of them, so they stay open for a normal round. A hold (no
+    verdict) as it is."""
+    if reply is None or reply.get("outcome") not in ("approved", "findings"):
+        return reply
+    detail = dict(reply.get("detail") or {})
+    new = [
+        dict(f)
+        for f in [*(detail.pop("findings", None) or []), *(detail.pop("noticed", None) or [])]
+        if isinstance(f, Mapping)
+    ]
+    detail.pop("finding", None)
+    return {"outcome": "findings", "detail": {**detail, "fixed": "0" * len(recorded), "new": new}}
+
+
+def distinct_keys(findings: Sequence[Any]) -> list[Any]:
+    """`findings` with each key told apart (R9): a finding whose key an earlier one in the list
+    already has gets the first free `<key>#<n>`, so an answer by key (a fix's, a person's)
+    settles exactly one finding. Two reviews (an earlier one and a plain retry, say) may use
+    one key for different findings; nothing is merged or dropped."""
+    seen = {str(f.get("key")) for f in findings if isinstance(f, Mapping)}
+    taken: set[str] = set()
+    out: list[Any] = []
+    for f in findings:
+        if not isinstance(f, Mapping) or not f.get("key"):
+            out.append(f)
+            continue
+        key = str(f["key"])
+        if key in taken:
+            n = 2
+            while f"{key}#{n}" in seen or f"{key}#{n}" in taken:
+                n += 1
+            key = f"{key}#{n}"
+            f = {**f, "key": key}
+        taken.add(key)
+        out.append(f)
+    return out
 
 
 def _directed(detail: Any) -> bool:
@@ -1506,6 +1550,8 @@ def brief(
         no_run = str(detail.get("finding", "")).startswith(NO_RUN)
         answering = "replied" in takes and isinstance(detail.get("findings"), list)
         if answering:  # an answer per finding (SY-DEC-043): the keys and the kinds that block
+            # One answer settles one finding: keys told apart in the list it is handed (R9).
+            detail["findings"] = distinct_keys(detail["findings"])
             made["answers"] = [
                 {"key": str(f.get("key")), **({"kind": f["kind"]} if f.get("kind") else {})}
                 for f in detail["findings"]
@@ -3174,17 +3220,17 @@ class Launcher:
     def _given_brief(self, stay: Payload, name: str) -> bool:
         """Whether the review Job `name` of `stay` was given the plain brief: as its own choice
         annotation records it (`GIVEN_BRIEF`, set when it was made), never recomputed from the
-        item's record, which a relink or request may have moved on since. Only a Job no longer
-        readable, or one made before the brief was recorded on it, falls back to its stay's run
-        record (`brief`, migration 0054) and then to the launch's own test."""
+        item's record, which a relink or request may have moved on since. A plain Job is
+        always made with that annotation, and its stay's run records `brief: plain` (migration
+        0054) before the Job is made. So missing evidence is read explicitly: a readable Job
+        without the annotation was made by a kernel before plain briefs existed (a normal
+        review, a verify round's as any); a Job no longer readable is plain only when its
+        stay's run records so. Never inferred from the latest refusal."""
         held = self._jobs.get(name)
-        given = _kept(held).get(GIVEN_BRIEF) if held else None
-        if given in (PLAIN, REVIEW_BRIEF):
-            return bool(given == PLAIN)
+        if held:
+            return bool(_kept(held).get(GIVEN_BRIEF) == PLAIN)
         detail = stay.get("detail")
-        if isinstance(detail, Mapping) and detail.get("brief") == PLAIN:
-            return True
-        return self._plain(str(stay["tenant"]), str(stay["item"]), detail)
+        return isinstance(detail, Mapping) and detail.get("brief") == PLAIN
 
     def _plain(self, tenant: str, item: str, detail: Any) -> bool:
         """Whether a review stay of `detail` follows a refused review of its same head: the one
@@ -3513,6 +3559,7 @@ class Launcher:
         pushed = status.exits.get(RESULT_CONTAINER)
         readable = status.phase == SUCCEEDED and pushed in (0, None)
         given = stay.get("detail")
+        recorded: list[Any] | None = None  # a verify round's recorded findings, kept for its reply
         if (
             MODES.get(state) == REVIEW
             and isinstance(given, Mapping)
@@ -3521,6 +3568,7 @@ class Launcher:
         ):
             # A verify round's plain retry (sy-plain-retry-fresh-review) was given no recorded
             # findings: its result is a plain verdict on its pinned head, never a verify report.
+            recorded = list(given["recorded"])
             stay = {**stay, "detail": {**given, "recorded": None}}
         reply = None
         recovered = False  # a review's findings read back whole from the kept log already
@@ -3587,6 +3635,8 @@ class Launcher:
             if fixed and reply is not None and reply.get("outcome") == "approved":
                 grown = self._scope_growth(tenant, item) if self._scope_growth else []
                 reply = growth_accepted(reply, grown, None, takes)  # it accepts no growth
+            if recorded is not None:  # the workflow judges a verify round's verdict itself
+                reply = plain_as_verify(reply, recorded)
         elif MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}

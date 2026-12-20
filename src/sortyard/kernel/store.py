@@ -336,6 +336,18 @@ def legacy_branch(item: str) -> str:
 #: A stay a person's accepting answer at a scope-growth stop sent the item to, marked with the
 #: head it accepted (`item.SCOPE_ACCEPTED`, sy-scope-waive-carries-to-merge), as an SQL condition
 #: on the run aliased `{a}`: the one place every read of that acceptance goes through.
+# Which review verdict's findings the next review of a fix's diff checks the fix against
+# (`Items.last_findings`), the filer's same rule (`sortyard.services.findings_filed._hands`):
+# a review's findings, an approval's none, and a held review's held findings, which a person's
+# direct hands the fix whole. The hold is `unanswered-after-fix`, or on a table that does not
+# take that outcome `unrunnable` with the hold's cause (sy-plain-retry-fresh-review: the plain
+# retry's hold, as a fix-diff hold, is one). A plain retry's approval with earlier findings
+# open answers none of them and hands nothing: they stay the item's open findings.
+HANDING_RUN = (
+    "({o} IN ('approved', 'findings', 'unanswered-after-fix')"
+    " OR ({o} = 'unrunnable' AND {d}->>'cause' = 'unanswered-after-fix'))"
+    " AND COALESCE(({d}->'plain'->>'open')::int, 0) = 0"
+)
 _SCOPE_ACCEPTED_RUN = "{a}.cause = 'decision' AND {a}.detail ? 'scope_accepted'"
 
 
@@ -624,6 +636,7 @@ class Items:
             )
 
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        # The same rule as the findings filer's (`sortyard.services.findings_filed._hands`).
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
         recorded that transition (a plain retry's approval with them open skips: it answers
         none of them): what a review of the fix's diff checks the fix answers (rule
@@ -641,12 +654,9 @@ class Items:
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
                 "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
                 "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
-                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
-                "  'unanswered-after-fix')"
-                # A plain retry's approval with earlier findings open answers none of them
-                # (sy-plain-retry-fresh-review): they stay the item's open findings.
-                "    AND COALESCE((r.detail->'plain'->>'open')::int, 0) = 0"
-                "  UNION ALL"
+                "    AND "
+                + HANDING_RUN.format(o="e.doc->'facts'->>'outcome'", d="r.detail")
+                + "  UNION ALL"
                 "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
                 "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""

@@ -1124,3 +1124,91 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
             assert _of(w, "ITEM-1") == [entry]
 
     asyncio.run(scenario())
+
+
+def test_a_plain_approval_keeps_the_findings_handed_before_it() -> None:
+    """plain-approval-clears-earlier-nonblocking-findings (sy-plain-retry-fresh-review): a
+    plain retry's approval with earlier findings open answers none of them, as last_findings
+    skips it; a later normal review of a fix's diff numbers its places in the findings handed
+    before it, so an earlier non-blocking finding it re-raises is filed open."""
+    from sortyard.services.findings_filed import open_findings
+
+    first = [{"key": "nit", "text": "A nit.", "kind": "other"}]
+    stays: list[dict[str, Any]] = [
+        {"sequence": 1, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 2,
+            "state": "fixing",
+            "from_state": "reviewing",
+            "detail": {"findings": first},
+        },
+        {"sequence": 3, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 4,
+            "state": "decision",
+            "from_state": "reviewing",
+            "outcome": "refused",
+            "detail": {},
+        },
+        {"sequence": 5, "state": "reviewing", "detail": {"brief": "plain"}},
+        {
+            "sequence": 6,
+            "state": "merging",
+            "from_state": "reviewing",
+            "outcome": "approved",
+            "detail": {"plain": {"brief": "plain", "earlier": 1, "answered": [], "open": 1}},
+        },
+        {"sequence": 7, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 8,
+            "state": "decision",
+            "from_state": "reviewing",
+            "outcome": "approved",
+            "detail": {"fix_diff": {"answered": [], "unanswered": [0]}},
+        },
+    ]
+    found, _ = open_findings(stays)
+    assert [f["key"] for f in found] == ["nit"], found
+
+
+def test_a_plain_hold_on_a_table_without_unanswered_after_fix_hands_its_findings() -> None:
+    """plain-hold-drops-findings-from-triage: on a table that does not take
+    unanswered-after-fix the plain hold is `unrunnable` (marked person-only). A person's direct
+    hands its held list to the fix, so the next review's places are in that list."""
+    from sortyard.services.findings_filed import open_findings
+
+    first = [{"key": "a", "text": "A.", "kind": "security"}]
+    held = {
+        "rule": "fix-diff-review",
+        "cause": "unanswered-after-fix",
+        "plain": {"brief": "plain", "earlier": 1, "answered": []},
+        "findings": [*first, {"key": "port", "text": "Opens a port.", "kind": "security"}],
+    }
+    stays: list[dict[str, Any]] = [
+        {"sequence": 1, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 2,
+            "state": "fixing",
+            "from_state": "reviewing",
+            "detail": {"findings": first},
+        },
+        {"sequence": 3, "state": "reviewing", "detail": {"brief": "plain"}},
+        {
+            "sequence": 4,
+            "state": "decision",
+            "from_state": "reviewing",
+            "outcome": "unrunnable",
+            "detail": held,
+        },
+        {"sequence": 5, "state": "fixing", "from_state": "decision", "detail": held},
+        {"sequence": 6, "state": "reviewing", "detail": {}},
+        {
+            "sequence": 7,
+            "state": "decision",
+            "from_state": "reviewing",
+            "outcome": "unanswered-after-fix",
+            "detail": {"fix_diff": {"answered": [0], "unanswered": [1]}},
+        },
+    ]
+    found, _ = open_findings(stays)
+    assert [(f["key"], f["run"], f["index"]) for f in found] == [("port", 3, 1)], found
