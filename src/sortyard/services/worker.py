@@ -2006,11 +2006,12 @@ def _brief_held(status: str, answer: str, brief_sealed: Any) -> None:
     """For a review, design or design-review Job, before any of its result is read: a command
     that said the brief at its reviewer's stdin was not the sealed one, and one whose own process
     did not say first that it checked that stdin against this brief's seal (`checked_line`), is
-    failed as tampered. Only a capacity wait, which carries nothing the reviewer said, needs no
-    check line."""
+    failed as tampered. Only a result that is read needs the check line: a success, or a refusal
+    (which carries the reviewer's words); any other status is a failed result already, with its
+    own reason, and a capacity wait carries nothing the reviewer said."""
     if status == TAMPERED_STATUS:
         raise WorkerError(_tampered(answer))
-    if status == CAPACITY_STATUS:
+    if status not in ("0", REFUSED_STATUS):
         return
     added = brief_sealed.get("added") if isinstance(brief_sealed, Mapping) else None
     if not isinstance(added, Mapping):
