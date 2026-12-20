@@ -834,12 +834,30 @@ def test_a_noncode_item_at_its_drafting_limit_is_offered_no_build_fix_or_check(a
     got = api.ws("GET", "/items/nc-q", "viewer").body["question"]
     assert got["cause"] == "limit"
     offered = got["answers"]
-    assert offered and set(offered) <= {"continue", "relink", "withdraw", "wait"}, offered
-    for answer in ("restart", "rebuild", "recheck", "direct"):
+    assert offered and set(offered) <= {"continue", "withdraw", "wait"}, offered
+    for answer in ("restart", "rebuild", "recheck", "direct", "relink"):
         refused = api.ws("POST", "/items/nc-q/requests", "admin",
                          {"answer": answer, "reason": "build it"})  # fmt: skip
         assert refused.status == 422, (answer, refused.body)
         assert refused.body["reason_code"] == "answer" and refused.body["answers"] == offered
+    assert api.signals.sent == []
+    # A build stay opened for it all the same answered unrunnable and escalated: continue and
+    # relink would go back to building through the recorded question (@asked), so neither is
+    # offered or taken.
+    built: dict[str, Any] = {
+        "state": "building",
+        "cause": "outcome",
+        "outcome": "unrunnable",
+        "action": None,
+        "detail": {"finding": "the item is non-code"},
+    }
+    enter(connect, "nc-q", "escalated", detail={"need": "a-different-answer", "question": built})
+    again = api.ws("GET", "/items/nc-q", "viewer").body["question"]["answers"]
+    assert "continue" not in again and "relink" not in again and "resume" not in again, again
+    for answer in ("continue", "relink", "resume"):
+        refused = api.ws("POST", "/items/nc-q/requests", "admin",
+                         {"answer": answer, "reason": "go on"})  # fmt: skip
+        assert refused.status == 422, (answer, refused.body)
     assert api.signals.sent == []
     # The same question on an ordinary item offers the shipped answers, restart among them.
     held(api, "plain-q", "escalated", escalated_with("limit", action="narrow-or-split"))
@@ -850,18 +868,34 @@ def test_a_noncode_item_at_its_drafting_limit_is_offered_no_build_fix_or_check(a
 def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
     """If a build or fix stay is opened for a non-code item all the same, the launch answers
     unrunnable and makes no Job (the launcher has no cluster to make one on)."""
+    from sortyard.kernel import states
     from sortyard.lane.worker import Launcher, Work, WorkerConfig
 
+    noncode_table = states.load(states.noncode_stage_text())
     launcher = Launcher(
         jobs=None,  # type: ignore[arg-type]
         lookup=lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC),
         tokens=lambda repository, permissions: "token",
         config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
         choose=lambda tenant, mode: ("codex", "", None),
+        pinned_table=lambda tenant, item: noncode_table,
     )
     for state in ("building", "fixing", "fixing-checks"):
         got = launcher.launch({"tenant": WS, "item": "nc-q", "state": state, "dispatch": 3})
         assert got is not None and got["outcome"] == "unrunnable", (state, got)
+    # The marker alone does not activate the route: an item pinned to the ordinary table whose
+    # spec says workflow noncode (admitted before the marker meant anything) is built as ever;
+    # its launch goes on past the guard (to the Jobs port, which this launcher has none of).
+    ordinary = Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC),
+        tokens=lambda repository, permissions: "token",
+        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
+        choose=lambda tenant, mode: ("codex", "", None),
+        pinned_table=lambda tenant, item: states.shipped(),
+    )
+    with pytest.raises(AttributeError):
+        ordinary.launch({"tenant": WS, "item": "old", "state": "building", "dispatch": 3})
     # An ordinary item passes the non-code author at once, with no Job.
     plain = Launcher(
         jobs=None,  # type: ignore[arg-type]

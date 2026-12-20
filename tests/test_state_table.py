@@ -824,3 +824,33 @@ def test_the_noncode_table_loads_checks_composes_and_delivers_only_by_accepted()
             load(wrong)
         errors, _ = definitions.check(definitions.STATE_TABLE, wrong)
         assert errors and any("accepted" in error for error in errors)
+
+
+def test_adoption_walks_the_whole_marked_route_of_a_noncode_table() -> None:
+    """sy-noncode-route: adoption (and the pin activation reads, `states.noncode_route`) refuses
+    a table whose marked route skips the committed draft, leads a delivery stop to code work, or
+    leaves a delivery stop no person's exit once code answers are taken away."""
+    from sortyard import definitions
+
+    text = states.noncode_stage_text()
+    assert definitions.check(definitions.STATE_TABLE, text)[0] == []
+    skipped = text.replace(
+        'capacity = "waiting" }\n\n[states.delivery-review]',
+        'capacity = "delivery-review" }\n\n[states.delivery-review]',
+    )
+    to_code = text.replace(
+        'unaccepted = "decision", needs-direction',
+        'unaccepted = "building", needs-direction',
+    )
+    direct_only = text.replace(
+        'needs-direction = ["continue", "withdraw", "wait"]', 'needs-direction = ["direct"]'
+    ).replace('unaccepted = ["continue", "direct", "withdraw", "wait"]', 'unaccepted = ["direct"]')
+    for wrong, said in (
+        (skipped, "no draft"),
+        (to_code, "outside the route"),
+        (direct_only, "no person's exit"),
+    ):
+        assert wrong != text
+        errors, _ = definitions.check(definitions.STATE_TABLE, wrong)
+        assert any(said in error for error in errors), (said, errors)
+        assert states.noncode_route(load(wrong)) is None

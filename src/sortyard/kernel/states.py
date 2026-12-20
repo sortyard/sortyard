@@ -1164,46 +1164,133 @@ def noncode(spec: Mapping[str, Any] | None) -> bool:
     return isinstance(spec, Mapping) and spec.get(NONCODE_KEY) == NONCODE
 
 
-def noncode_answers(table: StateTable | None, offered: tuple[str, ...]) -> tuple[str, ...]:
+def noncode_active(spec: Mapping[str, Any] | None, table: StateTable | None) -> bool:
+    """The one activation of the non-code route (sy-noncode-route): the item's admitted spec
+    marks it (`noncode`; the marker is fixed at admission, `amendItem` refuses to change it) and
+    its pinned table carries a validated non-code route (`noncode_route`). An item pinned to any
+    other table is an ordinary item, whatever its spec says."""
+    return noncode(spec) and noncode_route(table) is not None
+
+
+#: The answers that write an item's inputs (its spec, scope or links) and go on with the grant it
+#: holds: never a non-code item's, whose grant was made on the inputs it was admitted with.
+NONCODE_NEVER = ("change-spec", "re-scope", "relink")
+
+
+def _asked_of(question: Mapping[str, Any] | None, at: str | None) -> str | None:
+    """The state `@asked` and `@origin` send a non-code item back to: the question an escalation
+    recorded, else the question's own state, else the stay a request interrupts (`at`)."""
+    if not isinstance(question, Mapping):
+        return at
+    detail = question.get("detail")
+    asked = detail.get("question") if isinstance(detail, Mapping) else None
+    named = asked.get("state") if isinstance(asked, Mapping) else None
+    named = named if isinstance(named, str) else question.get("state")
+    return named if isinstance(named, str) else at
+
+
+def noncode_answers(
+    table: StateTable | None,
+    offered: tuple[str, ...],
+    question: Mapping[str, Any] | None = None,
+    at: str | None = None,
+) -> tuple[str, ...]:
     """The answers of `offered` a non-code item may be given (sy-noncode-route): none that leads
-    to code work, a state the executor, reviewer, CI adapter or merge adapter owns, or to `@fix`
-    (a build or a fix with a person's words). With no table, the answers to a state, never."""
+    to code work (a state the executor, reviewer, CI adapter or merge adapter owns, or `@fix`),
+    resolving `@asked` and `@origin` to the state they send it back to (`_asked_of`; unknown:
+    refused); none that writes its inputs (`NONCODE_NEVER`). With no table, never any."""
     decider = (
         None if table is None else next((s for s in table.states.values() if s.decision), None)
     )
     if table is None or decider is None:
         return ()
+    back = _asked_of(question, at)
 
     def code(answer: str) -> bool:
         target = decider.next.get(answer)
-        if target is None or target == FIX:
+        if target in (ASKED, ORIGIN):
+            target = back
+        if target is None or target == FIX or answer in NONCODE_NEVER:
             return True
         state = table.states.get(target)
-        return state is not None and state.owner in CODE_OWNERS
+        return state is None or state.owner in CODE_OWNERS or bool(state.decision)
 
     return tuple(answer for answer in offered if not code(answer))
 
 
-def noncode_route(table: StateTable | None) -> State | None:
-    """The table's drafting state when every queue grant enters one the author owns whose
-    `drafted` enters the delivery reviewer, whose `accepted` enters the `delivered` terminal;
-    None when the table has no such non-code route."""
-    if table is None:
-        return None
+def noncode_route_errors(table: StateTable) -> list[str]:
+    """Why `table`'s non-code route is not one a marked item may be pinned to (sy-noncode-route);
+    empty when it is. The full reachable marked route is walked: every queue grant enters one
+    author's drafting; drafting's `drafted` alone enters the delivery reviewer (a committed draft
+    on every review entry, from any state, decision or default); `accepted` alone enters the
+    `delivered` terminal; no outcome or default of a delivery stop leads to code work (drafting's
+    `change`, the unmarked item's way on, aside) or skips a stop; and each person's cause a
+    delivery stop asks (`NONCODE_ANSWERS_BY_CAUSE`, and `limit`) is listed at the decision with
+    an answer a non-code item may be given."""
     queued = [s for s in table.states.values() if s.queue]
     targets = {t for s in queued for t in s.next.values()}
     if not queued or len(targets) != 1:
-        return None
+        return ["the queue grant does not lead to one drafting state"]
     drafting = table.states.get(next(iter(targets)))
     if drafting is None or drafting.owner != AUTHOR_OWNER:
-        return None
+        return ["the queue grant does not lead to a state the author owns"]
     review = table.states.get(drafting.next.get("drafted", ""))
     if review is None or review.owner != DELIVERY_REVIEWER_OWNER:
-        return None
+        return ["drafting's drafted does not lead to a state the delivery reviewer owns"]
     end = table.states.get(review.next.get(ACCEPTED, ""))
     if end is None or not end.terminal or end.lifecycle != DELIVERED:
+        return ["delivery review's accepted does not lead to the delivered terminal"]
+    errors: list[str] = []
+    stops = {drafting.name, review.name}
+    for state in table.states.values():
+        if state.owner in (AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER) and state.name not in stops:
+            errors.append(f"{state.name} is a second delivery stop outside the route")
+        edges = [*state.next.items()]
+        if state.default is not None and state.default.to is not None:
+            edges.append(("default", state.default.to))
+        for outcome, target in edges:
+            entered = table.states.get(target)
+            if target == review.name and (state is not drafting or outcome != "drafted"):
+                errors.append(f"{state.name}'s {outcome} enters {review.name} with no draft")
+            if state.name not in stops or entered is None:
+                continue
+            if state is drafting and outcome == CHANGE:
+                continue
+            if entered.owner in CODE_OWNERS:
+                errors.append(f"{state.name}'s {outcome} leads to {target}, outside the route")
+            if entered.terminal and entered.lifecycle == DELIVERED and outcome != ACCEPTED:
+                errors.append(f"{state.name}'s {outcome} enters {target} unaccepted")
+    decider = next((s for s in table.states.values() if s.decision), None)
+    if decider is None:
+        return [*errors, "no decision a person answers a delivery stop at"]
+    for cause in (*NONCODE_ANSWERS_BY_CAUSE, "limit"):
+        for stop in (drafting, review):
+            question = {"state": stop.name, "cause": cause}
+            kept = noncode_answers(table, decider.answers.get(cause, ()), question)
+            if "withdraw" not in kept and "escalate" not in kept:
+                errors.append(f"a delivery stop's {cause} has no person's exit at {decider.name}")
+                break
+    return errors
+
+
+def noncode_route(table: StateTable | None) -> State | None:
+    """The table's drafting state when its non-code route is whole (`noncode_route_errors`);
+    None when the table has no such route, or one a marked item may not be pinned to."""
+    if table is None or noncode_route_errors(table):
         return None
-    return drafting
+    queued = next(s for s in table.states.values() if s.queue)
+    return table.states[next(iter(queued.next.values()))]
+
+
+def noncode_person_stop(table: StateTable, question: Mapping[str, Any]) -> bool:
+    """Whether a decision's question is one of a delivery stop's mandatory person stops
+    (sy-noncode-route), which come before any policy, item default or table answer: the stop
+    left by its limit with its retries spent, or by an outcome no one read, or a delivery
+    review's second revise (marked person-only by the workflow)."""
+    asked = table.states.get(str(question.get("state")))
+    if asked is None or asked.owner not in (AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER):
+        return False
+    return question.get("cause") not in ("outcome", "request")
 
 
 def one_pass_text() -> str:

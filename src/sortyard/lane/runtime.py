@@ -107,7 +107,7 @@ from sortyard.kernel.preflight import (
     TaskNeeds,
 )
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
-from sortyard.kernel.states import StateTable, from_record, merged_states
+from sortyard.kernel.states import StateTable, from_record, merged_states, noncode_active
 from sortyard.kernel.store import (
     Connect,
     Items,
@@ -525,12 +525,17 @@ def build(
             ).fetchall()
         return tuple(row[0] for row in rows)
 
+    def marked(tenant: str, item: str) -> bool:
+        """Whether the item is on the non-code route (`states.noncode_active`): its planning
+        reads its repository and writes no ref (sy-noncode-route)."""
+        return noncode_active(items.spec(tenant, item).spec, pinned_table(tenant, item))
+
     # The planner (G3) is the preflight too: an item pinned to a table with preflight keeps it.
     preflight = Planner(
         prerequisites=prerequisites,
         lookup=needs,
         probes={
-            REPOSITORY: RepositoryProbe(github),
+            REPOSITORY: RepositoryProbe(github, marked=marked),
             **worker_probes(
                 jobs,
                 config,

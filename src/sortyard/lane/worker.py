@@ -2838,10 +2838,17 @@ class Launcher:
         non-code goes on at once to where the grant led before (`change`), with no Job. A marked
         item's draft Job is part B (sy-noncode-delivery-jobs): none is made here, and the stay
         ends by its limit, at a person's decision."""
-        work = self._lookup(str(call["tenant"]), str(call["item"]))
-        if not states.noncode(work.spec):
+        if not self._noncode(str(call["tenant"]), str(call["item"])):
             return {"outcome": states.CHANGE, "detail": {"phase": "drafting"}}
         return None
+
+    def _noncode(self, tenant: str, item: str) -> bool:
+        """The one activation of the non-code route (`states.noncode_active`): the item's spec
+        (whose marker is fixed at admission) marks it, and the table it is pinned to carries a
+        validated non-code route. An item pinned to any other table is built as ever."""
+        spec = self._lookup(tenant, item).spec
+        table = self._pinned_table(tenant, item) if self._pinned_table is not None else None
+        return states.noncode_active(spec, table)
 
     def design(self, call: Payload) -> Payload | None:
         """The design workflow's designer (SY-DEC-046), routing by one rule: an item whose spec
@@ -2985,7 +2992,7 @@ class Launcher:
             spec = self._lookup(tenant, item).spec
             if spec.get("runner") == admissions.ASK_RUNNER:  # SY-DEC-045: never on the ask
                 return {"outcome": UNRUNNABLE, "detail": {"finding": ASK_UNBUILT}}
-            if states.noncode(spec):  # sy-noncode-route: a non-code item is never built
+            if self._noncode(tenant, item):  # sy-noncode-route: a non-code item is never built
                 return {"outcome": UNRUNNABLE, "detail": {"finding": NONCODE_UNBUILT}}
         # A dispatch whose stay closed already (an owner call that outlived its step, say) makes
         # nothing: the later stay's launch has swept the item's Jobs, so a Job made now would

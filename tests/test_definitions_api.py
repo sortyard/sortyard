@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+import psycopg
 import pytest
 
 from sortyard.api import auth
@@ -177,7 +178,11 @@ def test_a_project_follows_the_noncode_stage_and_an_item_admitted_after_pins_it(
     from tests.worker_harness import LANE
 
     starts = FakeStarts()
-    for handle in running_api(kernel=handlers.Kernel({LANE.name: LANE}, starts)):
+    # As the API service builds it: with a connection of its own, which keeps the item's pin.
+    conninfo: list[str] = []
+    door = handlers.Kernel({LANE.name: LANE}, starts, lambda: psycopg.connect(conninfo[0]))
+    for handle in running_api(kernel=door):
+        conninfo.append(handle.conninfo)
         made = handle.ws(
             "POST",
             f"{BASE}/versions",
@@ -210,3 +215,26 @@ def test_a_project_follows_the_noncode_stage_and_an_item_admitted_after_pins_it(
         pinned = starts.tables["ITEM-N"]
         assert states.noncode_route(pinned) is not None
         assert set(pinned.states) == set(table.states)
+        # The pin kept in the ledger is the one later reads (getItem, the launcher) go by.
+        with psycopg.connect(handle.conninfo) as conn:
+            (record,) = conn.execute(
+                "SELECT table_record FROM sortyard.item_pin WHERE item_id = %s", ("ITEM-N",)
+            ).fetchone()
+        kept = states.from_record(record)
+        assert states.noncode_route(kept) is not None and "delivered" in kept.states
+        # A marked item admitted under it is admitted, and pins it too.
+        marked = handle.ws(
+            "POST",
+            "/items",
+            "operator",
+            {
+                "id": "ITEM-M",
+                "project_id": "proj-a",
+                "title": "a marked non-code item",
+                "lane": LANE.name,
+                "repository": "walwarden/app",
+                "spec": {**SPEC, "workflow": "noncode"},
+            },
+        )
+        assert marked.status == 201, marked.body
+        assert states.noncode_route(starts.tables["ITEM-M"]) is not None

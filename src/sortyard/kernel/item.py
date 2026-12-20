@@ -78,7 +78,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed, WorkflowNotFound
-from sortyard.kernel import drain
+from sortyard.kernel import drain, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
     ASKED,
@@ -1148,6 +1148,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
     reviewed = False  # a review stay gave its verdict (D3: where `@fix` leads)
+    revised = 0  # a non-code delivery review's revise outcomes (sy-noncode-route)
     # A person-only outcome on a table with no decision state: the item holds for a person.
     person_stop = False
     # A person-only hold (R9: a review result no one read whole, a held security or data-loss
@@ -1401,6 +1402,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # auto-direct, policy or default is read: it goes to a person whatever the table
             # lists. No selection below may precede this branch.
             only_person = not requested and _person_only_question(question)
+            # A delivery stop's mandatory person stop (sy-noncode-route: its retries spent, an
+            # outcome no one read): a person's, before any policy, default or table answer.
+            noncode_stop = not requested and states.noncode_person_stop(table, question)
+            only_person = only_person or noncode_stop
             # A question whose outcome the table answers direct itself (`auto-direct`,
             # sy-fix-diff-hold-auto-direct), the first time on the item: one more fix round with
             # the held review's findings, whole, as a person's direct with carry_held hands them.
@@ -1483,7 +1488,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     or _person_only_question(question)
                 )
                 and ctx.patched(PERSON_STOP_PATCH)
-            )
+            ) or noncode_stop
             escalate = escalate or (held_question and only_person)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
@@ -1881,6 +1886,16 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
+            if state.owner == states.DELIVERY_REVIEWER_OWNER and outcome[0] == "revise":
+                # A delivery review's second revise (sy-noncode-route) is a person's stop: the
+                # draft goes back to its author once, never round again without a person.
+                revised += 1
+                if revised > 1:
+                    why = "a second revise of the deliverable: a person answers"
+                    outcome = (
+                        outcome[0],
+                        {**outcome[1], "reason": why, policies.PERSON_ONLY_MARK: True},
+                    )
             # A person-only outcome (R9, review-result-lost-on-repack), read before any route.
             person = _person_only(ctx, outcome)
             if state.name in rules.review and outcome[0] in VERDICTS:

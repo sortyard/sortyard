@@ -3087,12 +3087,19 @@ def item_answers(table_record: Any) -> Mapping[str, Any]:
     return states.decision_answers(states.from_record(table_record))
 
 
-def noncode_fits(table_record: Any, spec: Any, fits: Sequence[str]) -> tuple[str, ...]:
-    """`fits` as a non-code item (sy-noncode-route) is offered them: none that leads to a
-    build, a check, a fix or a merge; `fits` itself for any other item."""
-    if not states.noncode(spec):
+def noncode_fits(
+    table_record: Any, spec: Any, fits: Sequence[str], detail: Any = None, at: Any = None
+) -> tuple[str, ...]:
+    """`fits` as a non-code item (sy-noncode-route, `states.noncode_active`: its marker and a
+    validated non-code pin) is offered them: none that leads to a build, a check, a fix or a
+    merge, `@asked` and `@origin` resolved to where the open question sends it (else the stay
+    `at`, which a request interrupts), and none that writes its inputs; `fits` itself for any
+    other item."""
+    table = pinned_table(table_record)
+    if not states.noncode_active(spec if isinstance(spec, Mapping) else None, table):
         return tuple(fits)
-    return states.noncode_answers(pinned_table(table_record), tuple(fits))
+    question = open_question(detail)
+    return states.noncode_answers(table, tuple(fits), question, at if isinstance(at, str) else None)
 
 
 def question_answers(table_record: Any, detail: Any, spec: Any = None) -> Doc | None:
@@ -3105,7 +3112,7 @@ def question_answers(table_record: Any, detail: Any, spec: Any = None) -> Doc | 
     fits = policies.offered(offered, cause, pinned_table(table_record))
     if not offered and not fits:
         return None
-    fits = noncode_fits(table_record, spec, fits)
+    fits = noncode_fits(table_record, spec, fits, detail)
     return {"cause": cause, "answers": list(fits)}
 
 
@@ -3441,7 +3448,7 @@ def answer_checked(
     question = open_question(row["detail"])
     cause = policies.cause_of(question)
     fits = policies.offered(offered_by, cause, pinned_table(row["table_record"]))
-    fits = noncode_fits(row["table_record"], row["spec"], fits)
+    fits = noncode_fits(row["table_record"], row["spec"], fits, row["detail"], row["state"])
     if answer not in fits:
         raise ApiError(
             422,
