@@ -4139,6 +4139,72 @@
       }
      }
     }
+   },
+   "patch": {
+    "consumes": [
+     "application/json-patch+json",
+     "application/merge-patch+json",
+     "application/strategic-merge-patch+json",
+     "application/apply-patch+yaml"
+    ],
+    "operationId": "patchCoreV1NamespacedConfigMap",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "body",
+      "name": "body",
+      "required": true,
+      "schema": {
+       "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Patch"
+      }
+     },
+     {
+      "in": "query",
+      "name": "dryRun"
+     },
+     {
+      "in": "query",
+      "name": "fieldManager"
+     },
+     {
+      "in": "query",
+      "name": "fieldValidation"
+     },
+     {
+      "in": "query",
+      "name": "force"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.ConfigMap"
+      }
+     },
+     "201": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.ConfigMap"
+      }
+     }
+    }
    }
   },
   "/api/v1/namespaces/{namespace}/pods": {

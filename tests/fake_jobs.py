@@ -499,6 +499,27 @@ class FakeCluster:
             elif not self._pods_of(current):
                 self._make_pod(current)  # let go of its suspension: its controller makes one
             return 200, copy.deepcopy(current)
+        if method == "PATCH" and resource == "configmap":
+            # A JSON merge patch of a ConfigMap's owners (a brief written before its Job, given
+            # to it): the list is replaced whole; a resourceVersion is a precondition.
+            meta = request.get("metadata") or {}
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(
+                    409, "Conflict", f'{resource}s "{name}": the object has been modified'
+                )
+            merged = copy.deepcopy(current)
+            if set(request) - {"metadata"} or set(meta) - {"ownerReferences", "resourceVersion"}:
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            merged["metadata"]["ownerReferences"] = meta.get("ownerReferences") or []
+            if self.contract.errors("io.k8s.api.core.v1.ConfigMap", merged):
+                self.violations.append(f"{what}: the patch is not one the fake applies")
+                return self._status(422, "Invalid", "patch refused")
+            self._serial += 1
+            merged["metadata"]["resourceVersion"] = str(self._serial)
+            self.objects[(resource, name)] = merged
+            return 200, copy.deepcopy(merged)
         if method == "PATCH":
             # A JSON merge patch (RFC 7386) of a Secret's labels, annotations and data: a null
             # removes a key. Anything else in a patch is refused.

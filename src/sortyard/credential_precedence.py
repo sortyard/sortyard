@@ -1542,11 +1542,13 @@ def record_worker_acts(
         else None
     )
     if run is None:
-        # A stay with no run binding (spec, design, design-review; a model stage not bound):
-        # its push, report and unstarted delete are not audited here, as before; a resumed
-        # release is, as every Job kind shares the one release path (`Launcher.release`): by
-        # the worker's service account on behalf of the workspace's system principal.
-        acts = {"released": acts.get("released")}
+        # A stay with no run binding (spec, design, design-review; a build, fix or review not
+        # bound): its push and report are not audited here, as before; every deletion of a Job
+        # with no result collected is (its pod never started: R4's recorded exception; a
+        # release resumed), as every Job kind shares the one release path (`Launcher.release`):
+        # bound to the item and its dispatch, by the worker's service account on behalf of the
+        # workspace's system principal.
+        acts = {"released": acts.get("released"), "unstarted": acts.get("unstarted")}
         if not any(acts.values()):
             return []
     _audit_lock(conn, run.id if run else f"{workspace_id}:{item_id}", job)
@@ -1592,7 +1594,14 @@ def record_worker_acts(
             action=action,
             transition=action,
             before=None,
-            after={**after, "stage": stage, "attempt": attempt, "job": job, **where},
+            after={
+                **after,
+                "stage": stage,
+                "dispatch": dispatch,
+                "attempt": attempt,
+                "job": job,
+                **where,
+            },
             facts={**after, "attempt": attempt},
             channel="system",
             **(run_parties(run) if run else {}),

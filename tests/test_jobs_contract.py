@@ -743,7 +743,7 @@ def test_case_1_a_stay_closed_between_uid_verification_and_publication_never_sta
             held = _Stay()
             launcher._holding = held.holding
             name = job_name(TENANT, "ITEM-1", 1)
-            w.cluster.before[("POST", "/configmaps")] = held.close
+            w.cluster.before[("POST", "/secrets")] = held.close
             assert launcher.launch(stay(1)) is None
             made = w.cluster.get("job", name)
             assert made["spec"]["suspend"] is True and _pods(w, name) == []
@@ -754,6 +754,40 @@ def test_case_1_a_stay_closed_between_uid_verification_and_publication_never_sta
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == [] and _pods(w, name) == []
             assert _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("at", ["before the brief", "after the brief", "brief unanswered"])
+@requires_postgres
+def test_case_1_a_stay_closed_before_its_job_is_made_leaves_no_brief_and_no_job(at: str) -> None:
+    """CASE 1: the brief ConfigMap is written before the Job, under the exact open stay's hold.
+    The stay closes before the brief is written (no brief, no Job), or while its write is in
+    flight, its hold lost (the write answered or not: no Job, and the brief, which no pod can
+    have mounted, is withdrawn). A sweep at the item's end finds nothing to release."""
+    from sortyard.lane.jobs import JobsError
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            if at == "before the brief":
+                held.close()
+                assert launcher.launch(stay(1)) is None
+            elif at == "after the brief":
+                w.cluster.before[("POST", "/configmaps")] = held.close
+                assert launcher.launch(stay(1)) is None
+            else:
+                w.cluster.before[("POST", "/configmaps")] = held.close
+                w.cluster.refuse_named[("POST", "configmap", name)] = 503
+                with pytest.raises(JobsError):
+                    launcher.launch(stay(1))
+                del w.cluster.refuse_named[("POST", "configmap", name)]
+                assert launcher.launch(stay(1)) is None  # retried: the stay is closed
+            assert w.cluster.names("configmap") == []
+            assert w.cluster.names("job") == [] and _pods(w, name) == []
+            assert _sweep(launcher) == [] and _deletions(connect, name) == []
 
 
 @pytest.mark.parametrize("closes", [True, False])
@@ -952,7 +986,9 @@ def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_publi
     with cluster_with_lane_secrets() as cluster:
         jobs = client(cluster)
         name = "sy-race-1"
-        jobs.launch(job(name), brief="{}", token=mint, stamp="1", still=lambda: False)
+        stay = {"open": True}
+        cluster.before[("POST", "/secrets")] = lambda: stay.update(open=False)  # Job made
+        jobs.launch(job(name), brief="{}", token=mint, stamp="1", still=lambda: stay["open"])
         assert cluster.get("job", name)["spec"]["suspend"] is True
         status = jobs.results(name)
         assert status is not None and status.unstarted and status.final
@@ -974,13 +1010,15 @@ def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_publi
             assert not [p for p in cluster.names("pod") if p.startswith(name)]
 
 
-@pytest.mark.parametrize("stage", ["build"])
+@pytest.mark.parametrize("stage", ["build", "fix", "review"])
 @requires_postgres
 def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lost(
     stage: str,
 ) -> None:
     """CASE 1: release deletes a Job whose stay closed before it was published, and the delete
-    commits with its reply lost: the never-started audit record is there all the same."""
+    commits with its reply lost: the never-started audit record is there all the same, for a
+    stage whose run is bound (build) and for ones whose run has no binding (fix, review: bound
+    to the item and its dispatch)."""
     from sortyard.lane.worker import STAGE_LABEL
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
@@ -990,7 +1028,7 @@ def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lo
             held = _Stay()
             launcher._holding = held.holding
             name = job_name(TENANT, "ITEM-1", 1)
-            w.cluster.before[("POST", "/configmaps")] = held.close
+            w.cluster.before[("POST", "/jobs")] = held.close
             assert launcher.launch(stay(1)) is None
             w.cluster.objects[("job", name)]["metadata"]["labels"][STAGE_LABEL] = stage
             w.cluster.defer.add(("DELETE", "job", name))
@@ -999,3 +1037,14 @@ def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lo
             assert w.cluster.names("job") == []
             assert _deletions(connect, name) == [NEVER]
             assert _sweep(launcher) == [] and _deletions(connect, name) == [NEVER]
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+                    " AND action = 'delete' AND doc -> 'after' ->> 'job' = %s",
+                    [TENANT, name],
+                ).fetchone()
+            assert row is not None
+            doc = row[0]
+            assert doc["object"]["id"] == "ITEM-1"
+            assert doc["after"]["stage"] == stage and doc["after"]["dispatch"] == 1
+            assert (doc.get("run_id") is None) == (stage != "build")

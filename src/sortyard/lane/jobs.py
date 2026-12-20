@@ -102,6 +102,11 @@ class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
 
 
+class Answered(JobsError):
+    """The API server answered the request with a client error (4xx): it did not commit, and
+    never will (unlike a request with no answer, which may still be pending)."""
+
+
 class Uncollected(JobsError):
     """A delete found a pod of the Job whose results were not collected as read (a replacement,
     one changed since, one still running): nothing was deleted, and the Job is kept."""
@@ -191,12 +196,14 @@ class Jobs(Protocol):
         ``history`` (the item's earlier rounds the brief was made with, as JSON): kept in the
         Job's own Secret `<job>-history` (`history`), never on the Job's annotations.
 
-        True when this call created the Job, false when it was already there. A `brief` that is a
-        function (Job -> str) is given the Job the cluster holds, so a call that lost the race
-        to create it publishes the brief of the Job that won.
+        True when this call created the Job, false when it was already there (or none was made:
+        its stay closed). A `brief` that is a function (manifest -> str) is given the manifest.
 
-        The Job is made suspended, so it makes no pod until its brief and secrets are there,
-        owned by the uid read back; then it is published (its suspension taken off, as the
+        The brief ConfigMap is written first, under the hold of the exact open stay (``still``
+        asked before it and after its answer: a write the hold did not hold across makes no Job,
+        and a stay closed before it makes no brief either); then the Job is made suspended, so
+        it makes no pod until its secrets are there, and its brief and secrets are owned by the
+        uid read back; then it is published (its suspension taken off, as the
         version read) only when ``still()`` answers that the stay it is launched for is open
         and held (the caller holds that stay across the call). Otherwise it stays suspended
         and never starts: its release reads it as a Job whose pod never started. A retry
@@ -494,7 +501,8 @@ class KubeJobs:
             with error:
                 if error.code in (absent if isinstance(absent, tuple) else (absent,)):
                     return None
-                raise JobsError(f"{what} answered {error.code} {error.reason}") from None
+                failed = Answered if 400 <= error.code < 500 else JobsError
+                raise failed(f"{what} answered {error.code} {error.reason}") from None
         except (OSError, ValueError) as error:
             raise JobsError(f"{what} failed: {type(error).__name__}") from None
 
@@ -515,26 +523,39 @@ class KubeJobs:
         still: Callable[[], bool] | None = None,
     ) -> bool:
         name = job["metadata"]["name"]
+        labels = dict(job["metadata"].get("labels") or {})
+        # The brief first, and only under the hold of the exact open stay (the caller holds
+        # it across this call: the kernel share-locks the item's row, so the workflow cannot
+        # close the stay while the write is in flight). The write counts only when the hold
+        # held across it, asked after its answer (a hold is lost for good once its connection
+        # is): then the stay was open when it committed. A stay closed before it makes no
+        # brief and no Job; one whose write had no answer, or whose hold was lost across it,
+        # makes no Job, and its brief is withdrawn (no Job, so no pod has mounted it).
+        if not _holds(still):
+            return False
+        if not self._brief(name, labels, brief(job) if callable(brief) else brief, still):
+            return False
         # Made suspended: its controller makes no pod until it is published (`_publish`), so a
         # Job whose stay closed before that never starts, and its release reads it as one
         # whose pod never started (no pod, suspended: `_status`).
         spec = {**job["spec"], "suspend": True}
-        created = self._call("POST", f"{self._batch}/jobs", {**job, "spec": spec}, absent=409)
+        try:
+            created = self._call("POST", f"{self._batch}/jobs", {**job, "spec": spec}, absent=409)
+        except Answered:
+            # Refused for good: no Job of this request will ever mount the brief written for
+            # it (one with no answer may still land, so its brief is kept for it).
+            self._withdraw_brief(name)
+            raise
         current = created or self.get(name)
-        if current is None or _phase(current) != RUNNING:
-            return created is not None  # ended (or gone again): nothing is put back
-        # What follows is owned by the uid read here: the Job that is there now.
+        if current is None:
+            return created is not None  # gone again: nothing is put back
+        # What follows is owned by the uid read here: the Job that is there now, its brief too.
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
-        labels = dict(job["metadata"].get("labels") or {})
+        self._own_brief(name, owner)
+        if _phase(current) != RUNNING:
+            return created is not None  # ended: nothing is put back
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
-        config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
-        self._call(
-            "POST",
-            f"{self._core}/configmaps",
-            {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
-            absent=409,
-        )
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
@@ -573,6 +594,48 @@ class KubeJobs:
                 raise
         self._publish(current, still)
         return created is not None
+
+    def _brief(
+        self, name: str, labels: Mapping[str, str], text: str, still: Callable[[], bool] | None
+    ) -> bool:
+        """Create the Job `name`'s brief ConfigMap before its Job, under its stay's hold
+        (`launch`): true when it is there and the hold held across its write, so the stay was
+        open when it committed. False otherwise, with the brief withdrawn when no Job of the
+        name is there (so no pod can have mounted it); a brief a Job already has is never
+        deleted here (a retry's, whose earlier write made the Job)."""
+        config: dict[str, Any] = {"apiVersion": "v1", "kind": "ConfigMap"}
+        config["metadata"] = {"name": name, "labels": dict(labels)}
+        path = f"{self._core}/configmaps"
+        try:
+            self._call("POST", path, {**config, "data": {BRIEF_KEY: text}}, absent=409)
+        except JobsError:
+            if not _holds(still):
+                self._withdraw_brief(name)
+            raise
+        if _holds(still):
+            return True
+        self._withdraw_brief(name)
+        return False
+
+    def _withdraw_brief(self, name: str) -> None:
+        """Delete the brief of a Job never made (no Job of the name: no pod mounted it)."""
+        if self.get(name) is None:
+            self._call("DELETE", f"{self._core}/configmaps/{name}", absent=404)
+
+    def _own_brief(self, name: str, owner: Mapping[str, Any]) -> None:
+        """Give the brief written before its Job (`_brief`) to the Job (`owner`), so it goes
+        with it; as the version read, and only a brief no Job owns yet."""
+        path = f"{self._core}/configmaps/{name}"
+        for _ in range(SWEEPS):
+            held = self._call("GET", path, absent=404)
+            meta = (held or {}).get("metadata") or {}
+            if held is None or meta.get("ownerReferences"):
+                return
+            patch = {"metadata": {"resourceVersion": meta.get("resourceVersion")}}
+            patch["metadata"]["ownerReferences"] = [dict(owner)]
+            if self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH):
+                return
+        raise JobsError(f"PATCH {path} failed: its version kept moving")
 
     def publish(self, name: str, still: Callable[[], bool] | None) -> None:
         current = self.get(name)
