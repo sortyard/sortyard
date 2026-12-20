@@ -882,7 +882,9 @@ def test_finding_case_3_a_workflow_parsed_past_the_cutoff_is_no_evidence() -> No
         assert time.monotonic() - began < 50
 
 
-# sy-hung-ci-caught-in-an-hour: a run GitHub ended at its job's timeout-minutes is red.
+# sy-hung-ci-caught-in-an-hour: a run GitHub ended at its job's timeout-minutes is a cancelled run
+# like any other (GitHub cannot be told apart from a person cancelling it at the same minute): it
+# is re-run once, never sent to a fix as red.
 
 TIMED = WORKFLOW.replace(
     b"    runs-on: ubuntu-latest\n", b"    runs-on: ubuntu-latest\n    timeout-minutes: 60\n"
@@ -910,18 +912,11 @@ def ended_after(minutes: int, workflow: bytes = TIMED) -> Iterator[tuple[World, 
         yield w, CiAdapter(w.port, w.target_of, lambda: False, count=saved.count), saved
 
 
-def test_a_run_github_ended_at_its_job_timeout_is_red_not_re_run() -> None:
-    with ended_after(60) as (w, ci, saved):
-        w.fake.fail_next(Fault(422), operation="pulls/update-branch")  # already up to date
-        seen = look(ci, saved)
-        assert seen.outcome == "red" and seen.detail["failed"] == ["test"]
-        assert "timeout-minutes (60)" in seen.detail["timed_out"]["test"]
-        assert rerun_paths(w) == [] and w.repo.reruns == []
-
-
-def test_a_run_cancelled_before_its_job_timeout_is_still_re_run() -> None:
-    for minutes, workflow in ((12, TIMED), (60, WORKFLOW)):  # WORKFLOW: GitHub's 360m default
+def test_a_run_cancelled_at_or_before_its_job_timeout_is_re_run_once_never_red() -> None:
+    for minutes, workflow in ((60, TIMED), (75, TIMED), (12, TIMED), (60, WORKFLOW)):
         with ended_after(minutes, workflow) as (w, ci, saved):
+            w.fake.fail_next(Fault(422), operation="pulls/update-branch")  # already up to date
             seen = look(ci, saved)
+            assert seen.outcome != "red", minutes
             assert seen.outcome is None and seen.detail["waiting"] == ASKED, minutes
-            assert len(rerun_paths(w)) == 1
+            assert len(rerun_paths(w)) == 1, minutes

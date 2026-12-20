@@ -1091,10 +1091,11 @@ def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
     whole minute, no shorter than the state's own limit (the floor) and no longer than its
     ceiling. Its `running` ceiling is worked out too: `longest` with `RUNNING_MARGIN`, rounded
     up to a whole minute, between `RUNNING_FLOOR` (and the limit) and the table's own ceiling.
-    The table itself with no history, and a state without the key is unchanged (a
-    table adopted before it keeps its limits). A lane's check-limit is applied instead of this
-    (`with_checking_limit`), never on top."""
-    if longest is None or longest <= 0:
+    The table itself with no history (None; a kept run of zero seconds is history, and gets
+    the floor), and a state without the key is unchanged (a table adopted before it keeps its
+    limits). A lane's check-limit is applied instead of this (`with_checking_limit`), never on
+    top."""
+    if longest is None or longest < 0:
         return table
     step = HISTORY_STEP
     wanted = timedelta(seconds=-(-int(longest * HISTORY_MARGIN) // step) * step)

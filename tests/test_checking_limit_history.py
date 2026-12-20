@@ -143,6 +143,10 @@ def test_a_lanes_explicit_check_limit_still_wins(api: Api, starts: FakeStarts) -
     items.record_durations(REPO, "main", "h1", [took(31 * 60, run_id=7)])
     admit_ok(api, "ITEM-1", lane=SLOW_LANE.name)
     assert limits(starts.tables["ITEM-1"]) == dict.fromkeys(CI_STATES, timedelta(minutes=150))
+    # Its ceiling is the table's 3h, whatever the history (sy-hung-ci-caught-in-an-hour).
+    assert {n: starts.tables["ITEM-1"].states[n].running for n in CI_STATES} == dict.fromkeys(
+        CI_STATES, CEILING
+    )
 
 
 def test_a_lanes_check_limit_wins_without_a_database_too() -> None:
@@ -428,6 +432,7 @@ def test_the_running_ceiling_is_twice_the_longest_run_between_30m_and_3h() -> No
     )
     assert ceilings(states.with_history_limit(SHIPPED, None)) == dict.fromkeys(CI_STATES, CEILING)
     assert ceilings(states.with_history_limit(SHIPPED, 90)) == dict.fromkeys(CI_STATES, THIRTY)
+    assert ceilings(states.with_history_limit(SHIPPED, 0)) == dict.fromkeys(CI_STATES, THIRTY)
     assert ceilings(states.with_history_limit(SHIPPED, 5 * 3600)) == dict.fromkeys(
         CI_STATES, CEILING
     )
@@ -438,44 +443,99 @@ def test_the_running_ceiling_is_twice_the_longest_run_between_30m_and_3h() -> No
     assert ceilings(again) == dict.fromkeys(CI_STATES, SIXTY_FOUR)
 
 
-@requires_postgres
-def test_an_item_admitted_with_runs_of_24_to_32_minutes_gets_a_64m_ceiling(
-    api: Api, starts: FakeStarts
-) -> None:
-    admit_ok(api, "ITEM-0")
-    assert ceilings(starts.tables["ITEM-0"]) == dict.fromkeys(CI_STATES, CEILING)  # no history
+def admitted(api: Api, starts: FakeStarts, item: str, minutes: tuple[float, ...]) -> Any:
+    """Admit `item` over the API after the CI adapter kept runs of `minutes` for the base (none:
+    no history), and return the state table its workflow is started on."""
     items = Items(lambda: psycopg.connect(api.conninfo, autocommit=True))
-    for run_id, minutes in enumerate((24, 27, 32, 29), start=1):
-        items.record_durations(REPO, "main", "h1", [took(minutes * 60, run_id=run_id)])
-    admit_ok(api, "ITEM-1")
-    table = starts.tables["ITEM-1"]
-    assert ceilings(table) == dict.fromkeys(CI_STATES, SIXTY_FOUR)
-    assert limits(table) == dict.fromkeys(CI_STATES, timedelta(minutes=48))
-    # A lane's check-limit is unchanged by this: its table keeps the 3h ceiling.
-    admit_ok(api, "ITEM-2", lane=SLOW_LANE.name)
-    assert ceilings(starts.tables["ITEM-2"]) == dict.fromkeys(CI_STATES, CEILING)
+    for n, each in enumerate(minutes):
+        run = took(each * 60, run_id=n + 1)
+        items.record_durations(REPO, "main", f"{item}-h{n}", [run])
+    admit_ok(api, item)
+    return starts.tables[item]
 
 
-def test_a_run_still_in_progress_at_the_64m_ceiling_gets_the_default() -> None:
-    table = states.with_history_limit(SHIPPED, 32 * 60)  # limit 48m, ceiling 64m
-    fakes = Fakes(script={"checking": [SILENT, *[RUN] * 40]})
+class Hung(Fakes):
+    """The CI adapter of a run that never finishes: it takes each dispatch of checking (the
+    first, and the re-run the default asks for), and at every look at a limit the run is still
+    in progress."""
 
-    async def scenario() -> Any:
+    def owner(self, call: Any) -> Any:
+        if call["state"] != "checking":
+            return super().owner(call)
+        self.calls.append(call)
+        return RUN if call["cause"] == LIMIT_STATUS else SILENT
+
+
+def hung_until_decision(table: states.StateTable) -> tuple[list[float], Fakes]:
+    """Run the item's workflow on `table` with its check run never finishing (`Hung`). The
+    clock moves a minute at a time until the item reaches decision. Returned: the minutes at
+    which each limit passed (its default applied), and the fakes (what the owner was asked,
+    every state entered)."""
+    fakes = Hung()
+
+    async def scenario() -> list[float]:
         async with kernel(fakes, table) as k:
+            began = await k.clock.now()
             identifier = await k.start(table=table)
             await k.idle_in(identifier, "checking")
-            for _ in range(8):  # 80 minutes, ten at a time
-                await k.clock.advance(TEN)
-                await asyncio.sleep(0.05)
-            await until(
-                lambda: asyncio.sleep(0, [e for e in fakes.events if e["cause"] == "limit"]),
-                bool,
-                "the default at the 64m ceiling",
-            )
-            return [e for e in fakes.events if e["cause"] == "limit"]
+            passed: list[float] = []
+            for _ in range(8 * 60):
+                if "decision" in fakes.states():
+                    return passed
+                seen = len([e for e in fakes.events if e["cause"] == "limit"])
+                await k.clock.advance(timedelta(minutes=1))
+                await asyncio.sleep(0.03)
+                limits_ = [e for e in fakes.events if e["cause"] == "limit"]
+                if len(limits_) > seen:
+                    now = await k.clock.now()
+                    passed.append((now - began).total_seconds() / 60)
+                    await until(
+                        lambda: asyncio.sleep(0, fakes.states()),
+                        lambda moved: moved[-1:] in (["checking"], ["decision"]),
+                        "the stay's default applied",
+                    )
+            raise AssertionError(f"never reached decision: {fakes.states()}")
 
-    passed = asyncio.run(scenario())
-    assert passed[0]["from_state"] == "checking" and passed[0]["action"] == "rerun-checks"
-    asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
-    # The dispatch, the probe at the 10m start window, at 48m, then the ceiling: not 3h of looks.
-    assert len(asked) <= 5
+    return asyncio.run(scenario()), fakes
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("minutes", "ceiling"),
+    [
+        ((24, 27, 32, 29), SIXTY_FOUR),  # the day's runs: twice 32 minutes
+        ((), CEILING),  # no history: the 3h maximum
+        ((1.5,), THIRTY),  # a quick check: never below 30m
+        ((0,), THIRTY),  # a run kept at zero seconds is history too: the floor, not 3h
+    ],
+)
+def test_a_hung_run_is_retried_once_at_the_ceiling_from_history_then_decided(
+    api: Api, starts: FakeStarts, minutes: tuple[float, ...], ceiling: timedelta
+) -> None:
+    """CASE 2-3: an item admitted (over the API) to a repository whose recent runs took
+    `minutes` waits on a run still in progress up to its ceiling; there the stay takes its
+    default: checks re-run once, then decision."""
+    table = admitted(api, starts, "ITEM-1", minutes)
+    assert ceilings(table) == dict.fromkeys(CI_STATES, ceiling)
+
+    passed, fakes = hung_until_decision(table)
+
+    expected = ceiling.total_seconds() / 60
+    limit = table.states["checking"].limit
+    assert limit is not None and limit.duration is not None
+    retry = limit.duration.total_seconds() / 60
+    # The first default at the ceiling, not 3h of looks; the one re-run waits one limit more (the
+    # ceiling counts from when the stay began, as today), then the item goes to decision.
+    assert len(passed) == 2, passed
+    assert expected <= passed[0] < expected + 2, passed
+    assert expected + retry <= passed[1] < expected + retry + 3, passed
+    # The item's history to the decision: checking, checking again (the one re-run), decision.
+    states_ = fakes.states()
+    upto = fakes.events[: states_.index("decision") + 1]
+    assert [e["state"] for e in upto][-3:] == ["checking", "checking", "decision"], states_
+    assert [(e["cause"], e["action"]) for e in upto[-2:]] == [("limit", "rerun-checks")] * 2
+    assert [e["from_state"] for e in upto if e["cause"] == "limit"] == ["checking", "checking"]
+    assert {c["attempt"] for c in fakes.calls_for("checking") if c["cause"] != "decision"} == {
+        1,
+        2,
+    }
