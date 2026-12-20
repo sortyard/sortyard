@@ -1923,6 +1923,42 @@ def test_a_security_finding_a_fix_after_a_scope_waive_introduces_stops_for_a_per
     asyncio.run(scenario())
 
 
+@requires_postgres
+def test_a_plain_retry_after_a_scope_waive_and_a_refusal_holds_its_security_finding(
+    tmp_path: pathlib.Path,
+) -> None:
+    """plain-scope-waive-bypasses-hold (R9): after the waive (which leaves no finding open),
+    the head fails its checks and is fixed; the review of the fix's diff is refused, and the
+    plain retry after it reports a security finding. The item has had its fix round, so the
+    finding goes to a person (`unanswered-after-fix`), never to another automatic fixer."""
+
+    async def scenario() -> None:
+        actions = {**GROWTH_ACTIONS, "review": "review-growth-accept-then-refuse-plain"}
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
+            service = Service(w)
+            try:
+                await _held_on_growth(w, service)
+                held = len(w.path("ITEM-1"))
+                _red_waived_head(w)
+                _answer(w, "waive")
+                await drive(w, service, _ended_after(w, held), "the plain retry's stop")
+            finally:
+                await service.kill()
+            after = w.path("ITEM-1")[held:]
+            assert after[-1] == "escalated" and after.count("fixing") == 1, after
+            assert "merged" not in after, after
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            assert [b.get("brief") for b in reviews].count("plain") == 1, reviews
+            assert reviews[-1].get("brief") == "plain", reviews[-1]
+            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+            assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            holds = [r for r in runs if r["detail"].get("cause") == "unanswered-after-fix"]
+            assert [f["kind"] for f in holds[-1]["detail"]["findings"]] == ["security"], holds
+
+    asyncio.run(scenario())
+
+
 def test_a_review_after_a_scope_waive_is_bounded_before_its_growth_is_judged() -> None:
     """R9 after the waive, as the launcher observes the review of the next fix's diff (no
     earlier findings, since the waive closed the hold): a security finding the fix introduced,
@@ -3367,3 +3403,24 @@ def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told
             assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_refusal_of_the_plain_retry_escalates_with_the_refused_answers(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-plain-retry-fresh-review CASE 4: the review of the fix's diff is refused, the decision
+    resumes it with one plain brief, and that one is refused too: the item is escalated as a
+    second refusal is today, never merging, and the person is offered the refused answers."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated" and "merged" not in path, path
+        reviews = [b for b in w.ran if b["mode"] == "review"]
+        assert [b.get("brief") for b in reviews] == [None, None, "plain"], reviews
+        outcomes = [e["facts"].get("outcome") for e in w.timeline("ITEM-1")]
+        assert outcomes.count("refused") == 2, outcomes
+        body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+        answers = list(load(BEFORE_AUTO).states["decision"].answers["refused"])
+        assert body["question"] == {"cause": "refused", "answers": answers}, body
+
+    asyncio.run(_run(tmp_path, "review-security-refuse-plain:refuse", check))

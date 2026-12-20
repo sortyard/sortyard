@@ -1826,6 +1826,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # default, as at its limit when only its report was lost (route "retry"), else as an
             # owner that failed.
             route = outcome[1].get("route")
+            noticed = outcome[1].get("noticed")
+            if route == "retry" and isinstance(noticed, list) and noticed:
+                # What a review noticed that blocks nothing (a plain retry's approval, which is
+                # no verdict: sy-plain-retry-fresh-review) is kept on its own run as it closes,
+                # as a verify round's notes are, so the findings filer still files it (R9).
+                here["left_detail"] = {"noticed": list(noticed)}
             ended, outcome = str(outcome[1].get("reason") or "ended")[:500], None
             cause = "limit" if route == "retry" else "owner-failed"
             if route != "retry":  # the table's failure destination: no retry is spent on it

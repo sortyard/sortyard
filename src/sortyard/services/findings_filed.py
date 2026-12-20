@@ -266,6 +266,8 @@ def records(
             run = _sequence(stay)
             offset = _noticed_before(detail)
             offset += len(_findings(_mapping(_mapping(after).get("detail")).get("noticed")))
+        elif stay.get("state") == "reviewing":  # kept on its own run: a plain retry's approval
+            run, offset = _sequence(stay), 0  # (sy-plain-retry-fresh-review), its round's own
         else:
             run = run_of_review
             offset = _noticed_before(_mapping(review.get("detail"))) if review else 0

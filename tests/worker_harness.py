@@ -524,6 +524,26 @@ elif action == "review-growth-accept-then-security":
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
+elif action == "review-growth-accept-then-refuse-plain":
+    # sy-plain-retry-fresh-review, plain-scope-waive-bypasses-hold: as review-growth-accept,
+    # until the review of a fix after the waive (its growth names no `unlisted` entry): it is
+    # refused; the plain retry after it reports a security problem of its own.
+    handed = brief()
+    grown = handed.get("scope_growth") or []
+    text = handed.get("text", "")
+    if handed.get("brief") == "plain" or "This is a code review of the change on" in text:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "plain-new", "text": "The change opens a port.", "kind": "security"}]}))
+    elif "fix-diff-review" not in text:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+    elif any(g.startswith("unlisted") for g in grown):
+        print(json.dumps({"verdict": "approve", "checked": ["keep-me"], "evidence": ["git diff"],
+                          "scope-growth-accepted": grown}))
+    else:
+        print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+        print(json.dumps({"refused": {"reason": "flagged"}}))
+        sys.exit(76)
 elif action == "review-growth-first-only":
     # The first review finds one ordinary thing; the review of the first fix's diff raises a
     # security problem (held: a person directs a second fix); the review of the second fix's
@@ -539,6 +559,45 @@ elif action == "review-growth-first-only":
     else:
         print(json.dumps({"verdict": "approve", "checked": ["keep-me", "leak"],
                           "evidence": ["git diff"], "scope-growth-accepted": grown[:1]}))
+elif action.startswith("review-security-refuse-plain:"):
+    # sy-plain-retry-fresh-review: review-security-refuse-plain:<plain>: the first review finds
+    # a security problem; the review of the fix's diff is refused; the plain retry after it
+    # (its brief says "a code review of the change") answers <plain>: approve, security (a new
+    # security finding of its own), outside (one finding outside the item's scope only), or
+    # refuse (refused again). Every later review approves.
+    plain = action.split(":", 1)[1]
+    handed = brief()
+    text = handed.get("text", "")
+    approve = {"verdict": "approve", "checked": ["the change"], "evidence": ["git diff"]}
+    if handed.get("brief") == "plain" or "This is a code review of the change on" in text:
+        if plain == "refuse":
+            print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+            print(json.dumps({"refused": {"reason": "flagged again"}}))
+            sys.exit(76)
+        if plain == "security":
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "plain-new", "text": "The change opens a port.", "kind": "security"}]}))
+        elif plain == "outside":  # only findings outside the item's scope: an approval
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "infra-timeout", "text": "The ingress timeout is too short.",
+                 "kind": "other", "repository": "walwarden/infra", "file": "ingress.tf"}]}))
+        else:
+            print(json.dumps(approve))
+    elif "fix-diff-review" in text:
+        # Only the first review of a fix's diff is refused; a later one (a normal round after a
+        # person's direct) approves, answering the findings it was handed.
+        count = seen.with_name(seen.name + ".diffs")
+        runs = int(count.read_text()) if count.exists() else 0
+        count.write_text(str(runs + 1))
+        if runs == 0:
+            print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+            print(json.dumps({"refused": {"reason": "flagged"}}))
+            sys.exit(76)
+        print(json.dumps(approve))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "zz-earlier-key", "text": "EARLIER-FINDING-TEXT logs a token.",
+             "kind": "security"}]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the
     # refused line last on its attested output); every later one approves.
