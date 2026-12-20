@@ -1534,6 +1534,7 @@ REVIEWER_OUTPUT_LIMIT = 1 << 20
 REVIEWER_BASE_KEYS: tuple[str, ...] = (
     *("PATH", "LANG", "LC_ALL", "TZ", DEADLINE_ENV, LIMIT_ENV, "TRACEPARENT"),
     *("SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES"),
+    STATS_ENV,  # where the run's numbers go (I123): the reviewer's are the run's
 )
 
 
