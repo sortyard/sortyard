@@ -534,7 +534,15 @@ class KubeJobs:
             kept["immutable"] = True
             kept["metadata"] = {**metadata, "name": f"{name}-history"}
             kept["stringData"] = {HISTORY_KEY: history}
-            self._call("POST", f"{self._core}/secrets", kept, absent=409, accept=METADATA_ONLY)
+            try:
+                self._call(
+                    "POST", f"{self._core}/secrets", kept, absent=409, accept=METADATA_ONLY
+                )
+            except JobsError:
+                # Not needed to start: its rounds are read back from the brief (`history`).
+                # The Job is published all the same, and the failure is raised after.
+                self._publish(current, still)
+                raise
         self._publish(current, still)
         return created is not None
 
