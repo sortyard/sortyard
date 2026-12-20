@@ -3645,14 +3645,32 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
         # Read-only, as a design Job's: its token reads, and no stored credential is mounted.
         assert all(permissions.get("contents") == "read" for _, permissions in w.tokens.minted)
         assert "credential" not in made_with(w.cluster.get("job", draft))
+        # R4: the kept log's drain (the log read to its end into the kept log, committed) is
+        # what lets a Job go; until then, or when that read fails, it is kept.
+        from sortyard.lane.jobs import JobsError
+
+        drained = {"now": "unread"}
+        asked: list[str] = []
+
+        def drain(tenant: str, item: str, number: int, job: str, status: Any) -> bool:
+            asked.append(job)
+            if drained["now"] == "failed":
+                raise JobsError("the pod's log could not be read")
+            return drained["now"] == "read"
+
+        launcher._drained = drain
         w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
         reviewer = owners["delivery-reviewer"]
         assert reviewer(call("NC-1", "delivery-review", 3, owner="delivery-reviewer")) is None
         review = job_name(TENANT, "NC-1", 3)
         assert ("launch", "delivery-review") in seen
         assert ("release", "NC-1") in seen  # the draft Job, swept by the next launch
-        assert draft not in w.cluster.names("job") and review in w.cluster.names("job")
+        assert draft in asked and draft in w.cluster.names("job")  # its log unread: kept
         w.cluster.finish(review, result("accepted"))
+        drained["now"] = "failed"
+        assert set(launcher.collect_all(TENANT, "NC-1")) == {draft, review}  # a failed read
+        assert set(w.cluster.names("job")) == {draft, review}
+        drained["now"] = "read"
         assert launcher.collect_all(TENANT, "NC-1") == []
         assert w.cluster.names("job") == []
 

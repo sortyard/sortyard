@@ -571,15 +571,26 @@ def test_a_noncode_item_is_drafted_reviewed_and_delivered(tmp_path: pathlib.Path
         actions = {"draft": said({"deliverable": MEMO}), "delivery-review": said(ACCEPTED)}
         async with world(tmp_path, adopted=None, actions=actions) as w:
             follow_noncode(w)
+            w.held.update({"MEMO-1:delivery-review", "MEMO-2", "MEMO-3"})
             assert w.admit("MEMO-1", spec=NONCODE).status == 201
-            w.held.add("MEMO-2")
             assert w.admit("MEMO-2", spec=NONCODE).status == 201
             service = Service(w)
             try:
-                await drive(w, service, lambda: w.states().get("MEMO-1") == "delivered", "done")
-                # CASE 4: the slot is free, and the next queued item is dispatched.
                 await drive(
-                    w, service, lambda: w.states().get("MEMO-2") == "drafting", "the next item"
+                    w, service, lambda: w.states().get("MEMO-1") == "delivery-review", "review"
+                )
+                await drive(w, service, lambda: w.states().get("MEMO-2") == "drafting", "MEMO-2")
+                assert w.admit("MEMO-3", spec=NONCODE).status == 201
+                await settle(w, service)
+                # CASE 4: both of the lane's two slots are held, by a delivery review and a
+                # draft: the third item waits for one.
+                waiting = w.states().get("MEMO-3")
+                assert waiting not in ("drafting", "delivery-review"), waiting
+                w.held.discard("MEMO-1:delivery-review")
+                await drive(w, service, lambda: w.states().get("MEMO-1") == "delivered", "done")
+                # The delivered item's slot is free, and the queued item is dispatched.
+                await drive(
+                    w, service, lambda: w.states().get("MEMO-3") == "drafting", "the next item"
                 )
                 await settle(w, service)
             finally:
@@ -635,6 +646,17 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
             assert MEMO["text"] in text  # the first deliverable, as data
             assert latest_spec(w, "MEMO-3")["deliverable"]["text"] == second["text"]
             assert "delivered" not in w.path("MEMO-3")
+            # The second revise is committed as the person's unaccepted, its reason kept.
+            assert outcomes(w, "MEMO-3").count("revise") == 1
+            assert "unaccepted" in outcomes(w, "MEMO-3")
+            reviews = latest_spec(w, "MEMO-3")["deliverable"]["review"]
+            assert reviews["disposition"] == "unaccepted"
+            assert reviews["reason"] == REVISE_MEMO["reason"]
+            # R7: the reviewer's prose is read through the item's findings path.
+            found = w.api.ws("GET", "/items/MEMO-3/findings", "viewer").body["rounds"]
+            delivery = [r for r in found if r["kind"] == "delivery-review"]
+            assert [r["verdict"] for r in delivery] == ["revise", "unaccepted"], found
+            assert all(REVISE_MEMO["reason"] in r["reason"] for r in delivery)
             got = w.api.ws("GET", "/items/MEMO-3", "viewer").body
             assert got["stop"]["phase"] == "delivery-review", got["stop"]
             assert set(got["question"]["answers"]) <= {"continue", "withdraw", "wait", "escalate"}
@@ -880,3 +902,33 @@ def test_the_delivery_stops_retry_once_and_never_redispatch() -> None:
             )
             assert changed != text
             assert states.noncode_route_errors(states.load(changed)), (state, default)
+
+
+def test_a_draft_whose_whole_deliverable_cannot_be_read_is_a_persons() -> None:
+    """CASE 10, R9: a draft whose message names its whole deliverable's digest, which cannot be
+    read back from the kept log, writes nothing and is a person's needs-direction, marked
+    person-only so no policy answers it."""
+    from sortyard.lane.worker import Launcher, Work, WorkerConfig
+    from tests.worker_harness import LANE
+
+    written: list[Any] = []
+
+    def write(*args: Any) -> int:
+        written.append(args)
+        return 2
+
+    launcher = Launcher(
+        jobs=type("Jobs", (), {"get": lambda self, name: None})(),
+        lookup=lambda tenant, item: Work(LANE, "walwarden/app", dict(NONCODE)),
+        tokens=lambda repository, permissions: "token",
+        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"], "draft": ["d"]}),
+        choose=lambda tenant, mode: ("codex", "", None),
+        write_deliverable=write,
+    )
+    launcher._closed = lambda tenant, item, dispatch: False  # type: ignore[method-assign]
+    whole = {"outcome": "drafted", "detail": {"head": "a" * 40, "full": {"sha256": "d" * 64}}}
+    got = launcher._noncode_stop(_stay("drafting", 2), "job", whole)
+    assert got is not None and got["outcome"] == "needs-direction", got
+    assert got["detail"]["person_only"] is True and got["detail"]["phase"] == "drafting"
+    assert "could not be read" in got["detail"]["reason"]
+    assert written == []
