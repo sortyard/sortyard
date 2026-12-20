@@ -231,6 +231,7 @@ def test_case_2_a_break_glass_operator_token_action_records_break_glass_in_the_a
         "title": "Break glass",
         "spec": {
             "outcome": "o",
+            "runner": "local-agent",
             "acceptance": [{"test": "tests/test_first_owner.py", "name": "n"}],
         },
     }

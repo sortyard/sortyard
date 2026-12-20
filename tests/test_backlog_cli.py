@@ -42,6 +42,7 @@ from tests.test_tracker_view import enter
 LANE = capabilities.load(capabilities.example_text())
 SPEC: dict[str, Any] = {
     "outcome": "the command line drives the backlog",
+    "runner": "local-agent",
     "acceptance": [{"test": "tests/test_backlog_cli.py", "name": "it is used"}],
 }
 
@@ -75,7 +76,7 @@ def write(tmp_path: pathlib.Path, eid: str, suffix: str = ".yaml", **extra: Any)
         spec = SPEC["acceptance"][0]
         path.write_text(
             f'id = "{eid}"\nproject = "proj-b"\ntitle = "Entry {eid}"\n'
-            f'[spec]\noutcome = "{SPEC["outcome"]}"\n'
+            f'[spec]\noutcome = "{SPEC["outcome"]}"\nrunner = "{SPEC["runner"]}"\n'
             f'[[spec.acceptance]]\ntest = "{spec["test"]}"\nname = "{spec["name"]}"\n'
         )
     else:

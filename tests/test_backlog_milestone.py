@@ -29,6 +29,7 @@ MIGRATION = "0046_backlog_entry_milestone.sql"
 
 SPEC = {
     "outcome": "the backlog groups entries into milestones",
+    "runner": "local-agent",
     "acceptance": [{"test": "tests/test_backlog_milestone.py", "name": "it is grouped"}],
 }
 

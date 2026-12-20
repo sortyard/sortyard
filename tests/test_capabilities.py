@@ -198,7 +198,7 @@ def test_loading_fails_for_a_secret_declared_optional() -> None:
         ('name = "cluster-api"', 'name = "cluster-api\\n"', "malformed-file"),
         ('name = "walwarden/charts"', 'name = "walwarden/charts\\n"', "malformed-file"),
         ('gap-limit = "2h"', 'gap-limit = "soon"', "malformed-file"),
-        ('gap-limit = "2h"', 'gap-limit = "2h"\nrunners = 4', "unknown-key"),
+        ('gap-limit = "2h"', 'gap-limit = "2h"\nworkers = 4', "unknown-key"),
         ('name = "walwarden/charts"', 'name = "walwarden/app"', "duplicate"),
         ('name = "walwarden/charts"', 'name = "charts"', "malformed-file"),
         ('name = "cluster-api"', 'name = "cluster-api"\nurl = "https://x"', "unknown-key"),

@@ -17978,14 +17978,30 @@
                             "description": "What the lane runtime recorded on the stay, as stored: `pull` (the pull request's number), `head`, `checks` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
                             "type": "object",
                             "properties": {
-                              "pull": {"description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).", "type": "integer"},
-                              "checks": {"description": "The names of the checks the stay saw pass, where they are configured (see above).", "type": "array", "items": {"type": "string"}}
+                              "pull": {
+                                "description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).",
+                                "type": "integer"
+                              },
+                              "checks": {
+                                "description": "The names of the checks the stay saw pass, where they are configured (see above).",
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              }
                             }
                           },
                           "verdict": {
                             "description": "A reviewing stay's verdict as getItemFindings reads it from the stay that followed (`approved`, or `findings` where it sent findings to a fix or held them for a person); null for any other stay and for a review still running.",
-                            "type": ["string", "null"],
-                            "enum": ["approved", "findings", null]
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "approved",
+                              "findings",
+                              null
+                            ]
                           }
                         }
                       }
@@ -27256,6 +27272,37 @@
               "null"
             ],
             "description": "The kind of the admitted item's current state (queue, work, need, decision, terminal); null as item_state is."
+          },
+          "admittable": {
+            "type": "boolean",
+            "description": "On a read of one entry (getBacklogEntry, and the answer to its create or update): whether it can be admitted now (sy-backlog-refuses-unpickable). When false, `admittable_reasons` says why."
+          },
+          "admittable_reasons": {
+            "type": "array",
+            "description": "Why the entry cannot be admitted now: `state` (not open), `parked` (its spec says parked), `runner` (its lane runs no runner matching spec.runner), `blocked_by` (an entry or item it is blocked by has not merged), `refusal` (its last admission was refused and it has not changed since). Absent when it is admittable.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "detail"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "state",
+                    "parked",
+                    "runner",
+                    "blocked_by",
+                    "refusal"
+                  ]
+                },
+                "detail": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       },

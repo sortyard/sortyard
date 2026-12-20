@@ -102,7 +102,7 @@ from typing import Any
 
 import psycopg
 
-from sortyard.api import auth
+from sortyard.api import auth, handlers
 from sortyard.kernel import scheduler
 from sortyard.kernel.admission import ASK_RUNNER, PLATFORM_RUNNER, entry_item
 from sortyard.kernel.capabilities import Lane
@@ -114,7 +114,7 @@ from sortyard.services.red_main import ApiError, KernelApi, OperatorTokens
 log = logging.getLogger("sortyard.feeder")
 
 #: How long a refusal stands for an entry that has not changed.
-RETRY_AFTER = timedelta(hours=6)
+RETRY_AFTER: timedelta = handlers.REFUSAL_STANDS
 #: The most entries one lane's pass looks at past its free slots (refusals included).
 LOOK_AHEAD = 20
 #: Answers about the feeder's own token or binding, not the entry: never kept as a refusal.

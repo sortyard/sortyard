@@ -590,3 +590,94 @@ def test_case_3_a_retry_recovers_the_busy_skipped_id_it_started_not_the_freed_on
     assert "fd-busy-v2" not in item_ids(api)
     again = admit_entry(api, "fd-busy")
     assert again.status == 200 and again.body["entry"]["item_id"] == "fd-busy-v3"
+
+
+# --- the backlog refuses entries no lane can take (sy-backlog-refuses-unpickable) ------------
+
+#: A lane whose runners are platform and local-agent (its capability file's `runners`).
+TWO_RUNNERS = capabilities.load(
+    'runners = ["platform", "local-agent"]\n' + capabilities.example_text()
+)
+
+
+@pytest.fixture
+def two_runners() -> Iterator[Api]:
+    lanes = {TWO_RUNNERS.name: TWO_RUNNERS}
+    yield from running_api(kernel=handlers.Kernel(lanes, FakeStarts()))
+
+
+def entry_body(eid: str, spec: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    return {
+        "id": eid,
+        "project_id": "proj-b",
+        "title": f"Entry {eid}",
+        "spec": spec,
+        "lane": TWO_RUNNERS.name,
+        "repository": "example/app",
+        **fields,
+    }
+
+
+@requires_postgres
+def test_case_1_an_entry_without_a_runner_is_refused_naming_the_field(two_runners: Api) -> None:
+    unflagged = {k: v for k, v in SPEC.items() if k != "runner"}
+    refused = two_runners.ws("POST", "/backlog", "operator", entry_body("un-none", unflagged))
+    assert refused.status == 422, refused.body
+    assert refused.body["detail"] == "spec.runner missing; this lane runs platform, local-agent"
+    assert two_runners.ws("GET", "/backlog/un-none", "operator").status == 404
+    # A runner the lane does not run is refused too, by POST and by PATCH.
+    asked = two_runners.ws(
+        "POST", "/backlog", "operator", entry_body("un-ask", {**SPEC, "runner": "ask"})
+    )
+    assert asked.status == 422 and "spec.runner" in asked.body["detail"], asked.body
+    made = two_runners.ws("POST", "/backlog", "operator", entry_body("un-patch", SPEC))
+    assert made.status == 201, made.body
+    patched = two_runners.ws("PATCH", "/backlog/un-patch", "operator", {"spec": unflagged})
+    assert patched.status == 422, patched.body
+    assert patched.body["detail"] == "spec.runner missing; this lane runs platform, local-agent"
+    # An entry explicitly parked is accepted, and reads as not admittable.
+    parked = {**unflagged, "parked": "waiting for the lead's design"}
+    kept = two_runners.ws("POST", "/backlog", "operator", entry_body("un-parked", parked))
+    assert kept.status == 201, kept.body
+    assert kept.body["admittable"] is False
+    assert {r["reason"] for r in kept.body["admittable_reasons"]} == {"parked", "runner"}
+
+
+@requires_postgres
+def test_case_2_an_entry_with_a_runner_the_lane_runs_is_admittable(two_runners: Api) -> None:
+    made = two_runners.ws("POST", "/backlog", "operator", entry_body("un-platform", SPEC))
+    assert made.status == 201, made.body
+    assert made.body["admittable"] is True
+    assert "admittable_reasons" not in made.body
+    read = two_runners.ws("GET", "/backlog/un-platform", "operator")
+    assert read.status == 200 and read.body["admittable"] is True, read.body
+
+
+@requires_postgres
+def test_case_3_an_entry_blocked_by_an_unmerged_item_is_not_admittable(two_runners: Api) -> None:
+    # The blocker is an item, admitted from its entry, that has not merged.
+    assert (
+        two_runners.ws("POST", "/backlog", "operator", entry_body("un-blocker", SPEC)).status == 201
+    )
+    admitted = two_runners.ws("POST", "/backlog/un-blocker/admit", "operator", {})
+    assert admitted.status == 201, admitted.body
+    body = entry_body("un-blocked", SPEC, blocked_by=["un-blocker"])
+    assert two_runners.ws("POST", "/backlog", "operator", body).status == 201
+    read = two_runners.ws("GET", "/backlog/un-blocked", "operator")
+    assert read.status == 200, read.body
+    assert read.body["admittable"] is False
+    reasons = read.body["admittable_reasons"]
+    assert [r["reason"] for r in reasons] == ["blocked_by"], reasons
+    assert "un-blocker" in reasons[0]["detail"]
+    merge(two_runners, "un-blocker")
+    again = two_runners.ws("GET", "/backlog/un-blocked", "operator")
+    assert again.body["admittable"] is True, again.body
+
+
+@requires_postgres
+def test_a_refused_admission_reads_as_not_admittable_until_the_entry_changes(api: Api) -> None:
+    entry(api, "un-refused", 1.0, repository="example/undeclared")
+    assert [a.status for a in make(api).run_once()] == [422]
+    read = api.ws("GET", "/backlog/un-refused", "operator")
+    assert read.body["admittable"] is False
+    assert [r["reason"] for r in read.body["admittable_reasons"]] == ["refusal"], read.body

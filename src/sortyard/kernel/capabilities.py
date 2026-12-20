@@ -95,6 +95,7 @@ _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
 _FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
+    | {"runners"}
     | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit", "env"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
@@ -102,6 +103,12 @@ _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
     "secrets": frozenset({"name", "optional"}),
     "services": frozenset({"name"}),
 }
+
+
+#: The runners a spec may name (`sortyard.kernel.admission`: platform, local-agent, ask).
+KNOWN_RUNNERS = ("platform", "local-agent", "ask")
+#: A lane file that names no `runners` takes every known one.
+DEFAULT_RUNNERS = KNOWN_RUNNERS
 
 
 class CapabilityError(ValueError):
@@ -286,6 +293,9 @@ class Lane:
     #: Provider settings given to its agents as literal values ([env]; sortyard.providers
     #: .LANE_ENV names the only ones a lane may give).
     env: Mapping[str, str] = field(default_factory=dict)
+    #: The runners whose backlog entries it takes (`runners`; sy-backlog-refuses-unpickable): an
+    #: entry naming this lane whose spec.runner is not one of them is refused by the backlog.
+    runners: tuple[str, ...] = DEFAULT_RUNNERS
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -436,6 +446,18 @@ def load(text: str) -> Lane:
             raise _fail("lane-env", lane, f"env.{name} is not a provider setting ({allowed})")
         if not isinstance(value, str):
             raise _fail("malformed-file", lane, f"env must be a table of strings: env.{name}")
+    runners = raw.get("runners", list(DEFAULT_RUNNERS))
+    if (
+        not isinstance(runners, list)
+        or not runners
+        or len(set(runners)) < len(runners)
+        or not all(runner in KNOWN_RUNNERS for runner in runners)
+    ):
+        raise _fail(
+            "malformed-file",
+            lane,
+            f"runners must be distinct runners of {list(KNOWN_RUNNERS)}: {runners!r}",
+        )
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
@@ -458,6 +480,7 @@ def load(text: str) -> Lane:
         projects=tuple(projects),
         bases=tuple(bases),
         env=dict(env),
+        runners=tuple(runners),
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):
