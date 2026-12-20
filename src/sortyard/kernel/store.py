@@ -14,6 +14,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
@@ -234,6 +235,10 @@ class ItemSpec:
     #: and never guessed (`github.BranchUnknown`). None: it has pushed nothing, and its branch
     #: is its admission's (`github.branch_of`).
     pushed: str | None = None
+
+
+#: A held finding's ID (sy-held-findings-by-id; sortyard.lane.worker.HELD_ID).
+_HELD_ID = re.compile(r"H[0-9]+\.[0-9]+")
 
 
 class Hold:
@@ -650,7 +655,7 @@ class Items:
         findings were the growth, now accepted, never findings a later fix answers."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT findings FROM ("
+                "SELECT findings, sequence FROM ("
                 "  SELECT r.sequence, r.detail->'findings' AS findings"
                 "  FROM sortyard.item_run AS r"
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
@@ -666,9 +671,18 @@ class Items:
                 {"w": tenant, "i": item},
             ).fetchone()
         found = row[0] if row else None  # an approval's stay lists none: no fix round since
+        # Each with its held ID (sy-held-findings-by-id): the one the lane gave it when it was
+        # first held, or, on a record before held IDs, one by its run and place in the report.
         return [
-            {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
-            for f in (found if isinstance(found, list) else [])
+            {
+                **{k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None},
+                "id": (
+                    str(f["id"])
+                    if isinstance(f.get("id"), str) and _HELD_ID.fullmatch(f["id"])
+                    else f"H{row[1] if row else 0}.{place}"
+                ),
+            }
+            for place, f in enumerate(found if isinstance(found, list) else [])
             if isinstance(f, dict) and f.get("key")
         ]
 

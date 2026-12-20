@@ -708,7 +708,35 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
         if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
             kept[anchor] = said.strip()
+    # sy-held-findings-by-id: a report that names a held finding by its ID (a re-raise of it).
+    # Kept as named, known or not: the lane judges it against the item's held IDs.
+    held = finding.get("id") if isinstance(finding, Mapping) else None
+    if isinstance(held, str) and HELD_ID_SAID.fullmatch(held.strip()):
+        kept["id"] = held.strip()
     return kept
+
+
+#: What a held finding's ID, as a review names it, may be (sy-held-findings-by-id): the lane
+#: assigns them (`H<dispatch>.<place>`); anything else of this shape is kept and judged unknown.
+HELD_ID_SAID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+#: The most held answers a review's result carries.
+HELD_ANSWER_LIMIT = 64
+
+
+def _held_answers(answer: str) -> dict[str, str] | None:
+    """sy-held-findings-by-id: what a review answered of the item's held findings, by ID: its
+    answer's `held-answers` object, each ID it names with a non-empty answer. None when it names
+    none. An ID the brief did not hold is kept: the lane records the verdict unreadable."""
+    said = _last_json(answer)
+    given = said.get("held-answers") if isinstance(said, Mapping) else None
+    if not isinstance(given, Mapping):
+        return None
+    out: dict[str, str] = {}
+    for held, text in list(given.items())[:HELD_ANSWER_LIMIT]:
+        named = isinstance(held, str) and HELD_ID_SAID.fullmatch(held.strip())
+        if named and isinstance(text, str) and text.strip():
+            out[held.strip()] = text.strip()[:120]
+    return out
 
 
 def _inside(finding: Mapping[str, Any], scope: Mapping[str, Any] | None, repository: str) -> bool:
@@ -2279,7 +2307,10 @@ def _report(
         )
         accepted = _accepted_growth(answer) if brief.get("scope_growth") else None
         if accepted is not None and verdict.get("outcome") in ("approved", "findings"):
-            return _with_accepted(verdict, accepted)
+            verdict = _with_accepted(verdict, accepted)
+        answered = _held_answers(answer) if brief.get("held") else None
+        if answered is not None and verdict.get("outcome") in ("approved", "findings"):
+            verdict = _with_held_answers(verdict, answered)
         return verdict
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
@@ -2581,6 +2612,14 @@ def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, An
     if isinstance(verdict, Whole):
         return Whole({**verdict, "accepted_growth": accepted}, verdict.whole)
     return {**verdict, "accepted_growth": accepted}
+
+
+def _with_held_answers(verdict: dict[str, Any], answered: dict[str, str]) -> dict[str, Any]:
+    """`verdict` with the review's answers to the held findings beside it (its packed result,
+    and its whole one when it has one)."""
+    if isinstance(verdict, Whole):
+        return Whole({**verdict, "held_answers": answered}, verdict.whole)
+    return {**verdict, "held_answers": answered}
 
 
 def _descends(origin: pathlib.Path, before: str, head: str) -> bool:

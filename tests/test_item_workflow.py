@@ -3202,3 +3202,81 @@ def rebuilt_head_through_the_lane_runtime(tmp_path: pathlib.Path) -> None:
             assert [c["conclusion"] for c in w.repo.runs[head]] == ["success"]
 
     asyncio.run(scenario())
+
+
+# sy-held-findings-by-id (lead, 2026-12-20): a review on any head, the same commit included, is
+# handed the item's open held findings by ID, and its verdict answers each by ID. Through the
+# lane runtime (the kernel's interpreter and the lane's launcher, the real worker entry point
+# running each Job, the GitHub and Kubernetes stand-ins).
+
+
+@requires_postgres
+def test_held_case_1_the_same_commit_reviewed_again_carries_its_findings_by_id(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: on a table whose build goes to its review first, the first review finds a
+    security problem and an ordinary one; the fix finds a service missing, the item plans again
+    and its build adds nothing: the same commit is reviewed again. That review is handed both
+    open findings by their held IDs (no keys), and approves answering only the ordinary one by
+    its ID. The security one, left out, stays open and goes to a person (unanswered-after-fix);
+    the item does not merge."""
+    from sortyard.kernel.preflight import close_gap
+    from sortyard.kernel.store import PgGapRegistry
+    from tests.api_harness import WS
+    from tests.runtime_harness import Service, drive, world
+
+    actions = {
+        "build": "commit-once:feature.txt",
+        "fix": "missing-once:repair.txt:service:cluster-api",
+        "review": "review-held-omit-security",
+    }
+    ended = ("merged", "escalated", "withdrawn")
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=review_first_text(), actions=actions) as w:
+            gaps = PgGapRegistry(w.connect)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w,
+                    service,
+                    lambda: bool(gaps.for_item(WS, "ITEM-1")) or w.states()["ITEM-1"] in ended,
+                    "a gap",
+                )
+                for gap in gaps.for_item(WS, "ITEM-1"):
+                    await close_gap(w.engine, gaps, gap.id)  # the service is up
+                await drive(w, service, lambda: w.states()["ITEM-1"] in ended, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            assert len(reviews) == 2, (path, reviews)
+            first, again = reviews
+            assert "held" not in first
+            # The same commit, reviewed again, handed the open findings by held ID.
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            heads = [r["detail"].get("head") for r in runs if r["from_state"] == "reviewing"]
+            assert len(set(heads)) == 1, (heads, path)
+            assert len(again.get("held") or []) == 2, (path, again)
+            for held in again["held"]:
+                assert f'"id": "{held}"' in again["text"]
+            listed = again["text"].split("The held findings:")[-1].split("]")[0]
+            assert '"key"' not in listed and "The change logs a token." in listed, listed
+            assert "merged" not in path and path[-1] == "escalated", path
+            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+            assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
+            # The security one (first: blocking findings are packed first) is open.
+            assert stop["fired"]["fix_diff"]["answered"] == [1], stop
+            assert stop["fired"]["fix_diff"]["unanswered"] == [0], stop
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_held_case_5_a_new_commit_after_an_approval_keeps_the_ordinary_diff_review(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 5: A is approved, CI is red on A, the item is rebuilt as B: B's review is #459's
+    ordinary review (handed no held findings, no fix-only rule), and B merges."""
+    rebuilt_head_through_the_lane_runtime(tmp_path)

@@ -94,6 +94,34 @@ def brief():
     return json.loads(pathlib.Path(path).read_text()) if path else {}
 
 
+_print = print
+
+
+def print(*args, **kw):
+    # sy-held-findings-by-id: a review told the item's held findings answers them by ID, as a
+    # real reviewer following its brief would: an approval answers each one; a report that
+    # re-raises (an action naming reraise) names the held ID it re-raises, in order, and
+    # answers the rest; any other report answers each one. An action naming omit-held answers
+    # none (a verdict that leaves them out).
+    held = brief().get("held") if len(args) == 1 else None
+    said = None
+    if held and isinstance(args[0], str) and args[0].startswith("{"):
+        try:
+            said = json.loads(args[0])
+        except ValueError:
+            said = None
+    if isinstance(said, dict) and said.get("verdict") in ("approve", "findings"):
+        found = said.get("findings") or []
+        if "reraise" in action:
+            for place, f in enumerate(found[: len(held)]):
+                f.setdefault("id", held[place])
+        named = {f.get("id") for f in found}
+        if "omit-held" not in action and "held-answers" not in said:
+            said["held-answers"] = {h: "fixed" for h in held if h not in named}
+        args = (json.dumps(said),)
+    _print(*args, **kw)
+
+
 def answer_the_brief():
     # What the one-pass workflow (SY-DEC-043) asks of a fix, answered as a real agent would on
     # its last line: an answer per finding handed in.
@@ -120,6 +148,11 @@ elif action.startswith("reset-commit-say:"):  # reset the branch, commit there, 
     git("reset", "-q", "--hard", to)
     commit(name)
     print(said)
+elif action.startswith("commit-once:"):
+    # sy-held-findings-by-id: a build that commits the file once; built again, it finds the
+    # branch has it and adds nothing (the same commit, rebuilt).
+    if not pathlib.Path(action.split(":", 1)[1]).exists():
+        commit(action.split(":", 1)[1])
 elif action.startswith("commit:"):
     commit(action.split(":", 1)[1])
     answer_the_brief()
@@ -320,6 +353,27 @@ elif action.startswith("stuck-until-answered:"):
     else:
         commit(action.split(":", 1)[1])
         answer_the_brief()
+elif action == "answer-only":
+    # sy-held-findings-by-id: a fix that commits nothing and answers its findings (the code at
+    # this head already does it, it says): the same commit goes back to its review.
+    asked = brief()
+    print(json.dumps({"answers": [{"key": f["key"], "answer": "already-fixed",
+                                   "reason": "the code at this head does it"}
+                                  for f in asked.get("answers") or []]}))
+elif action == "review-held-omit-security":
+    # sy-held-findings-by-id CASE 1: the first review finds a security problem and an ordinary
+    # one; a review handed them by ID approves, answering only the ordinary one by its ID.
+    handed = brief()
+    held = handed.get("held") or []
+    if held:
+        kinds = dict(re.findall(r'"id": "(H[0-9.]+)",\s*"kind": "([a-z-]+)"', handed["text"]))
+        ordinary = {h: "renamed" for h in held if kinds.get(h) != "security"}
+        _print(json.dumps({"verdict": "approve", "checked": ["the same commit"],
+                           "evidence": ["git log"], "held-answers": ordinary}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "naming", "text": "A name could be clearer.", "kind": "other"},
+            {"key": "leak", "text": "The change logs a token.", "kind": "security"}]}))
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")
@@ -471,7 +525,7 @@ elif action == "review-introduce-security-then-approve":
     # of a fix that was handed that finding: it approves (sy-fix-diff-hold-auto-direct, CASE 3).
     handed = brief()
     text = handed.get("text", "")
-    if "fix-diff-review" in text and '"key": "leak"' in text:
+    if "fix-diff-review" in text and "The fix logs a token." in text:
         print(json.dumps({"verdict": "approve", "checked": ["leak"], "evidence": ["git diff"]}))
     else:
         found = ({"key": "leak", "text": "The fix logs a token.", "kind": "security",

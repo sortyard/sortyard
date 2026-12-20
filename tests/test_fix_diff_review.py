@@ -3424,3 +3424,122 @@ def test_a_refusal_of_the_plain_retry_escalates_with_the_refused_answers(
         assert body["question"] == {"cause": "refused", "answers": answers}, body
 
     asyncio.run(_run(tmp_path, "review-security-refuse-plain:refuse", check))
+
+
+# sy-held-findings-by-id (lead, 2026-12-20): the item's open held findings are carried by ID,
+# and a review's verdict answers each by ID. What a reviewer prints is read by the worker's own
+# reader of a review answer (`sortyard.services.worker._verdict`, `_held_answers`), as the
+# review Job's result line carries it, then bounded by the lane as `_observe` bounds it.
+
+
+def _reviewed(answer: dict[str, Any], held: list[str]) -> dict[str, Any]:
+    """The review result the worker reports for the reviewer's final `answer` line, given a
+    brief holding `held`: as the lane reads it back (`outcome`, `detail`)."""
+    from sortyard.services import worker as job
+
+    verdict = job._verdict(json.dumps(answer), "a" * 40)
+    said = job._held_answers(json.dumps(answer)) if held else None
+    if said is not None:
+        verdict = job._with_held_answers(verdict, said)
+    detail = {k: v for k, v in verdict.items() if k != "outcome"}
+    return {"outcome": verdict["outcome"], "detail": detail}
+
+
+def _by_id(
+    answer: dict[str, Any], earlier: list[dict[str, Any]], dispatch: int = 9
+) -> dict[str, Any]:
+    from sortyard.lane.worker import fix_diff_bounded, held_brief, held_id, with_held_ids
+
+    held = [e["id"] for e in held_brief(earlier)]
+    bounded = fix_diff_bounded(_reviewed(answer, held), earlier, ["unanswered-after-fix"])
+    known = [held_id(f, i) for i, f in enumerate(earlier)]
+    out = with_held_ids(bounded, dispatch, known)
+    assert out is not None
+    return dict(out)
+
+
+APPROVE = {"verdict": "approve", "checked": ["the diff"], "evidence": ["git diff"]}
+
+
+def test_case_1_a_verdict_omitting_a_held_id_leaves_it_open_and_security_goes_to_a_person() -> None:
+    """CASE 1 (identity): the same commit reviewed again, its open findings carried by ID. An
+    approval that answers the ordinary one by ID and leaves the security one out does not
+    answer it: it stays open and goes to a person (unanswered-after-fix)."""
+    earlier = [
+        {"id": "H3.0", "key": "naming", "kind": "other", "text": "A name could be clearer."},
+        {"id": "H3.1", "key": "leak", "kind": "security", "text": "The change logs a token."},
+    ]
+    out = _by_id({**APPROVE, "held-answers": {"H3.0": "renamed"}}, earlier)
+    assert out["outcome"] == "unanswered-after-fix", out
+    assert [f["id"] for f in out["detail"]["findings"]] == ["H3.1"]
+    assert out["detail"]["fix_diff"]["answered"] == [0]
+    assert out["detail"]["fix_diff"]["unanswered"] == [1]
+    # Answered by ID, both: approved.
+    both = _by_id({**APPROVE, "held-answers": {"H3.0": "renamed", "H3.1": "no log"}}, earlier)
+    assert both["outcome"] == "approved", both
+    # A report that re-raises nothing by ID and answers nothing: both stay open.
+    raised = {"verdict": "findings", "findings": [{"key": "leak", "text": "t", "kind": "other"}]}
+    kept = _by_id(raised, earlier)
+    assert kept["outcome"] == "unanswered-after-fix", kept
+    assert kept["detail"]["fix_diff"]["unanswered"] == [0, 1]
+
+
+def test_case_2_two_security_reports_alike_after_redaction_are_two_held_findings() -> None:
+    """CASE 2: two security reports whose texts are identical once redacted get two held IDs,
+    and each must be answered by its own: answering one leaves the other open."""
+    from sortyard.lane.worker import held_brief, with_held_ids
+    from sortyard.redaction import masked
+
+    one = "The log prints ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    two = "The log prints ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    assert masked(one) == masked(two)
+    first = _reviewed(
+        {"verdict": "findings", "findings": [
+            {"key": "token-log", "text": one, "kind": "security"},
+            {"key": "token-log", "text": two, "kind": "security"},
+        ]},
+        [],
+    )  # fmt: skip
+    stamped = with_held_ids(first, 4)
+    assert stamped is not None
+    found = stamped["detail"]["findings"]
+    assert [f["id"] for f in found] == ["H4.0", "H4.1"]
+    briefed = held_brief(found)
+    assert [b["id"] for b in briefed] == ["H4.0", "H4.1"]
+    assert all("key" not in b for b in briefed)  # IDs and redacted text, never keys
+    half = _by_id({**APPROVE, "held-answers": {"H4.0": "removed"}}, found)
+    assert half["outcome"] == "unanswered-after-fix", half
+    assert [f["id"] for f in half["detail"]["findings"]] == ["H4.1"]
+    whole = _by_id({**APPROVE, "held-answers": {"H4.0": "removed", "H4.1": "removed"}}, found)
+    assert whole["outcome"] == "approved", whole
+
+
+def test_case_3_a_non_blocking_held_finding_re_raised_by_id_as_security_blocks() -> None:
+    """CASE 3: a carried non-blocking finding, re-raised by its ID as security, becomes
+    blocking: never dropped as a duplicate, and the lane does not approve, even with an answer
+    naming it."""
+    earlier = [{"id": "H2.0", "key": "naming", "kind": "other", "text": "A name is unclear."}]
+    again = {
+        "verdict": "findings",
+        "findings": [
+            {"id": "H2.0", "key": "other", "text": "It leaks a token.", "kind": "security"}
+        ],
+        "held-answers": {"H2.0": "fixed"},
+    }
+    out = _by_id(again, earlier)
+    assert out["outcome"] == "unanswered-after-fix", out
+    (held,) = out["detail"]["findings"]
+    assert held["id"] == "H2.0" and held["kind"] == "security"
+    assert out["detail"]["fix_diff"]["unanswered"] == [0]
+
+
+def test_case_4_a_verdict_naming_an_unknown_id_answers_nothing_and_is_unreadable() -> None:
+    """CASE 4: a verdict naming an ID the item does not hold answers nothing (not even the
+    held IDs it names correctly) and is recorded unreadable, for a person."""
+    earlier = [{"id": "H5.0", "key": "naming", "kind": "other", "text": "A name is unclear."}]
+    out = _by_id({**APPROVE, "held-answers": {"H5.0": "renamed", "H77.3": "fixed"}}, earlier)
+    assert out["outcome"] != "approved", out
+    assert out["detail"]["fix_diff"]["unreadable"] == ["H77.3"]
+    assert out["detail"]["fix_diff"]["answered"] == []
+    assert out["detail"]["person_only"] is True
+    assert [f["id"] for f in out["detail"]["findings"]] == ["H5.0"]
