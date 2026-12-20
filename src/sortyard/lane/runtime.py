@@ -923,8 +923,17 @@ def build(
         left["merge_sha"] = found.merge_sha if found is not None and merged else None
         detail = {**transition["detail"], "left_open": left}
         waited = clock() - datetime.fromisoformat(transition["entered_at"]).timestamp()
+        label = worker.item_label(tenant, item)
+        past = waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER)
         if (read or waited >= UNREAD_FIRST_AFTER) and not done:  # ends while cleanup is retried
-            ledger.record({**transition, "left_open": left, "detail": detail})
+            try:
+                ledger.record({**transition, "left_open": left, "detail": detail})
+            except JobsError as error:  # its stay's Jobs not marked closed: it stays open
+                if past:
+                    ledger.escalate(
+                        transition, {"job_collection_pending": str(error), "jobs": label}
+                    )
+                raise
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
         # What each Job's worker did (a running build that pushed, say) is audited from its
         # containers' own results, and a Job deleted only once they are final (`Launcher.sweep`,
@@ -934,8 +943,6 @@ def build(
         # delete the cluster refuses of Jobs all collected already (`DeleteRefused`) is escalated
         # once and no longer retried: nothing is lost. A sweep that failed otherwise (its Jobs
         # not listed, a token not revoked) has collected nothing for sure: retried, never left.
-        label = worker.item_label(tenant, item)
-        past = waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER)
         try:
             kept = launcher.collect_all(tenant, item)
         except DeleteRefused as error:  # past the limit: escalated once, then no longer retried
