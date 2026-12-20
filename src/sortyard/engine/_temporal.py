@@ -396,6 +396,22 @@ class Engine:
         except WorkflowFailureError as error:
             raise WorkflowFailed(f"workflow {workflow_id!r}: {error.cause}") from error
 
+    async def started_with(self, workflow_id: str) -> Any:
+        """The argument the engine's run of `workflow_id` was started with, read from the
+        first event of its history (the start the engine kept, whoever sent it); `WorkflowNotFound`
+        when no workflow of that id was started."""
+        with _engine_errors(workflow_id):
+            handle = self._client.get_workflow_handle(workflow_id)
+            async for event in handle.fetch_history_events():
+                if event.event_type != EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
+                    break
+                payloads = event.workflow_execution_started_event_attributes.input.payloads
+                if not payloads:
+                    return None
+                converter = self._client.data_converter.payload_converter
+                return converter.from_payloads(list(payloads))[0]
+        raise WorkflowNotFound(f"workflow {workflow_id!r}: its history has no start")
+
     async def recorded(self, workflow_id: str) -> Recorded:
         """Where the workflow stands, read from the engine's history, not from any worker.
 

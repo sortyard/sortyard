@@ -77,7 +77,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
+from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed, WorkflowNotFound
 from sortyard.kernel import drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
@@ -221,6 +221,20 @@ async def start_item(
         },
     )
     return identifier
+
+
+async def started_run(engine: Engine, item: str, *, tenant: str) -> Mapping[str, Any] | None:
+    """The start the engine kept for an item's workflow, whoever sent it: `{"table": <its state
+    table's record>, "markers": {MERGE_GATE: bool}}`, or None when no workflow of the item was
+    started. An admission that recovers an ambiguous start reconciles with this, never with
+    what it would start now (sy-admission-first-start-recovery)."""
+    try:
+        arg = await engine.started_with(workflow_id(tenant, item))
+    except WorkflowNotFound:
+        return None
+    if not isinstance(arg, Mapping) or not isinstance(arg.get("table"), Mapping):
+        raise ValueError(f"the workflow of {item!r} was started without a state table")
+    return {"table": dict(arg["table"]), "markers": {MERGE_GATE: bool(arg.get(MERGE_GATE))}}
 
 
 async def send_outcome(

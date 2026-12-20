@@ -30,7 +30,7 @@ from sortyard.engine import WorkflowNotFound
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import StateTable
+from sortyard.kernel.states import StateTable, to_record
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
@@ -337,12 +337,34 @@ class FakeStarts:
         self.started: list[tuple[str, str, str]] = []
         #: The state table each item was started on, by item id.
         self.tables: dict[str, StateTable] = {}
+        #: Every start sent, taken or refused (item ids): a recovery sends none.
+        self.sent: list[str] = []
+        #: The workflow markers a start is made with now (the installation's), and those each
+        #: item's start was taken with.
+        self.markers: dict[str, Any] = {"merge_gate": False}
+        self.marked: dict[str, dict[str, Any]] = {}
+        #: Reads of a start (`started_with`) to answer with a timeout, as a lost history read.
+        self.reads_lost = 0
+        self.reads: list[str] = []
 
     def __call__(self, tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+        self.sent.append(item)
         if (tenant, item) in {started[:2] for started in self.started}:
             raise ValueError(f"workflow id {workflow_id(tenant, item)!r} is already used")
         self.started.append((tenant, item, risk_tier))
         self.tables[item] = table
+        self.marked[item] = dict(self.markers)
+
+    def started_with(self, tenant: str, item: str) -> dict[str, Any] | None:
+        """The start the engine kept for an item, as `sortyard.kernel.item.started_run` reads
+        it from the engine's history (`Kernel.started`)."""
+        self.reads.append(item)
+        if self.reads_lost:
+            self.reads_lost -= 1
+            raise TimeoutError("the history read timed out")
+        if (tenant, item) not in {started[:2] for started in self.started}:
+            return None
+        return {"table": to_record(self.tables[item]), "markers": dict(self.marked[item])}
 
 
 def example_kernel() -> handlers.Kernel:

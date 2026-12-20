@@ -174,7 +174,9 @@ def fresh_id(conn: Conn, tenant: str, entry: str, reserve: Callable[[str], None]
     entry keeps its own id (sy-feeder-admit-ended-id-under-new-id).
 
     The fresh id is the one this entry reserved before, when nothing else has taken it since (a
-    retry of an admission whose start timed out finds its own pin and workflow); else the first
+    retry of an admission whose start timed out finds its own pin and workflow): one another
+    admission holds now is waited for, never skipped, since the engine may run this entry's
+    start under it (sy-admission-first-start-recovery); else the first
     `<entry>-vN`, N from 2, that is not taken (`_TAKEN`) and that no other admission holds. It is
     claimed under admission's locks for the rest of the transaction, checked again under them,
     and `reserve`d (committed) before the item's workflow can start."""
@@ -197,7 +199,13 @@ def fresh_id(conn: Conn, tenant: str, entry: str, reserve: Callable[[str], None]
     if own is not None and own[0] is not None:
         mine = str(own[0])
         # Its pin (and workflow) are this entry's own: only an item or entry of the id, or
-        # another entry's reservation, is someone else's.
+        # another entry's reservation, is someone else's. The id is claimed first, waiting for
+        # an admission that holds it now (admitItem's lock order: id, then admit), and only
+        # then looked at: one busy for a moment is still this entry's.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s)), pg_advisory_xact_lock(hashtext(%s))",
+            (f"id:{tenant}:{mine}", f"admit:{tenant}:{mine}"),
+        )
         others = conn.execute(
             "SELECT EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %(ws)s"
             "               AND id = %(id)s)"
@@ -209,7 +217,7 @@ def fresh_id(conn: Conn, tenant: str, entry: str, reserve: Callable[[str], None]
             "            AND ev.doc -> 'facts' ->> 'item_id' = %(id)s)",
             {"ws": tenant, "id": mine, "entry": entry},
         ).fetchone()
-        if not (others and others[0]) and _claimed(conn, tenant, mine):
+        if not (others and others[0]):
             return mine
     n = 2
     while True:
