@@ -2638,11 +2638,6 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "findings": found,
             "open": len(found),
         }
-        plain = detail.get("plain")
-        if isinstance(plain, dict) and isinstance(plain.get("open"), int) and plain["open"] > 0:
-            # A plain retry's approval (sy-plain-retry-fresh-review) answers no earlier finding:
-            # it settles no count, so the item's open findings stay as the rounds before left them.
-            entry["open"] = None
         if held:  # a person's closing answer that names it closes these (`_person_closed`)
             entry["_held"] = row["sequence"]
         if "fixed" in report:  # a verify round: the recorded findings it judged, and others

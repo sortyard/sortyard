@@ -3261,13 +3261,11 @@ EARLIER_TEXT, EARLIER_KEY = "EARLIER-FINDING-TEXT", "zz-earlier-key"
 FOLLOW_UP_REF = "SRC-ITEM-9 run RUN-SRC-77 finding 2"
 
 
-def _plain_flow(tmp_path: pathlib.Path, plain: str, direct: bool = False) -> dict[str, Any]:
+def _plain_flow(tmp_path: pathlib.Path, plain: str) -> dict[str, Any]:
     """Drive ITEM-1, a finding follow-up, through the product's service: the first review finds
     a security problem, the fix's diff review is refused, and the plain retry answers `plain`.
-    With `direct`, a person then directs a fix at the escalation, and the normal review of that
-    fix's diff answers it. Returns what a caller sees: the item's path at the stop and at the
-    end, the review and fix briefs (as their ConfigMaps hold them), its runs, its stop and its
-    findings view at the stop."""
+    Returns what a caller sees: the item's path, the review and fix briefs (as their ConfigMaps
+    hold them) and its runs."""
     from tests.runtime_harness import Service, drive, spec, world
     from tests.test_fix_diff_review import BEFORE_AUTO
 
@@ -3289,20 +3287,7 @@ def _plain_flow(tmp_path: pathlib.Path, plain: str, direct: bool = False) -> dic
             seen: dict[str, Any] = {}
             try:
                 await drive(w, service, lambda: w.states().get("ITEM-1") in ended, "ITEM-1 ended")
-                seen["stopped"] = w.path("ITEM-1")
                 seen["runs"] = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
-                seen["stop"] = w.api.ws("GET", "/items/ITEM-1", "viewer").body.get("stop")
-                seen["findings"] = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body
-                if direct:
-                    sent = {"answer": "direct", "reason": "Answer the held findings."}
-                    reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                    assert reply.status in (200, 201, 202), reply.body
-                    fixes = len([b for b in w.ran if b["mode"] == "fix"])
-                    directed = lambda: len([b for b in w.ran if b["mode"] == "fix"]) > fixes  # noqa: E731
-                    await drive(w, service, directed, "the directed fix")
-                    await drive(
-                        w, service, lambda: w.states().get("ITEM-1") in ended, "ITEM-1 ended"
-                    )
             finally:
                 await service.kill()
             seen["path"] = w.path("ITEM-1")
@@ -3326,52 +3311,43 @@ def _held_keys(fix: dict[str, Any]) -> list[str]:
 def test_a_plain_retry_that_approves_leaves_the_earlier_security_finding_open(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 1: after a refused review of the fix's diff, the plain retry approves. The earlier
-    security finding stays open: the item does not merge, the findings view still counts it
-    open, and it is held for a person. A person's direct hands it to a fix, and only the normal
-    review of that fix's diff answers it; then the item merges. The plain stay's run says
-    brief: plain."""
-    seen = _plain_flow(tmp_path, "approve", direct=True)
-    path = seen["stopped"]
-    assert "merged" not in path and path[-1] == "escalated", path
-    last = len(path) - 1 - path[::-1].index("reviewing")  # the plain retry's stay
-    assert "merging" not in path[last:], path
-    plain = _plain_of(seen["reviews"])
+    """CASE 1: after a refused review of the fix's diff, the plain retry approves. Its approval
+    answers and clears nothing: the item does not merge on it; the reviewer is dispatched again
+    with the normal brief, which still holds the earlier security finding, and only that normal
+    round's verdict lets the item merge. The plain stay's run says brief: plain."""
+    seen = _plain_flow(tmp_path, "approve")
+    path = seen["path"]
+    reviews = seen["reviews"]
+    plain = _plain_of(reviews)
     assert "This is a code review of the change on" in plain["text"]
-    assert seen["stop"]["fired"]["outcome"] == "unanswered-after-fix", seen["stop"]
+    at = reviews.index(plain)
+    # A normal round after the plain one, handed the earlier finding, before the merge.
+    after = reviews[at + 1 :]
+    assert after and all(b.get("brief") != "plain" for b in after), reviews
+    assert EARLIER_KEY in after[-1]["text"], after[-1]
+    assert path[-1] == "merged", path
+    # The plain stay is followed by another review stay, never by merging.
+    stays = [n for n, s in enumerate(path) if s == "reviewing"]
+    assert len(stays) >= 3 and path[stays[-2] + 1] != "merging", path
     reviewing = [r for r in seen["runs"] if r.get("state") == "reviewing"]
     assert [r["detail"].get("brief") for r in reviewing].count("plain") == 1, reviewing
-    # The earlier security finding is still open, held in the plain round's record.
-    findings = seen["findings"]
-    assert findings["open"] == 1, findings
-    assert findings["rounds"][-1]["findings"] == [{"index": 0, "kind": "security"}], findings
-    # A normal round answers it: the directed fix is handed it, the review of that fix's diff
-    # (not a plain one) checks it, and only then does the item merge.
-    assert seen["path"][-1] == "merged", seen["path"]
-    assert _held_keys(seen["fixes"][-1]) == [EARLIER_KEY], seen["fixes"][-1]
-    after = seen["reviews"][-1]
-    assert after.get("brief") != "plain" and EARLIER_KEY in after["text"], after
 
 
 @requires_postgres
 def test_a_plain_retry_that_reports_a_new_security_finding_is_held(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 2: the plain retry reports a security finding of its own: held as usual (a person
-    decides after the item's fix round), with the earlier one still open beside it, never
-    merged; a person's direct hands both to the fix."""
-    seen = _plain_flow(tmp_path, "security", direct=True)
-    path = seen["stopped"]
-    assert path[-1] == "escalated" and "merged" not in path, path
-    last = len(path) - 1 - path[::-1].index("reviewing")
-    assert "merging" not in path[last:], path
-    _plain_of(seen["reviews"])
-    assert seen["stop"]["fired"]["outcome"] == "unanswered-after-fix", seen["stop"]
-    findings = seen["findings"]
-    assert findings["open"] == 2, findings
-    kinds = [f["kind"] for f in findings["rounds"][-1]["findings"]]
-    assert kinds == ["security", "security"], findings
-    assert _held_keys(seen["fixes"][-1]) == [EARLIER_KEY, "plain-new"], seen["fixes"][-1]
+    """CASE 2: the plain retry reports a security finding of its own: it goes on as a first
+    review's findings do, to the fix, and the item merges only after a normal review of that
+    fix's diff has checked it."""
+    seen = _plain_flow(tmp_path, "security")
+    plain = _plain_of(seen["reviews"])
+    at = seen["reviews"].index(plain)
+    assert _held_keys(seen["fixes"][-1]) == ["plain-new"], seen["fixes"][-1]
+    after = seen["reviews"][at + 1 :]
+    assert after and after[-1].get("brief") != "plain", seen["reviews"]
+    assert "plain-new" in after[-1]["text"], after[-1]
+    assert seen["path"][-1] == "merged", seen["path"]
 
 
 @requires_postgres
@@ -3403,9 +3379,9 @@ def test_the_plain_briefs_configmap_holds_no_finding_text_key_or_id(
 def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record_now() -> None:
     """sy-plain-retry-fresh-review: a relink or request can move the item's record while a
     review Job runs. Its result is judged by the brief the Job was given (kept on the Job): a
-    plain Job's approval answers no earlier finding though the record no longer shows a refusal,
-    and a normal Job's verdict stays a normal one though the record now shows one. A verify
-    round's same-head retry is plain too, its recorded findings never given."""
+    plain Job's approval is no verdict though the record no longer shows a refusal, and a
+    normal Job's verdict stays a normal one though the record now shows one. A verify round's
+    retry is never plain: its report is judged against recorded findings."""
     earlier = [{"key": "k-earlier", "kind": "security", "text": "EARLIER logs a token."}]
     takes = ["approved", "findings", "unanswered-after-fix"]
     with world() as w:
@@ -3431,83 +3407,65 @@ def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record
             for item in ("ITEM-1", "ITEM-2", "ITEM-3")
         }
         assert given["ITEM-1"].get("brief") == "plain" and "brief" not in given["ITEM-2"]
-        assert given["ITEM-3"].get("brief") == "plain", given["ITEM-3"]
-        assert "k-earlier" not in json.dumps(given["ITEM-3"]), given["ITEM-3"]
+        assert "brief" not in given["ITEM-3"], given["ITEM-3"]
         # The record moves while the Jobs run: a relink's request out of reviewing, a refusal.
         refused.update({"ITEM-1": None, "ITEM-2": HEAD, "ITEM-3": None})
-        for item in ("ITEM-1", "ITEM-2", "ITEM-3"):
-            approve = result("approved", checked=["the change"], evidence=["git diff"])
+        approve = result("approved", checked=["the change"], evidence=["git diff"])
+        for item in ("ITEM-1", "ITEM-2"):
             w.cluster.finish(job_name(TENANT, item, 6), approve)
+        w.cluster.finish(job_name(TENANT, "ITEM-3", 6), result("approved", fixed="1", new=[]))
         launcher = w.launcher()  # a new process: nothing carried over but the Jobs
         launcher._refused_head = lambda tenant, item: refused[item]
         launcher._last_findings = lambda tenant, item: earlier
-        for made in (plain, verify):
-            held = launcher.observe(made)
-            assert held is not None and held["outcome"] == "unanswered-after-fix", held
-            assert held["detail"]["rule"] == "fix-diff-review", held
-            assert held["detail"]["findings"] == earlier, held
-            assert held["detail"]["plain"]["answered"] == [], held
+        none = launcher.observe(plain)
+        assert none is not None and none["outcome"] == "@ended", none
+        assert none["detail"]["route"] == "retry", none
         answered = launcher.observe(normal)
         assert answered is not None and answered["outcome"] == "approved", answered
-        assert "plain" not in answered["detail"], answered
+        verified = launcher.observe(verify)
+        assert verified is not None and verified["detail"]["fixed"] == "1", verified
 
 
-def test_a_verify_rounds_plain_retry_is_judged_by_the_workflow_with_its_own_findings() -> None:
-    """plain-verify-discards-new-security-finding: a verify stay with an empty recorded list (a
-    merge-conflict fix after an approval) whose retry is plain, and whose plain retry reports a
-    security finding: the lane hands the workflow a verify report whose `new` holds it, so the
-    workflow's own judgment (`_verified`) blocks it; never an approval of that head. A plain
-    approval of a verify round with recorded findings fixes none of them."""
-    from sortyard.kernel.item import _verified
-
+def test_a_plain_retrys_findings_go_on_as_a_first_reviews_do() -> None:
+    """sy-plain-retry-fresh-review CASE 2: a plain retry of a fix's diff review (its stay names
+    the diff's base, `since`) reports a security finding. Its findings go on as a first
+    review's do: its report as it gave it, never bounded by the fix's diff nor matched against
+    an earlier finding (whose key it reuses here)."""
+    earlier = [{"key": "port", "kind": "security", "text": "EARLIER logs a token."}]
     takes = ["approved", "findings", "unanswered-after-fix"]
     found = [{"key": "port", "text": "The change opens a port.", "kind": "security"}]
     with world() as w:
+        w.verdicts.update({"ITEM-1": "cd" * 20})
         launcher = w.launcher()
         launcher._refused_head = lambda tenant, item: HEAD
-        launcher._last_findings = lambda tenant, item: []
-        recorded: dict[str, list[dict[str, Any]]] = {
-            "ITEM-1": [],
-            "ITEM-2": [{"key": "k-old", "kind": "security", "text": "t"}],
-        }
-        made = {
-            item: call(
-                item, "reviewing", 6, detail={"head": HEAD, "recorded": r, "outcomes": takes}
-            )
-            for item, r in recorded.items()
-        }
-        for each in made.values():
-            launcher.launch(each)
+        launcher._last_findings = lambda tenant, item: earlier
+        made = call("ITEM-1", "reviewing", 6, detail={"head": HEAD, "outcomes": takes})
+        launcher.launch(made)
+        handed = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 6))["data"][BRIEF_KEY]
+        )
+        assert handed.get("brief") == "plain" and "since" not in handed, handed
         w.cluster.finish(
             job_name(TENANT, "ITEM-1", 6), result("findings", finding="port", findings=found)
         )
-        approve = result("approved", checked=["the change"], evidence=["git diff"])
-        w.cluster.finish(job_name(TENANT, "ITEM-2", 6), approve)
-        held = launcher.observe(made["ITEM-1"])
-        approved = launcher.observe(made["ITEM-2"])
-    assert held is not None and held["detail"]["new"] == found, held
-    outcome, _ = _verified([], dict(held["detail"]))
-    assert outcome[0] == "findings" and outcome[1]["findings"] == found, outcome
-    assert approved is not None and approved["detail"]["fixed"] == "0", approved
-    outcome, _ = _verified(list(recorded["ITEM-2"]), dict(approved["detail"]))
-    assert outcome[0] == "findings" and outcome[1]["finding"] == "k-old", outcome
+        held = launcher.observe(made)
+    assert held is not None and held["outcome"] == "findings", held
+    assert held["detail"]["findings"] == found, held
+    assert "fix_diff" not in held["detail"] and "rule" not in held["detail"], held
 
 
 def test_a_review_job_made_without_the_brief_annotation_is_a_normal_review() -> None:
-    """plain-verdict-reclassified-on-resume: a normal verify retry already running when the
-    kernel upgraded carries no brief annotation, and its stay no `brief`. A refusal of its head
-    on the record now does not make it plain: its verify report is read as one. A Job no longer
-    readable is plain only when its stay's run records `brief: plain`."""
+    """plain-verdict-reclassified-on-resume: a review Job made before plain briefs carries no
+    brief annotation. A launch that finds it there (its ConfigMap not yet written) or fails it
+    over never marks it plain later, whatever the record shows now: its brief is a normal one,
+    and its report is read as one. A Job no longer readable is plain only when its stay's run
+    records `brief: plain`."""
     takes = ["approved", "findings", "unanswered-after-fix"]
-    recorded = [{"key": "k1", "kind": "security", "text": "t"}]
     refused: dict[str, str | None] = {"ITEM-1": None}
     with world() as w:
         launcher = w.launcher()
         launcher._refused_head = lambda tenant, item: refused[item]
-        launcher._last_findings = lambda tenant, item: recorded
-        review = call(
-            "ITEM-1", "reviewing", 6, detail={"head": HEAD, "recorded": recorded, "outcomes": takes}
-        )
+        review = call("ITEM-1", "reviewing", 6, detail={"head": HEAD, "outcomes": takes})
         launcher.launch(review)
         name = job_name(TENANT, "ITEM-1", 6)
         with w.cluster._lock:  # made by the kernel before plain briefs: no brief on its choice
@@ -3515,48 +3473,18 @@ def test_a_review_job_made_without_the_brief_annotation_is_a_normal_review() -> 
             chosen = json.loads(notes[CHOSEN])
             chosen.pop("brief_given")
             notes[CHOSEN] = json.dumps(chosen)
+            w.cluster.objects.pop(("configmap", name), None)  # its ConfigMap never written
         refused["ITEM-1"] = HEAD  # the record now shows a refusal of its head
-        w.cluster.finish(name, result("approved", fixed="1", new=[]))
         said = w.launcher()
         said._refused_head = lambda tenant, item: refused[item]
-        said._last_findings = lambda tenant, item: recorded
+        said.launch(review)  # launch recovery: the Job is there already
+        handed = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        assert "brief" not in handed, handed
+        approve = result("approved", checked=["the change"], evidence=["git diff"])
+        w.cluster.finish(name, approve)
         verdict = said.observe(review)
-        assert verdict is not None and verdict["detail"]["fixed"] == "1", verdict
-        assert "plain" not in verdict["detail"], verdict
+        assert verdict is not None and verdict["outcome"] == "approved", verdict
         gone = {"tenant": TENANT, "item": "ITEM-1", "detail": {"head": HEAD}}
         recorded_plain = {**gone, "detail": {"head": HEAD, "brief": "plain"}}
         assert said._given_brief(gone, "sy-no-such-job") is False
         assert said._given_brief(recorded_plain, "sy-no-such-job") is True
-
-
-def test_a_plain_hold_and_the_fix_it_is_handed_tell_every_key_apart() -> None:
-    """plain-hold-shares-fix-answer-key: the plain retry's own security finding reuses the key
-    of an earlier non-blocking one. The held list tells them apart, and so does the directed
-    fix's list of answers, so one answer by key settles exactly one finding."""
-    from sortyard.lane.worker import plain_bounded
-
-    earlier = [
-        {"key": "same", "kind": "other", "text": "a nit"},
-        {"key": "sec", "kind": "security", "text": "a token in logs"},
-    ]
-    own = {"key": "same", "kind": "security", "text": "opens a port"}
-    reply = {"outcome": "findings", "detail": {"head": HEAD, "findings": [own]}}
-    held = plain_bounded(reply, earlier, True, ["unanswered-after-fix"])
-    assert held is not None and held["outcome"] == "unanswered-after-fix", held
-    keys = [f["key"] for f in held["detail"]["findings"]]
-    assert keys == ["same", "sec", "same#2"], keys
-    assert [f["text"] for f in held["detail"]["findings"]][2] == "opens a port"
-    with world() as w:
-        launcher = w.launcher()
-        detail = {  # however the held list reached the fix
-            **held["detail"],
-            "findings": [*earlier, own],
-            "outcomes": ["fixed", "replied", "unresolved"],
-        }
-        launcher.launch(call("ITEM-1", "fixing", 7, detail=detail))
-        brief_ = json.loads(
-            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 7))["data"][BRIEF_KEY]
-        )
-    answers = [a["key"] for a in brief_["answers"]]
-    assert answers == ["same", "sec", "same#2"], brief_["answers"]
-    assert [f["key"] for f in brief_["finding"]["findings"]] == answers
