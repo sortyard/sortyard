@@ -2067,11 +2067,14 @@ def test_case_7_a_failover_running_after_the_dispatch_log_closed_keeps_its_job_u
 
 
 @requires_postgres
-def test_case_7_a_job_whose_lines_the_ended_log_cannot_take_is_kept() -> None:
-    """R4, one rule: a final Job whose log has lines the kept log did not take (its dispatch's
-    log ended before them, as a log ended before this rule could) is not deleted by any path:
-    the later dispatch's sweep and the item's end both keep it, and say so."""
-    from sortyard.kernel.store import JobLogs
+def test_case_7_a_job_whose_lines_came_after_its_log_ended_is_let_go_only_once_they_are_kept() -> (
+    None
+):
+    """R4, one rule: a final Job whose log has lines past its dispatch's log's end (the log ended
+    before them, as a log ended before this rule could) is let go only once they are kept: the
+    later dispatch's sweep reads them fresh, the sealed log reopens and keeps them (sy-joblog-
+    fresh-read-durable, CASE 3), and only then is the Job deleted."""
+    from sortyard.kernel.store import JobLogs, read_log
     from sortyard.lane.worker import job_name
     from tests import kernel_db
     from tests.test_lane_worker import HEAD, TENANT, result
@@ -2092,9 +2095,11 @@ def test_case_7_a_job_whose_lines_the_ended_log_cannot_take_is_kept() -> None:
             w.cluster.write(name, "agent", "printed after the log ended\n")
             w.cluster.finish(name, result("built", pushed=HEAD))
             assert launcher.launch(stay(2)) is None
-            assert launcher._jobs.get(name) is not None
-            assert name in launcher.collect_all(TENANT, "ITEM-1")
-            assert launcher._jobs.get(name) is not None
+            with connect() as conn:
+                kept = [line["text"] for line in read_log(conn, TENANT, "ITEM-1", 1).lines]
+            assert "printed after the log ended" in kept
+            assert JobLogs(connect).pending(TENANT, "ITEM-1", 1) == []
+            assert launcher._jobs.get(name) is None
 
 
 # User flows through the API, one per CASE of R2 and R4 (CASES 5 to 8): people sign in, set the
