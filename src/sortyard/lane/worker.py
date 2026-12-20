@@ -2319,7 +2319,7 @@ def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Pay
     worker's `result-unreadable`, review-result-lost-on-repack), as the person's stop
     `_unreadable` gives, naming the kept log its whole result is printed to; None for any other
     message, or one for another head than the stay's pin."""
-    if MODES.get(state) != REVIEW:
+    if MODES.get(state) not in (REVIEW, DESIGN, DESIGN_REVIEW):  # the reviewer's modes
         return None
     try:
         result = json.loads(message)
@@ -2337,6 +2337,13 @@ def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Pay
     full = result.get("full")
     count = full.get("findings") if isinstance(full, Mapping) else None
     said = str(result.get("reason") or "").replace("\x00", "").strip()[:500]
+    if not isinstance(full, Mapping):  # the reviewer's answer was never captured whole (R9)
+        reason = (
+            f"the reviewer's complete answer could not be read in {name}"
+            + (f" ({said})" if said else "")
+            + "; its log is kept. A person decides; the item never goes on without it"
+        )
+        return _unreadable(stay, head, reason)
     reason = (
         f"the review's result ({count} findings) did not fit the termination message even as "
         f"its digest; its whole result is in the kept log of {name}"

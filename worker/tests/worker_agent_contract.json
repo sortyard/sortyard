@@ -356,31 +356,12 @@
     {
       "name": "fixed as text",
       "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":\"yes\",\"missing-test\":true},\"evidence\":[\"pytest -q: 12 passed\"]}",
-      "result": {
-        "outcome": "findings",
-        "head": "0000000000000000000000000000000000000000",
-        "fixed": "01",
-        "new": [],
-        "noticed_dropped": 0
-      },
-      "agent_error": "the verify answer's fixed holds something other than true or false"
+      "error": "the verify answer's fixed holds something other than true or false"
     },
     {
       "name": "an unnamed kind",
       "answer": "{\"verdict\":\"verify\",\"fixed\":{\"off-by-one\":true,\"missing-test\":true},\"new\":[{\"key\":\"slow\",\"text\":\"b.py is slow\",\"kind\":\"performance\"}],\"evidence\":[\"pytest -q: 12 passed\"]}",
-      "result": {
-        "outcome": "approved",
-        "head": "0000000000000000000000000000000000000000",
-        "fixed": "11",
-        "new": [
-          {
-            "key": "slow",
-            "text": "b.py is slow"
-          }
-        ],
-        "noticed_dropped": 0
-      },
-      "agent_error": "a new finding's kind is not security, data-loss or other"
+      "error": "a new finding's kind is not security, data-loss or other"
     }
   ],
   "refusal_what": "The message of Codex's terminal turn.failed event in a review, and whether estate-agent reads it as Codex's refusal (exit 76, the refused line last). Codex 0.172.0 fails a turn it flags with the cyber-policy error (codex-rs protocol/src/error.rs at rust-v0.172.0); its message opens with one of two sentences, matched exactly: 'This content was flagged for possible cybersecurity risk.' or the pinned fallback 'This request has been flagged for possible cybersecurity risk.' Anything else, a message that only mentions a policy or quotes the sentence later on, is an ordinary failure (exit 1). worker/tests/test_worker_agent.py plays each through the strict Codex stand-in.",

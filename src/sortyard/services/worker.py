@@ -303,6 +303,9 @@ ANCHOR_LIMIT = 160
 # finding that block a verify round (SY-DEC-024).
 FIXED_LIMIT, NEW_SHARE, VERIFY_FRAME = 1000, 300, 200
 BLOCKING = ("security", "data-loss")
+# The kinds a verify round's new finding may have, as estate-agent's brief names them
+# (worker/agent.py VERIFY_KINDS): any other rejects the answer (`_verified`).
+VERIFY_KINDS = ("security", "data-loss", "other")
 FAILED = "failed"
 # A review result that does not fit the termination message even as its digest (R9): the lane
 # puts it to a person as unreadable (sortyard.kernel.item.RESULT_UNREADABLE), never a failure.
@@ -816,6 +819,15 @@ def _verified(
     if not isinstance(new, list):
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
+    # Held to estate-agent's `verify_error` (verify-drops-finding-kind, R9): it no longer stands
+    # between the reviewer and this read (`_reviewed`). A `fixed` that holds anything but true or
+    # false, or a new finding whose kind is not one the brief names (or one the table blocks on),
+    # rejects the answer: an unknown kind is never stripped to a finding that does not block.
+    if not all(isinstance(value, bool) for value in fixed.values()):
+        raise WorkerError("the verify answer's fixed holds something other than true or false")
+    kinds = (*VERIFY_KINDS, *blocking_kinds, *scopes.NEVER_OUTSIDE)
+    if any(isinstance(f, Mapping) and "kind" in f and f["kind"] not in kinds for f in new):
+        raise WorkerError("a new finding's kind is not security, data-loss or other")
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
     found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
     found = _ordered(found, scope, repository, blocking_kinds)
@@ -1342,10 +1354,15 @@ class AttestedOutput:
     not given to another process while its output is read.
     """
 
-    def __init__(self, echo: Any = None, limit: int = ANSWER_LIMIT) -> None:
+    def __init__(
+        self,
+        echo: Any = None,
+        limit: int = ANSWER_LIMIT,
+        watch: Callable[[bytes], None] | None = None,
+    ) -> None:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        self._echo, self._limit = echo, limit
+        self._echo, self._limit, self._watch = echo, limit, watch
 
     @property
     def child_fd(self) -> int:
@@ -1403,6 +1420,8 @@ class AttestedOutput:
                 self._echo.flush()
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
+                if self._watch is not None:  # all of it, as it comes: not only the kept tail
+                    self._watch(data)
             left -= len(data) if left > 0 else 0
         if self._echo is not None:
             self._echo.flush()
@@ -1427,6 +1446,7 @@ def _run(
     stdin_fd: int | None = None,
     stderr: Any = None,
     echo: bool = True,
+    watch: Callable[[bytes], None] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -1437,10 +1457,12 @@ def _run(
     `about_to_exec` seals the credential-use record just before the program runs (R2); `started`
     confirms it ran (`_start`). `stdin_fd` and `stderr`: the reviewer's sealed input and where
     its standard error goes (`_start`); with `echo` False nothing it writes is copied to our
-    output (the reviewer's is shown only once redacted, `_reviewed`)."""
+    output (the reviewer's is shown only once redacted, `_reviewed`). `watch` is given every
+    piece of the command's own output as it is read, not only the tail kept (`FinalAnswer`)."""
     until = None if limit is None else time.monotonic() + limit
     bounded = {} if output_limit is None else {"limit": output_limit}
-    with AttestedOutput(echo=sys.stdout.buffer if echo else None, **bounded) as output:
+    echoed = sys.stdout.buffer if echo else None
+    with AttestedOutput(echo=echoed, watch=watch, **bounded) as output:
         child = _start(
             argv, text, cwd, output.child_fd, env, about_to_exec, started, stdin_fd, stderr
         )
@@ -1517,38 +1539,108 @@ def _reviewer_env(env: Mapping[str, str], asked: Mapping[str, Any]) -> dict[str,
     return made
 
 
-def _reviewer_answer(status: str, said: str) -> tuple[str, str]:
-    """The answer in what the reviewer said: with `codex exec --json` events, its last agent
-    message when its turn completed (a failed turn is a failed result); with none, the
-    plain text it printed."""
-    events = []
-    for line in said.splitlines():
+# The longest line of the reviewer's events read for its answer (reviewer-tail-discards-findings):
+# an agent message longer than this is lost, and the result goes to a person, never a failure.
+EVENT_LINE_LIMIT = ANSWER_LIMIT + (64 << 10)
+# The status of a reviewer run whose complete answer was not captured: `push` reports it as
+# `RESULT_UNREADABLE`, for a person (R9), never as an ordinary failed review.
+UNREADABLE_STATUS = "unreadable"
+
+
+class FinalAnswer:
+    """The reviewer's answer, kept apart from its diagnostics (reviewer-tail-discards-findings,
+    R9): fed every piece of the reviewer's own attested output as it streams (`watch`), it reads
+    the `codex exec --json` events line by line and keeps only what the answer is made of: the
+    last agent message, whether the turn completed, and why it failed. However much tool
+    output follows the verdict, and however little of it the log's tail keeps, the verdict is
+    here. A line too long to read that may be an agent message makes the answer lost."""
+
+    def __init__(self, line_limit: int = EVENT_LINE_LIMIT) -> None:
+        self._line, self._limit, self._over = bytearray(), line_limit, False
+        self.events = 0  # how many events were read
+        self.message: str | None = None  # the last agent message
+        self.completed = False  # a turn.completed after it
+        self.failed: list[str] = []
+        self.lost = False  # an agent message that could not be read whole
+        self.size = 0  # every byte the reviewer wrote
+
+    def __call__(self, data: bytes) -> None:
+        self.size += len(data)
+        *whole, rest = data.split(b"\n")
+        for piece in whole:
+            self._ended(piece)
+        self._take(rest)
+
+    def _take(self, piece: bytes) -> None:
+        if self._over:
+            return
+        self._line += piece
+        if len(self._line) > self._limit:
+            # Too long to read: when it may be an agent message, the answer is lost.
+            if b"agent_message" in self._line[:4096]:
+                self.message, self.completed, self.lost = None, False, True
+            self._line, self._over = bytearray(), True
+
+    def _ended(self, piece: bytes) -> None:
+        self._take(piece)
+        line, over = bytes(self._line), self._over
+        self._line, self._over = bytearray(), False
+        if not over:
+            self._event(line)
+
+    def end(self) -> None:
+        """The reviewer's output ended: read a last line with no newline."""
+        if self._line or self._over:
+            self._ended(b"")
+
+    def _event(self, line: bytes) -> None:
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
-            continue  # a line the bounded tail cut, or not an event
-        if isinstance(event, Mapping) and isinstance(event.get("type"), str):
-            events.append(event)
-    if not events:
+            return  # not an event
+        if not isinstance(event, Mapping) or not isinstance(event.get("type"), str):
+            return
+        self.events += 1
+        kind, item = event["type"], event.get("item")
+        if kind == "turn.failed" and isinstance(event.get("error"), Mapping):
+            self.failed.append(str(event["error"].get("message", ""))[:REFUSED_REASON])
+        elif kind == "turn.completed":
+            self.completed = True
+        elif (
+            kind == "item.completed"
+            and isinstance(item, Mapping)
+            and item.get("type") == "agent_message"
+            and isinstance(item.get("text"), str)
+        ):
+            if len(item["text"].encode()) > ANSWER_LIMIT:  # more than the sentinel carries
+                self.message, self.completed, self.lost = None, False, True
+            else:
+                self.message, self.completed, self.lost = item["text"], False, False
+
+
+def _reviewer_answer(
+    status: str, said: str, final: FinalAnswer | None = None, kept: int = ANSWER_LIMIT
+) -> tuple[str, str]:
+    """The answer in what the reviewer said: with `codex exec --json` events, its last agent
+    message when its turn completed (a failed turn is a failed result), as `final` captured it
+    while it streamed, never from the tail of the output kept (`said`); with none, the plain
+    text it printed, when that was kept whole. A reviewer that ended well with no complete
+    answer captured is `UNREADABLE_STATUS`: a person reads its log (R9)."""
+    if final is None:
+        final = FinalAnswer()
+        final(said.encode())
+        final.end()
+    if not final.events:
+        if status == "0" and final.size > kept:
+            return UNREADABLE_STATUS, "the reviewer's plain answer was longer than what was kept"
         return status, said
-    failed = [
-        str(event["error"].get("message", ""))[:REFUSED_REASON]
-        for event in events
-        if event.get("type") == "turn.failed" and isinstance(event.get("error"), Mapping)
-    ]
-    messages = [
-        event["item"]["text"]
-        for event in events
-        if event.get("type") == "item.completed"
-        and isinstance(event.get("item"), Mapping)
-        and event["item"].get("type") == "agent_message"
-        and isinstance(event["item"].get("text"), str)
-    ]
-    if failed or status != "0":
-        return (status if status != "0" else "1"), f"the reviewer failed: {failed[-1:]}"
-    if not messages or not any(event.get("type") == "turn.completed" for event in events):
-        return "1", "the reviewer gave no answer"
-    return status, messages[-1]
+    if final.failed or status != "0":
+        return (status if status != "0" else "1"), f"the reviewer failed: {final.failed[-1:]}"
+    if final.lost:
+        return UNREADABLE_STATUS, "the reviewer's last answer was too long to read whole"
+    if final.message is None or not final.completed:
+        return UNREADABLE_STATUS, "the reviewer ended with no complete answer captured"
+    return status, final.message
 
 
 def _reviewed(
@@ -1604,6 +1696,7 @@ def _reviewed(
             found = _held_input(fd, sealed, len(brief), brief_seal(added), wrote)
             if found is not None:
                 return TAMPERED_STATUS, json.dumps({"tampered": found}), False
+            final = FinalAnswer()
             with tempfile.TemporaryFile(dir=stage) as err:
                 try:
                     status, said = _run(
@@ -1619,6 +1712,7 @@ def _reviewed(
                         fd,
                         err,
                         False,
+                        final,
                     )
                 except OSError as error:
                     return "1", f"the reviewer did not start: {type(error).__name__}", False
@@ -1640,8 +1734,10 @@ def _reviewed(
         print(complained.rstrip(), file=sys.stderr, flush=True)
     if status != "0" and not status.isdigit():
         return status, said, True  # stopped at its limit
-    status, answer = _reviewer_answer(status, said)
-    return status, answer, True
+    final.end()
+    status, answer = _reviewer_answer(status, said, final, output_limit)
+    # The answer, decoded from its events, is redacted again before it is sealed.
+    return status, _scrubbed(answer, login), True
 
 
 # Where the worker stages the reviewer's login: a directory it makes, on memory-backed storage
@@ -2790,6 +2886,11 @@ def _report(
             "the agent command was stopped at its limit by force; its work is lost: the "
             "credential guard did not run"
         )
+    if status == UNREADABLE_STATUS and mode in SEALED_BRIEF_MODES:
+        # The reviewer ended with no complete answer captured (`FinalAnswer`): a person reads
+        # its log (R9, reviewer-tail-discards-findings), never an ordinary failed review.
+        reason = answer.replace("\x00", "").strip()[:REFUSED_REASON]
+        return {"outcome": RESULT_UNREADABLE, "head": before, "reason": reason}
     if status != "0" and not stopped:
         raise WorkerError(f"the agent command exited {status[:40]}")
     if brief.get("missing") and mode in ("build", "fix") and status == "0":

@@ -37,6 +37,8 @@ from typing import Any
 
 import pytest
 
+from sortyard.kernel import policy as policies
+from sortyard.lane import worker as lane_worker
 from sortyard.services import worker as entry
 from tests.worker_harness import (
     TOKEN,
@@ -1545,15 +1547,18 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     tmp_path: pathlib.Path,
 ) -> None:
     """With the recorded keys in the brief, the verdict is a verify one: `fixed` holds a "1" or
-    a "0" per recorded key in their order (one not answered, or not `true`, is a "0"), and
-    `new` the other findings, security and data loss first with their kind (SY-DEC-024)."""
+    a "0" per recorded key in their order (one not answered, or `false`, is a "0"; anything but
+    true or false rejects the answer, as estate-agent's `verify_error` did), and `new` the
+    other findings, security and data loss first with their kind (SY-DEC-024)."""
     new = [
         {"key": "Edge case", "text": "an edge"},
         {"key": "leak", "text": "a token is logged", "kind": "security"},
         {"key": "style", "text": "naming", "kind": "other"},
     ]
-    answer = verify_answer({"k1": True, "k2": "yes", "k4": True}, new)
+    answer = verify_answer({"k1": True, "k2": False, "k4": True}, new)
     result = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    with pytest.raises(entry.WorkerError, match="true or false"):
+        entry._verdict(verify_answer({"k1": True, "k2": "yes"}, new), "a" * 40, ["k1", "k2"])
     assert result == {
         "outcome": "findings",
         "head": "a" * 40,
@@ -1605,8 +1610,12 @@ def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() ->
     more = carried[-1]
     assert more["key"] == "more-blocking-findings" and more["kind"] == "correctness"
     assert "correctness findings did not fit" in more["text"]
-    # No blocking kind at all: nothing blocks and nothing overflows as blocking.
-    none = entry._verdict(verify_answer({}, new), "f" * 64, [], ())
+    # No blocking kind at all: a kind neither the brief nor the table names is never stripped
+    # to an approval (verify-drops-finding-kind); with the named kinds, nothing blocks.
+    with pytest.raises(entry.WorkerError, match="kind"):
+        entry._verdict(verify_answer({}, new), "f" * 64, [], ())
+    named = [{**finding, "kind": "other"} for finding in new]
+    none = entry._verdict(verify_answer({}, named), "f" * 64, [], ())
     assert none["outcome"] == "approved" and "dropped" not in none
 
 
@@ -2955,3 +2964,149 @@ def test_the_reviewer_is_given_only_allowed_settings_and_never_a_preparers_verdi
         [],
     )
     assert (status, ran) == ("1", False) and verdict not in answer
+
+
+# A preparer that names an empty part and no settings: the reviewer is the test's stand-in.
+PLAIN_PREPARER = (
+    "import json, sys; sys.stdin.read(); print(json.dumps({'reviewer': {'added': '', 'env': {}}}))"
+)
+
+
+def codex_standin(root: pathlib.Path, events: list[Any], noise_after: int = 0) -> pathlib.Path:
+    """A `codex exec --json` stand-in: it reads its input, prints `events` one per line, after
+    the first agent message `noise_after` tool-output events of 1 KiB each, then the rest."""
+    script = root / "codex-events.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.buffer.read()\n"
+        f"events = {json.dumps(events)!r}\n"
+        "for event in json.loads(events):\n"
+        "    print(json.dumps(event), flush=True)\n"
+        "    if event.get('item', {}).get('type') == 'agent_message':\n"
+        f"        for n in range({noise_after}):\n"
+        "            tool = {'type': 'item.completed', 'item': {'type': 'command_execution',\n"
+        "                    'aggregated_output': 'x' * 1024}}\n"
+        "            print(json.dumps(tool))\n"
+    )
+    shim = root / "codex-standin"
+    shim.write_text(f"#!/bin/sh\nexec {sys.executable} {shlex.quote(str(script))}\n")
+    shim.chmod(0o755)
+    return shim
+
+
+def said_events(answer: str) -> list[dict[str, Any]]:
+    return [
+        {"type": "thread.started"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
+        {"type": "turn.completed"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "new, fixed",
+    [
+        ([{"key": "leak", "text": "a token is logged", "kind": "Security"}], True),
+        ([{"key": "leak", "text": "a token is logged", "kind": "critical"}], True),
+        ([{"key": "leak", "text": "a token is logged", "kind": None}], True),
+        ([], "yes"),
+    ],
+)
+def test_a_verify_answer_with_an_unknown_kind_or_fixed_value_never_approves(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, new: list[Any], fixed: Any
+) -> None:
+    """verify-drops-finding-kind (R9): on the worker-started reviewer, a verify answer that
+    marks every recorded finding fixed and labels a new finding with a kind the brief does not
+    name ('Security'), or says fixed with something other than true or false, is rejected as
+    estate-agent's `verify_error` rejected it: never stripped to an approval."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    answer = {"verdict": "verify", "fixed": {"k1": fixed}, "new": new, "evidence": ["ran: ok"]}
+    monkeypatch.setenv(
+        "SORTYARD_REVIEWER", str(codex_standin(tmp_path, said_events(json.dumps(answer))))
+    )
+    preparer = [sys.executable, "-c", PLAIN_PREPARER]
+    status, text = run_worker(tmp_path / "job", brief(bare, "review", preparer, recorded=["k1"]))
+    result = json.loads(text)
+    assert result["outcome"] != "approved", result
+    assert status != 0 and result["outcome"] == "failed", result
+
+
+def test_a_verify_answer_whose_new_finding_has_a_named_kind_is_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same answer with the kind the brief names ('security') is read: the finding blocks."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    new = [{"key": "leak", "text": "a token is logged", "kind": "security"}]
+    answer = {"verdict": "verify", "fixed": {"k1": True}, "new": new, "evidence": ["ran: ok"]}
+    monkeypatch.setenv(
+        "SORTYARD_REVIEWER", str(codex_standin(tmp_path, said_events(json.dumps(answer))))
+    )
+    preparer = [sys.executable, "-c", PLAIN_PREPARER]
+    status, text = run_worker(tmp_path / "job", brief(bare, "review", preparer, recorded=["k1"]))
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == "findings", result
+    assert result["new"][0]["kind"] == "security", result
+
+
+def test_a_reviewers_findings_verdict_survives_more_tool_output_than_the_tail_keeps(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """reviewer-tail-discards-findings (R9): a reviewer that says its findings verdict and then
+    prints more tool output than the worker keeps of its output (`REVIEWER_OUTPUT_LIMIT`) still
+    yields that verdict: the answer is captured as it streams, apart from the log's tail."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    verdict = {"verdict": "findings", "findings": [{"key": "leak", "text": "a token is logged"}]}
+    noise = entry.REVIEWER_OUTPUT_LIMIT // 1024 + 200  # well past the tail kept
+    reviewer = codex_standin(tmp_path, said_events(json.dumps(verdict)), noise_after=noise)
+    monkeypatch.setenv("SORTYARD_REVIEWER", str(reviewer))
+    preparer = [sys.executable, "-c", PLAIN_PREPARER]
+    status, text = run_worker(tmp_path / "job", sealed_brief(bare, "review", preparer))
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == "findings", result
+    assert result["finding"] == "leak", result
+
+
+@pytest.mark.parametrize("mode", ["review", "design", "design-review"])
+@pytest.mark.parametrize(
+    "events",
+    [
+        [{"type": "thread.started"}, {"type": "turn.completed"}],  # no answer at all
+        said_events("cut")[:2],  # an answer, but its turn never completed
+    ],
+)
+def test_a_reviewer_with_no_complete_answer_captured_is_result_unreadable_for_a_person(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mode: str, events: list[Any]
+) -> None:
+    """reviewer-tail-discards-findings (R9): a reviewer that ends well with no complete answer
+    captured gives `result-unreadable`, which the lane puts to a person, never an ordinary
+    failed result."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    monkeypatch.setenv("SORTYARD_REVIEWER", str(codex_standin(tmp_path, events)))
+    preparer = [sys.executable, "-c", PLAIN_PREPARER]
+    status, text = run_worker(tmp_path / "job", sealed_brief(bare, mode, preparer))
+    result = json.loads(text)
+    assert status == 0 and result["outcome"] == entry.RESULT_UNREADABLE, result
+    state = {"review": "reviewing", "design": "designing", "design-review": "design-review"}
+    stay = {"detail": {"outcomes": ["result-unreadable"]}}
+    person = lane_worker.unreadable_result(state[mode], text, stay, "job-1")
+    assert person is not None and person["outcome"] == "result-unreadable", person
+    assert person["detail"][policies.PERSON_ONLY_MARK] is True
+
+
+def test_the_final_answer_is_read_from_every_piece_not_the_tail() -> None:
+    """The answer is the last agent message, read across pieces split anywhere; a line too long
+    to read that may be an agent message loses the answer (a person reads the log)."""
+    final = entry.FinalAnswer(line_limit=4096)
+    said = "\n".join(json.dumps(e) for e in said_events("the verdict")).encode() + b"\n"
+    for n in range(0, len(said), 7):
+        final(said[n : n + 7])
+    final(b'{"type":"item.completed","item":{"type":"command_execution","x":"' + b"y" * 9000)
+    final(b'"}}\n')
+    final.end()
+    assert entry._reviewer_answer("0", "", final) == ("0", "the verdict")
+    final(b'{"type":"item.completed","item":{"type":"agent_message","text":"' + b"z" * 9000)
+    final.end()
+    assert entry._reviewer_answer("0", "", final)[0] == entry.UNREADABLE_STATUS
