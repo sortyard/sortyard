@@ -541,7 +541,7 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
             assert read["A"]["detail"]["left_open"]["pull_state"] == "none"
             # Neither is recorded as merged: no transition of theirs has that lifecycle kind.
             for item in "AB":
-                moves = [e for e in w.timeline(item) if e["transition"]["name"] != "admit"]
+                moves = w.moves(item)
                 kinds = [event["facts"]["lifecycle"]["kind"] for event in moves]
                 assert "merged" not in kinds and kinds[-1] is None
                 assert w.path(item)[-2:] == ["decision", "withdrawn"]
@@ -582,7 +582,7 @@ def left_open(w: World, item: str) -> dict[str, Any]:
     """What getItem says the withdrawn item left, after checking that the ledger Event of the
     withdrawal says the same."""
     read = w.api.ws("GET", f"/items/{item}", "viewer").body
-    ended = w.timeline(item)[-1]
+    ended = w.moves(item)[-1]
     assert (read["state"], ended["transition"]["to"]) == ("withdrawn", "withdrawn")
     left: dict[str, Any] = read["detail"]["left_open"]
     assert ended["facts"]["left_open"] == left
@@ -810,7 +810,7 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
             }
             assert "answered 403" in escalated["facts"]["job_cleanup_refused"]
             assert escalated["facts"]["jobs"] == item_label(WS, "R")
-            assert w.timeline("R")[-2]["transition"]["to"] == "withdrawn"
+            assert w.moves("R")[-2]["transition"]["to"] == "withdrawn"
             assert escalations(w, "M") == []
 
     asyncio.run(scenario())

@@ -174,13 +174,19 @@ class World:
         events: list[dict[str, Any]] = reply.body["items"]
         return events
 
-    def path(self, item: str) -> list[str]:
-        """The states the item entered, in order (its admission's `admit` Event enters none)."""
+    def moves(self, item: str) -> list[dict[str, Any]]:
+        """The item's transitions, in order: its timeline without its admission's `admit` Event
+        and without the worker's audited acts (a push, a report, a Job's deletion: one whose
+        pod never started is audited after the item ended), which enter no state."""
         return [
-            event["transition"]["to"]
+            event
             for event in self.timeline(item)
-            if event["transition"]["name"] != "admit"
+            if event["transition"]["name"] != "admit" and event["transition"]["to"] is not None
         ]
+
+    def path(self, item: str) -> list[str]:
+        """The states the item entered, in order (`moves`)."""
+        return [event["transition"]["to"] for event in self.moves(item)]
 
     def _printed(self, job: str, step: str, line: str) -> None:
         """A container of the Job's pod printed `line`: the kubelet keeps it."""

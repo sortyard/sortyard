@@ -24,6 +24,8 @@ import pytest
 
 from sortyard.engine import Engine
 from sortyard.kernel.scheduler import Scheduler
+from sortyard.lane.jobs import ITEM_LABEL
+from sortyard.lane.worker import item_label
 from sortyard.services import kernel
 from tests.api_harness import WS, Response
 from tests.pg import requires_postgres
@@ -117,6 +119,16 @@ def run(scenario: Callable[[World, Service], Awaitable[None]], tmp_path: pathlib
                 await service.kill()
 
     asyncio.run(main())
+
+
+def jobs_of(w: World, item: str) -> list[str]:
+    """The item's Jobs the cluster still holds."""
+    label = item_label(WS, item)
+    return [
+        name
+        for name in w.cluster.names("job")
+        if w.cluster.get("job", name)["metadata"]["labels"].get(ITEM_LABEL) == label
+    ]
 
 
 def state(w: World, item: str) -> str | None:
@@ -347,6 +359,9 @@ def test_case_5_the_preview_changes_nothing(tmp_path: pathlib.Path) -> None:
         await full_lane_and_three_queued(w, service)
         withdraw(w, "S2")
         await wait(w, lambda: state(w, "S2") == "withdrawn", "S2 withdrawn")
+        # And its end done: its Job released (a Job whose pod never started is audited as it
+        # is deleted), so nothing of S2's own is still being written as the preview is read.
+        await wait(w, lambda: not jobs_of(w, "S2"), "S2's Jobs released")
         before = records(w)
         doc = shown(w)
         assert claims(doc) == ["A"]  # a slot is free, and the preview does not take it
