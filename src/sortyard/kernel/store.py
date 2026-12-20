@@ -995,20 +995,24 @@ class LogState:
 
 
 _KEY = "(workspace_id, item_id, dispatch) = (%s, %s, %s)"
-# A dispatch with no read pending (migration 0054): its every byte read is kept, or its log
-# was cut at the cap (what a read gave past it stays pending as evidence, not kept by design).
+# A dispatch with no read pending (migration 0055): its every byte read is kept. The cap does
+# not settle it: a log cut at its cap stops storing new reads, and still keeps those pending.
 _SETTLED = (
-    "(job_log.truncated OR NOT EXISTS (SELECT 1 FROM sortyard.job_log_pending AS p"
+    "NOT EXISTS (SELECT 1 FROM sortyard.job_log_pending AS p"
     " WHERE (p.workspace_id, p.item_id, p.dispatch)"
-    " = (job_log.workspace_id, job_log.item_id, job_log.dispatch)))"
+    " = (job_log.workspace_id, job_log.item_id, job_log.dispatch))"
 )
 _PENDING_READY = False
-#: One line of a pending read: (time printed, the cursor after it, text masked).
-PendingLine = tuple[Any, Cursor, str]
+#: One line of a read: (time printed, the cursor after it, text masked), and for a record
+#: masked as one, fourth, the cursor after its first line (its identity spans the two).
+PendingLine = tuple[Any, Cursor, str] | tuple[Any, Cursor, str, Cursor]
+#: A line with its identity: (time printed, its last place, text, its first place); places None
+#: for a line given without its cursor (it has no identity, matches none).
+_Placed = tuple[Any, Cursor | None, str, Cursor | None]
 
 
 def pending_ready(conn: Conn) -> bool:
-    """Whether reads are kept pending before they are kept (migration 0054); once seen, kept."""
+    """Whether reads are kept pending before they are kept (migration 0055); once seen, kept."""
     global _PENDING_READY
     if not _PENDING_READY:
         row = conn.execute("SELECT to_regclass('sortyard.job_log_pending') IS NOT NULL").fetchone()
@@ -1040,110 +1044,114 @@ class PendingRead:
         return whole[-1][1] if whole else None
 
 
-def _placed(lines: Sequence[Any]) -> list[PendingLine] | None:
-    """`lines` each with its cursor (time, cursor, text), or None when given without."""
-    if all(len(line) == 3 for line in lines):
-        return [(line[0], line[1], line[2]) for line in lines]
+def _placed(lines: Sequence[Any]) -> list[_Placed] | None:
+    """`lines` each with its identity, or None when given without their cursors."""
+    if lines and all(len(line) in (3, 4) for line in lines):
+        return [
+            (line[0], line[1], line[2], line[3] if len(line) > 3 else line[1]) for line in lines
+        ]
     return None
 
 
-def _pending_line(line: Sequence[Any]) -> tuple[PendingLine, list[Any]]:
-    at, pos = datetime.fromisoformat(line[0]), (datetime.fromisoformat(line[1]), int(line[2]))
-    return (at, pos, str(line[3])), list(line)
+def _cursor(at: Any, seen: Any) -> Cursor:
+    return (datetime.fromisoformat(at) if isinstance(at, str) else at, int(seen))
+
+
+def _pending_line(raw: Sequence[Any]) -> tuple[tuple[Any, Cursor, str, Cursor], bool]:
+    """A pending read's line (its JSON) with its identity, and whether it was held back."""
+    pos = _cursor(raw[1], raw[2])
+    first = _cursor(raw[5], raw[6]) if len(raw) > 6 else pos
+    return (datetime.fromisoformat(raw[0]), pos, str(raw[3]), first), len(raw) > 4 and bool(raw[4])
+
+
+class _Places:
+    """The identities of the lines a container's log holds: each (first place, last place)
+    with its text, found by its last place. A line is had when a line has its identity: its
+    place and its text (one held back, by its start), or a record masked as one whose places
+    span it. Its text is checked only to refuse a match: a read of a rotated log numbers the
+    lines at one time from its own first, so a place alone may name another line."""
+
+    def __init__(self) -> None:
+        self._by_last: dict[Cursor, list[tuple[Cursor, str]]] = {}
+        self._spans: list[tuple[Cursor, Cursor]] = []
+
+    def add(self, first: Cursor, last: Cursor, text: str) -> None:
+        self._by_last.setdefault(last, []).append((first, text))
+        if first != last:
+            self._spans.append((first, last))
+
+    def has(self, first: Cursor, last: Cursor, text: str, held: bool) -> bool:
+        for other_first, other in self._by_last.get(last, ()):
+            if other_first != first:
+                if other_first <= first:
+                    return True  # a record masked as one, spanning it
+                continue
+            if other == text or (held and bool(text) and other.startswith(text)):
+                return True
+            if first != last:
+                return True  # one record, masked alike or not: its places say it is the same
+        return any(f <= first and last <= t for f, t in self._spans)
 
 
 def _merged(
-    conn: Conn,
-    pend: tuple[str, str, int, str, str],
-    was: Cursor | None,
-    now: Cursor,
-    lines: Sequence[PendingLine],
-) -> tuple[list[PendingLine], dict[int, list[list[Any]]]]:
-    """`lines`, with every line of the container's pending reads (newest read first) that is
-    in neither the kept log, `lines` nor a newer read and that is not past `now`, in log
-    order; and, by pending read, the lines of it still not kept (empty: all are).
+    conn: Conn, pend: tuple[str, str, int, str, str], now: Cursor, given: Sequence[_Placed]
+) -> tuple[list[_Placed], dict[int, list[list[Any]]]]:
+    """`given`, with every line of the container's pending reads that has no identity in the
+    kept log, in `given` or in an older read and that is not past `now`, in log order (by
+    place); and, by pending read, its lines still not kept (empty: all are).
 
-    A pending line counts as kept only when the line itself is found: one at its time with its
-    text (a line it held back, one at its time starting with it), each line found matched to
-    one pending line at most. Neither a cursor, nor a range of times, nor a count says a line
-    is kept: a read of a rotated log lacks its prefix and counts from its own first line, and a
-    competing keep may skip a line only a failed read had. A pending line not found is kept
-    with `lines` (up to `now`) or stays pending."""
-    merged: list[PendingLine] = list(lines)
+    A pending line counts as kept only when a line with its identity, its place in the
+    container's log as read (`_Places`), is kept: never because a cursor, a range of times, a
+    count or a text reaches or matches it."""
+    merged: list[_Placed] = list(given)
     rows = conn.execute(
         f"SELECT id, lines FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
-        " AND container = %s ORDER BY read_at DESC, id DESC",
+        " AND container = %s ORDER BY id",
         pend,
     ).fetchall()
     left: dict[int, list[list[Any]]] = {}
     if not rows:
         return merged, left
-    reads = [(int(ident), [_pending_line(raw) for raw in read]) for ident, read in rows]
-    times = {line[0] for _, olds in reads for line, _ in olds}
-    # The lines found so far, by time, each with its record when that is one of `merged`: the
-    # kept log's of the container at a pending line's time, then `lines`; each pending line
-    # kept is added, so an older read's copy of it is found. A record (lines masked as one) is
-    # its lines, each at the record's time: a read that held them back pended them one by one.
-    found: dict[Any, list[tuple[str, PendingLine | None]]] = {}
+    places = _Places()
+    reads = [(int(ident), [(_pending_line(raw), raw) for raw in read]) for ident, read in rows]
+    earliest = min(line[3] for _, read in reads for (line, _), _ in read)
+    key, job, container = pend[:3], pend[3], pend[4]
+    for first_at, first_seen, to_at, to_seen, text in conn.execute(
+        "SELECT from_at, from_seen, to_at, to_seen, text FROM sortyard.job_log_line"
+        f" WHERE {_KEY} AND job = %s AND container = %s AND to_at >= %s",
+        (*key, job, container, earliest[0]),
+    ).fetchall():
+        places.add((first_at, int(first_seen)), (to_at, int(to_seen)), str(text))
+    # Lines an older collector kept (no identity written): each at its time and its sequence
+    # number among the container's lines kept at that time.
+    counts: dict[Any, int] = {}
     for at, text in conn.execute(
         f"SELECT at, text FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
-        " AND at = ANY(%s) ORDER BY seq",
-        (*pend[:3], pend[4], sorted(times)),
+        " AND job IS NULL AND at >= %s ORDER BY seq",
+        (*key, container, earliest[0]),
     ).fetchall():
-        found.setdefault(at, []).extend((part, None) for part in str(text).split("\n"))
-    for line in merged:
-        found.setdefault(line[0], []).extend((part, line) for part in line[2].split("\n"))
-    for ident, olds in reads:
+        counts[at] = counts.get(at, 0) + 1
+        places.add((at, counts[at]), (at, counts[at]), str(text))
+    for line in given:
+        if line[1] is not None and line[3] is not None:
+            places.add(line[3], line[1], line[2])
+    for ident, read in reads:
         rest: list[list[Any]] = []
-        # Each found line is matched to one line of a read at most (the same text printed
-        # twice at one time is two lines, found only when both are).
-        used: set[tuple[Any, int]] = set()
-        # The read in its order: (a line of it to keep, the line of `merged` it was found as).
-        steps: list[tuple[PendingLine | None, PendingLine | None]] = []
-        for line, whole in olds:
-            at, text = line[0], line[2]
-            held = len(whole) > 4 and bool(whole[4])
-            pool = found.setdefault(at, [])
-            # Found when each of its lines is: by its text (one held back, by its start).
-            spots: list[int] = []
-            for part in text.split("\n"):
-                spot = next(
-                    (
-                        n
-                        for n, (other, _) in enumerate(pool)
-                        if (at, n) not in used
-                        and n not in spots
-                        and (other == part or (held and bool(part) and other.startswith(part)))
-                    ),
-                    None,
-                )
-                if spot is None:
-                    break
-                spots.append(spot)
-            else:
-                used.update((at, n) for n in spots)
-                steps.append((None, pool[spots[-1]][1]))
+        for (line, held), raw in read:
+            first, last = line[3], line[1]
+            if places.has(first, last, line[2], held):
                 continue
-            if line[1] > now:
-                rest.append(whole)
-            else:
-                for part in text.split("\n"):
-                    pool.append((part, line))
-                    used.add((at, len(pool) - 1))
-                steps.append((line, None))
-        # Each line kept goes before the next line of its read that `merged` has (a fresh read
-        # of a rotated log lacks it, not what came after it).
-        anchor: PendingLine | None = None
-        for added, mine in reversed(steps):
-            if added is None:
-                anchor = mine if mine is not None else anchor
+            if last > now:
+                rest.append(list(raw))
                 continue
-            spot = next((n for n, line in enumerate(merged) if line is anchor), len(merged))
-            merged.insert(spot, added)
-            anchor = added
+            merged.append(line)
+            places.add(first, last, line[2])
         left[ident] = rest
-    # Log order: by time, and at one time as placed.
-    merged.sort(key=lambda line: line[0])
+    # Log order: by place (a line given without its cursor is at `now`); at one place, a pending
+    # line first: a read that had it began earlier in the log than one that numbered another
+    # line there (a read of a rotated log).
+    ours = {id(line) for line in given}
+    merged.sort(key=lambda line: (line[1] if line[1] is not None else now, id(line) in ours))
     return merged, left
 
 
@@ -1151,7 +1159,7 @@ def _reopen(conn: Conn, key: tuple[str, str, int]) -> None:
     """A log sealed while a read of it is pending: open again, incomplete until it is kept."""
     conn.execute(
         "UPDATE sortyard.job_log SET complete_at = NULL, incomplete = true"
-        f" WHERE {_KEY} AND complete_at IS NOT NULL AND NOT truncated",
+        f" WHERE {_KEY} AND complete_at IS NOT NULL",
         key,
     )
 
@@ -1220,13 +1228,17 @@ class JobLogs:
         """Keep `lines` (time, text already masked; or time, the cursor after it, text) the
         container of the Job printed after `was`, and move its cursor to `now`, in one
         transaction; nothing when the cursor is no longer `was` (another collector kept them)
-        or the log is done. Given with their cursors, every line of the container's pending
-        reads (`pend`) after `was` and up to `now` that `lines` lacks is kept with them, in
-        cursor order: a cursor never passes a line read and not kept (a read of a rotated log
-        lacks its prefix; a fresh read lacks what an earlier one held back). Each pending read
-        the new cursor reaches is let go. Past the cap one marker line is kept and the log is
-        done; the cursor stays at the last line kept, and what came after stays pending as
-        evidence. How many lines were kept."""
+        or the log has ended. Every line of the container's pending reads (`pend`) not past
+        `now` that no kept line nor one of `lines` has the identity of (its place in the
+        container's log as read, `_merged`) is kept with them, in log order: no line read is
+        let go before a line with its identity is kept (a read of a rotated log lacks its
+        prefix; a competing keep may lack a line only a failed read had). Each kept line keeps
+        its identity, and each pending line kept is let go.
+
+        The cap only stops new lines being stored: lines given without their cursors stop at
+        it, and one marker line cuts the log; lines read (given with their cursors, or
+        pending) are kept whole, past it too, and once the log is cut only pending lines
+        are. How many lines were kept."""
         key = (tenant, item, dispatch)
         with self._connect() as conn:
             if not logs_ready(conn):
@@ -1239,14 +1251,14 @@ class JobLogs:
             ).fetchone()
             assert row is not None
             count, size, cut, done = row
-            if cut:  # past the cap nothing more is kept, by design; what pends stays
+            ready = pending_ready(conn)
+            if cut and not ready:  # past the cap nothing more is kept, by design
                 return 0
             held = conn.execute(
                 f"SELECT at, seen FROM sortyard.job_log_cursor WHERE {_KEY} AND job = %s"
                 " AND container = %s",
                 (*key, job, container),
             ).fetchone()
-            ready = pending_ready(conn)
             pend = (*key, job, container)
             if (
                 done
@@ -1264,70 +1276,73 @@ class JobLogs:
             if done or (None if held is None else (held[0], int(held[1]))) != was:
                 return 0
             placed = _placed(lines)
-            left: dict[int, list[list[Any]]] | None = None
+            given: list[_Placed] = (
+                placed
+                if placed is not None
+                else [(line[0], None, str(line[-1]), None) for line in lines]
+            )
+            if cut:
+                given = []  # cut at the cap: a new read is not stored, a pending one still is
+            left: dict[int, list[list[Any]]] = {}
+            merged = given
             if ready:
-                # Given without cursors, each line's is `now`: pending reads are merged alike,
-                # never let go by where they end alone.
-                given_at = (
-                    placed if placed is not None else [(line[0], now, line[-1]) for line in lines]
-                )
-                merged, left = _merged(conn, pend, was, now, given_at)
-                placed = merged if placed is not None or len(merged) != len(lines) else None
-            given = placed if placed is not None else [(line[0], now, line[-1]) for line in lines]
-            kept: list[tuple[int, str, Any, str]] = []
-            truncated, reached = False, was
-            for at, pos, text in given:
-                if size + len(text.encode()) > self._cap:
-                    kept.append((count + len(kept) + 1, LOG_SELF, at, LOG_TRUNCATED))
+                merged, left = _merged(conn, pend, now, given)
+            if cut and not merged:
+                return 0
+            kept: list[tuple[Any, ...]] = []
+            truncated = bool(cut)
+            for at, last, text, first in merged:
+                if (
+                    not truncated
+                    and (last is None or not ready)
+                    and size + len(text.encode()) > self._cap
+                ):
+                    # A line not read here (given without its cursor) past the cap: the cut.
+                    kept.append((count + len(kept) + 1, LOG_SELF, at, LOG_TRUNCATED) + (None,) * 5)
                     truncated = True
                     break
                 size += len(text.encode())
-                kept.append((count + len(kept) + 1, container, at, text))
-                reached = pos
-            # The cursor reaches the last line kept: all of them, or (cut at the cap, lines
-            # given with their cursors) the last one before the marker.
-            if not truncated or placed is None:
-                reached = now
+                place = (None,) * 5 if last is None or first is None else (job, *first, *last)
+                kept.append((count + len(kept) + 1, container, at, text, *place))
+            if not truncated and size > self._cap:
+                # Lines read are kept whole; the cut follows them, and new reads are not stored.
+                kept.append((count + len(kept) + 1, LOG_SELF, now[0], LOG_TRUNCATED) + (None,) * 5)
+                truncated = True
+            columns = "workspace_id, item_id, dispatch, seq, container, at, text"
+            if ready:
+                columns += ", job, from_at, from_seen, to_at, to_seen"
+            else:
+                kept = [line[:4] for line in kept]
             with conn.cursor() as cursor:
                 cursor.executemany(
-                    "INSERT INTO sortyard.job_log_line"
-                    " (workspace_id, item_id, dispatch, seq, container, at, text)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    f"INSERT INTO sortyard.job_log_line ({columns})"
+                    f" VALUES ({', '.join(['%s'] * (3 + len(kept[0]) if kept else 7))})",
                     [(*key, *line) for line in kept],
                 )
-            if reached is not None:
-                conn.execute(
-                    "INSERT INTO sortyard.job_log_cursor"
-                    " (workspace_id, item_id, dispatch, job, container, at, seen)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, %s)"
-                    " ON CONFLICT (workspace_id, item_id, dispatch, job, container)"
-                    " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen",
-                    (*key, job, container, *reached),
-                )
-                if ready and was is None and kept and kept[0][1] == container:
-                    # Where its kept window begins: its first line kept.
-                    conn.execute(
-                        "UPDATE sortyard.job_log_cursor SET first_at = %s"
-                        f" WHERE {_KEY} AND job = %s AND container = %s",
-                        (kept[0][2], *key, job, container),
-                    )
+            conn.execute(
+                "INSERT INTO sortyard.job_log_cursor"
+                " (workspace_id, item_id, dispatch, job, container, at, seen)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (workspace_id, item_id, dispatch, job, container)"
+                " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen"
+                " WHERE (job_log_cursor.at, job_log_cursor.seen) < (EXCLUDED.at, EXCLUDED.seen)",
+                (*key, job, container, *now),
+            )
             conn.execute(
                 f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
                 (count + len(kept), size, truncated, *key),
             )
-            if ready and left is not None and not truncated:
-                # In the same transaction, each pending read merged keeps only its lines not
-                # kept (past `now`); one with none left is let go. Cut at the cap, every read
-                # stays pending as evidence.
-                for ident, rest in left.items():
-                    if not rest:
-                        conn.execute("DELETE FROM sortyard.job_log_pending WHERE id = %s", (ident,))
-                    else:
-                        conn.execute(
-                            "UPDATE sortyard.job_log_pending SET lines = %s, to_at = %s,"
-                            " to_seen = %s WHERE id = %s",
-                            (Jsonb(rest), rest[-1][1], int(rest[-1][2]), ident),
-                        )
+            # In the same transaction, each pending read merged keeps only its lines not kept
+            # (past `now`); one with none left is let go.
+            for ident, rest in left.items():
+                if not rest:
+                    conn.execute("DELETE FROM sortyard.job_log_pending WHERE id = %s", (ident,))
+                else:
+                    conn.execute(
+                        "UPDATE sortyard.job_log_pending SET lines = %s, to_at = %s,"
+                        " to_seen = %s WHERE id = %s",
+                        (Jsonb(rest), rest[-1][1], int(rest[-1][2]), ident),
+                    )
             if ready:
                 # A reopened log whose every read is kept no longer reads incomplete; the
                 # collector ends it again by its own rules.
@@ -1353,7 +1368,8 @@ class JobLogs:
         `was`; then `held`, the lines it held back), durable in its own transaction, so a keep
         that fails leaves it for the next attempt (`pending`). Its end is the cursor after its
         last line. A log an older collector sealed reopens, incomplete until the read is kept.
-        Kept on a log cut at its cap too, as evidence. Whether it was written."""
+        Not on a log cut at its cap: past the cut a new read is not stored. Whether it was
+        written."""
         key = (tenant, item, dispatch)
         every = [*lines, *held]
         if not every:
@@ -1363,17 +1379,31 @@ class JobLogs:
                 return False
             _open_log(conn, *key)
             row = conn.execute(
-                f"SELECT complete_at IS NOT NULL FROM sortyard.job_log WHERE {_KEY} FOR UPDATE",
+                "SELECT complete_at IS NOT NULL, truncated FROM sortyard.job_log"
+                f" WHERE {_KEY} FOR UPDATE",
                 key,
             ).fetchone()
             assert row is not None
+            if row[1]:
+                return False
             if row[0]:
                 _reopen(conn, key)
             to = every[-1][1]
-            body = [
-                [at.isoformat(), pos[0].isoformat(), pos[1], text, n >= len(lines)]
-                for n, (at, pos, text) in enumerate(every)
-            ]
+            body = []
+            for n, line in enumerate(every):
+                at, pos, text = line[0], line[1], line[2]
+                first = line[3] if len(line) > 3 else pos
+                body.append(
+                    [
+                        at.isoformat(),
+                        pos[0].isoformat(),
+                        pos[1],
+                        text,
+                        n >= len(lines),
+                        first[0].isoformat(),
+                        first[1],
+                    ]
+                )
             # Every read its own row, never written over by another: a read of a rotated log
             # may end where one holding its lost prefix does. The same read again is one row.
             conn.execute(

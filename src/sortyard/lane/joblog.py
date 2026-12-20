@@ -102,7 +102,7 @@ def take(
     them (None: nothing new to keep). `was` is the cursor kept so far; `final` when the Job
     has ended, so nothing is held back."""
     lines, cursor, _ = take_placed(text, was, final=final, mask=mask)
-    return [(at, said) for at, _, said in lines], cursor
+    return [(line[0], line[2]) for line in lines], cursor
 
 
 def take_placed(
@@ -155,8 +155,8 @@ def _masked(lines: Sequence[Line], places: Sequence[Cursor], mask: Mask) -> list
         start += len(group)
         if len(parts) == len(group):
             out += [(line[0], spots[n], parts[n]) for n, line in enumerate(group)]
-        else:  # a credential spanned its lines: one record, reached with its last line
-            out.append((group[0][0], spots[-1], block))
+        else:  # a credential spanned its lines: one record, from its first line's place
+            out.append((group[0][0], spots[-1], block, spots[0]))
     return out
 
 
@@ -269,6 +269,10 @@ class LogCollector:
         results = getattr(self._jobs, "results", None)
         return results(name) if results is not None else self._jobs.status(name)
 
+    @staticmethod
+    def _ended(status: JobStatus | None) -> bool:
+        return status is None or (status.phase != RUNNING and status.final)
+
     def collect(self, tenant: str, item: str, dispatch: int, *, stay_open: bool) -> int:
         """Read on the dispatch's log; end it once its stay has closed. Lines kept."""
         # What an earlier attempt read and could not keep is kept first, whether or not its
@@ -276,6 +280,15 @@ class LogCollector:
         kept = self._settle(tenant, item, dispatch)
         state = self._logs.state(tenant, item, dispatch)
         if state.done:
+            # Cut at the cap: no new read is stored, but every read pending still is. What a
+            # read held back is kept once every Job has ended (its source gives no more).
+            if (
+                state.truncated
+                and not stay_open
+                and self._logs.pending(tenant, item, dispatch)
+                and all(self._ended(self._results(n)) for n in self._chain(tenant, item, dispatch))
+            ):
+                kept += self._settle(tenant, item, dispatch, held=True)
             return kept
         lost, running = False, False
         for name in self._chain(tenant, item, dispatch):
@@ -285,7 +298,7 @@ class LogCollector:
             # Ended only once its controller makes no pod (its condition) and every pod's every
             # container has ended, read fresh now (`JobStatus.final`): a container still running
             # prints on, whatever the Job's condition says.
-            ended = status is None or (status.phase != RUNNING and status.final)
+            ended = self._ended(status)
             running = running or not ended
             read = self._read(tenant, item, dispatch, name, status, final=ended)
             if read is None:
@@ -355,11 +368,14 @@ class LogCollector:
         """Whether the kept log holds every line read of the Job's pod `pod`, by container up
         to `reached`, or was cut at its cap first."""
         state = self._logs.state(tenant, item, dispatch)
-        if state.truncated or not state.kept:
+        if not state.kept:
             return True
-        # A read not kept yet (this attempt's or an earlier one's), whatever this read gave.
+        # A read not kept yet (this attempt's or an earlier one's), whatever this read gave,
+        # cut at the cap or not: the cap stops new reads being stored, never a pending one.
         if self._logs.pending(tenant, item, dispatch, f"{job}/{pod}"):
             return False
+        if state.truncated:
+            return True  # what this read gave past the cut is not stored, by design
         if not reached:
             return True
         cursors = self._logs.cursors(tenant, item, dispatch, f"{job}/{pod}")

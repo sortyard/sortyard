@@ -174,6 +174,13 @@ def _texts(api: Api) -> list[str]:
     return [str(line["text"]) for line in _served(api)["lines"]]
 
 
+def _kept_in_order(texts: list[str], expected: list[str]) -> bool:
+    """Every line read is kept, in order (`expected` a subsequence of `texts`), and nothing
+    kept is a line never printed: a line read is never lost, though one may be kept twice."""
+    rest = iter(texts)
+    return all(line in rest for line in expected) and set(texts) <= set(expected)
+
+
 def _pod(cluster: FakeCluster, job: str) -> str:
     return str(cluster._pod_of(job)["metadata"]["name"])
 
@@ -304,10 +311,18 @@ def test_a_prefix_only_a_rotated_away_read_had_is_never_passed_by_the_cursor(
             go.set()
             thread.join(30)
             expected = ["zero"] * seeded + (["one", "two", "three"] if later else ["one", "two"])
-            assert _texts(api) == expected and _settled(api)
+            texts = _texts(api)
+            assert _settled(api)
+            if together:
+                # Rotated within one time, the other's read numbers "two" as this one's "one":
+                # its place names another line (its text differs), so "one" is kept; "two",
+                # whose place in this read the other never had, may be kept once more.
+                assert _kept_in_order(texts, expected), texts
+            else:
+                assert texts == expected
             # Later sweeps keep nothing twice.
             _collector(cluster, partial(psycopg.connect, api.conninfo), [STAY]).run_pass()
-            assert _texts(api) == expected and _settled(api)
+            assert _texts(api) == texts and _settled(api)
 
 
 @requires_postgres
@@ -426,9 +441,56 @@ def test_a_line_not_ended_when_the_pod_went_is_kept_before_the_gap() -> None:
 
 
 @requires_postgres
-def test_a_read_past_the_cap_stays_pending_and_the_cursor_says_what_was_kept() -> None:
-    """R4: a keep that reaches the cap keeps a prefix and the marker; its cursor stays at the
-    last line kept, and the rest of the read stays durable (pending), never deleted."""
+@pytest.mark.parametrize("seeded", [False, True], ids=["fresh", "after-a-kept-line"])
+def test_a_repeated_line_is_let_go_only_once_its_own_place_is_kept(seeded: bool) -> None:
+    """R4: a read's lines are matched by their place in the container's log (the time and the
+    sequence number at it), never by time and text: this collector reads "repeat", "middle",
+    "repeat", printed at one time, and its keep drops; the kubelet rotates the first "repeat"
+    away, and the other, which read after that, keeps "middle", "repeat" first. Each line this
+    one read is kept in order, so the cursor never passes one of the three lines read with
+    only two of them kept, though the retry sees one of them as a repeated text kept already."""
+    for api in running_api():
+        with FakeCluster() as cluster:
+            job = launched(cluster)
+            if seeded:
+                cluster.write(job, "agent", "zero\n")
+                _collector(cluster, partial(psycopg.connect, api.conninfo), [STAY]).run_pass()
+                assert _texts(api) == ["zero"]
+                time.sleep(0.01)
+            cluster.write(job, "agent", "repeat\nmiddle\nrepeat\n")
+            paused, go = threading.Event(), threading.Event()
+
+            def hold() -> None:
+                paused.set()  # noqa: B023
+                assert go.wait(30)  # noqa: B023
+
+            hooks = Hooks(after=[(PENDING, lambda: None), (PENDING, hold)])
+            other = _collector(cluster, hooks.connect(api.conninfo), [STAY])
+            thread = threading.Thread(target=other.run_pass)
+            thread.start()
+            assert paused.wait(30)
+            dropping = Hooks(before=[(CURSOR, _drop)]).connect(api.conninfo)
+            _collector(cluster, dropping, [STAY]).run_pass()
+            assert not _settled(api)
+            printed = cluster.printed[(_pod(cluster, job), "agent")]
+            del printed[: 2 if seeded else 1]  # rotated away at the source (zero, a repeat)
+            go.set()
+            thread.join(30)
+            connect = partial(psycopg.connect, api.conninfo)
+            _collector(cluster, connect, [STAY]).run_pass()
+            texts = _texts(api)
+            expected = ["zero"] * seeded + ["repeat", "middle", "repeat"]
+            assert _settled(api) and _kept_in_order(texts, expected), texts
+            assert texts.count("repeat") >= 2, texts
+            _collector(cluster, connect, [STAY]).run_pass()
+            assert _texts(api) == texts and _settled(api)
+
+
+@requires_postgres
+def test_a_read_past_the_cap_is_kept_whole_and_later_reads_are_not_stored() -> None:
+    """R4: the cap only stops new reads being stored. A read that crosses it is kept whole
+    (every byte of it was read), then the marker; nothing is left pending, and what the pod
+    prints after the cut is neither stored nor pending."""
     for api in running_api():
         with FakeCluster() as cluster:
             job = launched(cluster)
@@ -436,13 +498,49 @@ def test_a_read_past_the_cap_stays_pending_and_the_cursor_says_what_was_kept() -
             connect = partial(psycopg.connect, api.conninfo)
             jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
             logs = JobLogs(connect, cap=1000)
+            collector = LogCollector(jobs=jobs, logs=logs, stays=lambda: [STAY], mask=masked)
+            collector.run_pass()
+            texts = _texts(api)
+            assert texts[-1] == LOG_TRUNCATED and len(texts) == 31 and _settled(api)
+            cluster.write(job, "agent", "after the cut\n")
+            collector.run_pass()
+            assert _texts(api) == texts and _settled(api)
+
+
+@requires_postgres
+def test_the_cap_never_ends_a_log_nor_records_a_gap_while_a_read_is_pending() -> None:
+    """R4: a collector's keep of the agent's output crosses the cap; its keep of the push
+    output then drops, so that read is pending when the log is cut. Neither the cut nor an end
+    asked for then seals the log as whole or records a gap, and the Job is not proven
+    collected: the next sweep, the pod no longer readable, keeps the pending read past the cut,
+    and only then may the gap be recorded."""
+    for api in running_api():
+        with FakeCluster() as cluster:
+            job = launched(cluster)
+            cluster.write(job, "agent", "".join(f"{n:04d}{'x' * 96}\n" for n in range(30)))
+            cluster.write(job, "push", "pushed\n")
+            cluster.finish(job, '{"outcome":"built"}')
+            jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+            dropping = Hooks(before=[(CURSOR, lambda: None), (CURSOR, _drop)])
+            logs = JobLogs(dropping.connect(api.conninfo), cap=1000)
             LogCollector(jobs=jobs, logs=logs, stays=lambda: [STAY], mask=masked).run_pass()
             texts = _texts(api)
-            assert texts[-1] == LOG_TRUNCATED and len(texts) == 11
-            (read,) = logs.pending(WS, SEEDED, 1)
-            cursor = logs.cursors(WS, SEEDED, 1, read.job)["agent"]
-            assert cursor < read.to and len(read.lines) == 30
-            assert read.lines[9][1] == cursor  # the tenth line, the last one kept
+            assert texts[-1] == LOG_TRUNCATED and "pushed" not in texts and not _settled(api)
+            plain = JobLogs(partial(psycopg.connect, api.conninfo), cap=1000)
+            assert plain.state(WS, SEEDED, 1).truncated
+            for incomplete in (True, False):
+                plain.end(WS, SEEDED, 1, incomplete=incomplete)
+                assert _sealed(api) == (False, False)
+            served = _served(api)
+            assert served["complete"] is False and served["incomplete"] is False
+            assert plain.unfinished() == [(WS, SEEDED, 1)]
+            assert not plain.collected(WS, SEEDED, 1, job)
+            cluster.refuse[("GET", "podlog")] = 500  # the pod's log is no longer readable
+            LogCollector(jobs=jobs, logs=plain, stays=lambda: [], mask=masked).run_pass()
+            texts = _texts(api)
+            assert _settled(api) and texts.index("pushed") > texts.index(LOG_TRUNCATED)
+            plain.end(WS, SEEDED, 1, incomplete=True)
+            assert _sealed(api) == (True, True)
 
 
 @requires_postgres
