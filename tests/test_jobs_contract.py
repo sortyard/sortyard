@@ -252,7 +252,9 @@ def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> No
         assert cluster.handle("PATCH", f"{base}/secrets/s", merge, b'{"type": "x"}')[0] == 422
         assert cluster.handle("PATCH", f"{base}/secrets/s", merge, b'{"stringData": {}}')[0] == 200
         assert cluster.handle("GET", f"{base}/pods?labelSelector=a!=b", auth, b"")[0] == 200
-        assert len(cluster.violations) == 9 and cluster.names("configmap") == []
+        # The refused Jobs' briefs are kept: the launcher never deletes a brief by name, which
+        # a retry's Job may have mounted; a Job's release deletes it with the Job.
+        assert len(cluster.violations) == 9 and cluster.names("configmap") == ["sy-good-1"]
 
 
 def test_a_launch_that_died_is_completed_by_the_next_and_an_ended_job_gets_nothing_back() -> None:
@@ -853,7 +855,7 @@ def test_case_1_a_stay_closed_before_its_job_is_made_leaves_no_brief_and_no_job(
     """CASE 1: the brief ConfigMap is written before the Job, under the exact open stay's hold.
     The stay closes before the brief is written (no brief, no Job), or while its write is in
     flight, its hold lost (the write answered or not: no Job, and the brief, which no pod can
-    have mounted, is withdrawn). A sweep at the item's end finds nothing to release."""
+    have mounted, is kept). A sweep at the item's end finds nothing to release."""
     from sortyard.lane.jobs import JobsError
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
@@ -876,7 +878,10 @@ def test_case_1_a_stay_closed_before_its_job_is_made_leaves_no_brief_and_no_job(
                     launcher.launch(stay(1))
                 del w.cluster.refuse_named[("POST", "configmap", name)]
                 assert launcher.launch(stay(1)) is None  # retried: the stay is closed
-            assert w.cluster.names("configmap") == []
+            # A brief written while the hold was lost is kept, never deleted by name (a retry's
+            # Job may have mounted it); no Job is made on it.
+            kept = [name] if at == "after the brief" else []
+            assert w.cluster.names("configmap") == kept
             assert w.cluster.names("job") == [] and _pods(w, name) == []
             assert _sweep(launcher) == [] and _deletions(connect, name) == []
 
@@ -1011,11 +1016,11 @@ def test_case_1_a_publication_in_flight_when_the_hold_is_lost_and_the_stay_close
 
 
 @requires_postgres
-def test_case_1_a_publication_that_committed_after_its_hold_was_lost_is_suspended_again() -> None:
+def test_case_1_a_publication_that_committed_after_its_hold_was_lost_is_never_suspended() -> None:
     """CASE 1: the publication commits, but the launch's hold was lost while it was in flight
-    and the stay closed: the launch cannot know it committed while the stay was open, so the
-    Job is suspended again at once, its pod (never bound) removed, and the item's end releases
-    it as never started."""
+    and the stay closed. Its pod may already run: the Job is never suspended again (that would
+    end the pod before its results are collected, R4); it may have started, so the item's end
+    collects it under the normal rules (its pod, never bound, as never started)."""
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
 
@@ -1033,7 +1038,10 @@ def test_case_1_a_publication_that_committed_after_its_hold_was_lost_is_suspende
             with contextlib.suppress(psycopg.OperationalError):  # the hold's connection, gone
                 launcher.launch(stay(1))
             assert w.cluster.names("job") == [name]
-            assert w.cluster.get("job", name)["spec"]["suspend"] is True
+            assert w.cluster.get("job", name)["spec"]["suspend"] is False
+            assert len(_pods(w, name)) == 1
+            # Collected under the normal rules: its pod was never bound to a node (never
+            # scheduled), so it is released as never started, its secret gone first.
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == [] and _deletions(connect, name) == [NEVER]
 
@@ -1144,3 +1152,46 @@ def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lo
                 assert doc["run_id"] == run_id_of(TENANT, "ITEM-1", "build", 1)
             else:  # no binding: bound to the item and its dispatch
                 assert doc.get("run_id") is None and doc["after"]["dispatch"] == 1
+
+
+def test_case_2_a_retry_never_publishes_its_job_on_a_brief_made_for_another_choice() -> None:
+    """CASE 2: the first launch's brief is written, its Job's create has no answer. The retry,
+    made for another choice (another credential), finds that brief there: its Job is made,
+    bound to the brief it was made for, and never published on the other one, whose credential
+    identity the worker would seal (R2): it stays suspended, with no pod; the brief is kept."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        cluster.refuse[("POST", "job")] = 503
+        with pytest.raises(JobsError):
+            jobs.launch(job("sy-two-1"), brief='{"credential":"a"}', token=mint, stamp="100")
+        cluster.refuse.clear()
+        assert cluster.names("configmap") == ["sy-two-1"] and cluster.names("job") == []
+        for text in ('{"credential":"b"}', '{"credential":"a"}'):
+            with pytest.raises(JobsError, match="brief"):
+                jobs.launch(job("sy-two-1"), brief=text, token=mint, stamp="100")
+            assert cluster.get("job", "sy-two-1")["spec"]["suspend"] is True
+            assert not [pod for pod in cluster.names("pod") if pod.startswith("sy-two-1-")]
+        brief = cluster.get("configmap", "sy-two-1")["data"]
+        assert json.loads(next(iter(brief.values()))) == {"credential": "a"}
+
+
+def test_case_1_release_never_claims_a_job_published_after_it_was_read_as_never_started() -> None:
+    """CASE 1: release reads a suspended Job with no pod (never started), then a retried launch
+    publishes it before the release's claim. The claim is refused: the Job, which may now have
+    a pod its controller makes after any list, is kept and collected under the normal rules."""
+
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        jobs.launch(job("sy-race-1"), brief="{}", token=mint, stamp="100", still=lambda: False)
+        assert cluster.names("job") == []  # closed before the brief: nothing made
+        held = iter([True, True, False])
+        jobs.launch(job("sy-race-1"), brief="{}", token=mint, stamp="100", still=lambda: next(held))
+        assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is True
+        collected = jobs.results("sy-race-1")
+        assert collected is not None and collected.unstarted and not collected.pods
+        jobs.publish("sy-race-1", None)
+        assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is False
+        with pytest.raises(Uncollected, match="published"):
+            jobs.delete_collected("sy-race-1", collected)
+        assert cluster.names("job") == ["sy-race-1"]
+        assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is False

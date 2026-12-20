@@ -34,6 +34,7 @@ server gave, and never a request or response body, so no secret value can reach 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -91,6 +92,10 @@ RELEASED = "sortyard.dev/released"
 # that publication, made as the version read before it, can never commit after it
 # (`KubeJobs._fence`).
 FENCED = "sortyard.dev/publication-fenced"
+# The digest of the brief a Job was made for, on the Job as it was made: it is published only
+# while its brief ConfigMap holds exactly that text (`KubeJobs._publish`), so a retry's Job is
+# never started on an earlier attempt's brief, made for another choice (R2).
+BRIEF_DIGEST = "sortyard.dev/brief-digest"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -370,6 +375,11 @@ def _reports(message: str) -> bool:
     return isinstance(said, dict) and isinstance(said.get("outcome"), str)
 
 
+def _digest(text: str) -> str:
+    """The digest a Job carries of the brief it was made for (`BRIEF_DIGEST`)."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def _holds(still: Callable[[], bool] | None) -> bool:
     """Whether the stay a publication is made for is open and held now (`still`): no answer
     (its hold's connection lost, so the stay may have closed since) is not held."""
@@ -530,22 +540,22 @@ class KubeJobs:
         # held across it, asked after its answer (a hold is lost for good once its connection
         # is): then the stay was open when it committed. A stay closed before it makes no
         # brief and no Job; one whose write had no answer, or whose hold was lost across it,
-        # makes no Job, and its brief is withdrawn (no Job, so no pod has mounted it).
+        # makes no Job. Its brief is kept: the launcher never deletes a brief a pod of a
+        # retry's Job may have mounted; the Job's release deletes it with the Job.
         if not _holds(still):
             return False
-        if not self._brief(name, labels, brief(job) if callable(brief) else brief, still):
+        text = brief(job) if callable(brief) else brief
+        if not self._brief(name, labels, text, still):
             return False
+        # Bound to its brief: published only while the brief holds this text (`_publish`).
+        meta = dict(job["metadata"])
+        meta["annotations"] = {**(meta.get("annotations") or {}), BRIEF_DIGEST: _digest(text)}
+        job = {**job, "metadata": meta}
         # Made suspended: its controller makes no pod until it is published (`_publish`), so a
         # Job whose stay closed before that never starts, and its release reads it as one
         # whose pod never started (no pod, suspended: `_status`).
         spec = {**job["spec"], "suspend": True}
-        try:
-            created = self._call("POST", f"{self._batch}/jobs", {**job, "spec": spec}, absent=409)
-        except Answered:
-            # Refused for good: no Job of this request will ever mount the brief written for
-            # it (one with no answer may still land, so its brief is kept for it).
-            self._withdraw_brief(name)
-            raise
+        created = self._call("POST", f"{self._batch}/jobs", {**job, "spec": spec}, absent=409)
         current = created or self.get(name)
         if current is None:
             return created is not None  # gone again: nothing is put back
@@ -600,27 +610,14 @@ class KubeJobs:
     ) -> bool:
         """Create the Job `name`'s brief ConfigMap before its Job, under its stay's hold
         (`launch`): true when it is there and the hold held across its write, so the stay was
-        open when it committed. False otherwise, with the brief withdrawn when no Job of the
-        name is there (so no pod can have mounted it); a brief a Job already has is never
-        deleted here (a retry's, whose earlier write made the Job)."""
+        open when it committed. False otherwise. A brief is never deleted here: a retry's Job
+        may have mounted it; one that is there already with another text is kept, and no Job
+        is published on it (`_publish`)."""
         config: dict[str, Any] = {"apiVersion": "v1", "kind": "ConfigMap"}
         config["metadata"] = {"name": name, "labels": dict(labels)}
         path = f"{self._core}/configmaps"
-        try:
-            self._call("POST", path, {**config, "data": {BRIEF_KEY: text}}, absent=409)
-        except JobsError:
-            if not _holds(still):
-                self._withdraw_brief(name)
-            raise
-        if _holds(still):
-            return True
-        self._withdraw_brief(name)
-        return False
-
-    def _withdraw_brief(self, name: str) -> None:
-        """Delete the brief of a Job never made (no Job of the name: no pod mounted it)."""
-        if self.get(name) is None:
-            self._call("DELETE", f"{self._core}/configmaps/{name}", absent=404)
+        self._call("POST", path, {**config, "data": {BRIEF_KEY: text}}, absent=409)
+        return _holds(still)
 
     def _own_brief(self, name: str, owner: Mapping[str, Any]) -> None:
         """Give the brief written before its Job (`_brief`) to the Job (`owner`), so it goes
@@ -664,6 +661,13 @@ class KubeJobs:
                 return  # published already (a retry after a lost reply), or never suspended
             if not _holds(still):
                 return  # its stay closed: it stays suspended, and is released as never started
+            # Its brief, as made for it (`BRIEF_DIGEST`), or it is not published: a retry that
+            # found an earlier attempt's brief (made for another choice) never starts on it.
+            wanted = (held.get("annotations") or {}).get(BRIEF_DIGEST)
+            config = self._call("GET", f"{self._core}/configmaps/{name}", absent=404)
+            text = ((config or {}).get("data") or {}).get(BRIEF_KEY)
+            if not wanted or not isinstance(text, str) or _digest(text) != wanted:
+                raise JobsError(f"{name} not published: its brief is not the one it was made for")
             patch = {"metadata": {"resourceVersion": held.get("resourceVersion")}}
             patch["spec"] = {"suspend": False}
             try:
@@ -674,11 +678,9 @@ class KubeJobs:
                 self._fence(path, still)
                 raise
             if done:
-                # Its commit came before its reply; the stay was open and held then only when
-                # it still is now (the hold is lost for good once its connection is): otherwise
-                # it may have committed after the stay closed, and it is suspended again.
-                if not _holds(still):
-                    self._suspend(path)
+                # Committed. Never suspended again here, whatever the hold says now: its pod may
+                # already run, and a suspension would end it before its results are collected
+                # (R4). A Job that may have started is collected under the normal rules.
                 return
         raise JobsError(f"PATCH {path} failed: its version kept moving")
 
@@ -686,21 +688,11 @@ class KubeJobs:
         """After a publication of the Job at `path` that had no answer: a write that moves the
         Job's version (an annotation no other write sets, a new value each time), so that the
         publication, made as the version read, can never commit after it (409 at the API
-        server), whenever it lands. Then, should it have committed before, while the stay's
-        hold may already have been lost, the Job is suspended again: no Job starts on a
-        publication its stay did not hold at commit."""
+        server), whenever it lands. One that committed before it is never suspended again
+        (its pod may run: R4); that Job is collected under the normal rules."""
         value = base64.b32encode(os.urandom(10)).decode().lower()
         fence = {"metadata": {"annotations": {FENCED: value}}}
         self._call("PATCH", path, fence, absent=404, content=MERGE_PATCH)
-        job = self.get(path.rsplit("/", 1)[-1])
-        if job is not None and not (job.get("spec") or {}).get("suspend") and not _holds(still):
-            self._suspend(path)
-
-    def _suspend(self, path: str) -> None:
-        """Suspend the Job at `path` again, whatever its version (its controller makes no pod
-        after it, and deletes those not started): a publication its stay may not have held."""
-        patch = {"spec": {"suspend": True}}
-        self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
@@ -963,6 +955,15 @@ class KubeJobs:
             if not collected.unstarted:
                 raise Uncollected(
                     f"DELETE {self._batch}/jobs/{name} refused: it is still active, its"
+                    " controller can add pods (kept)"
+                )
+            # Observed with no pod (suspended, `bare`) but published since: its controller may
+            # have read it and make a pod after any list here, so it is never claimed as never
+            # started; it is kept and collected under the normal rules. Only a Job still
+            # suspended now (never published: nothing suspends a published Job again) is.
+            if not collected.pods and not (job.get("spec") or {}).get("suspend"):
+                raise Uncollected(
+                    f"DELETE {self._batch}/jobs/{name} refused: it was published, its"
                     " controller can add pods (kept)"
                 )
             # The one exception: suspended first, so no pod is made after the list below, and
