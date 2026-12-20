@@ -2254,12 +2254,21 @@ class MergeAdapter(_Adapter):
             return Observation(
                 ENDED, {**seen, "reason": why, "route": "failure", "missing": MISSING_GRANT}
             )
+        # Kept by item and head before it is sent (sy-merge-queue-retry-reenqueue): GitHub may
+        # take the enqueue, this call's stay close and an operator remove the head before this
+        # call's save after it lands; a retry in a new dispatch then reads the head as enqueued
+        # (with the removals before), sees the removal, and never sends the enqueue again. An
+        # answer that does not say whether GitHub took it (an error raised) leaves it kept: the
+        # head is not enqueued again, and its limit takes it to a person.
+        self._keep(call, pull.head, "enqueuing", None, len(queue.removed))
         try:
             entry: Queue = put(token, repository, queue.id, pull.head)
         except GitHubError as error:
             if error.status not in (409, 422):
                 raise
-            # GitHub would not (the head moved, or it is not mergeable yet): looked at again.
+            # GitHub would not (the head moved, or it is not mergeable yet): looked at again,
+            # and enqueued then, the head not kept as enqueued.
+            self._keep(call, pull.head, "refused")
             return _waiting(f"the merge queue did not take the head: {error.said}", **seen)
         # A workflow that runs the queue's steps is told this stay's head is enqueued (`observe`
         # answers its owner call QUEUED_OUTCOME): its merging limit then asks whether the queue
