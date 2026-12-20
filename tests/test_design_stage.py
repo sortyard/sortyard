@@ -651,7 +651,15 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
             assert "unaccepted" in outcomes(w, "MEMO-3")
             reviews = latest_spec(w, "MEMO-3")["deliverable"]["review"]
             assert reviews["disposition"] == "unaccepted"
-            assert reviews["reason"] == REVISE_MEMO["reason"]
+            # R7: the spec keeps the disposition and the dispatch reference alone, never the
+            # reviewer's prose: not in getItem's spec, nor in the second draft's spec section.
+            assert set(reviews) <= {"disposition", "dispatch", "asked"}, reviews
+            shown = w.api.ws("GET", "/items/MEMO-3", "viewer").body["spec"]
+            assert REVISE_MEMO["reason"] not in json.dumps(shown), shown
+            assert REVISE_MEMO["reason"] not in json.dumps(w.ran[2]["spec"])
+            # The second draft's brief has it, under the labelled data section only.
+            data = text.split("Review as data", 1)
+            assert REVISE_MEMO["reason"] not in data[0] and REVISE_MEMO["reason"] in data[1]
             # R7: the reviewer's prose is read through the item's findings path.
             found = w.api.ws("GET", "/items/MEMO-3/findings", "viewer").body["rounds"]
             delivery = [r for r in found if r["kind"] == "delivery-review"]
@@ -836,7 +844,9 @@ def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted(
     revise = {"outcome": "revise", "detail": {"head": "a" * 40, "brief": "b" * 64, **REVISE_MEMO}}
     got = launcher._noncode_stop(_stay("delivery-review", 3), "job", revise)
     assert got is not None and got["outcome"] == "revise" and "person_only" not in got["detail"]
-    assert written[-1]["review"]["reason"] == REVISE_MEMO["reason"]
+    assert REVISE_MEMO["reason"] not in json.dumps(written)  # the spec keeps no prose (R7)
+    assert written[-1]["review"] == {"disposition": "revise", "dispatch": 3, "asked": "revise"}
+    assert got["detail"]["reason"] == REVISE_MEMO["reason"]  # the stay's, the findings path's
     drafted = {"outcome": "drafted", "detail": {"head": "a" * 40, "deliverable": MEMO}}
     assert launcher._noncode_stop(_stay("drafting", 4), "job", drafted) is not None
     assert written[-1]["round"] == 2

@@ -3738,6 +3738,7 @@ def test_a_noncode_job_gets_a_model_credential_by_its_provider_binding_alone() -
         },
     )
     chosen = {
+        "provider": "claude",
         "agent": ["claude"],
         "secrets": ["ANTHROPIC_API_KEY"],
         "env_from": ["provider-settings", "openai-keys"],
@@ -3756,3 +3757,70 @@ def test_a_noncode_job_gets_a_model_credential_by_its_provider_binding_alone() -
             given,
         )
         assert "envFrom" not in agent, (mode, agent.get("envFrom"))
+
+
+def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:
+    """R1, CASE 5: a provider template that names two model credentials (the claude harness's
+    and the Codex login) gives a draft or delivery review Job only the one its provider binds;
+    the other, and an alias of CODEX_AUTH_JSON under a generic name (read from the Secret and
+    key the deployment maps the Codex login to), are left off. A template that binds none, or
+    more than one, makes no Job: the stay goes to a person."""
+    from sortyard.lane.worker import (
+        NEEDS_DIRECTION,
+        STAGE_LABEL,
+        NoBinding,
+        label_check,
+        manifest,
+    )
+
+    lane = replace(LANE, secrets=("LOGIN_DATA", "DEPLOY_TOKEN"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "CLAUDE_CODE_OAUTH_TOKEN": ("deployment-claude", "token"),
+            "CODEX_AUTH_JSON": ("worker-login", "data"),  # generic names
+            "LOGIN_DATA": ("worker-login", "data"),  # an alias of the Codex login
+        },
+    )
+    clean = label_check({"deploy-token": {}, "worker-login": {}, "deployment-claude": {}}.get)
+    chosen = {
+        "provider": "claude",
+        "agent": ["claude"],
+        "secrets": ["CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON"],
+    }
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["CLAUDE_CODE_OAUTH_TOKEN"] == {"name": "deployment-claude", "key": "token"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"CODEX_AUTH_JSON", "LOGIN_DATA"} & set(given), (mode, given)
+        read = [ref for ref in given.values() if ref]
+        assert {"name": "worker-login", "key": "data"} not in read, (mode, read)
+    # On codex, the Codex login is the binding and the claude token is left off.
+    codex = {**chosen, "provider": "codex"}
+    job = manifest("j", lane, config, 60, {STAGE_LABEL: "draft"}, codex, clean)
+    (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    names = [e["name"] for e in agent["env"]]
+    assert "CODEX_AUTH_JSON" in names and "CLAUDE_CODE_OAUTH_TOKEN" not in names, names
+    assert "LOGIN_DATA" not in names, names
+
+    # A template binding two credentials of its own provider makes no Job: a person's.
+    from sortyard.lane.worker import Provider
+
+    template = Provider(argv=["claude"], secrets=["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])
+    two = WorkerConfig(agents=AGENTS, providers={"claude": template})
+    launcher = Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: None,  # type: ignore[arg-type,return-value]
+        tokens=lambda repository, permissions: "token",
+        config=two,
+        choose=lambda tenant, mode: ("claude", "", None),
+    )
+    for mode in ("draft", "delivery-review"):
+        with pytest.raises(NoBinding):
+            launcher.choice(TENANT, mode)
+    assert launcher.choice(TENANT, "build")["provider"] == "claude"  # other modes as before
+    assert NEEDS_DIRECTION == "needs-direction"

@@ -694,7 +694,12 @@ MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
 # Every name that is a model credential's: the model variables, and the lane's MODEL_API_KEY
 # (by default read from the `model-api-key` Secret).
-MODEL_NAMES = frozenset({"MODEL_API_KEY", *(v for _, names in MODEL_CREDENTIALS for v in names)})
+# The review's Codex login (`CODEX_AUTH_JSON`, worker/agent.py) is one too, read from wherever
+# the deployment maps it (`model_sources`), so an alias of its Secret and key is caught (R1).
+CODEX_LOGIN = "CODEX_AUTH_JSON"
+MODEL_NAMES = frozenset(
+    {"MODEL_API_KEY", CODEX_LOGIN, *(v for _, names in MODEL_CREDENTIALS for v in names)}
+)
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
@@ -1198,6 +1203,25 @@ def may_pass(
     # credential Secret, by its label (`label_check`), never by its value. With no check, no
     # Secret read is known to be none, and none passes.
     return clean is not None and clean(secret, key)
+
+
+class NoBinding(LookupError):
+    """A draft or delivery review Job's provider template binds no model credential for its
+    provider, or more than one: no Job is made, and a person decides (R1)."""
+
+
+def noncode_binding(chosen: Mapping[str, Any] | None) -> list[str]:
+    """The model credential variables a draft or delivery review Job's chosen provider template
+    binds for its provider (R1): of the template's variables, those its provider's harness
+    reads its credential from (`model_variables` of its kinds, and the Codex login for codex).
+    A Job is made only on exactly one (`Launcher.choice`); any other model credential the
+    template names is left off by the source rule (`may_pass`)."""
+    provider = str((chosen or {}).get("provider") or "")
+    own = model_variables(providers.store_kinds(provider)) | (
+        {CODEX_LOGIN} if provider == "codex" else set()
+    )
+    named = dict.fromkeys(str(v) for v in (chosen or {}).get("secrets", ()))
+    return [variable for variable in named if variable in own]
 
 
 def reads_credential_store(entry: Mapping[str, Any], clean: Clean | None) -> bool:
@@ -1722,7 +1746,10 @@ def brief(
                 "deliverable; its reason and that deliverable follow. Write it again, answering "
                 "the reason:",
                 json.dumps(
-                    {"reason": detail["reason"], "deliverable": work.spec.get("deliverable")},
+                    {
+                        "reason": detail["reason"][:1000],
+                        "deliverable": work.spec.get("deliverable"),
+                    },
                     indent=2,
                     sort_keys=True,
                 ),
@@ -1871,16 +1898,19 @@ def manifest(
     if stage in UNBOUND:
         lane_secrets = [e for e in lane_secrets if not reads_credential_store(e, clean)]
         env_from = [e for e in env_from if not reads_credential_store(e, clean)]
-    # A draft or delivery review Job (`NONCODE_MODES`) is given a model credential by the
-    # provider binding it was chosen on alone (R1): the variables the chosen provider template
-    # renders (`chosen["secrets"]`, read where the deployment maps them). Every other lane or
-    # template entry passes only by the source rule (`may_pass`): one that reads a model
-    # credential source (the `models` Secret, a Secret and key a model credential name is read
-    # from here, under any alias, or a Secret or key named for one) is left off, and no
-    # whole-Secret import passes (its keys are unknown here).
+    # A draft or delivery review Job (`NONCODE_MODES`) is given one model credential, the one
+    # its chosen provider template binds for its provider (`noncode_binding`, exactly one, or
+    # none is), read where the deployment maps it (R1). Every other lane or template entry, the
+    # template's other variables too, passes only by the source rule (`may_pass`): one that
+    # reads a model credential source (the `models` Secret, a Secret and key a model credential
+    # name, CODEX_AUTH_JSON included, is read from here, under any alias, or a Secret or key
+    # named for one) is left off, and no whole-Secret import passes (its keys are unknown here).
     if stage in NONCODE_MODES:
-        bound = {str(v) for v in (chosen or {}).get("secrets", ())}
-        lane_secrets = [e for e in lane_secrets if e["name"] in bound or passes(e)]
+        bound = noncode_binding(chosen)
+        one = set(bound) if len(bound) == 1 else set()
+        lane_secrets = [
+            e for e in lane_secrets if (e["name"] in one and e in declared) or passes(e)
+        ]
         env_from = []
     # The lessons token's Secret is the kernel's alone (R1): no reference to it, under any
     # name or as a whole-Secret import, and no mount or copy of it, credential or not.
@@ -2464,8 +2494,8 @@ def _disposed(review: Mapping[str, Any], detail: Mapping[str, Any]) -> Payload:
     second revise (`asked` revise, disposed unaccepted) is marked person-only (CASE 6, R9)."""
     said = {**dict(detail), "dispatch": review.get("dispatch")}
     said["disposition"] = str(review.get("disposition"))  # what getItemFindings lists (R7)
-    if isinstance(review.get("reason"), str):
-        said["reason"] = review["reason"]
+    if isinstance(said.get("reason"), str):  # the reviewer's prose, the stay's alone (R7)
+        said["reason"] = said["reason"][:1000]
     disposition = str(review.get("disposition"))
     if disposition == "unaccepted" and review.get("asked") == REVISE:
         said["reason"] = f"a second revise of the deliverable: {said.get('reason') or ''}".strip()
@@ -3073,6 +3103,11 @@ class Launcher:
                 made["effort"] = str(effort)
             # A spec Job takes no stored credential (SY-DEC-045): its use would have no stage to
             # be recorded under (SY-DEC-028); it runs on the lane's secrets.
+            if mode in NONCODE_MODES and len(bound := noncode_binding(made)) != 1:
+                raise NoBinding(
+                    f"kernel.worker.providers.{provider} binds {len(bound)} model credentials "
+                    f"for {mode} ({', '.join(bound) or 'none'}), not one: a person decides"
+                )
             if template.credentials and self._credentials is not None and mode not in UNBOUND:
                 made["kinds"] = list(template.credentials)
                 if pool and (credential := self._credential(provider, made["kinds"], tenant)):
@@ -3165,6 +3200,8 @@ class Launcher:
             # Every credential of the stage is out of capacity: the model-capacity wait, until
             # the earliest is back (SY-DEC-017, per credential since SY-DEC-031).
             return {"outcome": CAPACITY, "detail": stored_wait(every.until, every.kinds)}
+        except NoBinding as unbound:  # R1: no Job, a person's (before any policy or default)
+            return _noncode_person(call, None, str(unbound))
         except Unresolved as stopped:
             # The stage run resolved to no credential it may run on: no Job, and the item says
             # why, in the words the run recorded (shown with the item's runs, unlike a finding).
@@ -3734,6 +3771,8 @@ class Launcher:
         held = self._jobs.get(name)
         kept = _kept(held) if held else {}
         if outcome != "drafted":
+            if isinstance(detail.get("reason"), str) and self._mask is not None:
+                detail["reason"] = self._mask(detail["reason"][:1000])  # the one redaction (R7)
             if not isinstance(earlier, Mapping):
                 return refused("the item has no deliverable to review")
             review = earlier.get("review")
@@ -3747,9 +3786,10 @@ class Launcher:
             disposition = outcome
             if outcome == REVISE and int(earlier.get("round") or 1) >= 2:
                 disposition = "unaccepted"  # a second revise: the person's stop (CASE 6)
+            # The spec keeps the disposition and the dispatch reference alone (R7): the
+            # reviewer's prose stays on the stay's detail, served only through the item's
+            # redacted findings path (getItemFindings) and the revision brief's data section.
             review = {"disposition": disposition, "dispatch": dispatch, "asked": outcome}
-            if isinstance(detail.get("reason"), str) and detail["reason"].strip():
-                review["reason"] = detail["reason"][:1000]
             stamped = {**earlier, "review": review}
             if disposition == states.ACCEPTED:
                 stamped["accepted"] = dispatch
