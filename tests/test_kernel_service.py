@@ -197,11 +197,9 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
     runtime.register(Registry())  # nothing missing
     # The capability checker and dependency planner answer in their own steps.
     # The person observer only watches for an externally merged pull request. The non-code
-    # author and delivery reviewer make no Job yet (part B, sy-noncode-delivery-jobs): no look.
+    # author and delivery reviewer are looked at as design Jobs are (sy-noncode-delivery-jobs).
     assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == [
-        "author",
         "capability-checker",
-        "delivery-reviewer",
         "dependency-planner",
     ]
     assert runtime.owners["person"]({"state": "merging"}) is None
