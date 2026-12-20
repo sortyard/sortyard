@@ -633,7 +633,7 @@ class Items:
 
     def briefed(self, tenant: str, item: str, dispatch: int, brief: str) -> None:
         """Record on the open stay of `dispatch` the brief its Job is given (`brief`: plain),
-        which the runs API serves with the stay's detail (migration 0054)."""
+        which the runs API serves with the stay's detail (migration 0055)."""
         with self._connect() as conn:
             conn.execute(
                 "SELECT sortyard.brief_on_stay(%s, %s, %s, %s)", (tenant, item, dispatch, brief)

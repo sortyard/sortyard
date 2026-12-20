@@ -1,4 +1,4 @@
--- 0054 — a stay's run records the brief its Job was given (sy-plain-retry-fresh-review).
+-- 0055 — a stay's run records the brief its Job was given (sy-plain-retry-fresh-review).
 --
 -- brief_on_stay writes `brief` (today only "plain": the one review after a review of the same
 -- head that Codex refused) on the detail of the item's current run, only while that run is
@@ -8,7 +8,7 @@
 -- Reverses with (the function and its migration record in one transaction):
 --   BEGIN;
 --   DROP FUNCTION IF EXISTS sortyard.brief_on_stay(text, text, integer, text);
---   DELETE FROM sortyard.schema_migration WHERE version = '0054_brief_on_stay';
+--   DELETE FROM sortyard.schema_migration WHERE version = '0055_brief_on_stay';
 --   COMMIT;
 CREATE FUNCTION sortyard.brief_on_stay(
     tenant text, the_item text, the_dispatch integer, the_brief text
