@@ -1510,6 +1510,17 @@ def _second_pod(w: Any, name: str, suffix: str, status: dict[str, Any]) -> dict[
     return dict(pod)
 
 
+def _print_end_markers(w: Any, pod: dict[str, Any]) -> None:
+    """Each container of the ended pod `pod` prints its end marker last, as the worker does
+    (`sortyard.lane.markers`): its log ended whole."""
+    from sortyard.lane import markers
+
+    spec = pod["spec"]
+    for made in [*spec.get("initContainers", ()), *spec["containers"]]:
+        kept = w.cluster.printed.setdefault((pod["metadata"]["name"], made["name"]), [])
+        kept.append((time.time(), markers.end_line(made["name"], "0" * 16, "") + "\n"))
+
+
 def _statuses(pod: dict[str, Any], **states: dict[str, Any]) -> dict[str, list[Any]]:
     """The pod's init and application container statuses, each in the state `states` names
     (terminated with exit 0 by default)."""
@@ -1852,6 +1863,7 @@ def test_case_7_every_pods_final_log_lines_are_kept_before_the_job_is_deleted() 
             w.cluster.printed[(second["metadata"]["name"], "agent")] = [
                 (time.time(), "second pod: pushed\n")
             ]
+            _print_end_markers(w, second)
             # The Job controller says it ended, while the first pod's agent still runs.
             w.cluster.objects[("job", name)]["status"] = {
                 "failed": 1,
@@ -2313,6 +2325,7 @@ def test_case_7_flow_a_withdrawn_items_job_is_collected_from_every_pod_before_it
         done = {"terminated": {"exitCode": 0, "message": result("built", pushed=HEAD)}}
         pod = w.cluster.objects[("pod", second["metadata"]["name"])]
         pod["status"] = {"phase": "Succeeded", **_statuses(first, push=done)}
+        _print_end_markers(w, pod)
         w.cluster.objects[("job", name)]["status"] = {
             "succeeded": 1,
             "conditions": [{"type": "Complete", "status": "True"}],

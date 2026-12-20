@@ -33,6 +33,7 @@ import pytest
 
 from sortyard.api.handlers import log_path
 from sortyard.kernel.store import LOG_SELF, LOG_TRUNCATED, JobLogs, read_log
+from sortyard.lane import markers
 from sortyard.lane.joblog import LogCollector, take
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
 from sortyard.lane.worker import WorkerConfig, item_label, job_name, manifest
@@ -313,7 +314,9 @@ def test_a_failed_read_does_not_end_a_log_and_a_later_pass_ends_it_whole(api: Ap
         collector(api, cluster, []).run_pass()
         with api.db() as conn:
             assert read_log(conn, WS, SEEDED, 1).complete
-        assert lines(api) == ["last words"]
+        # The agent's own lines, besides the end markers each container printed last.
+        said = [line for line in lines(api) if not line.startswith(markers.END)]
+        assert said == ["last words"]
 
 
 @requires_postgres
