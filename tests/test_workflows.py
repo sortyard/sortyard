@@ -500,3 +500,17 @@ def test_a_pull_whose_empty_configuration_cannot_be_made_fails_and_pulls_nothing
         assert ran.code != 0, step.get("name")
         assert not ran.docker("pull"), step.get("name")
         assert runner.output.read_text() == "", step.get("name")
+
+
+def test_every_ci_job_ends_within_an_hour_and_the_pull_request_path_within_20_minutes() -> None:
+    """A hung test run fails rather than holding an item for GitHub's 6h default
+    (sy-launch-path-hardening's run hung for hours on 2026-12-19): the full suite, off the pull
+    request's path, at 60 minutes; every job a pull request runs at 20 (owner intent I150: a
+    pull request's CI ends in under 20 minutes, and a regression fails it)."""
+    data: dict[Any, Any] = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())
+    for name, spec in data["jobs"].items():
+        minutes = spec.get("timeout-minutes")
+        assert type(minutes) is int and 1 <= minutes <= 60, name
+        if name != "full-suite":
+            assert minutes <= 20, name
+    assert data["jobs"]["full-suite"]["timeout-minutes"] == 60

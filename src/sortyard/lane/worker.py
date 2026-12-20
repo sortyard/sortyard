@@ -1256,6 +1256,30 @@ FINDINGS_AS_DATA = (
 )
 
 
+#: What a filed entry's `finding` data holds of each finding that the reviewer wrote
+#: (`sortyard.services.findings_filed.TEXT_FIELDS`): the brief quotes it in the findings-as-data
+#: section only, never in the spec's fields (runner doctrine R8).
+FINDING_TEXT = ("text", "key", "repository", "file")
+
+
+def spec_without_finding_text(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """An item's spec as the brief's spec section shows it: a filed entry's `finding` data
+    without the reviewer-written text it carries, which is in the findings-as-data section."""
+    made = dict(spec)
+    finding = made.get("finding")
+    if isinstance(finding, Mapping) and isinstance(finding.get("findings"), list):
+        made["finding"] = {
+            **finding,
+            "findings": [
+                {k: v for k, v in each.items() if k not in FINDING_TEXT}
+                if isinstance(each, Mapping)
+                else each
+                for each in finding["findings"]
+            ],
+        }
+    return made
+
+
 def filed_finding(filed: Mapping[str, Any] | None) -> list[str]:
     """The brief's findings-as-data section for an item filed from a review finding; none for
     an item not filed so."""
@@ -1352,7 +1376,7 @@ def brief(
         # The one the adapters find the pull request by: never an earlier admission's, and never
         # a guess for an admission whose own push records name none (`_launch` stops it first).
         "branch": _briefed_branch(work, item),
-        "spec": dict(work.spec),
+        "spec": spec_without_finding_text(work.spec),
         "agent": list(agent or config.agents.get(mode, ())),
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
         "agent_seconds": agent_seconds(seconds),  # what the agent has: it is stopped there
