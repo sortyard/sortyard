@@ -252,9 +252,8 @@ def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> No
         assert cluster.handle("PATCH", f"{base}/secrets/s", merge, b'{"type": "x"}')[0] == 422
         assert cluster.handle("PATCH", f"{base}/secrets/s", merge, b'{"stringData": {}}')[0] == 200
         assert cluster.handle("GET", f"{base}/pods?labelSelector=a!=b", auth, b"")[0] == 200
-        # The refused Jobs' briefs are kept: the launcher never deletes a brief by name, which
-        # a retry's Job may have mounted; a Job's release deletes it with the Job.
-        assert len(cluster.violations) == 9 and cluster.names("configmap") == ["sy-good-1"]
+        # A refused Job makes no brief: the brief is made after its Job, owned by it.
+        assert len(cluster.violations) == 9 and cluster.names("configmap") == []
 
 
 def test_a_launch_that_died_is_completed_by_the_next_and_an_ended_job_gets_nothing_back() -> None:
@@ -849,14 +848,27 @@ def test_case_1_a_stay_closed_between_uid_verification_and_publication_never_sta
             assert _deletions(connect, name) == [NEVER]
 
 
-@pytest.mark.parametrize("at", ["before the brief", "after the brief", "brief unanswered"])
+def _closer(w: Any, held: _Stay) -> Any:
+    """The stay's close as the record step makes it, Kubernetes-first: its Jobs marked
+    stay-closed (`KubeJobs.close_stay`), then the stay closed."""
+    from sortyard.lane.worker import item_label
+    from tests.test_lane_worker import TENANT
+
+    def close() -> None:
+        client(w.cluster).close_stay(item_label(TENANT, "ITEM-1"), 1)
+        held.close()
+
+    return close
+
+
+@pytest.mark.parametrize("at", ["before the Job", "brief in flight", "brief unanswered"])
 @requires_postgres
-def test_case_1_a_stay_closed_before_its_job_is_made_leaves_no_brief_and_no_job(at: str) -> None:
-    """CASE 1: the brief ConfigMap is written before the Job, under the exact open stay's hold.
-    The stay closes before the brief is written (no brief, no Job), or while its write is in
-    flight, its hold lost (the write answered or not: no Job, and the brief, which no pod can
-    have mounted, is kept). A sweep at the item's end finds nothing to release."""
-    from sortyard.lane.jobs import JobsError
+def test_case_1_a_stay_closed_while_its_brief_is_written_never_starts_its_job(at: str) -> None:
+    """CASE 1: the suspended Job is made first, then its brief, owned by it. The stay closes
+    before the Job is made (no Job, no brief), or while the brief's create is in flight
+    (answered: a brief owned by a Job marked stay-closed; not answered: no brief). The Job
+    never makes a pod, and the item's end releases it as never started, its brief with it."""
+    from sortyard.lane.jobs import STAY_CLOSED, JobsError
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
 
@@ -864,26 +876,33 @@ def test_case_1_a_stay_closed_before_its_job_is_made_leaves_no_brief_and_no_job(
         with _lane(connect) as (w, launcher, _alice, stay):
             held = _Stay()
             launcher._holding = held.holding
+            close = _closer(w, held)
             name = job_name(TENANT, "ITEM-1", 1)
-            if at == "before the brief":
-                held.close()
+            if at == "before the Job":
+                close()
                 assert launcher.launch(stay(1)) is None
-            elif at == "after the brief":
-                w.cluster.before[("POST", "/configmaps")] = held.close
+                assert w.cluster.names("job") == [] and w.cluster.names("configmap") == []
+                assert _sweep(launcher) == [] and _deletions(connect, name) == []
+                continue
+            w.cluster.before[("POST", "/configmaps")] = close
+            if at == "brief in flight":
                 assert launcher.launch(stay(1)) is None
+                made = w.cluster.get("job", name)
+                owners = w.cluster.get("configmap", name)["metadata"]["ownerReferences"]
+                assert [o["uid"] for o in owners] == [made["metadata"]["uid"]]
             else:
-                w.cluster.before[("POST", "/configmaps")] = held.close
                 w.cluster.refuse_named[("POST", "configmap", name)] = 503
                 with pytest.raises(JobsError):
                     launcher.launch(stay(1))
                 del w.cluster.refuse_named[("POST", "configmap", name)]
                 assert launcher.launch(stay(1)) is None  # retried: the stay is closed
-            # A brief written while the hold was lost is kept, never deleted by name (a retry's
-            # Job may have mounted it); no Job is made on it.
-            kept = [name] if at == "after the brief" else []
-            assert w.cluster.names("configmap") == kept
-            assert w.cluster.names("job") == [] and _pods(w, name) == []
-            assert _sweep(launcher) == [] and _deletions(connect, name) == []
+                made = w.cluster.get("job", name)
+                assert w.cluster.names("configmap") == []
+            assert made["metadata"]["annotations"][STAY_CLOSED] == "1"
+            assert made["spec"]["suspend"] is True and _pods(w, name) == []
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == [] and w.cluster.names("configmap") == []
+            assert _pods(w, name) == [] and _deletions(connect, name) == [NEVER]
 
 
 @pytest.mark.parametrize("closes", [True, False])
@@ -1048,12 +1067,12 @@ def test_case_1_a_publication_that_committed_after_its_hold_was_lost_is_never_su
 
 @pytest.mark.parametrize("closes", [False, True])
 @requires_postgres
-def test_case_2_a_publication_that_failed_is_retried_by_the_next_observation_of_its_open_stay(
+def test_case_2_a_publication_that_failed_is_retried_only_by_the_launch_under_its_open_stay(
     closes: bool,
 ) -> None:
-    """CASE 2: the publication fails (the API server is down); the stay's next observation
-    publishes the Job under the stay's hold, and once the stay closed, an observation (or a
-    failover's) publishes nothing: the Job never starts."""
+    """CASE 2: the publication fails (the API server is down). An observation of the stay
+    publishes nothing; the launch's retry, which provisions the Job's token and credential
+    Secrets, publishes it under the stay's hold, and once the stay closed, nothing starts."""
     from sortyard.lane.jobs import JobsError
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
@@ -1067,9 +1086,11 @@ def test_case_2_a_publication_that_failed_is_retried_by_the_next_observation_of_
             with pytest.raises(JobsError):
                 launcher.launch(stay(1))
             del w.cluster.refuse_named[("PATCH", "job", name)]
-            if closes:
-                held.close()
             launcher.observe(stay(1))
+            assert w.cluster.get("job", name)["spec"]["suspend"] is True and _pods(w, name) == []
+            if closes:
+                _closer(w, held)()
+            assert launcher.launch(stay(1)) is None
             suspended = w.cluster.get("job", name)["spec"]["suspend"]
             assert suspended is closes and len(_pods(w, name)) == (0 if closes else 1)
 
@@ -1154,25 +1175,63 @@ def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lo
                 assert doc.get("run_id") is None and doc["after"]["dispatch"] == 1
 
 
-def test_case_2_a_retry_never_publishes_its_job_on_a_brief_made_for_another_choice() -> None:
-    """CASE 2: the first launch's brief is written, its Job's create has no answer. The retry,
-    made for another choice (another credential), finds that brief there: its Job is made,
-    bound to the brief it was made for, and never published on the other one, whose credential
-    identity the worker would seal (R2): it stays suspended, with no pod; the brief is kept."""
+def _chosen(name: str, credential: str) -> dict[str, Any]:
+    """The manifest of the Job `name`, made for the choice of `credential`."""
+    made = job(name)
+    meta = made["metadata"]
+    meta["annotations"] = {**(meta.get("annotations") or {}), "test/credential": credential}
+    return made
+
+
+def _rendered(held: Any) -> str:
+    """A brief as the launcher renders it: from the Job it is for (its own choice)."""
+    return json.dumps({"credential": held["metadata"]["annotations"]["test/credential"]})
+
+
+def test_case_2_a_stale_retry_never_writes_another_credentials_brief() -> None:
+    """CASE 2: a Job published on credential a loses its brief. A stale retry, proposing
+    credential b, renders the brief from the Job that is there (a), never from its own
+    manifest; one that can only give b's brief is refused and writes nothing. A published Job
+    whose brief is not the one it was made for is refused too, never returned as published."""
     with cluster_with_lane_secrets() as cluster:
         jobs = client(cluster)
-        cluster.refuse[("POST", "job")] = 503
+        name = "sy-two-1"
+        assert jobs.launch(_chosen(name, "a"), brief=_rendered, token=mint, stamp="100")
+        assert cluster.get("job", name)["spec"]["suspend"] is False
+        uid = cluster.get("job", name)["metadata"]["uid"]
+        cluster.objects.pop(("configmap", name))
+        with pytest.raises(JobsError, match="brief"):  # b's brief only: nothing written
+            jobs.launch(
+                _chosen(name, "b"),
+                brief=_rendered({"metadata": {"annotations": {"test/credential": "b"}}}),
+                token=mint,
+                stamp="100",
+            )
+        assert cluster.names("configmap") == []
+        assert jobs.launch(_chosen(name, "b"), brief=_rendered, token=mint, stamp="100") is False
+        config = cluster.get("configmap", name)
+        assert json.loads(config["data"]["brief.json"]) == {"credential": "a"}
+        assert [o["uid"] for o in config["metadata"]["ownerReferences"]] == [uid]
+        # The brief replaced by another's: the retry, finding the Job published, refuses.
+        cluster.objects[("configmap", name)]["data"]["brief.json"] = '{"credential": "b"}'
+        with pytest.raises(JobsError, match="brief"):
+            jobs.launch(_chosen(name, "b"), brief=_rendered, token=mint, stamp="100")
+
+
+def test_case_2_a_job_is_never_published_on_a_brief_it_does_not_own() -> None:
+    """CASE 2: a brief left under the Job's name by another (not owned by the Job, or owned
+    by another uid), with the very text the Job was made for: the Job is never published."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        cluster.refuse[("PATCH", "job")] = 503
         with pytest.raises(JobsError):
-            jobs.launch(job("sy-two-1"), brief='{"credential":"a"}', token=mint, stamp="100")
+            jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100")
         cluster.refuse.clear()
-        assert cluster.names("configmap") == ["sy-two-1"] and cluster.names("job") == []
-        for text in ('{"credential":"b"}', '{"credential":"a"}'):
-            with pytest.raises(JobsError, match="brief"):
-                jobs.launch(job("sy-two-1"), brief=text, token=mint, stamp="100")
-            assert cluster.get("job", "sy-two-1")["spec"]["suspend"] is True
-            assert not [pod for pod in cluster.names("pod") if pod.startswith("sy-two-1-")]
-        brief = cluster.get("configmap", "sy-two-1")["data"]
-        assert json.loads(next(iter(brief.values()))) == {"credential": "a"}
+        cluster.objects[("configmap", "sy-two-1")]["metadata"]["ownerReferences"] = []
+        with pytest.raises(JobsError, match="brief"):
+            jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100")
+        assert cluster.get("job", "sy-two-1")["spec"]["suspend"] is True
+        assert not [pod for pod in cluster.names("pod") if pod.startswith("sy-two-1-")]
 
 
 def test_case_1_release_never_claims_a_job_published_after_it_was_read_as_never_started() -> None:
@@ -1183,8 +1242,8 @@ def test_case_1_release_never_claims_a_job_published_after_it_was_read_as_never_
     with cluster_with_lane_secrets() as cluster:
         jobs = client(cluster)
         jobs.launch(job("sy-race-1"), brief="{}", token=mint, stamp="100", still=lambda: False)
-        assert cluster.names("job") == []  # closed before the brief: nothing made
-        held = iter([True, True, False])
+        assert cluster.names("job") == []  # closed before the Job: nothing made
+        held = iter([True, False])
         jobs.launch(job("sy-race-1"), brief="{}", token=mint, stamp="100", still=lambda: next(held))
         assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is True
         collected = jobs.results("sy-race-1")
@@ -1323,3 +1382,21 @@ def test_case_2_a_publication_of_a_job_made_for_another_stay_is_refused() -> Non
             assert launcher.launch(stay(1)) is None
             assert w.cluster.get("job", name)["spec"]["suspend"] is False
             assert len(_pods(w, name)) == 1
+
+
+def test_case_2_a_running_job_an_earlier_release_made_is_briefed_from_itself_on_a_retry() -> None:
+    """CASE 2: a Job the installed release made (never suspended, no brief digest) loses its
+    brief; a retry rendering it from that Job's own choice puts it back and leaves it running."""
+    from sortyard.lane.jobs import BRIEF_DIGEST, STAY_VERSION
+
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        name = "sy-old-1"
+        assert jobs.launch(_chosen(name, "a"), brief=_rendered, token=mint, stamp="100")
+        annotations = cluster.objects[("job", name)]["metadata"]["annotations"]
+        del annotations[BRIEF_DIGEST], annotations[STAY_VERSION]
+        cluster.objects.pop(("configmap", name))
+        assert jobs.launch(_chosen(name, "b"), brief=_rendered, token=mint, stamp="100") is False
+        config = cluster.get("configmap", name)
+        assert json.loads(config["data"]["brief.json"]) == {"credential": "a"}
+        assert cluster.get("job", name)["spec"]["suspend"] is False

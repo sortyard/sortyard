@@ -407,6 +407,15 @@ def _holds(still: Callable[[], bool] | None) -> bool:
         return False
 
 
+def _legacy(job: Mapping[str, Any]) -> bool:
+    """A Job made by a release before Jobs were made suspended and bound to their brief: no
+    `BRIEF_DIGEST`, never suspended. Its brief was made after it, owned by it and rendered from
+    it, as a retry renders it now (`KubeJobs.launch`); it runs as it was made."""
+    meta = job.get("metadata") or {}
+    suspended = (job.get("spec") or {}).get("suspend")
+    return BRIEF_DIGEST not in (meta.get("annotations") or {}) and not suspended
+
+
 def _release_record(job: Mapping[str, Any]) -> dict[str, Any] | None:
     """The Job's release record (`RELEASED`), None when it has none or one not well formed."""
     text = ((job.get("metadata") or {}).get("annotations") or {}).get(RELEASED)
@@ -550,41 +559,52 @@ class KubeJobs:
     ) -> bool:
         name = job["metadata"]["name"]
         labels = dict(job["metadata"].get("labels") or {})
-        # The brief first, and only under the hold of the exact open stay (the caller holds
-        # it across this call: the kernel share-locks the item's row, so the workflow cannot
-        # close the stay while the write is in flight). The write counts only when the hold
-        # held across it, asked after its answer (a hold is lost for good once its connection
-        # is): then the stay was open when it committed. A stay closed before it makes no
-        # brief and no Job; one whose write had no answer, or whose hold was lost across it,
-        # makes no Job. Its brief is kept: the launcher never deletes a brief a pod of a
-        # retry's Job may have mounted; the Job's release deletes it with the Job.
+        # Under the hold of the exact open stay (the caller holds it across this call: the
+        # kernel share-locks the item's row). A stay closed before it makes no Job, no brief.
         if not _holds(still):
             return False
-        text = brief(job) if callable(brief) else brief
-        if not self._brief(name, labels, text, still):
-            return False
-        # Bound to its brief: published only while the brief holds this text (`_publish`).
-        meta = dict(job["metadata"])
-        meta["annotations"] = {**(meta.get("annotations") or {}), BRIEF_DIGEST: _digest(text)}
-        # Bound to its stay: published only under the hold of that exact stay (`_publish`).
-        stay = labels.get(DISPATCH_LABEL)
-        if stay is not None:
-            meta["annotations"][STAY_VERSION] = str(stay)
-        job = {**job, "metadata": meta}
-        # Made suspended: its controller makes no pod until it is published (`_publish`), so a
-        # Job whose stay closed before that never starts, and its release reads it as one
-        # whose pod never started (no pod, suspended: `_status`).
-        spec = {**job["spec"], "suspend": True}
-        created = self._call("POST", f"{self._batch}/jobs", {**job, "spec": spec}, absent=409)
-        current = created or self.get(name)
+        # The Job that is there for this name first: a retry (after a lost reply, a died
+        # launch) brings back what that Job was made for, never what this call proposes.
+        current = self.get(name)
+        created: dict[str, Any] | None = None
         if current is None:
-            return created is not None  # gone again: nothing is put back
-        # What follows is owned by the uid read here: the Job that is there now, its brief too.
+            text = brief(job) if callable(brief) else brief
+            # Bound to its brief: published only while an owned brief holds this text.
+            meta = dict(job["metadata"])
+            annotations = {**(meta.get("annotations") or {}), BRIEF_DIGEST: _digest(text)}
+            # Bound to its stay: published only under the hold of that exact stay.
+            stay = labels.get(DISPATCH_LABEL)
+            if stay is not None:
+                annotations[STAY_VERSION] = str(stay)
+            meta["annotations"] = annotations
+            # Made suspended, before its brief: its controller makes no pod until it is
+            # published (`_publish`), so a Job whose stay closed before that never starts, and
+            # its release reads it as one whose pod never started (no pod, suspended).
+            spec = {**job["spec"], "suspend": True}
+            made = {**job, "metadata": meta, "spec": spec}
+            created = self._call("POST", f"{self._batch}/jobs", made, absent=409)
+            current = created or self.get(name)
+            if current is None:
+                return created is not None  # gone again: nothing is put back
+        stay = ((current.get("metadata") or {}).get("labels") or {}).get(DISPATCH_LABEL)
+        if created is None:
+            # Found, not made here: its brief is rendered from that Job's own choice (its
+            # credential, its layer), and only when it is the one that Job was made for (R2):
+            # another choice's brief is never written for it.
+            text = brief(current) if callable(brief) else brief
+            wanted = ((current.get("metadata") or {}).get("annotations") or {}).get(BRIEF_DIGEST)
+            if _phase(current) == RUNNING and not _legacy(current) and _digest(text) != wanted:
+                raise JobsError(f"{name} not briefed: its brief is not the one it was made for")
+        # What follows is owned by the uid read here: the Job that is there now.
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
-        self._own_brief(name, owner)
         if _phase(current) != RUNNING:
             return created is not None  # ended: nothing is put back
+        # Its brief, owned by it (deleted with it). A Kubernetes create cannot be conditional
+        # on the stay's version, so the brief need not be: one that lands after the stay
+        # closed is inert (its Job is marked stay-closed, never published: `_publish`), and
+        # goes with its Job when that is collected. Never deleted here: a pod may mount it.
+        self._brief(name, labels, text, owner)
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
@@ -626,33 +646,15 @@ class KubeJobs:
         return created is not None
 
     def _brief(
-        self, name: str, labels: Mapping[str, str], text: str, still: Callable[[], bool] | None
-    ) -> bool:
-        """Create the Job `name`'s brief ConfigMap before its Job, under its stay's hold
-        (`launch`): true when it is there and the hold held across its write, so the stay was
-        open when it committed. False otherwise. A brief is never deleted here: a retry's Job
-        may have mounted it; one that is there already with another text is kept, and no Job
-        is published on it (`_publish`)."""
+        self, name: str, labels: Mapping[str, str], text: str, owner: Mapping[str, Any]
+    ) -> None:
+        """Create the Job `name`'s brief ConfigMap, owned by the Job `owner` (`launch`). One
+        there already is kept as it is (a pod may have mounted it): no Job is published on a
+        brief that is not its own, as made for it (`_publish`)."""
         config: dict[str, Any] = {"apiVersion": "v1", "kind": "ConfigMap"}
-        config["metadata"] = {"name": name, "labels": dict(labels)}
+        config["metadata"] = {"name": name, "labels": dict(labels), "ownerReferences": [owner]}
         path = f"{self._core}/configmaps"
         self._call("POST", path, {**config, "data": {BRIEF_KEY: text}}, absent=409)
-        return _holds(still)
-
-    def _own_brief(self, name: str, owner: Mapping[str, Any]) -> None:
-        """Give the brief written before its Job (`_brief`) to the Job (`owner`), so it goes
-        with it; as the version read, and only a brief no Job owns yet."""
-        path = f"{self._core}/configmaps/{name}"
-        for _ in range(SWEEPS):
-            held = self._call("GET", path, absent=404)
-            meta = (held or {}).get("metadata") or {}
-            if held is None or meta.get("ownerReferences"):
-                return
-            patch = {"metadata": {"resourceVersion": meta.get("resourceVersion")}}
-            patch["metadata"]["ownerReferences"] = [dict(owner)]
-            if self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH):
-                return
-        raise JobsError(f"PATCH {path} failed: its version kept moving")
 
     def publish(
         self, name: str, still: Callable[[], bool] | None, stay: int | str | None = None
@@ -702,6 +704,12 @@ class KubeJobs:
                 return  # gone, made again by another, or ended: nothing to start
             if _release_record(job) is not None:
                 return  # being released (suspended by `_release`): never started again
+            # Its own brief, as made for it, or it is not published, and a retry that finds it
+            # published already says so: the brief exists, is owned by this Job (its uid), and
+            # holds the text the Job carries the digest of (`BRIEF_DIGEST`). A Job is never
+            # started, or left to run as briefed, on another choice's brief (R2).
+            if not _legacy(job):
+                self._check_brief(name, uid, held)
             if not (job.get("spec") or {}).get("suspend"):
                 return  # published already (a retry after a lost reply), or never suspended
             annotations = held.get("annotations") or {}
@@ -712,13 +720,6 @@ class KubeJobs:
                 raise JobsError(f"{name} not published: it was not made for stay {stay}")
             if not _holds(still):
                 return  # its stay closed: it stays suspended, and is released as never started
-            # Its brief, as made for it (`BRIEF_DIGEST`), or it is not published: a retry that
-            # found an earlier attempt's brief (made for another choice) never starts on it.
-            wanted = (held.get("annotations") or {}).get(BRIEF_DIGEST)
-            config = self._call("GET", f"{self._core}/configmaps/{name}", absent=404)
-            text = ((config or {}).get("data") or {}).get(BRIEF_KEY)
-            if not wanted or not isinstance(text, str) or _digest(text) != wanted:
-                raise JobsError(f"{name} not published: its brief is not the one it was made for")
             patch = {"metadata": {"resourceVersion": held.get("resourceVersion")}}
             patch["spec"] = {"suspend": False}
             try:
@@ -734,6 +735,21 @@ class KubeJobs:
                 # (R4). A Job that may have started is collected under the normal rules.
                 return
         raise JobsError(f"PATCH {path} failed: its version kept moving")
+
+    def _check_brief(self, name: str, uid: Any, meta: Mapping[str, Any]) -> None:
+        """Raise unless the Job `name` (of `uid`, its metadata `meta`) has its brief: there,
+        owned by that uid, holding the text whose digest the Job was made with."""
+        wanted = (meta.get("annotations") or {}).get(BRIEF_DIGEST)
+        config = self._call("GET", f"{self._core}/configmaps/{name}", absent=404)
+        owners = ((config or {}).get("metadata") or {}).get("ownerReferences") or ()
+        text = ((config or {}).get("data") or {}).get(BRIEF_KEY)
+        if (
+            not wanted
+            or not isinstance(text, str)
+            or _digest(text) != wanted
+            or not any(o.get("kind") == "Job" and o.get("uid") == uid for o in owners)
+        ):
+            raise JobsError(f"{name} not published: its brief is not the one it was made for")
 
     def _fence(self, path: str, still: Callable[[], bool] | None) -> None:
         """After a publication of the Job at `path` that had no answer: a write that moves the
@@ -756,7 +772,7 @@ class KubeJobs:
             return _decoded((found.get("data") or {}).get(HISTORY_KEY)) or None
         # No Secret: its write failed after the Job was made (a launch writes it last). The
         # brief the Job runs on was made with the same rounds, and its ConfigMap is written
-        # before it: they are read back from there.
+        # before that Secret: they are read back from there.
         config = self._call("GET", f"{self._core}/configmaps/{name}", absent=404)
         if config is None or not _owned(config, name):
             return None

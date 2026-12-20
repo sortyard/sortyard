@@ -81,7 +81,7 @@ reads a credential from values.
 | One per lane secret, e.g. `claude-code-oauth-token` | e.g. `CLAUDE_CODE_OAUTH_TOKEN` | A credential a lane declares under `[[secrets]]`, given to its agent | `kernel.worker.secrets` (by default the Secret is the lane secret's name in lower case with dashes, and the key is the name) |
 | Postgres password (optional) | `password` | Only for `postgres.auth.existingSecret`; otherwise the chart generates one and keeps it across upgrades | `postgres.auth.existingSecret` |
 | Engine database password (optional) | `password` | Only for an engine on its own external server | `engine.database.existingSecret` |
-| Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster; the token's Role there is yours and must grant what the README lists (Kernel service), including `get` and `patch` on `configmaps`, before an upgrade | `kernel.workers.clusterSecret` |
+| Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster; the token's Role there is yours and must grant what the README lists (Kernel service), including `get` on `configmaps`, before an upgrade | `kernel.workers.clusterSecret` |
 | Image pull secret (optional) | `.dockerconfigjson` | Only for a private mirror or a private worker image | `imagePullSecrets` (Sortyard pods); the worker Jobs' service account |
 
 ```sh

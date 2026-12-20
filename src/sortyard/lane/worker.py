@@ -3538,9 +3538,6 @@ class Launcher:
         if (status is None or status.phase != RUNNING) and (on := self._handed(name)) != name:
             status, name = self._jobs.status(on), on
         if status is not None and status.phase == RUNNING:
-            # Still suspended as its launch made it (its publication failed, or its reply was
-            # lost): published now, under the hold of this exact stay, or never.
-            self._republish(tenant, item, dispatch, name)
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if (
                 minted is not None
@@ -3971,19 +3968,6 @@ class Launcher:
                 self._revoke(token)
         finally:
             self._jobs.stale_secret(name)
-
-    def _republish(self, tenant: str, item: str, dispatch: int, name: str) -> None:
-        """Publish the Job `name` of the stay of `dispatch` when it is still suspended as its
-        launch made it, only under that stay's hold (`Jobs.publish`): a first launch's or a
-        failover's publication that failed is retried on the stay's next observation, and a
-        Job whose stay closed first is never published (released as never started)."""
-        publish = getattr(self._jobs, "publish", None)
-        job = self._jobs.get(name) if publish is not None else None
-        if job is None or not (job.get("spec") or {}).get("suspend"):
-            return
-        with self._held(tenant, item, dispatch) as hold:
-            if hold and publish is not None:
-                publish(name, hold.still, dispatch)
 
     @contextmanager
     def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[Any]:

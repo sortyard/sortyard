@@ -24,7 +24,7 @@ out of capacity.
 - **Containers:** `clone` (init; holds the token), `agent` (no token; the agent command),
   `push` (holds the token; pushes and reports), `witness` (holds the start key; seals use).
 - **Kernel RBAC:** create, get, list, patch, delete on Jobs; list and patch on pods; get on
-  pod logs; create, get, patch and delete on ConfigMaps; create, get, patch, delete on Secrets
+  pod logs; create and delete on ConfigMaps; create, get, patch, delete on Secrets
   ([`charts/sortyard/templates/kernel.yaml:87`](../../../charts/sortyard/templates/kernel.yaml#L87)).
 - **Read:** `getItemLog`, CLI `sortyard logs ITEM`.
 

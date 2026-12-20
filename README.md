@@ -405,7 +405,7 @@ rules:
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["create", "get", "patch", "delete"]
+    verbs: ["create", "get", "delete"]
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "get", "patch", "delete"]
@@ -416,11 +416,6 @@ Before upgrading to a release that reads a Job's rounds back from its brief, add
 the kernel reads the Job's brief ConfigMap when the Job has no `<job>-history` Secret, as every
 Job made before rounds were kept has none. Without `get` that read is refused (403) and no
 replacement is launched for the item until the Role grants it.
-
-Before upgrading to a release that writes a Job's brief before the Job, add `patch` on
-`configmaps` as well: once the Job is made, the kernel gives it the brief (an owner reference
-set by a version-checked patch) so the brief goes with the Job. Without it that write is
-refused (403) and the launch fails until the Role grants it.
 
 ### Red-main observer
 
