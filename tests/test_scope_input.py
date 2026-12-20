@@ -24,7 +24,7 @@ from sortyard.kernel import scope as scopes
 from sortyard.kernel.admission import Admission, Refused, admit
 from sortyard.kernel.store import Items
 from sortyard.lane.worker import FIX, REVIEW, Work, WorkerConfig, brief, job_name, scoped
-from sortyard.services.worker import ANCHOR_LIMIT, BLOCKING, RESULT_BUDGET, _verdict
+from sortyard.services.worker import ANCHOR_LIMIT, BLOCKING, RESULT_BUDGET, Whole, _packed, _verdict
 from tests.api_harness import WS, Api, FakeStarts, running_api
 from tests.kernel_db import PROJECTS, SPEC, Connect, admitted, database
 from tests.pg import requires_postgres
@@ -275,8 +275,9 @@ def test_findings_outside_the_scope_never_crowd_out_one_inside() -> None:
 
 
 def test_a_verify_result_with_anchors_fits_the_termination_message() -> None:
-    """A verify result whose new findings carry the longest anchors kept still fits the
-    termination message, and a blocking one that does not fit is counted as blocking."""
+    """A verify result whose new findings carry the longest anchors keeps every one, none
+    counted in its place; too long for the termination message, it is sent as unreadable,
+    whole in the kept log (sy-held-findings-by-id, R9)."""
     path = "p" * (ANCHOR_LIMIT - 2)
     new = [
         {"key": f"k{n}-" + "k" * 70, "text": "é" * 600, "kind": "security", "file": path}
@@ -287,10 +288,13 @@ def test_a_verify_result_with_anchors_fits_the_termination_message() -> None:
         {"verdict": "verify", "fixed": {}, "new": [*far, *new], "evidence": ["ran it"]}
     )
     made = _verdict(answer, "f" * 64, ["r"] * 1000, BLOCKING, {"repositories": [APP]}, APP)
-    assert len(json.dumps(made, separators=(",", ":")).encode()) <= RESULT_BUDGET
-    assert made["new"][-1]["key"] == "more-blocking-findings" and made["outcome"] == "findings"
-    # Security findings anchored elsewhere are inside (audit S3): kept or counted, never dropped
-    # as outside.
+    assert len(made["new"]) == 60 and made["outcome"] == "findings"
+    assert all(f.get("file") == path for f in made["new"])
+    final, text = _packed(made)
+    assert len(text.encode()) <= RESULT_BUDGET
+    assert json.loads(text)["outcome"] == "result-unreadable"
+    assert isinstance(final, Whole) and final.whole["new"] == made["new"]
+    # Security findings anchored elsewhere are inside (audit S3): kept, never dropped as outside.
 
 
 def test_noticed_findings_are_served_by_kind_alone() -> None:

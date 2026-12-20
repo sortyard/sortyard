@@ -105,6 +105,7 @@ from sortyard.kernel.item import (
     CHECK_LOG,
     ENDED,
     FLAT_LOGS,
+    OVERFLOW_KEY,
     RESULT_UNREADABLE,
     UNANSWERED_AFTER_FIX,
     UNRELATED,
@@ -1650,7 +1651,8 @@ def brief(
             '{"verdict":"verify","fixed":{"<recorded id>":true or false},"new":[{"key":"<a short '
             'stable name>","text":"<what is wrong and where>","kind":"<kind>","repository":'
             '"<owner/name>","file":"<path in it>"}],"evidence":["<each '
-            'command you ran and what it showed>"]}; a recorded id left out is not fixed.'
+            'command you ran and what it showed>"]}; answer every recorded id, and only those: a '
+            "verdict that leaves one out or names another answers none."
             if verify
             else '{"verdict":"findings","findings":[{"key":"<a short stable name for the finding>",'
             '"text":"<what is wrong and where>","kind":"<kind>","repository":"<owner/name>",'
@@ -2051,14 +2053,22 @@ def _claim(finding: Mapping[str, Any], fresh: str) -> str | None:
     return said
 
 
+def held_digest(ids: Sequence[str]) -> str:
+    """The digest of a verify round's held IDs, in the brief's order: the worker names it on its
+    result (sortyard.services.worker.held_digest; a test holds the two equal)."""
+    return hashlib.sha256(json.dumps(list(ids), separators=(",", ":")).encode()).hexdigest()
+
+
 def verify_bounded(reply: Payload | None, stay: Payload) -> Payload | None:
     """A verify round's reply judged by held ID (sy-held-findings-by-id, rules b and Case 4):
-    its `fixed` answers the round's held IDs (the pin's `recorded`) only when the worker says it
-    checked them (`held_checked`), it names no other, in its answers or in the IDs its new
-    reports claim, and every answer is read. Otherwise it answers nothing: unreadable, a
-    person's (R9), never read as positional bits; the round's held findings kept open beside
-    it, each a blocking report naming it re-raises made blocking with that report (rule c), and
-    the report's new blocking findings with them."""
+    its `fixed` answers the round's held IDs (the pin's `recorded`) only when the result names
+    the digest of exactly those IDs (`held_checked`), has one answer for each, names no other ID
+    in its answers or in its new reports, every answer is read, and it is whole (nothing left
+    out for room). Anything else (a brief before held IDs, a worker that sends a count or
+    nothing, an unknown or missing ID) answers nothing: unreadable, a person's (R9), never read
+    by place or key. The round's held findings are kept open beside it; from a whole report,
+    each blocking report naming one re-raises it, made blocking with that report (rule c), and
+    the report's new blocking findings are held with them. A partial report rebuilds nothing."""
     if reply is None or not isinstance(reply.get("detail"), Mapping):
         return reply
     detail = reply["detail"]
@@ -2070,35 +2080,43 @@ def verify_bounded(reply: Payload | None, stay: Payload) -> Payload | None:
         [dict(f) for f in recorded if isinstance(f, Mapping)] if isinstance(recorded, list) else []
     )
     ids = [held_id(f, i) for i, f in enumerate(held)]
+    partial = any(
+        type(detail.get(k)) is int and detail[k] > 0 for k in ("dropped", "noticed_dropped")
+    )
     reports = [
         f for part in ("new", "outside") for f in (detail.get(part) or []) if isinstance(f, Mapping)
     ]
+    partial = partial or any(f.get("key") == OVERFLOW_KEY for f in reports)
     claims = [f.get("id") for f in reports if f.get("id") is not None]
     named = detail.get("held_named")
     strange = [n for n in named if n not in ids] if isinstance(named, list) else []
     strange += [str(c) for c in claims if c not in ids and str(c) not in strange]
     counts = [detail.get(k) for k in ("held_unknown", "held_unread")]
-    checked = detail.get("held_checked")
-    # An item with held IDs is answered only by a verdict checked by ID: a result without the
-    # worker's check (an older image's positional bits) is a person's, never bits (R9).
-    unchecked = bool(ids) and not (type(checked) is int and checked >= 0)
-    if not unchecked and not strange and not any(type(c) is int and c > 0 for c in counts):
+    # Bound to the exact held IDs pinned on the stay, or no answer at all (R9).
+    bound = detail.get("held_checked") == held_digest(ids) and len(str(detail["fixed"])) == len(ids)
+    if bound and not partial and not strange and not any(type(c) is int and c > 0 for c in counts):
         return reply
     unknown = detail.get("held_unknown") if type(detail.get("held_unknown")) is int else 0
     unread = detail.get("held_unread") if type(detail.get("held_unread")) is int else 0
     unknown = max(unknown, len(strange))
+    unchecked = not bound
     out = _unreadable(
         stay,
         detail.get("head"),
         (
-            "the verify round's result does not say it checked the round's held IDs (a worker "
+            "the verify round's result is not bound to the round's held IDs (a brief or worker "
             "before held IDs), so it answers none of its held findings: a person decides"
             if unchecked and not (unknown or unread)
+            else "the verify round's report is not whole (findings left out for room): its "
+            "whole report is in the Job's kept log, and a person decides"
+            if partial and not (unknown or unread)
             else f"the verify round's verdict named {unknown} ID(s) the round does not hold "
-            f"and {unread} answer(s) it could not read, so it answers none of its held "
-            "findings: a person decides"
+            f"and {unread} answer(s) it could not read or left out, so it answers none of its "
+            "held findings: a person decides"
         ),
     )
+    if partial:
+        reports = []  # never rebuilt from part of a report: the person reads it whole
     place = {h: i for i, h in enumerate(ids)}
     kept: list[dict[str, Any]] = [{**f, "id": ids[i]} for i, f in enumerate(held)]
     fresh: list[dict[str, Any]] = []
@@ -2123,6 +2141,7 @@ def verify_bounded(reply: Payload | None, stay: Payload) -> Payload | None:
         "unreadable": unknown,
         **({"unread": unread} if unread else {}),
         **({"unchecked": True} if unchecked else {}),
+        **({"partial": True} if partial else {}),
     }
     held_open = [*kept, *fresh]
     blocking = [f for f in held_open if f.get("kind") in BLOCKING]
@@ -2546,12 +2565,13 @@ def _verify_report(result: Mapping[str, Any]) -> bool:
     string of 0 and 1, `new` a list of findings (objects), the counts whole numbers or absent."""
     fixed, new = result.get("fixed"), result.get("new", [])
     counts = (
-        result.get(key)
-        for key in ("dropped", "noticed_dropped", "held_checked", "held_unknown", "held_unread")
+        result.get(key) for key in ("dropped", "noticed_dropped", "held_unknown", "held_unread")
     )
     named = result.get("held_named", [])
+    checked = result.get("held_checked")  # the held IDs' digest, or none (`verify_bounded`)
     return (
         isinstance(named, list)
+        and (checked is None or type(checked) in (int, str))
         and all(isinstance(n, str) for n in named)
         and isinstance(fixed, str)
         and set(fixed) <= {"0", "1"}
@@ -3652,6 +3672,15 @@ class Launcher:
         digest, count = full.get("sha256"), full.get("findings")
         tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
         detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
+        if isinstance(detail, Mapping) and isinstance(detail.get("recorded"), list):
+            # A verify round's report that did not fit whole is a person's, who reads it whole
+            # in the kept log: never read back, judged or rebuilt into held_open here (R9).
+            reason = (
+                f"the verify round's report ({count} findings) did not fit the termination "
+                f"message whole; it is whole in the kept log of {name}. A person decides; the "
+                "item never merges on part of it"
+            )
+            return _unreadable(stay, reply["detail"].get("head"), reason)
         why = None
         try:
             lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None

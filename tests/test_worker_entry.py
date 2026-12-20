@@ -1472,9 +1472,10 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
 ) -> None:
     """With the recorded keys in the brief, the verdict is a verify one: `fixed` holds a "1" or
     a "0" per recorded key in their order (one not answered, or not `true`, is a "0"), and
-    `new` the other findings, security and data loss first with their kind (SY-DEC-024). A name
-    the brief did not record, and an answer neither true nor false, are never dropped: they go
-    to the lane, counted, which records the verdict unreadable (sy-held-findings-by-id)."""
+    `new` the other findings, security and data loss first with their kind (SY-DEC-024), bound
+    to the brief's IDs by their digest. A name the brief did not record, a recorded one left
+    out, and an answer neither true nor false, are never dropped: they go to the lane, counted,
+    which records the verdict unreadable (sy-held-findings-by-id)."""
     new = [
         {"key": "Edge case", "text": "an edge"},
         {"key": "leak", "text": "a token is logged", "kind": "security"},
@@ -1485,12 +1486,11 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     assert result == {
         "outcome": "findings",
         "head": "a" * 40,
-        "noticed_dropped": 0,
         "fixed": "100",
-        "held_checked": 3,
+        "held_checked": entry.held_digest(["k1", "k2", "k3"]),
         "held_unknown": 1,
         "held_named": ["k4"],
-        "held_unread": 1,
+        "held_unread": 2,  # k2's answer is not true or false, and k3 is left out
         "new": [
             {"key": "leak", "text": "a token is logged", "kind": "security"},
             {"key": "edge-case", "text": "an edge"},
@@ -1520,38 +1520,35 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     assert status == 0 and json.loads(text) == {**result, "head": head}
 
 
-def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() -> None:
-    """Level 9 (SY-DEC-040, amended): a table whose review blocks on "correctness" only gets its
-    report packed by that kind. Security findings are ordinary there, and the overflow is
-    marked "correctness", not "security"."""
+def test_a_verify_report_is_ordered_by_the_items_own_blocking_kinds() -> None:
+    """Level 9 (SY-DEC-040, amended): a table whose review blocks on "correctness" only orders
+    its report by that kind. Security findings are ordinary there, and the report is never cut
+    or counted: one too long for the message is result-unreadable (sy-held-findings-by-id)."""
     new = [
         {"key": f"c{n}", "text": "x" * 100, "kind": "correctness" if n % 2 else "security"}
         for n in range(60)
     ]
     result = entry._verdict(verify_answer({}, new), "f" * 64, [], ("correctness",))
-    # A security finding keeps its kind (no scope sets it aside: audit S3), but packs as an
-    # ordinary one here: after the blocking ones, and never counted in the overflow.
-    carried = [found for found in result["new"] if found.get("kind") == "correctness"]
     kinds = [found.get("kind") for found in result["new"]]
-    assert "security" not in kinds or kinds.index("security") > kinds.index("correctness")
-    more = carried[-1]
-    assert more["key"] == "more-blocking-findings" and more["kind"] == "correctness"
-    assert "correctness findings did not fit" in more["text"]
-    # No blocking kind at all: nothing blocks and nothing overflows as blocking.
+    assert kinds.index("security") > max(i for i, k in enumerate(kinds) if k == "correctness")
+    assert len(result["new"]) == 60 and result["outcome"] == "findings"
+    assert json.loads(entry._packed(result)[1])["outcome"] == entry.RESULT_UNREADABLE
+    # No blocking kind at all: nothing blocks.
     none = entry._verdict(verify_answer({}, new), "f" * 64, [], ())
     assert none["outcome"] == "approved" and "dropped" not in none
 
 
 @pytest.mark.parametrize("recorded", [0, 3, 999, 1000, 5000])
 @pytest.mark.parametrize("count", [0, 1, 8, 60, 600])
-def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
+def test_a_verify_result_is_sent_whole_or_put_to_a_person_whatever_the_answer(
     recorded: int, count: int
 ) -> None:
-    """Adversarial answers: many recorded findings, many new ones of the longest key and of
-    text that JSON escapes to the most bytes (astral and control characters, quotes), half of
-    them security. The serialized result fits under 4096 bytes, and every security finding is
-    either carried or counted in the last one, which blocks (SY-DEC-024)."""
-    keys = [f"{'k' * 75}{n}" for n in range(recorded)]
+    """Adversarial answers: many held IDs, many new findings of the longest key and of text
+    that JSON escapes to the most bytes, half of them security. The termination message fits
+    under 4096 bytes, and is either the verify report whole (every held ID answered, every new
+    finding carried, none cut or counted in its place) or `result-unreadable` naming the whole
+    report's digest in the kept log: never a partial report (sy-held-findings-by-id, R9)."""
+    keys = [f"H{n}.{n}" for n in range(recorded)]
     texts = ["😀" * 600, "\x01" * 600, '"\\' * 300, "漢" * 600]
     new = [
         {"key": "Z" * 200 + str(n), "text": texts[n % 4], **({"kind": "security"} if n % 2 else {})}
@@ -1559,23 +1556,23 @@ def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
     ]
     answer = verify_answer(dict.fromkeys(keys, True), new)
     result = entry._verdict(answer, "f" * 64, keys)
-    # As the entry point writes it to the termination log.
-    assert len(json.dumps(result, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 4096
-    assert result["fixed"] == "1" * min(recorded, entry.FIXED_LIMIT)
-    blocking = count // 2
-    carried = [found for found in result["new"] if "kind" in found]
-    more = [f for f in carried if f["key"] == "more-blocking-findings"]
-    counted = int(more[0]["text"].split()[0]) if more else 0
-    assert len(carried) - len(more) + counted == blocking
-    assert result.get("dropped", 0) == counted  # the workflow's sign that the record is not whole
-    ordinary = [found for found in result["new"] if "kind" not in found]
-    assert len(ordinary) + result["noticed_dropped"] == count - blocking
+    assert result["fixed"] == "1" * recorded
+    assert len(result["new"]) == count and "dropped" not in result
+    assert result["held_checked"] == entry.held_digest(keys)
+    final, text = entry._packed(result)
+    assert len(text.encode()) <= entry.RESULT_BUDGET < 4096
+    sent = json.loads(text)
+    if sent["outcome"] == entry.RESULT_UNREADABLE:
+        assert isinstance(final, entry.Whole)
+        assert final.whole["fixed"] == result["fixed"]
+        assert len(final.whole["new"]) == count
+        assert sent["full"]["sha256"] == entry.full_digest(final.whole)
+    else:
+        assert sent == json.loads(json.dumps(result))  # whole, nothing cut
+        assert sent["outcome"] == ("approved" if not count // 2 else "findings")
     named = [found["key"] for found in result["new"]]
     assert len(set(named)) == len(named) and not set(named) & set(keys)
     assert all(len(key) <= 80 for key in named)
-    assert result["outcome"] == (
-        "approved" if not blocking and recorded <= entry.FIXED_LIMIT else "findings"
-    )
 
 
 def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> None:

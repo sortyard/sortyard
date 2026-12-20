@@ -275,11 +275,7 @@ TEXT_FLOOR = 80
 # longer one is left out, never cut (a cut path could leave an allowed path), and the finding
 # is then judged inside the scope.
 ANCHOR_LIMIT = 160
-# A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
-# new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
-# and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
-# finding that block a verify round (SY-DEC-024).
-FIXED_LIMIT, NEW_SHARE, VERIFY_FRAME = 1000, 300, 200
+# The kinds of finding that block a verify round (SY-DEC-024).
 BLOCKING = ("security", "data-loss")
 FAILED = "failed"
 # A review result that does not fit the termination message even as its digest (R9): the lane
@@ -774,12 +770,6 @@ def _ordered(
     )
 
 
-def _bytes(finding: Mapping[str, Any]) -> int:
-    """The bytes a verify finding's slot takes: its share, and its anchors beyond it."""
-    anchors = [f', "{a}": {json.dumps(finding[a])}' for a in ("repository", "file") if a in finding]
-    return NEW_SHARE + sum(len(a) for a in anchors)
-
-
 def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
     """`found` with each key made unique, among them and against `taken` (the recorded keys):
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
@@ -795,13 +785,11 @@ def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str,
     return found
 
 
-def _clip(text: str, share: int) -> str:
-    """The longest start of `text` that takes at most `share` bytes as a JSON string, quotes
-    and escapes included (a character's escape is the same alone as within a string)."""
-    used, end = 2, 0
-    while end < len(text) and used + len(json.dumps(text[end]).encode()) - 2 <= share:
-        used, end = used + len(json.dumps(text[end]).encode()) - 2, end + 1
-    return text[:end]
+def held_digest(ids: Sequence[str]) -> str:
+    """The digest of a verify round's held IDs, in the brief's order (sy-held-findings-by-id):
+    the lane accepts a verify result only when it names the digest of the exact IDs pinned on
+    the stay (sortyard.lane.worker.held_digest; a test holds the two equal)."""
+    return hashlib.sha256(json.dumps(list(ids), separators=(",", ":")).encode()).hexdigest()
 
 
 def _verified(
@@ -812,67 +800,42 @@ def _verified(
     scope: Mapping[str, Any] | None = None,
     repository: str = "",
 ) -> dict[str, Any]:
-    """A verify round's result (SY-DEC-024), which fits the termination message by
-    construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
-    `FIXED_LIMIT` none is answered, so none is fixed); and `new`, the other findings in slots
-    of `NEW_SHARE` bytes (a unique key and clipped text) and their anchors' bytes, those inside
-    the item's scope first and in each the blocking ones first. Blocking ones inside the scope
-    that find no slot are counted in `dropped` and in one more slot, kept free for it, which
-    blocks too (the item's next review is then a full one); the others that find none in
-    `noticed_dropped`. The item workflow judges it."""
+    """A verify round's result (SY-DEC-024), whole: `fixed`, one byte per held ID in the brief's
+    order ("1": fixed), bound to those exact IDs by their digest (`held_checked`); and `new`,
+    every other finding, those inside the item's scope first and in each the blocking ones
+    first. Nothing is clipped, counted in place of a finding or left out: a result that does not
+    fit the termination message whole is unreadable, its whole report in the kept log for a
+    person (`_packed`, R9). An answer naming an ID the brief did not hold, a held ID left
+    unanswered or answered other than true or false, or a new report naming something that is
+    no ID, is counted: the lane records the whole verdict unreadable (Case 4)."""
     fixed, new = verdict.get("fixed"), verdict.get("new", [])
     if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
         raise WorkerError("the verify answer is not a verify verdict with what is fixed")
     if not isinstance(new, list):
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
-    bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    # sy-held-findings-by-id (Case 4): every name `fixed` gives is the lane's to judge, never
-    # dropped here. A name the brief did not hold, or an answer that is not true or false, is
-    # counted and sent with the bits; the lane records the whole verdict unreadable (R9).
-    # The IDs its new reports name are checked the same way (Case 4): a report naming an ID the
-    # round does not hold, or one that is no ID, leaves the whole verdict unreadable.
+    bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded)
     expected = set(recorded)
     claims = [f.get("id") for f in new if isinstance(f, Mapping) and f.get("id") is not None]
     reported = [
         c.strip() for c in claims if isinstance(c, str) and HELD_ID_SAID.fullmatch(c.strip())
     ]
     misnamed = len(claims) - len(reported)
-    names = [*fixed, *reported]
-    strange = [str(key)[:40] for key in names if key not in expected]
+    strange = [str(key)[:40] for key in [*fixed, *reported] if key not in expected]
     unknown = len(strange)
-    unread = sum(1 for value in fixed.values() if not isinstance(value, bool)) + misnamed
+    missing = sum(1 for key in recorded if key not in fixed)
+    unread = sum(1 for v in fixed.values() if not isinstance(v, bool)) + misnamed + missing
     said: dict[str, Any] = {
-        # Every verify result says it checked the held IDs: one without it (an older worker
-        # image's, its unknown names dropped) is a person's, never read as bits (R9).
-        "held_checked": len(names) + misnamed,
+        "held_checked": held_digest(recorded),
         **({"held_unknown": unknown, "held_named": strange[:HELD_NAMED_LIMIT]} if unknown else {}),
         **({"held_unread": unread} if unread else {}),
     }
     found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
-    found = _ordered(found, scope, repository, blocking_kinds)
-    for finding in _unique(found, recorded):
-        finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
-    room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
-    room -= len(json.dumps(said).encode())
-    placed: list[dict[str, str]] = []
-    for finding in found:  # in order, while each fits with its anchors
-        if _bytes(finding) > room:
-            break
-        room -= _bytes(finding)
-        placed.append(finding)
-    blocking = [f for f in found if _blocks(f, blocking_kinds) and _inside(f, scope, repository)]
-    left = sum(f not in placed for f in blocking)
-    result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed, **said}
-    if left:
-        result["dropped"] = left
-        # the item's own blocking kinds, not always security; a table may repeat one
-        named = " or ".join(dict.fromkeys(blocking_kinds))[:200]
-        more = f"{left} more {named} findings did not fit"
-        placed.append({"key": "more-blocking-findings", "text": more, "kind": blocking_kinds[0]})
-    result["noticed_dropped"] = len(found) - len(placed) - left + (1 if left else 0)
-    every = len(bits) == len(recorded) and "0" not in bits and not (unknown or unread)
-    return {"outcome": "approved" if every and not blocking else "findings", **result}
+    found = _unique(_ordered(found, scope, repository, blocking_kinds), recorded)
+    blocks = any(_blocks(f, blocking_kinds) and _inside(f, scope, repository) for f in found)
+    every = "0" not in bits and not (unknown or unread)
+    outcome = "approved" if every and not blocks else "findings"
+    return {"outcome": outcome, "head": head, "fixed": bits, "new": found, **said}
 
 
 def _capacity(answer: str, head: str) -> dict[str, Any]:
@@ -2807,8 +2770,8 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     `_with_stats`) is counted: when the message's findings are not the report's own (a text
     `_fit` cut, a finding left out), the report says so (`clipped`, `dropped` counted against
     the whole report) and names the whole one's digest (`full`), which the lane reads back from
-    the Job's log; never `dropped: 0` alone on a cut report. A verify report ("fixed") is not a
-    findings report and is left as it is.
+    the Job's log; never `dropped: 0` alone on a cut report. A verify report ("fixed") is sent
+    whole or, when it does not fit, as `RESULT_UNREADABLE` naming its whole one in the log.
 
     A findings report never becomes a generic failure (R9, review-result-lost-on-repack): the
     digest is put on the message first and each candidate is checked to fit before it replaces
@@ -2821,18 +2784,31 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     # The review's answers to the item's held findings (sy-held-findings-by-id) are part of its
     # whole result: digested with it, printed with it to the kept log, never sent without.
     held = [k for k in HELD_SAID if k in result]
-    if held and result.get("outcome") != "findings" and json.loads(text).get("outcome") == FAILED:
+    verify = "fixed" in result  # a verify report: sent whole, or not at all (R9)
+    if (verify and _size(result) > RESULT_BUDGET) or (
+        held and result.get("outcome") != "findings" and json.loads(text).get("outcome") == FAILED
+    ):
         # An approval whose answers do not fit is never an ordinary failure: its whole result
         # goes to the kept log by its digest, whole (what it checked included), and the lane
-        # reads it back by that digest as the approval it is (R9).
+        # reads it back by that digest as the approval it is (R9). A verify report that does
+        # not fit whole goes there too, never cut or counted in place of a finding: the lane
+        # puts it to a person, who reads it whole in the log (sy-held-findings-by-id).
         push_side = ("pushed", "branch", "ran", "used", "clipped", "full")
         whole_said: dict[str, Any] = masked({k: v for k, v in result.items() if k not in push_side})
-        named = {"sha256": full_digest(whole_said), "findings": 0}
+        found = result.get("new") if verify else None
+        named = {
+            "sha256": full_digest(whole_said),
+            "findings": len(found) if isinstance(found, list) else 0,
+        }
         lost: dict[str, Any] = {
             "outcome": RESULT_UNREADABLE,
             "head": result.get("head"),
-            "reason": "the review's answers to the item's held findings do not fit the "
-            "message; its whole result is in the Job's kept log",
+            "reason": (
+                "the verify round's report does not fit the message whole"
+                if verify
+                else "the review's answers to the item's held findings do not fit the message"
+            )
+            + "; its whole result is in the Job's kept log",
             "log": {"container": "push", "marker": FULL_MARKER.strip()},
             "full": named,
             **{k: result[k] for k in ("pushed", "branch", "ran", "used") if k in result},

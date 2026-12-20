@@ -75,6 +75,7 @@ from sortyard.lane.worker import (
     agent_seconds,
     capacity_back,
     credential_secret,
+    held_digest,
     item_label,
     job_name,
     label_check,
@@ -652,7 +653,10 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
     for bad in ({"fixed": "1", "new": 1}, {"fixed": 1, "new": []}, {"fixed": "2", "new": []}):
         assert outcome_of("reviewing", result("approved", **bad), 0.0, pinned) is None
     assert outcome_of(
-        "reviewing", result("approved", fixed="1", new=[], held_checked=1), 0.0, pinned
+        "reviewing",
+        result("approved", fixed="1", new=[], held_checked=held_digest(["H0.0"])),
+        0.0,
+        pinned,
     )
     with world() as w:
         launcher = w.launcher()
@@ -990,10 +994,13 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
             "fixed": "11",
             "new": [],
             "dropped": None,
-            "noticed_dropped": 0,
-            "held_checked": 2,
+            "noticed_dropped": None,
         }
-        assert reported[3]["detail"] == verified
+        # Bound to the two held IDs by their digest (sy-held-findings-by-id).
+        detail = dict(reported[3]["detail"])
+        checked = detail.pop("held_checked")
+        assert isinstance(checked, str) and len(checked) == 64
+        assert detail == verified
         told = json.loads((tmp_path / "review.json").read_text())["stdin"]
         assert "A verify round of commit" in told
         merging = next(event for event in events if event["state"] == "merging")
@@ -1004,7 +1011,11 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
             "approved_head": head,
             "merge_queue": True,  # sy-merge-queue-v3: the stay of a workflow with the mark
         }
-        assert merging["left_detail"] == {**verified, "noticed": []}  # kept on the review's run
+        assert merging["left_detail"] == {
+            **verified,
+            "held_checked": checked,
+            "noticed": [],
+        }  # kept on the review's run
         # The finding entered fixing as one key, and the fix's brief carried it to the agent.
         fixing = next(event for event in events if event["state"] == "fixing")
         assert fixing["detail"]["finding"] == "missing-fix-txt"
@@ -3474,7 +3485,8 @@ def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record
         )
         w.cluster.finish(job_name(TENANT, "ITEM-2", 6), answers)
         w.cluster.finish(
-            job_name(TENANT, "ITEM-3", 6), result("approved", fixed="1", new=[], held_checked=1)
+            job_name(TENANT, "ITEM-3", 6),
+            result("approved", fixed="1", new=[], held_checked=held_digest(["H0.0"])),
         )
         launcher = w.launcher()  # a new process: nothing carried over but the Jobs
         launcher._refused_head = lambda tenant, item: refused[item]

@@ -229,8 +229,7 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "11",
         "new": [],
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d"
       }
     },
     {
@@ -241,8 +240,7 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "10",
         "new": [],
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d"
       }
     },
     {
@@ -253,8 +251,8 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "10",
         "new": [],
-        "noticed_dropped": 0,
-        "held_checked": 1
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d",
+        "held_unread": 1
       }
     },
     {
@@ -270,8 +268,7 @@
             "text": "README.md:3 says teh"
           }
         ],
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d"
       }
     },
     {
@@ -288,8 +285,7 @@
             "kind": "security"
           }
         ],
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d"
       }
     },
     {
@@ -305,8 +301,7 @@
             "text": "another one at b.py:4"
           }
         ],
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d"
       }
     },
     {
@@ -367,9 +362,8 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "01",
         "new": [],
-        "held_unread": 1,
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d",
+        "held_unread": 1
       },
       "agent_error": "the verify answer's fixed holds something other than true or false"
     },
@@ -386,8 +380,7 @@
             "text": "b.py is slow"
           }
         ],
-        "noticed_dropped": 0,
-        "held_checked": 2
+        "held_checked": "8cc5091a675bffc32ce4d08bd94a547ed09af19dd32148f47fc38d6e28f4313d"
       },
       "agent_error": "a new finding's kind is not security, data-loss or other"
     }

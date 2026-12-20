@@ -3964,7 +3964,8 @@ def test_a_verify_result_without_the_held_id_check_is_a_persons_never_positional
     # The current worker's approval of the same held ID says it checked, and stands.
     answer = {"verdict": "verify", "fixed": {"H3.0": True}, "new": [], "evidence": ["git diff"]}
     result = job._verified(answer, HELD, ["H3.0"])
-    assert result["outcome"] == "approved" and result["held_checked"] == 1, result
+    assert result["outcome"] == "approved", result
+    assert result["held_checked"] == job.held_digest(["H3.0"]), result
     read = outcome_of("reviewing", json.dumps(result), 0.0, _VERIFY_STAY["detail"])
     assert read is not None and verify_bounded(read, _VERIFY_STAY) == read
 
@@ -3992,7 +3993,7 @@ def test_an_unknown_id_in_a_verify_rounds_new_report_answers_nothing_for_a_perso
     # The lane checks the claims itself too: a report naming an unknown ID with no worker count.
     read = {
         "outcome": "findings",
-        "detail": {"head": HELD, "fixed": "1", "held_checked": 1,
+        "detail": {"head": HELD, "fixed": "1", "held_checked": job.held_digest(["H3.0"]),
                    "new": [{"key": "x", "text": "t", "id": "H9.9"}]},
     }  # fmt: skip
     out = verify_bounded(read, _VERIFY_STAY)
@@ -4027,7 +4028,7 @@ def test_an_unreadable_verify_verdict_keeps_its_reports_blocking_re_raises() -> 
     new = {"key": "fresh", "kind": "security", "text": "Another leak.", "file": "src/b.py"}
     read = {
         "outcome": "findings",
-        "detail": {"head": HELD, "fixed": "00", "held_checked": 2, "held_unknown": 1,
+        "detail": {"head": HELD, "fixed": "00", "held_checked": "x", "held_unknown": 1,
                    "held_named": ["H9.9"], "new": [again, new]},
     }  # fmt: skip
     out = verify_bounded(read, stay)
@@ -4130,3 +4131,122 @@ def test_last_findings_reads_a_repeat_finding_as_it_reads_other_outcomes() -> No
         )  # fmt: skip
         found = items.last_findings(WS, "ITEM-1")
         assert found == [{k: v for k, v in new.items() if k != "repeated"}], found
+
+
+# sy-held-findings-by-id, the last directed round (2026-12-20): the reviewer's two reproductions.
+
+
+def test_a_verify_result_not_bound_to_the_pinned_held_ids_goes_to_a_person() -> None:
+    """verify-round-still-answers-by-key: a verify result is accepted only when it answers by
+    the exact held IDs pinned on the stay. The key-based approval fixture of a legacy brief,
+    run through the current worker against a stay pinned to other held IDs, an older worker's
+    count or positional bits, and an answer that leaves a held ID out or names another, each
+    end at a person (result-unreadable, person-only), the held security finding still open:
+    nothing approved, nothing closed."""
+    from sortyard.lane.worker import outcome_of, verify_bounded
+    from sortyard.services import worker as job
+
+    def judged(message: dict[str, Any]) -> dict[str, Any]:
+        read = outcome_of("reviewing", json.dumps(message), 0.0, _VERIFY_STAY["detail"])
+        assert read is not None, message
+        out = verify_bounded(read, _VERIFY_STAY)
+        assert out is not None
+        return dict(out)
+
+    # The legacy brief's keys (`recorded: ["k1"]`), answered by key, through the current worker.
+    legacy = job._verdict(
+        json.dumps({"verdict": "verify", "fixed": {"k1": True}, "new": [], "evidence": ["d"]}),
+        HELD,
+        ["k1"],
+    )
+    assert legacy["outcome"] == "approved", legacy  # the worker alone cannot tell
+    shapes = [
+        legacy,
+        {**legacy, "held_checked": 1},  # a count with no IDs
+        {k: v for k, v in legacy.items() if k != "held_checked"},  # an older image's bits
+        # the current worker, the round's ID left out, or another one named
+        job._verified(
+            {"verdict": "verify", "fixed": {}, "new": [], "evidence": ["d"]}, HELD, ["H3.0"]
+        ),
+        job._verified(
+            {
+                "verdict": "verify",
+                "fixed": {"H3.0": True, "H9.9": True},
+                "new": [],
+                "evidence": ["d"],
+            },
+            HELD,
+            ["H3.0"],
+        ),
+        # the right IDs' digest, but not one bit per held ID
+        {**legacy, "fixed": "11", "held_checked": job.held_digest(["H3.0"])},
+    ]
+    for shape in shapes:
+        out = judged(shape)
+        assert out["outcome"] == "result-unreadable", (shape, out)
+        assert out["detail"]["person_only"] is True
+        assert [f["id"] for f in out["detail"]["held_open"]] == ["H3.0"]
+        assert out["detail"]["findings"][0]["kind"] == "security"
+    # Bound to the pinned ID, the same approval stands.
+    bound = job._verified(
+        {"verdict": "verify", "fixed": {"H3.0": True}, "new": [], "evidence": ["d"]}, HELD, ["H3.0"]
+    )
+    out = judged(bound)
+    assert out["outcome"] == "approved", out
+
+
+def test_an_overflowing_verify_report_with_a_data_loss_re_raise_goes_to_a_person_whole() -> None:
+    """blocking-reraise-loses-its-report: a verify report that does not fit the termination
+    message whole is never cut or counted: the worker sends result-unreadable naming the whole
+    report's digest, kept in the log with the data-loss re-raise, its kind and its file; the
+    lane puts it to a person and never reads it back or rebuilds held_open from part of it. A
+    partial report from any worker is a person's too, and rebuilds nothing."""
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from sortyard.lane.worker import Launcher, verify_bounded
+    from sortyard.services import worker as job
+
+    stay = {
+        **_VERIFY_STAY,
+        "detail": {
+            **_VERIFY_STAY["detail"],
+            "recorded": [
+                {"id": "H3.0", "key": "leak", "kind": "security", "text": "A token."},
+                {"id": "H3.1", "key": "name", "kind": "other", "text": "A name."},
+            ],
+        },
+    }
+    again = {"id": "H3.1", "key": "name", "kind": "data-loss", "text": "Rows lost.",
+             "file": "src/a.py", "repository": "o/r"}  # fmt: skip
+    noise = [{"key": f"n{n}", "kind": "other", "text": "x" * 400} for n in range(40)]
+    answer = {"verdict": "verify", "fixed": {"H3.0": True, "H3.1": False},
+              "new": [*noise, again], "evidence": ["d"]}  # fmt: skip
+    result = job._verdict(json.dumps(answer), HELD, ["H3.0", "H3.1"])
+    final, text = job._packed(result)
+    sent = json.loads(text)
+    assert sent["outcome"] == "result-unreadable", sent
+    assert isinstance(final, job.Whole)
+    kept = [f for f in final.whole["new"] if f.get("id") == "H3.1"]
+    assert kept == [{"key": "name", "text": "Rows lost.", "kind": "data-loss",
+                     "repository": "o/r", "file": "src/a.py", "id": "H3.1"}]  # fmt: skip
+    assert len(final.whole["new"]) == 41 and final.whole["fixed"] == "10"
+    # The lane: a person's, even with the whole report readable in the log by its digest.
+    from sortyard.lane.worker import unreadable_result
+
+    stop = unreadable_result("reviewing", text, stay, "job")
+    assert stop is not None and stop["outcome"] == "result-unreadable"
+    log = [(RESULT_CONTAINER, job.FULL_MARKER + job.full_line(final.whole))]
+    got = Launcher._whole(_KeptLog(log), stay, "job", text, stop)  # type: ignore[arg-type]
+    assert got["outcome"] == "result-unreadable" and got["detail"]["person_only"] is True, got
+    assert "approved" not in json.dumps(got["detail"])
+    # A partial report (an older worker's overflow count) rebuilds no held_open from its part.
+    partial = {
+        "outcome": "findings",
+        "detail": {"head": HELD, "fixed": "10", "held_checked": job.held_digest(["H3.0", "H3.1"]),
+                   "dropped": 1, "new": [{"key": "more-blocking-findings", "kind": "security",
+                                          "text": "1 more security findings did not fit"}]},
+    }  # fmt: skip
+    out = verify_bounded(partial, stay)
+    assert out is not None and out["outcome"] == "result-unreadable", out
+    assert out["detail"]["person_only"] is True and out["detail"]["fix_diff"]["partial"] is True
+    assert [f.get("id") for f in out["detail"]["held_open"]] == ["H3.0", "H3.1"]
+    assert out["detail"]["held_open"][1]["kind"] == "other"  # the held record, not a guess
