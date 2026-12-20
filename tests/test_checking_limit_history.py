@@ -410,3 +410,72 @@ def test_a_run_in_progress_at_the_start_window_waits_for_the_limit_from_history(
         (1, LIMIT_STATUS),
         (1, LIMIT_STATUS),
     ]
+
+
+# --- the running ceiling from history (sy-hung-ci-caught-in-an-hour) -------------------------
+
+
+def ceilings(table: states.StateTable) -> dict[str, timedelta | None]:
+    return {name: table.states[name].running for name in CI_STATES}
+
+
+SIXTY_FOUR, THIRTY = timedelta(minutes=64), timedelta(minutes=30)
+
+
+def test_the_running_ceiling_is_twice_the_longest_run_between_30m_and_3h() -> None:
+    assert ceilings(states.with_history_limit(SHIPPED, 32 * 60)) == dict.fromkeys(
+        CI_STATES, SIXTY_FOUR
+    )
+    assert ceilings(states.with_history_limit(SHIPPED, None)) == dict.fromkeys(CI_STATES, CEILING)
+    assert ceilings(states.with_history_limit(SHIPPED, 90)) == dict.fromkeys(CI_STATES, THIRTY)
+    assert ceilings(states.with_history_limit(SHIPPED, 5 * 3600)) == dict.fromkeys(
+        CI_STATES, CEILING
+    )
+    # A quick check changes no limit, but the ceiling still comes down to 30m.
+    quick = states.with_history_limit(SHIPPED, 90)
+    assert limits(quick) == dict.fromkeys(CI_STATES, TEN)
+    again = states.from_record(states.to_record(states.with_history_limit(SHIPPED, 32 * 60)))
+    assert ceilings(again) == dict.fromkeys(CI_STATES, SIXTY_FOUR)
+
+
+@requires_postgres
+def test_an_item_admitted_with_runs_of_24_to_32_minutes_gets_a_64m_ceiling(
+    api: Api, starts: FakeStarts
+) -> None:
+    admit_ok(api, "ITEM-0")
+    assert ceilings(starts.tables["ITEM-0"]) == dict.fromkeys(CI_STATES, CEILING)  # no history
+    items = Items(lambda: psycopg.connect(api.conninfo, autocommit=True))
+    for run_id, minutes in enumerate((24, 27, 32, 29), start=1):
+        items.record_durations(REPO, "main", "h1", [took(minutes * 60, run_id=run_id)])
+    admit_ok(api, "ITEM-1")
+    table = starts.tables["ITEM-1"]
+    assert ceilings(table) == dict.fromkeys(CI_STATES, SIXTY_FOUR)
+    assert limits(table) == dict.fromkeys(CI_STATES, timedelta(minutes=48))
+    # A lane's check-limit is unchanged by this: its table keeps the 3h ceiling.
+    admit_ok(api, "ITEM-2", lane=SLOW_LANE.name)
+    assert ceilings(starts.tables["ITEM-2"]) == dict.fromkeys(CI_STATES, CEILING)
+
+
+def test_a_run_still_in_progress_at_the_64m_ceiling_gets_the_default() -> None:
+    table = states.with_history_limit(SHIPPED, 32 * 60)  # limit 48m, ceiling 64m
+    fakes = Fakes(script={"checking": [SILENT, *[RUN] * 40]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes, table) as k:
+            identifier = await k.start(table=table)
+            await k.idle_in(identifier, "checking")
+            for _ in range(8):  # 80 minutes, ten at a time
+                await k.clock.advance(TEN)
+                await asyncio.sleep(0.05)
+            await until(
+                lambda: asyncio.sleep(0, [e for e in fakes.events if e["cause"] == "limit"]),
+                bool,
+                "the default at the 64m ceiling",
+            )
+            return [e for e in fakes.events if e["cause"] == "limit"]
+
+    passed = asyncio.run(scenario())
+    assert passed[0]["from_state"] == "checking" and passed[0]["action"] == "rerun-checks"
+    asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
+    # The dispatch, the probe at the 10m start window, at 48m, then the ceiling: not 3h of looks.
+    assert len(asked) <= 5

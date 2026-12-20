@@ -123,6 +123,12 @@ CANCELLED = "cancelled"
 RERUNS = "reruns"
 RERUNS_PER_HEAD = 2
 RERUN_ASKED = "cancelled: re-run requested"
+# A cancelled run that GitHub ended because its job reached its `timeout-minutes`
+# (sy-hung-ci-caught-in-an-hour): GitHub reports it `cancelled`, but it is the change's run
+# that did not finish in time, so it is red, never re-run. The detail key names each such check
+# with what proves it; a job that sets no `timeout-minutes` has GitHub's default, 360 minutes.
+TIMED_OUT = "timed_out"
+DEFAULT_JOB_MINUTES = 360
 # What a re-run asks of a token, and GitHub's answers that refuse it (never retried).
 RERUN_WRITES: Mapping[str, str] = {"actions": "write"}
 RERUN_REFUSED = frozenset({403, 404, 422})
@@ -1183,6 +1189,46 @@ def _job_candidate(key: object, job: Mapping[str, Any], name: str) -> bool | Non
     return name == base
 
 
+def timed_out(attempt: Attempt, head: str, run: Check) -> tuple[bool, str]:
+    """Whether GitHub's evidence proves the cancelled check `run` on `head` was ended at its
+    job's `timeout-minutes` (sy-hung-ci-caught-in-an-hour), and what says so or why not: the
+    attempt is the run's job, completed and cancelled, on `head`; exactly one job of its
+    workflow file is certainly the one GitHub reported (`_job_candidate`); that job's
+    `timeout-minutes` is a number (none set: GitHub's default, `DEFAULT_JOB_MINUTES`); and the
+    run lasted at least that long. Anything else is not proven: the run is cancelled as before."""
+    if attempt.job != run.id or attempt.name != run.name:
+        return False, "the job GitHub gave is not the check's"
+    if attempt.status != "completed" or attempt.conclusion != CANCELLED:
+        return False, "the job is not a completed cancelled attempt"
+    if attempt.head != head:
+        return False, "the attempt did not run on the pull request's head"
+    document = attempt.workflow
+    jobs = document.get("jobs") if isinstance(document, Mapping) else None
+    if not isinstance(jobs, Mapping):
+        return False, f"{attempt.path} does not parse as a workflow"
+    found: list[Mapping[str, Any]] = []
+    for key, each in jobs.items():
+        if not isinstance(each, Mapping):
+            return False, f"job {key} in {attempt.path} is not a mapping"
+        candidate = _job_candidate(key, each, run.name)
+        if candidate is None:
+            return False, f"job {key} in {attempt.path} may be the job GitHub named {run.name}"
+        if candidate:
+            found.append(each)
+    if len(found) != 1:
+        return False, f"{attempt.path} does not have one job named {run.name}"
+    minutes = found[0].get("timeout-minutes", DEFAULT_JOB_MINUTES)
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0:
+        return False, f"{run.name}'s timeout-minutes in {attempt.path} is not a number"
+    took = run.seconds
+    if took is None or took < minutes * 60:
+        return False, f"{run.name} was cancelled before its {minutes:g}-minute timeout"
+    return True, (
+        f"{run.name} ran {took / 60:.0f} minutes and GitHub ended it at its job's "
+        f"timeout-minutes ({minutes:g}) in {attempt.path}"
+    )
+
+
 def hiccup(attempt: Attempt, head: str, name: str, job: int) -> tuple[bool, str]:
     """Whether GitHub's evidence proves a failed check run (`name`, job `job`, on the pull
     request's `head`) failed only at GitHub infrastructure steps, and what says so or why not
@@ -1596,6 +1642,13 @@ class CiAdapter(_Adapter):
             )
             return Observation("red", {**seen, "finding": CONFLICTED + pull.head, "reason": why})
         if state == CANCELLED:
+            timed = self._timed_out(call, target, pull, [ran[n] for n in names if n in ran])
+            if timed:
+                # GitHub ended the run at its job's timeout-minutes: the change's run did not
+                # finish in time, so it is red on those checks, not a cancel to re-run.
+                state, names = "red", sorted(timed)
+                seen = {**seen, TIMED_OUT: timed}
+        if state == CANCELLED:
             # Not a result of the change: never red, so no fix is sent on it.
             return self._rerun(call, stay, target, pull, [ran[n] for n in names], seen, named)
         if state == "red":
@@ -1731,6 +1784,31 @@ class CiAdapter(_Adapter):
             BASE_LOG: logged(said),  # under `output`: withheld by every release
             "reason": why,
         }
+
+    def _timed_out(
+        self, call: Payload, target: Target, pull: Pull, runs: list[Check]
+    ) -> dict[str, str]:
+        """Of `runs` (the head's cancelled checks), those GitHub ended at their job's
+        `timeout-minutes`, by check with what proves it (`timed_out`). The port's optional
+        `attempt` reads the job and its workflow file; a run whose evidence cannot be read, or
+        does not prove it, is not named (it is cancelled, re-run as before)."""
+        read = getattr(self._port, "attempt", None)
+        if read is None:
+            return {}
+        proven: dict[str, str] = {}
+        for run in runs:
+            if not run.id or not run.cancelled:
+                continue
+            try:
+                attempt = read(target.repository, int(run.id), call)
+            except (GitHubError, ValueError, TypeError, KeyError, OSError):
+                continue
+            if not isinstance(attempt, Attempt):
+                continue
+            ok, why = timed_out(attempt, pull.head, run)
+            if ok:
+                proven[run.name] = why
+        return proven
 
     def _hiccups(
         self, call: Payload, target: Target, pull: Pull, runs: list[Check]

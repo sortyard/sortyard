@@ -1078,6 +1078,10 @@ def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTabl
 #: The margin a checking limit from history gives the longest recent run, and what it is
 #: rounded up to (sy-checking-limit-from-history).
 HISTORY_MARGIN, HISTORY_STEP = 1.5, 60
+#: The running ceiling from history (sy-hung-ci-caught-in-an-hour): twice the longest recent
+#: run, rounded up to a whole minute, no shorter than `RUNNING_FLOOR` and no longer than the
+#: table's own ceiling (the 3h maximum), so a hung run is not waited on for 3h.
+RUNNING_MARGIN, RUNNING_FLOOR = 2.0, timedelta(minutes=30)
 
 
 def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
@@ -1085,25 +1089,33 @@ def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
     checking-after-fix in the shipped table) worked out from `longest`, the seconds the
     repository's longest recent check run took: that with `HISTORY_MARGIN`, rounded up to a
     whole minute, no shorter than the state's own limit (the floor) and no longer than its
-    ceiling. The table itself with no history, and a state without the key is unchanged (a
+    ceiling. Its `running` ceiling is worked out too: `longest` with `RUNNING_MARGIN`, rounded
+    up to a whole minute, between `RUNNING_FLOOR` (and the limit) and the table's own ceiling.
+    The table itself with no history, and a state without the key is unchanged (a
     table adopted before it keeps its limits). A lane's check-limit is applied instead of this
     (`with_checking_limit`), never on top."""
     if longest is None or longest <= 0:
         return table
     step = HISTORY_STEP
     wanted = timedelta(seconds=-(-int(longest * HISTORY_MARGIN) // step) * step)
+    ceiling = timedelta(seconds=-(-int(longest * RUNNING_MARGIN) // step) * step)
     states = dict(table.states)
     for name, state in table.states.items():
         limit = state.limit
         if state.running is None or limit is None or limit.duration is None:
             continue
         chosen = min(max(wanted, limit.duration), state.running)
-        if chosen == limit.duration:
+        running = min(max(ceiling, RUNNING_FLOOR, chosen), state.running)
+        if chosen == limit.duration and running == state.running:
             continue
-        text = f"{int(chosen.total_seconds())}s"
-        longer = replace(limit, text=text, duration=chosen)
-        # The table's own limit stays the start window: a head no run started for is probed then.
-        states[name] = replace(state, limit=longer, start=limit.duration)
+        changed = replace(state, running=running)
+        if chosen != limit.duration:
+            text = f"{int(chosen.total_seconds())}s"
+            longer = replace(limit, text=text, duration=chosen)
+            # The table's own limit stays the start window: a head no run started for is probed
+            # then.
+            changed = replace(changed, limit=longer, start=limit.duration)
+        states[name] = changed
     return replace(table, states=states)
 
 
