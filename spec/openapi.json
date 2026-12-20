@@ -27279,7 +27279,7 @@
           },
           "admittable_reasons": {
             "type": "array",
-            "description": "Why the entry cannot be admitted now: `state` (not open), `parked` (its spec says parked), `runner` (its lane runs no runner matching spec.runner), `blocked_by` (an entry or item it is blocked by has not merged), `refusal` (its last admission was refused and it has not changed since). Absent when it is admittable.",
+            "description": "Why the entry cannot be admitted now: `state` (not open), `parked` (its spec says parked), `runner` (its lane runs no runner matching spec.runner, or the runner is one a person admits, not the feeder), `lane` (no lane named: the feeder feeds by lane), `blocked_by` (an entry or item it is blocked by has not merged; to a project-confined token, one outside its project always reads so, its state not shown), `refusal` (its last admission was refused and it has not changed since). Absent when it is admittable.",
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -27294,6 +27294,7 @@
                     "state",
                     "parked",
                     "runner",
+                    "lane",
                     "blocked_by",
                     "refusal"
                   ]

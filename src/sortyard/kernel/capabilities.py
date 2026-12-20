@@ -107,8 +107,9 @@ _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
 
 #: The runners a spec may name (`sortyard.kernel.admission`: platform, local-agent, ask).
 KNOWN_RUNNERS = ("platform", "local-agent", "ask")
-#: A lane file that names no `runners` takes every known one.
-DEFAULT_RUNNERS = KNOWN_RUNNERS
+#: A lane file that names no `runners` takes these: asks only where the file lists `ask` (and
+#: its feeder entry says `take-asks`, `sortyard.services.feeder.load_fed`).
+DEFAULT_RUNNERS = ("platform", "local-agent")
 
 
 class CapabilityError(ValueError):

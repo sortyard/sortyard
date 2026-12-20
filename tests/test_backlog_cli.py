@@ -266,7 +266,7 @@ def test_missing_settings_are_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @requires_postgres
-def test_unpickable_lists_the_open_entries_with_no_runner_and_changes_nothing(
+def test_unpickable_lists_every_entry_with_no_runner_and_changes_nothing(
     cli: Any, api: Api
 ) -> None:
     """sy-backlog-refuses-unpickable: entries written before the backlog refused them are
@@ -277,6 +277,9 @@ def test_unpickable_lists_the_open_entries_with_no_runner_and_changes_nothing(
         ("cli-up-runner", SPEC, "open"),
         ("cli-up-parked", {**bare, "parked": True}, "open"),
         ("cli-up-dropped", bare, "dropped"),
+        ("cli-up-blank", {**bare, "parked": "  "}, "open"),
+        ("cli-up-held", {**bare, "held": "for a person"}, "open"),
+        ("cli-up-blank-runner", {**bare, "runner": " "}, "open"),
     ]
     with api.db() as conn:
         for n, (eid, spec, state) in enumerate(rows):
@@ -296,7 +299,17 @@ def test_unpickable_lists_the_open_entries_with_no_runner_and_changes_nothing(
             )
     code, out, _ = cli("--json", "unpickable", "--project", "proj-b")
     assert code == 0, out
-    assert [each["id"] for each in json.loads(out)] == ["cli-up-bare"]
+    # Every entry with no runner, whatever its state or parking (the inventory).
+    assert sorted(each["id"] for each in json.loads(out)) == sorted(
+        [
+            "cli-up-bare",
+            "cli-up-parked",
+            "cli-up-dropped",
+            "cli-up-blank",
+            "cli-up-held",
+            "cli-up-blank-runner",
+        ]
+    )
     with api.db() as conn:
         kept = conn.execute(
             "SELECT spec FROM sortyard.backlog_entry WHERE id = 'cli-up-bare'"

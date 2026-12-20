@@ -28,7 +28,7 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
-from sortyard.api import handlers
+from sortyard.api import auth, handlers
 from sortyard.kernel import capabilities
 from sortyard.kernel.ledger import Ledger
 from sortyard.services import feeder
@@ -681,3 +681,108 @@ def test_a_refused_admission_reads_as_not_admittable_until_the_entry_changes(api
     read = api.ws("GET", "/backlog/un-refused", "operator")
     assert read.body["admittable"] is False
     assert [r["reason"] for r in read.body["admittable_reasons"]] == ["refusal"], read.body
+
+
+@requires_postgres
+def test_the_backlog_takes_only_the_runners_the_feeder_takes_on_that_lane(api: Api) -> None:
+    """runner-check-disagrees-with-feeder: an ask on a lane that does not list it, and any entry
+    on a lane with no capability file here, are refused as a missing runner is."""
+    ask = {**SPEC, "runner": "ask"}
+    refused = api.ws("POST", "/backlog", "operator", entry_body("un-ask-default", ask))
+    assert refused.status == 422, refused.body
+    assert refused.body["detail"] == (
+        "spec.runner 'ask' is not run here; this lane runs platform, local-agent"
+    )
+    nowhere = entry_body("un-nowhere", SPEC, lane="no-such-lane")
+    unknown = api.ws("POST", "/backlog", "operator", nowhere)
+    assert unknown.status == 422 and "spec.runner" in unknown.body["detail"], unknown.body
+    assert "no-such-lane" in unknown.body["detail"]
+    made = api.ws("POST", "/backlog", "operator", entry_body("un-moved", SPEC))
+    assert made.status == 201 and made.body["admittable"] is True, made.body
+    moved = api.ws("PATCH", "/backlog/un-moved", "operator", {"lane": "no-such-lane"})
+    assert moved.status == 422, moved.body
+    # A local-agent entry is accepted on a lane that runs it, and reads as one no feeder admits.
+    local = api.ws(
+        "POST", "/backlog", "operator", entry_body("un-local", {**SPEC, "runner": "local-agent"})
+    )
+    assert local.status == 201, local.body
+    assert local.body["admittable"] is False
+    assert [r["reason"] for r in local.body["admittable_reasons"]] == ["runner"]
+    # The feeder takes asks exactly where the lane's file lists them.
+    with pytest.raises(ValueError, match="take-asks"):
+        feeder.load_fed(FILE + "take-asks = true\n", {LANE.name: LANE})
+    asking = capabilities.load('runners = ["platform", "ask"]\n' + capabilities.example_text())
+    with pytest.raises(ValueError, match="take-asks"):
+        feeder.load_fed(FILE, {asking.name: asking})
+    (fed,) = feeder.load_fed(FILE + "take-asks = true\n", {asking.name: asking})
+    assert feeder.fed_runners(fed) == ("platform", "ask")
+
+
+@pytest.fixture
+def asking() -> Iterator[Api]:
+    lane = capabilities.load('runners = ["platform", "ask"]\n' + capabilities.example_text())
+    yield from running_api(kernel=handlers.Kernel({lane.name: lane}, FakeStarts()))
+
+
+@requires_postgres
+def test_an_ask_on_a_lane_that_takes_asks_is_accepted(asking: Api) -> None:
+    ask = {"outcome": "a person wants it", "runner": "ask"}
+    made = asking.ws("POST", "/backlog", "operator", entry_body("un-ask", ask))
+    assert made.status == 201, made.body
+    assert made.body["admittable"] is True, made.body
+
+
+@requires_postgres
+def test_the_feeder_never_admits_a_parked_entry(api: Api) -> None:
+    """feeder-admits-parked-entries: parked as the API parks it (true or a reason)."""
+    entry(api, "un-park-reason", 1.0, {**SPEC, "parked": "waiting for the lead"})
+    entry(api, "un-park-true", 2.0, {**SPEC, "parked": True})
+    entry(api, "un-park-held", 3.0, {**SPEC, "held": True})
+    entry(api, "un-park-blank", 4.0, {**SPEC, "parked": " \t"})  # no reason: not parked
+    entry(api, "un-park-false", 5.0, {**SPEC, "parked": False})
+    for eid in ("un-park-reason", "un-park-true", "un-park-held"):
+        read = api.ws("GET", f"/backlog/{eid}", "operator")
+        assert [r["reason"] for r in read.body["admittable_reasons"]] == ["parked"], read.body
+    for eid in ("un-park-blank", "un-park-false"):
+        assert api.ws("GET", f"/backlog/{eid}", "operator").body["admittable"] is True
+    done = make(api).run_once()
+    assert sorted(a.entry for a in done) == ["un-park-blank", "un-park-false"]
+
+
+@requires_postgres
+def test_a_confined_reader_learns_nothing_of_a_blocker_in_another_project(api: Api) -> None:
+    """cross-project-blocker-status: a token confined to proj-b reads an entry blocked by
+    items of proj-a the same whether they merged or not; a workspace-wide one sees the truth."""
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    for item in ("xp-merged", "xp-open"):
+        ledger.create_item(tenant=WS, item=item, project="proj-a", title=item)
+    merge(api, "xp-merged")
+    entry(api, "un-xp-merged", 1.0, blocked_by=["xp-merged"])
+    entry(api, "un-xp-open", 2.0, blocked_by=["xp-open"])
+    entry(api, "un-xp-missing", 3.0, blocked_by=["xp-missing"])
+    api.insert(
+        "role_binding",
+        {
+            **role_binding("rb-xp", "operator", "op-operator", "operator"),
+            "scope": {"kind": "project", "ref": "proj-b"},
+        },
+    )
+    with api.db() as conn:
+        confined = auth.issue_operator_token(conn, "rb-xp", on_behalf_of="test-operator").token
+
+    def reasons(eid: str, token: str | None = None) -> Any:
+        read = api.call(
+            "GET",
+            f"/v1/workspaces/{WS}/backlog/{eid}",
+            "operator" if token is None else None,
+            token=token,
+        )
+        assert read.status == 200, read.body
+        return read.body.get("admittable_reasons")
+
+    seen = [reasons(eid, confined) for eid in ("un-xp-merged", "un-xp-open", "un-xp-missing")]
+    shapes = [[{**r, "detail": r["detail"].rsplit(":", 1)[0]} for r in each] for each in seen]
+    assert shapes[0] == shapes[1] == shapes[2], seen
+    assert [r["reason"] for r in seen[0]] == ["blocked_by"]
+    assert reasons("un-xp-merged") is None, "a workspace-wide reader sees it merged"
+    assert [r["reason"] for r in reasons("un-xp-open")] == ["blocked_by"]

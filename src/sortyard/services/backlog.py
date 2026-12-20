@@ -19,9 +19,11 @@ masked, an error body that echoes the request's headers included.
 An entry FILE is TOML (`.toml`) or YAML (anything else) with `id`, `project`, `title` and `spec`,
 and optionally `lane`, `repository`, `base`, `risk_tier`, `blocked_by` and `source`.
 
-`unpickable` is the one-time report of sy-backlog-refuses-unpickable: the project's open entries
-whose spec names no runner, which no feeder admits (the backlog refuses new ones). It changes
-nothing: give each a runner (`spec.runner`) or park it (`spec.parked`), or drop it.
+`unpickable` is the one-time report of sy-backlog-refuses-unpickable: the project's entries
+whose spec names no runner, in every state, parked ones included (each line shows its state;
+`--json` its spec), which no feeder admits (the backlog refuses new ones unless parked). It
+changes nothing: give an open one a runner (`spec.runner`) or park it (`spec.parked`), or drop
+it.
 
 Exit codes: 0 ok, 1 when the API refused (or could not be reached), 2 for usage.
 """
@@ -155,8 +157,7 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
         return worst
     if args.command in ("list", "unpickable"):
         entries: list[dict[str, Any]] = []
-        state = "open" if args.command == "unpickable" else args.state
-        query = {"state": state} if state else {}
+        query = {"state": args.state} if args.command == "list" and args.state else {}
         while True:
             path = f"/projects/{quote(args.project)}/backlog?{urllib.parse.urlencode(query)}"
             page = client.call("GET", path)[1]
@@ -165,11 +166,8 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
                 break
             query["cursor"] = page["next_cursor"]
         if args.command == "unpickable":
-            entries = [
-                each
-                for each in entries
-                if not any((each["spec"] or {}).get(key) for key in ("runner", "parked", "held"))
-            ]
+            # Every entry with no runner, whatever its state or parking: the inventory.
+            entries = [each for each in entries if not _has_runner(each["spec"] or {})]
         if asked:
             out.append(json.dumps(entries, indent=2))
         else:
@@ -209,6 +207,11 @@ class _Parser(argparse.ArgumentParser):
         super()._print_message(message.replace(token, "[token]") if token else message, file)
 
 
+def _has_runner(spec: dict[str, Any]) -> bool:
+    runner = spec.get("runner")
+    return isinstance(runner, str) and bool(runner.strip())
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="sortyard-backlog", description=__doc__.split("\n")[0])
     parser.add_argument("--json", action="store_true", help="print the API's answers as JSON")
@@ -220,7 +223,7 @@ def _parser() -> argparse.ArgumentParser:
     listing.add_argument("--state", choices=("open", "admitted", "dropped"))
     unpickable = commands.add_parser(
         "unpickable",
-        help="a project's open entries with no spec.runner (a report; changes nothing)",
+        help="a project's entries with no spec.runner, any state (a report; changes nothing)",
     )
     unpickable.add_argument("--project", required=True)
     commands.add_parser("show", help="one entry as YAML").add_argument("id")

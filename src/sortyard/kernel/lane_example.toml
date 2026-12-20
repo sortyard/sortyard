@@ -21,8 +21,9 @@ lane = "example"
 
 # Optional: the runners whose backlog entries the lane takes (platform, local-agent, ask). The
 # backlog refuses an entry naming this lane whose spec.runner is not one of them, none included,
-# unless its spec says `parked` (sy-backlog-refuses-unpickable). Left out, every runner.
-# runners = ["platform", "local-agent"]
+# unless its spec says `parked` (sy-backlog-refuses-unpickable). Left out, platform and
+# local-agent: a lane takes asks only when it lists "ask" (and its feeder entry says take-asks).
+# runners = ["platform", "local-agent", "ask"]
 
 # Who resolves a failed need: the capability-gap item is opened for this resolver.
 resolver = "platform"

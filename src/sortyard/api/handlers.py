@@ -4709,23 +4709,29 @@ REFUSAL_STANDS = timedelta(hours=6)
 
 
 def lane_runners(req: Request, lane: str | None) -> tuple[str, ...]:
-    """The runners whose entries `lane` takes: its capability file's `runners`, else every
-    known runner (a lane this deployment has no file for, or no lane named)."""
-    lanes = req.kernel.lanes if req.kernel is not None else {}
-    found_lane = lanes.get(lane) if lane is not None else None
-    return found_lane.runners if found_lane is not None else capabilities.KNOWN_RUNNERS
+    """The runners whose entries `lane` takes: its capability file's `runners` (the feeder takes
+    no other: `sortyard.services.feeder.fed_runners`); none for a lane this deployment has no
+    file for; for no lane named, those some lane here runs."""
+    lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
+    if lane is not None:
+        found_lane = lanes.get(lane)
+        return found_lane.runners if found_lane is not None else ()
+    run = {runner for each in lanes.values() for runner in each.runners}
+    return tuple(runner for runner in capabilities.KNOWN_RUNNERS if runner in run)
 
 
 #: The spec fields that park an entry: `parked` (a person's), `held` (the findings filer's: an
-#: entry a person takes, filed with no runner: `sortyard.services.findings_filed`).
+#: entry a person takes, filed with no runner: `sortyard.services.findings_filed`). Either
+#: parks it when it is true or a reason with something other than white space in it.
 PARKING = ("parked", "held")
+_REASON = re.compile(r"\S")
 
 
 def parked_by(spec: Mapping[str, Any]) -> str | None:
     """The field that parks the entry (true or a reason), or None."""
     for key in PARKING:
         value = spec.get(key)
-        if value is True or (isinstance(value, str) and value.strip()):
+        if value is True or (isinstance(value, str) and _REASON.search(value)):
             return key
     return None
 
@@ -4734,12 +4740,27 @@ def parked(spec: Mapping[str, Any]) -> bool:
     return parked_by(spec) is not None
 
 
+def parked_sql(spec: str) -> str:
+    """`parked` as SQL over the jsonb column `spec` (the feeder's candidates)."""
+    each = (
+        f"(({spec} -> '{key}') = 'true'::jsonb OR (jsonb_typeof({spec} -> '{key}') = 'string'"
+        f" AND ({spec} ->> '{key}') ~ '[^[:space:]]'))"
+        for key in PARKING
+    )
+    return "COALESCE(" + " OR ".join(each) + ", false)"  # a key not there: NULL, not parked
+
+
 def runner_problem(req: Request, entry: Mapping[str, Any]) -> str | None:
     """Why no lane takes the entry's runner (the field named first), or None."""
     spec = entry.get("spec") or {}
     runner = spec.get("runner")
-    runners = lane_runners(req, entry.get("lane"))
-    where = "this lane runs" if entry.get("lane") is not None else "a lane runs one of"
+    lane = entry.get("lane")
+    runners = lane_runners(req, lane)
+    if lane is not None and not runners:
+        return f"spec.runner cannot be taken: lane {lane!r} has no capability file here"
+    if lane is None and not runners:
+        return "spec.runner cannot be taken: no lane runs here"
+    where = "this lane runs" if lane is not None else "a lane runs one of"
     if runner is None or runner == "":
         return f"spec.runner missing; {where} {', '.join(runners)}"
     if runner not in runners:
@@ -4758,7 +4779,10 @@ def refuse_unpickable(req: Request, entry: Mapping[str, Any]) -> None:
 
 def admittability(req: Request, entry: Doc) -> Doc:
     """`entry` with `admittable` and, when false, `admittable_reasons` ({reason, detail}
-    each): its state, parked, its runner, its unmerged blockers, a standing refusal."""
+    each): its state, parked, its runner (or its lane), its unmerged blockers, a standing
+    refusal. Whether the feeder admits it: the feeder's own conditions
+    (`sortyard.services.feeder._ready`). A blocker outside a project-confined caller's project
+    is never looked at: its state is not the caller's to read (as an item read is not)."""
     reasons: list[Doc] = []
     if entry["state"] != "open":
         reasons.append({"reason": "state", "detail": f"the entry is {entry['state']}"})
@@ -4766,8 +4790,18 @@ def admittability(req: Request, entry: Doc) -> Doc:
     if parking is not None:
         reasons.append({"reason": "parked", "detail": f"{parking}: {entry['spec'][parking]}"})
     problem = runner_problem(req, entry)
+    runner = entry["spec"].get("runner")
     if problem is not None:
         reasons.append({"reason": "runner", "detail": problem})
+    elif runner not in admission.FED_RUNNERS:
+        reasons.append(
+            {
+                "reason": "runner",
+                "detail": f"spec.runner {runner!r} is admitted by a person, never by the feeder",
+            }
+        )
+    if entry["lane"] is None:
+        reasons.append({"reason": "lane", "detail": "no lane named: the feeder feeds by lane"})
     if entry["state"] == "open" and entry["blocked_by"]:
         pinned = pins_ready(req.conn)
         merged = "COALESCE(bs.merged_states, %s)" if pinned else "%s"
@@ -4777,17 +4811,31 @@ def admittability(req: Request, entry: Doc) -> Doc:
             if pinned
             else ""
         )
+        confined = req.principal.project_id
+        # For a confined caller, a blocker is merged only by an item in its own project: one
+        # elsewhere reads the same whether it merged, did not, or is not there at all.
         rows = req.conn.execute(
             "SELECT blocker.id FROM unnest(%s::text[]) AS blocker(id)"
             " WHERE NOT EXISTS (SELECT 1 FROM sortyard.item AS i" + spec_join + ""
             " WHERE i.workspace_id = %s"
             f" AND i.id = {admission.entry_item('%s', 'blocker.id')}"
+            " AND (%s::text IS NULL OR i.project_id = %s::text)"
             f" AND i.state = ANY({merged})) ORDER BY blocker.id",
-            (entry["blocked_by"], req.workspace_id, req.workspace_id, merged_states()),
+            (
+                entry["blocked_by"],
+                req.workspace_id,
+                req.workspace_id,
+                confined,
+                confined,
+                merged_states(),
+            ),
         ).fetchall()
         if rows:
             waiting = ", ".join(row[0] for row in rows)
-            reasons.append({"reason": "blocked_by", "detail": f"not merged yet: {waiting}"})
+            where = (
+                f" (or outside project {confined!r}, not shown to this token)" if confined else ""
+            )
+            reasons.append({"reason": "blocked_by", "detail": f"not merged yet{where}: {waiting}"})
     if entry["state"] == "open":
         row = req.conn.execute(
             "SELECT status, reason FROM sortyard.backlog_admit_refusal"
