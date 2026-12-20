@@ -4,6 +4,10 @@ when what changed cannot be traced to tests.
 
     python3 select_tests.py BASE [HEAD] [--shard K/N | --summary]
 
+Run from the repository's root (the checkout of HEAD). CI runs the base commit's copy of this
+file, as it does the I123 guard, so a pull request cannot change the rule it is judged by; only
+a base from before the selector existed takes the change's copy.
+
 The pull request's CI runs lint, typecheck and the console checks whole, and the pytest files
 this selects. The full suite runs off the pull request's path: on every push to main and nightly
 (`ci.yml` job `full-suite`), and a red run there goes to the red-main service.
@@ -15,7 +19,8 @@ The rule, on the files `git diff --no-renames BASE...HEAD` names (added, changed
    (`pyproject.toml`, `MANIFEST.in`), any `conftest.py`, test data under `tests/` that is not a
    Python file (contracts, fixtures, state tables), the kernel (`src/sortyard/kernel/`), the
    migrations (`charts/sortyard/migrations/`), the spec's schemas and OpenAPI (`spec/`, not its
-   tests), or a changed Python file under `src/` or `tests/` that does not parse.
+   tests), a Python file under `src/` or `tests/` that was deleted (what imported it is no
+   longer in the head's imports) or that does not parse.
 2. Otherwise each changed file names modules or paths:
    - a Python file under `src/` or `tests/` is its module (`sortyard.lane.github`,
      `tests.fake_github`); any other file under `src/sortyard/` stands for every module of its
@@ -35,13 +40,14 @@ The rule, on the files `git diff --no-renames BASE...HEAD` names (added, changed
    the agent worker's tests (`worker/tests`) are not selected here: CI runs them whole on every
    pull request.
 
-The selection is cut into at most `MAX_SHARDS` shards of about `PER_SHARD` files each, run as
-parallel jobs: files are dealt largest first (by size in bytes, then path) to the shard with the
-fewest bytes so far, so every job of one run computes the same shards.
+The selection runs in one parallel job per `PER_SHARD` files, at most `MAX_SHARDS`. Each job
+collects every selected file and runs the tests whose pytest node id hashes to it (this file
+loaded as a pytest plugin, `-p select_tests`, with SORTYARD_TEST_SHARD=K/N): every job deals the
+same, and one file's slow tests are spread over the jobs.
 
 Output: with `--summary`, one JSON object `{"mode", "reason", "count", "shards", "tests"}`;
-with `--shard K/N`, the test files of shard K of N, one per line (N must be the count the summary
-gave). Exit status 2 on a usage error.
+with `--shard K/N`, the selected test files, one per line, once N is checked against the count
+the summary gave. Exit status 2 on a usage error.
 """
 
 from __future__ import annotations
@@ -49,16 +55,19 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import hashlib
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
 import sys
 import tomllib
 from collections.abc import Iterable, Mapping
+from typing import Any
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+ROOT = pathlib.Path.cwd()
 
 # Changed files no import or path traces to tests: any one runs the whole suite.
 FULL_SUITE = (
@@ -76,6 +85,7 @@ FULL_SUITE = (
 SPEC_TESTS = ("spec/test_*.py",)
 TEST_FILES = ("tests/test_*.py", "tests/*/test_*.py")
 PER_SHARD, MAX_SHARDS = 40, 4
+SHARD_ENV = "SORTYARD_TEST_SHARD"
 DOTTED = re.compile(r"\bsortyard(?:\.[A-Za-z_]\w*)+")
 
 
@@ -85,9 +95,17 @@ def git(*args: str, cwd: pathlib.Path = ROOT) -> str:
     ).stdout
 
 
+def paths(out: str) -> list[str]:
+    """Paths git listed with -z: NUL-separated and never quoted."""
+    return sorted({path for path in out.split("\0") if path})
+
+
 def changed_files(base: str, head: str, cwd: pathlib.Path = ROOT) -> list[str]:
-    out = git("diff", "--name-only", "--no-renames", f"{base}...{head}", cwd=cwd)
-    return sorted({line for line in out.splitlines() if line})
+    return paths(git("diff", "-z", "--name-only", "--no-renames", f"{base}...{head}", cwd=cwd))
+
+
+def tracked_files(cwd: pathlib.Path = ROOT) -> list[str]:
+    return paths(git("ls-files", "-z", cwd=cwd))
 
 
 def matches(path: str, patterns: Iterable[str]) -> bool:
@@ -115,6 +133,8 @@ def module_of(path: str) -> str | None:
 
 def needs_full_suite(path: str, root: pathlib.Path) -> str | None:
     """Why this changed file runs the whole suite, or None."""
+    if module_of(path) is not None and not (root / path).exists():
+        return f"{path} was deleted"
     if matches(path, FULL_SUITE) and not matches(path, SPEC_TESTS):
         return f"{path} cannot be traced to tests"
     if path.startswith("tests/") and not path.endswith(".py"):
@@ -260,25 +280,34 @@ def select(changed: list[str], root: pathlib.Path, files: list[str]) -> dict[str
     return {"mode": "some", "reason": why, "tests": tests}
 
 
-def shards(tests: list[str], root: pathlib.Path) -> list[list[str]]:
-    """The tests dealt into shards: largest first to the lightest shard (ties by path)."""
-    if not tests:
-        return []
-    count = min(MAX_SHARDS, max(1, math.ceil(len(tests) / PER_SHARD)))
-    size = {path: (root / path).stat().st_size for path in tests}
-    dealt: list[list[str]] = [[] for _ in range(count)]
-    load = [0] * count
-    for path in sorted(tests, key=lambda p: (-size[p], p)):
-        lightest = min(range(count), key=lambda i: (load[i], i))
-        dealt[lightest].append(path)
-        load[lightest] += size[path]
-    return [sorted(shard) for shard in dealt]
+def shard_count(tests: list[str]) -> int:
+    """How many parallel jobs run these test files: one per `PER_SHARD` files, at most
+    `MAX_SHARDS` (none for none)."""
+    return min(MAX_SHARDS, math.ceil(len(tests) / PER_SHARD))
 
 
-def summary(selection: Mapping[str, object], root: pathlib.Path) -> dict[str, object]:
-    tests = list(selection["tests"])  # type: ignore[call-overload]
-    dealt = shards(tests, root)
-    return {**selection, "count": len(dealt), "shards": list(range(1, len(dealt) + 1))}
+def in_shard(nodeid: str, k: int, n: int) -> bool:
+    """Whether the test with this pytest node id runs in shard k of n: by a hash of the id, so
+    every job deals the same, and a file's slow tests are spread over the jobs."""
+    return int(hashlib.sha256(nodeid.encode()).hexdigest(), 16) % n == k - 1
+
+
+def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
+    """Loaded as a pytest plugin (`-p select_tests`) with SHARD_ENV set to K/N: keeps the
+    collected tests of shard K of N and reports the others deselected."""
+    k, _, n = os.environ.get(SHARD_ENV, "").partition("/")
+    if not (k.isdigit() and n.isdigit() and 1 <= int(k) <= int(n)):
+        raise ValueError(f"{SHARD_ENV} must be K/N, not {os.environ.get(SHARD_ENV)!r}")
+    kept = [item for item in items if in_shard(item.nodeid, int(k), int(n))]
+    dropped = [item for item in items if not in_shard(item.nodeid, int(k), int(n))]
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
+
+
+def summary(selection: Mapping[str, object]) -> dict[str, object]:
+    count = shard_count(list(selection["tests"]))  # type: ignore[call-overload]
+    return {**selection, "count": count, "shards": list(range(1, count + 1))}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -289,17 +318,17 @@ def main(argv: list[str] | None = None) -> int:
     what.add_argument("--summary", action="store_true")
     what.add_argument("--shard", metavar="K/N")
     args = parser.parse_args(argv)
-    files = git("ls-files").splitlines()
-    selection = select(changed_files(args.base, args.head), ROOT, files)
+    selection = select(changed_files(args.base, args.head), ROOT, tracked_files())
     if args.summary:
-        print(json.dumps(summary(selection, ROOT)))
+        print(json.dumps(summary(selection)))
         return 0
     k, _, n = str(args.shard).partition("/")
-    dealt = shards(list(selection["tests"]), ROOT)  # type: ignore[call-overload]
-    if not (k.isdigit() and n.isdigit() and int(n) == len(dealt) and 1 <= int(k) <= int(n)):
-        print(f"--shard {args.shard}: the selection has {len(dealt)} shards", file=sys.stderr)
+    tests = list(selection["tests"])  # type: ignore[call-overload]
+    count = shard_count(tests)
+    if not (k.isdigit() and n.isdigit() and int(n) == count and 1 <= int(k) <= int(n)):
+        print(f"--shard {args.shard}: the selection has {count} shards", file=sys.stderr)
         return 2
-    print("\n".join(dealt[int(k) - 1]))
+    print("\n".join(tests))
     return 0
 
 

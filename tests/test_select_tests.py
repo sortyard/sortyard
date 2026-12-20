@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
+import re
 import subprocess
 import sys
 from types import ModuleType
@@ -158,13 +160,25 @@ def test_a_changed_test_file_selects_itself(repo: pathlib.Path) -> None:
     assert selected(selection) == ["tests/test_plain.py"]
 
 
-def test_a_new_test_file_selects_itself_and_a_deleted_one_selects_nothing(
-    repo: pathlib.Path,
-) -> None:
-    selection = change(
-        repo, {"tests/test_new.py": "def test_z() -> None: ...\n", "tests/test_plain.py": None}
-    )
+def test_a_new_test_file_selects_itself(repo: pathlib.Path) -> None:
+    selection = change(repo, {"tests/test_new.py": "def test_z() -> None: ...\n"})
     assert selected(selection) == ["tests/test_new.py"]
+
+
+@pytest.mark.parametrize("path", ["src/sortyard/lane/github.py", "tests/fake_github.py"])
+def test_a_deleted_module_runs_the_full_suite(repo: pathlib.Path, path: str) -> None:
+    """The head no longer has the module, so its importers' edges to it are gone with it."""
+    selection = change(repo, {path: None})
+    assert selection["mode"] == "all"
+    assert f"{path} was deleted" == selection["reason"]
+    assert selected(selection) == EVERY_TEST
+
+
+def test_paths_git_would_quote_are_read_as_they_are(repo: pathlib.Path) -> None:
+    """Paths are read NUL-separated (-z): a non-ASCII test data path keeps its tests/ prefix."""
+    selection = change(repo, {"tests/fixtures/caf\u00e9.json": "{}\n"})
+    assert selection["mode"] == "all"
+    assert selection["reason"] == "tests/fixtures/caf\u00e9.json is test data"
 
 
 def test_a_dotted_name_in_the_source_and_a_console_script_count_as_imports(
@@ -239,22 +253,60 @@ def test_a_python_file_that_does_not_parse_runs_the_full_suite(repo: pathlib.Pat
     assert "does not parse" in str(selection["reason"])
 
 
-def test_shards_cover_every_selected_file_once_and_are_the_same_on_every_call(
-    tmp_path: pathlib.Path,
-) -> None:
-    tests = [f"tests/test_{i:03}.py" for i in range(150)]
-    for i, path in enumerate(tests):
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / path).write_text("x" * (i * 37 % 1000 + 1))
-    dealt = selector.shards(tests, tmp_path)
-    assert len(dealt) == selector.MAX_SHARDS
-    assert sorted(path for shard in dealt for path in shard) == tests
-    assert dealt == selector.shards(list(reversed(tests)), tmp_path)
-    loads = [sum((tmp_path / p).stat().st_size for p in shard) for shard in dealt]
-    assert max(loads) - min(loads) <= 1000
-    assert len(selector.shards(tests[:5], tmp_path)) == 1
-    assert len(selector.shards(tests[:41], tmp_path)) == 2
-    assert selector.shards([], tmp_path) == []
+def test_one_job_per_40_files_and_at_most_four() -> None:
+    files = [f"tests/test_{i:03}.py" for i in range(200)]
+    assert selector.shard_count([]) == 0
+    assert selector.shard_count(files[:1]) == 1
+    assert selector.shard_count(files[:40]) == 1
+    assert selector.shard_count(files[:41]) == 2
+    assert selector.shard_count(files) == selector.MAX_SHARDS == 4
+
+
+def test_every_test_runs_in_exactly_one_shard() -> None:
+    ids = [f"tests/test_x.py::test_{i}[{p}]" for i in range(300) for p in ("a", "b")]
+    for n in (1, 2, 3, 4):
+        owners = [[k for k in range(1, n + 1) if selector.in_shard(i, k, n)] for i in ids]
+        assert all(len(owner) == 1 for owner in owners), n
+        sizes = [sum(owner == [k] for owner in owners) for k in range(1, n + 1)]
+        assert min(sizes) > len(ids) / n * 0.8, (n, sizes)
+
+
+SHARDED = """\
+import pytest
+
+
+@pytest.mark.parametrize("i", range(30))
+def test_n(i: int) -> None:
+    print(f"RAN {i}")
+"""
+
+
+def run_shard(tmp: pathlib.Path, shard: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPT.parent), selector.SHARD_ENV: shard}
+    argv = [sys.executable, "-m", "pytest", "-p", "select_tests", "-p", "no:cacheprovider"]
+    return subprocess.run(
+        [*argv, "-q", "-s", "test_sharded.py"],
+        cwd=tmp,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_plugin_runs_each_shards_tests_and_deselects_the_rest(tmp_path: pathlib.Path) -> None:
+    """As each CI job runs it: every selected file, `-p select_tests`, SORTYARD_TEST_SHARD=K/N."""
+    (tmp_path / "test_sharded.py").write_text(SHARDED)
+    ran: list[int] = []
+    for k in (1, 2, 3):
+        done = run_shard(tmp_path, f"{k}/3")
+        assert done.returncode == 0, done.stdout + done.stderr
+        mine = [int(found) for found in re.findall(r"RAN (\d+)", done.stdout)]
+        assert mine and f"{30 - len(mine)} deselected" in done.stdout
+        ran += mine
+    assert sorted(ran) == list(range(30))
+    refused = run_shard(tmp_path, "4/3")
+    assert refused.returncode != 0 and selector.SHARD_ENV in refused.stdout + refused.stderr
 
 
 def run_script(*args: str) -> subprocess.CompletedProcess[str]:

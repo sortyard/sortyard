@@ -2,7 +2,7 @@
 # everything else), split by owner intent I150: a pull request is gated by fast checks and by the
 # tests of what it changed, in under 20 minutes; the full suite runs off its path, on every push
 # to main and nightly, and a red run there is answered by the red-main service (sortyard-red-main
-# reads this workflow's push, schedule and workflow_dispatch runs on main).
+# reads this workflow's push and schedule runs on main).
 #
 # On a pull request and a merge group:
 #   checks     lint, typecheck, generated models, console, spec, chart, the agent worker's tests
@@ -12,8 +12,7 @@
 #              at most four shards;
 #   pytest     one job per shard, in parallel;
 #   base       the I123 guard (pull requests only), in parallel with the rest.
-# On a push to main, nightly and by hand (any branch): checks, and `full-suite`, the whole
-# pytest suite in one job.
+# On a push to main and nightly: checks, and `full-suite`, the whole pytest suite in one job.
 #
 # `test` is the one required status check on main (branch protection; the CI adapter reads the
 # required checks from it): it passes only when every job of the run that must run passed. A job
@@ -33,16 +32,19 @@ on:
   # A merge queue's group runs the same required job, so a queue on main can merge (sy-merge-queue-v3).
   merge_group:
     types: [checks_requested]
-  # The full suite, nightly on main (I150) and by hand on any branch.
+  # The full suite, nightly on main (I150). No run by hand: one on a pull request's head would
+  # report `test` there without the pull request's jobs.
   schedule:
     - cron: "41 4 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its older run. On main each push keeps its own full
+# suite (one group per commit): red-main passes over cancelled runs, so a cancelled one would
+# leave its commit unjudged.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -223,7 +225,16 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          python scripts/ci/select_tests.py "$BASE" HEAD --summary > "$RUNNER_TEMP/selection.json"
+          # The base's copy of the selector, as for the I123 guard: a pull request cannot change
+          # the rule it is judged by. Only a base from before the selector existed takes the
+          # change's (and a change to the selector runs the whole suite under the base's rule).
+          selector=scripts/ci/select_tests.py
+          if git cat-file -e "$BASE:$selector" 2>/dev/null; then
+            git show "$BASE:$selector" > "$RUNNER_TEMP/select_tests.py"
+          else
+            cp "$selector" "$RUNNER_TEMP/select_tests.py"
+          fi
+          python "$RUNNER_TEMP/select_tests.py" "$BASE" HEAD --summary > "$RUNNER_TEMP/selection.json"
           python - "$RUNNER_TEMP/selection.json" <<'EOF' >> "$GITHUB_OUTPUT"
           import json, sys
           s = json.load(open(sys.argv[1]))
@@ -287,17 +298,29 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-      # The shard's files, as the select job dealt them (the same rule, the same commits); in
-      # parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
+      # The selected files, as the select job found them (the same rule, the same commits), and
+      # of their tests this shard's; in parallel, one process per core (pytest-xdist; I103),
+      # with the slowest tests listed.
       - name: Test
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           SHARD: ${{ matrix.shard }}/${{ needs.select.outputs.count }}
         run: |
-          listed=$(python scripts/ci/select_tests.py "$BASE" HEAD --shard "$SHARD")
+          # The base's copy of the selector, as for the I123 guard: a pull request cannot change
+          # the rule it is judged by. Only a base from before the selector existed takes the
+          # change's (and a change to the selector runs the whole suite under the base's rule).
+          selector=scripts/ci/select_tests.py
+          if git cat-file -e "$BASE:$selector" 2>/dev/null; then
+            git show "$BASE:$selector" > "$RUNNER_TEMP/select_tests.py"
+          else
+            cp "$selector" "$RUNNER_TEMP/select_tests.py"
+          fi
+          listed=$(python "$RUNNER_TEMP/select_tests.py" "$BASE" HEAD --shard "$SHARD")
           mapfile -t files <<< "$listed"
           test -n "${files[0]}"
-          pytest "${files[@]}" -n auto --durations=30
+          # Every selected file, this shard's tests of them (by node id; the selector as a plugin).
+          SORTYARD_TEST_SHARD="$SHARD" PYTHONPATH="$RUNNER_TEMP" \
+            pytest -p select_tests "${files[@]}" -n auto --durations=30
 
   base:
     name: new tests fail on the base (I123)
@@ -360,7 +383,7 @@ jobs:
 
   full-suite:
     name: full suite
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     # A hung run ends here as a failure red-main reads, instead of GitHub's 6h default.
     # The whole suite takes 11-20 min in pytest (2026-12-19); sy-hung-ci-caught-in-an-hour.
@@ -414,6 +437,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Reads the run's failed jobs' logs, so the check's own log says what failed.
+    permissions:
+      actions: read
     steps:
       - name: Every job that must run passed
         env:
@@ -439,3 +465,23 @@ jobs:
               want full-suite "$FULL" success
               ;;
           esac
+      # What failed, in this check's own log: each failed job's failed steps and the last lines
+      # of its log (the CI adapter reads this check; the failed tests it also reads behind it).
+      - name: What failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "\(.id)\t\(.name)\t\([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"' |
+          while IFS=$'\t' read -r id name steps; do
+            echo "$name failed (steps: ${steps:-none named}):"
+            # The log is the job's output, never commands to this one.
+            stop="stop-$(openssl rand -hex 16)"
+            echo "::stop-commands::$stop"
+            gh api "repos/$REPO/actions/jobs/$id/logs" 2>&1 | tail -n 150 || true
+            echo "::$stop::"
+          done

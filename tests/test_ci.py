@@ -59,7 +59,7 @@ def refused_events(path: pathlib.Path, on: dict[str, Any]) -> set[str]:
 
 
 PULL = ("pull_request", "merge_group")
-MAIN = ("push", "schedule", "workflow_dispatch")
+MAIN = ("push", "schedule")
 
 
 def jobs() -> dict[str, dict[str, Any]]:
@@ -89,9 +89,10 @@ def run_lines(job: dict[str, Any]) -> str:
     return "\n".join(step.get("run", "") for step in job["steps"])
 
 
-def test_runs_on_pull_requests_merge_groups_main_nightly_and_by_hand() -> None:
+def test_runs_on_pull_requests_merge_groups_main_and_nightly() -> None:
     on = triggers(WORKFLOW)
-    assert set(on) == {"pull_request", "push", "merge_group", "schedule", "workflow_dispatch"}
+    # No run by hand: one on a pull request's head would report `test` without its jobs.
+    assert set(on) == {"pull_request", "push", "merge_group", "schedule"}
     # A merge queue's group runs the same required job (sy-ci-merge-group), so a queue can merge.
     assert (on["merge_group"] or {}).get("types", ["checks_requested"]) == ["checks_requested"]
     pr = on["pull_request"] or {}
@@ -120,7 +121,7 @@ def test_the_required_check_is_one_job_that_needs_every_other() -> None:
 
 def judge(results: dict[str, str], event: str, mode: str = "some") -> int:
     """Runs the required check's script as the runner would, with these job results."""
-    (step,) = gate()["steps"]
+    step = gate()["steps"][0]
     env = {
         "PATH": os.environ["PATH"],
         "EVENT": event,
@@ -168,13 +169,45 @@ def test_the_pull_request_path_runs_the_selected_tests_and_main_the_full_suite()
     assert every["pytest"]["strategy"]["fail-fast"] is False
     shard = run_lines(every["pytest"])
     assert "scripts/ci/select_tests.py" in shard and "--shard" in shard
-    assert 'pytest "${files[@]}" -n auto' in shard
+    assert 'pytest -p select_tests "${files[@]}" -n auto' in shard
+    assert 'SORTYARD_TEST_SHARD="$SHARD" PYTHONPATH="$RUNNER_TEMP"' in shard
     assert "--summary" in run_lines(every["select"])
     full = every["full-suite"]
     assert all(runs_on(full, event) for event in MAIN)
     assert not any(runs_on(full, event) for event in PULL)
     assert "pytest tests -n auto" in run_lines(full)
     assert all(runs_on(every["checks"], event) for event in (*PULL, *MAIN))
+
+
+def test_the_selection_is_made_by_the_base_commits_copy_of_the_selector() -> None:
+    """As for the I123 guard: a pull request cannot change the rule its tests are selected by."""
+    for name in ("select", "pytest"):
+        job = jobs()[name]
+        runs = run_lines(job)
+        assert 'git cat-file -e "$BASE:$selector"' in runs, name
+        assert 'git show "$BASE:$selector" > "$RUNNER_TEMP/select_tests.py"' in runs, name
+        assert 'python "$RUNNER_TEMP/select_tests.py" "$BASE" HEAD' in runs, name
+        assert "python scripts/ci/select_tests.py" not in runs, name
+        assert job["steps"][0]["with"]["fetch-depth"] == 0, name
+        (step,) = [s for s in job["steps"] if "BASE" in s.get("env", {})]
+        base = "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
+        assert step["env"]["BASE"] == base, name
+
+
+def test_a_push_to_main_keeps_its_own_run_and_a_pull_request_push_supersedes() -> None:
+    concurrency = load()["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+    assert "github.event_name == 'push' && github.sha || github.ref" in concurrency["group"]
+
+
+def test_the_required_check_shows_what_failed_without_obeying_it() -> None:
+    job = gate()
+    assert job["permissions"] == {"actions": "read"}
+    (step,) = [s for s in job["steps"] if s.get("name") == "What failed"]
+    assert step["if"] == "failure()"
+    assert "/logs" in step["run"] and "tail -n 150" in step["run"]
+    # A job's log may hold workflow commands: they are printed with commands stopped.
+    assert 'echo "::stop-commands::$stop"' in step["run"] and 'echo "::$stop::"' in step["run"]
 
 
 def test_no_other_workflow_runs_on_pull_requests_or_main() -> None:
