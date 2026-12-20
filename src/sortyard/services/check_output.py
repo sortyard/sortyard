@@ -398,7 +398,7 @@ def _merged(held: tuple[str, Read] | None, fresh: tuple[str, Read]) -> tuple[str
 def _nonempty(row: str, name: str) -> str:
     """SQL: whether `row`'s failure has a non-empty array `name`."""
     at = f"{row}.failure -> '{name}'"
-    return f"(jsonb_typeof({at}) = 'array' AND jsonb_array_length({at}) > 0)"
+    return f"COALESCE(jsonb_typeof({at}) = 'array' AND jsonb_array_length({at}) > 0, false)"
 
 
 def _held(name: str) -> str:
@@ -417,8 +417,8 @@ _KEEP_STEPS = (
 )
 _KEEP_TESTS = (
     f"CASE WHEN {_nonempty('EXCLUDED', 'failed_tests')}"
-    f" OR NOT {_nonempty('kept', 'failed_tests')} THEN EXCLUDED.failure"
-    " ELSE EXCLUDED.failure - '"
+    f" OR NOT {_nonempty('kept', 'failed_tests')} THEN kept.failure || EXCLUDED.failure"
+    " ELSE (kept.failure || EXCLUDED.failure) - '"
     + "' - '".join(WITH_TESTS)
     + "' || "
     + " || ".join(_held(name) for name in WITH_TESTS)
