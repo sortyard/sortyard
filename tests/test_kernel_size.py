@@ -14,16 +14,15 @@ is not reached by any of it.
 from __future__ import annotations
 
 import ast
+import json
 import pathlib
 import re
 import sys
 import tomllib
 from typing import Any
 
-from sortyard.lane.worker import REVIEW, Work, WorkerConfig, brief
-from tests.kernel_db import SPEC
+from sortyard.lane.worker import WorkerConfig
 from tests.test_lane_worker import AGENTS, HEAD, call
-from tests.worker_harness import LANE
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
@@ -240,34 +239,114 @@ def test_the_import_scan_catches_every_import_form() -> None:
         assert imports(source, inside) <= allowed, source
 
 
-# Phrases that set or cite a line budget for the kernel.
-BUDGET_WORDS = re.compile(r"line budget|size budget|kernel size|line counts?\b|net-zero", re.I)
-# The briefs' and contributors' docs. The decision records (DECISIONS.md and its index) keep the
-# history of the budget and of its removal, as every record does.
-DOCS = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "DESIGN.md", "README.md")
+# What sets or cites a size rule for the kernel's lines: a line budget, count or cap, net-zero
+# lines, the kernel's size, or a figure of lines said of the kernel in the same sentence. It is
+# about the kernel's lines only, so other limits (a result's byte budget, a log's read cap, a
+# spend budget) may be documented freely.
+_LINES = r"\d[\d,]*\s+(?:raw\s+|code\s+|counted\s+|hand-written\s+)?lines\b"
+KERNEL_LINE_POLICY = re.compile(
+    r"\bline[- ]?(?:budgets?|counts?|caps?)\b"
+    r"|\bnet[- ]zero\b"
+    r"|\bcounted\s+lines\b"
+    r"|\bkernel(?:'s|`)?\s+(?:size|lines?|budget)\b"
+    rf"|\bkernel\b[^.]{{0,120}}?\b{_LINES}"
+    rf"|\b{_LINES}[^.]{{0,120}}?\bkernel\b",
+    re.IGNORECASE,
+)
+# Directories that hold no doc of the project's own.
+NOT_DOCS = frozenset({".git", "node_modules", ".venv", "build", "dist", ".pytest_cache"})
 
 
-def review_briefs() -> dict[str, str]:
-    """The texts of a full review's brief and a verify round's, as the worker gives them."""
-    green: dict[str, Any] = {"head": HEAD, "checks": ["test"], "pull": 7}
-    rounds = {"full review": None, "verify round": [{"key": "k1", "text": "t1"}]}
+def docs() -> dict[str, str]:
+    """Every Markdown file of the repository: contributor docs, decision records and their
+    index, system docs."""
     return {
-        name: brief(
-            REVIEW,
-            Work(LANE, "walwarden/app", SPEC),
-            call("ITEM-1", "reviewing", 1, detail={**green, "recorded": recorded}),
-            WorkerConfig(agents=AGENTS),
-        )["text"]
-        for name, recorded in rounds.items()
+        str(path.relative_to(ROOT)): path.read_text(encoding="utf-8")
+        for path in sorted(ROOT.rglob("*.md"))
+        if not NOT_DOCS & set(path.relative_to(ROOT).parts)
+    }
+
+
+def delivered_briefs() -> dict[str, str]:
+    """The brief each stage's Job is given, read from the ConfigMap `Launcher.launch` creates:
+    a build, a fix with its round history, a full review, a verify round, a design and a
+    design review."""
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import DESIGN, DESIGN_OWNERS, DESIGN_REVIEW, job_name
+    from tests.test_lane_worker import TENANT, world
+
+    agents = {**AGENTS, DESIGN: ["designer"], DESIGN_REVIEW: ["design-reviewer"]}
+    green: dict[str, Any] = {"head": HEAD, "checks": ["test"], "pull": 7}
+    fix = {"finding": "k1", "findings": [{"key": "k1", "text": "t1"}], "head": HEAD}
+    rounds = [{"outcome": "built", "finding": "k1", "head": HEAD}]
+    stages: dict[str, dict[str, Any]] = {
+        "build": call("ITEM-1", "building", 1),
+        "fix": call("ITEM-2", "fixing", 2, detail=fix, history=rounds),
+        "full review": call("ITEM-3", "reviewing", 3, detail={**green, "recorded": None}),
+        "verify round": call(
+            "ITEM-4", "reviewing", 4, detail={**green, "recorded": [{"key": "k1", "text": "t1"}]}
+        ),
+        "design": call("ITEM-5", "designing", 5, owner=DESIGN_OWNERS[DESIGN]),
+        "design review": call("ITEM-6", "design-review", 6, owner=DESIGN_OWNERS[DESIGN_REVIEW]),
+    }
+    texts: dict[str, str] = {}
+    with world(WorkerConfig(agents=agents)) as w:
+        launcher = w.launcher()
+        for stage, owner_call in stages.items():
+            launcher.launch(owner_call)
+            name = job_name(TENANT, owner_call["item"], owner_call["dispatch"])
+            texts[stage] = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])["text"]
+    return texts
+
+
+def cited(texts: dict[str, str]) -> dict[str, list[str]]:
+    return {
+        name: [" ".join(match.group(0).split()) for match in KERNEL_LINE_POLICY.finditer(text)]
+        for name, text in texts.items()
+        if KERNEL_LINE_POLICY.search(text)
     }
 
 
 def test_no_brief_or_doc_sets_a_kernel_line_budget() -> None:
-    """The kernel line budget is removed (SY-DEC-048): a reviewer is told nothing about line
-    counts, and no contributor doc names a budget or a size figure for the kernel."""
-    texts = review_briefs()
-    assert "A verify round of commit" in texts["verify round"]
-    assert "Review the change on" in texts["full review"]
-    texts |= {doc: (ROOT / doc).read_text() for doc in DOCS if (ROOT / doc).is_file()}
-    cited = {name: BUDGET_WORDS.findall(text) for name, text in texts.items()}
-    assert {name: found for name, found in cited.items() if found} == {}
+    """The kernel line budget is removed (SY-DEC-048): no brief a stage's Job is given, and no
+    doc or decision record, sets or cites a size rule for the kernel's lines."""
+    briefs = delivered_briefs()
+    assert "Review the change on" in briefs["full review"]
+    assert "A verify round of commit" in briefs["verify round"]
+    assert "Write this item's design" in briefs["design"]
+    assert "Review this item's design" in briefs["design review"]
+    assert "earlier build and fix rounds" in briefs["fix"]
+    found = cited({**briefs, **docs()})
+    assert found == {}, "a brief or doc still sets or cites the kernel line budget"
+    # The import boundary stays, in its record.
+    assert set(COUNTED) == recorded_packages()
+
+
+def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
+    """What the scan catches is the removed rule in its wordings; other size limits pass."""
+    for removed in (
+        "Line counts and size budgets are not findings (SY-DEC-026).",
+        "a finding only about line counts or a size budget counts as fixed",
+        "room in a line budget",
+        "the kernel stays under 5,000 lines",
+        "Win criterion 10 keeps the counted kernel (`engine`, `kernel`,\n"
+        "  `lane`) under 5,000 lines",
+        "under 5,000 lines, the hand-written kernel",
+        "about 300 counted lines the budget does not have",
+        "the kernel's budget (SY-DEC-026)",
+        "## SY-DEC-010 — What the kernel size budget counts",
+        "No item spec asks for net-zero lines.",
+        "a line cap on the kernel",
+        "the item workflow (counted `kernel` lines, SY-DEC-026)",
+    ):
+        assert KERNEL_LINE_POLICY.search(removed), removed
+    for other in (
+        "the result is cut until it is under `RESULT_BUDGET` (2900) bytes, the termination "
+        "message's size budget",
+        "a read cap far past the store's, and a time budget per pass",
+        "a spent budget pauses dispatch",
+        "the gzip size budget of the console bundle",
+        "The kernel imports nothing of it; the import boundary holds both.",
+        "a kernel package may import only the standard library",
+    ):
+        assert not KERNEL_LINE_POLICY.search(other), other
