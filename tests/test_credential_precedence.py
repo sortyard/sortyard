@@ -1005,7 +1005,9 @@ def test_the_lane_runtime_binds_and_resolves_each_model_stage_run(
     monkeypatch.setattr(
         runtime,
         "Ledger",
-        lambda connect: MagicMock(record=lambda t, run=None, then=None: recorded.append(dict(t))),
+        lambda connect, closing=None: MagicMock(
+            record=lambda t, run=None, then=None: recorded.append(dict(t))
+        ),
     )
     connect = functools.partial(psycopg.connect, dbname=conn.info.dbname, autocommit=True)
     built = runtime.build(
