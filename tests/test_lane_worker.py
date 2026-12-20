@@ -3345,7 +3345,8 @@ def test_a_plain_retry_that_approves_leaves_the_earlier_security_finding_open(
     # A normal round after the plain one, handed the earlier finding, before the merge.
     after = reviews[at + 1 :]
     assert after and all(b.get("brief") != "plain" for b in after), reviews
-    assert EARLIER_KEY in after[-1]["text"], after[-1]
+    # By its held ID and text, never its key (sy-held-findings-by-id, rule d).
+    assert EARLIER_TEXT in after[-1]["text"] and after[-1].get("held"), after[-1]
     assert path[-1] == "merged", path
     # The plain stay is followed by another review stay, never by merging.
     stays = [n for n, s in enumerate(path) if s == "reviewing"]
@@ -3421,7 +3422,7 @@ def test_the_plain_briefs_configmap_holds_no_finding_text_key_or_id(
     assert '"security"' in text and "block the merge" in text
     # The normal reviews before it carried the earlier finding and the follow-up's reference.
     normal = [b for b in reviews if b.get("brief") != "plain"]
-    assert any(EARLIER_KEY in b["text"] for b in normal)
+    assert any(EARLIER_TEXT in b["text"] for b in normal)
     assert all(FOLLOW_UP_REF in json.dumps(b, ensure_ascii=False) for b in normal)
 
 
@@ -3460,8 +3461,12 @@ def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record
         # The record moves while the Jobs run: a relink's request out of reviewing, a refusal.
         refused.update({"ITEM-1": None, "ITEM-2": HEAD, "ITEM-3": None})
         approve = result("approved", checked=["the change"], evidence=["git diff"])
-        for item in ("ITEM-1", "ITEM-2"):
-            w.cluster.finish(job_name(TENANT, item, 6), approve)
+        w.cluster.finish(job_name(TENANT, "ITEM-1", 6), approve)
+        # The normal review answers the held finding by its ID (sy-held-findings-by-id).
+        answers = result(
+            "approved", checked=["the change"], evidence=["git diff"], held_answers={"H0.0": "ok"}
+        )
+        w.cluster.finish(job_name(TENANT, "ITEM-2", 6), answers)
         w.cluster.finish(job_name(TENANT, "ITEM-3", 6), result("approved", fixed="1", new=[]))
         launcher = w.launcher()  # a new process: nothing carried over but the Jobs
         launcher._refused_head = lambda tenant, item: refused[item]
