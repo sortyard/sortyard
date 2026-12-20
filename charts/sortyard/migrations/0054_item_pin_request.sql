@@ -12,8 +12,10 @@
 --                installation would start with others is refused. NULL as for `request`.
 --   legacy_start the engine kept a start no pin was kept for (one from before migration 0021
 --                that landed between this admission's pin read and its start): the row is
---                then corrected once to what that run runs on (the image's definitions), so
---                the pin matches the engine's run. That is the only change a row ever takes.
+--                then corrected once to what that run runs on, read from the engine's record
+--                of the start (its table and markers; the image's definitions), so the pin
+--                matches the engine's run. That is the only change a row ever takes; the
+--                request it was kept for never changes.
 --
 -- Reverses with (the schema and its migration record in one transaction):
 --   BEGIN;
@@ -41,8 +43,7 @@ BEGIN
     IF OLD.legacy_start OR NOT NEW.legacy_start
         OR (NEW.workspace_id, NEW.item_id, NEW.pinned_at) IS DISTINCT FROM
            (OLD.workspace_id, OLD.item_id, OLD.pinned_at)
-        OR NEW.request IS DISTINCT FROM OLD.request
-        OR NEW.markers IS DISTINCT FROM OLD.markers THEN
+        OR NEW.request IS DISTINCT FROM OLD.request THEN
         RAISE EXCEPTION 'sortyard.item_pin rows are written once, before a start: UPDATE refused'
             USING ERRCODE = 'feature_not_supported';
     END IF;

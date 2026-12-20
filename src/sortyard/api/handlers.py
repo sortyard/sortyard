@@ -96,6 +96,11 @@ class Kernel:
     #: The workflow markers a start made now carries (`sortyard.kernel.item.MERGE_GATE`, ...):
     #: kept with the pin, so a retry the installation would start otherwise is refused.
     markers: Callable[[], Mapping[str, Any]] = lambda: {}
+    #: The start the engine kept for an item (tenant, item): `{"table": <record>, "markers":
+    #: {...}}`, or None when none was taken (`sortyard.kernel.item.started_run`). A retry of an
+    #: ambiguous start reads it and reconciles with it instead of starting again; None here:
+    #: the engine cannot be read back, and a retry starts again as before.
+    started: Callable[[str, str], Mapping[str, Any] | None] | None = None
 
 
 @dataclass
@@ -3964,11 +3969,22 @@ def request_digest(asked: admission.Admission) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class Pending:
+    """The pin an unfinished admission of an id left (no item yet), whose start the engine may
+    have taken: the request digest and workflow markers it was kept for (None: kept before
+    migration 0054, so nothing shows which request it was)."""
+
+    request: str | None
+    markers: Mapping[str, Any] | None
+
+
 def pin_for(
     req: Request, asked: admission.Admission
-) -> tuple[StateTable | None, admission.Pinned | None, bool]:
-    """The table and definitions a new item is admitted under, and whether they were resolved
-    now (else read back from the pin an earlier, unfinished admission of the id left).
+) -> tuple[StateTable | None, admission.Pinned | None, bool, Pending | None]:
+    """The table and definitions a new item is admitted under, whether they were resolved now
+    (else read back from the pin an earlier admission of the id left), and that pin when its
+    admission is unfinished (`Pending`).
 
     Its project's definitions, else the workspace's, else the defaults (SY-DEC-040); a lane's
     check-limit applies on top. A stored version is checked again, by the rules of now, and an
@@ -3989,11 +4005,12 @@ def pin_for(
         if not admitted:  # an admission whose start may have been taken: only the same request
             conflicting(req, asked, request, markers)
         pinned = admission.Pinned(refs, tuple(merged), rules)
-        return states.from_record(record), pinned, False
+        pending = None if admitted else Pending(request, None if markers is None else markers)
+        return states.from_record(record), pinned, False, pending
     if admitted:  # admitted before items were pinned: it keeps the table it started on
-        return None, None, False
+        return None, None, False, None
     if not ready:  # before migration 0021: as the release before, the image's table
-        return legacy_table(req, asked), None, False
+        return legacy_table(req, asked), None, False, None
     found = {
         kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
         for kind in definitions.PINNED
@@ -4015,7 +4032,7 @@ def pin_for(
         tuple(merged_states(table)),
         dict(found[definitions.DECISION_POLICY].record),
     )
-    return table, pinned, True
+    return table, pinned, True, None
 
 
 def conflicting(
@@ -4097,12 +4114,17 @@ def keep_pin(
         )
 
 
-def keep_legacy_pin(
-    req: Request, asked: admission.Admission, table: StateTable, pinned: admission.Pinned
+def keep_engine_pin(
+    req: Request,
+    asked: admission.Admission,
+    table: StateTable,
+    pinned: admission.Pinned,
+    markers: Mapping[str, Any],
 ) -> None:
-    """Correct, once, the pin `keep_pin` kept to the legacy start the engine kept instead (one
-    that landed between this admission's pin read and its start): the engine's run is the
-    truth, so the pin names what it runs on (migration 0054). Before 0054 the pin stays."""
+    """Correct, once, the pin kept for this id to the start the engine kept instead (one that
+    landed before this admission's own and pinned nothing): the engine's run is the truth, so
+    the pin names the table it runs on and the markers it was started with (migration 0054).
+    Before 0054 the pin stays."""
     assert req.kernel is not None
     if req.kernel.connect is None:
         return
@@ -4111,13 +4133,14 @@ def keep_legacy_pin(
             return
         conn.execute(
             "UPDATE sortyard.item_pin SET definitions = %s, table_record = %s,"
-            " merged_states = %s, decision_policy = %s, legacy_start = true"
+            " merged_states = %s, decision_policy = %s, markers = %s, legacy_start = true"
             " WHERE workspace_id = %s AND item_id = %s AND NOT legacy_start",
             (
                 Jsonb(dict(pinned.definitions)),
                 Jsonb(states.to_record(table)),
                 list(pinned.merged_states),
                 Jsonb(dict(pinned.decision_policy or {})),
+                Jsonb(dict(markers)),
                 asked.tenant,
                 asked.item,
             ),
@@ -4145,6 +4168,70 @@ def admit_under(
             "admission",
             {"reasons": refused.reasons},
         ) from None
+
+
+def legacy_pinned() -> admission.Pinned:
+    """What an item a start without a pin made runs on, as pinned: the image's definitions."""
+    return admission.Pinned(
+        {kind: definitions.default(kind).ref() for kind in definitions.PINNED},
+        tuple(merged_states()),
+        None,
+    )
+
+
+def engine_run(req: Request, asked: admission.Admission) -> Mapping[str, Any] | None:
+    """The start the engine kept for this item (`Kernel.started`), or None when none was
+    taken. An engine that does not answer is 503 with nothing written: the retry recovers the
+    same pin and run, and allocates nothing else meanwhile."""
+    assert req.kernel is not None and req.kernel.started is not None
+    try:
+        return req.kernel.started(req.workspace_id, asked.item)
+    except (EngineUnavailable, TimeoutError):
+        raise ApiError(
+            503, "Service Unavailable", "the workflow engine did not answer", "engine"
+        ) from None
+    except ValueError as unreadable:
+        raise conflict(f"{asked.item!r}: {unreadable}", "unreadable_start") from None
+
+
+def reconcile(
+    req: Request,
+    asked: admission.Admission,
+    run: Mapping[str, Any],
+    table: StateTable | None,
+    pinned: admission.Pinned | None,
+    pending: Pending | None,
+) -> bool:
+    """Admit the item as the start the engine kept (`run`) has it, whoever sent that start:
+    the item and its pin name the table the run runs on and the markers it was started with.
+    Returns whether the item was created now. A run the pin cannot show to be this request's
+    (a pin kept before migration 0054 records no request) is refused, nothing written."""
+    assert req.kernel is not None
+    if pending is not None and pending.request is None:
+        raise conflict(
+            f"{asked.item!r} has a workflow the engine started for an admission whose request"
+            " was not recorded (before migration 0054): it cannot be shown to be this one;"
+            " admit under another id",
+            "unverifiable_request",
+        )
+    markers = dict(run["markers"])
+    kept = pending.markers if pending is not None else req.kernel.markers()
+    record = dict(run["table"])
+    ours = table is not None and states.to_record(table) == record
+    if ours and kept is not None and dict(kept) == markers:
+        return True  # the run is this admission's own: admitted as pinned, nothing started
+    # A start that pinned nothing (or with other markers) won: the engine's run is the truth.
+    req.conn.execute("ROLLBACK TO SAVEPOINT admission")
+    run_table = states.from_record(record)
+    legacy = legacy_pinned()
+    keeps = (
+        pinned
+        if ours and pinned is not None
+        else admission.Pinned(legacy.definitions, tuple(merged_states(run_table)), None)
+    )
+    created = admit_under(req, asked, run_table, keeps)
+    keep_engine_pin(req, asked, run_table, keeps, markers)
+    return created
 
 
 def admit(
@@ -4192,7 +4279,7 @@ def admit(
         replaces=text["replaces"],
         scope=text.get("scope"),
     )
-    table, pinned, fresh = pin_for(req, asked)
+    table, pinned, fresh, pending = pin_for(req, asked)
     # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
     # started already by an attempt that pinned nothing (before migration 0021, its answer
     # lost), the item is admitted again as that attempt started it.
@@ -4200,6 +4287,14 @@ def admit(
     created = admit_under(req, asked, table, pinned)
     if created and fresh:
         keep_pin(req, asked, table, pinned)
+    # The pin an unfinished admission left: its start may have been taken and its answer lost.
+    # What the engine kept is read first; a run it has is reconciled with, never started again.
+    recovered = False
+    if created and pending is not None and req.kernel.started is not None:
+        run = engine_run(req, asked)
+        if run is not None:
+            created = reconcile(req, asked, run, table, pinned, pending)
+            recovered = True
     # An identical retry of an item on a base its lane no longer takes is answered as admitted,
     # and starts nothing: a workflow that runs goes on, one that is gone is not started again
     # on an excluded base (#229 review).
@@ -4209,19 +4304,22 @@ def admit(
     try:
         # An item admitted before pins starts again (only if its workflow is gone) as it was.
         started_on = table if table is not None else shipped()
-        if created or not excluded:
+        if not recovered and (created or not excluded):
             req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
     except ValueError:  # started by an earlier admission of the same item
-        if created and fresh:  # one that pinned nothing: it runs on what the release before gave
-            req.conn.execute("ROLLBACK TO SAVEPOINT admission")
-            legacy = admission.Pinned(
-                {kind: definitions.default(kind).ref() for kind in definitions.PINNED},
-                tuple(merged_states()),
-                None,
-            )
+        if created and req.kernel.started is not None:  # the engine's run is the truth
+            run = engine_run(req, asked)
+            if run is None:  # refused as started, yet nothing is there: not answered
+                raise ApiError(
+                    503, "Service Unavailable", "the workflow engine did not answer", "engine"
+                ) from None
+            created = reconcile(req, asked, run, table, pinned, pending)
+        elif created and fresh:  # one that pinned nothing: it runs on what the release before
+            req.conn.execute("ROLLBACK TO SAVEPOINT admission")  # gave (engine not readable)
+            legacy = legacy_pinned()
             kept = legacy_table(req, asked)
             created = admit_under(req, asked, kept, legacy)
-            keep_legacy_pin(req, asked, kept, legacy)
+            keep_engine_pin(req, asked, kept, legacy, req.kernel.markers())
     except (EngineUnavailable, TimeoutError):
         raise ApiError(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"

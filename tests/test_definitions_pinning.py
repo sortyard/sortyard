@@ -373,13 +373,15 @@ def recovering() -> Iterator[tuple[Api, RacingStarts, dict[str, bool]]]:
     """The API as deployed (pins committed on a connection of their own), whose installation's
     workflow markers a test may flip."""
     starts = RacingStarts()
-    markers = {"merge_gate": False}
+    markers = starts.markers
     where: dict[str, str] = {}
 
     def connect() -> psycopg.Connection[Any]:
         return psycopg.connect(where["dsn"], autocommit=True)
 
-    kernel = handlers.Kernel({LANE.name: LANE}, starts, connect, lambda: dict(markers))
+    kernel = handlers.Kernel(
+        {LANE.name: LANE}, starts, connect, lambda: dict(markers), starts.started_with
+    )
     for api in running_api(kernel=kernel):
         where["dsn"] = api.conninfo
         yield api, starts, markers
@@ -402,7 +404,7 @@ def test_case_1_a_lost_start_retried_identically_is_the_same_item_and_run(
     again = api.ws("POST", "/items", "operator", body("ITEM-1"))
     assert again.status == 201, again.body
     assert again.body["id"] == "ITEM-1"
-    assert [s[1] for s in starts.started] == ["ITEM-1"]  # no second start
+    assert starts.sent == ["ITEM-1"]  # no second start sent: the run is read back
 
 
 @requires_postgres
@@ -419,7 +421,7 @@ def test_case_2_a_lost_start_retried_with_another_spec_is_refused_and_writes_not
     assert refused.status == 409, refused.body
     assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404  # nothing written
     assert kept_pin(api, "ITEM-1") == pinned
-    assert [s[1] for s in starts.started] == ["ITEM-1"]  # the engine's run is unchanged
+    assert starts.sent == ["ITEM-1"]  # the engine's run is unchanged
     assert states.to_record(starts.tables["ITEM-1"]) == started_on
     # The request the engine's run was started for is still admitted as that run.
     assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
@@ -439,7 +441,7 @@ def test_case_2_a_lost_start_retried_under_flipped_markers_is_refused_and_writes
     assert [s[1] for s in starts.started] == ["ITEM-1"]
     markers["merge_gate"] = False  # flipped back: the same request recovers its run
     assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
-    assert [s[1] for s in starts.started] == ["ITEM-1"]
+    assert starts.sent == ["ITEM-1"]
 
 
 @requires_postgres
@@ -461,6 +463,60 @@ def test_case_4_a_legacy_start_landing_before_ours_survives_and_the_pin_matches_
     # An identical retry is the same item, still on the run the engine kept.
     assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 200
     assert [s[1] for s in starts.started] == ["ITEM-1"]
+
+
+@requires_postgres
+def test_case_4_a_legacy_winner_whose_refusal_is_lost_is_corrected_on_the_next_retry(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]],
+) -> None:
+    """A legacy start (on its own table, without the merge gate's routes) lands before ours and
+    the engine's refusal of ours is lost too: the next retry reads the start the engine kept,
+    and the item and its pin take that run's table and markers, not the tentative ones."""
+    api, starts, markers = recovering
+    adopt(api, THIRTY, project="proj-a")
+    legacy = states.shipped()
+    starts.started.append((WS, "ITEM-1", "medium"))
+    starts.tables["ITEM-1"] = legacy
+    starts.marked["ITEM-1"] = {"merge_gate": False}  # the legacy start's markers
+    markers["merge_gate"] = True
+    starts.reads_lost = 1  # our start is refused as a duplicate, and the read of the winner lost
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404
+    again = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert again.status == 201, again.body
+    assert starts.sent == ["ITEM-1"]  # the retry read the winner back, and started nothing
+    record, refs = kept_pin(api, "ITEM-1")
+    assert record == states.to_record(legacy)
+    assert refs["state-table"]["scope"] == "default"
+    item = api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]["state-table"]
+    assert item["scope"] == "default"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT markers FROM sortyard.item_pin WHERE item_id = 'ITEM-1'"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == {"merge_gate": False}  # the markers the engine's run was started with
+
+
+@requires_postgres
+def test_a_lost_start_pinned_before_its_request_was_recorded_is_not_taken_by_a_retry(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]],
+) -> None:
+    """A pin kept before migration 0054 (no request, no markers) whose start the engine took:
+    nothing shows the retry asks for what that run was started for, so it is refused, nothing
+    written, the run unchanged."""
+    api, starts, _ = recovering
+    starts.lost = True
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    with api.db() as conn:  # as the release before 0054 left it
+        conn.execute("SET session_replication_role = replica")
+        conn.execute("UPDATE sortyard.item_pin SET request = NULL, markers = NULL")
+    other = {**body("ITEM-1"), "spec": {**SPEC, "outcome": "Something else entirely."}}
+    for retry in (other, body("ITEM-1")):
+        refused = api.ws("POST", "/items", "operator", retry)
+        assert refused.status == 409, refused.body
+        assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404
+    assert starts.sent == ["ITEM-1"]
 
 
 @requires_postgres

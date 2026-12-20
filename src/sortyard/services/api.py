@@ -71,7 +71,7 @@ from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.auth import AuthConfigError
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
-from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item
+from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item, started_run
 from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import namespace_of
@@ -331,6 +331,9 @@ class Server(ThreadingHTTPServer):
                     start,
                     self.connect,
                     lambda: {MERGE_GATE: merge_gate_routes()},
+                    # The start the engine kept for an item, read from its history: what a
+                    # retry of an ambiguous start reconciles with, instead of starting again.
+                    lambda tenant, item: engine.call(lambda e: started_run(e, item, tenant=tenant)),
                 )
         super().__init__((config.host, config.port), Handler)
 

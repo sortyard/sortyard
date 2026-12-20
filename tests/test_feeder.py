@@ -18,6 +18,8 @@ the public API (admitBacklogEntry) with the feeder's own break-glass operator to
 from __future__ import annotations
 
 import functools
+import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -440,7 +442,10 @@ def losing() -> Iterator[tuple[Api, LosingStarts]]:
     def connect() -> psycopg.Connection[Any]:
         return psycopg.connect(where["dsn"], autocommit=True)
 
-    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, starts, connect)):
+    kernel = handlers.Kernel(
+        {LANE.name: LANE}, starts, connect, lambda: dict(starts.markers), starts.started_with
+    )
+    for api in running_api(kernel=kernel):
         where["dsn"] = api.conninfo
         yield api, starts
 
@@ -549,23 +554,39 @@ def test_case_3_a_retry_recovers_the_busy_skipped_id_it_started_not_the_freed_on
     losing: tuple[Api, LosingStarts],
 ) -> None:
     """sy-admission-first-start-recovery CASE 3: `-v2` is busy, so `-v3` is chosen; the engine
-    takes its start and the answer times out; `-v2` frees. The retry recovers `-v3` (its pin,
-    reservation and run) and never starts `-v2`."""
+    takes its start and the answer is lost; the retry's read of the engine's history times out;
+    `-v2` frees, and `-v3` is busy for a moment. The next retry waits for `-v3`, recovers it
+    (its reservation, pin and run) and sends no start at all: not `-v2`, not `-v3` again."""
     api, starts = losing
     withdrawn_item(api, "fd-busy")
     entry(api, "fd-busy", 1.0)
+    before = len(starts.sent)
     with psycopg.connect(api.conninfo) as other:
         other.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"admit:{WS}:fd-busy-v2"])
         starts.lose = True
         lost = admit_entry(api, "fd-busy")
+        assert lost.status == 503, lost.body
+        assert starts.sent[before:] == ["fd-busy-v3"]
+        starts.reads_lost = 1  # the retry's history read times out
+        unread = admit_entry(api, "fd-busy")
         other.rollback()  # -v2 frees
-    assert lost.status == 503, lost.body
-    assert [s[1] for s in starts.started].count("fd-busy-v3") == 1
+    assert unread.status == 503, unread.body
+    assert starts.sent[before:] == ["fd-busy-v3"]  # nothing started while the run could not be read
     assert states(api, "fd-busy") == {"fd-busy": "open"}
-    reply = admit_entry(api, "fd-busy")
+    assert "fd-busy-v3" not in item_ids(api)
+    answers: list[Any] = []
+    with psycopg.connect(api.conninfo) as other:  # -v3 busy for a moment: waited for
+        other.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"admit:{WS}:fd-busy-v3"])
+        retry = threading.Thread(target=lambda: answers.append(admit_entry(api, "fd-busy")))
+        retry.start()
+        time.sleep(0.5)
+        other.rollback()
+        retry.join(30)
+    (reply,) = answers
     assert reply.status == 201, reply.body
     assert reply.body["item"]["id"] == "fd-busy-v3"
     assert reply.body["entry"]["item_id"] == "fd-busy-v3"
-    assert [s[1] for s in starts.started].count("fd-busy-v3") == 1
-    assert not any(s[1] == "fd-busy-v2" for s in starts.started)
+    assert starts.sent[before:] == ["fd-busy-v3"]  # the run the engine kept, recovered: no new start
     assert "fd-busy-v2" not in item_ids(api)
+    again = admit_entry(api, "fd-busy")
+    assert again.status == 200 and again.body["entry"]["item_id"] == "fd-busy-v3"
