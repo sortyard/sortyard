@@ -2850,8 +2850,9 @@ class Launcher:
 
     def design(self, call: Payload) -> Payload | None:
         """The design workflow's designer (SY-DEC-046), routing by one rule: an item whose spec
-        declares no doctrine hold (`admission.declared_holds`) is not risky and goes on to its
-        build at once, with no Job; a risky one gets the design Job, whose design `observe`
+        declares no credential or sandbox hold (`admission.design_holds`: R1, R2, R3 or R10,
+        sy-design-routing-narrow) is not risky and goes on to its build at once, with no Job,
+        the rules it holds in its brief; a risky one gets the design Job, whose design `observe`
         checks and writes for the design review."""
         work = self._lookup(str(call["tenant"]), str(call["item"]))
         holds = admissions.declared_holds(work.spec)
@@ -2864,8 +2865,9 @@ class Launcher:
                 kept = {k: pending[k] for k in ("rule", "findings", "history") if k in pending}
                 call = {**call, "detail": {**detail, **kept}}
         repeat = (call.get("detail") or {}).get("rule") == REPEAT_FINDING
-        if not holds and not repeat:  # a finding that survived its fix rounds is designed for
-            return {"outcome": NOT_RISKY, "detail": {"phase": "designing", "holds": []}}
+        risky = admissions.design_holds(work.spec)
+        if not risky and not repeat:  # a finding that survived its fix rounds is designed for
+            return {"outcome": NOT_RISKY, "detail": {"phase": "designing", "holds": holds}}
         launched = self.launch(call)
         if launched is not None and isinstance(launched.get("detail"), Mapping):
             launched = {**launched, "detail": {**launched["detail"], "holds": holds}}
@@ -3467,7 +3469,15 @@ class Launcher:
         if reply["outcome"] == REVISE:
             self._objected(stay, reply["detail"].get("reason"))
         if reply["outcome"] == REVISE and rounds >= DESIGN_ROUNDS:
-            return {"outcome": UNAGREED, "detail": {**reply["detail"], "rounds": rounds}}
+            # The loop ends (sy-design-routing-narrow): a person answers, once, with both
+            # reviews; no policy, default or table sends it round a third time by itself.
+            earlier = design.get("reviews") if isinstance(design, Mapping) else None
+            kept = earlier if isinstance(earlier, list) else []
+            reviews = [r for r in kept if isinstance(r, str)]
+            reason = reply["detail"].get("reason")
+            reviews = [*reviews, *([reason[:1000]] if isinstance(reason, str) else [])]
+            said = {**reply["detail"], "rounds": rounds, "reviews": reviews}
+            return {"outcome": UNAGREED, "detail": {**said, policies.PERSON_ONLY_MARK: True}}
         return reply
 
     def _objected(self, stay: Payload, reason: Any) -> None:
@@ -3538,6 +3548,13 @@ class Launcher:
         if spent or _directed(stay.get("detail")):
             held = 0
         design.update(round=(held if isinstance(held, int) else 0) + 1, dispatch=dispatch)
+        entered = stay.get("detail")
+        asked: Mapping[str, Any] = entered if isinstance(entered, Mapping) else {}
+        objection = asked.get("reason") if asked.get("phase") == DESIGN_REVIEW else None
+        if design["round"] > 1 and isinstance(objection, str):
+            # The review this design answers, kept with it: a second unagreed review stops for a
+            # person with both reviews (sy-design-routing-narrow).
+            design["reviews"] = [objection[:1000]]
         if self._write_design is None:
             return refused("no design writer here: a person writes the design")
         version = self._write_design(tenant, item, design, spec)

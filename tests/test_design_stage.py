@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from sortyard import definitions
-from sortyard.kernel import admission, states
+from sortyard.kernel import admission, policy, states
 from sortyard.kernel.store import Items
 from sortyard.lane.worker import outcome_of
 from sortyard.services import worker as entry
@@ -526,5 +526,98 @@ def test_continue_on_an_unagreed_design_reviews_the_same_design_again(
             decided = _decided(w, "RISKY-8", "continue")
             assert "design-review again, of the same design" in json.dumps(decided)
             w.verify()
+
+    asyncio.run(scenario())
+
+
+# sy-design-routing-narrow (I148): only credential and sandbox holds (R1, R2, R3, R10) go
+# through the design workflow; a second unagreed design review ends the loop for a person.
+
+
+@requires_postgres
+@pytest.mark.parametrize("holds", [["R4", "R9"], "Holds: R4, R9"])
+def test_an_item_holding_only_evidence_rules_skips_design_and_builds(
+    tmp_path: pathlib.Path, holds: Any
+) -> None:
+    """CASE 1: an item holding only R4/R9 goes from `designing` straight to its build, no
+    design Job, the rules it holds in its brief."""
+
+    async def scenario() -> None:
+        actions = {"design": said({"design": DESIGN}), "design-review": said(APPROVED)}
+        held = {"holds": holds} if isinstance(holds, list) else {"cases": [holds]}
+        doctrine = "R4. Collect before delete. R9. No finding is dropped."
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions, doctrine=doctrine) as w:
+            assert w.admit("EVID-1", spec={**spec(), **held}).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("EVID-1") == "merged", "merged")
+            finally:
+                await service.kill()
+            assert "design-review" not in w.path("EVID-1")
+            assert "not-risky" in outcomes(w, "EVID-1")
+            assert [b["mode"] for b in w.ran] == ["build", "review"]
+            # The build is held to the rules in its brief: the doctrine, and the spec's holds.
+            assert doctrine in w.ran[0]["text"]
+            assert "R9" in json.dumps(w.ran[0]["spec"])
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+@pytest.mark.parametrize("holds", [["R1"], ["R4", "R1"], ["R10"]])
+def test_an_item_holding_a_credential_or_sandbox_rule_goes_to_design(
+    tmp_path: pathlib.Path, holds: list[str]
+) -> None:
+    """CASE 2: an item holding R1 (or R2, R3, R10, with any other rule) is designed first."""
+
+    async def scenario() -> None:
+        design = {**DESIGN, "doctrine": holds}
+        actions = {"design": said({"design": design}), "design-review": said(APPROVED)}
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            assert w.admit("CRED-1", spec={**spec(), "holds": holds}).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("CRED-1") == "merged", "merged")
+            finally:
+                await service.kill()
+            assert [b["mode"] for b in w.ran] == ["design", "design-review", "build", "review"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3: the second unagreed design review stops for a person, once, with both reviews;
+    no third design round runs, and no policy answers the stop in a person's place."""
+
+    async def scenario() -> None:
+        first = {"design-review": "revise", "reason": "two places: env.py and job.py"}
+        second = {"design-review": "revise", "reason": "the rule does not cover the refresh"}
+        actions = {
+            "design": each({"design": DESIGN}, {"design": DESIGN}, {"design": DESIGN}),
+            "design-review": each(first, second, first),
+        }
+        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            assert w.admit("LOOP-1", spec=RISKY).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("LOOP-1") == "escalated", "asked")
+                for _ in range(3):
+                    await settle(w, service)
+            finally:
+                await service.kill()
+            assert [b["mode"] for b in w.ran] == ["design", "design-review"] * 2
+            assert w.states()["LOOP-1"] == "escalated"
+            assert outcomes(w, "LOOP-1").count("unagreed") == 1
+            got = w.api.ws("GET", "/items/LOOP-1", "viewer").body
+            question = got["detail"]["question"]
+            assert question["detail"]["reviews"] == [first["reason"], second["reason"]]
+            # A person answers it: a policy that would send it round again is not read.
+            loop = {"outcome": "unagreed", "answer": "continue", "reverse": "x"}
+            asked = {"cause": "outcome", **question}
+            decided = policy.Policy(rules=(loop,)).decide(asked)
+            assert decided is not None and decided["answer"] == "escalate"
 
     asyncio.run(scenario())

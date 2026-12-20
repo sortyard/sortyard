@@ -144,3 +144,18 @@ items (after this design and 283's are agreed):
   RUNNER-DOCTRINE itself; `to-doctrine` routes to a person. This is a deliberate guard, not a gap.
 - **The non-code workflow** (sy-workflow-noncode / #299) is a separate family; this design is for
   code-change design, and the two share the family mechanism but not the table.
+
+## Narrowed routing and a loop that ends (sy-design-routing-narrow, 2026-12-20)
+
+Owner I148 ("question every rule"; a rule stays only if its payoff beats the delivery risk it
+creates), on 7 days of data: 27 items spent about 45 h in design, 17 of them withdrawn, and the
+loop did not converge (I112). Two changes:
+
+- **Only credential and sandbox items are designed first.** The designer routes an item to a
+  design Job only when its holds include R1, R2, R3 or R10 (`admission.design_holds`). An item
+  holding only other rules (R4, R9 ...) passes `designing` as `not-risky` and builds directly,
+  held to the doctrine in its brief. A repeat finding is still redesigned whatever its holds.
+- **A second unagreed review ends the loop.** The revise of the last design round stops
+  `unagreed` for a person once, with both reviews (`reviews`, oldest first), and is marked
+  person-only: no policy, item default or table answers it, so no third design round runs
+  automatically. A person's `continue` or `direct` is unchanged.

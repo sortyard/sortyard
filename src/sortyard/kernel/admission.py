@@ -508,6 +508,19 @@ def declared_holds(spec: Mapping[str, Any]) -> list[str]:
     return found
 
 
+#: The doctrine holds that route an item into the design workflow (sy-design-routing-narrow,
+#: I148: a rule stays only if its payoff beats the delivery risk it creates): credentials (R1,
+#: R2, R3) and the sandbox (R10). An item holding only other rules builds directly, with the
+#: rules in its brief.
+DESIGN_HOLDS = ("R1", "R2", "R3", "R10")
+
+
+def design_holds(spec: Mapping[str, Any]) -> list[str]:
+    """The holds of `spec` (`declared_holds`) that send it to its design first (`DESIGN_HOLDS`);
+    empty: the item builds directly."""
+    return [rule for rule in declared_holds(spec) if rule in DESIGN_HOLDS]
+
+
 def designs_risky(table: StateTable | None) -> bool:
     """Whether items under `table` go through the design workflow first (SY-DEC-046): every way
     out of each queue state (the scheduler's grant) leads to a state the designer owns, so a
