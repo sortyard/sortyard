@@ -16,8 +16,8 @@ import pathlib
 import shutil
 import subprocess
 import threading
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -38,7 +38,7 @@ from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, shipped
 from sortyard.kernel.store import Items
 from sortyard.services import api as api_service
-from tests.api_harness import ITEM, OTHER_WS, WS, Api, project, running_api
+from tests.api_harness import ITEM, OTHER_WS, WS, Api, FakeStarts, project, running_api
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
@@ -1090,3 +1090,118 @@ def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_to
             assert admission.consistency_reasons({"runner": "platform", "cases": BOUNDED}) == []
 
     asyncio.run(scenario())
+
+
+# sy-noncode-route: the non-code workflow's admission (CASE 8, 9, 11). A spec marked
+# `"workflow": "noncode"` is admitted only under a table with the non-code route, and only when it
+# declares no doctrine hold; a spec never carries a deliverable; an unmarked item is unchanged.
+NONCODE = {
+    "runner": "platform",
+    "workflow": "noncode",
+    "outcome": "a written answer to the question",
+    "acceptance": [{"test": "artifact:answer", "name": "the answer"}],
+}
+RISKY = {
+    **SPEC,
+    "runner": "platform",
+    "holds": ["R4"],
+    "cases": ["CASE 1. the widget counts", "OUT OF SCOPE: `colours`"],
+}
+
+
+@contextmanager
+def noncode_api() -> Iterator[tuple[Api, FakeStarts]]:
+    """The API with a fake start: proj-a follows noncode-stage, proj-b noncode-stage over the
+    design workflow, and the workspace the shipped default."""
+    starts = FakeStarts()
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, starts)):
+        api.insert("project", project("proj-c"))
+        for project_id, follow in (("proj-a", "noncode-stage"), ("proj-b", "noncode-design-stage")):
+            made = api.ws(
+                "POST",
+                "/definitions/state-table/versions",
+                "operator",
+                {"follow": follow, "project_id": project_id, "reason": "non-code work"},
+            )
+            assert made.status == 201, made.body
+        yield api, starts
+
+
+def _admit(api: Api, item: str, spec: dict[str, Any], project_id: str = "proj-a") -> Any:
+    return api.ws(
+        "POST", "/items", "operator", body(item, spec=spec, project_id=project_id)
+    )
+
+
+@requires_postgres
+def test_a_held_noncode_spec_is_refused_noncode_holds_before_an_item_exists() -> None:
+    """CASE 8: a non-code spec that declares a hold (its holds field, or a line starting
+    `Holds: R1`) is refused noncode-holds naming R1, on noncode-stage and on noncode-stage over
+    design-stage; no item row is written and no workflow started. amendItem refuses the same hold
+    added to a queued non-code item."""
+    with noncode_api() as (api, starts):
+        before = rows(api)
+        held = (
+            {**NONCODE, "holds": ["R1"]},
+            {**NONCODE, "notes": "about the slots\nHolds: R1"},
+        )
+        for spec in held:
+            for project_id in ("proj-a", "proj-b"):
+                reply = _admit(api, "NC-HELD", spec, project_id)
+                assert "noncode-holds" in rules(reply), reply.body
+                assert "R1" in reply.body["detail"]
+                assert "needs-local-agent" not in rules(reply)
+        assert rows(api) == before
+        assert starts.sent == []
+        # A queued non-code item: the same hold added by an amendment is refused.
+        assert _admit(api, "NC-1", NONCODE).status == 201
+        amended = api.ws(
+            "POST",
+            "/items/NC-1/inputs",
+            "operator",
+            {"reason": "it holds R1", "spec": {**NONCODE, "holds": ["R1"]}},
+        )
+        assert amended.status == 422 and "noncode-holds" in amended.body["detail"], amended.body
+        # A marked item admitted bounded by its deliverable: no CASE or OUT OF SCOPE entries.
+        assert "drafting" in starts.tables["NC-1"].states
+
+
+@requires_postgres
+def test_a_risky_change_goes_drafting_then_designing_under_noncode_over_design() -> None:
+    """CASE 8: a platform change spec (unmarked) holding R4 is admitted with no
+    needs-local-agent reason under noncode-stage over design-stage (designs_risky sees through
+    drafting's change edge to the designer), and is refused needs-local-agent under
+    noncode-stage over the shipped table, as today."""
+    with noncode_api() as (api, starts):
+        reply = _admit(api, "RISKY-B", RISKY, "proj-b")
+        assert reply.status == 201, reply.body
+        table = starts.tables["RISKY-B"]
+        assert table.states["drafting"].next["change"] == "designing"
+        assert admission.designs_risky(table)
+        refused = _admit(api, "RISKY-A", RISKY, "proj-a")
+        assert rules(refused) == ["needs-local-agent"]
+
+
+@requires_postgres
+def test_a_deliverable_is_reserved_and_noncode_needs_a_noncode_stage() -> None:
+    """CASE 9 and 11: admitItem and amendItem refuse a spec carrying deliverable
+    (reserved-deliverable); a non-code spec on a project whose table has no drafting is refused
+    no-noncode-stage, and an unmarked item there is admitted as before."""
+    with noncode_api() as (api, starts):
+        for project_id in ("proj-a", "proj-c"):
+            reply = _admit(api, "NC-D", {**SPEC, "deliverable": {"text": "x"}}, project_id)
+            assert "reserved-deliverable" in rules(reply), reply.body
+        assert _admit(api, "PLAIN", SPEC).status == 201
+        amended = api.ws(
+            "POST",
+            "/items/PLAIN/inputs",
+            "operator",
+            {"reason": "given", "spec": {**SPEC, "deliverable": {"text": "x"}}},
+        )
+        assert amended.status == 422 and "reserved-deliverable" in amended.body["detail"]
+        # CASE 11: a project that does not follow noncode-stage (the workspace default).
+        reply = _admit(api, "NC-X", NONCODE, "proj-c")
+        assert rules(reply) == ["no-noncode-stage"]
+        assert "NC-X" not in starts.sent
+        assert _admit(api, "PLAIN-X", SPEC, "proj-c").status == 201
+        assert "drafting" not in starts.tables["PLAIN-X"].states
