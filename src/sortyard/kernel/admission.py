@@ -411,6 +411,9 @@ PLATFORM_RUNNER = "platform"
 #: spec stage (a state its spec writer owns) admits one, and the stage writes its spec of record
 #: before any build (docs/decisions/spec-stage.md, SY-DEC-045).
 ASK_RUNNER = "ask"
+#: The runners the feeder admits (an ask only on a lane that takes asks: `sortyard.services
+#: .feeder.fed_runners`); any other is admitted by a person.
+FED_RUNNERS = (PLATFORM_RUNNER, ASK_RUNNER)
 #: The owner of the spec stage's state (`specifying` in a table that has one).
 SPEC_OWNER = "spec-writer"
 

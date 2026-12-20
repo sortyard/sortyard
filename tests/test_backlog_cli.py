@@ -42,6 +42,7 @@ from tests.test_tracker_view import enter
 LANE = capabilities.load(capabilities.example_text())
 SPEC: dict[str, Any] = {
     "outcome": "the command line drives the backlog",
+    "runner": "local-agent",
     "acceptance": [{"test": "tests/test_backlog_cli.py", "name": "it is used"}],
 }
 
@@ -75,7 +76,7 @@ def write(tmp_path: pathlib.Path, eid: str, suffix: str = ".yaml", **extra: Any)
         spec = SPEC["acceptance"][0]
         path.write_text(
             f'id = "{eid}"\nproject = "proj-b"\ntitle = "Entry {eid}"\n'
-            f'[spec]\noutcome = "{SPEC["outcome"]}"\n'
+            f'[spec]\noutcome = "{SPEC["outcome"]}"\nrunner = "{SPEC["runner"]}"\n'
             f'[[spec.acceptance]]\ntest = "{spec["test"]}"\nname = "{spec["name"]}"\n'
         )
     else:
@@ -262,3 +263,55 @@ def test_missing_settings_are_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> 
     err = io.StringIO()
     assert backlog.main(["list", "--project", "p"], stdout=io.StringIO(), stderr=err) == 2
     assert "SORTYARD_WORKSPACE, SORTYARD_TOKEN" in err.getvalue()
+
+
+@requires_postgres
+def test_unpickable_lists_every_entry_with_no_runner_and_changes_nothing(
+    cli: Any, api: Api
+) -> None:
+    """sy-backlog-refuses-unpickable: entries written before the backlog refused them are
+    reported, not changed."""
+    bare = {k: v for k, v in SPEC.items() if k != "runner"}
+    rows = [
+        ("cli-up-bare", bare, "open"),
+        ("cli-up-runner", SPEC, "open"),
+        ("cli-up-parked", {**bare, "parked": True}, "open"),
+        ("cli-up-dropped", bare, "dropped"),
+        ("cli-up-blank", {**bare, "parked": "  "}, "open"),
+        ("cli-up-held", {**bare, "held": "for a person"}, "open"),
+        ("cli-up-blank-runner", {**bare, "runner": " "}, "open"),
+    ]
+    with api.db() as conn:
+        for n, (eid, spec, state) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec,"
+                " rank, state, drop_reason, source, created_hash)"
+                " VALUES (%s, %s, 'proj-b', %s, %s, %s, %s, %s, 'native', 'seeded')",
+                [
+                    WS,
+                    eid,
+                    f"Entry {eid}",
+                    Jsonb(spec),
+                    2e6 + n,
+                    state,
+                    "done" if state == "dropped" else None,
+                ],
+            )
+    code, out, _ = cli("--json", "unpickable", "--project", "proj-b")
+    assert code == 0, out
+    # Every entry with no runner, whatever its state or parking (the inventory).
+    assert sorted(each["id"] for each in json.loads(out)) == sorted(
+        [
+            "cli-up-bare",
+            "cli-up-parked",
+            "cli-up-dropped",
+            "cli-up-blank",
+            "cli-up-held",
+            "cli-up-blank-runner",
+        ]
+    )
+    with api.db() as conn:
+        kept = conn.execute(
+            "SELECT spec FROM sortyard.backlog_entry WHERE id = 'cli-up-bare'"
+        ).fetchone()
+    assert kept is not None and kept[0] == bare, "nothing is changed"

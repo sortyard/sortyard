@@ -36,6 +36,7 @@ pytestmark = requires_postgres
 LANE = capabilities.load(capabilities.example_text())
 SPEC = {
     "outcome": "the backlog holds an entry",
+    "runner": "local-agent",
     "acceptance": [{"test": "tests/test_two_party_audit.py", "name": "it is created"}],
 }
 IDENTITY_HEADER = "X-Sortyard-Acting-Identity"

@@ -334,7 +334,11 @@ def entry(entry_id: str, project_id: str = "proj-a") -> dict[str, object]:
         "id": entry_id,
         "project_id": project_id,
         "title": "Ad-hoc work",
-        "spec": {"outcome": "filed", "acceptance": [{"test": "tests/test_x.py", "name": "x"}]},
+        "spec": {
+            "outcome": "filed",
+            "runner": "local-agent",
+            "acceptance": [{"test": "tests/test_x.py", "name": "x"}],
+        },
     }
 
 

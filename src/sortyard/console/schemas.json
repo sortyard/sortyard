@@ -4944,6 +4944,38 @@
       "additionalProperties": false,
       "description": "A backlog entry: work written down before it is admitted (SY-DEC-021). Its id is the id the item is admitted under, unless that id names an item that ended without merging: then the item has a fresh id (`<id>-vN`), and `item_id` names it, so open the admitted item by `item_id`, never by the entry's id.",
       "properties": {
+       "admittable": {
+        "description": "On a read of one entry (getBacklogEntry, and the answer to its create or update): whether it can be admitted now (sy-backlog-refuses-unpickable). When false, `admittable_reasons` says why.",
+        "type": "boolean"
+       },
+       "admittable_reasons": {
+        "description": "Why the entry cannot be admitted now: `state` (not open), `parked` (its spec says parked), `runner` (its lane runs no runner matching spec.runner, or the runner is one a person admits, not the feeder), `lane` (no lane named: the feeder feeds by lane), `blocked_by` (an entry or item it is blocked by has not merged; to a project-confined token, one outside its project always reads so, its state not shown), `refusal` (its last admission was refused and it has not changed since). Absent when it is admittable.",
+        "items": {
+         "additionalProperties": false,
+         "properties": {
+          "detail": {
+           "type": "string"
+          },
+          "reason": {
+           "enum": [
+            "state",
+            "parked",
+            "runner",
+            "lane",
+            "blocked_by",
+            "refusal"
+           ],
+           "type": "string"
+          }
+         },
+         "required": [
+          "reason",
+          "detail"
+         ],
+         "type": "object"
+        },
+        "type": "array"
+       },
        "base": {
         "type": [
          "string",

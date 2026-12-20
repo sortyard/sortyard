@@ -186,6 +186,7 @@ def item(iid: str, project_id: str = "proj-app") -> dict[str, Any]:
         "repository": "walwarden/app",
         "spec": {
             "outcome": "the widget counts to ten",
+            "runner": "local-agent",
             "acceptance": [{"test": "tests/test_widget.py", "name": "the widget counts to ten"}],
         },
     }
@@ -280,7 +281,11 @@ def test_a_declared_filer_binding_gets_a_token_that_files_in_its_project(
             "id": "bl-agent",
             "project_id": "proj-app",
             "title": "Ad-hoc",
-            "spec": {"outcome": "o", "acceptance": [{"test": "t.py", "name": "n"}]},
+            "spec": {
+                "outcome": "o",
+                "runner": "local-agent",
+                "acceptance": [{"test": "t.py", "name": "n"}],
+            },
         }
         assert api.call("POST", f"{ws}/backlog", body=entry, token=token).status == 201
         other = {**entry, "id": "bl-other", "project_id": "proj-other"}

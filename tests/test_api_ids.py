@@ -52,7 +52,13 @@ def item(item_id: str, **more: Any) -> dict[str, Any]:
 
 
 def entry(entry_id: str, **more: Any) -> dict[str, Any]:
-    return {"id": entry_id, "project_id": "proj-a", "title": entry_id, "spec": SPEC, **more}
+    return {
+        "id": entry_id,
+        "project_id": "proj-a",
+        "title": entry_id,
+        "spec": {**SPEC, "runner": "local-agent"},
+        **more,
+    }
 
 
 @requires_postgres

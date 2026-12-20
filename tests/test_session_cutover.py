@@ -34,6 +34,7 @@ pytestmark = requires_postgres
 
 SPEC = {
     "outcome": "the backlog holds an entry",
+    "runner": "local-agent",
     "acceptance": [{"test": "tests/test_session_cutover.py", "name": "it is created"}],
 }
 LIST = f"/v1/workspaces/{WS}/projects/proj-a/backlog"

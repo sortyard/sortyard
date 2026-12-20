@@ -36,7 +36,7 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, asks, ledger, scheduler, states
+from sortyard.kernel import admission, asks, capabilities, ledger, scheduler, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
@@ -4700,9 +4700,167 @@ def list_backlog(req: Request) -> Reply:
     return Reply(200, {"items": items, "next_cursor": paging.cursor_after(len(items), more)})
 
 
+# --- what the backlog takes (sy-backlog-refuses-unpickable; lead decision 2026-12-19, I140) -----
+#
+# An entry the backlog accepts must be one some lane can take, or the answer says why not: a
+# create or update whose entry names a lane that runs no runner matching its spec.runner (none
+# given included) is refused with 422 and a reason naming the field, unless the entry is parked
+# (its spec says `parked`, or the findings filer's `held`: true or a reason). An entry's read
+# says whether it is admittable now and, when not, why (runner, blocked_by, refusal, ...).
+# Entries written before are not changed: `sortyard-backlog unpickable` lists the open ones
+# with no runner.
+
+#: How long a refused admission stands for an entry that has not changed (`sortyard-feeder`).
+REFUSAL_STANDS = timedelta(hours=6)
+
+
+def lane_runners(req: Request, lane: str | None) -> tuple[str, ...]:
+    """The runners whose entries `lane` takes: its capability file's `runners` (the feeder takes
+    no other: `sortyard.services.feeder.fed_runners`); none for a lane this deployment has no
+    file for; for no lane named, those some lane here runs (any known one where none is here)."""
+    lanes: Mapping[str, Lane] = req.kernel.lanes if req.kernel is not None else {}
+    if lane is not None:
+        found_lane = lanes.get(lane)
+        return found_lane.runners if found_lane is not None else ()
+    run = {runner for each in lanes.values() for runner in each.runners}
+    # A service with no lane files (no kernel): the lane is given at admission, elsewhere.
+    run = run or set(capabilities.KNOWN_RUNNERS)
+    return tuple(runner for runner in capabilities.KNOWN_RUNNERS if runner in run)
+
+
+#: The spec fields that park an entry: `parked` (a person's), `held` (the findings filer's: an
+#: entry a person takes, filed with no runner: `sortyard.services.findings_filed`). Either
+#: parks it when it is true or a reason with something other than white space in it.
+PARKING = ("parked", "held")
+_REASON = re.compile(r"\S")
+
+
+def parked_by(spec: Mapping[str, Any]) -> str | None:
+    """The field that parks the entry (true or a reason), or None."""
+    for key in PARKING:
+        value = spec.get(key)
+        if value is True or (isinstance(value, str) and _REASON.search(value)):
+            return key
+    return None
+
+
+def parked(spec: Mapping[str, Any]) -> bool:
+    return parked_by(spec) is not None
+
+
+def parked_sql(spec: str) -> str:
+    """`parked` as SQL over the jsonb column `spec` (the feeder's candidates)."""
+    each = (
+        f"(({spec} -> '{key}') = 'true'::jsonb OR (jsonb_typeof({spec} -> '{key}') = 'string'"
+        f" AND ({spec} ->> '{key}') ~ '[^[:space:]]'))"
+        for key in PARKING
+    )
+    return "COALESCE(" + " OR ".join(each) + ", false)"  # a key not there: NULL, not parked
+
+
+def runner_problem(req: Request, entry: Mapping[str, Any]) -> str | None:
+    """Why no lane takes the entry's runner (the field named first), or None."""
+    spec = entry.get("spec") or {}
+    runner = spec.get("runner")
+    lane = entry.get("lane")
+    runners = lane_runners(req, lane)
+    if lane is not None and not runners:
+        return f"spec.runner cannot be taken: lane {lane!r} has no capability file here"
+    where = "this lane runs" if lane is not None else "a lane runs one of"
+    if runner is None or runner == "":
+        return f"spec.runner missing; {where} {', '.join(runners)}"
+    if runner not in runners:
+        return f"spec.runner {runner!r} is not run here; {where} {', '.join(runners)}"
+    return None
+
+
+def refuse_unpickable(req: Request, entry: Mapping[str, Any]) -> None:
+    """422 for an entry no lane takes (its runner), unless it is parked."""
+    if parked(entry.get("spec") or {}):
+        return
+    problem = runner_problem(req, entry)
+    if problem is not None:
+        raise unprocessable(problem, "unpickable_entry")
+
+
+def admittability(req: Request, entry: Doc) -> Doc:
+    """`entry` with `admittable` and, when false, `admittable_reasons` ({reason, detail}
+    each): its state, parked, its runner (or its lane), its unmerged blockers, a standing
+    refusal. Whether the feeder admits it: the feeder's own conditions
+    (`sortyard.services.feeder._ready`). A blocker outside a project-confined caller's project
+    is never looked at: its state is not the caller's to read (as an item read is not)."""
+    reasons: list[Doc] = []
+    if entry["state"] != "open":
+        reasons.append({"reason": "state", "detail": f"the entry is {entry['state']}"})
+    parking = parked_by(entry["spec"])
+    if parking is not None:
+        reasons.append({"reason": "parked", "detail": f"{parking}: {entry['spec'][parking]}"})
+    problem = runner_problem(req, entry)
+    runner = entry["spec"].get("runner")
+    if problem is not None:
+        reasons.append({"reason": "runner", "detail": problem})
+    elif runner not in admission.FED_RUNNERS:
+        reasons.append(
+            {
+                "reason": "runner",
+                "detail": f"spec.runner {runner!r} is admitted by a person, never by the feeder",
+            }
+        )
+    if entry["lane"] is None:
+        reasons.append({"reason": "lane", "detail": "no lane named: the feeder feeds by lane"})
+    if entry["state"] == "open" and entry["blocked_by"]:
+        pinned = pins_ready(req.conn)
+        merged = "COALESCE(bs.merged_states, %s)" if pinned else "%s"
+        spec_join = (
+            " LEFT JOIN sortyard.item_spec AS bs"
+            " ON (bs.workspace_id, bs.item_id) = (i.workspace_id, i.id)"
+            if pinned
+            else ""
+        )
+        confined = req.principal.project_id
+        # For a confined caller, a blocker is merged only by an item in its own project: one
+        # elsewhere reads the same whether it merged, did not, or is not there at all.
+        rows = req.conn.execute(
+            "SELECT blocker.id FROM unnest(%s::text[]) AS blocker(id)"
+            " WHERE NOT EXISTS (SELECT 1 FROM sortyard.item AS i" + spec_join + ""
+            " WHERE i.workspace_id = %s"
+            f" AND i.id = {admission.entry_item('%s', 'blocker.id')}"
+            " AND (%s::text IS NULL OR i.project_id = %s::text)"
+            f" AND i.state = ANY({merged})) ORDER BY blocker.id",
+            (
+                entry["blocked_by"],
+                req.workspace_id,
+                req.workspace_id,
+                confined,
+                confined,
+                merged_states(),
+            ),
+        ).fetchall()
+        if rows:
+            waiting = ", ".join(row[0] for row in rows)
+            where = (
+                f" (or outside project {confined!r}, not shown to this token)" if confined else ""
+            )
+            reasons.append({"reason": "blocked_by", "detail": f"not merged yet{where}: {waiting}"})
+    if entry["state"] == "open":
+        row = req.conn.execute(
+            "SELECT status, reason FROM sortyard.backlog_admit_refusal"
+            " WHERE workspace_id = %s AND entry_id = %s AND entry_updated_at = %s"
+            " AND refused_at >= now() - %s",
+            (req.workspace_id, entry["id"], entry["updated_at"], REFUSAL_STANDS),
+        ).fetchone()
+        if row is not None:
+            reasons.append({"reason": "refusal", "detail": f"refused ({row[0]}): {row[1]}"})
+    return {
+        **entry,
+        "admittable": not reasons,
+        **({"admittable_reasons": reasons} if reasons else {}),
+    }
+
+
 @handles("getBacklogEntry")
 def get_backlog_entry(req: Request) -> Reply:
-    return Reply(200, load_entry(req))
+    return Reply(200, admittability(req, load_entry(req)))
 
 
 @handles("createBacklogEntry")
@@ -4755,7 +4913,7 @@ def create_backlog_entry(req: Request) -> Reply:
         ).fetchone()
         if row is None or row[0] != created_hash:
             raise conflict(f"backlog entry {entry_id!r} was created with another body", "different")
-        return Reply(200, existing)
+        return Reply(200, admittability(req, existing))
 
     existing = read_entry(req, entry_id)
     if existing is not None:
@@ -4766,6 +4924,7 @@ def create_backlog_entry(req: Request) -> Reply:
     ).fetchone()
     if item is not None:
         raise conflict(f"an item {entry_id!r} exists: the id is taken", "item_exists")
+    refuse_unpickable(req, asked)
     rank, renumbered = place(req, project_id, entry_id, ("to", "bottom"))
     inserted = req.conn.execute(
         "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
@@ -4802,7 +4961,7 @@ def create_backlog_entry(req: Request) -> Reply:
         after=entry,
         facts={"renumbered": renumbered} if renumbered else None,
     )
-    return Reply(201, entry)
+    return Reply(201, admittability(req, entry))
 
 
 @handles("updateBacklogEntry")
@@ -4818,7 +4977,9 @@ def update_backlog_entry(req: Request) -> Reply:
     open_entry(before, "updated")
     if before["id"] in changes.get("blocked_by", ()):
         raise unprocessable("an entry is not blocked by itself")
-    return Reply(200, save_entry(req, before, changes, "update"))
+    refuse_unpickable(req, {**before, **changes})
+    after = save_entry(req, before, changes, "update")
+    return Reply(200, admittability(req, after))
 
 
 @handles("rankBacklogEntry")

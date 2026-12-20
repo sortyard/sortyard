@@ -196,12 +196,15 @@ def test_the_worker_reads_a_spec_answer_and_prints_a_big_one_whole() -> None:
 
 def test_a_lane_takes_asks_only_when_its_feeder_file_says_so() -> None:
     text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/lane_example.toml").read_text()
+    # A lane takes asks where its file lists them (sy-backlog-refuses-unpickable).
+    text = 'runners = ["platform", "local-agent", "ask"]\n' + text
     lanes = {(found := capabilities.load(text)).name: found}
     base = f'version = 1\n[[lanes]]\nlane = "{found.name}"\nproject = "p"\n'
     base += 'role-binding = "rb"\non-behalf-of = "lead"\n'
-    (plain,) = feeder.load_fed(base, lanes)
     (asking,) = feeder.load_fed(base + "take-asks = true\n", lanes)
-    assert (plain.take_asks, asking.take_asks) == (False, True)
+    assert asking.take_asks is True
+    with pytest.raises(ValueError):  # a lane that lists asks is fed with take-asks
+        feeder.load_fed(base, lanes)
     with pytest.raises(ValueError):
         feeder.load_fed(base + 'take-asks = "yes"\n', lanes)
 
