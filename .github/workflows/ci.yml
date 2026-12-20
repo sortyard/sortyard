@@ -1,15 +1,27 @@
-# The repo's own checks, on every pull request to main and every push to main (design draft §9:
-# the harness's own releases go through CI like everything else).
+# The repo's own checks (design draft §9: the harness's own releases go through CI like
+# everything else), split by owner intent I150: a pull request is gated by fast checks and by the
+# tests of what it changed, in under 20 minutes; the full suite runs off its path, on every push
+# to main and nightly, and a red run there is answered by the red-main service (sortyard-red-main
+# reads this workflow's push and schedule runs on main).
 #
-# One job, `test`, and it is the one required status check on main: strict, up to date with
-# main (policies/placement-defaults.yaml#gates). Every check main runs is this job, proven on
-# the pull request first. Keep it one job: a second job here would run on main without gating.
-# The slow suite (the kind replica boot) runs outside the gate, in slow.yml.
+# On a pull request and a merge group:
+#   checks     lint, typecheck, generated models, console, spec, chart, the agent worker's tests
+#              and the image build and smoke (also on main);
+#   select     the pytest files the change needs (scripts/ci/select_tests.py: the tests that
+#              depend on what changed, or the whole suite when that cannot be traced), cut into
+#              at most four shards;
+#   pytest     one job per shard, in parallel;
+#   base       the I123 guard (pull requests only), in parallel with the rest.
+# On a push to main and nightly: checks, and `full-suite`, the whole pytest suite in one job.
+#
+# `test` is the one required status check on main (branch protection; the CI adapter reads the
+# required checks from it): it passes only when every job of the run that must run passed. A job
+# skipped is accepted only where the event or the selection says it does not run.
 #
 # One other job runs on main, and a pull request cannot run it: publish.yml pushes the image to
 # a registry, with credentials a pull request must not hold. It checks nothing new: it builds
-# the Dockerfile this job built and smoke-tested on the pull request. Its push and its pull by
-# digest are not proven before main, and it is not a required check.
+# the Dockerfile `checks` built and smoke-tested on the pull request. The slow suite (the kind
+# replica boot) runs in slow.yml.
 name: ci
 
 on:
@@ -20,23 +32,40 @@ on:
   # A merge queue's group runs the same required job, so a queue on main can merge (sy-merge-queue-v3).
   merge_group:
     types: [checks_requested]
+  # The full suite, nightly on main (I150). No run by hand: one on a pull request's head would
+  # report `test` there without the pull request's jobs.
+  schedule:
+    - cron: "41 4 * * *"
 
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its older run. On main each push keeps its own full
+# suite (one group per commit): red-main passes over cancelled runs, so a cancelled one would
+# leave its commit unjudged.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
+env:
+  SORTYARD_REQUIRE_HELM: "1"
+  # The migration + ledger tests (tests/test_migrations.py) need a real Postgres; they are
+  # required here, never skipped.
+  SORTYARD_REQUIRE_POSTGRES: "1"
+  # The console bundle is built in each job that tests it, never committed (SY-DEC-030): its
+  # checks fail here rather than skip when it is missing.
+  SORTYARD_REQUIRE_CONSOLE: "1"
+  PGHOST: localhost
+  PGPORT: "5432"
+  PGUSER: postgres
+  PGPASSWORD: postgres
+
 jobs:
-  test:
-    name: test
+  checks:
+    name: checks
     runs-on: ubuntu-latest
-    # A hung run ends here as a failure the CI adapter reads, instead of GitHub's 6h default.
-    # Normal runs take 24-32 min (2026-12-19); sy-hung-ci-caught-in-an-hour derives the stay ceiling.
-    timeout-minutes: 60
-    # The migration + ledger tests (tests/test_migrations.py) need a real Postgres; they are
-    # required here, never skipped.
+    # The pull request's path ends within 20 minutes (I150); a regression fails here.
+    timeout-minutes: 20
     services:
       postgres:
         # Docker Hub rate-limits anonymous pulls from shared hosted-runner IPs; the same
@@ -52,21 +81,8 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      SORTYARD_REQUIRE_HELM: "1"
-      SORTYARD_REQUIRE_POSTGRES: "1"
-      # The console bundle is built below, never committed (SY-DEC-030): its checks fail here
-      # rather than skip when it is missing.
-      SORTYARD_REQUIRE_CONSOLE: "1"
-      PGHOST: localhost
-      PGPORT: "5432"
-      PGUSER: postgres
-      PGPASSWORD: postgres
     steps:
-      # The whole history: the new-tests guard below reads the pull request's base commit.
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       # The image builds from the checkout alone, so it builds while the checks below run
       # (I103); "Container image build" waits for it and fails the job on its failure.
       - name: Container image build (started)
@@ -117,34 +133,12 @@ jobs:
       - name: Console build
         working-directory: console
         run: npm run build
-      # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
-      - name: Test
-        run: pytest tests -n auto --durations=50
       # The agent worker (worker/): its command, sandbox and CI services, run for real against
-      # strict stand-ins; the in-image tests run in publish.yml on the built image.
+      # strict stand-ins; the in-image tests run below and in publish.yml on the built image.
       # The Postgres 16 lifecycle tests skip here (the runner has no Postgres 16); they run, and
       # must, inside the built image below.
       - name: Agent worker tests
         run: SORTYARD_SRC="$PWD" pytest worker/tests -n auto -rs
-      # Owner intent I123: the evidence a change works is a test in CI, and a test that passes
-      # on the old code proves nothing. A pull request that touches code adds or changes a test
-      # file, and at least one fails when run against the base commit (with the change's test
-      # files and helpers copied in); others it adapted may pass there. The guard runs as the base commit has it, so a pull request
-      # cannot change what judges it (the pull request that adds it is judged by its own copy).
-      - name: New tests fail on the base (I123)
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          guard=scripts/ci/new_tests_fail_on_base.py
-          # The base's copy; only a base from before the guard existed (its own pull request)
-          # takes the change's.
-          if git cat-file -e "$BASE:$guard" 2>/dev/null; then
-            git show "$BASE:$guard" > "$RUNNER_TEMP/guard.py"
-          else
-            cp "$guard" "$RUNNER_TEMP/guard.py"
-          fi
-          python "$RUNNER_TEMP/guard.py" "$BASE" HEAD
       # The seeded Phase 0 spec tests (spec/test_*.py).
       - name: Spec (Phase 0 schemas + OpenAPI)
         run: pytest spec
@@ -208,3 +202,286 @@ jobs:
             'python3 -m pip install -q --target /tmp/pytest pytest &&
              PYTHONPATH=/tmp/pytest python3 -m pytest -q -rs -p no:cacheprovider worker/tests/test_worker_agent.py \
                -k "CiServices and not InTheImage and not CiServicesImage"'
+
+  select:
+    name: select tests
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      count: ${{ steps.select.outputs.count }}
+      shards: ${{ steps.select.outputs.shards }}
+    steps:
+      # The whole history: the selection diffs the change against its base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Select the tests the change needs
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          # The base's copy of the selector, as for the I123 guard: a pull request cannot change
+          # the rule it is judged by. Only a base from before the selector existed takes the
+          # change's (and a change to the selector runs the whole suite under the base's rule).
+          selector=scripts/ci/select_tests.py
+          if git cat-file -e "$BASE:$selector" 2>/dev/null; then
+            git show "$BASE:$selector" > "$RUNNER_TEMP/select_tests.py"
+          else
+            cp "$selector" "$RUNNER_TEMP/select_tests.py"
+          fi
+          python "$RUNNER_TEMP/select_tests.py" "$BASE" HEAD --summary > "$RUNNER_TEMP/selection.json"
+          python - "$RUNNER_TEMP/selection.json" <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          print(f"mode={s['mode']}")
+          print(f"count={s['count']}")
+          print(f"shards={json.dumps(s['shards'])}")
+          EOF
+          python - "$RUNNER_TEMP/selection.json" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          print(f"Selected: **{s['mode']}**, {s['reason']}, in {s['count']} shard(s).\n")
+          print("\n".join(f"- `{t}`" for t in s["tests"]))
+          EOF
+
+  pytest:
+    name: pytest (${{ matrix.shard }}/${{ needs.select.outputs.count }})
+    needs: select
+    if: needs.select.outputs.mode != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.select.outputs.shards) }}
+    services:
+      postgres:
+        # Docker Hub rate-limits anonymous pulls from shared hosted-runner IPs; the same
+        # official image comes from Google's Docker Hub mirror without that limit, pinned to
+        # the digest Docker Hub serves for 16-alpine (checked 2026-12-16) so the mirror cannot differ.
+        image: mirror.gcr.io/library/postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      # The Node the image's console stage uses (Dockerfile).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
+      - name: Install
+        run: |
+          pip install -e '.[dev]'
+          command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      # The console bundle the tests and the API serve (SY-DEC-030); built, never committed.
+      - name: Console build
+        working-directory: console
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      # The selected files, as the select job found them (the same rule, the same commits), and
+      # of their tests this shard's; in parallel, one process per core (pytest-xdist; I103),
+      # with the slowest tests listed.
+      - name: Test
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          SHARD: ${{ matrix.shard }}/${{ needs.select.outputs.count }}
+        run: |
+          # The base's copy of the selector, as for the I123 guard: a pull request cannot change
+          # the rule it is judged by. Only a base from before the selector existed takes the
+          # change's (and a change to the selector runs the whole suite under the base's rule).
+          selector=scripts/ci/select_tests.py
+          if git cat-file -e "$BASE:$selector" 2>/dev/null; then
+            git show "$BASE:$selector" > "$RUNNER_TEMP/select_tests.py"
+          else
+            cp "$selector" "$RUNNER_TEMP/select_tests.py"
+          fi
+          listed=$(python "$RUNNER_TEMP/select_tests.py" "$BASE" HEAD --shard "$SHARD")
+          mapfile -t files <<< "$listed"
+          test -n "${files[0]}"
+          # Every selected file, this shard's tests of them (by node id; the selector as a plugin).
+          SORTYARD_TEST_SHARD="$SHARD" PYTHONPATH="$RUNNER_TEMP" \
+            pytest -p select_tests "${files[@]}" -n auto --durations=30
+
+  base:
+    name: new tests fail on the base (I123)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        # Docker Hub rate-limits anonymous pulls from shared hosted-runner IPs; the same
+        # official image comes from Google's Docker Hub mirror without that limit, pinned to
+        # the digest Docker Hub serves for 16-alpine (checked 2026-12-16) so the mirror cannot differ.
+        image: mirror.gcr.io/library/postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      # The whole history: the guard reads the pull request's base commit.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      # The Node the image's console stage uses (Dockerfile).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
+      - name: Install
+        run: |
+          pip install -e '.[dev]'
+          command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      # Owner intent I123: the evidence a change works is a test in CI, and a test that passes
+      # on the old code proves nothing. A pull request that touches code adds or changes a test
+      # file, and at least one fails when run against the base commit (with the change's test
+      # files and helpers copied in); others it adapted may pass there. The guard runs as the base
+      # commit has it, so a pull request cannot change what judges it (the pull request that
+      # adds it is judged by its own copy). Its own job, in parallel with the tests (I150).
+      - name: New tests fail on the base (I123)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/ci/new_tests_fail_on_base.py
+          # The base's copy; only a base from before the guard existed (its own pull request)
+          # takes the change's.
+          if git cat-file -e "$BASE:$guard" 2>/dev/null; then
+            git show "$BASE:$guard" > "$RUNNER_TEMP/guard.py"
+          else
+            cp "$guard" "$RUNNER_TEMP/guard.py"
+          fi
+          python "$RUNNER_TEMP/guard.py" "$BASE" HEAD
+
+  full-suite:
+    name: full suite
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    # A hung run ends here as a failure red-main reads, instead of GitHub's 6h default.
+    # The whole suite takes 11-20 min in pytest (2026-12-19); sy-hung-ci-caught-in-an-hour.
+    timeout-minutes: 60
+    services:
+      postgres:
+        # Docker Hub rate-limits anonymous pulls from shared hosted-runner IPs; the same
+        # official image comes from Google's Docker Hub mirror without that limit, pinned to
+        # the digest Docker Hub serves for 16-alpine (checked 2026-12-16) so the mirror cannot differ.
+        image: mirror.gcr.io/library/postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      # The Node the image's console stage uses (Dockerfile).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
+      - name: Install
+        run: |
+          pip install -e '.[dev]'
+          command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      # The console bundle the tests and the API serve (SY-DEC-030); built, never committed.
+      - name: Console build
+        working-directory: console
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
+      - name: Test
+        run: pytest tests -n auto --durations=50
+
+  test:
+    name: test
+    needs: [checks, select, pytest, base, full-suite]
+    # Runs whatever the jobs above did, so a failed or cancelled one fails it rather than
+    # leaving the required check skipped (a skipped check counts as passed).
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Reads the run's failed jobs' logs, so the check's own log says what failed.
+    permissions:
+      actions: read
+    steps:
+      - name: Every job that must run passed
+        env:
+          EVENT: ${{ github.event_name }}
+          CHECKS: ${{ needs.checks.result }}
+          SELECT: ${{ needs.select.result }}
+          MODE: ${{ needs.select.outputs.mode }}
+          PYTEST: ${{ needs.pytest.result }}
+          BASE: ${{ needs.base.result }}
+          FULL: ${{ needs.full-suite.result }}
+        run: |
+          echo "event=$EVENT checks=$CHECKS select=$SELECT mode=$MODE pytest=$PYTEST base=$BASE full-suite=$FULL"
+          want() { [ "$2" = "$3" ] || { echo "::error::$1 is $2, not $3"; exit 1; }; }
+          want checks "$CHECKS" success
+          case "$EVENT" in
+            pull_request|merge_group)
+              want select "$SELECT" success
+              if [ "$MODE" = none ]; then want pytest "$PYTEST" skipped; else want pytest "$PYTEST" success; fi
+              if [ "$EVENT" = pull_request ]; then want base "$BASE" success; else want base "$BASE" skipped; fi
+              want full-suite "$FULL" skipped
+              ;;
+            *)
+              want full-suite "$FULL" success
+              ;;
+          esac
+      # What failed, in this check's own log: each failed job's failed steps and the last lines
+      # of its log (the CI adapter reads this check; the failed tests it also reads behind it).
+      - name: What failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "\(.id)\t\(.name)\t\([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"' |
+          while IFS=$'\t' read -r id name steps; do
+            echo "$name failed (steps: ${steps:-none named}):"
+            # The log is the job's output, never commands to this one.
+            stop="stop-$(openssl rand -hex 16)"
+            echo "::stop-commands::$stop"
+            gh api "repos/$REPO/actions/jobs/$id/logs" 2>&1 | tail -n 150 || true
+            echo "::$stop::"
+          done
