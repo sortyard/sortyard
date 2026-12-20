@@ -755,6 +755,7 @@ class CheckOutput(HttpGitHub):
                             "conclusion": each.get("conclusion"),
                         }
                     )
+                    self._job(repository, each["id"], each)  # its steps, for `_steps`
                 if not whole:
                     pending.append("(jobs of the run not listed)")
         except FAILED:
@@ -777,14 +778,44 @@ class CheckOutput(HttpGitHub):
             except FAILED:
                 continue
             job["read"], job["failed_tests"] = True, tests
-            made = {**failure("", []), "failed_tests": tests}
+            key = (repository, int(job["id"]))
+            before = self._reads.get(key) or self._kept(repository, key[1], deadline)
+            steps = self._steps(logs, repository, key[1], deadline, before)
+            made = {**failure("", steps), "failed_tests": tests}
             done_read = (
                 self._tail(whole_log),
                 {**made, **({"summary_line": total} if total else {})},
             )
-            self._reads[(repository, int(job["id"]))] = done_read  # refreshes an older parse
-            self._keep(repository, int(job["id"]), done_read, deadline, refresh=True)
+            self._reads[key] = done_read  # refreshes an older parse, its failed steps kept
+            self._keep(repository, key[1], done_read, deadline, refresh=True)
         return {"head": head, "finished": not pending, "jobs": jobs, "pending": pending}
+
+    def _steps(
+        self,
+        token: Token,
+        repository: str,
+        job: int,
+        deadline: float,
+        before: tuple[str, Read] | None,
+    ) -> list[str]:
+        """The failed steps a refreshed read of `job` keeps: those a read kept `before` named
+        (the evidence later red looks reuse once GitHub no longer gives the job), else those of
+        the job's reply (kept, from its attempt's listing, or read now). None when the reply
+        cannot be read (`_keep` keeps the database row's own steps over none)."""
+        kept = list(((before[1] if before else None) or {}).get("failed_steps") or ())
+        if kept:
+            return kept
+        try:
+            said = self._jobs.get((repository, job)) or self._json(
+                f"/repos/{repository}/actions/jobs/{job}", token, deadline
+            )
+        except FAILED:
+            return []
+        self._job(repository, job, said)
+        if not isinstance(said, dict):
+            return []
+        steps = [s for s in (said.get("steps") or ()) if isinstance(s, dict)]
+        return [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
 
     def _runs(self, token: Token, repository: str, sha: str, deadline: float) -> list[Check]:
         """Every check run of `sha`, each page read within `deadline`."""
@@ -1001,14 +1032,21 @@ class CheckOutput(HttpGitHub):
     ) -> None:
         """Keep a run's read in the database (the first one stays, unless it is a failed read
         kept before failed reads were not, or `refresh`: a fresh read of the whole log replaces
-        a parse an older release kept); a failed or late write loses it."""
+        a parse an older release kept, never its failed steps, which the kept row's stay when
+        it named any); a failed or late write loses it."""
         try:
             with self._database(deadline) as conn:
                 conn.execute(
-                    "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
-                    " VALUES (%s, %s, %s, %s) ON CONFLICT (repository, run_id) DO UPDATE"
-                    " SET tail = EXCLUDED.tail, failure = EXCLUDED.failure"
-                    " WHERE sortyard.check_run_read.failure = 'null'::jsonb OR %s",
+                    "INSERT INTO sortyard.check_run_read AS kept"
+                    " (repository, run_id, tail, failure) VALUES (%s, %s, %s, %s)"
+                    " ON CONFLICT (repository, run_id) DO UPDATE"
+                    " SET tail = EXCLUDED.tail, failure = CASE"
+                    " WHEN jsonb_typeof(kept.failure -> 'failed_steps') = 'array'"
+                    " AND jsonb_array_length(kept.failure -> 'failed_steps') > 0"
+                    " THEN EXCLUDED.failure || jsonb_build_object("
+                    "'failed_steps', kept.failure -> 'failed_steps')"
+                    " ELSE EXCLUDED.failure END"
+                    " WHERE kept.failure = 'null'::jsonb OR %s",
                     (repository, job, done[0], Jsonb(done[1]), refresh),
                 )
         except (psycopg.Error, TimeoutError):

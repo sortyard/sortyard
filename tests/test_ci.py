@@ -24,6 +24,8 @@ from typing import Any
 
 import yaml
 
+from tests.pg import requires_postgres
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "ci.yml"
@@ -371,23 +373,33 @@ def fix_brief(
     *,
     pull: bool = True,
     arrange: Callable[[Any, str], None] | None = None,
+    connect: Callable[[], Any] | None = None,
+    after: Callable[[Any, str], None] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Launch the fix Job of an item whose work branch head has `checks` (name, conclusion,
     log, and the fake's other check arguments), through the launcher wired to the lane's CI
     adapter over the deployed port (the `Apps` router over the GitHub App's client), and give
     the brief it wrote. Each run is a job of workflow run 77, attempt 1, unless it says
-    otherwise. `pull`: the work branch has its pull request open (else it is only pushed)."""
+    otherwise. `pull`: the work branch has its pull request open (else it is only pushed).
+    `connect`: the lane's database, where the adapter keeps its reads. `after` is given the
+    world and the head once the brief is written."""
+    import dataclasses
     import json
 
     from sortyard.lane.github import CiAdapter, branch_of
     from sortyard.lane.jobs import BRIEF_KEY
     from sortyard.lane.worker import job_name
+    from sortyard.services.check_output import CheckOutput
     from sortyard.services.github_apps import Apps
+    from tests.fake_github import APP_ID, PEM
     from tests.test_lane_worker import TENANT, call
     from tests.test_lane_worker import world as cluster
     from tests.test_red_carries_failure import world as github
 
     with github() as g, cluster() as w:
+        if connect is not None:
+            port = CheckOutput(APP_ID, PEM, base_url=g.port._base, connect=connect)
+            g = dataclasses.replace(g, port=port)
         g.fake.granted["walwarden"]["actions"] = "read"
         head = g.open().head if pull else g.fake.push(g.repo, branch_of("ITEM-1"))
         for name, conclusion, log, *more in checks:
@@ -400,6 +412,8 @@ def fix_brief(
         written: dict[str, Any] = json.loads(
             w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
         )
+        if after is not None:
+            after(g, head)
         return written, head
 
 
@@ -529,6 +543,91 @@ def test_an_older_parse_kept_without_error_ids_is_read_again() -> None:
         arrange=kept_by_older_release,
     )
     assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+STEP = ("Run pytest", "failure")
+
+
+def test_a_refreshed_read_keeps_the_failed_steps_an_earlier_red_look_kept() -> None:
+    """The brief's fresh read of a job (ERROR ids an older parse missed) replaces the kept
+    parse's tests, never the failed steps a red look kept for its verdicts after the log is
+    gone: those kept in memory stay, and a job read first by the brief keeps its own."""
+    gone = "Upload results"
+
+    def kept_by_red_look(g: Any, head: str) -> None:
+        for run in g.repo.runs[head]:
+            kept = {"failed_steps": [gone], "failed_tests": []}
+            g.port._reads[(g.repo.full_name, run["id"])] = ("", kept)
+
+    def holds(steps: list[str]) -> Callable[[Any, str], None]:
+        def check(g: Any, head: str) -> None:
+            for run in g.repo.runs[head]:
+                read = g.port._reads[(g.repo.full_name, run["id"])][1]
+                assert read["failed_steps"] == steps
+                assert [t["test"] for t in read["failed_tests"]] == [ONE_TEST]
+
+        return check
+
+    log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
+    direction = {"finding": "a person's direction", "direction": "fix"}
+    run: Run = ("pytest (1)", "failure", log, {"steps": [STEP]})
+    made, _ = fix_brief("fixing", direction, [run], arrange=kept_by_red_look, after=holds([gone]))
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+    fix_brief("fixing", direction, [run], after=holds([STEP[0]]))
+
+
+def refreshed_in_database(connect: Callable[[], Any], blind: bool) -> None:
+    """A red look's read kept in the database is refreshed by the brief's; `blind`: the brief's
+    client does not see the row when it reads (kept between its read and its write)."""
+    import json
+
+    def kept_by_red_look(g: Any, head: str) -> None:
+        with connect() as conn:
+            for run in g.repo.runs[head]:
+                conn.execute("DELETE FROM sortyard.check_run_read WHERE run_id = %s", (run["id"],))
+                conn.execute(
+                    "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
+                    " VALUES (%s, %s, 'old', %s)",
+                    (
+                        g.repo.full_name,
+                        run["id"],
+                        json.dumps({"failed_steps": ["Upload"], "failed_tests": []}),
+                    ),
+                )
+        if blind:
+            g.port._kept = lambda *args: None
+
+    def in_database(g: Any, head: str) -> None:
+        with connect() as conn:
+            for run in g.repo.runs[head]:
+                row = conn.execute(
+                    "SELECT failure FROM sortyard.check_run_read WHERE run_id = %s", (run["id"],)
+                ).fetchone()
+                assert row is not None
+                assert row[0]["failed_steps"] == ["Upload"], blind
+                assert [t["test"] for t in row[0]["failed_tests"]] == [ONE_TEST]
+
+    made, _ = fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [("pytest (1)", "failure", pytest_log(f"ERROR {ONE_TEST} - KeyError"))],
+        arrange=kept_by_red_look,
+        connect=connect,
+        after=in_database,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
+
+
+@requires_postgres
+def test_a_refreshed_read_keeps_the_failed_steps_kept_in_the_database() -> None:
+    """A red look's read kept in the database (failed steps, a parse without ERROR ids) is
+    refreshed by the brief's read with its tests, its failed steps kept, whether the brief's
+    client read the row first or not."""
+    from tests.kernel_db import database
+
+    for connect in database():
+        refreshed_in_database(connect, blind=False)
+        refreshed_in_database(connect, blind=True)
 
 
 def test_the_ci_section_of_a_brief_with_hundreds_of_jobs_stays_small() -> None:
