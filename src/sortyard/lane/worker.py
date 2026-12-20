@@ -2110,7 +2110,7 @@ def fix_diff_bounded(
         return {"outcome": "approved", "detail": {**kept, "noticed": noticed, "fix_diff": record}}
     # On a hold every held finding still open, of any kind, stays the item's: what the next
     # review is handed by ID (`Items.last_findings`), the ordinary ones too (rule b).
-    kept["held_open"] = list(open_held)
+    kept["held_open"] = [*open_held, *(f for f in held if f not in open_held)]
     if unreadable:  # answers nothing: every held finding stays open, and a person reads it (R9)
         held = [*open_held, *(f for f in new if f.get("kind") in BLOCKING)]
         took = takes if isinstance(takes, list) else []
