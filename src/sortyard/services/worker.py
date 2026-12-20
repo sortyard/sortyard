@@ -90,6 +90,15 @@ A review agent command that exits `REFUSED_STATUS` (76) with an answer whose las
 `REFUSED_REASON` characters, read only from the attested answer. It carries no verdict and no
 findings. That status in another mode, or with no such line, is a failed result.
 
+A review, design or design-review Job's brief text is rendered once (`brief_text`), and its
+bytes' SHA-256 and length are sealed in the sentinel and given to the agent command
+(`SORTYARD_BRIEF_SHA256`, `SORTYARD_BRIEF_BYTES`; sy-review-seal-at-stdin). The wrapper passes
+those bytes to the reviewer unchanged, at the start of its standard input, and anything it adds
+follows them as a separate part; before the reviewer runs, the bytes at its stdin are checked
+against the seal (`sortyard-worker gate PROGRAM..`, or estate-agent's copy of the check). On a
+mismatch the reviewer never runs and the command exits `TAMPERED_STATUS` (77) with
+`{"tampered":{..}}` last: `push` reports a failed result whose reason says it was tampered.
+
 A fix whose brief names the item's earlier rounds (`history`, table version 7: SY-DEC-034) is
 told what each changed on the branch: `clone` reads each round's commit subjects and diffstat
 from the bare clone (beyond the head the round before left, the base branch for the first),

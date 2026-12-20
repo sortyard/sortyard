@@ -1283,6 +1283,66 @@ def capacity_line(done):
     return said["capacity"]["reset"]
 
 
+class BriefSeal(Case):
+    """sortyard sy-review-seal-at-stdin: the brief the worker sealed reaches Codex's standard
+    input unchanged, ahead of what this command adds, and a brief that does not match its seal
+    never reaches Codex: exit 77, with the tampered line the worker reads last."""
+
+    ANSWERS = {
+        "review": Review.APPROVE,
+        "design": Design.DESIGN,
+        "design-review": Design.APPROVED,
+    }
+
+    def seal(self, text):
+        data = text.encode()
+        return {
+            "SORTYARD_BRIEF_SHA256": hashlib.sha256(data).hexdigest(),
+            "SORTYARD_BRIEF_BYTES": str(len(data)),
+        }
+
+    def run_sealed(self, mode, seal):
+        return self.run_agent(
+            mode,
+            "answer",
+            brief=brief_text(mode),
+            FAKE_CLAUDE_MODE="review",
+            FAKE_CLAUDE_ANSWER=self.ANSWERS[mode],
+            **seal,
+        )
+
+    def test_codex_reads_the_sealed_brief_whole_then_what_the_command_adds(self):
+        for mode in self.ANSWERS:
+            with self.subTest(mode=mode):
+                self.checkout(mode)
+                seal = self.seal(brief_text(mode))
+                done = self.run_sealed(mode, seal)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                given = (self.log / "prompt.txt").read_bytes()
+                size = int(seal["SORTYARD_BRIEF_BYTES"])
+                self.assertEqual(
+                    hashlib.sha256(given[:size]).hexdigest(), seal["SORTYARD_BRIEF_SHA256"]
+                )
+                self.assertGreater(len(given), size)  # the command's own part, after it
+
+    def test_a_brief_that_does_not_match_its_seal_never_reaches_codex(self):
+        for mode in self.ANSWERS:
+            for seal in (
+                self.seal("another brief\n"),
+                {"SORTYARD_BRIEF_SHA256": "0" * 64},
+                {**self.seal(brief_text(mode)), "SORTYARD_BRIEF_BYTES": "many"},
+            ):
+                with self.subTest(mode=mode, seal=seal):
+                    self.checkout(mode)
+                    shutil.rmtree(self.log, ignore_errors=True)
+                    self.log.mkdir(parents=True, exist_ok=True)
+                    done = self.run_sealed(mode, seal)
+                    self.assertEqual(done.returncode, 77, done.stderr)
+                    self.assertFalse(self.claude_ran())
+                    said = json.loads(done.stdout.strip().splitlines()[-1])
+                    self.assertIn("stdin", said["tampered"])
+
+
 class Verify(Case):
     """A verify round (the brief at SORTYARD_BRIEF names `recorded`) asks Codex for the verify
     answer and prints one the worker entry point reads; a full review is as it was."""

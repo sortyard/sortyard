@@ -106,7 +106,8 @@ review mode reads a refusal; in every other mode it is exit 1.
 
 Standard library, and AttestedOutput of the Sortyard worker entry point. Exit status: 0 done,
 1 failed (the reason is the last line on standard error), 2 usage, 75 the model account is out
-of capacity, 76 Codex refused the review, 124 the time limit passed or the run was stopped (for a build or fix: with its
+of capacity, 76 Codex refused the review, 77 the brief at Codex's
+stdin is not the one the worker sealed, 124 the time limit passed or the run was stopped (for a build or fix: with its
 work committed and every guard passed), 128 + N stopped by signal N otherwise.
 """
 
@@ -117,6 +118,8 @@ import base64
 import contextlib
 import ctypes
 import fnmatch
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -587,6 +590,46 @@ class AgentError(Exception):
     """The run failed; the message is the reason."""
 
     status = 1
+
+
+# The brief seal (sortyard sy-review-seal-at-stdin): a review, design or design-review Job's
+# worker seals the brief text it gives this command on standard input, and names its SHA-256 and
+# its length in bytes here. Codex is given those bytes unchanged, at the start of its standard
+# input; what this command adds follows them, apart. Before Codex runs, the start of its input is
+# checked against the seal (`brief_tampered`); on a mismatch Codex never runs, and this command
+# exits TAMPERED_STATUS with `{"tampered":{..}}` last on its output, which the worker reports.
+BRIEF_SHA256_ENV, BRIEF_BYTES_ENV = "SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES"
+TAMPERED_STATUS = 77
+
+
+class Tampered(AgentError):
+    """The bytes at Codex's standard input do not start with the brief the worker sealed."""
+
+    status = TAMPERED_STATUS
+
+    def __init__(self, found: dict[str, str]) -> None:
+        super().__init__(f"the brief at the reviewer's stdin is not the sealed one: {found}")
+        self.found = found
+
+
+def brief_tampered(stdin: bytes) -> dict[str, str] | None:
+    """None when `stdin` starts with the sealed brief, or when no worker sealed one (neither
+    variable is set: this command run by hand). Otherwise what was found: a seal that is set but
+    unreadable, or longer than the input, is a mismatch, never a pass."""
+    sealed, size = os.environ.get(BRIEF_SHA256_ENV), os.environ.get(BRIEF_BYTES_ENV)
+    if sealed is None and size is None:
+        return None
+    try:
+        length = int(size or "")
+    except ValueError:
+        length = -1
+    if not sealed or length < 0 or length > len(stdin):
+        got = hashlib.sha256(stdin).hexdigest()
+        return {"stdin": got, "sealed": str(sealed or ""), "reason": "no brief seal to match"}
+    got = hashlib.sha256(stdin[:length]).hexdigest()
+    if hmac.compare_digest(got.encode(), sealed.encode()):
+        return None
+    return {"stdin": got, "sealed": sealed, "reason": "the brief at stdin is not the sealed one"}
 
 
 class TimeLimit(AgentError):
@@ -1252,7 +1295,10 @@ def run_attested(
     # documentation). Neither file is read for the answer: standard error is only shown.
     with tempfile.TemporaryDirectory(dir=home / "tmp", prefix="run-") as scratch:
         files = {part: pathlib.Path(scratch) / part for part in ("in", "err")}
-        files["in"].write_bytes(prompt.encode("utf-8", "replace"))
+        given = prompt.encode("utf-8", "replace")
+        if name == "Codex" and (found := brief_tampered(given)) is not None:
+            raise Tampered(found)  # before Codex runs: it never reads an altered brief
+        files["in"].write_bytes(given)
         timed_out, said_bytes = False, b""
         with (
             files["in"].open("rb") as stdin,
@@ -1690,6 +1736,12 @@ def keep_work(mode: str, brief: str, branch: str, ref: str, start: str, wip: boo
     return 0
 
 
+def unchanged(brief: str) -> str:
+    """The brief as given, whole, then a line break when it has none: the part of Codex's input
+    this command adds starts after it (the brief seal)."""
+    return brief if brief.endswith("\n") else brief + "\n"
+
+
 def review(brief: str, auth: str, limit: float) -> int:
     """Run Codex on the brief and the diff, and print an answer the worker can read."""
     named = re.search(r"^Base branch: (\S+?)\.(?:\s|$)", brief, re.MULTILINE)
@@ -1717,9 +1769,8 @@ def review(brief: str, auth: str, limit: float) -> int:
         "key left out is not fixed; fixed holds only true or false; evidence (each command "
         "you ran and what it showed) is not empty."
     )
-    prompt = "\n".join(
+    prompt = unchanged(brief) + "\n".join(
         [
-            brief.rstrip(),
             "",
             f"The clone is checked out, detached, at the head of the change ({head}).",
             f"The change is `git diff {base}...HEAD`; its commits are `git log {base}..HEAD`.",
@@ -1773,9 +1824,8 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     own answer (`ANSWER_LINES`)."""
     head = git("rev-parse", "--verify", "HEAD^{commit}")
     tracked = git("status", "--porcelain", "--untracked-files=no")
-    prompt = "\n".join(
+    prompt = unchanged(brief) + "\n".join(
         [
-            brief.rstrip(),
             "",
             f"The clone is checked out, detached, at the base ({head}).",
             "You may read any file and run the tests. Do not edit, create or delete files, "
@@ -1957,6 +2007,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"capacity": {"reset": error.reset}}), flush=True)
         if isinstance(error, Refused) and args.mode == "review":  # the worker reads this line
             print(json.dumps({"refused": {"reason": error.reason}}), flush=True)
+        if isinstance(error, Tampered):  # the worker reads this line (the brief seal)
+            print(json.dumps({"tampered": error.found}), flush=True)
         return error.status
 
 
