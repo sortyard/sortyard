@@ -17988,6 +17988,13 @@
                                 "items": {
                                   "type": "string"
                                 }
+                              },
+                              "scope_growth_paths": {
+                                "description": "On a review stay after a fix, each file the fix changed outside the item's listed scope, as `<kind>: <path>` (recorded as noticed, never held for a person). Credential-shaped text is masked as `***`.",
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             }
                           },

@@ -9963,6 +9963,13 @@
                  "pull": {
                   "description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).",
                   "type": "integer"
+                 },
+                 "scope_growth_paths": {
+                  "description": "On a review stay after a fix, each file the fix changed outside the item's listed scope, as `<kind>: <path>` (recorded as noticed, never held for a person). Credential-shaped text is masked as `***`.",
+                  "items": {
+                   "type": "string"
+                  },
+                  "type": "array"
                  }
                 },
                 "type": "object"
