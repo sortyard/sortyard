@@ -3538,6 +3538,9 @@ class Launcher:
         if (status is None or status.phase != RUNNING) and (on := self._handed(name)) != name:
             status, name = self._jobs.status(on), on
         if status is not None and status.phase == RUNNING:
+            # Still suspended as its launch made it (its publication failed, or its reply was
+            # lost): published now, under the hold of this exact stay, or never.
+            self._republish(tenant, item, dispatch, name)
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if (
                 minted is not None
@@ -3834,8 +3837,9 @@ class Launcher:
 
         A read that fails is not a collection: kept (False). A delete the cluster refuses of a
         Job collected already raises `JobsError` (nothing of it is lost). A Job whose pod never
-        started is recorded as such only here, once it was deleted: no look that deletes
-        nothing (`collect_only`, the log collector's) records it."""
+        started is recorded as such only here, once its release is done and just before its
+        delete is sent: no look that deletes nothing (`collect_only`, the log collector's)
+        records it."""
         try:
             final, status, number = self._collected(tenant, item, job)
         except JobsError:  # not read: not collected
@@ -3852,16 +3856,14 @@ class Launcher:
             # result, no evidence, lost to a delete).
             if not self._pre_gate_collected(tenant, item, number, job, status):
                 return False
+
+            def collected(held: Mapping[str, Any]) -> None:  # just before its delete is sent
+                self._deleted_collected(tenant, item, job, number, held)
+
             try:
-                held = self._jobs.get(job)  # its labels, read before it is deleted
-            except JobsError:
-                return False
-            try:
-                deleted = self._jobs.delete_collected(job, status)
+                self._jobs.delete_collected(job, status, deleting=collected)
             except Uncollected:  # a pod appeared or changed since the proof: kept
                 return False
-            if deleted is not False:  # recorded by the one sweep that deleted it
-                self._deleted_collected(tenant, item, job, number, held)
             return True
         # A release interrupted after its pods were let go (`JobStatus.released`): its results
         # were collected, and its log read to its end, before its release record was written
@@ -3874,20 +3876,28 @@ class Launcher:
                     return False
             except JobsError:
                 return False
+        # The one exception (its pod never started), or a release resumed: recorded once its
+        # release is done and just before its Job's delete is sent (`deleting`), never after
+        # it, so neither a lost reply nor a stop after the delete loses the record; a delete
+        # that fails after it leaves the Job, released, which the next sweep deletes.
+        record: Callable[[Mapping[str, Any]], None] | None = None
+        if status.unstarted:
+
+            def record(held: Mapping[str, Any]) -> None:
+                self._deleted_unstarted(tenant, item, job, held)
+
+        elif resumed:
+
+            def record(held: Mapping[str, Any]) -> None:
+                self._deleted_released(tenant, item, job, held)
+
         try:
-            held = self._jobs.get(job) if status.unstarted or resumed else None
-        except JobsError:
-            return False
-        try:
-            deleted = self._jobs.delete_collected(job, status)
+            if record is None:
+                self._jobs.delete_collected(job, status)
+            else:
+                self._jobs.delete_collected(job, status, deleting=record)
         except Uncollected:  # a pod not collected as read: kept, collected again
             return False
-        if deleted is False:  # gone already, or another sweep deleted it: it records it
-            return True
-        if status.unstarted:  # the one exception: recorded once it was deleted, and only then
-            self._deleted_unstarted(tenant, item, job, held)
-        elif resumed:
-            self._deleted_released(tenant, item, job, held)
         return True
 
     def collect_only(self, tenant: str, item: str) -> None:
@@ -3961,6 +3971,19 @@ class Launcher:
                 self._revoke(token)
         finally:
             self._jobs.stale_secret(name)
+
+    def _republish(self, tenant: str, item: str, dispatch: int, name: str) -> None:
+        """Publish the Job `name` of the stay of `dispatch` when it is still suspended as its
+        launch made it, only under that stay's hold (`Jobs.publish`): a first launch's or a
+        failover's publication that failed is retried on the stay's next observation, and a
+        Job whose stay closed first is never published (released as never started)."""
+        publish = getattr(self._jobs, "publish", None)
+        job = self._jobs.get(name) if publish is not None else None
+        if job is None or not (job.get("spec") or {}).get("suspend"):
+            return
+        with self._held(tenant, item, dispatch) as hold:
+            if hold and publish is not None:
+                publish(name, hold.still)
 
     @contextmanager
     def _held(self, tenant: str, item: str, dispatch: int) -> Iterator[Any]:
@@ -4138,6 +4161,7 @@ def probes(
     timeout: float = 5.0,
     choose: Callable[[str], Mapping[str, Any] | None] | None = None,
     gate: drain.Gate | None = None,
+    holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
 ) -> dict[str, Probe]:
     """The `secret`, `service` and `worker-image` probes of the preflight.
 
@@ -4184,7 +4208,12 @@ def probes(
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
     in_worker = WorkerProbe(
-        jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None), gate=gate
+        jobs,
+        config,
+        choose=choose,
+        fetch=getattr(credentials, "fetch", None),
+        gate=gate,
+        holding=holding,
     )
     return {
         SECRET: ForTenant(secret),
@@ -4315,8 +4344,13 @@ class WorkerProbe:
         clock: Callable[[], float] = time.monotonic,
         fetch: Callable[[str], Mapping[str, bytes]] | None = None,
         gate: drain.Gate | None = None,
+        holding: Callable[[str, str, int], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._jobs, self._config, self._choose = jobs, config, choose
+        # The kernel's hold of an item's open stay (`Items.holding_open`): an item's probe Job
+        # is made and published only under the hold of the planning dispatch it is for, as a
+        # work Job is (`Launcher._held`), so a late or retried planner call starts none.
+        self._holding = holding
         # Reads the value a stored credential was chosen on, copied into the probe's own
         # Secret at launch (`chosen_value`).
         self._fetch = fetch
@@ -4362,14 +4396,25 @@ class WorkerProbe:
             if self._gate is not None and tenant and not self._jobs.get(name)
             else nullcontext()
         )
+        held = (
+            self._holding(tenant, item, dispatch)
+            if self._holding is not None and tenant and item
+            else nullcontext(None)
+        )
         try:
-            with gated:  # raises drain.Drained: no probe Job while a drain is in force
+            with (
+                held as hold,
+                gated,
+            ):  # raises drain.Drained: no probe Job while a drain is in force
+                if hold is not None and not hold:
+                    return failed(f"the probe Job {name} was not made: its dispatch is closed")
                 self._jobs.launch(
                     job,
                     brief=json.dumps(made),
                     token=lambda: "",
                     stamp=datetime.now(UTC).isoformat(),
                     credential=lambda held: chosen_value(self._fetch, held, self._config),
+                    still=None if hold is None else hold.still,
                 )
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")

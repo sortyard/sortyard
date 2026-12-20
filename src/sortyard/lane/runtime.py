@@ -537,6 +537,7 @@ def build(
                 credentials,
                 choose=lambda tenant: launcher.choice(tenant, BUILD),
                 gate=gate,
+                holding=items.holding_open,
             ),
             **probes,
         },

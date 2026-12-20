@@ -87,6 +87,10 @@ COLLECT_FINALIZER = "sortyard.dev/collect"
 # the Job, recording that release, rather than reading it as one that never had a pod. A held
 # Job whose pods are gone with no record was never proven collected: it is kept.
 RELEASED = "sortyard.dev/released"
+# On a worker Job: written (a new value each time) after a publication that had no answer, so
+# that publication, made as the version read before it, can never commit after it
+# (`KubeJobs._fence`).
+FENCED = "sortyard.dev/publication-fenced"
 # A pod's log is plain text, but the API server negotiates the log subresource as an object:
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
@@ -199,6 +203,12 @@ class Jobs(Protocol):
         (after a lost reply, say) publishes a Job still suspended only on the same answer.
         """
 
+    def publish(self, name: str, still: Callable[[], bool] | None) -> None:
+        """Publish the Job `name` when it is still suspended as its launch made it (one whose
+        publication failed, or was never tried: a launch's reply lost), on the same terms as
+        `launch` does: only while `still()` says its stay is open and held, never one being
+        released. A Job gone, ended or already published is left as it is."""
+
     def get(self, name: str) -> Mapping[str, Any] | None:
         """The Job's manifest as the cluster holds it, or nothing when no Job has the name."""
 
@@ -218,7 +228,13 @@ class Jobs(Protocol):
         """The Job's status with what each of its pods' containers that has ended wrote, read
         fresh, whatever its Job-level condition says; nothing when no Job has the name."""
 
-    def delete_collected(self, name: str, collected: JobStatus) -> bool:
+    def delete_collected(
+        self,
+        name: str,
+        collected: JobStatus,
+        *,
+        deleting: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> bool:
         """Delete the Job with its pods, brief and per-job secret, letting go only the pod
         versions `collected` read, each final; anything else listed now refuses the whole
         delete (`Uncollected`). The port's one delete of a Job: its one caller is R4's rule
@@ -342,6 +358,17 @@ def _reports(message: str) -> bool:
     except ValueError:
         return False
     return isinstance(said, dict) and isinstance(said.get("outcome"), str)
+
+
+def _holds(still: Callable[[], bool] | None) -> bool:
+    """Whether the stay a publication is made for is open and held now (`still`): no answer
+    (its hold's connection lost, so the stay may have closed since) is not held."""
+    if still is None:
+        return True
+    try:
+        return bool(still())
+    except Exception:
+        return False
 
 
 def _release_record(job: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -544,6 +571,11 @@ class KubeJobs:
         self._publish(current, still)
         return created is not None
 
+    def publish(self, name: str, still: Callable[[], bool] | None) -> None:
+        current = self.get(name)
+        if current is not None:
+            self._publish(current, still)
+
     def _publish(self, current: Mapping[str, Any], still: Callable[[], bool] | None) -> None:
         """Let the Job `current` (as read, with its brief and secrets in place) make its pod:
         take its suspension off, as the version read and only while `still()` says the stay
@@ -564,13 +596,45 @@ class KubeJobs:
                 return  # being released (suspended by `_release`): never started again
             if not (job.get("spec") or {}).get("suspend"):
                 return  # published already (a retry after a lost reply), or never suspended
-            if still is not None and not still():
+            if not _holds(still):
                 return  # its stay closed: it stays suspended, and is released as never started
             patch = {"metadata": {"resourceVersion": held.get("resourceVersion")}}
             patch["spec"] = {"suspend": False}
-            if self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH):
+            try:
+                done = self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH)
+            except JobsError:
+                # No answer (a timeout, a lost reply, a 5xx): the request may still be pending
+                # at the API server, to commit later, after the stay closed. Fenced at commit:
+                self._fence(path, still)
+                raise
+            if done:
+                # Its commit came before its reply; the stay was open and held then only when
+                # it still is now (the hold is lost for good once its connection is): otherwise
+                # it may have committed after the stay closed, and it is suspended again.
+                if not _holds(still):
+                    self._suspend(path)
                 return
         raise JobsError(f"PATCH {path} failed: its version kept moving")
+
+    def _fence(self, path: str, still: Callable[[], bool] | None) -> None:
+        """After a publication of the Job at `path` that had no answer: a write that moves the
+        Job's version (an annotation no other write sets, a new value each time), so that the
+        publication, made as the version read, can never commit after it (409 at the API
+        server), whenever it lands. Then, should it have committed before, while the stay's
+        hold may already have been lost, the Job is suspended again: no Job starts on a
+        publication its stay did not hold at commit."""
+        value = base64.b32encode(os.urandom(10)).decode().lower()
+        fence = {"metadata": {"annotations": {FENCED: value}}}
+        self._call("PATCH", path, fence, absent=404, content=MERGE_PATCH)
+        job = self.get(path.rsplit("/", 1)[-1])
+        if job is not None and not (job.get("spec") or {}).get("suspend") and not _holds(still):
+            self._suspend(path)
+
+    def _suspend(self, path: str) -> None:
+        """Suspend the Job at `path` again, whatever its version (its controller makes no pod
+        after it, and deletes those not started): a publication its stay may not have held."""
+        patch = {"spec": {"suspend": True}}
+        self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
@@ -652,7 +716,6 @@ class KubeJobs:
         record = _release_record(job)
         recorded = {str(u) for u in (record or {}).get("pods") or ()}
         listed = {str((pod.get("metadata") or {}).get("uid")) for pod in pods}
-        released = quiet and held and record is not None and listed <= recorded
         # Held, ended, no pod and no record: it never had a pod only when its controller counted
         # none (no pod active, succeeded or failed: one it made and lost is always counted).
         # Any count is a pod let go with no record of its collection (by hand, or a kernel
@@ -664,6 +727,10 @@ class KubeJobs:
         counted = any(counts.get(key) for key in ("active", "terminating", "succeeded", "failed"))
         uncounted = counts.get("uncountedTerminatedPods") or {}
         counted = counted or any(uncounted.get(key) for key in ("succeeded", "failed"))
+        released = quiet and held and record is not None and listed <= recorded
+        # A record naming no pod is one a release wrote as it began (`_release`, suspending a
+        # Job none of whose pods was ever counted): it proves nothing of a pod counted since.
+        released = released and (bool(recorded) or not counted)
         bare = not pods and quiet and held and record is None and not counted
         # Counted: none listed is left to read, and none proven collected (`lost`).
         lost = not pods and quiet and held and record is None and counted
@@ -775,7 +842,13 @@ class KubeJobs:
         options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
         self._call("DELETE", path, options, absent=(404, 409))
 
-    def delete_collected(self, name: str, collected: JobStatus) -> bool:
+    def delete_collected(
+        self,
+        name: str,
+        collected: JobStatus,
+        *,
+        deleting: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> bool:
         """Delete the Job with everything it made, once its pods are let go: only the pod
         versions `collected` read (`results`), each final, are; any other pod listed now (a
         replacement, one changed since the read, one whose container still runs) refuses the
@@ -799,6 +872,11 @@ class KubeJobs:
         self._delete(f"{self._core}/configmaps/{name}")
         if job is None:  # only the Job read, never one made again under its name
             return False
+        if deleting is not None:
+            # Its record (an audit) before the delete request, never after: a delete whose
+            # reply is lost, or a process stopped after it, leaves no Job to record it from.
+            # A delete that fails after it leaves the Job, released, for the next sweep.
+            deleting(job)
         uid = (job.get("metadata") or {}).get("uid")
         options = {"propagationPolicy": "Background", "preconditions": {"uid": uid}}
         path = f"{self._batch}/jobs/{name}"
@@ -821,12 +899,32 @@ class KubeJobs:
                     f"DELETE {self._batch}/jobs/{name} refused: it is still active, its"
                     " controller can add pods (kept)"
                 )
-            # The one exception: suspended first, so no pod is made after the list below.
+            # The one exception: suspended first, so no pod is made after the list below, and
+            # its release recorded in the same write (as the version read), so it always moves
+            # the Job's version: a publication (`_publish`) read before it is refused at commit
+            # (409, its version is gone), and one read after it finds the record and publishes
+            # nothing. A publication that committed first moves the version, so this write is
+            # refused, and the Job, published, is kept and collected under the normal rules.
             meta = job.get("metadata") or {}
-            patch = {"metadata": {"resourceVersion": meta.get("resourceVersion")}}
+            previous = _release_record(job) or {}
+            began = {
+                "pods": sorted(str(u) for u in previous.get("pods") or ()),
+                "unstarted": bool(previous.get("unstarted", True)),
+            }
+            patch = {
+                "metadata": {
+                    "annotations": {RELEASED: json.dumps(began, separators=(",", ":"))},
+                    "resourceVersion": meta.get("resourceVersion"),
+                }
+            }
             patch["spec"] = {"suspend": True}
             path = f"{self._batch}/jobs/{name}"
-            job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) or job
+            try:
+                job = self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
+            except JobsError as error:
+                raise Uncollected(f"{name} changed while its release began (kept)") from error
+            if job is None:
+                raise Uncollected(f"{name} is gone before its release was recorded (kept)")
             suspended = True
         pods = list(self._labelled(f"{self._core}/pods", JOB_LABEL, name))
         taken = {(pod.uid, pod.version) for pod in collected.pods if pod.final}

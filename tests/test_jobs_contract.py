@@ -31,6 +31,7 @@ from sortyard.lane.jobs import (
     JobsError,
     JobStatus,
     KubeJobs,
+    Uncollected,
 )
 from sortyard.lane.worker import WorkerConfig, job_name, manifest
 from tests.fake_jobs import (
@@ -815,3 +816,183 @@ def test_case_3_a_bound_pod_whose_configmap_is_gone_is_not_released_as_never_sta
             assert _sweep(launcher) == [name]
             assert w.cluster.names("job") == [name] and _pods(w, name) == [pod]
             assert _deletions(connect, name) == []
+
+
+def _kernel_stay(connect: Any, launcher: Any) -> Any:
+    """The kernel's own hold of a real item's open stay (`Items.holding_open`, its row share-
+    locked on PostgreSQL), standing in for ITEM-1's dispatch 1: the workflow's record step
+    (`enter`) closes it, and only once no one holds the row. Answers (items, the item, its
+    dispatch, the holds taken)."""
+    from sortyard.kernel.store import Items
+    from tests.api_harness import WS
+    from tests.kernel_db import admitted, enter
+
+    admitted(connect, {LANE.name: LANE}, "R", lane=LANE.name)
+    enter(connect, "R", "admitted")
+    building = enter(connect, "R", "building")
+    items = Items(connect)
+    holds: list[Any] = []
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def holding(tenant: str, item: str, dispatch: int) -> Any:
+        with items.holding_open(WS, "R", building if dispatch == 1 else -1) as hold:
+            holds.append(hold)
+            yield hold
+
+    launcher._holding = holding
+    return items, building, holds
+
+
+def _lose_and_close(connect: Any, holds: list[Any]) -> None:
+    """PostgreSQL drops the connection of the launch's hold (a restart or failover), and with
+    it the row's lock; the workflow then closes the stay (its record step)."""
+    from tests.kernel_db import enter
+
+    with connect() as admin:
+        admin.execute("SELECT pg_terminate_backend(%s)", (holds[-1]._conn.info.backend_pid,))
+    enter(connect, "R", "reviewing")
+
+
+@requires_postgres
+def test_case_1_a_publication_in_flight_when_the_hold_is_lost_and_the_stay_closes_starts_none() -> (
+    None
+):
+    """CASE 1, through the launch and the kernel's real hold: the publication is sent, its
+    hold's connection is lost and the workflow closes the stay, and the request has no answer
+    (still pending at the API server). The launch fences it: when the API server commits it
+    later, it is refused (409), and the Job never makes a pod; the item's end releases it as
+    never started, with its audit record."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            items, building, holds = _kernel_stay(connect, launcher)
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.defer.add(("PATCH", "job", name))
+            w.cluster.before[("PATCH", f"/jobs/{name}")] = functools.partial(
+                _lose_and_close, connect, holds
+            )
+            with pytest.raises(Exception):  # noqa: B017 - the hold's connection, or the PATCH
+                launcher.launch(stay(1))
+            assert not items.stay_open("ws-a", "R", building)
+            assert w.cluster.land() == [409]  # the publication commits late: refused
+            assert w.cluster.get("job", name)["spec"]["suspend"] is True
+            assert _pods(w, name) == []
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == [] and _deletions(connect, name) == [NEVER]
+
+
+@requires_postgres
+def test_case_1_a_publication_that_committed_after_its_hold_was_lost_is_suspended_again() -> None:
+    """CASE 1: the publication commits, but the launch's hold was lost while it was in flight
+    and the stay closed: the launch cannot know it committed while the stay was open, so the
+    Job is suspended again at once, its pod (never bound) removed, and the item's end releases
+    it as never started."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _items, _building, holds = _kernel_stay(connect, launcher)
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.before[("PATCH", f"/jobs/{name}")] = functools.partial(
+                _lose_and_close, connect, holds
+            )
+            import contextlib
+
+            import psycopg
+
+            with contextlib.suppress(psycopg.OperationalError):  # the hold's connection, gone
+                launcher.launch(stay(1))
+            assert w.cluster.names("job") == [name]
+            assert w.cluster.get("job", name)["spec"]["suspend"] is True
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == [] and _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("closes", [False, True])
+@requires_postgres
+def test_case_2_a_publication_that_failed_is_retried_by_the_next_observation_of_its_open_stay(
+    closes: bool,
+) -> None:
+    """CASE 2: the publication fails (the API server is down); the stay's next observation
+    publishes the Job under the stay's hold, and once the stay closed, an observation (or a
+    failover's) publishes nothing: the Job never starts."""
+    from sortyard.lane.jobs import JobsError
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.refuse_named[("PATCH", "job", name)] = 503
+            with pytest.raises(JobsError):
+                launcher.launch(stay(1))
+            del w.cluster.refuse_named[("PATCH", "job", name)]
+            if closes:
+                held.close()
+            launcher.observe(stay(1))
+            suspended = w.cluster.get("job", name)["spec"]["suspend"]
+            assert suspended is closes and len(_pods(w, name)) == (0 if closes else 1)
+
+
+@pytest.mark.parametrize("publish_first", [True, False])
+def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_published(
+    publish_first: bool,
+) -> None:
+    """CASE 1: the item's end releases a suspended Job while a retried launch publishes it.
+    Whichever commits first wins at the API server: a publication that commits first keeps the
+    Job (it may start: collected under the normal rules), and a release that commits first
+    refuses the publication, so the Job never starts and is released as never started."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        name = "sy-race-1"
+        jobs.launch(job(name), brief="{}", token=mint, stamp="1", still=lambda: False)
+        assert cluster.get("job", name)["spec"]["suspend"] is True
+        status = jobs.results(name)
+        assert status is not None and status.unstarted and status.final
+        if publish_first:
+            cluster.before[("PATCH", f"/jobs/{name}")] = lambda: jobs.publish(name, lambda: True)
+            with pytest.raises(Uncollected):
+                jobs.delete_collected(name, status)
+            assert cluster.names("job") == [name]
+            assert cluster.get("job", name)["spec"]["suspend"] is False
+            assert len([p for p in cluster.names("pod") if p.startswith(name)]) == 1
+        else:
+            cluster.before[("PATCH", f"/jobs/{name}")] = lambda: jobs.delete_collected(name, status)
+            jobs.publish(name, lambda: True)
+            assert cluster.names("job") == []
+            assert not [p for p in cluster.names("pod") if p.startswith(name)]
+
+
+@pytest.mark.parametrize("stage", ["build", "fix", "review"])
+@requires_postgres
+def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lost(
+    stage: str,
+) -> None:
+    """CASE 1: release deletes a Job whose stay closed before it was published, and the delete
+    commits with its reply lost: the never-started audit record is there all the same, for a
+    stage whose run is bound and for one whose run has no binding."""
+    from sortyard.lane.worker import STAGE_LABEL
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            held = _Stay()
+            launcher._holding = held.holding
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.before[("POST", "/configmaps")] = held.close
+            assert launcher.launch(stay(1)) is None
+            w.cluster.objects[("job", name)]["metadata"]["labels"][STAGE_LABEL] = stage
+            w.cluster.defer.add(("DELETE", "job", name))
+            assert str(_sweep(launcher)).startswith("refused")
+            assert w.cluster.land() == [200]
+            assert w.cluster.names("job") == []
+            assert _deletions(connect, name) == [NEVER]
+            assert _sweep(launcher) == [] and _deletions(connect, name) == [NEVER]

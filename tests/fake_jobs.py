@@ -155,6 +155,11 @@ class FakeCluster:
     # request arrives, before the cluster acts on it (another client's requests in between: a
     # concurrent sweep).
     before: dict[tuple[str, str], Callable[[], None]] = field(default_factory=dict)
+    # Requests held in flight, once: (method, resource, name) whose first request is answered
+    # 504 (the client's timeout) and not acted on yet; `land` acts on them later, as an API
+    # server commits a request its client gave up on.
+    defer: set[tuple[str, str, str]] = field(default_factory=set)
+    in_flight: list[tuple[Any, ...]] = field(default_factory=list)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -316,6 +321,11 @@ class FakeCluster:
         if (method, resource, named) in self.refuse_named:
             status = self.refuse_named[(method, resource, named)]
             return self._status(status, "Forbidden", "refused by script")
+        if (method, resource, named) in self.defer:
+            self.defer.discard((method, resource, named))
+            held = (method, operation, where, query, headers, copy.deepcopy(request))
+            self.in_flight.append(held)
+            return self._status(504, "Timeout", "the request is still being processed")
         if resource == "podlog":
             # The API server answers the log to `*/*` (or a JSON type) and refuses
             # `text/plain` with 406, though the document says it produces it (README).
@@ -440,13 +450,16 @@ class FakeCluster:
             current["metadata"]["resourceVersion"] = str(self._serial)
             return 200, copy.deepcopy(current)
         if method == "PATCH" and resource == "job":
-            # A JSON merge patch of a Job's `spec.suspend` only, as the version read. Suspended,
-            # the Job controller makes no pod and deletes its active ones (a pod held until
-            # collected is only marked for deletion).
+            # A JSON merge patch of a Job's `spec.suspend` (with its annotations, as a release
+            # writes its record in the same patch), as the version read. Suspended, the Job
+            # controller makes no pod and deletes its active ones (a pod held until collected
+            # is only marked for deletion). As the API server does, a patch that changes
+            # nothing leaves the version as it is.
             meta = request.get("metadata") or {}
             if (
                 set(request) - {"metadata", "spec"}
-                or set(meta) - {"resourceVersion"}
+                or set(meta) - {"resourceVersion", "annotations"}
+                or not isinstance(meta.get("annotations", {}), dict)
                 or set(request.get("spec") or {}) != {"suspend"}
             ):
                 self.violations.append(f"{what}: the patch is not one the fake applies")
@@ -454,7 +467,16 @@ class FakeCluster:
             expected = meta.get("resourceVersion")
             if expected is not None and expected != current["metadata"].get("resourceVersion"):
                 return self._status(409, "Conflict", f'jobs "{name}": the object has been modified')
+            before = copy.deepcopy(current)
+            if "annotations" in meta:
+                merged = _merge(current["metadata"].get("annotations"), meta["annotations"])
+                if merged:
+                    current["metadata"]["annotations"] = merged
+                else:
+                    current["metadata"].pop("annotations", None)
             current["spec"]["suspend"] = bool(request["spec"]["suspend"])
+            if current == before:
+                return 200, copy.deepcopy(current)
             self._serial += 1
             current["metadata"]["resourceVersion"] = str(self._serial)
             if current["spec"]["suspend"]:
@@ -618,6 +640,13 @@ class FakeCluster:
         elif resource == "job":
             self._make_pod(stored)
         return 201, copy.deepcopy(stored)
+
+    def land(self) -> list[int]:
+        """Act on every request held in flight (`defer`), in the order sent, as the API server
+        commits them late: the status each was given."""
+        landed, self.in_flight = self.in_flight, []
+        with self._lock:
+            return [self._operate(*held)[0] for held in landed]
 
     def _make_pod(self, stored: dict[str, Any]) -> None:
         """The Job controller makes the Job's pod (bound to no node yet, pending)."""
