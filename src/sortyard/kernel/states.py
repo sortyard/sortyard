@@ -702,6 +702,26 @@ def load(text: str) -> StateTable:
                         f"that runs in fix mode: {list(FIX_MODE_STATES)})",
                     )
 
+    # The non-code workflow's delivery (sy-noncode-route): a state that records `delivered` is a
+    # terminal no item starts in, entered only by `accepted` from the delivery reviewer.
+    for state in states.values():
+        if state.lifecycle != DELIVERED:
+            continue
+        if not state.terminal or state.initial:
+            raise _fail(state.name, "a delivered state is a terminal no item starts in")
+        for other in states.values():
+            fallen = other.default.to if other.default is not None else None
+            if fallen == state.name or any(
+                target == state.name
+                and (outcome != ACCEPTED or other.owner != DELIVERY_REVIEWER_OWNER)
+                for outcome, target in other.next.items()
+            ):
+                raise _fail(
+                    state.name,
+                    f"is entered by {other.name!r} other than by {ACCEPTED} from the"
+                    f" {DELIVERY_REVIEWER_OWNER}",
+                )
+
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
     edges = {state.name: _targets(state) for state in states.values()}
@@ -1048,6 +1068,138 @@ def design_stage_text(text: str | None = None) -> str:
     elif text.count(reviewed) == 1:
         text = text.replace(reviewed, ', repeat-finding = "designing", refused = "decision" }')
     return text.replace("\n[states.building]\n", DESIGN_STAGE + "\n[states.building]\n", 1)
+
+
+# The non-code workflow (sy-noncode-route, docs/decisions/workflow-noncode-settled.md): a
+# project that adopts the table `noncode_stage_text` gives sends every granted item to its author
+# first. An item whose spec does not say `workflow: noncode` goes on at once (`change`) to where
+# the grant led before; a marked one is drafted, its draft reviewed, and it ends `delivered`.
+NONCODE_STAGE = """
+[states.drafting]
+owner = "author"
+limit = "30m"
+default = { to = "decision" }
+reason = "draft-in-progress"
+next = { drafted = "delivery-review", change = "{change}", needs-direction = "decision", \
+capacity = "waiting" }
+
+[states.delivery-review]
+owner = "delivery-reviewer"
+limit = "30m"
+default = { to = "decision" }
+reason = "delivery-review-in-progress"
+next = { accepted = "delivered", revise = "drafting", unaccepted = "decision", \
+needs-direction = "decision", capacity = "waiting" }
+
+[states.delivered]
+terminal = true
+reason = "delivered"
+lifecycle = "delivered"
+"""
+#: The lifecycle of the non-code workflow's terminal, the one outcome that enters it, and the
+#: owners of its two stages.
+DELIVERED, ACCEPTED = "delivered", "accepted"
+AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER = "author", "delivery-reviewer"
+#: The spec marker of a non-code item, and the outcome that sends an unmarked item on.
+NONCODE_KEY, NONCODE, CHANGE = "workflow", "noncode", "change"
+#: The non-code workflow's outcomes a person answers, and what they may answer.
+NONCODE_ANSWERS_BY_CAUSE: Mapping[str, tuple[str, ...]] = {
+    "needs-direction": ("continue", "withdraw", "wait"),
+    "unaccepted": ("continue", "direct", "withdraw", "wait"),
+}
+#: The states a non-code item never enters: the ones that build, check, fix or merge code.
+CODE_OWNERS = ("executor", "reviewer", "ci-adapter", "merge-adapter")
+
+
+def noncode_stage_text(text: str | None = None) -> str:
+    """`text` (the shipped table when None; or `design_stage_text()`) with the non-code workflow:
+    the scheduler's grant leads to `drafting`, whose `change` leads where the grant led before
+    and whose `drafted` leads to `delivery-review`, whose `accepted` alone enters the terminal
+    `delivered`. `ValueError` when the table is not one this can extend."""
+    text = shipped_text() if text is None else text
+    grant = re.findall(r'next = \{ dispatched = "([a-z-]+)" \}', text)
+    person = re.findall(r'(?m)^not-by-table = \{ outcomes = \[[^\]]*\]', text)
+    if len(grant) != 1 or len(person) != 1 or "[states.drafting]" in text:
+        raise ValueError("the table has no single grant to put a non-code stage before")
+    text = text.replace(f'next = {{ dispatched = "{grant[0]}" }}', 'next = { dispatched = "drafting" }')
+    outcomes = person[0]
+    for cause in NONCODE_ANSWERS_BY_CAUSE:
+        if f'"{cause}"' not in outcomes:
+            outcomes = outcomes[:-1] + f', "{cause}"]'
+    text = text.replace(person[0], outcomes)
+    answers = "[states.decision.answers]\n"
+    asked = "".join(
+        f"{cause} = [{', '.join(repr(a).replace(chr(39), chr(34)) for a in offered)}]\n"
+        for cause, offered in NONCODE_ANSWERS_BY_CAUSE.items()
+        if not re.search(rf"^{cause} = ", text, re.M)
+    )
+    if text.count(answers) != 1:
+        raise ValueError("the table has no single decision's answers to add the non-code ones to")
+    text = text.replace(answers, answers + asked, 1)
+    # The code states answer `unrunnable` for a non-code item (the launch guard): to a decision.
+    for name in ("checking", "checking-after-fix", "merging"):
+        block = re.search(rf"\[states\.{name}\]\n(?:[^\[].*\n)*?next = \{{([^}}]*)\}}", text)
+        if block and "unrunnable" not in block.group(1):
+            start, end = block.span(1)
+            text = text[:start] + block.group(1).rstrip() + ', unrunnable = "decision" ' + text[end:]
+    reasons = "\n[reasons]\n"
+    said = (
+        'draft-in-progress = "An author is writing the item\'s deliverable."\n'
+        'delivery-review-in-progress = "A delivery reviewer is reading the deliverable."\n'
+        'delivered = "The deliverable was accepted. Terminal for the item."\n'
+    )
+    if text.count(reasons) != 1:
+        raise ValueError("the table has no single [reasons] to declare the non-code stage's in")
+    text = text.replace(reasons, reasons + said, 1)
+    stage = NONCODE_STAGE.replace("{change}", grant[0])
+    return text.replace(f"\n[states.{grant[0]}]\n", stage + f"\n[states.{grant[0]}]\n", 1)
+
+
+def noncode(spec: Mapping[str, Any] | None) -> bool:
+    """Whether a spec marks its item non-code (`"workflow": "noncode"`)."""
+    return isinstance(spec, Mapping) and spec.get(NONCODE_KEY) == NONCODE
+
+
+def noncode_answers(table: StateTable | None, offered: tuple[str, ...]) -> tuple[str, ...]:
+    """The answers of `offered` a non-code item may be given (sy-noncode-route): none that leads
+    to code work, a state the executor, reviewer, CI adapter or merge adapter owns, or to `@fix`
+    (a build or a fix with a person's words). With no table, the answers to a state, never."""
+    decider = None if table is None else next(
+        (s for s in table.states.values() if s.decision), None
+    )
+    if table is None or decider is None:
+        return ()
+
+    def code(answer: str) -> bool:
+        target = decider.next.get(answer)
+        if target is None or target == FIX:
+            return True
+        state = table.states.get(target)
+        return state is not None and state.owner in CODE_OWNERS
+
+    return tuple(answer for answer in offered if not code(answer))
+
+
+def noncode_route(table: StateTable | None) -> State | None:
+    """The table's drafting state when every queue grant enters one the author owns whose
+    `drafted` enters the delivery reviewer, whose `accepted` enters the `delivered` terminal;
+    None when the table has no such non-code route."""
+    if table is None:
+        return None
+    queued = [s for s in table.states.values() if s.queue]
+    targets = {t for s in queued for t in s.next.values()}
+    if not queued or len(targets) != 1:
+        return None
+    drafting = table.states.get(next(iter(targets)))
+    if drafting is None or drafting.owner != AUTHOR_OWNER:
+        return None
+    review = table.states.get(drafting.next.get("drafted", ""))
+    if review is None or review.owner != DELIVERY_REVIEWER_OWNER:
+        return None
+    end = table.states.get(review.next.get(ACCEPTED, ""))
+    if end is None or not end.terminal or end.lifecycle != DELIVERED:
+        return None
+    return drafting
 
 
 def one_pass_text() -> str:

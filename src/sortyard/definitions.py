@@ -51,6 +51,7 @@ from sortyard.kernel.preflight import CHECKER_OWNER
 from sortyard.lane.worker import (
     AGENT_SECURITY,
     DESIGN_OWNERS,
+    NONCODE_OWNERS,
     FIX,
     MODES,
     REVIEW,
@@ -148,11 +149,26 @@ FOLLOW_SPEC_STAGE = "spec-stage"
 #: `states.design_stage_text`): a project whose risky items get a design and a design review
 #: before any build, on the shipped table as the running release ships it.
 FOLLOW_DESIGN_STAGE = "design-stage"
-FOLLOWS = (FOLLOW_DEFAULT, FOLLOW_SPEC_STAGE, FOLLOW_DESIGN_STAGE)
+#: Or, for a state table, the image's default with the non-code workflow (sy-noncode-route,
+#: `states.noncode_stage_text`): a project whose marked items are drafted and reviewed, never
+#: built; and the same over the design workflow.
+FOLLOW_NONCODE_STAGE = "noncode-stage"
+FOLLOW_NONCODE_DESIGN_STAGE = "noncode-design-stage"
+FOLLOWS = (
+    FOLLOW_DEFAULT,
+    FOLLOW_SPEC_STAGE,
+    FOLLOW_DESIGN_STAGE,
+    FOLLOW_NONCODE_STAGE,
+    FOLLOW_NONCODE_DESIGN_STAGE,
+)
 #: The follow values only a state table takes, and the table each gives from the default's text.
 TABLE_FOLLOWS = {
     FOLLOW_SPEC_STAGE: states.spec_stage_text,
     FOLLOW_DESIGN_STAGE: states.design_stage_text,
+    FOLLOW_NONCODE_STAGE: states.noncode_stage_text,
+    FOLLOW_NONCODE_DESIGN_STAGE: lambda text: states.noncode_stage_text(
+        states.design_stage_text(text)
+    ),
 }
 #: The kinds a scope can follow the default of: the table, the policy and the layer stack. The
 #: image's dependency set is no set at all (the lane's file), which no stored text says to an
@@ -380,8 +396,10 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     # The design workflow's designer and design reviewer (SY-DEC-046), likewise, for a project
     # table with the design workflow (`states.design_stage_text`).
     workers.update(DESIGN_OWNERS.values())
+    # The non-code workflow's author and delivery reviewer (sy-noncode-route), likewise.
+    workers.update(NONCODE_OWNERS.values())
     decider = next(s.owner for s in image.states.values() if s.decision)
-    owner_of = {"review": REVIEWER_OWNER, "spec": SPEC_OWNER, **DESIGN_OWNERS}
+    owner_of = {"review": REVIEWER_OWNER, "spec": SPEC_OWNER, **DESIGN_OWNERS, **NONCODE_OWNERS}
     modes = {name: owner_of.get(mode, "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):

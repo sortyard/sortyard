@@ -1563,17 +1563,19 @@ def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:
     if not item_ids or not pins_ready(req.conn):
         return held
     rows = req.conn.execute(
-        "SELECT i.id, r.detail, p.table_record FROM sortyard.item AS i"
+        "SELECT i.id, r.detail, p.table_record, s.spec FROM sortyard.item AS i"
         " JOIN sortyard.item_pin AS p ON (p.workspace_id, p.item_id) = (i.workspace_id, i.id)"
+        " LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " LEFT JOIN sortyard.item_run AS r"
         "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
         " WHERE i.workspace_id = %s AND i.id = ANY(%s)",
         (req.workspace_id, list(item_ids)),
     ).fetchall()
-    for item, detail, table in rows:
+    for item, detail, table, spec in rows:
         if open_question(detail) is None:
             continue
-        question = question_answers(table, detail)
+        question = question_answers(table, detail, spec)
         if question is not None:
             held[item] = question
     return held
@@ -2934,7 +2936,7 @@ def get_item(req: Request) -> Reply:
         {
             **found,
             **{key: _masked(found[key]) for key in ("title", "spec", "scope") if key in found},
-            "question": question_answers(pinned, found["detail"]),
+            "question": question_answers(pinned, found["detail"], found.get("spec")),
             "entered_at": entered.isoformat() if entered else None,
             "detail": redacted(_own_runs(found["detail"] or {}, req.actor)),
             "workflow_id": workflow_id(req.workspace_id, item_id),
@@ -3085,7 +3087,15 @@ def item_answers(table_record: Any) -> Mapping[str, Any]:
     return states.decision_answers(states.from_record(table_record))
 
 
-def question_answers(table_record: Any, detail: Any) -> Doc | None:
+def noncode_fits(table_record: Any, spec: Any, fits: Sequence[str]) -> tuple[str, ...]:
+    """`fits` as a non-code item (sy-noncode-route) is offered them: none that leads to a
+    build, a check, a fix or a merge; `fits` itself for any other item."""
+    if not states.noncode(spec):
+        return tuple(fits)
+    return states.noncode_answers(pinned_table(table_record), tuple(fits))
+
+
+def question_answers(table_record: Any, detail: Any, spec: Any = None) -> Doc | None:
     """The item's open question as getItem lists it: its cause and the answers it takes (D3);
     None when its table lists none and offers it nothing (`policies.offered`: an
     unanswered-after-fix question takes recheck by the routes of its decision, whether or not
@@ -3095,6 +3105,7 @@ def question_answers(table_record: Any, detail: Any) -> Doc | None:
     fits = policies.offered(offered, cause, pinned_table(table_record))
     if not offered and not fits:
         return None
+    fits = noncode_fits(table_record, spec, fits)
     return {"cause": cause, "answers": list(fits)}
 
 
@@ -3430,6 +3441,7 @@ def answer_checked(
     question = open_question(row["detail"])
     cause = policies.cause_of(question)
     fits = policies.offered(offered_by, cause, pinned_table(row["table_record"]))
+    fits = noncode_fits(row["table_record"], row["spec"], fits)
     if answer not in fits:
         raise ApiError(
             422,
@@ -3776,6 +3788,20 @@ def write_inputs(
         reasons := admission.reserved_reasons(asked["spec"])
     ):
         raise unprocessable("; ".join(reasons), "admission")
+    # A non-code item (sy-noncode-route) keeps its marker, and holds no doctrine rule.
+    if isinstance(asked.get("spec"), Mapping):
+        marked = states.noncode(admitted)
+        if marked != states.noncode(asked["spec"]):
+            raise unprocessable(
+                "noncode-marker-fixed: an item's workflow noncode is given at admission only",
+                "admission",
+            )
+        if marked and (held := admission.declared_holds(asked["spec"])):
+            raise unprocessable(
+                f"noncode-holds: the spec holds doctrine rule {held[0]}; a non-code item holds"
+                " none",
+                "admission",
+            )
     latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
     version = latest[0] if latest is not None else 1
     previous: Doc = {

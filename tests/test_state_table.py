@@ -787,3 +787,40 @@ def test_check_definition_refuses_release_after_on_a_decision() -> None:
         assert reply.body["ok"] is False
         errors = reply.body["errors"]
         assert any("decision" in e and "stay an item waits in" in e for e in errors), errors
+
+
+# sy-noncode-route, CASE 1: the non-code workflow's table (states.noncode_stage_text) loads and
+# checks, over the shipped table and over the design workflow's, and a table that enters its
+# delivered terminal other than by accepted from the delivery review is refused.
+def test_the_noncode_table_loads_checks_composes_and_delivers_only_by_accepted() -> None:
+    from sortyard import definitions
+
+    for over, change in ((None, "building"), (states.design_stage_text(), "designing")):
+        text = states.noncode_stage_text(over)
+        table = load(text)
+        assert definitions.check(definitions.STATE_TABLE, text)[0] == []
+        assert table.state("admitted").next == {"dispatched": "drafting"}
+        drafting, review = table.state("drafting"), table.state("delivery-review")
+        assert drafting.owner == "author" and review.owner == "delivery-reviewer"
+        assert drafting.next["change"] == change
+        assert drafting.next["drafted"] == "delivery-review"
+        assert review.next["accepted"] == "delivered"
+        delivered = table.state("delivered")
+        assert delivered.terminal and delivered.lifecycle == "delivered"
+        # The change workflow's states keep their owners, and merged is its one merged terminal.
+        assert table.state("checking").owner == "ci-adapter"
+        assert table.state("reviewing").owner == "reviewer"
+        assert table.state("fixing").owner == "executor"
+        assert states.merged_states(table) == ["merged"]
+        assert states.noncode_route(table) is drafting
+    assert states.noncode_route(shipped()) is None
+
+    text = states.noncode_stage_text()
+    for wrong in (
+        text.replace('revise = "drafting", unaccepted', 'revise = "delivered", unaccepted'),
+        text.replace('drafted = "delivery-review"', 'drafted = "delivered"'),
+    ):
+        with pytest.raises(StateTableError, match=r"'delivered'.*other than by accepted"):
+            load(wrong)
+        errors, _ = definitions.check(definitions.STATE_TABLE, wrong)
+        assert errors and any("accepted" in error for error in errors)
