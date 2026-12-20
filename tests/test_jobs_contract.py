@@ -1384,7 +1384,7 @@ def test_case_2_a_publication_of_a_job_made_for_another_stay_is_refused() -> Non
             made = w.cluster.objects[("job", name)]
             assert made["metadata"]["annotations"][STAY_VERSION] == "1"
             made["metadata"]["annotations"][STAY_VERSION] = "2"
-            with pytest.raises(JobsError, match="stay 1"):
+            with pytest.raises(JobsError, match="not made for the stay held"):
                 launcher.launch(stay(1))
             assert w.cluster.get("job", name)["spec"]["suspend"] is True and _pods(w, name) == []
             made["metadata"]["annotations"][STAY_VERSION] = "1"
