@@ -101,24 +101,28 @@ def take(
     """From one read of a container's log: the lines to keep, masked, and the cursor after
     them (None: nothing new to keep). `was` is the cursor kept so far; `final` when the Job
     has ended, so nothing is held back."""
-    lines, cursor = take_placed(text, was, final=final, mask=mask)
+    lines, cursor, _ = take_placed(text, was, final=final, mask=mask)
     return [(at, said) for at, _, said in lines], cursor
 
 
 def take_placed(
     text: str, was: Cursor | None, *, final: bool, mask: Mask
-) -> tuple[list[PendingLine], Cursor | None]:
+) -> tuple[list[PendingLine], Cursor | None, list[PendingLine]]:
     """`take`, each line with the cursor after it: so what of the read a cursor that moved
-    since has not reached yet is known line by line (`PendingRead.after`)."""
+    since has not reached yet is known line by line. Third, the lines held back (those that
+    may start a credential, and a last line not ended yet), masked as they are, each with
+    the cursor it would have: kept pending as evidence, never kept while their source can
+    still give their rest."""
     pieces = text.split("\n")
     tail = pieces.pop()  # "" after a last newline; else a line not ended yet
-    if tail and final:
+    if tail:
         pieces.append(tail)
     at_was, seen = was if was is not None else (None, 0)
     fresh: list[Line] = []
     passed = 0  # lines read again at the cursor's time
     last = at_was
-    for piece in pieces:
+    unended = False  # the read's last fresh line is one not ended yet
+    for index, piece in enumerate(pieces):
         at, said = stamped(piece)
         at = at or last or datetime.now(UTC)
         last = at
@@ -126,19 +130,25 @@ def take_placed(
             passed += at == at_was
             continue
         fresh.append((at, said))
-    kept = fresh if final else fresh[: _held_from(fresh)]
-    if not kept:
-        return [], None
-    end = kept[-1][0]
-    count = sum(1 for at, _ in kept if at == end) + (seen if end == at_was else 0)
-    # The cursor after each kept line: its time, and how many kept lines have that time.
+        unended = bool(tail) and not final and index == len(pieces) - 1
+    whole = fresh[:-1] if unended else fresh
+    cut = len(whole) if final else _held_from(whole)
+    # The cursor after each line: its time, and how many lines of the read have that time
+    # (one pass: a running count per time).
     places: list[Cursor] = []
-    for index, (at, _) in enumerate(kept):
-        same = sum(1 for other, _ in kept[: index + 1] if other == at)
-        places.append((at, same + (seen if at == at_was else 0)))
+    counts: dict[datetime, int] = {}
+    for at, _ in fresh:
+        counts[at] = counts.get(at, seen if at == at_was else 0) + 1
+        places.append((at, counts[at]))
+    kept = _masked(fresh[:cut], places[:cut], mask)
+    held = _masked(fresh[cut:], places[cut:], mask)
+    return kept, (places[cut - 1] if cut else None), held
+
+
+def _masked(lines: Sequence[Line], places: Sequence[Cursor], mask: Mask) -> list[PendingLine]:
     out: list[PendingLine] = []
     start = 0
-    for group in _records(kept):
+    for group in _records(lines):
         block = mask("\n".join(said for _, said in group))
         parts = block.split("\n")
         spots = places[start : start + len(group)]
@@ -147,7 +157,7 @@ def take_placed(
             out += [(line[0], spots[n], parts[n]) for n, line in enumerate(group)]
         else:  # a credential spanned its lines: one record, reached with its last line
             out.append((group[0][0], spots[-1], block))
-    return out, (end, count)
+    return out
 
 
 def _records(lines: Sequence[Line]) -> list[Sequence[Line]]:
@@ -285,6 +295,10 @@ class LogCollector:
                 and bool(drained)
                 and set(self._chain(tenant, item, dispatch)) <= {*drained}
             )
+            # Every Job has ended: what a read held back (a line not ended, a credential's
+            # start) whose source could not give its rest is kept as it was read, before the
+            # log ends, so no byte read is lost to the end or a gap (CASE 4).
+            kept += self._settle(tenant, item, dispatch, held=True)
             self._logs.end(tenant, item, dispatch, incomplete=not whole)
         return kept
 
@@ -331,32 +345,41 @@ class LogCollector:
     ) -> bool:
         """Whether the kept log holds every line read of the Job's pod `pod`, by container up
         to `reached`, or was cut at its cap first."""
-        if not reached:
-            return True
         state = self._logs.state(tenant, item, dispatch)
         if state.truncated or not state.kept:
             return True
+        # A read not kept yet (this attempt's or an earlier one's), whatever this read gave.
         if self._logs.pending(tenant, item, dispatch, f"{job}/{pod}"):
-            return False  # a read not kept yet
+            return False
+        if not reached:
+            return True
         cursors = self._logs.cursors(tenant, item, dispatch, f"{job}/{pod}")
         return all(step in cursors and cursors[step] >= cursor for step, cursor in reached.items())
 
-    def _settle(self, tenant: str, item: str, dispatch: int, job: str | None = None) -> int:
-        """Keep every pending read of the dispatch (of the Job's pod `job` when given): from
-        the container's cursor as it is now, each line of the read past it. A read the cursor
-        reaches already is let go by the keep that reached it. Lines kept."""
-        kept = 0
+    def _settle(
+        self, tenant: str, item: str, dispatch: int, job: str | None = None, *, held: bool = False
+    ) -> int:
+        """Keep the pending reads of the dispatch (of the Job's pod `job` when given): by
+        container, from its cursor as it is now to the end of its every pending read's lines
+        (`JobLogs.keep` takes each line past the cursor from them), and let go the reads that
+        cursor reaches. Lines a read held back are kept only when `held` (their source can
+        give no more). Lines kept."""
+        groups: dict[tuple[str, str], list[PendingRead]] = {}
         for read in self._logs.pending(tenant, item, dispatch, job):
-            kept += self._keep_pending(tenant, item, dispatch, read)
+            groups.setdefault((read.job, read.container), []).append(read)
+        kept = 0
+        for (name, step), reads in groups.items():
+            now = self._logs.cursors(tenant, item, dispatch, name).get(step)
+            ends = [read.to if held else read.kept_to for read in reads]
+            target = max((end for end in ends if end is not None), default=None)
+            if now is not None and (target is None or target <= now):
+                if not any(read.to <= now for read in reads):
+                    continue  # nothing past the cursor to keep, nothing it reaches
+                target = now
+            if target is None:
+                continue
+            kept += self._logs.keep(tenant, item, dispatch, name, step, now, [], target)
         return kept
-
-    def _keep_pending(self, tenant: str, item: str, dispatch: int, read: PendingRead) -> int:
-        now = self._logs.cursors(tenant, item, dispatch, read.job).get(read.container)
-        # Reached already (another collector kept it all): the cursor stays, the read goes.
-        to = read.to if now is None or read.to > now else now
-        return self._logs.keep(
-            tenant, item, dispatch, read.job, read.container, now, read.after(now), to
-        )
 
     def _read(
         self,
@@ -410,22 +433,22 @@ class LogCollector:
         kept = settled
         if answered is not None:
             answered |= set(read)
+        taken: list[tuple[str, Cursor | None, list[PendingLine], Cursor]] = []
+        # Every container's read durable first, before any keep that may fail: a keep that
+        # fails leaves each read pending for the next attempt, which keeps it whether or not
+        # the pod can be read then.
         for step, text in read.items():
             was = cursors.get(step)
-            lines, cursor = take_placed(text, was, final=final, mask=self._mask)
+            lines, cursor, held = take_placed(text, was, final=final, mask=self._mask)
             if cursor is not None and into is not None:
                 into[step] = cursor
-            if cursor is None:
-                continue
-            # Durable before anything depends on it: a keep that fails leaves the read pending
-            # for the next attempt, which keeps it whether or not the pod can be read then.
-            self._logs.pend(tenant, item, dispatch, key, step, was, lines, cursor)
-            done = self._logs.keep(
-                tenant, item, dispatch, key, step, was, [(a, t) for a, _, t in lines], cursor
-            )
-            if done == 0 and lines:
-                # Refused (another collector moved the cursor, or an older one sealed the
-                # log): kept from the cursor as it is now.
-                done = self._settle(tenant, item, dispatch, key)
-            kept += done
+            if lines or held:
+                self._logs.pend(tenant, item, dispatch, key, step, was, lines, held)
+            if cursor is not None:
+                taken.append((step, was, lines, cursor))
+        for step, was, lines, cursor in taken:
+            kept += self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
+        # A keep refused (another collector moved the cursor, or an older one sealed the log):
+        # kept from the cursor as it is now.
+        kept += self._settle(tenant, item, dispatch, key)
         return kept

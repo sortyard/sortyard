@@ -979,11 +979,12 @@ class LogState:
 
 
 _KEY = "(workspace_id, item_id, dispatch) = (%s, %s, %s)"
-# A dispatch with no read pending (migration 0054): its every byte read is kept.
+# A dispatch with no read pending (migration 0054): its every byte read is kept, or its log
+# was cut at the cap (what a read gave past it stays pending as evidence, not kept by design).
 _SETTLED = (
-    "NOT EXISTS (SELECT 1 FROM sortyard.job_log_pending AS p"
+    "(job_log.truncated OR NOT EXISTS (SELECT 1 FROM sortyard.job_log_pending AS p"
     " WHERE (p.workspace_id, p.item_id, p.dispatch)"
-    " = (job_log.workspace_id, job_log.item_id, job_log.dispatch))"
+    " = (job_log.workspace_id, job_log.item_id, job_log.dispatch)))"
 )
 _PENDING_READY = False
 #: One line of a pending read: (time printed, the cursor after it, text masked).
@@ -1006,22 +1007,68 @@ def _settled(conn: Conn) -> str:
 @dataclass(frozen=True)
 class PendingRead:
     """A read of a Job's container not kept yet: the cursor it was read from, the cursor
-    after its last line, and its lines, each with the cursor after it."""
+    after its last line, and its lines, each with the cursor after it; those from `held` on
+    were held back by the read (a line not ended, a credential's start)."""
 
     job: str
     container: str
     was: Cursor | None
     to: Cursor
     lines: tuple[PendingLine, ...]
+    held: int = -1  # the index of its first held line; -1: none held
 
-    def after(self, cursor: Cursor | None) -> list[tuple[Any, str]]:
-        """Its lines past `cursor` (all of them when None), as `keep` takes them."""
-        return [(at, text) for at, pos, text in self.lines if cursor is None or pos > cursor]
+    @property
+    def kept_to(self) -> Cursor | None:
+        """The cursor after its last line not held back (None: every line was)."""
+        whole = self.lines if self.held < 0 else self.lines[: self.held]
+        return whole[-1][1] if whole else None
 
 
-def truncated_already(conn: Conn, key: tuple[str, str, int]) -> bool:
-    row = conn.execute(f"SELECT truncated FROM sortyard.job_log WHERE {_KEY}", key).fetchone()
-    return bool(row and row[0])
+def _placed(lines: Sequence[Any]) -> list[PendingLine] | None:
+    """`lines` each with its cursor (time, cursor, text), or None when given without."""
+    if all(len(line) == 3 for line in lines):
+        return [(line[0], line[1], line[2]) for line in lines]
+    return None
+
+
+def _merged(
+    conn: Conn,
+    pend: tuple[str, str, int, str, str],
+    was: Cursor | None,
+    now: Cursor,
+    lines: Sequence[PendingLine],
+) -> list[PendingLine]:
+    """`lines`, with every line of the container's pending reads after `was` and up to `now`
+    that no later read covers, in cursor order. A read covers its span, from its first line's
+    time to the cursor after its last: within it, its own lines are the line's copy (a record
+    an earlier read held back alone is part of a later read's whole record). A line outside
+    every later span (the prefix a read of a rotated log lacks) is kept from the read that
+    has it."""
+    found: dict[Cursor, PendingLine] = {pos: (at, pos, text) for at, pos, text in lines}
+    spans = [(lines[0][0], lines[-1][1])] if lines else []
+    rows = conn.execute(
+        f"SELECT lines FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
+        " AND container = %s ORDER BY read_at DESC, to_at DESC, to_seen DESC",
+        pend,
+    ).fetchall()
+    for (read,) in rows:
+        taken: list[PendingLine] = []
+        for at_text, pos_at, pos_seen, text, *_ in read:
+            at, pos = (
+                datetime.fromisoformat(at_text),
+                (datetime.fromisoformat(pos_at), int(pos_seen)),
+            )
+            if (was is not None and pos <= was) or pos > now or pos in found:
+                continue
+            if all(pos[0] < start or at > end[0] for start, end in spans):
+                taken.append((at, pos, str(text)))
+        if read:
+            first, last = read[0], read[-1]
+            spans.append(
+                (datetime.fromisoformat(first[0]), (datetime.fromisoformat(last[1]), int(last[2])))
+            )
+        found.update((line[1], line) for line in taken)
+    return [found[pos] for pos in sorted(found)]
 
 
 def _reopen(conn: Conn, key: tuple[str, str, int]) -> None:
@@ -1091,25 +1138,33 @@ class JobLogs:
         job: str,
         container: str,
         was: Cursor | None,
-        lines: Sequence[tuple[Any, str]],
+        lines: Sequence[tuple[Any, str]] | Sequence[PendingLine],
         now: Cursor,
     ) -> int:
-        """Keep `lines` (time, text already masked) the container of the Job printed after
-        `was`, and move its cursor to `now`, in one transaction; nothing when the cursor is no
-        longer `was` (another collector kept them) or the log is done. Past the cap one marker
-        line is kept and the log is done. How many lines were kept."""
+        """Keep `lines` (time, text already masked; or time, the cursor after it, text) the
+        container of the Job printed after `was`, and move its cursor to `now`, in one
+        transaction; nothing when the cursor is no longer `was` (another collector kept them)
+        or the log is done. Given with their cursors, every line of the container's pending
+        reads (`pend`) after `was` and up to `now` that `lines` lacks is kept with them, in
+        cursor order: a cursor never passes a line read and not kept (a read of a rotated log
+        lacks its prefix; a fresh read lacks what an earlier one held back). Each pending read
+        the new cursor reaches is let go. Past the cap one marker line is kept and the log is
+        done; the cursor stays at the last line kept, and what came after stays pending as
+        evidence. How many lines were kept."""
         key = (tenant, item, dispatch)
         with self._connect() as conn:
             if not logs_ready(conn):
                 return 0
             _open_log(conn, *key)
             row = conn.execute(
-                "SELECT lines, bytes, truncated OR complete_at IS NOT NULL FROM sortyard.job_log"
+                "SELECT lines, bytes, truncated, complete_at IS NOT NULL FROM sortyard.job_log"
                 f" WHERE {_KEY} FOR UPDATE",
                 key,
             ).fetchone()
             assert row is not None
-            count, size, done = row
+            count, size, cut, done = row
+            if cut:  # past the cap nothing more is kept, by design; what pends stays
+                return 0
             held = conn.execute(
                 f"SELECT at, seen FROM sortyard.job_log_cursor WHERE {_KEY} AND job = %s"
                 " AND container = %s",
@@ -1117,14 +1172,6 @@ class JobLogs:
             ).fetchone()
             ready = pending_ready(conn)
             pend = (*key, job, container)
-            if truncated_already(conn, key):
-                if ready:  # past the cap nothing more is kept, by design: nothing pends
-                    conn.execute(
-                        f"DELETE FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
-                        " AND container = %s",
-                        pend,
-                    )
-                return 0
             if (
                 done
                 and ready
@@ -1140,15 +1187,24 @@ class JobLogs:
                 done = False
             if done or (None if held is None else (held[0], int(held[1]))) != was:
                 return 0
+            placed = _placed(lines)
+            if placed is not None and ready:
+                placed = _merged(conn, pend, was, now, placed)
+            given = placed if placed is not None else [(line[0], now, line[-1]) for line in lines]
             kept: list[tuple[int, str, Any, str]] = []
-            truncated = False
-            for at, text in lines:
+            truncated, reached = False, was
+            for at, pos, text in given:
                 if size + len(text.encode()) > self._cap:
                     kept.append((count + len(kept) + 1, LOG_SELF, at, LOG_TRUNCATED))
                     truncated = True
                     break
                 size += len(text.encode())
                 kept.append((count + len(kept) + 1, container, at, text))
+                reached = pos
+            # The cursor reaches the last line kept: all of them, or (cut at the cap, lines
+            # given with their cursors) the last one before the marker.
+            if not truncated or placed is None:
+                reached = now
             with conn.cursor() as cursor:
                 cursor.executemany(
                     "INSERT INTO sortyard.job_log_line"
@@ -1156,26 +1212,28 @@ class JobLogs:
                     " VALUES (%s, %s, %s, %s, %s, %s, %s)",
                     [(*key, *line) for line in kept],
                 )
-            conn.execute(
-                "INSERT INTO sortyard.job_log_cursor"
-                " (workspace_id, item_id, dispatch, job, container, at, seen)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
-                " ON CONFLICT (workspace_id, item_id, dispatch, job, container)"
-                " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen",
-                (*key, job, container, *now),
-            )
+            if reached is not None:
+                conn.execute(
+                    "INSERT INTO sortyard.job_log_cursor"
+                    " (workspace_id, item_id, dispatch, job, container, at, seen)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                    " ON CONFLICT (workspace_id, item_id, dispatch, job, container)"
+                    " DO UPDATE SET at = EXCLUDED.at, seen = EXCLUDED.seen",
+                    (*key, job, container, *reached),
+                )
             conn.execute(
                 f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
                 (count + len(kept), size, truncated, *key),
             )
-            if ready:
-                # Every pending read this cursor reaches is kept now (past the cap: by design
-                # not kept), in the same transaction.
+            if ready and reached is not None:
+                # Every pending read the cursor reaches is kept now, in the same transaction;
+                # one it does not reach stays.
                 conn.execute(
                     f"DELETE FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
-                    " AND container = %s AND (%s OR (to_at, to_seen) <= (%s, %s))",
-                    (*pend, truncated, *now),
+                    " AND container = %s AND (to_at, to_seen) <= (%s, %s)",
+                    (*pend, *reached),
                 )
+            if ready:
                 # A reopened log whose every read is kept no longer reads incomplete; the
                 # collector ends it again by its own rules.
                 conn.execute(
@@ -1194,44 +1252,50 @@ class JobLogs:
         container: str,
         was: Cursor | None,
         lines: Sequence[PendingLine],
-        now: Cursor,
+        held: Sequence[PendingLine] = (),
     ) -> bool:
-        """Before `keep`: the read (`lines`, masked, each with the cursor after it, from `was`
-        to `now`), durable in its own transaction, so a keep that fails leaves it for the next
-        attempt (`pending`). A log an older collector sealed reopens, incomplete until the read
-        is kept; one cut at its cap keeps nothing more by design. Whether it was written."""
+        """Before `keep`: the read (`lines`, masked, each with the cursor after it, read from
+        `was`; then `held`, the lines it held back), durable in its own transaction, so a keep
+        that fails leaves it for the next attempt (`pending`). Its end is the cursor after its
+        last line. A log an older collector sealed reopens, incomplete until the read is kept.
+        Kept on a log cut at its cap too, as evidence. Whether it was written."""
         key = (tenant, item, dispatch)
+        every = [*lines, *held]
+        if not every:
+            return False
         with self._connect() as conn:
             if not logs_ready(conn) or not pending_ready(conn):
                 return False
             _open_log(conn, *key)
             row = conn.execute(
-                f"SELECT truncated, complete_at IS NOT NULL FROM sortyard.job_log WHERE {_KEY}"
-                " FOR UPDATE",
+                f"SELECT complete_at IS NOT NULL FROM sortyard.job_log WHERE {_KEY} FOR UPDATE",
                 key,
             ).fetchone()
             assert row is not None
             if row[0]:
-                return False
-            if row[1]:
                 _reopen(conn, key)
+            to = every[-1][1]
+            # The same end read again (a line not ended yet, longer now): the later read's.
             conn.execute(
-                "INSERT INTO sortyard.job_log_pending"
+                "INSERT INTO sortyard.job_log_pending AS p"
                 " (workspace_id, item_id, dispatch, job, container, to_at, to_seen,"
                 "  was_at, was_seen, lines)"
                 " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (workspace_id, item_id, dispatch, job, container, to_at, to_seen)"
-                " DO NOTHING",
+                " DO UPDATE SET was_at = EXCLUDED.was_at, was_seen = EXCLUDED.was_seen,"
+                "  lines = EXCLUDED.lines, read_at = now()"
+                " WHERE p.was_at IS NULL OR (EXCLUDED.was_at IS NOT NULL"
+                "  AND (EXCLUDED.was_at, EXCLUDED.was_seen) >= (p.was_at, p.was_seen))",
                 (
                     *key,
                     job,
                     container,
-                    *now,
+                    *to,
                     *(was if was is not None else (None, None)),
                     Jsonb(
                         [
-                            [at.isoformat(), pos[0].isoformat(), pos[1], text]
-                            for at, pos, text in lines
+                            [at.isoformat(), pos[0].isoformat(), pos[1], text, n >= len(lines)]
+                            for n, (at, pos, text) in enumerate(every)
                         ]
                     ),
                 ),
@@ -1253,23 +1317,27 @@ class JobLogs:
                 " ORDER BY job, container, to_at, to_seen",
                 (tenant, item, dispatch, job, job),
             ).fetchall()
-        return [
-            PendingRead(
-                str(name),
-                str(step),
-                None if was_at is None else (was_at, int(was_seen)),
-                (to_at, int(to_seen)),
-                tuple(
-                    (
-                        datetime.fromisoformat(at),
-                        (datetime.fromisoformat(pos_at), int(pos_seen)),
-                        str(text),
-                    )
-                    for at, pos_at, pos_seen, text in lines
-                ),
+        reads = []
+        for name, step, was_at, was_seen, to_at, to_seen, lines in rows:
+            flags = [bool(line[4]) if len(line) > 4 else False for line in lines]
+            reads.append(
+                PendingRead(
+                    str(name),
+                    str(step),
+                    None if was_at is None else (was_at, int(was_seen)),
+                    (to_at, int(to_seen)),
+                    tuple(
+                        (
+                            datetime.fromisoformat(line[0]),
+                            (datetime.fromisoformat(line[1]), int(line[2])),
+                            str(line[3]),
+                        )
+                        for line in lines
+                    ),
+                    flags.index(True) if True in flags else -1,
+                )
             )
-            for name, step, was_at, was_seen, to_at, to_seen, lines in rows
-        ]
+        return reads
 
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)
@@ -1321,11 +1389,14 @@ class JobLogs:
     def end(self, tenant: str, item: str, dispatch: int, *, incomplete: bool) -> None:
         """The dispatch's log ends: whole, or `incomplete` when its source was gone first;
         neither while a read of it is pending (`pend`)."""
+        key = (tenant, item, dispatch)
         with self._connect() as conn:
             if not logs_ready(conn):
                 return
             # Never while a read is pending: neither whole nor a gap until every byte read is
-            # kept.
+            # kept. The row's lock first, which `pend` holds until its read is committed: the
+            # check below, a statement of its own, then sees every read pended before it.
+            conn.execute(f"SELECT 1 FROM sortyard.job_log WHERE {_KEY} FOR UPDATE", key)
             conn.execute(
                 "UPDATE sortyard.job_log SET complete_at = now(), incomplete = %s"
                 f" WHERE {_KEY} AND complete_at IS NULL AND {_settled(conn)}",
@@ -1425,9 +1496,8 @@ def read_log(
     if row is None:
         return LogRead(lines, False, False)
     sealed, settled = bool(row[1]), bool(row[4])
-    reached = sealed and (lines[-1]["seq"] if lines else after) >= row[0]
+    reached = sealed and settled and (lines[-1]["seq"] if lines else after) >= row[0]
     # A seal while a read of the log is pending (an older collector's), or one reopened for
-    # it: incomplete until the cursor reaches the read's end.
-    reopened = (not sealed and row[2]) or (sealed and not settled)
-    complete = reached and not row[2] and settled
-    return LogRead(lines, bool(complete), bool((reached and row[2]) or reopened), row[3])
+    # it, is not an end: the log is still being kept, so neither `complete` nor `incomplete`
+    # (a terminal gap) is said until the cursor reaches the read's end and it ends again.
+    return LogRead(lines, bool(reached and not row[2]), bool(reached and row[2]), row[3])
