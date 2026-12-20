@@ -713,13 +713,22 @@ class Items:
             if not open_round:
                 rounds.append({"sequence": int(sequence), "findings": []})
                 open_round = True
-            keys = {f["key"] for f in rounds[-1]["findings"]}
+            # Each finding by its held ID (sy-held-findings-by-id): one stay resumed hands the
+            # same IDs again, kept once; two alike by key are two, never merged.
+            ids = {f["id"] for f in rounds[-1]["findings"] if "id" in f}
             for f in found if isinstance(found, list) else []:
-                if isinstance(f, dict) and f.get("key") and str(f["key"]) not in keys:
-                    keys.add(str(f["key"]))
-                    rounds[-1]["findings"].append(
-                        {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
-                    )
+                if not (isinstance(f, dict) and f.get("key")):
+                    continue
+                held = f.get("id")
+                held = str(held) if isinstance(held, str) and _HELD_ID.fullmatch(held) else None
+                if held is not None and held in ids:
+                    continue
+                if held is not None:
+                    ids.add(held)
+                rounds[-1]["findings"].append(
+                    {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+                    | ({"id": held} if held is not None else {})
+                )
         return rounds
 
     def scope_accepted(self, tenant: str, item: str) -> bool:

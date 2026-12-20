@@ -2624,12 +2624,17 @@ def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, An
     return {**verdict, "accepted_growth": accepted}
 
 
+#: What a review's result says of the item's held findings (sortyard.lane.worker.HELD_SAID).
+HELD_SAID = ("held_answers", "held_unread")
+
+
 def _with_held_answers(
     verdict: dict[str, Any], answered: dict[str, bool], unread: int
 ) -> dict[str, Any]:
     """`verdict` with the review's answers to the held findings beside it, and the count of the
-    entries it could not read. They go on the packed result, which `_packed` never sends
-    without them: a message that cannot carry them is unreadable, a person's (R9)."""
+    entries it could not read. They go on the packed result and on the whole one, digested with
+    it: `_packed` never sends a message without them, and a message that cannot carry them names
+    the whole result in the kept log, a person's (R9)."""
     said: dict[str, Any] = {"held_answers": answered, **({"held_unread": unread} if unread else {})}
     if isinstance(verdict, Whole):
         return Whole({**verdict, **said}, verdict.whole)
@@ -2787,22 +2792,37 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     kept log the whole result is printed to, which the lane puts to a person as unreadable,
     never as an ordinary failed review."""
     text = _fit(result)
-    if "held_answers" in result and json.loads(text).get("outcome") == FAILED:
-        # A verdict whose answers to held findings do not fit is never an ordinary failure, nor
-        # sent without them: a person reads it from the kept log (sy-held-findings-by-id, R9).
-        why = "the review's answers to the item's held findings do not fit the message"
-        lost = {"outcome": RESULT_UNREADABLE, "head": result.get("head"), "reason": why}
-        lost.update({k: result[k] for k in ("pushed", "branch", "ran", "used") if k in result})
-        return lost, _fit(lost)
+    # The review's answers to the item's held findings (sy-held-findings-by-id) are part of its
+    # whole result: digested with it, printed with it to the kept log, never sent without.
+    held = [k for k in HELD_SAID if k in result]
+    if held and result.get("outcome") != "findings" and json.loads(text).get("outcome") == FAILED:
+        # An approval whose answers do not fit is never an ordinary failure: its whole result
+        # goes to the kept log by its digest, and a person reads it there (R9).
+        whole_said: dict[str, Any] = masked(
+            {k: result[k] for k in ("outcome", "head", *held) if k in result}
+        )
+        named = {"sha256": full_digest(whole_said), "findings": 0}
+        lost: dict[str, Any] = {
+            "outcome": RESULT_UNREADABLE,
+            "head": result.get("head"),
+            "reason": "the review's answers to the item's held findings do not fit the "
+            "message; its whole result is in the Job's kept log",
+            "log": {"container": "push", "marker": FULL_MARKER.strip()},
+            "full": named,
+            **{k: result[k] for k in ("pushed", "branch", "ran", "used") if k in result},
+        }
+        lost_whole = Whole(lost, whole_said)
+        return lost_whole, _fit(lost_whole)
     if result.get("outcome") != "findings" or "fixed" in result:
         return result, text
     sent = json.loads(text)
-    fits = sent.get("outcome") == "findings"
+    fits = sent.get("outcome") == "findings" and all(k in sent for k in held)
     whole: Mapping[str, Any]
     if isinstance(result, Whole):  # `_verdict` cut it already, and named the whole one
-        whole = result.whole
+        said: dict[str, Any] = masked({k: result[k] for k in held})
+        whole = {**result.whole, **said}
     else:  # nothing cut before `_fit`: the report as it stood is the whole one
-        whole = masked({k: result[k] for k in ("outcome", "head", "finding", "findings")})
+        whole = masked({k: result[k] for k in ("outcome", "head", "finding", "findings", *held)})
         if fits and masked(sent.get("findings")) == whole["findings"]:
             return result, text  # the message carries the report whole
     if fits and result.get("clipped") is True and "full" in result:

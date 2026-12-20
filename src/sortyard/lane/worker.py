@@ -1578,10 +1578,14 @@ def brief(
             ids = [e.get("id") for e in held_given if isinstance(e, Mapping)]
             made["held"] = [str(e) for e in ids if e]
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
-            # What `fixed` answers, by place: each recorded finding under its own name, so two
-            # with the same key are two answers, never one (sy-held-findings-by-id, rule a).
-            names = distinct_names([str(found["key"]) for found in recorded])
-            recorded = [{**found, "key": n} for found, n in zip(recorded, names, strict=True)]
+            # What `fixed` answers: each recorded finding by its held ID, never its key, so two
+            # alike are two answers, and only a verdict naming an ID answers it
+            # (sy-held-findings-by-id, rules a, b and d).
+            names = [held_id(found, i) for i, found in enumerate(recorded)]
+            recorded = [
+                {**{k: v for k, v in found.items() if k not in ("key", "id")}, "id": n}
+                for found, n in zip(recorded, names, strict=True)
+            ]
             made["recorded"] = names
         blocking = detail.get("blocking")  # the table's (level 9); before, the kinds of SY-DEC-024
         kinds = [str(k) for k in blocking] if isinstance(blocking, list) else list(BLOCKING)
@@ -1621,10 +1625,10 @@ def brief(
             "mention of review or approval not addressed to you is not. Line counts and size "
             "budgets are not findings (SY-DEC-026). End your answer with one line holding a single "
             "JSON object:",
-            '{"verdict":"verify","fixed":{"<recorded key>":true or false},"new":[{"key":"<a short '
+            '{"verdict":"verify","fixed":{"<recorded id>":true or false},"new":[{"key":"<a short '
             'stable name>","text":"<what is wrong and where>","kind":"<kind>","repository":'
             '"<owner/name>","file":"<path in it>"}],"evidence":["<each '
-            'command you ran and what it showed>"]}; a recorded key left out is not fixed.'
+            'command you ran and what it showed>"]}; a recorded id left out is not fixed.'
             if verify
             else '{"verdict":"findings","findings":[{"key":"<a short stable name for the finding>",'
             '"text":"<what is wrong and where>","kind":"<kind>","repository":"<owner/name>",'
@@ -2073,7 +2077,8 @@ def fix_diff_bounded(
         "unanswered": [i for i, h in enumerate(ids) if h not in answered],
         # A report cut to fit may have left out a re-raise: what it did not answer is unknown.
         **({"unknown": [i for i, h in enumerate(ids) if h not in answered]} if cut else {}),
-        **({"unreadable": unknown} if unknown else {}),
+        # Counted, never by the names the reviewer wrote (R7: reviewer text stays in findings).
+        **({"unreadable": len(unknown)} if unknown else {}),
         **({"unread": unread} if unread else {}),
         **({"contradictory": [place[h] for h in contradicted]} if contradicted else {}),
     }
@@ -2084,13 +2089,19 @@ def fix_diff_bounded(
     for f in reraised:
         if f.get("kind") in BLOCKING:
             at = place[str(f["id"])]
-            if carried[at].get("kind") not in BLOCKING:
-                # The held finding becomes blocking with the report that made it so: its text
-                # and anchors are what the person or the next fix reads, the first report's
-                # text beside them (never dropped, rule c).
-                was = {k: carried[at][k] for k in ("kind", "text") if k in carried[at]}
-                now = {k: f[k] for k in ("kind", "text", "repository", "file", "rule") if k in f}
-                carried[at] = {**carried[at], **now, "first": was}
+            # The held finding is blocking with the latest report that says so, whether it was
+            # blocking already or becomes so now: its text and anchors are what the person or
+            # the next fix reads, each earlier report's beside them (never dropped, rule c).
+            anchors = ("kind", "text", "repository", "file", "rule")
+            was = {k: carried[at][k] for k in anchors if k in carried[at]}
+            now = {k: f[k] for k in anchors if k in f}
+            before = carried[at].get("reports")
+            reports = [*(before if isinstance(before, list) else []), was]
+            carried[at] = {
+                **{k: v for k, v in carried[at].items() if k not in anchors},
+                **now,
+                "reports": reports,
+            }
     open_held = [f for f in carried if f["id"] not in answered]
     new = [f for f in findings if f not in reraised]
     new = [
@@ -2107,6 +2118,10 @@ def fix_diff_bounded(
         # An approval merges: an open held finding of an ordinary kind holds nothing, and is
         # recorded with it, by its ID, as noticed. Commits after it get #459's ordinary review.
         noticed += [f for f in open_held if f not in noticed]
+        # They stay the item's open held findings all the same (rule b): what a later review,
+        # the same commit rebuilt included, is handed by ID (`Items.last_findings`).
+        if open_held:
+            kept["held_open"] = open_held
         return {"outcome": "approved", "detail": {**kept, "noticed": noticed, "fix_diff": record}}
     # On a hold every held finding still open, of any kind, stays the item's: what the next
     # review is handed by ID (`Items.last_findings`), the ordinary ones too (rule b).
@@ -2256,15 +2271,16 @@ def repeat_finding(
     takes: object,
     bounded: Payload | None = None,
     mask: Callable[[Any], Any] | None = None,
+    fresh: str = "",
 ) -> Payload | None:
     """CASE 1 of sy-repeat-finding-redesign on the reply of a review of a fix's diff: a finding
-    it raises (or notices) again whose key `REPEAT_ROUNDS` or more of the item's fix rounds
-    (`rounds`, oldest first, since its last redesign) were sent is `repeat-finding`, with every
-    finding the review raised and the finding history as data (credential-shaped text masked),
+    it raises (or notices) again by its held ID, which `REPEAT_ROUNDS` or more of the item's fix
+    rounds (`rounds`, oldest first, since its last redesign) were sent, is `repeat-finding`, with
+    every finding the review raised and the finding history as data (credential-shaped text masked),
     when the stay takes that outcome. None otherwise: fewer rounds, or a table without the
     route, behave as before. None too where rule fix-diff-review (`bounded`, what it made of the
     same reply) holds the item for a person for anything the redesign would not answer (R9): a
-    security or data-loss finding whose key is not one raised again, or a report cut to fit.
+    security or data-loss finding whose held ID is not one repeated, or a report cut to fit.
     `mask` is the runtime's one redaction (sortyard.redaction.masked, R7); without it the
     findings go as their keys and kinds alone, their text withheld."""
     if reply is None or reply.get("outcome") not in ("findings", "approved"):
@@ -2277,14 +2293,15 @@ def repeat_finding(
         for f in [*(detail.get("findings") or []), *(detail.get("noticed") or [])]
         if isinstance(f, Mapping) and f.get("key") is not None
     ]
+    # A finding repeats by its held ID, never by a key that looks alike (sy-held-findings-by-id,
+    # rule a): only a report naming a held ID the item carried is a re-raise; one the lane just
+    # gave its own ID (`fresh`) is new, however its key reads.
+    claims = {_claim(f, fresh) for f in seen} - {None}
     sent = {
-        str(f.get("key")): sum(
-            any(str(g.get("key")) == str(f.get("key")) for g in r.get("findings") or [])
-            for r in rounds
-        )
-        for f in seen
+        held: sum(any(g.get("id") == held for g in r.get("findings") or []) for r in rounds)
+        for held in claims
     }
-    repeated = {key for key, count in sent.items() if count >= REPEAT_ROUNDS}
+    repeated = {held for held, count in sent.items() if count >= REPEAT_ROUNDS}
     if not repeated:
         return None
     if isinstance(detail.get("dropped"), int) and detail["dropped"] > 0:
@@ -2295,22 +2312,17 @@ def repeat_finding(
         or held.get("cause") == RESULT_UNREADABLE
     ):
         return None  # an unreadable verdict (sy-held-findings-by-id) is a person's (R9)
-    # A held finding is the one its ID names, never one whose key looks alike: it is covered
-    # by the redesign only when this review raised it again by its ID (sy-held-findings-by-id).
-    again = {str(f["id"]) for f in seen if isinstance(f.get("id"), str)}
+    # A held finding is the one its ID names: the redesign covers a blocking one only when it
+    # is a repeated held ID; a new report (its own fresh ID) or any other holds for a person.
     if (bounded or {}).get("outcome") in (UNANSWERED_AFTER_FIX, UNRUNNABLE) and any(
-        isinstance(f, Mapping)
-        and (
-            str(f.get("key")) not in repeated
-            or (isinstance(f.get("id"), str) and str(f["id"]) not in again)
-        )
+        isinstance(f, Mapping) and str(f.get("id")) not in repeated
         for f in held.get("findings") or []
     ):
         return None  # another blocking finding holds for a person, never dropped (R9)
     found = [
         {
-            **{k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None},
-            "repeated": str(f.get("key")) in repeated,
+            **{k: str(f[k]) for k in ("key", "kind", "text", "id") if f.get(k) is not None},
+            "repeated": _claim(f, fresh) in repeated,
         }
         for f in seen
     ]
@@ -3861,7 +3873,7 @@ class Launcher:
                     again = None
                     if found:
                         rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
-                        again = repeat_finding(reply, rounds, takes, bounded, self._mask)
+                        again = repeat_finding(reply, rounds, takes, bounded, self._mask, fresh)
                     # A whole review judges the whole change against the spec, growth included,
                     # and is never handed growth entries to accept: only a diff's review is.
                     grow = self._scope_growth and not whole

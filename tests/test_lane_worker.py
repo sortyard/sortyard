@@ -1289,7 +1289,8 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
         )
     assert (full["head"], full.get("recorded"), verify["head"]) == (HEAD, None, HEAD)
     assert old["head"] is None and old["text"] == full["text"].replace("ITEM-1", "ITEM-3")
-    assert verify["recorded"] == ["k1", "k2"]
+    # sy-held-findings-by-id: each recorded finding by its held ID, never its key.
+    assert verify["recorded"] == ["H0.0", "H0.1"]
     assert "Review the change on" in full["text"] and "verify" not in full["text"]
     assert '{"verdict":"approve"' in full["text"]
     # I123: the full review confirms the acceptance test exercises the stated user flow.
@@ -1298,7 +1299,9 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert USER_FLOW_REVIEW not in verify["text"]
     assert "A verify round of commit" in verify["text"] and HEAD in verify["text"]
     assert "Do not review the whole diff again" in verify["text"]
-    assert json.dumps(recorded, indent=2, sort_keys=True) in verify["text"]
+    shown = [{"id": "H0.0", "text": "t1"}, {"id": "H0.1", "kind": "security", "text": "t2"}]
+    assert json.dumps(shown, indent=2, sort_keys=True) in verify["text"]
+    assert '"k1"' not in verify["text"]
     assert '{"verdict":"verify"' in verify["text"] and '"verdict":"approve"' not in verify["text"]
     assert "review-steering" in verify["text"]  # the change is data in a verify round too
 

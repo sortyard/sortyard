@@ -606,16 +606,24 @@ def test_repeat_finding_counts_the_fix_rounds_a_key_was_sent() -> None:
     redesign; one round, or a table without the route, as before."""
     from sortyard.lane.worker import repeat_finding
 
-    reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": [{"key": "k"}]}}
-    once = [{"findings": [{"key": "k"}]}]
-    twice = [*once, {"findings": [{"key": "k"}, {"key": "j"}]}]
+    held = {"key": "k", "id": "H3.0"}
+    reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": [held]}}
+    once = [{"findings": [{"key": "k", "id": "H3.0"}]}]
+    twice = [*once, {"findings": [{"key": "k", "id": "H3.0"}, {"key": "j", "id": "H3.1"}]}]
     takes = ["approved", "findings", "repeat-finding"]
     assert repeat_finding(reply, once, takes) is None
     assert repeat_finding(reply, twice, ["approved", "findings"]) is None
-    found = repeat_finding(reply, twice, takes)
+    found = repeat_finding(reply, twice, takes, fresh="H9.")
     assert found is not None and found["outcome"] == "repeat-finding"
     assert found["detail"]["repeated"] == [0] and len(found["detail"]["history"]) == 2
-    assert found["detail"]["findings"] == [{"key": "k", "repeated": True}]
+    assert found["detail"]["findings"] == [{"key": "k", "id": "H3.0", "repeated": True}]
+    # sy-held-findings-by-id: a new report (the lane's fresh ID) whose key two rounds were sent
+    # is no repeat: it is a finding of its own, never matched by its key.
+    new = {
+        "outcome": "findings",
+        "detail": {"head": "a" * 40, "findings": [{"key": "k", "id": "H9.0"}]},
+    }
+    assert repeat_finding(new, twice, takes, fresh="H9.") is None
 
 
 @requires_postgres
@@ -3556,7 +3564,7 @@ def test_case_4_a_verdict_naming_an_unknown_id_answers_nothing_and_is_unreadable
     earlier = [{"id": "H5.0", "key": "naming", "kind": "other", "text": "A name is unclear."}]
     out = _by_id({**APPROVE, "held-answers": {"H5.0": "renamed", "H77.3": "fixed"}}, earlier)
     assert out["outcome"] != "approved", out
-    assert out["detail"]["fix_diff"]["unreadable"] == ["H77.3"]
+    assert out["detail"]["fix_diff"]["unreadable"] == 1  # counted, never by the name (R7)
     assert out["detail"]["fix_diff"]["answered"] == []
     assert out["detail"]["person_only"] is True
     assert [f["id"] for f in out["detail"]["findings"]] == ["H5.0"]
@@ -3577,7 +3585,7 @@ def test_case_3_a_contradictory_verdict_and_the_re_raise_report_reach_a_person()
     assert plain["outcome"] == "unanswered-after-fix", plain
     (held,) = plain["detail"]["findings"]
     assert held["text"] == "It leaks a token." and held["file"] == "src/a.py"
-    assert held["first"] == {"kind": "other", "text": "A name is unclear."}
+    assert held["reports"] == [{"kind": "other", "text": "A name is unclear."}]
     assert [f["id"] for f in plain["detail"]["held_open"]] == ["H2.0"]
 
 
@@ -3592,7 +3600,7 @@ def test_case_4_an_unread_answer_or_a_claim_in_a_finding_is_unreadable() -> None
     claim = {"id": "H77.3", "key": "k", "text": "t", "kind": "other"}
     named = {"verdict": "findings", "findings": [claim], "held-answers": {"H5.0": "ok"}}
     out = _by_id(named, earlier)
-    assert out["detail"]["fix_diff"]["unreadable"] == ["H77.3"], out
+    assert out["detail"]["fix_diff"]["unreadable"] == 1, out
     assert out["detail"]["person_only"] is True
 
 
@@ -3647,3 +3655,96 @@ def test_a_verify_round_names_two_findings_alike_apart() -> None:
     from sortyard.lane.worker import distinct_names
 
     assert distinct_names(["leak", "leak", "x"]) == ["leak", "leak#2", "x"]
+
+
+def test_an_approval_keeps_its_omitted_findings_open_by_id() -> None:
+    """Rule b: an approval that leaves an ordinary held finding out of its answers merges, and
+    the finding stays the item's open held finding by its ID (what a rebuilt head's review is
+    handed next), also when the approval becomes a scope-growth hold."""
+    from sortyard.lane.worker import growth_accepted
+
+    earlier = [
+        {"id": "H3.0", "key": "naming", "kind": "other", "text": "A name could be clearer."},
+        {"id": "H3.1", "key": "docs", "kind": "other", "text": "A doc is stale."},
+    ]
+    out = _by_id({**APPROVE, "held-answers": {"H3.0": "renamed"}}, earlier)
+    assert out["outcome"] == "approved", out
+    assert [f["id"] for f in out["detail"]["held_open"]] == ["H3.1"]
+    grown = [{"key": "growth", "text": "a new file", "kind": "scope-growth"}]
+    held = growth_accepted(out, grown, None, ["unanswered-after-fix"])
+    assert held is not None and held["outcome"] != "approved", held
+    assert "H3.1" in [f.get("id") for f in held["detail"]["held_open"]]
+
+
+def test_every_blocking_re_raise_keeps_its_report() -> None:
+    """Rule c: a re-raise of a held finding that is blocking already still carries its own
+    report (text and anchor) to the person, the earlier reports beside it, never dropped."""
+    earlier = [{"id": "H2.0", "key": "leak", "kind": "security", "text": "A token is logged."}]
+    report = {"id": "H2.0", "key": "leak", "kind": "security", "text": "Still logged in b.py."}
+    report["file"] = "src/b.py"
+    out = _by_id({"verdict": "findings", "findings": [report]}, earlier)
+    assert out["outcome"] == "unanswered-after-fix", out
+    (held,) = out["detail"]["findings"]
+    assert held["text"] == "Still logged in b.py." and held["file"] == "src/b.py"
+    assert held["reports"] == [{"kind": "security", "text": "A token is logged."}]
+
+
+def test_a_verify_brief_names_recorded_findings_by_held_id_and_reports_stay_apart() -> None:
+    """Rules a, b, d on a pinned verify round: the brief names each recorded finding by its
+    held ID (never its key), a `fixed` answer by key answers nothing, and a new blocking report
+    alike by key to a recorded one is a finding of its own, never merged into it."""
+    from sortyard.kernel.item import _verified
+    from sortyard.services import worker as job
+
+    recorded = [
+        {"key": "leak", "kind": "security", "text": "a"},
+        {"key": "leak", "kind": "security", "text": "b"},
+    ]
+    names = ["H0.0", "H0.1"]
+    by_key = {"verdict": "verify", "fixed": {"leak": True}, "new": [], "evidence": ["x"]}
+    said = job._verified(by_key, "a" * 40, names)
+    assert said["fixed"] == "00" and said["outcome"] == "findings"
+    one = {"verdict": "verify", "fixed": {"H0.0": True}, "new": [], "evidence": ["x"]}
+    (outcome, detail), _ = _verified(list(recorded), job._verified(one, "a" * 40, names))
+    assert outcome == "findings" and [f["text"] for f in detail["findings"]] == ["b"]
+    alike = {"key": "leak", "kind": "security", "text": "c"}
+    both = {"head": "a" * 40, "fixed": "11", "new": [alike]}
+    (outcome, detail), _ = _verified(list(recorded), both)
+    assert outcome == "findings" and [f["text"] for f in detail["findings"]] == ["c"]
+
+
+def test_held_findings_and_answers_are_withheld_from_the_runs_api() -> None:
+    """R7: an item's open held findings and a review's answers by the IDs it named are
+    reviewer text, served only as the blocking kind, never their keys, prose or anchors."""
+    from sortyard.api.handlers import redacted
+
+    detail = {
+        "held_open": [
+            {"id": "H1.0", "key": "leak", "kind": "security", "text": "secret prose"},
+            {"id": "H1.1", "key": "nm", "kind": "other", "text": "more prose", "file": "x.py"},
+        ],
+        "held_answers": {"reviewer-words": True},
+        "fix_diff": {"unreadable": 1},
+    }
+    shown = json.dumps(redacted(detail))
+    for said in ("leak", "secret prose", "more prose", "x.py", "reviewer-words", "nm"):
+        assert said not in shown, shown
+
+
+def test_held_answers_that_do_not_fit_still_name_the_whole_result_by_digest() -> None:
+    """R9: a findings report whose answers to held findings do not fit the message names its
+    whole result (findings and answers) by digest, which main prints to the kept log."""
+    from sortyard.services import worker as job
+
+    many = {f"H{n}.{n}": True for n in range(400)}
+    finding = {"key": "leak", "text": "t", "kind": "security"}
+    big = {"outcome": "findings", "head": "a" * 40, "finding": "leak", "findings": [finding]}
+    result, text = job._packed({**big, "held_answers": many})
+    assert isinstance(result, job.Whole), text
+    assert result.whole["held_answers"] == many and result.whole["findings"] == [finding]
+    assert json.loads(text)["full"]["sha256"] == job.full_digest(result.whole)
+    approved = {"outcome": "approved", "head": "a" * 40, "held_answers": many}
+    result, text = job._packed(approved)
+    assert isinstance(result, job.Whole) and result.whole["held_answers"] == many
+    assert json.loads(text)["outcome"] == "result-unreadable"
+    assert json.loads(text)["full"]["sha256"] == job.full_digest(result.whole)

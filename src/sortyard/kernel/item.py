@@ -350,9 +350,10 @@ def _verified(
         for found in new
         if found.get("kind") in kinds or (over and found.get("key") == OVERFLOW_KEY)
     ]
-    keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
-    fresh = [found for found in blocking if found["key"] not in keys]
-    unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
+    # By place, never by key (sy-held-findings-by-id): a recorded finding is fixed only by its
+    # own bit, and a new report, however alike, is a finding of its own, never merged.
+    fresh = list(blocking)
+    unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1"]
     recorded += fresh  # a new one leads below, so the repeat-finding limit sees it first
     kept = {"head": detail.get("head"), "dropped": detail.get("dropped", 0)}
     notes = {**detail, "noticed": [found for found in new if found not in blocking]}
