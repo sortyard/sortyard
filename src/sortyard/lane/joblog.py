@@ -158,6 +158,16 @@ def _open_key(text: str) -> bool:
     return bool(opened) and not _KEY_END.search(text, opened[-1])
 
 
+def empty_note(job: str, pod: str, step: str) -> str:
+    """The record kept on a dispatch's log of a container collected complete-empty (R4, lead
+    decision 2026-12-20): it ended, killed before any output, and its log, read to its end, is
+    empty, so nothing of it was lost."""
+    return (
+        f"[{job}/{pod} {step}: killed before any output; its log, read to its end, is empty:"
+        " collected complete-empty]"
+    )
+
+
 def failover_names(first: str) -> list[str]:
     """The names a dispatch's Jobs may have: its first Job's, then each failover's."""
     return [first, *(f"{first}-f{n}" for n in range(1, FAILOVERS + 1))]
@@ -401,7 +411,9 @@ class LogCollector:
         pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
         the last line read (whether the kept log took it or not); `answered`, the containers
         whose log was read; `ends`, those whose read, not cut by its cap, ends with their end
-        marker (`markers.ended`): the same read whose lines are kept, never a second one."""
+        marker (`markers.ended`): the same read whose lines are kept, never a second one; on a
+        `final` read, also those whose log is readable and empty, nothing of it ever kept
+        (complete-empty: killed before any output, noted on the dispatch's log)."""
         key = f"{job}/{pod}"
         cursors = self._logs.cursors(tenant, item, dispatch, key)
         now = time.time()  # the pod's clock is a real one: so is this
@@ -415,9 +427,18 @@ class LogCollector:
         if answered is not None:
             answered |= set(read)
         for step, text in read.items():
-            if ends is not None and len(text.encode()) < READ_CAP and markers.ended(text, step):
-                ends.add(step)
             was = cursors.get(step)
+            whole = len(text.encode()) < READ_CAP
+            if ends is not None and whole and markers.ended(text, step):
+                ends.add(step)
+            elif ends is not None and final and whole and was is None and not text.strip():
+                # Lead decision 2026-12-20 under R4: an ended container whose log is readable,
+                # read to its end now, and empty, with nothing of it ever kept, printed nothing:
+                # it was killed (its Job's deadline, say) before any output, and nothing is
+                # lost. It is collected complete-empty, with a record of it on the dispatch's
+                # log. One whose log cannot be read is not (`read` is None: kept, R4's gap).
+                self._logs.note(tenant, item, dispatch, empty_note(job, pod, step))
+                ends.add(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)
             if cursor is not None and into is not None:
                 into[step] = cursor

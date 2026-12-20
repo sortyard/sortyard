@@ -804,6 +804,7 @@ def test_launch_path_case_4_a_log_without_its_end_marker_keeps_the_job_pending()
     """CASE 4, through the release: a Job whose containers ended, one of whose logs ends without
     its end marker (cut short), is not read as collected whole: it is kept, pending. Once the
     end marker is readable, the next sweep collects and deletes it."""
+    from sortyard.lane.markers import start_line
     from tests import kernel_db
     from tests.test_lane_worker import result
     from tests.test_two_party_audit_runs import _item_row, _with_collector
@@ -813,6 +814,8 @@ def test_launch_path_case_4_a_log_without_its_end_marker_keeps_the_job_pending()
             _with_collector(connect, launcher)
             _item_row(connect)
             name = _launched(w, launcher, stay)
+            # The agent printed (a container that printed nothing is complete-empty, below).
+            w.cluster.write(name, "agent", start_line("agent", "0" * 16) + "\nworking\n")
             w.cluster.finish(name, result("built"))
             pod = w.cluster._pod_of(name)["metadata"]["name"]
             printed = w.cluster.printed[(pod, "agent")]
@@ -823,3 +826,56 @@ def test_launch_path_case_4_a_log_without_its_end_marker_keeps_the_job_pending()
             printed.append(end)  # its end marker readable: whole
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == []
+
+
+def _self_notes(connect: Any) -> list[str]:
+    """The lines the kernel itself kept on the item's dispatch logs (container `LOG_SELF`)."""
+    from sortyard.kernel.store import LOG_SELF
+    from tests.test_lane_worker import TENANT
+
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT text FROM sortyard.job_log_line WHERE workspace_id = %s AND item_id = %s"
+            " AND container = %s",
+            [TENANT, "ITEM-1", LOG_SELF],
+        ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+@pytest.mark.parametrize("case", ["empty", "started", "unreadable"])
+@requires_postgres
+def test_launch_path_case_4_a_job_killed_before_any_output_is_collected_complete_empty(
+    case: str,
+) -> None:
+    """CASE 4 (lead decision 2026-12-20, R4): a Job killed at its deadline, its pod started on a
+    node, before any container printed: each container's log is readable and empty, so nothing
+    was lost. The release collects it complete-empty and records that each was killed before
+    any output. A container that printed its start marker and no end marker is not complete
+    (kept, pending); nor is one whose log cannot be read (kept, under the source-gap rule)."""
+    from sortyard.lane.markers import start_line
+    from tests import kernel_db
+    from tests.test_two_party_audit_runs import _item_row, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_collector(connect, launcher)
+            _item_row(connect)
+            name = _launched(w, launcher, stay)
+            pod = w.cluster._pod_of(name)
+            pod["spec"]["nodeName"] = "node-1"
+            pod["status"] = {"phase": "Running"}
+            pod_name = pod["metadata"]["name"]
+            if case == "started":
+                w.cluster.write(name, "agent", start_line("agent", "0" * 16) + "\n")
+            w.cluster.fail(name)  # its deadline killed it
+            if case == "unreadable":
+                w.cluster.unreadable.add((pod_name, "agent"))
+            if case == "empty":
+                assert _sweep(launcher) == []
+                assert w.cluster.names("job") == []
+                notes = _self_notes(connect)
+                assert any(f"{name}/{pod_name} agent: killed before any output" in n for n in notes)
+            else:
+                assert _sweep(launcher) == [name]  # kept: not collected
+                assert w.cluster.names("job") == [name]
+                assert not any(f"{pod_name} agent: killed" in n for n in _self_notes(connect))
