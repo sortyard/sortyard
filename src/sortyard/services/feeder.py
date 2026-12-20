@@ -155,7 +155,12 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         "   AND e.state = 'open' AND e.spec ->> 'runner' = ANY(%(runners)s)"
         "   AND NOT " + handlers.parked_sql("e.spec") + ""
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
-        "        OR r.refused_at < now() - %(retry)s)" + ("" if take_filed else _FILED) + ""
+        "        OR r.refused_at < now() - %(retry)s"
+        "        OR NOT "
+        + handlers.standing_refusal("r.reason")
+        + ")"
+        + ("" if take_filed else _FILED)
+        + ""
         "   AND NOT EXISTS (SELECT 1 FROM unnest(e.blocked_by) AS blocker(id)"
         "                   WHERE NOT EXISTS (SELECT 1 FROM sortyard.item AS b" + spec_join + ""
         "                                     WHERE b.workspace_id = e.workspace_id"

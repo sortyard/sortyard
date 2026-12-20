@@ -4576,7 +4576,7 @@ def entry_doc(row: Mapping[str, Any]) -> Doc:
     (`admission.warnings`, sy-admission-checks-warn): never refusals."""
     return {
         **row,
-        "warnings": admission.warnings(row["spec"]),
+        "warnings": admission.shown_warnings(row["spec"]),
         "blocked_by": list(row["blocked_by"]),
         "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
@@ -4750,6 +4750,19 @@ def list_backlog(req: Request) -> Reply:
 REFUSAL_STANDS = timedelta(hours=6)
 
 
+def standing_refusal(reason: str) -> str:
+    """SQL true when a recorded refusal's `reason` (its kinds as `kind: …`, joined by `; `)
+    still refuses: it names no kind, or one admission still refuses. A refusal for kinds that
+    now only warn (`admission.WARNING_KINDS`, sy-admission-checks-warn) no longer stands, so an
+    entry refused for them before the change is taken again at once."""
+    kinds = f"regexp_matches({reason}, '(?:^|; )([a-z][a-z-]*):', 'g')"
+    warned = ", ".join(f"'{kind}'" for kind in admission.WARNING_KINDS)
+    return (
+        f"(NOT EXISTS (SELECT 1 FROM {kinds} AS k(m))"
+        f" OR EXISTS (SELECT 1 FROM {kinds} AS k(m) WHERE m[1] NOT IN ({warned})))"
+    )
+
+
 def lane_runners(req: Request, lane: str | None) -> tuple[str, ...]:
     """The runners whose entries `lane` takes: its capability file's `runners` (the feeder takes
     no other: `sortyard.services.feeder.fed_runners`); none for a lane this deployment has no
@@ -4882,7 +4895,7 @@ def admittability(req: Request, entry: Doc) -> Doc:
         row = req.conn.execute(
             "SELECT status, reason FROM sortyard.backlog_admit_refusal"
             " WHERE workspace_id = %s AND entry_id = %s AND entry_updated_at = %s"
-            " AND refused_at >= now() - %s",
+            " AND refused_at >= now() - %s AND " + standing_refusal("reason"),
             (req.workspace_id, entry["id"], entry["updated_at"], REFUSAL_STANDS),
         ).fetchone()
         if row is not None:
@@ -5106,7 +5119,7 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    facts = {"item_id": item_id, "item": item, "warnings": admission.warnings(entry["spec"])}
+    facts = {"item_id": item_id, "item": item, "warnings": admission.shown_warnings(entry["spec"])}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})
 

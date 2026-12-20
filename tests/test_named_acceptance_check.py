@@ -22,6 +22,7 @@ from tests.runtime_harness import Service, World, drive, world
 
 CHECK: dict[str, Any] = {"test": "check.sh", "name": "the note is one line", "user-flow": True}
 NAMED: dict[str, Any] = {
+    "runner": "local-agent",
     "outcome": "notes/n1.txt holds one line. No other file is added or changed. ./check.sh passes.",
     "acceptance": [CHECK],
 }
@@ -90,8 +91,8 @@ def test_an_acceptance_test_whose_user_flow_is_not_true_is_admitted_with_a_warni
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec)
             assert admitted.status == 201, admitted.body
             assert any(r.startswith("malformed-acceptance") for r in admission.warnings(spec))
-            # Beside an entry naming no test, that one is refused, the format only warned of.
-            both = {**NAMED, "acceptance": [{**CHECK, "user-flow": False}, {"test": "t"}]}
+            # An acceptance naming no test file is refused, the format only warned of.
+            both = {**NAMED, "acceptance": [{"name": "the note", "user-flow": False}]}
             refused = w.admit("ITEM-2", needs=["secret:MODEL_API_KEY"], spec=both)
             assert refused.status == 422, refused.body
             said = json.dumps(refused.body)

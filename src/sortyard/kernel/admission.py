@@ -266,6 +266,57 @@ def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+def _test_path(test: Any) -> bool:
+    return isinstance(test, Mapping) and isinstance(test.get("test"), str) and test["test"].strip()
+
+
+def admission_spec_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """What admission refuses of a spec itself (sy-admission-checks-warn, I148): no runner, or
+    an acceptance list naming no test file (I123). Everything else of the spec only warns
+    (`warnings`): an entry's missing display name or outcome among them."""
+    reasons: list[str] = []
+    runner = spec.get("runner")
+    if not isinstance(runner, str) or not runner.strip():
+        reasons.append("no-runner: the spec names no runner")
+    acceptance = spec.get("acceptance")
+    if not isinstance(acceptance, list) or not any(map(_test_path, acceptance)):
+        reasons.append(
+            "no-acceptance-test: the spec's acceptance names no test file (each is {test, name})"
+        )
+    return reasons
+
+
+def format_warnings(spec: Mapping[str, Any]) -> list[str]:
+    """What `spec_reasons` asks of a spec beyond `admission_spec_reasons`: an outcome and a
+    name on every acceptance test. A warning at admission, never a refusal."""
+    found: list[str] = []
+    outcome, acceptance = spec.get("outcome"), spec.get("acceptance")
+    if not isinstance(outcome, str) or not outcome.strip():
+        found.append("no-outcome: the spec states no outcome")
+    if (
+        isinstance(acceptance, list)
+        and any(map(_test_path, acceptance))
+        and not all(map(_named, acceptance))
+    ):
+        found.append("unnamed-acceptance: an acceptance test is not {test, name}")
+    return found
+
+
+#: The kinds admission only warns of (`warnings`): a refusal recorded before
+#: sy-admission-checks-warn for these alone no longer stands (the feeder and the backlog's
+#: admittable reasons, `handlers.standing_refusal`).
+WARNING_KINDS = (
+    "no-outcome",
+    "unnamed-acceptance",
+    "malformed-acceptance",
+    "bad-feasibility",
+    "infeasible-ref",
+    "no-named-cases",
+    "no-out-of-scope",
+    "case-contradicts-scope",
+)
+
+
 def acceptance_warnings(spec: Mapping[str, Any]) -> list[str]:
     """A spec's acceptance format problem: an acceptance test's `user-flow` that is not `true`
     (only `true` names a check as the user-flow acceptance test, lead decision 2026-12-08). A
@@ -287,11 +338,30 @@ def warnings(spec: Any, known: Known | None = None) -> list[str]:
     on the backlog entry and shown in the item's build brief. Not a mapping: none."""
     if not isinstance(spec, Mapping):
         return []
+    ask = spec.get("runner") == ASK_RUNNER  # an ask: the spec stage writes its outcome and tests
     return [
+        *([] if ask else format_warnings(spec)),
         *acceptance_warnings(spec),
         *feasibility_reasons(spec, known),
         *consistency_reasons(spec),
     ]
+
+
+#: The most warnings shown in a build brief or kept on an admit Event, and the most characters
+#: of each: advisory text never grows the brief past its size budget (a ConfigMap's 1 MiB).
+WARNINGS_SHOWN = 20
+WARNING_CHARS = 300
+
+
+def shown_warnings(spec: Any, known: Known | None = None) -> list[str]:
+    """`warnings`, bounded: at most `WARNINGS_SHOWN` of them, each cut to `WARNING_CHARS`, and
+    one line counting the rest. At most about 6 kB, whatever the spec's size."""
+    found = warnings(spec, known)
+    shown = [w if len(w) <= WARNING_CHARS else w[: WARNING_CHARS - 1] + "…" for w in found]
+    rest = len(shown) - WARNINGS_SHOWN
+    if rest > 0:
+        shown = [*shown[:WARNINGS_SHOWN], f"and {rest} more warnings, not shown"]
+    return shown
 
 
 #: The kinds of a spec's `feasibility` reference: an operation id of the API, a property of a
@@ -864,7 +934,7 @@ def check(
                 " spec stage; give a spec of record instead"
             )
     else:
-        reasons.extend(spec_reasons(asked.spec))
+        reasons.extend(admission_spec_reasons(asked.spec))
     reasons.extend(reserved_reasons(asked.spec))
     # Acceptance format, feasibility and the named-cases, out-of-scope and consistency checks
     # are warnings (`warnings`), never refusals (sy-admission-checks-warn, I148).

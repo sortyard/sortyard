@@ -125,10 +125,14 @@ def test_case_3_unquoted_scope_and_other_runners_are_not_checked(api: Api) -> No
     ]
     reply = api.ws("POST", "/items", "operator", item("CON-8", platform(partial)))
     assert reply.status == 201, reply.body
-    for iid, runner in (("CON-4", {"runner": "local-agent"}), ("CON-5", {})):
-        spec = {**BASE, "cases": CONTRADICTING, **runner}
-        reply = api.ws("POST", "/items", "operator", item(iid, spec))
-        assert reply.status == 201, (runner, reply.body)
+    spec = {**BASE, "cases": CONTRADICTING, "runner": "local-agent"}
+    reply = api.ws("POST", "/items", "operator", item("CON-4", spec))
+    assert reply.status == 201, reply.body
+    # No runner at all is refused (no-runner), never for its cases.
+    reply = api.ws("POST", "/items", "operator", item("CON-5", {**BASE, "cases": CONTRADICTING}))
+    assert reply.status == 422 and reply.body["reasons"] == [
+        "no-runner: the spec names no runner"
+    ], reply.body
 
 
 @requires_postgres

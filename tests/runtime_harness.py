@@ -87,6 +87,7 @@ name = "cluster-api"
 
 def spec(outcome: str = "the widget counts to ten") -> dict[str, Any]:
     return {
+        "runner": "local-agent",
         "outcome": outcome,
         "acceptance": [{"test": "tests/test_widget.py", "name": "the widget counts to ten"}],
     }

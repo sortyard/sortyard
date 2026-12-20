@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import os
 import pathlib
 import shutil
@@ -18,7 +19,7 @@ import subprocess
 import threading
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -46,6 +47,7 @@ from tests.verify_table import verify_table
 from tests.worker_harness import LANE
 
 SPEC = {
+    "runner": "local-agent",
     "outcome": "the widget counts to ten",
     "acceptance": [{"test": "tests/test_widget.py", "name": "the widget counts to ten"}],
     "notes": "anything else in a spec is kept as written",
@@ -119,14 +121,14 @@ def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
     file does not declare is the shipped table's planning stage's question, G3.)"""
     refused: dict[str, dict[str, Any]] = {
         "malformed-need": {"needs": ["secret:"]},
-        "no-acceptance-test": {"spec": {"outcome": "it works", "acceptance": []}},
+        "no-acceptance-test": {"spec": {**SPEC, "acceptance": []}},
+        "no-runner": {"spec": {"outcome": "it works", "acceptance": SPEC["acceptance"]}},
         "unresolved-link": {"blocked_by": ["NO-SUCH-ITEM"]},
     }
     more: list[tuple[str, dict[str, Any]]] = [
-        ("no-acceptance-test", {"spec": {"outcome": "it works"}}),
-        # A test with no name is not a named acceptance test.
-        ("no-acceptance-test", {"spec": {**SPEC, "acceptance": [{"test": "tests/test_x.py"}]}}),
-        ("no-outcome", {"spec": {"acceptance": SPEC["acceptance"]}}),
+        ("no-acceptance-test", {"spec": {"runner": "local-agent", "outcome": "it works"}}),
+        # An acceptance entry with a name and no test file names no test.
+        ("no-acceptance-test", {"spec": {**SPEC, "acceptance": [{"name": "it works"}]}}),
         ("undeclared-need", {"repository": "walwarden/elsewhere"}),
         ("malformed-need", {"needs": ["a-need-of-no-kind"]}),
         ("unknown-lane", {"lane": "no-such-lane"}),
@@ -168,7 +170,7 @@ def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
             assert rules(api.ws("POST", "/items", "admin", everything)) == [
                 "malformed-need",
                 "no-acceptance-test",
-                "no-outcome",
+                "no-runner",
                 "undeclared-need",
                 "unknown-milestone",
                 "unknown-project",
@@ -849,7 +851,7 @@ def test_a_spec_whose_feasibility_names_what_does_not_exist_is_admitted_with_a_w
             # The mechanical refusals stand, without the feasibility warnings among them.
             spec = {"notes": "no outcome", "feasibility": [nowhere, "?"]}
             reply = api.ws("POST", "/items", "operator", body(spec=spec, blocked_by=["NOPE"]))
-            assert rules(reply) == ["no-acceptance-test", "no-outcome", "unresolved-link"]
+            assert rules(reply) == ["no-acceptance-test", "no-runner", "unresolved-link"]
 
     asyncio.run(scenario())
 
@@ -987,11 +989,15 @@ def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_to
 
     async def scenario() -> None:
         async with admitting() as (api, _engine):
-            # Another runner, or none: no cases asked of it.
+            # Another runner: no cases asked of it (no runner at all is refused, no-runner).
             for item, extra in (("LOCAL-1", {"runner": "local"}), ("NONE-1", {})):
                 spec = {**SPEC, **extra}
                 reply = api.ws("POST", "/items", "operator", body(item, spec=spec))
                 assert reply.status == 201, reply.body
+            bare = {key: value for key, value in SPEC.items() if key != "runner"}
+            assert rules(api.ws("POST", "/items", "operator", body("BARE", spec=bare))) == [
+                "no-runner"
+            ]
             plain = api.ws(
                 "POST",
                 "/items",
@@ -1004,8 +1010,9 @@ def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_to
             # Every reason at once: consistency alongside the spec's other failures.
             spec = {"runner": "platform", "feasibility": ["op:noSuchOp"]}
             reply = api.ws("POST", "/items", "operator", body(spec=spec, blocked_by=["NOPE"]))
-            assert rules(reply) == ["no-acceptance-test", "no-outcome", "unresolved-link"]
+            assert rules(reply) == ["no-acceptance-test", "unresolved-link"]
             assert [w.split(":")[0] for w in admission.warnings(spec)] == [
+                "no-outcome",
                 "infeasible-ref",
                 "no-named-cases",
                 "no-out-of-scope",
@@ -1149,9 +1156,21 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
 
     A caller writes the entry over POST /backlog and admits it over POST /backlog/{id}/admit;
     the build brief is the one the lane worker gives the item's build Job."""
-    from sortyard.lane.worker import Work, WorkerConfig
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import Work, WorkerConfig, job_name
     from sortyard.lane.worker import brief as build_brief
-    from tests.test_lane_worker import AGENTS, call
+    from tests.fake_jobs import FakeCluster
+    from tests.test_lane_worker import AGENTS, LANE_SECRET_VALUE, TENANT, World, call
+
+    @dataclass
+    class _StoredWorld(World):
+        """The lane worker's world, looking each item's spec up where admission stored it."""
+
+        conninfo: str = ""
+
+        def lookup(self, tenant: str, item: str) -> Work:
+            items = Items(functools.partial(psycopg.connect, self.conninfo))
+            return Work(LANE, "walwarden/app", items.spec(WS, item).spec)
 
     apis = running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts()))
     api = next(apis)
@@ -1188,25 +1207,78 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
         assert shown.status == 200 and shown.body["warnings"] == [NO_OUT_OF_SCOPE], shown.body
         assert api.ws("GET", "/items/warn-1", "viewer").status == 200
 
-        # CASE 2: acceptance naming no test: refused (I123), the entry stays open, no item.
-        for n, acceptance in enumerate(([], [{"name": "it counts"}], [{"test": " ", "name": "x"}])):
-            spec = {**SPEC, "runner": "platform", "acceptance": acceptance, "cases": BOUNDED}
+        # CASE 2: acceptance naming no test file: refused (I123), the entry stays open, no item.
+        # No runner is refused too; an entry with an existing test file is not refused because
+        # another entry lacks a display name, nor for a missing outcome: those only warn.
+        no_runner = {key: value for key, value in WARNED.items() if key != "runner"}
+        for n, (spec, kind) in enumerate(
+            [
+                *(
+                    (
+                        {**SPEC, "runner": "platform", "acceptance": acceptance, "cases": BOUNDED},
+                        "no-acceptance-test",
+                    )
+                    for acceptance in ([], [{"name": "it counts"}], [{"test": " ", "name": "x"}])
+                ),
+                # A parked entry (no lane takes it yet) admitted by hand, with no runner.
+                ({**no_runner, "parked": "a person reads it first"}, "no-runner"),
+            ]
+        ):
             assert entry(f"refuse-{n}", spec).status == 201
             refused = admit(f"refuse-{n}")
-            assert rules(refused) == ["no-acceptance-test"], refused.body
+            assert rules(refused) == [kind], refused.body
             assert api.ws("GET", f"/backlog/refuse-{n}", "viewer").body["state"] == "open"
             assert api.ws("GET", f"/items/refuse-{n}", "viewer").status == 404
+        for n, spec in enumerate((no_runner, {**no_runner, "runner": " "})):
+            direct = api.ws("POST", "/items", "operator", body(f"direct-{n}", spec=spec))
+            assert rules(direct) == ["no-runner"], direct.body
+        loose = {
+            key: value
+            for key, value in {
+                **SPEC,
+                "runner": "platform",
+                "cases": BOUNDED,
+                "acceptance": [*SPEC["acceptance"], {"test": "tests/test_more.py"}],
+            }.items()
+            if key != "outcome"
+        }
+        assert entry("loose", loose).status == 201
+        taken = admit("loose")
+        assert taken.status == 201, taken.body
+        assert [w.split(":")[0] for w in taken.body["entry"]["warnings"]] == [
+            "no-outcome",
+            "unnamed-acceptance",
+        ]
 
-        # CASE 3: the build brief of the admitted item shows the warning.
-        stored = Items(functools.partial(psycopg.connect, api.conninfo)).spec(WS, "warn-1")
-        made = build_brief(
-            "build",
-            Work(LANE, "walwarden/app", stored.spec),
-            call("warn-1", "building", 1),
-            WorkerConfig(agents=AGENTS),
-        )
-        assert "admitted this spec with warnings" in made["text"]
-        assert f"- {NO_OUT_OF_SCOPE}" in made["text"]
+        # CASE 3: the build brief the lane worker delivers to the admitted item's build Job (its
+        # ConfigMap) shows the warning, and a spec of thousands of warnings still fits it.
+        many = {
+            **WARNED,
+            "cases": [
+                "OUT OF SCOPE: " + " ".join(f"`w{t}`" for t in range(20)) + ".",
+                *(f"CASE {n}. " + " ".join(f"w{t}" for t in range(20)) for n in range(500)),
+            ],
+        }
+        assert entry("warn-many", many).status == 201
+        assert admit("warn-many").status == 201
+        with FakeCluster() as cluster:
+            cluster.add_secret("deploy-token", {"DEPLOY_TOKEN": LANE_SECRET_VALUE})
+            cluster.add_secret("model-api-key", {"MODEL_API_KEY": LANE_SECRET_VALUE})
+            stored = _StoredWorld(cluster, WorkerConfig(agents=AGENTS), conninfo=api.conninfo)
+
+            def delivered(item: str, dispatch: int) -> dict[str, Any]:
+                stored.launcher().launch(call(item, "building", dispatch))
+                data = cluster.get("configmap", job_name(TENANT, item, dispatch))["data"]
+                assert len(data[BRIEF_KEY]) <= 1_048_576  # what the ConfigMap holds
+                return dict(json.loads(data[BRIEF_KEY]))
+
+            made = delivered("warn-1", 1)
+            assert "admitted this spec with warnings" in made["text"]
+            assert f"- {NO_OUT_OF_SCOPE}" in made["text"]
+            crowded = delivered("warn-many", 2)["text"]
+            lines = [line for line in crowded.splitlines() if "case-contradicts-scope" in line]
+            assert len(lines) == admission.WARNINGS_SHOWN, len(lines)
+            assert "more warnings, not shown" in crowded
         # A spec with nothing to warn of has no such lines.
         bounded = {**SPEC, "runner": "platform", "cases": BOUNDED}
         plain = build_brief(

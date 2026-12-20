@@ -1434,7 +1434,7 @@ def brief(
         made["text"] = "\n".join(lines) + "\n"
         return made
     lines += filed_finding(work.filed)  # a review finding filed in the backlog
-    if mode in (BUILD, FIX) and (warned := admissions.warnings(work.spec)):
+    if mode in (BUILD, FIX) and (warned := admissions.shown_warnings(work.spec)):
         lines += [  # sy-admission-checks-warn: what admission warned of, never refused
             "Admission admitted this spec with warnings (not refusals; where one matters to the"
             " work, say so in your answer):",
