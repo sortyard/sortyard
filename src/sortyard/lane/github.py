@@ -299,24 +299,46 @@ class Token:
 #: it opened it (sy-scope-growth-record-not-hold, CASE 2); nothing outside them is rewritten.
 SECTION_START = "<!-- sortyard:noticed:start -->"
 SECTION_END = "<!-- sortyard:noticed:end -->"
+#: The section's heading: the list of the scope growth the item's fix rounds recorded.
+GROWTH_HEADING = "Scope growth noticed (recorded, not held)"
+
+#: One section exactly as Sortyard renders it, and nothing else: the start marker on a line of
+#: its own, the heading, then only lines of one inert (JSON-quoted, markup-escaped) kind and
+#: path, then the end marker on a line of its own. A lone marker, or a pair around any other
+#: text (a maintainer's Markdown example, notes, a checklist), is never read as the section,
+#: so nothing a maintainer wrote can fall inside the bytes Sortyard replaces.
+#: Line ends may be CRLF: GitHub serves a description edited in its web form that way.
+_INERT = r'"(?:[^"\\\r\n]|\\[^\r\n])*"'
+_OWNED = re.compile(
+    rf"^{re.escape(SECTION_START)}\r?\n## {re.escape(GROWTH_HEADING)}\r?\n\r?\n"
+    rf"(?:    {_INERT}: {_INERT}\r?\n)*{re.escape(SECTION_END)}(?=\r?\n|\Z)",
+    re.MULTILINE,
+)
 
 
 def owned_section(body: str) -> str | None:
-    """The section of `body` between Sortyard's markers, markers included; None without."""
-    start = body.find(SECTION_START)
-    end = body.find(SECTION_END, start + len(SECTION_START)) if start >= 0 else -1
-    return None if start < 0 or end < 0 else body[start : end + len(SECTION_END)]
+    """The one section of `body` in the exact shape Sortyard renders (`_OWNED`), markers
+    included; None when it has none, or more than one (which one is Sortyard's is unknown)."""
+    found = list(_OWNED.finditer(body))
+    return found[0].group(0) if len(found) == 1 else None
 
 
-def with_section(current: str, section: str) -> str:
+def with_section(current: str, section: str) -> str | None:
     """`current` (a description as GitHub serves it) with Sortyard's section replaced by
-    `section`, or `section` appended when it has none; every other byte kept."""
-    start = current.find(SECTION_START)
-    end = current.find(SECTION_END, start + len(SECTION_START)) if start >= 0 else -1
-    if start < 0 or end < 0:
-        joined = current.rstrip("\n")
-        return f"{joined}\n\n{section}\n" if joined else f"{section}\n"
-    return current[:start] + section + current[end + len(SECTION_END) :]
+    `section`, or `section` appended when it has none; every other byte kept. Only a section in
+    the exact shape Sortyard renders is replaced, and only when there is exactly one: with two
+    (a maintainer copied it) which is Sortyard's is unknown, so None (write nothing). A stray
+    or unpaired marker, or a pair around other text, is never a section: `section` is appended
+    after it and nothing is removed. None too when `section` is not itself in that shape."""
+    if owned_section(section) != section:
+        return None
+    found = list(_OWNED.finditer(current))
+    if len(found) > 1:
+        return None
+    if found:
+        return current[: found[0].start()] + section + current[found[0].end() :]
+    joined = current.rstrip("\n")
+    return f"{joined}\n\n{section}\n" if joined else f"{section}\n"
 
 
 @dataclass(frozen=True)
@@ -1187,18 +1209,23 @@ class PushAdapter:
     def _refresh(self, token: Token, repository: str, found: Pull, body: str) -> None:
         """Write the section Sortyard owns (`owned_section` of `body`) into the open pull
         request's description, leaving every other byte of it as it is (a maintainer's notes,
-        checklists, edits): only the text between its markers is replaced, or the section is
-        appended when the description has none. Best effort: a refused edit never fails the
-        caller (a fix's outcome stays what it was); each later look writes it again from the
-        item's saved record."""
+        checklists, edits): only a section in Sortyard's exact shape is replaced (`with_section`),
+        or the section is appended when the description has none. The description written is
+        the one read fresh just before the write, never the one `find_pull` saw earlier: when
+        they differ (a maintainer edited it meanwhile) nothing is written this time, and the
+        next look reads it again. GitHub offers no compare-and-set on a description, so this
+        narrows a stale write to the moment between that read and the write. Best effort: a
+        refused read or edit never fails the caller (a fix's outcome stays what it was); each
+        later look writes it again from the item's saved record."""
         section = owned_section(body)
-        if section is None:
-            return
-        wanted = with_section(found.body, section)
         edit = getattr(self._port, "edit_body", None)
-        if wanted == found.body or edit is None:
+        if section is None or edit is None or with_section(found.body, section) == found.body:
             return
         try:
+            fresh = self._port.pull(token, repository, found.number)
+            wanted = with_section(fresh.body, section)
+            if fresh.body != found.body or not fresh.open or wanted in (None, fresh.body):
+                return
             edit(token, repository, found.number, wanted)
         except GitHubError:
             return

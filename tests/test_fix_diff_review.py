@@ -606,7 +606,12 @@ def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_a
             try:
                 await drive(w, service, lambda: bool(w.repo.pulls), "the pull request")
                 (pull,) = w.repo.pulls
-                note = "Maintainer note: keep this checklist.\n- [x] looked"
+                # A maintainer's Markdown example quoting Sortyard's start marker, unpaired,
+                # before their checklist: neither is ever read as Sortyard's section.
+                note = (
+                    f"Maintainer note, an example:\n    {SECTION_START}\n{SECTION_START}\n"
+                    "Keep this checklist.\n- [x] looked"
+                )
                 pull.body = f"{pull.body or ''}\n{note}\n"
                 await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
             finally:
@@ -623,11 +628,11 @@ def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_a
             # In the PR body: the paths, inert, inside Sortyard's section; the note kept.
             body = pull.body or ""
             assert note in body, body
-            start, end = body.index(SECTION_START), body.index(SECTION_END)
-            section = body[start:end]
+            start = body.index(SECTION_START, body.index(note) + len(note))
+            section = body[start : body.index(SECTION_END)]
             assert json.dumps(plain) in section, section
             assert "`" not in section and "<i>" not in section, section
-            assert body.count(SECTION_START) == 1, body
+            assert body.count(SECTION_START) == 3 and body.count(SECTION_END) == 1, body
 
     asyncio.run(scenario())
 
@@ -3339,10 +3344,11 @@ def test_scope_growth_lists_every_changed_path_outside_the_listed_scope(
 
 
 def test_a_refused_pr_body_edit_keeps_the_rest_and_never_fails_the_caller() -> None:
-    """sy-scope-growth-record-not-hold: only Sortyard's marked section of an open pull
-    request's description is written (a maintainer's text kept, the section replaced in
-    place); GitHub refusing the edit never fails `ensure` (a fix's outcome stands)."""
+    """sy-scope-growth-record-not-hold: only Sortyard's section of an open pull request's
+    description, in the exact shape Sortyard renders it, is written (a maintainer's text kept,
+    the section replaced in place); GitHub refusing the edit never fails `ensure`."""
     from sortyard.lane.github import (
+        GROWTH_HEADING,
         SECTION_END,
         SECTION_START,
         GitHubError,
@@ -3351,18 +3357,25 @@ def test_a_refused_pr_body_edit_keeps_the_rest_and_never_fails_the_caller() -> N
         Token,
     )
 
-    section = f"{SECTION_START}\nnew\n{SECTION_END}"
+    def owned(*paths: str) -> str:
+        listed = "".join(f'    "outside-scope": "{p}"\n' for p in paths)
+        return f"{SECTION_START}\n## {GROWTH_HEADING}\n\n{listed}{SECTION_END}"
+
+    section = owned("new.md")
     edits: list[str] = []
 
     class Port:
         refuse = False
+        body = f"mine\n{owned('old.md')}\ntail"
 
         def token(self, repository: str, permissions: Any) -> Token:
             return Token("t", "2999-01-01T00:00:00Z", {})
 
         def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
-            body = f"mine\n{SECTION_START}\nold\n{SECTION_END}\ntail"
-            return Pull(1, "h", "b", True, False, None, "clean", None, body=body)
+            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+
+        def pull(self, token: Token, repository: str, number: int) -> Pull:
+            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
 
         def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
             if self.refuse:
@@ -3378,3 +3391,108 @@ def test_a_refused_pr_body_edit_keeps_the_rest_and_never_fails_the_caller() -> N
     PushAdapter(port).ensure(  # type: ignore[arg-type]
         "o/r", "b", base="main", title="t", body=f"generated\n{section}\n", refresh=True
     )
+    assert len(edits) == 1, edits
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unpaired-start", "unpaired-end", "pair-around-text", "copied-twice", "crlf"],
+)
+def test_finding_scope_growth_overwrites_pr_description_no_maintainer_byte_is_lost(
+    case: str,
+) -> None:
+    """Finding scope-growth-overwrites-pr-description: a marker in a maintainer's Markdown
+    (unpaired, or a pair around their own text) is never read as Sortyard's section, so
+    refresh after refresh every byte they wrote is kept; with two copies of the section
+    nothing is written; CRLF line ends (GitHub's web form) still find the section."""
+    from sortyard.lane.github import (
+        GROWTH_HEADING,
+        SECTION_END,
+        SECTION_START,
+        Pull,
+        PushAdapter,
+        Token,
+    )
+
+    def owned(*paths: str) -> str:
+        listed = "".join(f'    "outside-scope": "{p}"\n' for p in paths)
+        return f"{SECTION_START}\n## {GROWTH_HEADING}\n\n{listed}{SECTION_END}"
+
+    mine = {
+        "unpaired-start": f"Example:\n{SECTION_START}\n- [ ] checklist",
+        "unpaired-end": f"- [ ] checklist\n{SECTION_END}\nExample above",
+        "pair-around-text": f"{SECTION_START}\n- [ ] checklist\n{SECTION_END}",
+        "copied-twice": f"{owned('x')}\n- [ ] checklist\n{owned('y')}",
+        "crlf": "- [ ] checklist\r\n" + owned("old.md").replace("\n", "\r\n") + "\r\ntail",
+    }[case]
+
+    class Port:
+        body = mine
+
+        def token(self, repository: str, permissions: Any) -> Token:
+            return Token("t", "2999-01-01T00:00:00Z", {})
+
+        def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
+            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+
+        def pull(self, token: Token, repository: str, number: int) -> Pull:
+            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+
+        def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
+            self.body = body
+
+    port = Port()
+    for paths in (("a.md",), ("a.md", "b.md"), ("a.md", "b.md", "c.md")):
+        PushAdapter(port).ensure(  # type: ignore[arg-type]
+            "o/r", "b", base="main", title="t", body=f"g\n{owned(*paths)}\n", refresh=True
+        )
+    if case == "copied-twice":
+        assert port.body == mine, port.body
+    elif case == "crlf":
+        assert port.body == f"- [ ] checklist\r\n{owned('a.md', 'b.md', 'c.md')}\r\ntail"
+    else:
+        assert port.body == f"{mine}\n\n{owned('a.md', 'b.md', 'c.md')}\n", port.body
+
+
+def test_finding_scope_growth_overwrites_pr_description_a_stale_read_is_never_written() -> None:
+    """Finding scope-growth-overwrites-pr-description: when the description a maintainer
+    edits after `find_pull` read it differs from that read, the edit is kept: Sortyard
+    writes nothing this look, and the next look writes its section into their edit."""
+    from sortyard.lane.github import (
+        GROWTH_HEADING,
+        SECTION_END,
+        SECTION_START,
+        Pull,
+        PushAdapter,
+        Token,
+    )
+
+    section = f'{SECTION_START}\n## {GROWTH_HEADING}\n\n    "k": "a.md"\n{SECTION_END}'
+
+    class Port:
+        body = "first"
+
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def token(self, repository: str, permissions: Any) -> Token:
+            return Token("t", "2999-01-01T00:00:00Z", {})
+
+        def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
+            found = Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+            self.body = "first, then the maintainer's edit"  # lands after the read
+            return found
+
+        def pull(self, token: Token, repository: str, number: int) -> Pull:
+            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+
+        def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
+            self.seen.append(body)
+            self.body = body
+
+    port = Port()
+    adapter = PushAdapter(port)  # type: ignore[arg-type]
+    adapter.ensure("o/r", "b", base="main", title="t", body=f"g\n{section}\n", refresh=True)
+    assert port.seen == [] and port.body == "first, then the maintainer's edit"
+    adapter.ensure("o/r", "b", base="main", title="t", body=f"g\n{section}\n", refresh=True)
+    assert port.seen == [f"first, then the maintainer's edit\n\n{section}\n"], port.seen

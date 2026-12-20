@@ -127,6 +127,7 @@ from sortyard.lane.github import (
     CHECKS_GREEN,
     CI_OWNER,
     DEPENDENCY,
+    GROWTH_HEADING,
     MERGE_OWNER,
     SECTION_END,
     SECTION_START,
@@ -254,11 +255,6 @@ def slot(conn: psycopg.Connection[Any], transition: Payload, releases: bool) -> 
 def _ended_job(reply: Payload | None) -> Payload | None:
     """A worker Job's reply, marked as from a Job that has ended (`item.JOB_ENDED`)."""
     return None if reply is None else {**reply, JOB_ENDED: True}
-
-
-#: The heading of the pull request body's list of the scope growth its fix rounds recorded
-#: (sy-scope-growth-record-not-hold, CASE 2).
-GROWTH_HEADING = "Scope growth noticed (recorded, not held)"
 
 
 def pull_body(spec: ItemSpec, growth: Sequence[Mapping[str, Any]] = ()) -> str:
