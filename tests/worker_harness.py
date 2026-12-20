@@ -524,7 +524,8 @@ elif action.startswith("review-security-refuse-plain:"):
     # sy-plain-retry-fresh-review: review-security-refuse-plain:<plain>: the first review finds
     # a security problem; the review of the fix's diff is refused; the plain retry after it
     # (its brief says "a code review of the change") answers <plain>: approve, security (a new
-    # security finding of its own), or refuse (refused again). Every later review approves.
+    # security finding of its own), outside (one finding outside the item's scope only), or
+    # refuse (refused again). Every later review approves.
     plain = action.split(":", 1)[1]
     handed = brief()
     text = handed.get("text", "")
@@ -537,6 +538,10 @@ elif action.startswith("review-security-refuse-plain:"):
         if plain == "security":
             print(json.dumps({"verdict": "findings", "findings": [
                 {"key": "plain-new", "text": "The change opens a port.", "kind": "security"}]}))
+        elif plain == "outside":  # only findings outside the item's scope: an approval
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "infra-timeout", "text": "The ingress timeout is too short.",
+                 "kind": "other", "repository": "walwarden/infra", "file": "ingress.tf"}]}))
         else:
             print(json.dumps(approve))
     elif "fix-diff-review" in text:

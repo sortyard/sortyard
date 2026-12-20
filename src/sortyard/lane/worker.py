@@ -1269,11 +1269,12 @@ def filed_finding(filed: Mapping[str, Any] | None) -> list[str]:
 # Codex refused is briefed plainly: a fresh code review of the change on its branch against its
 # base, with the same final-line schema, blocking kinds and change-nothing rule. It carries no
 # finding text, key or ID (no earlier findings, no filed finding, no scope-growth entries), and
-# its verdict never answers or closes an earlier finding. It gives a verdict and nothing more:
-# its findings go on as a first review's do, and its approval is no verdict at all (`_ended`):
-# the table dispatches the reviewer again with the normal brief, so the item merges only after
-# a normal round. A verify round (SY-DEC-024, its recorded findings) is never briefed plainly:
-# its report is judged against findings a plain brief never holds. Its run records it.
+# its verdict never answers or closes an earlier finding (`plain_verdict`): its findings go on
+# as a first review's do, or, with earlier findings open, are added to them and held for a
+# person; its approval is no verdict at all (`_ended`, its noticed kept): the table dispatches
+# the reviewer again with the normal brief, so the item merges only after a normal round. A
+# verify round (SY-DEC-024, its recorded findings) is never briefed plainly: its report is
+# judged against findings a plain brief never holds. Its run records it.
 PLAIN_BRIEF, PLAIN = "plain_brief", "plain"
 # The brief a review Job was given, on its choice annotation (`CHOSEN`): `plain` or `review`.
 GIVEN_BRIEF, REVIEW_BRIEF = "brief_given", "review"
@@ -1966,6 +1967,65 @@ def fix_diff_bounded(
             # On a table that does not take unanswered-after-fix the hold is unrunnable, which
             # the table may route anywhere (a fix, say): marked person-only, so the open
             # security or data-loss findings stop for a person whatever it routes (R9).
+            **({policies.PERSON_ONLY_MARK: True} if outcome == UNRUNNABLE else {}),
+        },
+    }
+
+
+def plain_verdict(
+    reply: Payload | None, found: Sequence[Mapping[str, Any]], takes: object
+) -> Payload | None:
+    """sy-plain-retry-fresh-review: the scoped reply of a plain retry, a fresh review that
+    answers and closes no earlier finding. `found`: the findings the item's last review sent to
+    its fix (`Items.last_findings`), all still open. Never matched to them by key or place.
+
+    An approval, or a report with nothing blocking while earlier findings are open, is no
+    verdict: the stay ends as one whose report was lost (`_ended`, route retry), so a normal
+    round gives the verdict; the findings it noticed (`noticed`, outside the scope or not
+    blocking) go on the ended reply, which the kernel keeps on the review's run for the filer.
+    With no earlier finding open its findings go on as a first review's. With earlier findings
+    open (after the item's one fix round), blocking findings, or a report cut to fit, are added
+    to them and held for a person (`unanswered-after-fix`; `unrunnable` marked person-only on a
+    table without it), so the held findings, which `last_findings` reads, are old and new."""
+    if reply is None or reply.get("outcome") not in ("findings", "approved"):
+        return reply
+    detail = dict(reply.get("detail") or {})
+    noticed = [f for f in detail.get("noticed") or [] if isinstance(f, Mapping)]
+    if reply["outcome"] == "findings" and not found:
+        return reply  # a first review's findings, to the fix
+    findings = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
+    cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
+    if reply["outcome"] == "findings":
+        held = [f for f in findings if f.get("kind") in BLOCKING]
+        noticed += [f for f in findings if f not in held]
+    else:
+        held = []
+    if not held and not cut:
+        ended = _ended(PLAIN_APPROVED, "retry")
+        if noticed:
+            ended["detail"]["noticed"] = [dict(f) for f in noticed]
+        return ended
+    outcome = (
+        UNANSWERED_AFTER_FIX
+        if isinstance(takes, list) and UNANSWERED_AFTER_FIX in takes
+        else UNRUNNABLE
+    )
+    why = (
+        f"after the item's one fix round, the plain retry after a refused review found "
+        f"{len(held)} security or data-loss problem(s)"
+        + (", and its report was cut, so one may have been left out" if cut else "")
+        + f"; the {len(found)} earlier finding(s) sent to the fix stay open beside them: a "
+        "person decides; no further fix round"
+    )
+    return {
+        "outcome": outcome,
+        "detail": {
+            **{k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail},
+            "rule": FIX_DIFF_RULE,
+            "cause": UNANSWERED_AFTER_FIX,
+            "findings": [*(dict(f) for f in found), *(dict(f) for f in held)],
+            "noticed": [dict(f) for f in noticed],
+            "reason": why,
             **({policies.PERSON_ONLY_MARK: True} if outcome == UNRUNNABLE else {}),
         },
     }
@@ -3520,13 +3580,16 @@ class Launcher:
             reply = self._whole(stay, name, status.message, reply)
         if MODES.get(state) == REVIEW and self._given_brief(stay, name):
             # sy-plain-retry-fresh-review: a fresh review that answers and clears no earlier
-            # finding. Its findings go on as a first review's do (never bounded by a fix's
-            # diff, never matched to an earlier finding). Its approval is no verdict: the stay
-            # ends as one whose report was lost (`_ended`, route retry), so the table dispatches
-            # the reviewer again, briefed normally, and only a normal round's verdict counts.
-            reply = scoped(reply, self._lookup(tenant, item))
-            if reply is not None and reply.get("outcome") == "approved":
-                reply = _ended(PLAIN_APPROVED, "retry")
+            # finding (`plain_verdict`, never matched to one). Its approval is no verdict: the
+            # stay ends as one whose report was lost (`_ended`, route retry, its noticed kept),
+            # so the table dispatches the reviewer again, briefed normally, and only a normal
+            # round's verdict counts.
+            # Earlier findings still open (sent to the item's one fix round) stay open: a report
+            # of findings is added to them and held for a person, never sent to another fix.
+            found = self._last_findings(tenant, item) if self._last_findings else []
+            asked = stay.get("detail")
+            takes = asked.get("outcomes") if isinstance(asked, Mapping) else None
+            reply = plain_verdict(scoped(reply, self._lookup(tenant, item)), found, takes)
         elif MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}

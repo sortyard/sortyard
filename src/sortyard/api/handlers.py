@@ -2625,10 +2625,14 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         # A review of a fix's diff that held findings for a person (rule fix-diff-review).
         held = row["state"] == "decision" and detail.get("rule") == policies.FIX_DIFF_RULE
         verdict = verdict or held
-        if before["state"] != "reviewing" or not (verdict or row["cause"] == NO_PROGRESS):
-            continue
         report = before["detail"] if isinstance(before["detail"], dict) else {}
-        found = _listed(detail.get("findings")) if row["state"] != "merging" else []
+        # A plain retry's approval (sy-plain-retry-fresh-review) is no verdict: its stay ended
+        # as at its limit, with what it noticed kept on its own run, listed as its round's.
+        kept = row["cause"] == "limit" and "fixed" not in report and bool(report.get("noticed"))
+        if before["state"] != "reviewing" or not (verdict or kept or row["cause"] == NO_PROGRESS):
+            continue
+        plain = kept and not verdict and row["cause"] != NO_PROGRESS
+        found = _listed(detail.get("findings")) if row["state"] != "merging" and not plain else []
         entry = {
             "kind": "verify" if "fixed" in report else "review",
             "sequence": before["sequence"],
@@ -2646,6 +2650,8 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 {**f, "fixed": bits[f["index"] : f["index"] + 1] == "1"}
                 for f in _listed(report.get("recorded"))
             ]
+            entry["noticed"] = _listed(report.get("noticed"))
+        if plain:  # its noticed, at the places the filer gives them
             entry["noticed"] = _listed(report.get("noticed"))
         # Findings anchored outside the item's scope (plan item X1): noticed, never worked.
         if outside := [*(detail.get("noticed") or []), *(report.get("outside") or [])]:
