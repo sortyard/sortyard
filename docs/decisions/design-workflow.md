@@ -154,8 +154,14 @@ loop did not converge (I112). Two changes:
 - **Only credential and sandbox items are designed first.** The designer routes an item to a
   design Job only when its holds include R1, R2, R3 or R10 (`admission.design_holds`). An item
   holding only other rules (R4, R9 ...) passes `designing` as `not-risky` and builds directly,
-  held to the doctrine in its brief. A repeat finding is still redesigned whatever its holds.
+  held to the doctrine in its brief. A repeat finding on such an item is never designed: it
+  stops `needs-direction` for a person, person-only, with the repeated finding kept.
 - **A second unagreed review ends the loop.** The revise of the last design round stops
-  `unagreed` for a person once, with both reviews (`reviews`, oldest first), and is marked
-  person-only: no policy, item default or table answers it, so no third design round runs
-  automatically. A person's `continue` or `direct` is unchanged.
+  `unagreed` for a person once, marked person-only: no policy, item default or table answers it,
+  so no third design round runs automatically. A person's `continue` or `direct` is unchanged.
+  The rounds are counted from the item's history (the design reviews that asked for a revision
+  since its last build or a person's `direct`), so a capacity wait or a designer dispatched
+  again never resets them. The stop carries both reviews as references (`reviews`: each one's
+  dispatch, oldest first); each objection's text stays on its dispatch's kept log, never on the
+  spec a worker gets (R8) nor in the item's ordinary read (R7). Its stay closes as a
+  `design-disagreement`, not a pipeline fault.

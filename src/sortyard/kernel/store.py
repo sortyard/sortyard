@@ -808,6 +808,30 @@ class Items:
             ).fetchone()
         return dict(row[0]) if row and isinstance(row[0], dict) else None
 
+    def design_revisions(self, tenant: str, item: str) -> list[int]:
+        """The dispatches of the item's design reviews that asked for a revision (a stay of
+        `design-review` left on its outcome for `designing`), oldest first, since its rounds last
+        started again: its last build (a design agreed and built) or a person's `direct`
+        (sy-design-routing-narrow). Read from the item's history, so neither a capacity wait nor
+        a designer dispatched again resets the count. References only: the reviews' text stays
+        on their dispatches' kept logs (R7)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT p.dispatch FROM sortyard.item_run AS r"
+                " JOIN sortyard.item_run AS p ON p.workspace_id = r.workspace_id"
+                "   AND p.item_id = r.item_id AND p.sequence = r.sequence - 1"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "   AND r.from_state = 'design-review' AND r.cause = 'outcome'"
+                "   AND r.state = 'designing' AND p.dispatch IS NOT NULL"
+                "   AND r.sequence > COALESCE((SELECT max(b.sequence) FROM sortyard.item_run AS b"
+                "     WHERE b.workspace_id = r.workspace_id AND b.item_id = r.item_id"
+                "       AND (b.state = 'building'"
+                "            OR b.detail->'answered'->>'answer' = 'direct')), 0)"
+                " ORDER BY r.sequence",
+                {"w": tenant, "i": item},
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:

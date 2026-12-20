@@ -585,12 +585,21 @@ def test_an_item_holding_a_credential_or_sandbox_rule_goes_to_design(
     asyncio.run(scenario())
 
 
+#: A decision policy that would answer an unagreed design itself, sending it round again.
+LOOPING_POLICY = (
+    policy.shipped_text()
+    + '\n[[rules]]\noutcome = "unagreed"\nanswer = "direct"\nreverse = "a person sends it back"\n'
+)
+
+
 @requires_postgres
 def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 3: the second unagreed design review stops for a person, once, with both reviews;
-    no third design round runs, and no policy answers the stop in a person's place."""
+    """CASE 3: under a decision policy adopted to answer `unagreed` by itself, the second
+    unagreed design review still stops for a person, once, carrying both reviews by reference
+    (their text stays on their dispatches' logs, never on the spec nor in the item's read); no
+    third design round runs, and the stop is a design disagreement, not a pipeline fault."""
 
     async def scenario() -> None:
         first = {"design-review": "revise", "reason": "two places: env.py and job.py"}
@@ -600,6 +609,9 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             "design-review": each(first, second, first),
         }
         async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+            body = {"text": LOOPING_POLICY, "reason": "a policy that would loop"}
+            made = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", body)
+            assert made.status == 201, made.body
             assert w.admit("LOOP-1", spec=RISKY).status == 201
             service = Service(w)
             try:
@@ -612,12 +624,60 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             assert w.states()["LOOP-1"] == "escalated"
             assert outcomes(w, "LOOP-1").count("unagreed") == 1
             got = w.api.ws("GET", "/items/LOOP-1", "viewer").body
-            question = got["detail"]["question"]
-            assert question["detail"]["reviews"] == [first["reason"], second["reason"]]
-            # A person answers it: a policy that would send it round again is not read.
-            loop = {"outcome": "unagreed", "answer": "continue", "reverse": "x"}
-            asked = {"cause": "outcome", **question}
-            decided = policy.Policy(rules=(loop,)).decide(asked)
-            assert decided is not None and decided["answer"] == "escalate"
+            asked = got["detail"]["question"]["detail"]
+            reviews = asked["reviews"]
+            named = [(r["phase"], r["outcome"]) for r in reviews]
+            assert named == [("design-review", "revise")] * 2
+            dispatches = [r["dispatch"] for r in reviews]
+            assert dispatches == sorted(set(dispatches)) and len(dispatches) == 2
+            # No reviewer's text in the item's read, nor on the spec a worker is given (R7, R8).
+            for text in (first["reason"], second["reason"]):
+                assert text not in json.dumps(got)
+                assert text not in json.dumps(latest_spec(w, "LOOP-1"))
+                assert text not in json.dumps(w.ran[2]["spec"])
+            # Each objection is on the log of the review it names.
+            for dispatch, text in zip(dispatches, (first["reason"], second["reason"]), strict=True):
+                log = w.api.ws("GET", f"/items/LOOP-1/log?dispatch={dispatch}", "viewer").body
+                assert text in json.dumps(log), log
+            # The review's stay closes as a design disagreement, not a fault of the pipeline.
+            assert "pipeline" not in json.dumps(w.timeline("LOOP-1"))
+            w.verify()
 
     asyncio.run(scenario())
+
+
+def test_the_rounds_are_counted_from_the_items_history_not_the_designs_own_round() -> None:
+    """A capacity wait, or a designer dispatched again, writes a design whose own round starts
+    at one: the item's history (the reviews that asked for a revision since its last build or
+    direct) still counts the first disagreement, so the second stops for a person, naming both
+    reviews by their dispatches and never their text."""
+    launched = _Launched(dict(RISKY))
+    launcher = launched.launcher()
+    launcher._design_revisions = lambda tenant, item: [3]
+    designed = {"head": "a" * 40, "phase": "designing", "design": DESIGN}
+    launcher._design_stop(_stay("designing", 6), "job", {"outcome": "designed", "detail": designed})
+    assert launched.written[-1]["round"] == 2
+    launched.spec = {**launched.spec, "design": {**DESIGN, "round": 1, "dispatch": 6}}  # reset
+    revise = {"outcome": "revise", "detail": {"head": "a" * 40, "reason": "the second objection"}}
+    stop = launcher._design_stop(_stay("design-review", 7), "job", revise)
+    assert stop["outcome"] == "unagreed" and stop["detail"]["person_only"] is True
+    assert stop["detail"]["person_stop"] == "design-disagreement"
+    assert stop["detail"]["reviews"] == [
+        {"dispatch": 3, "phase": "design-review", "outcome": "revise"},
+        {"dispatch": 7, "phase": "design-review", "outcome": "revise"},
+    ]
+    assert all("reviews" not in written for written in launched.written)
+
+
+def test_a_repeat_finding_on_an_item_no_design_is_for_stops_for_a_person() -> None:
+    """A finding that survived its fix rounds on an item holding only R4/R9 launches no design
+    Job: it stops for a person, person-only, with the repeated finding kept."""
+    launcher = _Launched({**spec(), "holds": ["R4", "R9"]}).launcher()
+    launcher.launch = lambda call: pytest.fail("no design Job for an R4/R9-only item")
+    found = [{"key": "k1", "kind": "other", "text": "the same finding"}]
+    detail = {"rule": "repeat-finding", "findings": found, "history": [{"key": "k1"}]}
+    stop = launcher.design({**_stay(), "detail": detail})
+    assert stop["outcome"] == "needs-direction"
+    assert stop["detail"]["person_only"] is True
+    assert stop["detail"]["person_stop"] == "repeat-finding"
+    assert stop["detail"]["findings"] == found and stop["detail"]["rule"] == "repeat-finding"
