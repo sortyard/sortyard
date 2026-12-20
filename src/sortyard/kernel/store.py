@@ -1031,46 +1031,9 @@ def _placed(lines: Sequence[Any]) -> list[PendingLine] | None:
     return None
 
 
-def _aligned(old: Sequence[tuple[str, bool]], ref: Sequence[str], hint: int) -> int | None:
-    """Where in `ref` the first of `old` (text, held back) is (negative: before ref's first),
-    reading both as windows of the same lines at one time: the offset whose overlap matches
-    by text (a line held back, by the start of its rest), the ordinal one (`hint`) first,
-    else the one with the longest overlap. None: no overlap matches (rotation shifts a read's
-    counts, so a count alone never says two lines are one)."""
-
-    def one(line: tuple[str, bool], other: str) -> bool:
-        return line[0] == other or (line[1] and bool(line[0]) and other.startswith(line[0]))
-
-    def fits(at: int) -> int:
-        pairs = [(i, at + i) for i in range(len(old)) if 0 <= at + i < len(ref)]
-        if pairs and all(one(old[i], ref[j]) for i, j in pairs):
-            return len(pairs)
-        return 0
-
-    if fits(hint):
-        return hint
-    best, found = 0, None
-    for at in range(-len(old) + 1, len(ref)):
-        size = fits(at)
-        if size > best:
-            best, found = size, at
-    return found
-
-
 def _pending_line(line: Sequence[Any]) -> tuple[PendingLine, list[Any]]:
     at, pos = datetime.fromisoformat(line[0]), (datetime.fromisoformat(line[1]), int(line[2]))
     return (at, pos, str(line[3])), list(line)
-
-
-def _raw(texts: Sequence[str]) -> tuple[list[str], list[int]]:
-    """Records' lines (a record is lines joined by newlines), and the record each came from."""
-    out: list[str] = []
-    owner: list[int] = []
-    for n, text in enumerate(texts):
-        for part in text.split("\n"):
-            out.append(part)
-            owner.append(n)
-    return out, owner
 
 
 def _merged(
@@ -1080,16 +1043,16 @@ def _merged(
     now: Cursor,
     lines: Sequence[PendingLine],
 ) -> tuple[list[PendingLine], dict[int, list[list[Any]]]]:
-    """`lines`, with every line of the container's pending reads (newest read first) that
-    neither they, a newer read, nor the kept log has and that is not past `now`, in log
+    """`lines`, with every line of the container's pending reads (newest read first) that is
+    in neither the kept log, `lines` nor a newer read and that is not past `now`, in log
     order; and, by pending read, the lines of it still not kept (empty: all are).
 
-    What is kept (the kept log, then `lines`, then what older reads add) is one window of the
-    container's log: a pending line inside it is in it; one before its first time is a prefix
-    a later read lacked (rotated away) and is kept. At the window's first time a read's count
-    says nothing (a read of a rotated log counts from its own first line), so there its lines
-    are matched to the window's by text (`_aligned`): one that matches none is kept, never
-    taken for another line."""
+    A pending line counts as kept only when the line itself is found: one at its time with its
+    text (a line it held back, one at its time starting with it), each line found matched to
+    one pending line at most. Neither a cursor, nor a range of times, nor a count says a line
+    is kept: a read of a rotated log lacks its prefix and counts from its own first line, and a
+    competing keep may skip a line only a failed read had. A pending line not found is kept
+    with `lines` (up to `now`) or stays pending."""
     merged: list[PendingLine] = list(lines)
     rows = conn.execute(
         f"SELECT id, lines FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
@@ -1099,90 +1062,72 @@ def _merged(
     left: dict[int, list[list[Any]]] = {}
     if not rows:
         return merged, left
-    # The kept window's first time and its records then, and its end (the cursor).
-    start: Any = None
-    kept_first: list[str] = []
-    if was is not None:
-        # Where this Job's container was first kept; kept before it was recorded, the first
-        # line any pod's container of that name kept.
-        first = conn.execute(
-            "SELECT coalesce(c.first_at, (SELECT min(at) FROM sortyard.job_log_line AS l"
-            "  WHERE (l.workspace_id, l.item_id, l.dispatch)"
-            "  = (c.workspace_id, c.item_id, c.dispatch) AND l.container = c.container))"
-            " FROM sortyard.job_log_cursor AS c"
-            " WHERE (c.workspace_id, c.item_id, c.dispatch) = (%s, %s, %s)"
-            " AND c.job = %s AND c.container = %s",
-            pend,
-        ).fetchone()
-        start = first[0] if first else None
-        if start is not None:
-            kept_first = [
-                str(text)
-                for (text,) in conn.execute(
-                    f"SELECT text FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
-                    " AND at = %s ORDER BY seq",
-                    (*pend[:3], pend[4], start),
-                ).fetchall()
-            ]
-    for ident, read in rows:
+    reads = [(int(ident), [_pending_line(raw) for raw in read]) for ident, read in rows]
+    times = {line[0] for _, olds in reads for line, _ in olds}
+    # The lines found so far, by time, each with its record when that is one of `merged`: the
+    # kept log's of the container at a pending line's time, then `lines`; each pending line
+    # kept is added, so an older read's copy of it is found. A record (lines masked as one) is
+    # its lines, each at the record's time: a read that held them back pended them one by one.
+    found: dict[Any, list[tuple[str, PendingLine | None]]] = {}
+    for at, text in conn.execute(
+        f"SELECT at, text FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
+        " AND at = ANY(%s) ORDER BY seq",
+        (*pend[:3], pend[4], sorted(times)),
+    ).fetchall():
+        found.setdefault(at, []).extend((part, None) for part in str(text).split("\n"))
+    for line in merged:
+        found.setdefault(line[0], []).extend((part, line) for part in line[2].split("\n"))
+    for ident, olds in reads:
         rest: list[list[Any]] = []
-        olds = [_pending_line(raw) for raw in read]
-        begin = start if start is not None else (merged[0][0] if merged else None)
-        ends = [p for p in (was, merged[-1][1] if merged else None) if p is not None]
-        if begin is None or not ends:  # nothing kept, nothing given: each up to `now`
-            for line, whole in olds:
-                if line[1] > now:
-                    rest.append(whole)
-                else:
-                    merged.append(line)
-            merged.sort(key=lambda line: line[1])
-            left[int(ident)] = rest
-            continue
-        end = max(ends)
-        tied = [(line, whole) for line, whole in olds if line[0] == begin]
-        ref = kept_first + [line[2] for line in merged if line[0] == begin and start == begin]
-        if start is None:
-            ref = [line[2] for line in merged if line[0] == begin]
-        placed_before: list[PendingLine] = []
-        covered: set[int] = set()
-        if tied:
-            old_raw, owner = _raw([line[2] for line, _ in tied])
-            ref_raw, _ = _raw(ref)
-            held = [len(whole) > 4 and bool(whole[4]) for _, whole in tied]
-            where = _aligned([(t, held[owner[i]]) for i, t in enumerate(old_raw)], ref_raw, 0)
-            for i in range(len(old_raw)):
-                spot = None if where is None else where + i
-                if spot is not None and 0 <= spot < len(ref_raw):
-                    covered.add(owner[i])
-            if where is not None:
-                for n, (line, _) in enumerate(tied):
-                    parts = [i for i in range(len(old_raw)) if owner[i] == n]
-                    if n not in covered and all(where + i < 0 for i in parts):
-                        placed_before.append(line)
-                        covered.add(n)
-            else:  # matches nothing: kept, before the window's lines then
-                placed_before = [line for line, _ in tied]
-                covered = set(range(len(tied)))
-        ties = 0
+        # Each found line is matched to one line of a read at most (the same text printed
+        # twice at one time is two lines, found only when both are).
+        used: set[tuple[Any, int]] = set()
+        # The read in its order: (a line of it to keep, the line of `merged` it was found as).
+        steps: list[tuple[PendingLine | None, PendingLine | None]] = []
         for line, whole in olds:
-            if line[0] == begin:
-                n = ties
-                ties += 1
-                if n in covered:
-                    continue
-            elif line[0] < begin:
-                placed_before.append(line)
-                continue
-            # Past the window's first time: in the window up to its end; after it, kept up to
-            # `now`, the rest pending.
-            if line[1] <= end:
+            at, text = line[0], line[2]
+            held = len(whole) > 4 and bool(whole[4])
+            pool = found.setdefault(at, [])
+            # Found when each of its lines is: by its text (one held back, by its start).
+            spots: list[int] = []
+            for part in text.split("\n"):
+                spot = next(
+                    (
+                        n
+                        for n, (other, _) in enumerate(pool)
+                        if (at, n) not in used
+                        and n not in spots
+                        and (other == part or (held and bool(part) and other.startswith(part)))
+                    ),
+                    None,
+                )
+                if spot is None:
+                    break
+                spots.append(spot)
+            else:
+                used.update((at, n) for n in spots)
+                steps.append((None, pool[spots[-1]][1]))
                 continue
             if line[1] > now:
                 rest.append(whole)
             else:
-                merged.append(line)
-        merged[0:0] = placed_before
-        left[int(ident)] = rest
+                for part in text.split("\n"):
+                    pool.append((part, line))
+                    used.add((at, len(pool) - 1))
+                steps.append((line, None))
+        # Each line kept goes before the next line of its read that `merged` has (a fresh read
+        # of a rotated log lacks it, not what came after it).
+        anchor: PendingLine | None = None
+        for added, mine in reversed(steps):
+            if added is None:
+                anchor = mine if mine is not None else anchor
+                continue
+            spot = next((n for n, line in enumerate(merged) if line is anchor), len(merged))
+            merged.insert(spot, added)
+            anchor = added
+        left[ident] = rest
+    # Log order: by time, and at one time as placed.
+    merged.sort(key=lambda line: line[0])
     return merged, left
 
 

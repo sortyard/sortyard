@@ -249,13 +249,14 @@ def test_case_2_a_prefix_another_collector_kept_first_is_followed_by_the_rest() 
 
 
 @requires_postgres
+@pytest.mark.parametrize("seeded", [False, True], ids=["fresh", "after-a-kept-line"])
 @pytest.mark.parametrize(
     ("together", "later"),
     [(False, True), (False, False), (True, True), (True, False)],
     ids=["apart-then-three", "apart-same-end", "one-time-then-three", "one-time-same-end"],
 )
 def test_a_prefix_only_a_rotated_away_read_had_is_never_passed_by_the_cursor(
-    together: bool, later: bool
+    together: bool, later: bool, seeded: bool
 ) -> None:
     """R4: two collectors start at the same cursor. This one reads lines one and two and its
     keep drops; the kubelet rotates line one away, and the other reads from that cursor (two,
@@ -263,10 +264,17 @@ def test_a_prefix_only_a_rotated_away_read_had_is_never_passed_by_the_cursor(
     never passed over by the cursor. Whether the other's read ends where this one's did (its
     pending read never written over by it), and whether one and two were printed at the same
     time (a rotated read counts the lines at a time from its own first, so a count alone never
-    says which line is which)."""
+    says which line is which). Also after a line kept before both reads (the seed): a line
+    between the seed and the other's end is kept only when it is found, never because its time
+    lies in the range kept."""
     for api in running_api():
         with FakeCluster() as cluster:
             job = launched(cluster)
+            if seeded:
+                cluster.write(job, "agent", "zero\n")
+                _collector(cluster, partial(psycopg.connect, api.conninfo), [STAY]).run_pass()
+                assert _texts(api) == ["zero"] and _settled(api)
+                time.sleep(0.01)
             if together:
                 cluster.write(job, "agent", "one\ntwo\n")
             else:
@@ -287,14 +295,15 @@ def test_a_prefix_only_a_rotated_away_read_had_is_never_passed_by_the_cursor(
             assert paused.wait(30)
             dropping = Hooks(before=[(CURSOR, _drop)]).connect(api.conninfo)
             _collector(cluster, dropping, [STAY]).run_pass()
-            assert _texts(api) == [] and not _settled(api)
+            assert _texts(api) == ["zero"] * seeded and not _settled(api)
             if later:
                 time.sleep(0.01)
                 cluster.write(job, "agent", "three\n")
-            cluster.printed[(_pod(cluster, job), "agent")].pop(0)  # rotated away at the source
+            printed = cluster.printed[(_pod(cluster, job), "agent")]
+            del printed[: 2 if seeded else 1]  # rotated away at the source (zero, one)
             go.set()
             thread.join(30)
-            expected = ["one", "two", "three"] if later else ["one", "two"]
+            expected = ["zero"] * seeded + (["one", "two", "three"] if later else ["one", "two"])
             assert _texts(api) == expected and _settled(api)
             # Later sweeps keep nothing twice.
             _collector(cluster, partial(psycopg.connect, api.conninfo), [STAY]).run_pass()
