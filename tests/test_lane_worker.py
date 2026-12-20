@@ -332,7 +332,7 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
         launcher.launch(build)
         w.launcher().launch(build)
         assert w.cluster.names("job") == [name]
-        assert w.posts("job") == [201, 409, 409]
+        assert w.posts("job") == [201]  # a retry reads the Job that is there: no create
         assert w.posts("secret") == [201] and w.posts("configmap") == [201, 409, 409]
         assert len(w.tokens.minted) == 1
         assert w.cluster.get("job", name)["metadata"]["uid"] == job["metadata"]["uid"]
