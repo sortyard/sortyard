@@ -240,7 +240,10 @@ class Jobs(Protocol):
         delete (`Uncollected`). The port's one delete of a Job: its one caller is R4's rule
         (`sortyard.lane.worker.Launcher.release`), which hands it only what it collected.
         Whether this call deleted the Job (False: gone already, or deleted by another sweep in
-        between), so a release is recorded by the one sweep that made it."""
+        between). `deleting`, given the Job as read, records its release once the pods are
+        let go and before the Job's delete is sent: a delete whose reply is lost, or a stop
+        after it, never loses that record (a delete that fails leaves the Job, released, for
+        the next sweep, whose record is written once)."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
