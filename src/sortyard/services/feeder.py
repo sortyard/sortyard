@@ -19,6 +19,9 @@ An entry is ready when:
   "local-agent"` (design, security, credentials, installs: work a person or a local agent
   does), is never admitted by the feeder.
   The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`).
+  The backlog refuses an entry whose lane runs no runner matching its spec.runner, none
+  included, unless it is parked, and a read of one entry says whether it is admittable and
+  why not (sy-backlog-refuses-unpickable).
   A lane that says `take-asks = true` takes `runner = "ask"` too: an outcome a person wants,
   whose spec of record the project's spec stage writes before any build (SY-DEC-045); the
   stage runs in the item's lane slot, so asks are never admitted faster than the lane works;

@@ -19,6 +19,11 @@
 version = 1
 lane = "example"
 
+# Optional: the runners whose backlog entries the lane takes (platform, local-agent, ask). The
+# backlog refuses an entry naming this lane whose spec.runner is not one of them, none included,
+# unless its spec says `parked` (sy-backlog-refuses-unpickable). Left out, every runner.
+# runners = ["platform", "local-agent"]
+
 # Who resolves a failed need: the capability-gap item is opened for this resolver.
 resolver = "platform"
 

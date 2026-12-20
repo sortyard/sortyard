@@ -263,3 +263,42 @@ def test_missing_settings_are_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> 
     err = io.StringIO()
     assert backlog.main(["list", "--project", "p"], stdout=io.StringIO(), stderr=err) == 2
     assert "SORTYARD_WORKSPACE, SORTYARD_TOKEN" in err.getvalue()
+
+
+@requires_postgres
+def test_unpickable_lists_the_open_entries_with_no_runner_and_changes_nothing(
+    cli: Any, api: Api
+) -> None:
+    """sy-backlog-refuses-unpickable: entries written before the backlog refused them are
+    reported, not changed."""
+    bare = {k: v for k, v in SPEC.items() if k != "runner"}
+    rows = [
+        ("cli-up-bare", bare, "open"),
+        ("cli-up-runner", SPEC, "open"),
+        ("cli-up-parked", {**bare, "parked": True}, "open"),
+        ("cli-up-dropped", bare, "dropped"),
+    ]
+    with api.db() as conn:
+        for n, (eid, spec, state) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec,"
+                " rank, state, drop_reason, source, created_hash)"
+                " VALUES (%s, %s, 'proj-b', %s, %s, %s, %s, %s, 'native', 'seeded')",
+                [
+                    WS,
+                    eid,
+                    f"Entry {eid}",
+                    Jsonb(spec),
+                    2e6 + n,
+                    state,
+                    "done" if state == "dropped" else None,
+                ],
+            )
+    code, out, _ = cli("--json", "unpickable", "--project", "proj-b")
+    assert code == 0, out
+    assert [each["id"] for each in json.loads(out)] == ["cli-up-bare"]
+    with api.db() as conn:
+        spec = conn.execute(
+            "SELECT spec FROM sortyard.backlog_entry WHERE id = 'cli-up-bare'"
+        ).fetchone()
+    assert spec is not None and spec[0] == bare, "nothing is changed"
