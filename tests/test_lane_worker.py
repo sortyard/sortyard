@@ -629,7 +629,8 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             "detail": {
                 "head": HEAD,
                 "finding": "missing-fix-txt",
-                "findings": findings,
+                # Each with its own held ID, by its place (sy-held-findings-by-id, rule a).
+                "findings": [{**f, "id": f"H6.{n}"} for n, f in enumerate(findings)],
             },
         }
         # Neither can be used, and nothing more will come from a Job that ended: the stay
