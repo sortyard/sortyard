@@ -2438,7 +2438,7 @@ def requests_api() -> Iterator[Api]:
                 "id": eid,
                 "project_id": project,
                 "title": f"Asked for {eid}",
-                "spec": {"outcome": f"{eid} is done"},
+                "spec": {"outcome": f"{eid} is done", "runner": "local-agent"},
             }
             made = handle.ws("POST", "/backlog", "operator", body)
             assert made.status == 201, made.body

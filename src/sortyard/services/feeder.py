@@ -19,7 +19,12 @@ An entry is ready when:
   "local-agent"` (design, security, credentials, installs: work a person or a local agent
   does), is never admitted by the feeder.
   The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`).
-  A lane that says `take-asks = true` takes `runner = "ask"` too: an outcome a person wants,
+  The backlog refuses an entry whose lane runs no runner matching its spec.runner, none
+  included, unless it is parked, and a read of one entry says whether it is admittable and
+  why not (sy-backlog-refuses-unpickable). A parked entry (`spec.parked`, or the findings
+  filer's `held`: true or a reason) is never admitted by the feeder, whatever its runner.
+  A lane that says `take-asks = true` (its capability file's `runners` lists "ask", exactly
+  then) takes `runner = "ask"` too: an outcome a person wants,
   whose spec of record the project's spec stage writes before any build (SY-DEC-045); the
   stage runs in the item's lane slot, so asks are never admitted faster than the lane works;
 - every entry or item it is blocked by is an item in a merged state (its pinned table's, else
@@ -102,7 +107,7 @@ from typing import Any
 
 import psycopg
 
-from sortyard.api import auth
+from sortyard.api import auth, handlers
 from sortyard.kernel import scheduler
 from sortyard.kernel.admission import ASK_RUNNER, PLATFORM_RUNNER, entry_item
 from sortyard.kernel.capabilities import Lane
@@ -114,7 +119,7 @@ from sortyard.services.red_main import ApiError, KernelApi, OperatorTokens
 log = logging.getLogger("sortyard.feeder")
 
 #: How long a refusal stands for an entry that has not changed.
-RETRY_AFTER = timedelta(hours=6)
+RETRY_AFTER: timedelta = handlers.REFUSAL_STANDS
 #: The most entries one lane's pass looks at past its free slots (refusals included).
 LOOK_AHEAD = 20
 #: Answers about the feeder's own token or binding, not the entry: never kept as a refusal.
@@ -148,6 +153,7 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         "   ON (r.workspace_id, r.entry_id) = (e.workspace_id, e.id)"
         " WHERE e.workspace_id = %(ws)s AND e.project_id = %(project)s AND e.lane = %(lane)s"
         "   AND e.state = 'open' AND e.spec ->> 'runner' = ANY(%(runners)s)"
+        "   AND NOT " + handlers.parked_sql("e.spec") + ""
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
         "        OR r.refused_at < now() - %(retry)s)" + ("" if take_filed else _FILED) + ""
         "   AND NOT EXISTS (SELECT 1 FROM unnest(e.blocked_by) AS blocker(id)"
@@ -187,6 +193,14 @@ class Fed:
     take_asks: bool = False
 
 
+def fed_runners(fed: Fed) -> tuple[str, ...]:
+    """The runners whose entries the feeder admits on `fed`'s lane: platform, and ask when the
+    lane takes asks; each only when the lane's capability file runs it (the backlog's check,
+    `sortyard.api.handlers.lane_runners`)."""
+    wanted = (PLATFORM_RUNNER, *([ASK_RUNNER] if fed.take_asks else []))
+    return tuple(runner for runner in wanted if runner in fed.lane.runners)
+
+
 def load_fed(text: str, lanes: Mapping[str, Lane]) -> list[Fed]:
     """The feeder file; `ValueError` for one that cannot be read in full, an unknown lane, or a
     lane fed twice (its slots would be counted twice)."""
@@ -210,6 +224,14 @@ def load_fed(text: str, lanes: Mapping[str, Lane]) -> list[Fed]:
         lane = lanes.get(entry["lane"])
         if lane is None:
             raise ValueError(f"no lane capability file for lane {entry['lane']!r}")
+        if take_asks != (ASK_RUNNER in lane.runners):
+            # The backlog accepts an ask on a lane by its file's `runners`; the feeder takes one
+            # by `take-asks`. They agree, or an accepted ask would never be fed (or the reverse).
+            raise ValueError(
+                f"lane {lane.name!r}: take-asks = {str(take_asks).lower()} but its capability"
+                f" file's runners are {list(lane.runners)}: list {ASK_RUNNER!r} there exactly"
+                " when the feeder takes asks"
+            )
         if any(f.lane.name == lane.name for f in fed):
             raise ValueError(f"lane {lane.name!r} is fed twice")
         fed.append(
@@ -334,7 +356,7 @@ class Feeder:
         params = {
             **values,
             "merged": merged,
-            "runners": [PLATFORM_RUNNER, *([ASK_RUNNER] if fed.take_asks else [])],
+            "runners": list(fed_runners(fed)),
             "retry": RETRY_AFTER,
             "limit": free + LOOK_AHEAD,
         }

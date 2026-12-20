@@ -48,6 +48,7 @@ STARTS = FakeStarts()
 
 SPEC = {
     "outcome": "the backlog holds an entry",
+    "runner": "local-agent",
     "acceptance": [{"test": "tests/test_api_backlog.py", "name": "it is created"}],
 }
 

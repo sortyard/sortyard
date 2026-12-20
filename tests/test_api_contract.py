@@ -420,6 +420,7 @@ BODIES: dict[str, Any] = {
         "milestone": "contract-milestone",
         "spec": {
             "outcome": "the contract test writes a backlog entry",
+            "runner": "local-agent",
             "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is listed"}],
         },
     },
