@@ -22,7 +22,9 @@ import hmac
 import json
 import os
 import pathlib
+import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -715,6 +717,66 @@ def test_sortyard_worker_is_a_console_script_of_the_package() -> None:
     scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
     assert scripts["sortyard-worker"] == "sortyard.services.worker:main"
     assert callable(entry.main)
+
+
+def test_gate_was_removed_and_a_call_to_it_fails_loudly_with_one_line(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`sortyard-worker gate` (a wrapper's relay of a verdict) is gone: it exits non-zero at once
+    with one error line, and writes no result, so a review that still calls it fails as
+    unrunnable instead of losing a verdict silently (sy-review-seal-at-stdin)."""
+    env = {
+        **os.environ,
+        "SORTYARD_BRIEF": str(tmp_path / "absent.json"),
+        "SORTYARD_RESULT": str(tmp_path / "result.json"),
+        "SORTYARD_WORKDIR": str(tmp_path),
+    }
+    ran = subprocess.run(
+        [sys.executable, "-m", "sortyard.services.worker", "gate", "--", "codex", "exec", "-"],
+        env=env,
+        input="the brief",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert ran.returncode != 0
+    assert ran.stderr.splitlines() == [
+        "gate was removed: the worker now starts the reviewer itself; run the review command"
+        " directly (see SY-DEC for sy-review-seal-at-stdin)"
+    ]
+    assert ran.stdout == ""
+    assert not (tmp_path / "result.json").exists() and not (tmp_path / "agent-done").exists()
+
+
+def test_the_configured_review_commands_run_on_the_worker_started_path_never_through_gate(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The review, design and design-review commands a deployment configures (worker/README.md's
+    `estate-agent review`, the chart's `estate-agent design|design-review`), as the chart renders
+    them into the worker's configuration, are sealed-brief modes, so the worker starts the
+    reviewer itself; none goes through `gate`, and estate-agent never calls it."""
+    import yaml
+
+    if shutil.which("helm") is None:
+        if os.environ.get("SORTYARD_REQUIRE_HELM"):
+            raise RuntimeError("SORTYARD_REQUIRE_HELM is set but helm is not on PATH")
+        pytest.skip("helm not on PATH (CI sets SORTYARD_REQUIRE_HELM)")
+    from tests.test_chart import kernel_values, render, worker_toml
+
+    readme = (ROOT / "worker" / "README.md").read_text()
+    (block,) = [b for b in readme.split("```yaml\n")[1:] if "agents:" in b.split("```")[0]]
+    agents = yaml.safe_load(block.split("```")[0])["kernel"]["worker"]["agents"]
+    assert agents["review"] == ["estate-agent", "review"]
+    agents |= {mode: ["estate-agent", mode] for mode in ("design", "design-review")}
+    docs = render(*kernel_values(tmp_path, worker={"agents": agents}))
+    rendered = tomllib.loads(worker_toml(docs))
+    for mode in ("review", "design", "design-review"):
+        argv = rendered["agents"][mode]
+        assert argv == ["estate-agent", mode] and "gate" not in argv, (mode, argv)
+        assert mode in entry.SEALED_BRIEF_MODES  # the worker starts the reviewer (`_reviewed`)
+    agent_source = (ROOT / "worker" / "agent.py").read_text()
+    assert not re.search(r"[\"']gate[\"']", agent_source), "estate-agent calls sortyard-worker gate"
 
 
 # --- SY-V3-REVIEW-ANSWER-SEALED: what code the agent command runs cannot do ------------------

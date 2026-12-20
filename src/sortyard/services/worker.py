@@ -109,6 +109,9 @@ first and unchanged, its own part following, and refuses (`TAMPERED_STATUS`, 77,
 `{"tampered":{..}}` last) when what it was given is not the sealed brief (`brief_check`); that
 status, too, is reported as tampered.
 
+`sortyard-worker gate` (a relay a wrapper once ran Codex through) is gone: the worker now starts
+the reviewer itself, so a call to it exits non-zero at once with one error line (`GATE_REMOVED`).
+
 A fix whose brief names the item's earlier rounds (`history`, table version 7: SY-DEC-034) is
 told what each changed on the branch: `clone` reads each round's commit subjects and diffstat
 from the bare clone (beyond the head the round before left, the base branch for the first),
@@ -3342,6 +3345,15 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return final, _fit(final)
 
 
+# `sortyard-worker gate` is gone (sy-review-seal-at-stdin): the worker starts the reviewer itself
+# (`_reviewed`), so no wrapper relays a verdict. A call to it exits at once with this one line.
+GATE_REMOVED = (
+    "gate was removed: the worker now starts the reviewer itself; run the review command"
+    " directly (see SY-DEC for sy-review-seal-at-stdin)"
+)
+GATE_REMOVED_STATUS = 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -3349,6 +3361,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return claude_signin.main(args[1:])
     step = args[:1]
+    if step == ["gate"]:  # removed: a wrapper still calling it fails loudly, never silently
+        print(GATE_REMOVED, file=sys.stderr, flush=True)
+        return GATE_REMOVED_STATUS
     _PACKED_AT.clear()  # this step's packing alone is said
     # A conformance run's descriptor for `push` (none in a Job): taken first, so nothing the
     # step starts inherits it.
