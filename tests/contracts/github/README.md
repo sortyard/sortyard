@@ -47,3 +47,10 @@ with `total_count` and `jobs`) was added by hand from the same description, for 
 failed check's sibling jobs when its own log names no failing test (`CheckOutput.failed_output`,
 sy-ci-read-jobs-behind-aggregate-check: an aggregate job such as `API CI result`); it is in
 `OPERATIONS`, so a refresh keeps it.
+
+`GET /repos/{owner}/{repo}/issues/{issue_number}/comments` (`issues/list-comments`: the path
+parameters and the optional `since`, `per_page` and `page`, 200 with an array of `issue-comment`,
+404 and 410 with the basic error) was added by hand from the same description, for the lane's
+look at which scope growth an item's pull request already carries as a comment
+(`PushAdapter.note_growth`, sy-scope-growth-record-not-hold); it is in `OPERATIONS`, so a
+refresh keeps it.

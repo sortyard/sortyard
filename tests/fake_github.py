@@ -87,6 +87,7 @@ NEEDS = {
     "pulls/update": ("pull_requests", "write"),
     # A comment on a pull request takes Issues or Pull requests write; the App asks the latter.
     "issues/create-comment": ("pull_requests", "write"),
+    "issues/list-comments": ("pull_requests", "read"),
     "repos/get-branch": ("contents", "read"),
     "checks/list-for-ref": ("checks", "read"),
     "git/list-matching-refs": ("contents", "read"),
@@ -317,6 +318,8 @@ class FakePull:
     removed: list[tuple[str, str, str]] = field(default_factory=list)
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
+    # Comments a person wrote (a test's maintainer), listed with the App's: not in `comments`.
+    people: list[str] = field(default_factory=list)
     body: str | None = None  # its description, as opened or last edited
 
 
@@ -1056,11 +1059,41 @@ class FakeGitHub:
             "html_url": f"https://github.com/{repo.full_name}/pull/{pull.number}#issuecomment-{n}",
             "issue_url": f"{url}/{pull.number}",
             "body": body["body"],
-            "user": self._user("sortyard[bot]"),
+            "user": self._user("sortyard[bot]", kind="Bot"),
             "created_at": "2026-12-08T00:00:00Z",
             "updated_at": "2026-12-08T00:00:00Z",
             "author_association": "NONE",
         }
+
+    def _issues_list_comments(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
+    ) -> Any:
+        """A pull request's comments, a person's first and then the App's (each as GitHub shows
+        its author: `User` or `Bot`), paged by `per_page` and `page` as GitHub pages them."""
+        pull = self._find(repo, {**params, "pull_number": params["issue_number"]})
+        url = f"{self.url}/repos/{repo.full_name}/issues"
+        every = [(text, "maintainer", "User") for text in pull.people] + [
+            (text, "sortyard[bot]", "Bot") for text in pull.comments
+        ]
+        size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
+        shown = []
+        for n, (text, login, kind) in enumerate(every, start=1):
+            if (page - 1) * size < n <= page * size:
+                shown.append(
+                    {
+                        "id": n,
+                        "node_id": f"IC_{pull.number}_{n}",
+                        "url": f"{url}/comments/{n}",
+                        "html_url": f"https://github.com/{repo.full_name}/pull/{pull.number}",
+                        "issue_url": f"{url}/{pull.number}",
+                        "body": text,
+                        "user": self._user(login, kind=kind),
+                        "created_at": "2026-12-08T00:00:00Z",
+                        "updated_at": "2026-12-08T00:00:00Z",
+                        "author_association": "NONE",
+                    }
+                )
+        return 200, shown
 
     def _pulls_update_branch(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
@@ -1559,7 +1592,7 @@ class FakeGitHub:
             "object": {"type": "commit", "sha": sha, "url": f"{url}/commits/{sha}"},
         }
 
-    def _user(self, login: str) -> dict[str, Any]:
+    def _user(self, login: str, kind: str = "Organization") -> dict[str, Any]:
         url = f"{self.url}/users/{login}"
         urls = [
             "events",
@@ -1580,7 +1613,7 @@ class FakeGitHub:
             "gravatar_id": None,
             "html_url": url,
             "site_admin": False,
-            "type": "Organization",
+            "type": kind,
             "url": url,
             **{f"{name}_url": f"{url}/{name}" for name in urls},
         }

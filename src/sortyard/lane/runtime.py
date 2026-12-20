@@ -71,7 +71,6 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -127,10 +126,7 @@ from sortyard.lane.github import (
     CHECKS_GREEN,
     CI_OWNER,
     DEPENDENCY,
-    GROWTH_HEADING,
     MERGE_OWNER,
-    SECTION_END,
-    SECTION_START,
     BranchUnknown,
     CiAdapter,
     GitHub,
@@ -257,26 +253,10 @@ def _ended_job(reply: Payload | None) -> Payload | None:
     return None if reply is None else {**reply, JOB_ENDED: True}
 
 
-def pull_body(spec: ItemSpec, growth: Sequence[Mapping[str, Any]] = ()) -> str:
-    """The body of the item's pull request: it names the item, and lists the scope growth its
-    fix rounds recorded as noticed (`growth`, `Items.recorded_growth`), if any."""
-    body = f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
-    if growth:
-        # Each path as inert text: JSON-quoted (no line break, quote or control character
-        # survives) with every character Markdown or HTML could read escaped, in an indented
-        # code block, so a filename can never become markup, a link or Sortyard's markers.
-        listed = "".join(f"    {_inert(g.get('kind'))}: {_inert(g.get('path'))}\n" for g in growth)
-        body += f"\n{SECTION_START}\n## {GROWTH_HEADING}\n\n{listed}{SECTION_END}\n"
-    return body
-
-
-def _inert(value: object) -> str:
-    """`value` as a JSON string with `<`, `>`, `&` and the backtick escaped too: one line of
-    text no Markdown or HTML renderer reads as markup."""
-    text = json.dumps(str(value), ensure_ascii=True)
-    for char in "<>&`":
-        text = text.replace(char, f"\\u{ord(char):04x}")
-    return text
+def pull_body(spec: ItemSpec) -> str:
+    """The body of the item's pull request: it names the item. Written once, when Sortyard
+    opens it, and never again: scope growth is recorded on it as comments (`note_growth`)."""
+    return f"Sortyard item {spec.item}.\n\n{spec.spec.get('outcome', '')}\n"
 
 
 def _growth(items: Any, spec: ItemSpec, reply: Payload | None = None) -> list[dict[str, str]]:
@@ -305,18 +285,13 @@ def ensure_pull(
     port: GitHub, spec: ItemSpec, items: Any = None, reply: Payload | None = None
 ) -> None:
     """Open the item's pull request unless its branch (its admission's: `branch_of`) has one
-    that is open or merged; an open one whose body does not yet list the scope growth the
-    item's fix rounds recorded (read from `items`, and the fix `reply` being opened for) gets
-    its body written again with it (sy-scope-growth-record-not-hold, CASE 2)."""
-    growth = _growth(items, spec, reply)
-    PushAdapter(port).ensure(
-        spec.repository,
-        branch_of(spec.item, spec.admission, spec.pushed),
-        base=spec.base,
-        title=spec.title,
-        body=pull_body(spec, growth),
-        refresh=bool(growth),
-    )
+    that is open or merged; then each scope growth the item's fix rounds recorded (read from
+    `items`, and the fix `reply` being opened for) that it does not yet carry is added to it
+    as a comment of its own (sy-scope-growth-record-not-hold, CASE 2). Its description is
+    never edited."""
+    push, branch = PushAdapter(port), branch_of(spec.item, spec.admission, spec.pushed)
+    push.ensure(spec.repository, branch, base=spec.base, title=spec.title, body=pull_body(spec))
+    push.note_growth(spec.repository, branch, spec.item, _growth(items, spec, reply))
 
 
 @dataclass(frozen=True)
@@ -714,15 +689,9 @@ def build(
         # branch cannot be read from its own push records stops for a person: none is guessed.
         try:
             to = target(tenant, item)
-            growth = _growth(items, spec)
-            now = push.look(
-                adapter,
-                stay,
-                to,
-                title=spec.title,
-                body=pull_body(spec, growth),
-                refresh=bool(growth),
-            )
+            now = push.look(adapter, stay, to, title=spec.title, body=pull_body(spec))
+            # Scope growth not yet on the pull request (a refused comment, say) is added now.
+            push.note_growth(to.repository, to.branch_of(item), item, _growth(items, spec))
         except BranchUnknown as unknown:
             return {"outcome": ENDED, "detail": {"reason": str(unknown)[:500], "route": "failure"}}
         if not now.detail.get("closed") or stay.get("cause") == LIMIT_STATUS:

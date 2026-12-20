@@ -295,50 +295,46 @@ class Token:
     permissions: Mapping[str, str]
 
 
-#: The markers around the one section of a pull request's description Sortyard writes after
-#: it opened it (sy-scope-growth-record-not-hold, CASE 2); nothing outside them is rewritten.
-SECTION_START = "<!-- sortyard:noticed:start -->"
-SECTION_END = "<!-- sortyard:noticed:end -->"
-#: The section's heading: the list of the scope growth the item's fix rounds recorded.
+@dataclass(frozen=True)
+class Comment:
+    """A comment on a pull request, as far as the adapters read it: its text, and whether a
+    GitHub App (a `Bot` account, as Sortyard's own comments are) wrote it."""
+
+    body: str
+    bot: bool
+
+
+#: The first line of the comment Sortyard adds to an item's pull request for one scope growth
+#: a fix round recorded (sy-scope-growth-record-not-hold, CASE 2), keyed by its kind and path:
+#: how a later look tells that growth is already on the pull request, so each appears once.
+GROWTH_MARK = "<!-- sortyard:scope-growth:{key} -->"
 GROWTH_HEADING = "Scope growth noticed (recorded, not held)"
 
-#: One section exactly as Sortyard renders it, and nothing else: the start marker on a line of
-#: its own, the heading, then only lines of one inert (JSON-quoted, markup-escaped) kind and
-#: path, then the end marker on a line of its own. A lone marker, or a pair around any other
-#: text (a maintainer's Markdown example, notes, a checklist), is never read as the section,
-#: so nothing a maintainer wrote can fall inside the bytes Sortyard replaces.
-#: Line ends may be CRLF: GitHub serves a description edited in its web form that way.
-_INERT = r'"(?:[^"\\\r\n]|\\[^\r\n])*"'
-_OWNED = re.compile(
-    rf"^{re.escape(SECTION_START)}\r?\n## {re.escape(GROWTH_HEADING)}\r?\n\r?\n"
-    rf"(?:    {_INERT}: {_INERT}\r?\n)*{re.escape(SECTION_END)}(?=\r?\n|\Z)",
-    re.MULTILINE,
-)
+
+def _inert(value: object) -> str:
+    """`value` as a JSON string with `<`, `>`, `&` and the backtick escaped too: one line of
+    text no Markdown or HTML renderer reads as markup (a filename can hold any of them)."""
+    text = json.dumps(str(value), ensure_ascii=True)
+    for char in "<>&`":
+        text = text.replace(char, f"\\u{ord(char):04x}")
+    return text
 
 
-def owned_section(body: str) -> str | None:
-    """The one section of `body` in the exact shape Sortyard renders (`_OWNED`), markers
-    included; None when it has none, or more than one (which one is Sortyard's is unknown)."""
-    found = list(_OWNED.finditer(body))
-    return found[0].group(0) if len(found) == 1 else None
+def growth_mark(kind: str, path: str) -> str:
+    """The marker line of the comment for the growth of that kind and path."""
+    key = hashes.Hash(hashes.SHA256())
+    key.update(json.dumps([str(kind), str(path)]).encode())
+    return GROWTH_MARK.format(key=key.finalize().hex()[:32])
 
 
-def with_section(current: str, section: str) -> str | None:
-    """`current` (a description as GitHub serves it) with Sortyard's section replaced by
-    `section`, or `section` appended when it has none; every other byte kept. Only a section in
-    the exact shape Sortyard renders is replaced, and only when there is exactly one: with two
-    (a maintainer copied it) which is Sortyard's is unknown, so None (write nothing). A stray
-    or unpaired marker, or a pair around other text, is never a section: `section` is appended
-    after it and nothing is removed. None too when `section` is not itself in that shape."""
-    if owned_section(section) != section:
-        return None
-    found = list(_OWNED.finditer(current))
-    if len(found) > 1:
-        return None
-    if found:
-        return current[: found[0].start()] + section + current[found[0].end() :]
-    joined = current.rstrip("\n")
-    return f"{joined}\n\n{section}\n" if joined else f"{section}\n"
+def growth_comment(item: str, kind: str, path: str) -> str:
+    """The comment recording one scope growth: its marker, then the kind and path as inert text
+    in an indented code block, so a filename never becomes markup, a link or a marker."""
+    return (
+        f"{growth_mark(kind, path)}\n### {GROWTH_HEADING}\n\n"
+        f"Sortyard item {item}: a fix touched a file outside the item's listed scope.\n\n"
+        f"    {_inert(kind)}: {_inert(path)}\n"
+    )
 
 
 @dataclass(frozen=True)
@@ -357,7 +353,6 @@ class Pull:
     head_ref: str | None = None
     head_repository: str | None = None
     base_repository: str | None = None
-    body: str = ""  # its description, as GitHub serves it ('' when none)
 
 
 @dataclass(frozen=True)
@@ -522,8 +517,8 @@ class GitHub(Protocol):
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         """Close the pull request without merging it; its branch is kept."""
 
-    def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
-        """Write the pull request's description (its body) again."""
+    def comments(self, token: Token, repository: str, number: int) -> tuple[Comment, ...]:
+        """The pull request's comments (its issue comments), oldest first."""
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         """Merge the pull request if its head is `head`; the merge commit."""
@@ -571,7 +566,6 @@ def _pull(raw: Mapping[str, Any]) -> Pull:
         head_ref=raw["head"].get("ref"),
         head_repository=(raw["head"].get("repo") or {}).get("full_name"),
         base_repository=(raw["base"].get("repo") or {}).get("full_name"),
-        body=str(raw.get("body") or ""),
     )
 
 
@@ -931,9 +925,25 @@ class HttpGitHub:
         path = f"/repos/{repository}/pulls/{number}"
         self._call("PATCH", path, token.value, body={"state": "closed"})
 
-    def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
-        path = f"/repos/{repository}/pulls/{number}"
-        self._call("PATCH", path, token.value, body={"body": body})
+    def comments(self, token: Token, repository: str, number: int) -> tuple[Comment, ...]:
+        def shape(reply: Any) -> list[Comment]:
+            return [
+                Comment(
+                    body=str(each.get("body") or ""),
+                    bot=((each.get("user") or {}).get("type") == "Bot"),
+                )
+                for each in reply
+            ]
+
+        found: list[Comment] = []
+        path = f"/repos/{repository}/issues/{number}/comments"
+        query = {"per_page": 100, "page": 1}
+        while True:
+            page = self._read(shape, "GET", path, token, query=query)
+            found += page
+            if len(page) < 100:
+                return tuple(found)
+            query["page"] += 1
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         def shape(reply: Any) -> str:
@@ -1178,21 +1188,15 @@ class PushAdapter:
         title: str,
         body: str,
         token: Token | None = None,
-        refresh: bool = False,
     ) -> None:
         """Open the branch's pull request unless it has one that is open or merged. Finding it
-        first, and looking again when GitHub refuses the create, keeps that to one. With
-        `refresh` (the body lists scope growth recorded since it was opened:
-        sy-scope-growth-record-not-hold), an open one whose body
-        text differs is given `body`."""
+        first, and looking again when GitHub refuses the create, keeps that to one."""
         token = token or self._port.token(
             repository, {"pull_requests": "write", "contents": "read"}
         )
 
         def there() -> bool:
             found = self._port.find_pull(token, repository, branch)
-            if found is not None and found.open and refresh:
-                self._refresh(token, repository, found, body)
             return found is not None and (found.open or found.merged)
 
         if there():
@@ -1206,39 +1210,38 @@ class PushAdapter:
             if error.status != 422 or not there():
                 raise
 
-    def _refresh(self, token: Token, repository: str, found: Pull, body: str) -> None:
-        """Write the section Sortyard owns (`owned_section` of `body`) into the open pull
-        request's description, leaving every other byte of it as it is (a maintainer's notes,
-        checklists, edits): only a section in Sortyard's exact shape is replaced (`with_section`),
-        or the section is appended when the description has none. The description written is
-        the one read fresh just before the write, never the one `find_pull` saw earlier: when
-        they differ (a maintainer edited it meanwhile) nothing is written this time, and the
-        next look reads it again. GitHub offers no compare-and-set on a description, so this
-        narrows a stale write to the moment between that read and the write. Best effort: a
-        refused read or edit never fails the caller (a fix's outcome stays what it was); each
-        later look writes it again from the item's saved record."""
-        section = owned_section(body)
-        edit = getattr(self._port, "edit_body", None)
-        if section is None or edit is None or with_section(found.body, section) == found.body:
+    def note_growth(
+        self, repository: str, branch: str, item: str, growth: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Add one comment (`growth_comment`) to the branch's open pull request for each scope
+        growth in `growth` it does not yet carry (sy-scope-growth-record-not-hold, CASE 2). The
+        pull request's description is never written: what a maintainer wrote there is theirs.
+        A comment is only ever created, never edited or deleted. A growth counts as carried
+        only when a comment by a GitHub App (Sortyard's own, a `Bot`) holds its marker line,
+        so a person quoting the marker never hides one. Best effort: a refused read or comment
+        never fails the caller (a fix's outcome stays what it was); the next look adds what is
+        still missing, read again from the item's record."""
+        if not growth:
             return
         try:
-            fresh = self._port.pull(token, repository, found.number)
-            wanted = with_section(fresh.body, section)
-            if fresh.body != found.body or not fresh.open or wanted in (None, fresh.body):
+            token = self._port.token(repository, {"pull_requests": "write", "contents": "read"})
+            found = self._port.find_pull(token, repository, branch)
+            if found is None or not found.open:
                 return
-            edit(token, repository, found.number, wanted)
+            number = found.number
+            mine = (c.body for c in self._port.comments(token, repository, number) if c.bot)
+            marks = {line.strip() for body in mine for line in body.splitlines()}
+            for g in growth:
+                kind, path = str(g.get("kind")), str(g.get("path"))
+                if growth_mark(kind, path) in marks:
+                    continue
+                marks.add(growth_mark(kind, path))
+                self._port.comment(token, repository, number, growth_comment(item, kind, path))
         except GitHubError:
             return
 
     def look(
-        self,
-        adapter: _Adapter,
-        call: Payload,
-        target: Target,
-        *,
-        title: str,
-        body: str,
-        refresh: bool = False,
+        self, adapter: _Adapter, call: Payload, target: Target, *, title: str, body: str
     ) -> Observation:
         """The adapter's look at the stay, and when it found no pull request for the item's
         branch, one opened for it: the stay waits for the next look. When GitHub refuses to open
@@ -1250,14 +1253,7 @@ class PushAdapter:
         if seen.outcome is not None or not isinstance(branch, str):
             return seen
         try:
-            self.ensure(
-                target.repository,
-                branch,
-                base=target.base,
-                title=title,
-                body=body,
-                refresh=refresh,
-            )
+            self.ensure(target.repository, branch, base=target.base, title=title, body=body)
         except GitHubError as error:
             if not refused(error):
                 return _waiting(

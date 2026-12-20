@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -569,11 +569,12 @@ def test_scope_growth_a_fix_makes_is_recorded_never_held_for_a_person(
             assert found.status == 200, found.body
             last = found.body["rounds"][-1]
             assert last["verdict"] == "approved" and len(last["noticed"]) == len(told), last
-            # In the PR body: the growth, by kind and path.
+            # On the pull request: the growth, by kind and path, one comment each.
             (pull,) = w.repo.pulls
-            body = pull.body or ""
-            assert "Scope growth noticed" in body, body
-            assert "migrations/0000_step.sql" in body and "unlisted" in body, body
+            said = [c for c in pull.comments if "Scope growth noticed" in c]
+            assert any("migrations/0000_step.sql" in c for c in said), pull.comments
+            assert any('"unlisted"' in c for c in said), pull.comments
+            assert len({c.splitlines()[0] for c in said}) == len(said), said
 
     asyncio.run(scenario())
 
@@ -585,9 +586,10 @@ def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_a
     """sy-scope-growth-record-not-hold, as a caller sees it. An item admitted with explicit
     `scope.paths` whose fix commits ordinary files outside them (one named with a backtick and
     markup) is never stopped for a person: it reviews and merges. CASE 2: each path is shown
-    on the item (its runs, the item page's field) and listed in the PR body as inert text,
-    and a maintainer's own edit of that body is kept (only Sortyard's section is written)."""
-    from sortyard.lane.github import SECTION_END, SECTION_START
+    on the item (its runs, the item page's field) and on the pull request as one comment per
+    path, inert text, each once; the description a maintainer edited is never written by the
+    lane (sy-scope-growth-record-not-hold direction: comments, never the description)."""
+    from sortyard.lane.github import growth_mark
 
     plain, odd = "docs/notes.md", "docs/a`b<i>c.md"
     files = json.dumps({plain: "a note\n", odd: "odd\n"})
@@ -606,13 +608,13 @@ def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_a
             try:
                 await drive(w, service, lambda: bool(w.repo.pulls), "the pull request")
                 (pull,) = w.repo.pulls
-                # A maintainer's Markdown example quoting Sortyard's start marker, unpaired,
-                # before their checklist: neither is ever read as Sortyard's section.
+                # A maintainer's edit: an example quoting Sortyard's marker, and a checklist.
                 note = (
-                    f"Maintainer note, an example:\n    {SECTION_START}\n{SECTION_START}\n"
-                    "Keep this checklist.\n- [x] looked"
+                    f"Maintainer note, an example:\n```\n{growth_mark('outside-scope', plain)}"
+                    "\n```\nKeep this checklist.\n- [x] looked"
                 )
                 pull.body = f"{pull.body or ''}\n{note}\n"
+                kept = pull.body
                 await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
             finally:
                 await service.kill()
@@ -625,14 +627,17 @@ def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_a
             assert f"outside-scope: {plain}" in shown and f"outside-scope: {odd}" in shown, shown
             page = pathlib.Path(__file__).parents[1] / "src/sortyard/console/views/item.json"
             assert '"detail/scope_growth_paths"' in page.read_text()
-            # In the PR body: the paths, inert, inside Sortyard's section; the note kept.
-            body = pull.body or ""
-            assert note in body, body
-            start = body.index(SECTION_START, body.index(note) + len(note))
-            section = body[start : body.index(SECTION_END)]
-            assert json.dumps(plain) in section, section
-            assert "`" not in section and "<i>" not in section, section
-            assert body.count(SECTION_START) == 3 and body.count(SECTION_END) == 1, body
+            # The description: exactly the maintainer's, never written by the lane.
+            assert pull.body == kept, pull.body
+            assert not [s for s in w.fake.seen("pulls/update") if "body" in (s.body or {})]
+            # On the pull request: one comment per path, each once, the path inert.
+            said = [c for c in pull.comments if "Scope growth noticed" in c]
+            inert = {plain: f'"{plain}"', odd: '"docs/a\\u0060b\\u003ci\\u003ec.md"'}
+            for each, text in inert.items():
+                (one,) = [c for c in said if c.startswith(growth_mark("outside-scope", each))]
+                assert text in one, one
+            assert all("`" not in c and "<i>" not in c for c in said), said
+            assert len(said) == len({c.splitlines()[0] for c in said}), said
 
     asyncio.run(scenario())
 
@@ -3343,156 +3348,114 @@ def test_scope_growth_lists_every_changed_path_outside_the_listed_scope(
     assert not scope_growth(tmp_path, before, head, {"outcome": "a widget"}, None, {"x": 1})
 
 
-def test_a_refused_pr_body_edit_keeps_the_rest_and_never_fails_the_caller() -> None:
-    """sy-scope-growth-record-not-hold: only Sortyard's section of an open pull request's
-    description, in the exact shape Sortyard renders it, is written (a maintainer's text kept,
-    the section replaced in place); GitHub refusing the edit never fails `ensure`."""
-    from sortyard.lane.github import (
-        GROWTH_HEADING,
-        SECTION_END,
-        SECTION_START,
-        GitHubError,
-        Pull,
-        PushAdapter,
-        Token,
-    )
-
-    def owned(*paths: str) -> str:
-        listed = "".join(f'    "outside-scope": "{p}"\n' for p in paths)
-        return f"{SECTION_START}\n## {GROWTH_HEADING}\n\n{listed}{SECTION_END}"
-
-    section = owned("new.md")
-    edits: list[str] = []
+def _growth_port(body: str) -> Any:
+    """A GitHub port holding one open pull request whose description is `body`: what the lane
+    asks of it (its comments, every other call by name) is kept, and a test edits the
+    description, or adds a maintainer's comment, between any two calls (`before`)."""
+    from sortyard.lane.github import Comment, GitHubError, Pull, Token
 
     class Port:
-        refuse = False
-        body = f"mine\n{owned('old.md')}\ntail"
+        def __init__(self) -> None:
+            self.body = body
+            self.made: list[str] = []  # the comments the lane created, in order
+            self.people: list[str] = []
+            self.calls: list[str] = []
+            self.before: Callable[[str], None] = lambda name: None
+            self.refuse: set[str] = set()
 
-        def token(self, repository: str, permissions: Any) -> Token:
-            return Token("t", "2999-01-01T00:00:00Z", {})
+        def _call(self, name: str) -> None:
+            self.before(name)
+            self.calls.append(name)
+            if name in self.refuse:
+                self.refuse.discard(name)
+                raise GitHubError(502, "POST", "/issues/7/comments", "refused once")
+
+        def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
+            self._call("token")
+            return Token("t", "2999-01-01T00:00:00Z", permissions)
 
         def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
-            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+            self._call("find_pull")
+            return Pull(7, "h", "main", True, False, None, "clean", None)
 
         def pull(self, token: Token, repository: str, number: int) -> Pull:
-            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
+            self._call("pull")
+            return Pull(7, "h", "main", True, False, None, "clean", None)
 
-        def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
-            if self.refuse:
-                raise GitHubError(422, "PATCH", "/pulls/1", "Validation Failed")
-            edits.append(body)
+        def comments(self, token: Token, repository: str, number: int) -> tuple[Comment, ...]:
+            self._call("comments")
+            return tuple(Comment(c, False) for c in self.people) + tuple(
+                Comment(c, True) for c in self.made
+            )
 
-    port = Port()
-    PushAdapter(port).ensure(  # type: ignore[arg-type]
-        "o/r", "b", base="main", title="t", body=f"generated\n{section}\n", refresh=True
-    )
-    assert edits == [f"mine\n{section}\ntail"], edits
-    port.refuse = True
-    PushAdapter(port).ensure(  # type: ignore[arg-type]
-        "o/r", "b", base="main", title="t", body=f"generated\n{section}\n", refresh=True
-    )
-    assert len(edits) == 1, edits
+        def comment(self, token: Token, repository: str, number: int, body: str) -> None:
+            self._call("comment")
+            self.made.append(body)
+
+    return Port()
 
 
 @pytest.mark.parametrize(
-    "case",
-    ["unpaired-start", "unpaired-end", "pair-around-text", "copied-twice", "crlf"],
+    "when", ["token", "find_pull", "comments", "comment", "after"], ids=lambda w: f"edit-{w}"
 )
-def test_finding_scope_growth_overwrites_pr_description_no_maintainer_byte_is_lost(
-    case: str,
+def test_finding_scope_growth_overwrites_pr_description_the_lane_never_writes_it(
+    when: str,
 ) -> None:
-    """Finding scope-growth-overwrites-pr-description: a marker in a maintainer's Markdown
-    (unpaired, or a pair around their own text) is never read as Sortyard's section, so
-    refresh after refresh every byte they wrote is kept; with two copies of the section
-    nothing is written; CRLF line ends (GitHub's web form) still find the section."""
-    from sortyard.lane.github import (
-        GROWTH_HEADING,
-        SECTION_END,
-        SECTION_START,
-        Pull,
-        PushAdapter,
-        Token,
-    )
+    """Finding scope-growth-overwrites-pr-description, as the direction asks: a maintainer's
+    edit of the pull request's description, made at any point of the lane's look (before each
+    call it makes, or after it), is never changed: the lane has no call that writes a
+    description at all. A description quoting Sortyard's own comment marker, a fenced example
+    of it, is kept as it is too. Each growth appears once, as a comment of its own."""
+    from sortyard.lane.github import GitHub, PushAdapter, growth_mark
 
-    def owned(*paths: str) -> str:
-        listed = "".join(f'    "outside-scope": "{p}"\n' for p in paths)
-        return f"{SECTION_START}\n## {GROWTH_HEADING}\n\n{listed}{SECTION_END}"
+    assert not hasattr(GitHub, "edit_body")
+    example = f"Example:\n```\n{growth_mark('outside-scope', 'a.md')}\n```\n- [ ] checklist"
+    port = _growth_port(example)
+    edited = "maintainer's edit\n- [x] checklist"
 
-    mine = {
-        "unpaired-start": f"Example:\n{SECTION_START}\n- [ ] checklist",
-        "unpaired-end": f"- [ ] checklist\n{SECTION_END}\nExample above",
-        "pair-around-text": f"{SECTION_START}\n- [ ] checklist\n{SECTION_END}",
-        "copied-twice": f"{owned('x')}\n- [ ] checklist\n{owned('y')}",
-        "crlf": "- [ ] checklist\r\n" + owned("old.md").replace("\n", "\r\n") + "\r\ntail",
-    }[case]
+    def edit(name: str) -> None:
+        if name == when:
+            port.body = edited
 
-    class Port:
-        body = mine
-
-        def token(self, repository: str, permissions: Any) -> Token:
-            return Token("t", "2999-01-01T00:00:00Z", {})
-
-        def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
-            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
-
-        def pull(self, token: Token, repository: str, number: int) -> Pull:
-            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
-
-        def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
-            self.body = body
-
-    port = Port()
-    for paths in (("a.md",), ("a.md", "b.md"), ("a.md", "b.md", "c.md")):
-        PushAdapter(port).ensure(  # type: ignore[arg-type]
-            "o/r", "b", base="main", title="t", body=f"g\n{owned(*paths)}\n", refresh=True
-        )
-    if case == "copied-twice":
-        assert port.body == mine, port.body
-    elif case == "crlf":
-        assert port.body == f"- [ ] checklist\r\n{owned('a.md', 'b.md', 'c.md')}\r\ntail"
-    else:
-        assert port.body == f"{mine}\n\n{owned('a.md', 'b.md', 'c.md')}\n", port.body
+    port.before = edit
+    growth = [{"kind": "outside-scope", "path": "a.md"}, {"kind": "outside-scope", "path": "b"}]
+    adapter = PushAdapter(port)
+    adapter.ensure("o/r", "b", base="main", title="t", body="g")
+    adapter.note_growth("o/r", "b", "ITEM-1", growth)
+    if when == "after":
+        port.body = edited
+    adapter.note_growth("o/r", "b", "ITEM-1", growth)  # a later look: nothing again
+    assert port.body == edited, port.body  # the maintainer's edit, as they made it
+    assert not {"pull", "edit_body"} & set(port.calls), port.calls
+    assert [c.splitlines()[0] for c in port.made] == [
+        growth_mark("outside-scope", "a.md"),
+        growth_mark("outside-scope", "b"),
+    ], port.made
 
 
-def test_finding_scope_growth_overwrites_pr_description_a_stale_read_is_never_written() -> None:
-    """Finding scope-growth-overwrites-pr-description: when the description a maintainer
-    edits after `find_pull` read it differs from that read, the edit is kept: Sortyard
-    writes nothing this look, and the next look writes its section into their edit."""
-    from sortyard.lane.github import (
-        GROWTH_HEADING,
-        SECTION_END,
-        SECTION_START,
-        Pull,
-        PushAdapter,
-        Token,
-    )
+def test_scope_growth_comments_are_created_once_and_never_edited() -> None:
+    """sy-scope-growth-record-not-hold, CASE 2: each recorded growth is one comment, appended
+    as it is recorded; one a person wrote quoting the marker never stands in for it; a refused
+    comment never fails the caller and is added at the next look; the comment's path is inert
+    text (no backtick, tag or line break survives)."""
+    from sortyard.lane.github import PushAdapter, growth_mark
 
-    section = f'{SECTION_START}\n## {GROWTH_HEADING}\n\n    "k": "a.md"\n{SECTION_END}'
-
-    class Port:
-        body = "first"
-
-        def __init__(self) -> None:
-            self.seen: list[str] = []
-
-        def token(self, repository: str, permissions: Any) -> Token:
-            return Token("t", "2999-01-01T00:00:00Z", {})
-
-        def find_pull(self, token: Token, repository: str, branch: str) -> Pull:
-            found = Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
-            self.body = "first, then the maintainer's edit"  # lands after the read
-            return found
-
-        def pull(self, token: Token, repository: str, number: int) -> Pull:
-            return Pull(1, "h", "b", True, False, None, "clean", None, body=self.body)
-
-        def edit_body(self, token: Token, repository: str, number: int, body: str) -> None:
-            self.seen.append(body)
-            self.body = body
-
-    port = Port()
-    adapter = PushAdapter(port)  # type: ignore[arg-type]
-    adapter.ensure("o/r", "b", base="main", title="t", body=f"g\n{section}\n", refresh=True)
-    assert port.seen == [] and port.body == "first, then the maintainer's edit"
-    adapter.ensure("o/r", "b", base="main", title="t", body=f"g\n{section}\n", refresh=True)
-    assert port.seen == [f"first, then the maintainer's edit\n\n{section}\n"], port.seen
+    port = _growth_port("")
+    odd = "docs/a`b<i>c\n## x.md"
+    first = [{"kind": "outside-scope", "path": odd}]
+    port.people.append(f"quoting it: {growth_mark('outside-scope', 'b.md')}")
+    port.people.append(growth_mark("outside-scope", "b.md"))
+    adapter = PushAdapter(port)
+    adapter.note_growth("o/r", "b", "ITEM-1", first)
+    assert len(port.made) == 1
+    shown = port.made[0].split("\n\n    ", 1)[1]
+    assert "`" not in shown and "<i>" not in shown and shown.count("\n") == 1, shown
+    then = [*first, {"kind": "outside-scope", "path": "b.md"}, {"kind": "unlisted", "path": "c"}]
+    port.refuse.add("comment")  # the first new comment refused: never raised
+    adapter.note_growth("o/r", "b", "ITEM-1", then)
+    assert len(port.made) == 1
+    adapter.note_growth("o/r", "b", "ITEM-1", then)
+    adapter.note_growth("o/r", "b", "ITEM-1", then)
+    marks = sorted(c.splitlines()[0] for c in port.made)
+    assert marks == sorted(growth_mark(g["kind"], g["path"]) for g in then), port.made
+    assert port.calls.count("comment") == 4  # three made, one refused; none written over
