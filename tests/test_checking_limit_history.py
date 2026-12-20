@@ -546,32 +546,112 @@ def test_a_hung_run_is_retried_once_at_the_ceiling_from_history_then_decided(
 # starts last: while the shards run, `test` has no run at all.
 
 SHARDS = ("pytest (1/2)", "pytest (2/2)")
+MAIN_CI, PR_CI, OTHER_CI = 77_001, 77_002, 77_003
 
 
-def test_case_3_shards_still_running_and_test_not_started_is_running_at_the_limit() -> None:
+def sharded(w: Any, *, done: bool, other: bool = False) -> str:
+    """Main's CI run (green), and the pull request's: `checks`, `select tests` and the shards,
+    the last one still in progress unless `done`; its gate `test` has not started. `other`:
+    another workflow's job in progress on the head. Returned: the head."""
+    w.fake.protect(w.repo, "main", ["test"])
+    base = w.repo.refs["refs/heads/main"]
+    for name in ("checks", "select tests", "full suite", "test"):
+        w.fake.check(w.repo, base, name, workflow_run=MAIN_CI)
+    head = w.open().head
+    for name in ("checks", "select tests", SHARDS[0]):
+        w.fake.check(w.repo, head, name, workflow_run=PR_CI)
+    w.fake.check(w.repo, head, SHARDS[1], "success" if done else None, workflow_run=PR_CI)
+    if other:
+        w.fake.check(w.repo, head, "docs preview", None, workflow_run=OTHER_CI)
+    return str(head)
+
+
+def limits_passed(fakes: Fakes) -> list[Any]:
+    return [e for e in fakes.events if e["cause"] == "limit"]
+
+
+def on_ci(w: Any) -> Any:
+    from tests.test_red_carries_failure import OnGitHub
+
+    return OnGitHub(ci=CiAdapter(w.port, w.target_of, lambda: False))
+
+
+def test_case_3_running_shards_extend_the_stay_and_finished_ones_with_no_gate_end_it() -> None:
+    """The item's checking stay at its 10-minute limit while a shard runs and `test` has not
+    started: the stay goes on, a limit at a time; once the shards end with `test` still absent,
+    the next limit does what it does (its default: checks re-run)."""
     with world() as w:
-        ci = CiAdapter(w.port, w.target_of, lambda: False)
-        w.fake.protect(w.repo, "main", ["test"])
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "checks")
-        w.fake.check(w.repo, pull.head, SHARDS[0])
-        w.fake.check(w.repo, pull.head, SHARDS[1], None)  # still in progress
-        late = ci(at_limit())
-        assert late is not None and late["outcome"] == RUNNING, late
-        assert late["detail"]["running"] == [SHARDS[1]]
-        # A stay without a `running` ceiling is answered as before, never told running.
-        assert ci.observe(at_limit(running=False)).outcome != RUNNING
-        # Before the limit it is the same wait as ever: no answer.
-        assert ci(call("checking")) is None
+        head = sharded(w, done=False)
+        fakes = on_ci(w)
+
+        async def scenario() -> None:
+            async with kernel(fakes, SHIPPED) as k:
+                identifier = await k.start(table=SHIPPED)
+                await k.idle_in(identifier, "checking")
+                for _ in range(3):  # 30 minutes, a limit at a time
+                    await k.clock.advance(TEN)
+                    await asyncio.sleep(0.05)
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("checking")),
+                    lambda calls: len(calls) >= 4,
+                    "the limit asked again while the shard runs",
+                )
+                assert not limits_passed(fakes)  # extended: no default yet
+                w.fake.check(w.repo, head, SHARDS[1], "success", workflow_run=PR_CI)
+                await k.clock.advance(TEN)
+                await until(lambda: asyncio.sleep(0, limits_passed(fakes)), bool, "the default")
+
+        asyncio.run(scenario())
+        asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
+        assert [c["cause"] for c in asked] == ["outcome", *[LIMIT_STATUS] * 4]
+        (passed, *_) = limits_passed(fakes)
+        assert passed["from_state"] == "checking" and passed["action"] == "rerun-checks"
 
 
-def test_case_4_no_job_in_progress_and_no_test_result_the_limit_does_what_it_does() -> None:
+def test_case_3_shards_running_to_the_ceiling_get_the_default_there() -> None:
     with world() as w:
-        ci = CiAdapter(w.port, w.target_of, lambda: False)
-        w.fake.protect(w.repo, "main", ["test"])
-        pull = w.open()
-        for name in ("checks", *SHARDS):
-            w.fake.check(w.repo, pull.head, name)
-        w.fake.check(w.repo, pull.head, "lint", None, queued=True)  # queued: not started
-        assert ci(at_limit()) is None  # no answer: the limit's default applies
-        assert ci.observe(at_limit()).outcome is None
+        sharded(w, done=False)
+        fakes = on_ci(w)
+
+        async def scenario() -> None:
+            async with kernel(fakes, SHIPPED) as k:
+                identifier = await k.start(table=SHIPPED)
+                await k.idle_in(identifier, "checking")
+                for _ in range(18):
+                    await k.clock.advance(TEN)
+                    await asyncio.sleep(0.05)
+                await until(
+                    lambda: asyncio.sleep(0, limits_passed(fakes)), bool, "the default at 3h"
+                )
+
+        asyncio.run(scenario())
+        (passed, *_) = limits_passed(fakes)
+        assert passed["from_state"] == "checking" and passed["action"] == "rerun-checks"
+        asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
+        assert len(asked) == 1 + 18  # the dispatch, then a look at each limit: 10m, .., 3h
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["alone", "another-workflow-running"])
+def test_case_4_no_job_of_the_ci_run_in_progress_and_no_test_the_limit_does_what_it_does(
+    other: bool,
+) -> None:
+    """Shards done, `test` absent: the 10-minute limit takes its default, even while another
+    workflow's job runs on the head (it is not the head's CI run)."""
+    with world() as w:
+        sharded(w, done=True, other=other)
+        fakes = on_ci(w)
+
+        async def scenario() -> None:
+            async with kernel(fakes, SHIPPED) as k:
+                identifier = await k.start(table=SHIPPED)
+                await k.idle_in(identifier, "checking")
+                await k.clock.advance(TEN)
+                await until(
+                    lambda: asyncio.sleep(0, limits_passed(fakes)), bool, "the default at 10m"
+                )
+
+        asyncio.run(scenario())
+        (passed, *_) = limits_passed(fakes)
+        assert passed["from_state"] == "checking" and passed["action"] == "rerun-checks"
+        asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
+        assert [c["cause"] for c in asked] == ["outcome", LIMIT_STATUS]

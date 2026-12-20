@@ -20,7 +20,6 @@ import os
 import pathlib
 import re
 import subprocess
-from collections.abc import Mapping
 from typing import Any
 
 import yaml
@@ -369,13 +368,27 @@ GATE_LOG = (
 )
 
 
-def _sharded(failed: str) -> Mapping[str, Any]:
-    """The CI adapter's look at a pull request whose shard `pytest (2/4)` failed `failed`, with
-    main's `full suite` red on TEST_X."""
+OTHER_RUN = 88_003
+
+
+def _shard(name: str, log: bytes | None, conclusion: str = "failure") -> tuple[str, str, Any]:
+    return (name, conclusion, log)
+
+
+def _sharded(
+    *shards: tuple[str, str, bytes | None], base_jobs: tuple[Any, ...] = (), other: Any = ()
+) -> list[str]:
+    """Run the item through the kernel, its checking stays owned by the CI adapter on a fake
+    GitHub, up to the base-green wait or the fix round. The pull request's CI run has the
+    `pytest (k/n)` `shards` (name, conclusion, log) behind the failed gate `test`; main's CI run
+    has `full suite` red on TEST_X (and `base_jobs`); `other` is another workflow's checks on
+    main (name, conclusion, log). Returned: the states the item went through."""
+    import asyncio
+
     from sortyard.kernel.states import load, shipped_text
     from sortyard.lane.github import CiAdapter
-    from tests.test_lane_github import TENANT
-    from tests.test_red_carries_failure import world
+    from tests.test_item_workflow import kernel, until
+    from tests.test_red_carries_failure import OnGitHub, world
 
     table = load(shipped_text())
     with world() as w:
@@ -383,17 +396,8 @@ def _sharded(failed: str) -> Mapping[str, Any]:
         w.fake.protect(w.repo, "main", [REQUIRED_CHECK])
         said = {"title": "", "summary": ""}
         base = w.repo.refs["refs/heads/main"]
-        for sha, run, jobs in (
-            (base, MAIN_RUN, (("full suite", "failure", _pytest_log(TEST_X)),)),
-            (
-                w.open().head,
-                SHARD_RUN,
-                (
-                    ("pytest (1/4)", "success", b"ok\n"),
-                    ("pytest (2/4)", "failure", _pytest_log(failed)),
-                ),
-            ),
-        ):
+        main = (("full suite", "failure", _pytest_log(TEST_X)), *base_jobs)
+        for sha, run, jobs in ((base, MAIN_RUN, main), (w.open().head, SHARD_RUN, shards)):
             for name, conclusion, log in (
                 ("checks", "success", b"ok\n"),
                 *jobs,
@@ -409,23 +413,109 @@ def _sharded(failed: str) -> Mapping[str, Any]:
                     log=log,
                     workflow_run=run,
                 )
-        ci = CiAdapter(w.port, w.target_of)
-        stay = {"outcomes": sorted(table.states["checking"].next)}
-        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
-        answer = ci({**call, "cause": "outcome", "detail": stay})
-        assert answer is not None
-        return answer
+        for name, conclusion, log in other:
+            w.fake.check(
+                w.repo, base, name, conclusion, output=said, log=log, workflow_run=OTHER_RUN
+            )
+        stop = {"outcome": "stuck", "detail": {"reason": "stop here"}}
+        fakes = OnGitHub(script={"fixing-checks": [stop]}, ci=CiAdapter(w.port, w.target_of))
+
+        async def scenario() -> list[str]:
+            async with kernel(fakes, table) as k:
+                await k.start(table=table)
+                await until(
+                    lambda: asyncio.sleep(0, fakes.states()),
+                    lambda states: states[-1:] in (["waiting-on-base"], ["escalated"]),
+                    "the base-green wait or the fix round",
+                )
+                if fakes.states()[-1] == "waiting-on-base":  # its owner is asked to wait
+                    await until(
+                        lambda: asyncio.sleep(0, fakes.calls_for("waiting-on-base")),
+                        bool,
+                        "the base-green wait dispatched",
+                    )
+                return fakes.states()
+
+        states = asyncio.run(scenario())
+        fixes = fakes.calls_for("fixing-checks")
+        waits = fakes.calls_for("waiting-on-base")
+        assert bool(fixes) != bool(waits), states  # one or the other, never both
+        _seen.clear()
+        _seen.extend([*fixes, *waits])
+        return states
 
 
-def test_case_1_a_shard_failing_only_what_main_s_full_suite_fails_is_red_on_base() -> None:
+_seen: list[Any] = []
+
+
+def _fixed_on(test: str) -> None:
+    """The item went to a fix round whose call carries `test` among the failed tests."""
     from sortyard.kernel.item import RED_ON_BASE
 
-    answer = _sharded(TEST_X)
-    assert answer["outcome"] == RED_ON_BASE, answer
-    assert answer["detail"]["base_failed"] == ["full suite", REQUIRED_CHECK]
+    (fix,) = _seen
+    assert fix["state"] == "fixing-checks", fix
+    assert fix["detail"]["failed"] == [REQUIRED_CHECK]
+    assert test in json.dumps(fix["detail"]["output"])
+    assert RED_ON_BASE not in json.dumps(fix["detail"].get("need", ""))
 
 
-def test_case_2_a_shard_failing_a_test_main_passes_is_red_and_goes_to_a_fix() -> None:
-    answer = _sharded(TEST_Y)
-    assert answer["outcome"] == "red", answer
-    assert TEST_Y in json.dumps(answer["detail"]["output"])
+def test_case_1_a_shard_failing_only_what_main_s_full_suite_fails_waits_for_the_base() -> None:
+    from sortyard.lane.github import BASE_GREEN
+
+    states = _sharded(
+        ("pytest (1/4)", "success", b"ok\n"), ("pytest (2/4)", "failure", _pytest_log(TEST_X))
+    )
+    assert states[-2:] == ["checking", "waiting-on-base"], states
+    (wait,) = _seen
+    assert wait["detail"]["need"] == BASE_GREEN
+    # The wait is on main's checks that failed the test: its CI run's `full suite` and gate.
+    assert wait["detail"]["base_failed"] == ["full suite", REQUIRED_CHECK]
+
+
+def test_case_2_a_shard_failing_a_test_main_passes_goes_to_a_fix() -> None:
+    states = _sharded(
+        ("pytest (1/4)", "success", b"ok\n"), ("pytest (2/4)", "failure", _pytest_log(TEST_Y))
+    )
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
+    _fixed_on(TEST_Y)
+
+
+# Each way the pull request's failed tests can be read in part leaves out a test of its own: no
+# partial list is evidence that the head failed only what main fails (sy-ci-adapter-sharded-jobs).
+
+MANY = [f"tests/test_many.py::test_{n}" for n in range(30)]
+
+
+def test_a_shard_whose_new_failure_is_past_the_readers_cap_goes_to_a_fix() -> None:
+    # Main fails the 30 shared tests too; a second shard's new failure is past the 30-test cap.
+    many = (("pytest (3/4)", "failure", _pytest_log(*MANY)),)
+    shared = ("pytest (1/4)", "failure", _pytest_log(TEST_X, *MANY[:29]))
+    states = _sharded(shared, ("pytest (2/4)", "failure", _pytest_log(TEST_Y)), base_jobs=many)
+    assert "waiting-on-base" not in states, states
+    (fix,) = _seen
+    assert fix["state"] == "fixing-checks"
+
+
+def test_a_shard_whose_log_github_does_not_give_goes_to_a_fix() -> None:
+    # A 404 on the second shard's log: what it failed is not known.
+    states = _sharded(
+        ("pytest (1/4)", "failure", _pytest_log(TEST_X)), ("pytest (2/4)", "failure", None)
+    )
+    assert "waiting-on-base" not in states, states
+    (fix,) = _seen
+    assert fix["state"] == "fixing-checks"
+
+
+def test_a_shard_log_whose_count_says_more_than_it_names_goes_to_a_fix() -> None:
+    # The count says two failed; the summary names one (an error, say, is not named).
+    log = _pytest_log(TEST_X).replace(b"1 failed", b"1 failed, 1 error")
+    states = _sharded(("pytest (2/4)", "failure", log))
+    assert "waiting-on-base" not in states, states
+
+
+def test_another_workflow_failing_the_test_on_main_is_no_evidence_for_the_ci_run() -> None:
+    # Main's CI run passes TEST_Y; an optional workflow on main fails it.
+    other = (("nightly extras", "failure", _pytest_log(TEST_Y)),)
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other)
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
+    _fixed_on(TEST_Y)
