@@ -15,10 +15,12 @@ on main is `publish.yml`, which pushes the image and can never run for a pull re
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
 import subprocess
+from collections.abc import Mapping
 from typing import Any
 
 import yaml
@@ -340,3 +342,90 @@ def test_the_required_check_holds_new_tests_to_fail_on_the_base() -> None:
     checkout = job["steps"][0]
     assert jobs()["select"]["steps"][0]["with"]["fetch-depth"] == 0
     assert checkout["uses"].startswith("actions/checkout@") and checkout["with"]["fetch-depth"] == 0
+
+
+# --- the adapter on this CI's shape (sy-ci-adapter-sharded-jobs) -------------------------------
+# A pull request runs its tests in `pytest (k/n)` shards behind the gating `test` job; main runs
+# them in one `full suite` job. When main is red, the CI adapter compares a pull request's failed
+# tests with main's by test id, not by the job they failed in.
+
+SHARD_RUN, MAIN_RUN = 88_001, 88_002
+TEST_X = "tests/test_widget.py::test_counts_to_ten"
+TEST_Y = "tests/test_widget.py::test_counts_to_eleven"
+
+
+def _pytest_log(*failed: str) -> bytes:
+    return (
+        "===================== short test summary info =====================\n"
+        + "".join(f"FAILED {test} - AssertionError: no\n" for test in failed)
+        + f"=============== {len(failed)} failed, 12 passed in 1.00s ===============\n"
+        + "##[error]Process completed with exit code 1.\n"
+    ).encode()
+
+
+GATE_LOG = (
+    b"Run python scripts/ci/judge.py\npytest: failure\n"
+    b"##[error]Process completed with exit code 1.\n"
+)
+
+
+def _sharded(failed: str) -> Mapping[str, Any]:
+    """The CI adapter's look at a pull request whose shard `pytest (2/4)` failed `failed`, with
+    main's `full suite` red on TEST_X."""
+    from sortyard.kernel.states import load, shipped_text
+    from sortyard.lane.github import CiAdapter
+    from tests.test_lane_github import TENANT
+    from tests.test_red_carries_failure import world
+
+    table = load(shipped_text())
+    with world() as w:
+        w.fake.granted["walwarden"]["actions"] = "read"
+        w.fake.protect(w.repo, "main", [REQUIRED_CHECK])
+        said = {"title": "", "summary": ""}
+        base = w.repo.refs["refs/heads/main"]
+        for sha, run, jobs in (
+            (base, MAIN_RUN, (("full suite", "failure", _pytest_log(TEST_X)),)),
+            (
+                w.open().head,
+                SHARD_RUN,
+                (
+                    ("pytest (1/4)", "success", b"ok\n"),
+                    ("pytest (2/4)", "failure", _pytest_log(failed)),
+                ),
+            ),
+        ):
+            for name, conclusion, log in (
+                ("checks", "success", b"ok\n"),
+                *jobs,
+                (REQUIRED_CHECK, "failure", GATE_LOG),
+            ):
+                w.fake.check(
+                    w.repo,
+                    sha,
+                    name,
+                    conclusion,
+                    again=True,
+                    output=said,
+                    log=log,
+                    workflow_run=run,
+                )
+        ci = CiAdapter(w.port, w.target_of)
+        stay = {"outcomes": sorted(table.states["checking"].next)}
+        call = {"tenant": TENANT, "item": "ITEM-1", "state": "checking", "dispatch": 3}
+        answer = ci({**call, "cause": "outcome", "detail": stay})
+        assert answer is not None
+        return answer
+
+
+def test_case_1_a_shard_failing_only_what_main_s_full_suite_fails_is_red_on_base() -> None:
+    from sortyard.kernel.item import RED_ON_BASE
+
+    answer = _sharded(TEST_X)
+    assert answer["outcome"] == RED_ON_BASE, answer
+    assert answer["detail"]["base_failed"] == ["full suite", REQUIRED_CHECK]
+
+
+def test_case_2_a_shard_failing_a_test_main_passes_is_red_and_goes_to_a_fix() -> None:
+    answer = _sharded(TEST_Y)
+    assert answer["outcome"] == "red", answer
+    assert TEST_Y in json.dumps(answer["detail"]["output"])

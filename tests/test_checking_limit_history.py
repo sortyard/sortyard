@@ -539,3 +539,39 @@ def test_a_hung_run_is_retried_once_at_the_ceiling_from_history_then_decided(
         1,
         2,
     }
+
+
+# --- sharded jobs (sy-ci-adapter-sharded-jobs) -------------------------------------------------
+# The PR's CI runs `pytest (k/n)` shards and a gating `test` job that needs them, so `test`
+# starts last: while the shards run, `test` has no run at all.
+
+SHARDS = ("pytest (1/2)", "pytest (2/2)")
+
+
+def test_case_3_shards_still_running_and_test_not_started_is_running_at_the_limit() -> None:
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of, lambda: False)
+        w.fake.protect(w.repo, "main", ["test"])
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "checks")
+        w.fake.check(w.repo, pull.head, SHARDS[0])
+        w.fake.check(w.repo, pull.head, SHARDS[1], None)  # still in progress
+        late = ci(at_limit())
+        assert late is not None and late["outcome"] == RUNNING, late
+        assert late["detail"]["running"] == [SHARDS[1]]
+        # A stay without a `running` ceiling is answered as before, never told running.
+        assert ci.observe(at_limit(running=False)).outcome != RUNNING
+        # Before the limit it is the same wait as ever: no answer.
+        assert ci(call("checking")) is None
+
+
+def test_case_4_no_job_in_progress_and_no_test_result_the_limit_does_what_it_does() -> None:
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of, lambda: False)
+        w.fake.protect(w.repo, "main", ["test"])
+        pull = w.open()
+        for name in ("checks", *SHARDS):
+            w.fake.check(w.repo, pull.head, name)
+        w.fake.check(w.repo, pull.head, "lint", None, queued=True)  # queued: not started
+        assert ci(at_limit()) is None  # no answer: the limit's default applies
+        assert ci.observe(at_limit()).outcome is None
