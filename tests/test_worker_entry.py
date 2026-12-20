@@ -1472,7 +1472,9 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
 ) -> None:
     """With the recorded keys in the brief, the verdict is a verify one: `fixed` holds a "1" or
     a "0" per recorded key in their order (one not answered, or not `true`, is a "0"), and
-    `new` the other findings, security and data loss first with their kind (SY-DEC-024)."""
+    `new` the other findings, security and data loss first with their kind (SY-DEC-024). A name
+    the brief did not record, and an answer neither true nor false, are never dropped: they go
+    to the lane, counted, which records the verdict unreadable (sy-held-findings-by-id)."""
     new = [
         {"key": "Edge case", "text": "an edge"},
         {"key": "leak", "text": "a token is logged", "kind": "security"},
@@ -1485,6 +1487,9 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
         "head": "a" * 40,
         "noticed_dropped": 0,
         "fixed": "100",
+        "held_unknown": 1,
+        "held_named": ["k4"],
+        "held_unread": 1,
         "new": [
             {"key": "leak", "text": "a token is logged", "kind": "security"},
             {"key": "edge-case", "text": "an edge"},

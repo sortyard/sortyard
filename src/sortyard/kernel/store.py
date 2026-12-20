@@ -654,38 +654,53 @@ class Items:
         a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
         findings were the growth, now accepted, never findings a later fix answers."""
         with self._connect() as conn:
+            # The latest verdict that says what is open (sy-held-findings-by-id): an approval,
+            # findings, or a hold, and any other review outcome that carries the item's open held
+            # findings (`held_open`: a result-unreadable or unrunnable hold keeps them, blocking
+            # upgrades included). A person's acceptance at a scope-growth stop never shadows it:
+            # it answers the growth alone, so only the growth's entries leave the open set.
             row = conn.execute(
-                "SELECT findings, sequence FROM ("
-                "  SELECT r.sequence,"
-                "    COALESCE(r.detail->'held_open', r.detail->'findings') AS findings"
-                "  FROM sortyard.item_run AS r"
-                "  JOIN sortyard.event AS e ON e.id = r.event_id"
-                "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
-                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
-                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
-                "  'unanswered-after-fix')"
-                "  UNION ALL"
-                "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
-                "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
-                "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
-                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                "SELECT r.sequence, r.detail->'held_open', r.detail->'findings',"
+                "  r.detail->>'rule',"
+                "  EXISTS (SELECT 1 FROM sortyard.item_run AS s"
+                "    WHERE s.workspace_id = r.workspace_id AND s.item_id = r.item_id"
+                "      AND s.sequence > r.sequence AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ")"
+                " FROM sortyard.item_run AS r"
+                " JOIN sortyard.event AS e ON e.id = r.event_id"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
+                "   AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
+                "   AND (e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
+                "     'unanswered-after-fix') OR r.detail ? 'held_open')"
+                " ORDER BY r.sequence DESC LIMIT 1",
                 {"w": tenant, "i": item},
             ).fetchone()
-        found = row[0] if row else None  # an approval's stay lists none: no fix round since
-        # Each with its held ID (sy-held-findings-by-id): the one the lane gave it when it was
-        # first held, or, on a record before held IDs, one by its run and place in the report.
-        return [
-            {
-                **{k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None},
-                "id": (
-                    str(f["id"])
-                    if isinstance(f.get("id"), str) and _HELD_ID.fullmatch(f["id"])
-                    else f"H{row[1] if row else 0}.{place}"
-                ),
-            }
-            for place, f in enumerate(found if isinstance(found, list) else [])
-            if isinstance(f, dict) and f.get("key")
-        ]
+        if row is None:
+            return []
+        sequence, held_open, findings, rule, accepted = row
+        found = held_open if isinstance(held_open, list) else findings
+        if accepted and not isinstance(held_open, list):
+            return []  # the hold's findings were the growth, now accepted
+        # The whole held record (rule c): its ID, key, kind, text, anchors and earlier reports.
+        whole = ("key", "kind", "text", "repository", "file", "rule")
+        out = []
+        for place, f in enumerate(found if isinstance(found, list) else []):
+            if not (isinstance(f, dict) and f.get("key")):
+                continue
+            if accepted and rule == "scope-growth" and str(f["key"]).startswith("scope-growth:"):
+                continue  # the growth a person accepted; every other held finding stays open
+            held = f.get("id")
+            record: dict[str, Any] = {k: str(f[k]) for k in whole if f.get(k) is not None}
+            if isinstance(f.get("reports"), list):
+                record["reports"] = [r for r in f["reports"] if isinstance(r, dict)]
+            # Each with its held ID: the one the lane gave it when it was first held, or, on a
+            # record before held IDs, one by its run and place in the report.
+            record["id"] = (
+                str(held)
+                if isinstance(held, str) and _HELD_ID.fullmatch(held)
+                else f"H{sequence}.{place}"
+            )
+            out.append(record)
+        return out
 
     def fix_rounds(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The item's fix rounds of review findings since it last went back to its designer

@@ -2025,6 +2025,52 @@ def _claim(finding: Mapping[str, Any], fresh: str) -> str | None:
     return said
 
 
+def verify_bounded(reply: Payload | None, stay: Payload) -> Payload | None:
+    """A verify round's reply judged by held ID (sy-held-findings-by-id, rules b and Case 4):
+    its `fixed` answers the round's held IDs (the pin's `recorded`) only when it names no other
+    and every answer is read. Otherwise it answers nothing: unreadable, a person's (R9), the
+    round's held findings kept open beside it."""
+    if reply is None or not isinstance(reply.get("detail"), Mapping):
+        return reply
+    detail = reply["detail"]
+    if "fixed" not in detail:
+        return reply
+    asked = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
+    recorded = asked.get("recorded") if isinstance(asked, Mapping) else None
+    ids = (
+        {held_id(f, i) for i, f in enumerate(recorded) if isinstance(f, Mapping)}
+        if isinstance(recorded, list)
+        else set()
+    )
+    named = detail.get("held_named")
+    strange = [n for n in named if n not in ids] if isinstance(named, list) else []
+    counts = [detail.get(k) for k in ("held_unknown", "held_unread")]
+    if not strange and not any(isinstance(c, int) and c > 0 for c in counts):
+        return reply
+    unknown = detail.get("held_unknown") if isinstance(detail.get("held_unknown"), int) else 0
+    unread = detail.get("held_unread") if isinstance(detail.get("held_unread"), int) else 0
+    out = _unreadable(
+        stay,
+        detail.get("head"),
+        f"the verify round's verdict named {max(unknown, len(strange))} ID(s) the round does not "
+        f"hold and {unread} answer(s) it could not read, so it answers none of its held "
+        "findings: a person decides",
+    )
+    kept = (
+        [dict(f) for f in recorded if isinstance(f, Mapping)] if isinstance(recorded, list) else []
+    )
+    record = {"unreadable": max(unknown, len(strange)), **({"unread": unread} if unread else {})}
+    return {
+        **out,
+        "detail": {
+            **out["detail"],
+            "cause": RESULT_UNREADABLE,
+            "fix_diff": {"rule": FIX_DIFF_RULE, **record},
+            **({"held_open": kept} if kept else {}),
+        },
+    }
+
+
 def fix_diff_bounded(
     reply: Payload | None, earlier: Sequence[Mapping[str, Any]], takes: object, fresh: str = ""
 ) -> Payload | None:
@@ -2310,8 +2356,11 @@ def repeat_finding(
     if bounded is not None and (
         bounded.get("outcome") not in ("approved", "findings", UNANSWERED_AFTER_FIX, UNRUNNABLE)
         or held.get("cause") == RESULT_UNREADABLE
+        or held.get(policies.PERSON_ONLY_MARK) is True
     ):
-        return None  # an unreadable verdict (sy-held-findings-by-id) is a person's (R9)
+        # An unreadable verdict (sy-held-findings-by-id), or any result marked person-only, is a
+        # person's on every table, design tables included: repeat-finding never replaces it (R9).
+        return None
     # A held finding is the one its ID names: the redesign covers a blocking one only when it
     # is a repeated held ID; a new report (its own fresh ID) or any other holds for a person.
     if (bounded or {}).get("outcome") in (UNANSWERED_AFTER_FIX, UNRUNNABLE) and any(
@@ -2419,9 +2468,14 @@ def _verify_report(result: Mapping[str, Any]) -> bool:
     """Whether a verify report has the shape the workflow judges (`item._verified`): `fixed` a
     string of 0 and 1, `new` a list of findings (objects), the counts whole numbers or absent."""
     fixed, new = result.get("fixed"), result.get("new", [])
-    counts = (result.get(key) for key in ("dropped", "noticed_dropped"))
+    counts = (
+        result.get(key) for key in ("dropped", "noticed_dropped", "held_unknown", "held_unread")
+    )
+    named = result.get("held_named", [])
     return (
-        isinstance(fixed, str)
+        isinstance(named, list)
+        and all(isinstance(n, str) for n in named)
+        and isinstance(fixed, str)
         and set(fixed) <= {"0", "1"}
         and isinstance(new, list)
         and all(isinstance(finding, Mapping) for finding in new)
@@ -2634,6 +2688,12 @@ def outcome_of(
             detail["checked"] = [entry[:500] for entry in checked[:20]]
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
+        # sy-held-findings-by-id (Case 4): what the verdict named that the lane must judge.
+        for count in ("held_unknown", "held_unread"):
+            if result.get(count) is not None:
+                detail[count] = result[count]
+        if isinstance(result.get("held_named"), list):
+            detail["held_named"] = [str(n)[:40] for n in result["held_named"][:8]]
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
@@ -3515,6 +3575,11 @@ class Launcher:
             else:
                 got = outcome_of(str(stay["state"]), text, self._clock(), detail)
                 found = (got or {}).get("detail", {}).get("findings")
+                if got is not None and got["outcome"] == "approved" and count == 0:
+                    # An approval whose answers to the held findings did not fit the message
+                    # (sy-held-findings-by-id), read back whole by its digest: its held answers
+                    # go on to the verdict's judging as any approval's (R9).
+                    return {**got, "detail": {**got["detail"], WHOLE: WHOLE_BY_DIGEST}}
                 if got is None or got["outcome"] != "findings" or not isinstance(found, list):
                     why = "the full-result line is not a findings result"
                 elif len(found) != count:
@@ -3786,7 +3851,7 @@ class Launcher:
                     # below); only one that cannot be read back is the person's stop, which
                     # no policy answers (policies.PERSON_ONLY).
                     reply = self._whole(stay, name, status.message, unread)
-                    if reply["outcome"] != "findings":
+                    if reply["outcome"] not in ("findings", "approved"):
                         return reply
                     recovered = True
         if reply is None:
@@ -3859,7 +3924,12 @@ class Launcher:
             # held IDs the item had open stay theirs, every other report gets one by its place.
             known = [held_id(f, i) for i, f in enumerate(found)]
             fresh = f"H{int(stay['dispatch'])}."
-            if not verify:
+            if verify:
+                # A verify round's verdict passes the same held-ID check as a review's
+                # (sy-held-findings-by-id, Case 4): one naming an ID the round did not hold, or
+                # an answer it cannot read, answers nothing as a whole and is a person's (R9).
+                reply = verify_bounded(reply, stay)
+            else:
                 reply = with_held_ids(reply, int(stay["dispatch"]), known)
             if not verify and ((whole and found) or (not whole and earlier is not None)):
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None

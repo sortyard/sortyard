@@ -3748,3 +3748,183 @@ def test_held_answers_that_do_not_fit_still_name_the_whole_result_by_digest() ->
     assert isinstance(result, job.Whole) and result.whole["held_answers"] == many
     assert json.loads(text)["outcome"] == "result-unreadable"
     assert json.loads(text)["full"]["sha256"] == job.full_digest(result.whole)
+
+
+# sy-held-findings-by-id, the five held findings of 2026-12-20's direction, each with its test.
+
+
+@requires_postgres
+def test_the_open_set_is_the_whole_held_record_kept_by_an_unreadable_hold_and_a_scope_accept() -> (
+    None
+):
+    """blocking-reraise-loses-its-report and omitted-findings-disappear-from-open-set: the item's
+    open held findings, as the next review is handed them (`Items.last_findings`), are the whole
+    held record (ID, key, kind, text, anchor, report history), also when a result-unreadable hold
+    recorded them (a blocking upgrade on a contradictory verdict); and a person's acceptance of
+    scope growth answers the growth alone, never the other held IDs."""
+    import functools
+
+    import psycopg
+    import psycopg.conninfo
+    from psycopg.types.json import Jsonb
+
+    from sortyard.kernel.ledger import Ledger
+    from sortyard.kernel.store import Items
+    from tests.api_harness import INSTALLATION, WS
+    from tests.pg import migrated_database
+    from tests.test_ledger_projection import transition
+
+    upgraded = {
+        "id": "H2.0",
+        "key": "leak",
+        "kind": "security",
+        "text": "Still logged in b.py.",
+        "file": "src/b.py",
+        "repository": "o/r",
+        "reports": [{"kind": "other", "text": "A token may be logged."}],
+    }
+    ordinary = {"id": "H2.1", "key": "naming", "kind": "other", "text": "A name is unclear."}
+    growth = {"key": "scope-growth:g1", "kind": "other", "text": "The fix added a file."}
+    for db in migrated_database():
+        opener = functools.partial(psycopg.connect, psycopg.conninfo.make_conninfo(dbname=db.name))
+        with opener(autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO sortyard.installation (doc) VALUES (%s)", [Jsonb(INSTALLATION)]
+            )
+            doc = {"id": WS, "installation_id": INSTALLATION["id"], "name": WS}
+            conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(doc)])
+        books, items = Ledger(opener), Items(opener)
+        books.create_item(tenant=WS, item="ITEM-1", project="p", title="t")
+        books.record(transition(1, "reviewing"))
+        books.record(
+            transition(
+                2,
+                "escalated",
+                from_state="reviewing",
+                from_kind="work",
+                cause="outcome",
+                outcome="result-unreadable",
+                detail={"cause": "result-unreadable", "held_open": [upgraded, ordinary]},
+            )
+        )
+        found = items.last_findings(WS, "ITEM-1")
+        assert found == [upgraded, ordinary], found
+        books.record(transition(3, "reviewing", from_state="escalated", cause="decision"))
+        books.record(
+            transition(
+                4,
+                "decision",
+                from_state="reviewing",
+                from_kind="work",
+                cause="outcome",
+                outcome="unanswered-after-fix",
+                detail={
+                    "rule": "scope-growth",
+                    "findings": [growth],
+                    "held_open": [ordinary, growth],
+                },
+            )
+        )
+        assert [f["id"] for f in items.last_findings(WS, "ITEM-1")] == ["H2.1", "H4.1"]
+        books.record(
+            transition(
+                5,
+                "fixing",
+                from_state="decision",
+                cause="decision",
+                detail={"scope_accepted": True},
+            )
+        )
+        # The acceptance answered the growth alone: the ordinary held finding stays open.
+        assert items.last_findings(WS, "ITEM-1") == [ordinary]
+
+
+def test_verify_round_an_unknown_id_beside_a_valid_answer_answers_nothing_for_a_person() -> None:
+    """verify-round-still-answers-by-key (Case 4): a pinned verify round's verdict that answers
+    its held security finding by ID and also names an ID the round does not hold is never an
+    approval: the worker hands every name it gave to the lane, and the lane's held-ID check
+    records the whole verdict unreadable, a person's. A non-boolean answer is unread alike."""
+    from sortyard.lane.worker import outcome_of, verify_bounded
+    from sortyard.services import worker as job
+
+    recorded = [{"id": "H3.0", "key": "leak", "kind": "security", "text": "A token is logged."}]
+    stay = {
+        "tenant": "t",
+        "item": "ITEM-1",
+        "dispatch": 4,
+        "state": "reviewing",
+        "detail": {"head": HELD, "recorded": recorded, "outcomes": ["approved", "findings",
+                   "result-unreadable"]},
+    }  # fmt: skip
+    for fixed in ({"H3.0": True, "H9.9": True}, {"H3.0": True, "leak": True}, {"H3.0": "yes"}):
+        answer = {"verdict": "verify", "fixed": fixed, "new": [], "evidence": ["git diff"]}
+        result = job._verified(answer, HELD, ["H3.0"])
+        assert result["outcome"] == "findings", result  # the worker never approves it
+        read = outcome_of("reviewing", json.dumps(result), 0.0, stay["detail"])
+        assert read is not None, result
+        out = verify_bounded(read, stay)
+        assert out is not None and out["outcome"] == "result-unreadable", out
+        assert out["detail"]["person_only"] is True
+        assert [f["id"] for f in out["detail"]["held_open"]] == ["H3.0"]
+    # Only the held ID, answered: the verdict stands as the worker gave it.
+    answer = {"verdict": "verify", "fixed": {"H3.0": True}, "new": [], "evidence": ["git diff"]}
+    result = job._verified(answer, HELD, ["H3.0"])
+    read = outcome_of("reviewing", json.dumps(result), 0.0, stay["detail"])
+    assert read is not None and verify_bounded(read, stay) == read
+
+
+@pytest.mark.parametrize(
+    "takes",
+    [
+        ["approved", "findings", "repeat-finding", "unrunnable"],  # a design table
+        ["approved", "findings", "repeat-finding", "unanswered-after-fix", "result-unreadable"],
+    ],
+)
+def test_a_repeat_finding_never_replaces_a_person_only_result(takes: list[str]) -> None:
+    """key-based-repeat-overrides-held-verdict: a blocking re-raise by its held ID, sent to two
+    fixes already, held person-only (unrunnable on a table without unanswered-after-fix) stays a
+    person's: repeat-finding never replaces a person-only result, on any table."""
+    from sortyard.lane.worker import fix_diff_bounded, repeat_finding
+
+    one = {"id": "H1.0", "key": "naming", "kind": "other", "text": "a name"}
+    rounds = [{"findings": [one]}, {"findings": [one]}]
+    report = {"id": "H1.0", "key": "naming", "kind": "security", "text": "it leaks"}
+    reply = {"outcome": "findings", "detail": {"findings": [report]}}
+    bounded = fix_diff_bounded(reply, [one], takes)
+    assert bounded is not None
+    if "unanswered-after-fix" not in takes:
+        assert bounded["outcome"] == "unrunnable" and bounded["detail"]["person_only"] is True
+    marked = {**bounded, "detail": {**bounded["detail"], "person_only": True}}
+    assert repeat_finding(reply, rounds, takes, marked) is None
+
+
+def test_an_approval_too_big_for_its_message_is_read_back_whole_with_its_held_answers() -> None:
+    """held-answers-missing-from-whole-result: an approval whose answers to the held findings do
+    not fit the termination message is read back whole from the kept log by its digest, as a
+    findings result is, and its held answers reach the verdict's judging by ID."""
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from sortyard.lane.worker import Launcher, fix_diff_bounded, unreadable_result
+    from sortyard.services import worker as job
+
+    earlier = [
+        {"id": f"H{n}.{n}", "key": f"k{n}", "kind": "other", "text": "t"} for n in range(400)
+    ]
+    many = {f["id"]: True for f in earlier}
+    approved = {"outcome": "approved", "head": HELD, "checked": ["the diff"], "held_answers": many}
+    result, text = job._packed(approved)
+    assert isinstance(result, job.Whole) and json.loads(text)["outcome"] == "result-unreadable"
+    log = [(RESULT_CONTAINER, job.FULL_MARKER + job.full_line(result.whole))]
+    stay = {"tenant": "t", "item": "ITEM-1", "dispatch": 1, "state": "reviewing",
+            "detail": {"outcomes": ["approved", "findings", "result-unreadable"]}}  # fmt: skip
+    stop = unreadable_result("reviewing", text, stay, "job")
+    assert stop is not None
+    got = Launcher._whole(_KeptLog(log), stay, "job", text, stop)  # type: ignore[arg-type]
+    assert got["outcome"] == "approved" and got["detail"]["whole"] == "digest", got
+    assert got["detail"]["held_answers"] == many
+    judged = fix_diff_bounded(got, earlier, ["unanswered-after-fix"], "H1.")
+    assert judged is not None and judged["outcome"] == "approved", judged
+    assert judged["detail"]["fix_diff"]["answered"] == list(range(400))
+    # A log line that does not match the digest is still a person's.
+    altered = [(RESULT_CONTAINER, job.FULL_MARKER + job.full_line({**result.whole, "x": 1}))]
+    gone = Launcher._whole(_KeptLog(altered), stay, "job", text, stop)  # type: ignore[arg-type]
+    assert gone["outcome"] == "result-unreadable", gone

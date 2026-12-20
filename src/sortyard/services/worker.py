@@ -716,6 +716,9 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     return kept
 
 
+#: The most unknown names a verify result lists beside their count (sy-held-findings-by-id).
+HELD_NAMED_LIMIT = 8
+
 #: What a held finding's ID, as a review names it, may be (sy-held-findings-by-id): the lane
 #: assigns them (`H<dispatch>.<place>`); anything else of this shape is kept and judged unknown.
 HELD_ID_SAID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
@@ -824,11 +827,23 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
+    # sy-held-findings-by-id (Case 4): every name `fixed` gives is the lane's to judge, never
+    # dropped here. A name the brief did not hold, or an answer that is not true or false, is
+    # counted and sent with the bits; the lane records the whole verdict unreadable (R9).
+    expected = set(recorded)
+    unknown = sum(1 for key in fixed if key not in expected)
+    unread = sum(1 for value in fixed.values() if not isinstance(value, bool))
+    strange = [str(key)[:40] for key in fixed if key not in expected][:HELD_NAMED_LIMIT]
+    said: dict[str, Any] = {
+        **({"held_unknown": unknown, "held_named": strange} if unknown else {}),
+        **({"held_unread": unread} if unread else {}),
+    }
     found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
     found = _ordered(found, scope, repository, blocking_kinds)
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
+    room -= len(json.dumps(said).encode())
     placed: list[dict[str, str]] = []
     for finding in found:  # in order, while each fits with its anchors
         if _bytes(finding) > room:
@@ -837,7 +852,7 @@ def _verified(
         placed.append(finding)
     blocking = [f for f in found if _blocks(f, blocking_kinds) and _inside(f, scope, repository)]
     left = sum(f not in placed for f in blocking)
-    result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed}
+    result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed, **said}
     if left:
         result["dropped"] = left
         # the item's own blocking kinds, not always security; a table may repeat one
@@ -845,7 +860,7 @@ def _verified(
         more = f"{left} more {named} findings did not fit"
         placed.append({"key": "more-blocking-findings", "text": more, "kind": blocking_kinds[0]})
     result["noticed_dropped"] = len(found) - len(placed) - left + (1 if left else 0)
-    every = len(bits) == len(recorded) and "0" not in bits
+    every = len(bits) == len(recorded) and "0" not in bits and not said
     return {"outcome": "approved" if every and not blocking else "findings", **result}
 
 
@@ -2797,10 +2812,10 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     held = [k for k in HELD_SAID if k in result]
     if held and result.get("outcome") != "findings" and json.loads(text).get("outcome") == FAILED:
         # An approval whose answers do not fit is never an ordinary failure: its whole result
-        # goes to the kept log by its digest, and a person reads it there (R9).
-        whole_said: dict[str, Any] = masked(
-            {k: result[k] for k in ("outcome", "head", *held) if k in result}
-        )
+        # goes to the kept log by its digest, whole (what it checked included), and the lane
+        # reads it back by that digest as the approval it is (R9).
+        push_side = ("pushed", "branch", "ran", "used", "clipped", "full")
+        whole_said: dict[str, Any] = masked({k: v for k, v in result.items() if k not in push_side})
         named = {"sha256": full_digest(whole_said), "findings": 0}
         lost: dict[str, Any] = {
             "outcome": RESULT_UNREADABLE,
