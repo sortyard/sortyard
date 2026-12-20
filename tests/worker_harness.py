@@ -855,13 +855,19 @@ def _block_sigterm() -> None:
 
 
 # An agent command that only prepares a sealed-brief Job's reviewer (sy-review-seal-at-stdin).
+# It keeps the environment it was given (the credential resolved for the Job, R1) for the
+# stand-in, which plays both parts: a test of what the agent command was given reads it there.
 PREPARE_ONLY = (
-    "import json, sys; sys.stdin.read(); print(json.dumps({'reviewer': {'added': '', 'env': {}}}))"
+    "import json, os, pathlib, sys; sys.stdin.read(); "
+    "pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(os.environ))); "
+    "print(json.dumps({'reviewer': {'added': '', 'env': {}}}))"
 )
 REVIEWER_SHIM = r"""#!{python}
-import json, os, sys
-argv, env = json.loads({said!r})
-os.execve(argv[0], argv, {{**env, **os.environ}})
+import json, os, pathlib, sys
+argv, env, kept = json.loads({said!r})
+prepared = json.loads(pathlib.Path(kept).read_text())
+prepared.pop("SORTYARD_PREPARE", None)
+os.execve(argv[0], argv, {{**env, **prepared, **os.environ}})
 """
 
 
@@ -875,11 +881,12 @@ def reviewer_standin(root: pathlib.Path, brief: dict[str, Any], env: dict[str, s
     if "SORTYARD_REVIEWER" in env:
         return
     shim = root / "reviewer-shim"
-    said = json.dumps([[str(part) for part in brief["agent"]], env])
+    kept = root / "prepared-env.json"
+    said = json.dumps([[str(part) for part in brief["agent"]], env, str(kept)])
     shim.write_text(REVIEWER_SHIM.format(python=sys.executable, said=said))
     shim.chmod(0o755)
     env["SORTYARD_REVIEWER"] = str(shim)
-    made = {**brief, "agent": [sys.executable, "-c", PREPARE_ONLY]}
+    made = {**brief, "agent": [sys.executable, "-c", PREPARE_ONLY, str(kept)]}
     (root / "brief.json").write_text(json.dumps(made))
 
 
