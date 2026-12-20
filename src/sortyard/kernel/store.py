@@ -17,10 +17,12 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
+from datetime import datetime
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
@@ -977,6 +979,58 @@ class LogState:
 
 
 _KEY = "(workspace_id, item_id, dispatch) = (%s, %s, %s)"
+# A dispatch with no read pending (migration 0054): its every byte read is kept.
+_SETTLED = (
+    "NOT EXISTS (SELECT 1 FROM sortyard.job_log_pending AS p"
+    " WHERE (p.workspace_id, p.item_id, p.dispatch)"
+    " = (job_log.workspace_id, job_log.item_id, job_log.dispatch))"
+)
+_PENDING_READY = False
+#: One line of a pending read: (time printed, the cursor after it, text masked).
+PendingLine = tuple[Any, Cursor, str]
+
+
+def pending_ready(conn: Conn) -> bool:
+    """Whether reads are kept pending before they are kept (migration 0054); once seen, kept."""
+    global _PENDING_READY
+    if not _PENDING_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.job_log_pending') IS NOT NULL").fetchone()
+        _PENDING_READY = bool(row and row[0])
+    return _PENDING_READY
+
+
+def _settled(conn: Conn) -> str:
+    return _SETTLED if pending_ready(conn) else "true"
+
+
+@dataclass(frozen=True)
+class PendingRead:
+    """A read of a Job's container not kept yet: the cursor it was read from, the cursor
+    after its last line, and its lines, each with the cursor after it."""
+
+    job: str
+    container: str
+    was: Cursor | None
+    to: Cursor
+    lines: tuple[PendingLine, ...]
+
+    def after(self, cursor: Cursor | None) -> list[tuple[Any, str]]:
+        """Its lines past `cursor` (all of them when None), as `keep` takes them."""
+        return [(at, text) for at, pos, text in self.lines if cursor is None or pos > cursor]
+
+
+def truncated_already(conn: Conn, key: tuple[str, str, int]) -> bool:
+    row = conn.execute(f"SELECT truncated FROM sortyard.job_log WHERE {_KEY}", key).fetchone()
+    return bool(row and row[0])
+
+
+def _reopen(conn: Conn, key: tuple[str, str, int]) -> None:
+    """A log sealed while a read of it is pending: open again, incomplete until it is kept."""
+    conn.execute(
+        "UPDATE sortyard.job_log SET complete_at = NULL, incomplete = true"
+        f" WHERE {_KEY} AND complete_at IS NOT NULL AND NOT truncated",
+        key,
+    )
 
 
 class JobLogs:
@@ -997,9 +1051,12 @@ class JobLogs:
         with self._connect() as conn:
             if not logs_ready(conn):
                 return []
+            # A log sealed (by an older collector) while a read of it was pending is unfinished
+            # until the read is kept.
             rows = conn.execute(
                 "SELECT workspace_id, item_id, dispatch FROM sortyard.job_log"
-                " WHERE complete_at IS NULL ORDER BY workspace_id, item_id, dispatch"
+                f" WHERE complete_at IS NULL OR NOT ({_settled(conn)})"
+                " ORDER BY workspace_id, item_id, dispatch"
             ).fetchall()
         return [(str(t), str(i), int(d)) for t, i, d in rows]
 
@@ -1058,6 +1115,29 @@ class JobLogs:
                 " AND container = %s",
                 (*key, job, container),
             ).fetchone()
+            ready = pending_ready(conn)
+            pend = (*key, job, container)
+            if truncated_already(conn, key):
+                if ready:  # past the cap nothing more is kept, by design: nothing pends
+                    conn.execute(
+                        f"DELETE FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
+                        " AND container = %s",
+                        pend,
+                    )
+                return 0
+            if (
+                done
+                and ready
+                and conn.execute(
+                    f"SELECT 1 FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
+                    " AND container = %s LIMIT 1",
+                    pend,
+                ).fetchone()
+            ):
+                # Sealed by an older collector while a read of it was pending: the read is
+                # kept, and the log reopens, incomplete until it is.
+                _reopen(conn, key)
+                done = False
             if done or (None if held is None else (held[0], int(held[1]))) != was:
                 return 0
             kept: list[tuple[int, str, Any, str]] = []
@@ -1088,7 +1168,108 @@ class JobLogs:
                 f"UPDATE sortyard.job_log SET lines = %s, bytes = %s, truncated = %s WHERE {_KEY}",
                 (count + len(kept), size, truncated, *key),
             )
+            if ready:
+                # Every pending read this cursor reaches is kept now (past the cap: by design
+                # not kept), in the same transaction.
+                conn.execute(
+                    f"DELETE FROM sortyard.job_log_pending WHERE {_KEY} AND job = %s"
+                    " AND container = %s AND (%s OR (to_at, to_seen) <= (%s, %s))",
+                    (*pend, truncated, *now),
+                )
+                # A reopened log whose every read is kept no longer reads incomplete; the
+                # collector ends it again by its own rules.
+                conn.execute(
+                    "UPDATE sortyard.job_log SET incomplete = false"
+                    f" WHERE {_KEY} AND complete_at IS NULL AND incomplete AND {_SETTLED}",
+                    key,
+                )
             return len(kept)
+
+    def pend(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        container: str,
+        was: Cursor | None,
+        lines: Sequence[PendingLine],
+        now: Cursor,
+    ) -> bool:
+        """Before `keep`: the read (`lines`, masked, each with the cursor after it, from `was`
+        to `now`), durable in its own transaction, so a keep that fails leaves it for the next
+        attempt (`pending`). A log an older collector sealed reopens, incomplete until the read
+        is kept; one cut at its cap keeps nothing more by design. Whether it was written."""
+        key = (tenant, item, dispatch)
+        with self._connect() as conn:
+            if not logs_ready(conn) or not pending_ready(conn):
+                return False
+            _open_log(conn, *key)
+            row = conn.execute(
+                f"SELECT truncated, complete_at IS NOT NULL FROM sortyard.job_log WHERE {_KEY}"
+                " FOR UPDATE",
+                key,
+            ).fetchone()
+            assert row is not None
+            if row[0]:
+                return False
+            if row[1]:
+                _reopen(conn, key)
+            conn.execute(
+                "INSERT INTO sortyard.job_log_pending"
+                " (workspace_id, item_id, dispatch, job, container, to_at, to_seen,"
+                "  was_at, was_seen, lines)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (workspace_id, item_id, dispatch, job, container, to_at, to_seen)"
+                " DO NOTHING",
+                (
+                    *key,
+                    job,
+                    container,
+                    *now,
+                    *(was if was is not None else (None, None)),
+                    Jsonb(
+                        [
+                            [at.isoformat(), pos[0].isoformat(), pos[1], text]
+                            for at, pos, text in lines
+                        ]
+                    ),
+                ),
+            )
+            return True
+
+    def pending(
+        self, tenant: str, item: str, dispatch: int, job: str | None = None
+    ) -> list[PendingRead]:
+        """The dispatch's reads not kept yet (of the Job's pod `job` when given), oldest
+        cursor first. A gap may not be recorded, nor the log end, while there is one."""
+        with self._connect() as conn:
+            if not logs_ready(conn) or not pending_ready(conn):
+                return []
+            rows = conn.execute(
+                "SELECT job, container, was_at, was_seen, to_at, to_seen, lines"
+                f" FROM sortyard.job_log_pending WHERE {_KEY}"
+                " AND (%s::text IS NULL OR job = %s)"
+                " ORDER BY job, container, to_at, to_seen",
+                (tenant, item, dispatch, job, job),
+            ).fetchall()
+        return [
+            PendingRead(
+                str(name),
+                str(step),
+                None if was_at is None else (was_at, int(was_seen)),
+                (to_at, int(to_seen)),
+                tuple(
+                    (
+                        datetime.fromisoformat(at),
+                        (datetime.fromisoformat(pos_at), int(pos_seen)),
+                        str(text),
+                    )
+                    for at, pos_at, pos_seen, text in lines
+                ),
+            )
+            for name, step, was_at, was_seen, to_at, to_seen, lines in rows
+        ]
 
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)
@@ -1138,11 +1319,16 @@ class JobLogs:
             )
 
     def end(self, tenant: str, item: str, dispatch: int, *, incomplete: bool) -> None:
-        """The dispatch's log ends: whole, or `incomplete` when its source was gone first."""
+        """The dispatch's log ends: whole, or `incomplete` when its source was gone first;
+        neither while a read of it is pending (`pend`)."""
         with self._connect() as conn:
+            if not logs_ready(conn):
+                return
+            # Never while a read is pending: neither whole nor a gap until every byte read is
+            # kept.
             conn.execute(
                 "UPDATE sortyard.job_log SET complete_at = now(), incomplete = %s"
-                f" WHERE {_KEY} AND complete_at IS NULL",
+                f" WHERE {_KEY} AND complete_at IS NULL AND {_settled(conn)}",
                 (incomplete, tenant, item, dispatch),
             )
 
@@ -1161,7 +1347,7 @@ class JobLogs:
                 return False
             row = conn.execute(
                 "SELECT complete_at IS NOT NULL AND NOT incomplete AND %s = ANY(drained)"
-                f" FROM sortyard.job_log WHERE {_KEY}",
+                f" AND {_settled(conn)} FROM sortyard.job_log WHERE {_KEY}",
                 (job, tenant, item, dispatch),
             ).fetchone()
         return bool(row and row[0])
@@ -1232,11 +1418,16 @@ def read_log(
         ).fetchall()
     trace = "trace_id" if traces_ready(conn) else "NULL"
     row = conn.execute(
-        f"SELECT lines, complete_at IS NOT NULL, incomplete, {trace} FROM sortyard.job_log"
-        f" WHERE {_KEY}",
+        f"SELECT lines, complete_at IS NOT NULL, incomplete, {trace}, {_settled(conn)}"
+        f" FROM sortyard.job_log WHERE {_KEY}",
         (tenant, item, dispatch),
     ).fetchone()
     if row is None:
         return LogRead(lines, False, False)
-    reached = row[1] and (lines[-1]["seq"] if lines else after) >= row[0]
-    return LogRead(lines, bool(reached and not row[2]), bool(reached and row[2]), row[3])
+    sealed, settled = bool(row[1]), bool(row[4])
+    reached = sealed and (lines[-1]["seq"] if lines else after) >= row[0]
+    # A seal while a read of the log is pending (an older collector's), or one reopened for
+    # it: incomplete until the cursor reaches the read's end.
+    reopened = (not sealed and row[2]) or (sealed and not settled)
+    complete = reached and not row[2] and settled
+    return LogRead(lines, bool(complete), bool((reached and row[2]) or reopened), row[3])
