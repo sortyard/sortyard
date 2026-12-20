@@ -1530,8 +1530,11 @@ REVIEWER_ENV_KEYS = re.compile(
 # The most of the reviewer's output kept: its end, where its verdict is.
 REVIEWER_OUTPUT_LIMIT = 1 << 20
 # Of the worker's own environment, what the reviewer keeps (an allow-list too).
-REVIEWER_BASE_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", DEADLINE_ENV, LIMIT_ENV, "TRACEPARENT")
-REVIEWER_BASE_KEYS += ("SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES")  # the seal, no secret
+# The brief's seal is no secret: the reviewer may check its own input against it.
+REVIEWER_BASE_KEYS: tuple[str, ...] = (
+    *("PATH", "LANG", "LC_ALL", "TZ", DEADLINE_ENV, LIMIT_ENV, "TRACEPARENT"),
+    *("SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES"),
+)
 
 
 def reviewer_argv(brief: Mapping[str, Any]) -> list[str]:
