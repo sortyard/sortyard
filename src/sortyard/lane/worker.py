@@ -151,7 +151,6 @@ from sortyard.lane.jobs import (
     Uncollected,
     result_line,
 )
-from sortyard.redaction import masked
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
@@ -1968,14 +1967,17 @@ def with_held_ids(
     return {**reply, "detail": detail}
 
 
-def held_brief(earlier: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def held_brief(
+    earlier: Sequence[Mapping[str, Any]], mask: Callable[[Any], Any] | None = None
+) -> list[dict[str, Any]]:
     """The item's open held findings as a review's brief carries them (sy-held-findings-by-id,
-    rule d): each one's held ID, kind and redacted text, never its key."""
+    rule d): each one's held ID, kind and redacted text, never its key. `mask` is the runtime's
+    one redaction (sortyard.redaction.masked, R7); without it the text is withheld."""
     return [
         {
             "id": held_id(f, i),
             **({"kind": str(f["kind"])} if f.get("kind") else {}),
-            "text": masked(str(f.get("text") or "")),
+            **({"text": mask(str(f.get("text") or ""))} if mask is not None else {}),
         }
         for i, f in enumerate(earlier)
     ]
@@ -3225,7 +3227,7 @@ class Launcher:
                 # rebuilt after planning, sy-review-before-ci CASE 3) get an ordinary review of
                 # the diff since, whose new findings block as any review's do. The reply side
                 # (`_reply`) bounds the verdict on the same condition.
-                fix_diff = {"earlier": held_brief(earlier)} if judged else {}
+                fix_diff = {"earlier": held_brief(earlier, self._mask)} if judged else {}
                 call = {**call, "detail": {**detail, "since": since, **fix_diff}}
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
@@ -3234,7 +3236,7 @@ class Launcher:
         # handed the item's open held findings by ID all the same.
         reads = MODES[state] == REVIEW and not verify and whole and self._last_findings
         if reads and self._last_findings and (held_open := self._last_findings(tenant, item)):
-            call = {**call, "detail": {**detail, "earlier": held_brief(held_open)}}
+            call = {**call, "detail": {**detail, "earlier": held_brief(held_open, self._mask)}}
         if MODES[state] == REVIEW and GIVEN_BRIEF not in chosen:  # a failover keeps the first's
             # Decided only for a Job made here for the first time: a Job already made (or one
             # failed over from it) without the mark was made before plain briefs, a normal one.

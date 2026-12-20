@@ -3520,9 +3520,10 @@ def test_case_2_two_security_reports_alike_after_redaction_are_two_held_findings
     assert stamped is not None
     found = stamped["detail"]["findings"]
     assert [f["id"] for f in found] == ["H4.0", "H4.1"]
-    briefed = held_brief(found)
+    briefed = held_brief(found, masked)
     assert [b["id"] for b in briefed] == ["H4.0", "H4.1"]
     assert all("key" not in b for b in briefed)  # IDs and redacted text, never keys
+    assert [b["text"] for b in briefed] == [masked(one), masked(two)]
     half = _by_id({**APPROVE, "held-answers": {"H4.0": "removed"}}, found)
     assert half["outcome"] == "unanswered-after-fix", half
     assert [f["id"] for f in half["detail"]["findings"]] == ["H4.1"]

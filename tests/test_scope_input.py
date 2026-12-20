@@ -60,8 +60,9 @@ def test_a_review_finding_anchored_in_another_repository_is_noticed_and_not_sent
         "detail": {
             "head": HEAD,
             "finding": "off-by-one",
-            "findings": [INSIDE],
-            "noticed": [ELSEWHERE],
+            # Each reported finding has its own held ID (sy-held-findings-by-id, rule a).
+            "findings": [{**INSIDE, "id": "H6.0"}],
+            "noticed": [{**ELSEWHERE, "id": "H6.1"}],
         },
     }
     # The fix brief made from that stay's detail names neither the noticed finding nor its file.
