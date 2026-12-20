@@ -50,6 +50,7 @@ from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.lane.github import (
     API_VERSION,
     CHECKS_FAILED,
+    EVERY_TEST,
     EVIDENCE_READS,
     Attempt,
     Check,
@@ -384,6 +385,7 @@ class Summaries:
     def __init__(self) -> None:
         self._head, self._in = b"", False
         self.tests: list[dict[str, str]] = []
+        self.dropped = False  # a failed test was left out (more than `TESTS`)
         self.total = ""  # the last pytest summary line, or node:test's counts
         self._node: dict[str, str] = {}
         # node:test's failing-tests block: inside it; the place a `test at` line gave; the test
@@ -408,6 +410,21 @@ class Summaries:
             self._head = b""
         return self.tests
 
+    @property
+    def every(self) -> bool:
+        """Whether `tests` is every test the log said failed (sy-ci-adapter-sharded-jobs): its
+        run's count was read (pytest's final count, node:test's `fail`), none was left out,
+        each is named, and as many are named as the count says failed (pytest's errors count
+        too: no entry names them). A log with no count, or a count that says other, is not."""
+        failed = re.findall(r"(\d+) (?:failed|errors?)\b", self.total)
+        failed = failed or re.findall(r"\bfail (\d+)", self.total)
+        return (
+            bool(failed)
+            and not self.dropped
+            and all(test.get("test") for test in self.tests)
+            and sum(int(n) for n in failed) == len(self.tests)
+        )
+
     def _line(self, raw: bytes) -> None:
         # Actions' log begins with a byte-order mark, before the first line's timestamp.
         # A line's indentation (spaces or tabs) is kept until it is classified: an indented line
@@ -425,8 +442,11 @@ class Summaries:
         head = flush and bool(SUMMARY_HEAD.match(line))
         self._in = head or (self._in and not ended)
         found = FAILED_TEST.match(line) if flush else None
-        if self._in and len(self.tests) < TESTS and found:
-            self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
+        if self._in and found:
+            if len(self.tests) < TESTS:
+                self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
+            else:
+                self.dropped = True
         self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
         if total:
             self.total, self._node = inner[:LINE], {}
@@ -470,6 +490,8 @@ class Summaries:
             if len(self.tests) < TESTS:
                 self._open = {"test": "", "error": ""}
                 self.tests.append(self._open)
+            else:
+                self.dropped = True
             self._named()
             return
         self._at = ""
@@ -494,7 +516,11 @@ def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
     made = {**made, "failed_tests": list(made["failed_tests"])}
     made["failed_steps"] = list(made["failed_steps"])
     while len(json.dumps(made)) > room and (made["failed_tests"] or made["failed_steps"]):
-        made["failed_tests" if made["failed_tests"] else "failed_steps"].pop()
+        if made["failed_tests"]:
+            made["failed_tests"].pop()
+            made[EVERY_TEST] = False  # a test left out: the list is not every one
+        else:
+            made["failed_steps"].pop()
     return made
 
 
@@ -780,11 +806,11 @@ class CheckOutput(HttpGitHub):
             if logs is None or not job["id"] or time.monotonic() >= deadline:
                 continue
             try:
-                whole_log, tests, total = self._log(logs, repository, int(job["id"]), deadline)
+                read = self._log(logs, repository, int(job["id"]), deadline)
             except FAILED:
                 continue
-            job["read"], job["failed_tests"] = True, tests
-            self._refresh(logs, repository, int(job["id"]), (whole_log, tests, total), deadline)
+            job["read"], job["failed_tests"] = True, read[1]
+            self._refresh(logs, repository, int(job["id"]), read, deadline)
         return {"head": head, "finished": not pending, "jobs": jobs, "pending": pending}
 
     def _refresh(
@@ -792,7 +818,7 @@ class CheckOutput(HttpGitHub):
         token: Token,
         repository: str,
         job: int,
-        read: tuple[str, list[dict[str, Any]], str],
+        read: tuple[str, list[dict[str, Any]], str, bool],
         deadline: float,
     ) -> None:
         """Merge a fresh read of `job`'s whole log (its tail, tests and summary line) into the
@@ -803,7 +829,7 @@ class CheckOutput(HttpGitHub):
         the job's reply cannot be read, nothing is changed; when the database's row cannot be
         read, the memory entry is left as it was (an entry made then would shadow the steps the
         database keeps, `_keep`), and only the database's row is merged into."""
-        whole_log, tests, total = read
+        whole_log, tests, total, every = read
         key = (repository, job)
         own = self._own_steps(token, repository, job, deadline)
         if own is None:  # the job's reply was not read: the kept read stays as it was
@@ -814,7 +840,7 @@ class CheckOutput(HttpGitHub):
                 held = self._kept_row(repository, job, deadline) or held
             except (psycopg.Error, TimeoutError):
                 unread = True
-        made = {**failure("", own or _steps_of(held)), "failed_tests": tests}
+        made = {**failure("", own or _steps_of(held)), "failed_tests": tests, EVERY_TEST: every}
         done = (self._tail(whole_log), {**made, **({"summary_line": total} if total else {})})
         self._keep(repository, job, done, deadline, refresh=True)  # merged in SQL, steps kept
         if unread:
@@ -905,6 +931,7 @@ class CheckOutput(HttpGitHub):
         found, whole = self._behind(logs, repository, job, deadline)
         if found:
             more = {**done[1], "failed_tests": found["failed_tests"]}
+            more[EVERY_TEST] = found.get(EVERY_TEST) is True
             if "summary_line" not in more and found.get("summary_line"):
                 more["summary_line"] = found["summary_line"]
             done = (done[0], more)
@@ -932,8 +959,8 @@ class CheckOutput(HttpGitHub):
                 )
                 steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
                 named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
-                whole, tests, total = self._log(logs, repository, job, deadline)
-                made = {**failure("", named), "failed_tests": tests}
+                whole, tests, total, every = self._log(logs, repository, job, deadline)
+                made = {**failure("", named), "failed_tests": tests, EVERY_TEST: every}
                 done = (self._tail(whole), {**made, **({"summary_line": total} if total else {})})
             except FAILED as error:
                 return why(error), None
@@ -1031,23 +1058,29 @@ class CheckOutput(HttpGitHub):
         ]
         tests: list[dict[str, str]] = []
         total, named = "", 0
+        # Whether `tests` is every test the failed jobs behind it failed (EVERY_TEST): each of
+        # them read, its own read naming every test it failed, and none left out here (`TESTS`,
+        # `BEHIND`) (sy-ci-adapter-sharded-jobs).
+        every = whole
         for each in others:
             if named >= BEHIND or len(tests) >= TESTS:
+                every = False
                 break
             if time.monotonic() >= deadline:
-                whole = False
+                whole = every = False
                 break
             self._job(repository, int(each["id"]), each)
             _, read = self._direct(token, repository, int(each["id"]), deadline)
             if read is None:
-                whole = False
+                whole = every = False
                 continue
             if found := list(read.get("failed_tests") or ()):
                 named += 1
+            every = every and read.get(EVERY_TEST) is True and len(found) <= TESTS - len(tests)
             name = clean(each.get("name"))[:LINE]
             tests += [{**test, "job": name} for test in found[: TESTS - len(tests)]]
             total = total or str(read.get("summary_line") or "")
-        made: dict[str, Any] = {"failed_tests": tests} if tests else {}
+        made: dict[str, Any] = {"failed_tests": tests, EVERY_TEST: every} if tests else {}
         return ({**made, "summary_line": total} if made and total else made), whole
 
     def _kept(self, repository: str, job: int, deadline: float) -> tuple[str, Read] | None:
@@ -1270,7 +1303,7 @@ class CheckOutput(HttpGitHub):
 
     def _log(
         self, token: Token, repository: str, job: int, deadline: float
-    ) -> tuple[str, list[dict[str, str]], str]:
+    ) -> tuple[str, list[dict[str, str]], str, bool]:
         """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut), and
         the failed tests of pytest's summaries and the last summary line read from the whole
         stream (`Summaries`), wherever they are in it: the API
@@ -1284,4 +1317,5 @@ class CheckOutput(HttpGitHub):
             where.decode(), NONE, deadline, KEEP, keep=True, each=summaries.feed
         )
         kept = (CUT if total > KEEP else "") + tail.decode(errors="replace").removesuffix("\n")
-        return kept, summaries.close(), summaries.total
+        tests = summaries.close()
+        return kept, tests, summaries.total, summaries.every
