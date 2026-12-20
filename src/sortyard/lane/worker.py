@@ -2029,6 +2029,8 @@ def fix_diff_bounded(
         "earlier": len(ids),
         "answered": sorted(place[h] for h in answered),
         "unanswered": [i for i, h in enumerate(ids) if h not in answered],
+        # A report cut to fit may have left out a re-raise: what it did not answer is unknown.
+        **({"unknown": [i for i, h in enumerate(ids) if h not in answered]} if cut else {}),
         **({"unreadable": unknown} if unknown else {}),
     }
     kept = {k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail}

@@ -74,6 +74,11 @@ def adopts_auto(monkeypatch: pytest.MonkeyPatch) -> None:
 EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 
 
+def _no_id(finding: dict[str, Any]) -> dict[str, Any]:
+    """A finding without the held ID the lane gave it (sy-held-findings-by-id)."""
+    return {k: v for k, v in finding.items() if k != "id"}
+
+
 def _state(w: World) -> str | None:
     return w.states().get("ITEM-1")
 
@@ -111,7 +116,7 @@ def test_a_reviewer_that_is_never_done_gets_one_fix_round_then_the_item_merges(
         reviews = [b for b in w.ran if b["mode"] == "review"]
         assert len(reviews) == 2
         # The diff review was told the rule and the findings sent to the fix.
-        assert "fix-diff-review" in reviews[1]["text"] and "nit-" in reviews[1]["text"]
+        assert "fix-diff-review" in reviews[1]["text"] and reviews[1].get("held"), reviews[1]
         runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
         merged_from = [r for r in runs if r.get("from_state") == "reviewing"][-1]
         assert merged_from["state"] == "merging"
@@ -168,13 +173,16 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     recorded and approved."""
     from sortyard.lane.worker import fix_diff_bounded
 
+    # Held by ID (sy-held-findings-by-id): a record before held IDs gives them by place.
     earlier = [{"key": "keep-me", "text": "t"}, {"key": "done", "text": "t"}]
-    found = {"head": "a" * 40, "findings": [{"key": "keep-me", "text": "again"}]}
-    kept = fix_diff_bounded({"outcome": "findings", "detail": found}, earlier, None)
+    done = {"held_answers": {"H0.1": "done"}}
+    found = {"head": "a" * 40, "findings": [{"id": "H0.0", "key": "keep-me", "text": "again"}]}
+    kept = fix_diff_bounded({"outcome": "findings", "detail": {**found, **done}}, earlier, None)
     assert kept is not None and kept["outcome"] == "approved"
     assert kept["detail"]["fix_diff"]["answered"] == [1]
     assert kept["detail"]["fix_diff"]["unanswered"] == [0]
-    new = {"head": "a" * 40, "findings": [{"key": "nit", "text": "new"}]}
+    new = {"head": "a" * 40, "findings": [{"key": "nit", "text": "new"}], **done}
+    new["held_answers"] = {"H0.0": "kept", "H0.1": "done"}
     approved = fix_diff_bounded({"outcome": "findings", "detail": new}, earlier, None)
     assert approved is not None and approved["outcome"] == "approved"
     assert approved["detail"]["noticed"] == [{"key": "nit", "text": "new"}]
@@ -185,7 +193,8 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     assert "leak" not in escalated["detail"]["reason"]  # finding keys are withheld from reads
     # An earlier finding of a blocking kind, re-raised, holds for a person (the lead, 12-08
     # 10:00 AM ET): a fixer that answered it "fixed" without fixing it does not merge it.
-    old = {"head": "a" * 40, "findings": [{"key": "keep-me", "text": "t", "kind": "security"}]}
+    old = {"head": "a" * 40, **done}
+    old["findings"] = [{"id": "H0.0", "key": "keep-me", "text": "t", "kind": "security"}]
     held = fix_diff_bounded({"outcome": "findings", "detail": old}, earlier, None)
     assert held is not None and held["outcome"] == "unrunnable"
     assert held["detail"]["fix_diff"] == {
@@ -194,7 +203,8 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     # An earlier security finding re-raised but moved by the scope to `noticed` holds as well,
     # whether the diff review's verdict was findings or approve.
     grave = [{"key": "keep-me", "text": "t", "kind": "security"}, {"key": "done", "text": "t"}]
-    outside = {"head": "a" * 40, "findings": [], "noticed": [{"key": "keep-me", "text": "t"}]}
+    outside = {"head": "a" * 40, "findings": [], **done}
+    outside["noticed"] = [{"id": "H0.0", "key": "keep-me", "text": "t"}]
     for verdict in ("findings", "approved"):
         hidden = fix_diff_bounded({"outcome": verdict, "detail": outside}, grave, None)
         assert hidden is not None and hidden["outcome"] == "unrunnable", verdict
@@ -202,7 +212,8 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     # A re-raised finding the scope moved to `noticed` is unanswered all the same.
     moved = {"head": "a" * 40, "findings": [], "noticed": [{"key": "keep-me", "text": "t"}]}
     out = fix_diff_bounded({"outcome": "approved", "detail": moved}, earlier, None)
-    assert out is not None and out["detail"]["fix_diff"]["unanswered"] == [0]
+    # Neither is answered by its ID: both stay open (sy-held-findings-by-id).
+    assert out is not None and out["detail"]["fix_diff"]["unanswered"] == [0, 1]
     # An approval whose report was cut is held, and what it did not show is unknown.
     short = {"head": "a" * 40, "dropped": 2}
     held = fix_diff_bounded({"outcome": "approved", "detail": short}, earlier, ["x"])
@@ -336,7 +347,8 @@ def test_a_persons_direct_on_a_held_review_hands_the_fix_the_held_findings_whole
             # The review of the directed fix checks the findings that fix was handed (the held
             # one), not the first review's.
             third = reviews(w)[2]["text"]
-            assert '"key": "leak"' in third and '"key": "keep-me"' not in third, third
+            # By held ID and text, never by key (sy-held-findings-by-id).
+            assert "The fix logs a token." in third and "Something to change." not in third
 
     asyncio.run(scenario())
 
@@ -348,10 +360,14 @@ def test_a_re_raised_earlier_security_finding_keeps_its_kind_in_the_hold() -> No
     from sortyard.lane.worker import fix_diff_bounded
 
     earlier = [{"key": "token-in-log", "text": "t", "kind": "security"}]
-    again = {"head": "a" * 40, "findings": [{"key": "token-in-log", "text": "u", "kind": "other"}]}
+    again = {"head": "a" * 40}
+    again["findings"] = [{"id": "H0.0", "key": "token-in-log", "text": "u", "kind": "other"}]
     held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
     assert held is not None and held["outcome"] == "unrunnable"
-    assert held["detail"]["findings"] == [{"key": "token-in-log", "text": "u", "kind": "security"}]
+    # The held finding itself, by its ID (sy-held-findings-by-id), with its first kind.
+    assert held["detail"]["findings"] == [
+        {"id": "H0.0", "key": "token-in-log", "text": "t", "kind": "security"}
+    ]
 
 
 @requires_postgres
@@ -2030,7 +2046,7 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
         assert auto["question"]["outcome"] == "unanswered-after-fix", auto
         # CASE 2: the second fix gets the held review's findings whole, as data.
         second = _fixes(w)[1]
-        assert second["finding"]["findings"] == [
+        assert [_no_id(f) for f in second["finding"]["findings"]] == [
             {"key": "leak", "kind": "security", "file": "fix.txt",
              "text": "The fix logs a token."},
         ], second  # fmt: skip
@@ -2038,7 +2054,7 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
         assert "The fix logs a token." in second["text"]
         # CASE 3: the review of the second fix's diff is a fix-diff review of that finding.
         third = [b for b in w.ran if b["mode"] == "review"][2]["text"]
-        assert "fix-diff-review" in third and '"key": "leak"' in third, third
+        assert "fix-diff-review" in third and "The fix logs a token." in third, third
 
     asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=AUTO))
 
@@ -2304,7 +2320,7 @@ def test_a_table_without_review_metadata_adopted_and_admitted_sends_the_hold_to_
         assert modes[second_review + 1] == "fix", modes
         assert modes.count("build") == 1, modes
         nxt = w.ran[second_review + 1]
-        assert nxt["finding"]["findings"] == [_LEAK], nxt
+        assert [_no_id(f) for f in nxt["finding"]["findings"]] == [_LEAK], nxt
         assert "The fix logs a token." in nxt["text"], nxt["text"]
 
     async def scenario() -> None:
