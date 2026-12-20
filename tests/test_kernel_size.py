@@ -1,108 +1,47 @@
-"""The size of the hand-written kernel, measured by the rule of SY-DEC-010 (SY-V3-KERNEL-SIZE).
+"""The kernel's import boundary (SY-DEC-048, which replaces the size budget of SY-DEC-010).
 
-Measured, not gated (SY-DEC-026): the figure is what win criterion 10 of HARNESS-V3 is judged
-on at the project's verdict; no test fails a change for the count.
+The hand-written kernel is the packages named in `COUNTED`. No line count is kept or asserted:
+the line budget is removed (SY-DEC-048), and no brief or doc sets one.
 
-Win criterion 10 of HARNESS-V3 section 5 keeps the hand-written kernel under 5,000 lines,
-against 37,797 in the conductor. DECISIONS.md, SY-DEC-010, says what is counted; this file is
-the one place that holds the rule as values (`COUNTED`, `MAY_IMPORT`, `DATA_SUFFIXES`,
-`BUDGET`) and the record names it.
-
-The budgeted figure is raw lines: every line of the `.py` files of the counted packages, as
-`wc -l` counts them, which is how the conductor's 37,797 was counted. The code-line figure
-(lines that hold code: no blank line, comment line or docstring) is computed and printed
-beside it and gates nothing.
-
-A count of named packages can be escaped by putting kernel code somewhere else and importing
-it. So a counted package may import only the standard library, the project's declared
-dependencies and the counted packages; `src/` holds one package; and a counted package holds
-only Python and its data files. What this cannot see is said in the record: a package that
-imports the kernel (`sortyard.services` does) is not reached by any of it.
-
-`python -m tests.test_kernel_size` prints both figures by package.
+What stays is the boundary that keeps the kernel free of lane-service and other code: a kernel
+package may import only the standard library, the project's declared dependencies and the
+kernel packages (and the few packages `MAY_IMPORT` names, each with its reason in the record);
+`src/` holds one package; and a kernel package holds only Python and its data files. What this
+cannot see is said in the record: a package that imports the kernel (`sortyard.services` does)
+is not reached by any of it.
 """
 
 from __future__ import annotations
 
 import ast
-import io
+import json
 import pathlib
 import re
 import sys
-import tokenize
 import tomllib
+from typing import Any
+
+from sortyard.lane.worker import WorkerConfig
+from tests.test_lane_worker import AGENTS, HEAD, call
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 PACKAGE = SRC / "sortyard"
-BUDGET = 5000
 # The packages of src/sortyard whose Python is the hand-written kernel.
 COUNTED = ("engine", "kernel", "lane")
 # The packages of src/sortyard that are not kernel and that the kernel may import all the
-# same. A package added here is read by the kernel without being counted, so each entry needs
-# its reason in SY-DEC-010: `providers`, the provider kinds' one map (data, importing nothing).
+# same. Each entry needs its reason in the record: `providers`, the provider kinds' one map
+# (data, importing nothing).
 MAY_IMPORT: tuple[str, ...] = ("providers",)
-# What a counted package holds besides Python: the tables and policy it ships as data.
+# What a kernel package holds besides Python: the tables and policy it ships as data.
 DATA_SUFFIXES = frozenset({".toml"})
-RECORD = "SY-DEC-010"
+RECORD = "SY-DEC-048"
 # What the scan reports for an import whose target it cannot read.
 DYNAMIC = "(an import by a name that is not a literal)"
-
-_NOT_CODE = frozenset(
-    {
-        tokenize.COMMENT,
-        tokenize.NL,
-        tokenize.NEWLINE,
-        tokenize.INDENT,
-        tokenize.DEDENT,
-        tokenize.ENCODING,
-        tokenize.ENDMARKER,
-    }
-)
-_DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-
-
-def code_lines(source: str) -> int:
-    """How many physical lines of a Python source hold code. Reported, not budgeted.
-
-    A line counts when a token of code is on it: so a line of code with a comment after it
-    counts once, and every line of a statement or a string that runs over several lines
-    counts. The lines of a docstring (the string that opens a module, a class or a function)
-    do not count; any other string does.
-    """
-    docstrings: set[int] = set()
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, _DOCUMENTED) and node.body:
-            first = node.body[0]
-            if (
-                isinstance(first, ast.Expr)
-                and isinstance(first.value, ast.Constant)
-                and isinstance(first.value.value, str)
-            ):
-                docstrings.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
-    code: set[int] = set()
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type not in _NOT_CODE:
-            code.update(range(token.start[0], token.end[0] + 1))
-    return len(code - docstrings)
-
-
-def raw_lines(source: str) -> int:
-    """How many lines a source has, as `wc -l` counts a file that ends with a newline."""
-    return len(source.splitlines())
 
 
 def sources(package: str) -> list[pathlib.Path]:
     return sorted((PACKAGE / package).rglob("*.py"))
-
-
-def sizes() -> dict[str, tuple[int, int]]:
-    """(raw lines, code lines) of each counted package."""
-    found: dict[str, tuple[int, int]] = {}
-    for package in COUNTED:
-        texts = [path.read_text() for path in sources(package)]
-        found[package] = (sum(map(raw_lines, texts)), sum(map(code_lines, texts)))
-    return found
 
 
 def _is_import_call(node: ast.AST) -> bool:
@@ -202,23 +141,16 @@ def packages_in(directory: pathlib.Path) -> set[str]:
 
 
 def recorded_packages() -> set[str]:
-    """The packages the decision record's tables of figures give a row to."""
+    """The packages the decision record's table marks as kernel."""
     text = (ROOT / "DECISIONS.md").read_text()
     section = re.search(rf"^## {RECORD}\b.*?(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
     assert section is not None, f"DECISIONS.md has no {RECORD}"
-    rows = re.findall(r"^\s*\|\s*`src/sortyard/(\w+)`\s*\|\s*counted\b", section.group(0), re.M)
+    rows = re.findall(r"^\s*\|\s*`src/sortyard/(\w+)`\s*\|\s*kernel\b", section.group(0), re.M)
     return set(rows)
 
 
-def test_the_measure_reaches_every_counted_package() -> None:
-    """the measure reaches every counted package, and code lines are never the larger figure
-    (SY-DEC-026: the figure is measured for the HARNESS-V3 verdict and gates no change)"""
-    for package, (raw, code) in sizes().items():
-        assert 0 < code <= raw, package
-
-
 def test_the_rule_counts_the_packages_the_decision_record_names() -> None:
-    """the rule counts the packages the decision record names"""
+    """the kernel is the packages the decision record names"""
     assert recorded_packages() == set(COUNTED)
     for package in COUNTED:
         assert (PACKAGE / package / "__init__.py").is_file(), package
@@ -230,8 +162,8 @@ def test_the_rule_counts_the_packages_the_decision_record_names() -> None:
 def test_the_kernel_imports_nothing_that_escapes_the_count() -> None:
     assert escaping_imports() == {}, (
         "the kernel imports what is neither the standard library, a declared dependency, nor a "
-        "counted package. Count the package (COUNTED) or allow it (MAY_IMPORT), with the "
-        "reason in SY-DEC-010"
+        "kernel package. Make the package kernel (COUNTED) or allow it (MAY_IMPORT), with the "
+        f"reason in {RECORD}"
     )
     # The scan sees the imports that are there, and names them as the rule does.
     seen = imports((PACKAGE / "lane" / "runtime.py").read_text(), "sortyard.lane.runtime")
@@ -241,7 +173,7 @@ def test_the_kernel_imports_nothing_that_escapes_the_count() -> None:
 
 
 def test_a_counted_package_holds_only_python_and_its_data_files() -> None:
-    """Code kept in another kind of file (a stub, SQL, a script) would not be counted."""
+    """Code kept in another kind of file (a stub, SQL, a script) would escape the import scan."""
     other = [
         str(path.relative_to(ROOT))
         for package in COUNTED
@@ -259,43 +191,6 @@ def test_a_second_package_beside_sortyard_is_seen(tmp_path: pathlib.Path) -> Non
         (tmp_path / name).mkdir()
     (tmp_path / "helpers.py").write_text("")
     assert packages_in(tmp_path) == {"sortyard", "sortyard_release", "helpers"}
-
-
-def test_raw_lines_are_what_wc_counts_and_code_lines_leave_out_explanation() -> None:
-    source = '''"""A module docstring
-    of two lines."""
-
-    # a comment alone
-
-    import os  # a comment after code
-
-
-    class Thing:
-        """A class docstring."""
-
-        QUERY = (
-            "SELECT 1"
-            " FROM somewhere"
-        )
-
-        def method(self) -> str:
-            """A docstring
-            over
-
-            four lines."""
-            # why this is so
-            text = """a string that is not a docstring
-            counts on every line"""
-            return os.sep + text
-    '''
-    source = "\n".join(line.removeprefix("    ") for line in source.splitlines()) + "\n"
-    assert raw_lines(source) == source.count("\n") == 26
-    # import, class, the four lines of QUERY, def, the two lines of text, return.
-    assert code_lines(source) == 10
-    assert (raw_lines(""), code_lines("")) == (0, 0)
-    assert code_lines('"""Only a docstring."""\n') == 0
-    # A string that does not open a body is code, wherever it stands.
-    assert code_lines('x = 1\n"""not a docstring"""\n') == 2
 
 
 def test_the_import_scan_catches_every_import_form() -> None:
@@ -344,12 +239,114 @@ def test_the_import_scan_catches_every_import_form() -> None:
         assert imports(source, inside) <= allowed, source
 
 
-if __name__ == "__main__":
-    measured = sizes()
-    for name, (raw, code) in measured.items():
-        print(f"src/sortyard/{name}: {raw} lines ({code} code lines)")
-    print(
-        f"total: {sum(raw for raw, _ in measured.values())} lines "
-        f"(criterion 10: under {BUDGET}, judged at the verdict); "
-        f"{sum(code for _, code in measured.values())} code lines, not budgeted"
-    )
+# What sets or cites a size rule for the kernel's lines: a line budget, count or cap, net-zero
+# lines, the kernel's size, or a figure of lines said of the kernel in the same sentence. It is
+# about the kernel's lines only, so other limits (a result's byte budget, a log's read cap, a
+# spend budget) may be documented freely.
+_LINES = r"\d[\d,]*\s+(?:raw\s+|code\s+|counted\s+|hand-written\s+)?lines\b"
+KERNEL_LINE_POLICY = re.compile(
+    r"\bline[- ]?(?:budgets?|counts?|caps?)\b"
+    r"|\bnet[- ]zero\b"
+    r"|\bcounted\s+lines\b"
+    r"|\bkernel(?:'s|`)?\s+(?:size|lines?|budget)\b"
+    rf"|\bkernel\b[^.]{{0,120}}?\b{_LINES}"
+    rf"|\b{_LINES}[^.]{{0,120}}?\bkernel\b",
+    re.IGNORECASE,
+)
+# Directories that hold no doc of the project's own.
+NOT_DOCS = frozenset({".git", "node_modules", ".venv", "build", "dist", ".pytest_cache"})
+
+
+def docs() -> dict[str, str]:
+    """Every Markdown file of the repository: contributor docs, decision records and their
+    index, system docs."""
+    return {
+        str(path.relative_to(ROOT)): path.read_text(encoding="utf-8")
+        for path in sorted(ROOT.rglob("*.md"))
+        if not NOT_DOCS & set(path.relative_to(ROOT).parts)
+    }
+
+
+def delivered_briefs() -> dict[str, str]:
+    """The brief each stage's Job is given, read from the ConfigMap `Launcher.launch` creates:
+    a build, a fix with its round history, a full review, a verify round, a design and a
+    design review."""
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import DESIGN, DESIGN_OWNERS, DESIGN_REVIEW, job_name
+    from tests.test_lane_worker import TENANT, world
+
+    agents = {**AGENTS, DESIGN: ["designer"], DESIGN_REVIEW: ["design-reviewer"]}
+    green: dict[str, Any] = {"head": HEAD, "checks": ["test"], "pull": 7}
+    fix = {"finding": "k1", "findings": [{"key": "k1", "text": "t1"}], "head": HEAD}
+    rounds = [{"outcome": "built", "finding": "k1", "head": HEAD}]
+    stages: dict[str, dict[str, Any]] = {
+        "build": call("ITEM-1", "building", 1),
+        "fix": call("ITEM-2", "fixing", 2, detail=fix, history=rounds),
+        "full review": call("ITEM-3", "reviewing", 3, detail={**green, "recorded": None}),
+        "verify round": call(
+            "ITEM-4", "reviewing", 4, detail={**green, "recorded": [{"key": "k1", "text": "t1"}]}
+        ),
+        "design": call("ITEM-5", "designing", 5, owner=DESIGN_OWNERS[DESIGN]),
+        "design review": call("ITEM-6", "design-review", 6, owner=DESIGN_OWNERS[DESIGN_REVIEW]),
+    }
+    texts: dict[str, str] = {}
+    with world(WorkerConfig(agents=agents)) as w:
+        launcher = w.launcher()
+        for stage, owner_call in stages.items():
+            launcher.launch(owner_call)
+            name = job_name(TENANT, owner_call["item"], owner_call["dispatch"])
+            texts[stage] = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])["text"]
+    return texts
+
+
+def cited(texts: dict[str, str]) -> dict[str, list[str]]:
+    return {
+        name: [" ".join(match.group(0).split()) for match in KERNEL_LINE_POLICY.finditer(text)]
+        for name, text in texts.items()
+        if KERNEL_LINE_POLICY.search(text)
+    }
+
+
+def test_no_brief_or_doc_sets_a_kernel_line_budget() -> None:
+    """The kernel line budget is removed (SY-DEC-048): no brief a stage's Job is given, and no
+    doc or decision record, sets or cites a size rule for the kernel's lines."""
+    briefs = delivered_briefs()
+    assert "Review the change on" in briefs["full review"]
+    assert "A verify round of commit" in briefs["verify round"]
+    assert "Write this item's design" in briefs["design"]
+    assert "Review this item's design" in briefs["design review"]
+    assert "earlier build and fix rounds" in briefs["fix"]
+    found = cited({**briefs, **docs()})
+    assert found == {}, "a brief or doc still sets or cites the kernel line budget"
+    # The import boundary stays, in its record.
+    assert set(COUNTED) == recorded_packages()
+
+
+def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
+    """What the scan catches is the removed rule in its wordings; other size limits pass."""
+    for removed in (
+        "Line counts and size budgets are not findings (SY-DEC-026).",
+        "a finding only about line counts or a size budget counts as fixed",
+        "room in a line budget",
+        "the kernel stays under 5,000 lines",
+        "Win criterion 10 keeps the counted kernel (`engine`, `kernel`,\n"
+        "  `lane`) under 5,000 lines",
+        "under 5,000 lines, the hand-written kernel",
+        "about 300 counted lines the budget does not have",
+        "the kernel's budget (SY-DEC-026)",
+        "## SY-DEC-010 — What the kernel size budget counts",
+        "No item spec asks for net-zero lines.",
+        "a line cap on the kernel",
+        "the item workflow (counted `kernel` lines, SY-DEC-026)",
+    ):
+        assert KERNEL_LINE_POLICY.search(removed), removed
+    for other in (
+        "the result is cut until it is under `RESULT_BUDGET` (2900) bytes, the termination "
+        "message's size budget",
+        "a read cap far past the store's, and a time budget per pass",
+        "a spent budget pauses dispatch",
+        "the gzip size budget of the console bundle",
+        "The kernel imports nothing of it; the import boundary holds both.",
+        "a kernel package may import only the standard library",
+    ):
+        assert not KERNEL_LINE_POLICY.search(other), other
