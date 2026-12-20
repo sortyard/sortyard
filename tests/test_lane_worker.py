@@ -3290,13 +3290,10 @@ def _plain_flow(tmp_path: pathlib.Path, plain: str) -> dict[str, Any]:
             seen: dict[str, Any] = {}
             try:
 
-                def done() -> bool:  # ended, or held for a person with old and new findings
-                    if w.states().get("ITEM-1") in ended:
-                        return True
-                    held = w.states().get("ITEM-1") == "decision"
-                    return held and len(Items(w.connect).last_findings(WS, "ITEM-1")) == 2
+                def done() -> bool:  # ended: merged, or held and escalated to a person
+                    return w.states().get("ITEM-1") in ended
 
-                await drive(w, service, done, "ITEM-1 ended or held")
+                await drive(w, service, done, "ITEM-1 ended")
                 if plain == "outside":  # what the plain retry noticed is filed once merged
 
                     def filed() -> bool:
@@ -3367,7 +3364,11 @@ def test_a_plain_retry_that_reports_a_new_security_finding_is_held(
     seen = _plain_flow(tmp_path, "security")
     _plain_of(seen["reviews"])
     assert len(seen["fixes"]) == 1, seen["fixes"]  # the one fix round, none after the plain
-    assert "merged" not in seen["path"] and seen["path"][-1] == "decision", seen["path"]
+    # Held for a person: the hold's decision, which the shipped table escalates to a person.
+    path = seen["path"]
+    plain_stay = len(path) - 1 - path[::-1].index("reviewing")
+    assert "merged" not in path and path[-1] == "escalated", path
+    assert path[plain_stay + 1 : plain_stay + 3] == ["decision", "escalated"], path
     held = [r for r in seen["runs"] if r["detail"].get("cause") == "unanswered-after-fix"]
     assert held, seen["runs"]
     assert [f["kind"] for f in held[-1]["detail"]["findings"]] == ["security", "security"]
