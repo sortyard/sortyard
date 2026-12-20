@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+import psycopg
 import pytest
 
 from sortyard.api import auth
@@ -164,3 +165,77 @@ def test_malformed_scopes_and_versions_are_refused(api: Api) -> None:
     r = api.ws("POST", f"{BASE}/versions", "operator", {"text": SLOW, "project_id": None})
     assert r.status == 422 and rows(api) == held
     assert api.ws("GET", f"{BASE}/versions/%C2%B2", "viewer").status in (404, 422)
+
+
+@requires_postgres
+def test_a_project_follows_the_noncode_stage_and_an_item_admitted_after_pins_it() -> None:
+    """sy-noncode-route, CASE 2: adoptDefinitionVersion with follow noncode-stage for a project,
+    getEffectiveDefinition for it gives a table with drafting, and an item admitted afterwards
+    starts on and pins that table."""
+    from sortyard.api import handlers
+    from tests.api_harness import FakeStarts
+    from tests.kernel_db import SPEC
+    from tests.worker_harness import LANE
+
+    starts = FakeStarts()
+    # As the API service builds it: with a connection of its own, which keeps the item's pin.
+    conninfo: list[str] = []
+    door = handlers.Kernel({LANE.name: LANE}, starts, lambda: psycopg.connect(conninfo[0]))
+    for handle in running_api(kernel=door):
+        conninfo.append(handle.conninfo)
+        made = handle.ws(
+            "POST",
+            f"{BASE}/versions",
+            "operator",
+            {"follow": "noncode-stage", "project_id": "proj-a", "reason": "non-code work"},
+        )
+        assert made.status == 201, made.body
+        assert made.body["follow"] == "noncode-stage"
+        effective = handle.ws("GET", f"{BASE}?project_id=proj-a", "viewer")
+        assert effective.status == 200, effective.body
+        table = states.load(effective.body["text"])
+        assert table.states["drafting"].owner == "author"
+        assert table.states["admitted"].next == {"dispatched": "drafting"}
+        admitted = handle.ws(
+            "POST",
+            "/items",
+            "operator",
+            {
+                "id": "ITEM-N",
+                "project_id": "proj-a",
+                "title": "a non-code item",
+                "lane": LANE.name,
+                "repository": "walwarden/app",
+                "spec": SPEC,
+            },
+        )
+        assert admitted.status == 201, admitted.body
+        assert "drafting" in starts.tables["ITEM-N"].states
+        # The item pins the table the project's version resolves to: the non-code workflow's.
+        pinned = starts.tables["ITEM-N"]
+        assert states.noncode_route(pinned) is not None
+        assert set(pinned.states) == set(table.states)
+        # The pin kept in the ledger is the one later reads (getItem, the launcher) go by.
+        with psycopg.connect(handle.conninfo) as conn:
+            row = conn.execute(
+                "SELECT table_record FROM sortyard.item_pin WHERE item_id = %s", ("ITEM-N",)
+            ).fetchone()
+        assert row is not None
+        kept = states.from_record(row[0])
+        assert states.noncode_route(kept) is not None and "delivered" in kept.states
+        # A marked item admitted under it is admitted, and pins it too.
+        marked = handle.ws(
+            "POST",
+            "/items",
+            "operator",
+            {
+                "id": "ITEM-M",
+                "project_id": "proj-a",
+                "title": "a marked non-code item",
+                "lane": LANE.name,
+                "repository": "walwarden/app",
+                "spec": {**SPEC, "workflow": "noncode"},
+            },
+        )
+        assert marked.status == 201, marked.body
+        assert states.noncode_route(starts.tables["ITEM-M"]) is not None

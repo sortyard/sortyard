@@ -87,7 +87,7 @@ from typing import Any, Protocol
 
 from sortyard import providers
 from sortyard.kernel import admission as admissions
-from sortyard.kernel import drain, trace_ids
+from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
@@ -174,15 +174,29 @@ APPROVED, REVISE, TO_DOCTRINE, UNAGREED = "approved", "revise", "to-doctrine", "
 #: The design rounds a design review may ask for: the first design and one revision (like the
 #: change workflow's one fix round); a revise of the last is a person's (`unagreed`).
 DESIGN_ROUNDS = 2
+# The non-code workflow (sy-noncode-route): a marked item's draft Job writes its deliverable and a
+# delivery review Job reads it. Both read and answer; neither pushes. Their Jobs are part B
+# (sy-noncode-delivery-jobs): here the modes exist so their states route.
+DRAFT, DELIVERY_REVIEW = "draft", "delivery-review"
+NONCODE_OWNERS: Mapping[str, str] = {
+    DRAFT: states.AUTHOR_OWNER,
+    DELIVERY_REVIEW: states.DELIVERY_REVIEWER_OWNER,
+}
 # The stage whose provider and credential a mode's Job runs on, where it is not its own: the
 # spec stage reads and answers like a review (read-only, on Codex: I74), so it runs as one; so do
 # the design workflow's two stages.
-CHOICE_STAGE: Mapping[str, str] = {SPEC: REVIEW, DESIGN: REVIEW, DESIGN_REVIEW: REVIEW}
+CHOICE_STAGE: Mapping[str, str] = {
+    SPEC: REVIEW,
+    DESIGN: REVIEW,
+    DESIGN_REVIEW: REVIEW,
+    DRAFT: REVIEW,
+    DELIVERY_REVIEW: REVIEW,
+}
 #: The modes whose Jobs read the repository and answer: a read-only token, nothing pushed.
-READ_ONLY = (REVIEW, SPEC, DESIGN, DESIGN_REVIEW)
+READ_ONLY = (REVIEW, SPEC, DESIGN, DESIGN_REVIEW, DRAFT, DELIVERY_REVIEW)
 #: The modes that answer for a stage with no run of its own in the credential precedence
 #: (SY-DEC-028): they take no stored credential and bind no run (SY-DEC-045, SY-DEC-046).
-UNBOUND = (SPEC, DESIGN, DESIGN_REVIEW)
+UNBOUND = (SPEC, DESIGN, DESIGN_REVIEW, DRAFT, DELIVERY_REVIEW)
 # A need found only during the work (G3, plan P1/P9): `{"need": "tool:ssh", "output": ".."}`.
 # The item goes back to the wait a failed probe puts it in, on a gap item for that need. Only a
 # stay whose table takes it (its `outcomes`) is answered it; any other stay never sees it.
@@ -198,6 +212,10 @@ MISSING_RULE = (
 ASK_UNBUILT = (
     "the item's spec is an ask: it is built only on its spec of record, which the spec stage "
     "writes (or a person gives with change-spec)"
+)
+# Why a build or fix Job is not made for a non-code item (sy-noncode-route).
+NONCODE_UNBUILT = (
+    "the item is non-code (workflow noncode): it is drafted and delivered, never built"
 )
 # The parts of a spec of record the spec stage keeps from what its Job wrote (SY-DEC-045).
 SPEC_KEYS = ("outcome", "cases", "acceptance", "feasibility", "holds")
@@ -267,6 +285,8 @@ MODES: Mapping[str, str] = {
     "specifying": SPEC,
     "designing": DESIGN,
     "design-review": DESIGN_REVIEW,
+    "drafting": DRAFT,
+    "delivery-review": DELIVERY_REVIEW,
 }
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "no-change", CAPACITY, MISSING}),
@@ -278,6 +298,10 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
     "specifying": frozenset({SPECIFIED, NEEDS_SPEC, INFEASIBLE, CAPACITY}),
     "designing": frozenset({DESIGNED, NEEDS_DIRECTION, CAPACITY}),
     "design-review": frozenset({APPROVED, REVISE, TO_DOCTRINE, CAPACITY}),
+    "drafting": frozenset({"drafted", states.CHANGE, NEEDS_DIRECTION, CAPACITY}),
+    "delivery-review": frozenset(
+        {states.ACCEPTED, REVISE, "unaccepted", NEEDS_DIRECTION, CAPACITY}
+    ),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
@@ -3073,7 +3097,26 @@ class Launcher:
             SPEC_OWNER: self.specify,
             DESIGNER_OWNER: self.design,
             DESIGN_REVIEWER_OWNER: self.launch,
+            states.AUTHOR_OWNER: self.author,
+            states.DELIVERY_REVIEWER_OWNER: lambda call: None,
         }
+
+    def author(self, call: Payload) -> Payload | None:
+        """The non-code workflow's author (sy-noncode-route): an item whose spec is not marked
+        non-code goes on at once to where the grant led before (`change`), with no Job. A marked
+        item's draft Job is part B (sy-noncode-delivery-jobs): none is made here, and the stay
+        ends by its limit, at a person's decision."""
+        if not self._noncode(str(call["tenant"]), str(call["item"])):
+            return {"outcome": states.CHANGE, "detail": {"phase": "drafting"}}
+        return None
+
+    def _noncode(self, tenant: str, item: str) -> bool:
+        """The one activation of the non-code route (`states.noncode_active`): the item's spec
+        (whose marker is fixed at admission) marks it, and the table it is pinned to carries a
+        validated non-code route. An item pinned to any other table is built as ever."""
+        spec = self._lookup(tenant, item).spec
+        table = self._pinned_table(tenant, item) if self._pinned_table is not None else None
+        return states.noncode_active(spec, table)
 
     def design(self, call: Payload) -> Payload | None:
         """The design workflow's designer (SY-DEC-046), routing by one rule: an item whose spec
@@ -3217,6 +3260,8 @@ class Launcher:
             spec = self._lookup(tenant, item).spec
             if spec.get("runner") == admissions.ASK_RUNNER:  # SY-DEC-045: never on the ask
                 return {"outcome": UNRUNNABLE, "detail": {"finding": ASK_UNBUILT}}
+            if self._noncode(tenant, item):  # sy-noncode-route: a non-code item is never built
+                return {"outcome": UNRUNNABLE, "detail": {"finding": NONCODE_UNBUILT}}
         # A dispatch whose stay closed already (an owner call that outlived its step, say) makes
         # nothing: the later stay's launch has swept the item's Jobs, so a Job made now would
         # hold a live token outside that sweep. The workflow has moved on: no outcome is read.

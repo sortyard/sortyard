@@ -499,8 +499,23 @@ class Items:
         0053), by item and head, whatever stay the item is in: `queued` (enqueued, or found in
         the queue: `said` the merge group's commit, `seen` the removals before, kept from the
         first enqueue unless that enqueue was spent), `removed` (an operator's removal: `said`,
-        kept for good) or `ejected` (an ejection answered, at the item's current sequence)."""
-        if kind == "queued":
+        kept for good) or `ejected` (an ejection answered, at the item's current sequence).
+
+        `enqueuing` is kept before the enqueue is sent (sy-merge-queue-retry-reenqueue): the
+        head as enqueued, its merge group not known yet ('') and `seen` the removals before, so
+        a call that runs before the enqueue's own save (a retry in a new dispatch, the sender's
+        stay closed) reads the head as enqueued and never sends it again. `refused` takes that
+        back when GitHub answered that it did not take the head (only an `enqueuing` row's)."""
+        if kind == "enqueuing":
+            kind, said = "queued", ""
+        if kind == "refused":
+            sql = (
+                "UPDATE sortyard.merge_queue_head SET queued = NULL, seen = NULL,"
+                " updated_at = now()"
+                " WHERE workspace_id = %(t)s AND item_id = %(i)s AND head = %(h)s"
+                "   AND queued = ''"
+            )
+        elif kind == "queued":
             sql = (
                 "INSERT INTO sortyard.merge_queue_head AS q"
                 " (workspace_id, item_id, head, queued, seen) VALUES (%(t)s, %(i)s, %(h)s,"

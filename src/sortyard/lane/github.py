@@ -2254,12 +2254,21 @@ class MergeAdapter(_Adapter):
             return Observation(
                 ENDED, {**seen, "reason": why, "route": "failure", "missing": MISSING_GRANT}
             )
+        # Kept by item and head before it is sent (sy-merge-queue-retry-reenqueue): GitHub may
+        # take the enqueue, this call's stay close and an operator remove the head before this
+        # call's save after it lands; a retry in a new dispatch then reads the head as enqueued
+        # (with the removals before), sees the removal, and never sends the enqueue again. An
+        # answer that does not say whether GitHub took it (an error raised) leaves it kept: the
+        # head is not enqueued again, and its limit takes it to a person.
+        self._keep(call, pull.head, "enqueuing", None, len(queue.removed))
         try:
             entry: Queue = put(token, repository, queue.id, pull.head)
         except GitHubError as error:
             if error.status not in (409, 422):
                 raise
-            # GitHub would not (the head moved, or it is not mergeable yet): looked at again.
+            # GitHub would not (the head moved, or it is not mergeable yet): looked at again,
+            # and enqueued then, the head not kept as enqueued.
+            self._keep(call, pull.head, "refused")
             return _waiting(f"the merge queue did not take the head: {error.said}", **seen)
         # A workflow that runs the queue's steps is told this stay's head is enqueued (`observe`
         # answers its owner call QUEUED_OUTCOME): its merging limit then asks whether the queue
@@ -2603,8 +2612,36 @@ class RepositoryProbe:
         *,
         scratch_prefix: str = SCRATCH_PREFIX,
         unique: Callable[[], str] = lambda: secrets.token_hex(8),
+        marked: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._port, self._prefix, self._unique = port, scratch_prefix, unique
+        # Whether an item (tenant, item) is planned read-only: a non-code item (sy-noncode-route)
+        # is never pushed, so its planning reads the repository and writes no ref.
+        self._marked = marked
+
+    def many(
+        self, needs: list[Need], lane: Lane, key: tuple[str, str, int]
+    ) -> dict[Need, ProbeResult]:
+        """The needs of one item's planning (`preflight.MANY`): read-only for a marked item."""
+        read = self._marked is not None and self._marked(key[0], key[1])
+        probe = self.read if read else self
+        return {need: probe(need, lane) for need in needs}
+
+    def read(self, need: Need, lane: Lane) -> ProbeResult:
+        """The repository read with a read-only token: no ref is created, moved or deleted."""
+        declared = lane.repositories.get(need.name) if need.kind == REPOSITORY else None
+        if declared is None:
+            return ProbeResult(False, f"lane {lane.name} declares no repository for {need.text}")
+        try:
+            token = self._port.token(need.name, {"contents": "read"})
+            if token.permissions.get("contents") not in ("read", "write"):
+                return ProbeResult(False, f"the token for {need.name} lacks contents")
+            heads = self._port.refs(token, need.name, "heads")
+        except GitHubError as error:
+            return ProbeResult(False, str(error))
+        if not heads:
+            return ProbeResult(False, f"{need.name} has no branch to read")
+        return ProbeResult(True, f"read {len(heads)} branch(es) of {need.name}, wrote nothing")
 
     def __call__(self, need: Need, lane: Lane) -> ProbeResult:
         declared = lane.repositories.get(need.name) if need.kind == REPOSITORY else None

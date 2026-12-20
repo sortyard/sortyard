@@ -24,7 +24,7 @@ export interface Definition {
   /** On a version that holds no text: what its scope follows ("default"; "spec-stage": the
    * default table with the spec stage, SY-DEC-045; "design-stage": the default table with the
    * design workflow, SY-DEC-046). */
-  follow?: "default" | "spec-stage" | "design-stage" | null;
+  follow?: "default" | "spec-stage" | "design-stage" | "noncode-stage" | "noncode-design-stage" | null;
   /** On the default as a scope resolves to it: the version that chose to follow it. */
   followed_by?: {
     scope: "project" | "workspace";
