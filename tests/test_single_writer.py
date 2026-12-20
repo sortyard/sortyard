@@ -53,10 +53,29 @@ class Stays:
     def __call__(self, tenant: str, item: str, dispatch: int) -> bool:
         return self.open.get(item) == dispatch
 
+    held: list[FakeHold] = field(default_factory=list)  # the holds that have the row now
+
     @contextmanager
     def holding(self, tenant: str, item: str, dispatch: int) -> Iterator[FakeHold]:
-        with self.row:
-            yield FakeHold(self, self(tenant, item, dispatch), (tenant, item, dispatch))
+        self.row.acquire()
+        hold = FakeHold(self, self(tenant, item, dispatch), (tenant, item, dispatch))
+        self.held.append(hold)
+        try:
+            yield hold
+        finally:
+            if hold in self.held:  # not lost on the way: its row is let go as it ends
+                self.held.remove(hold)
+                self.row.release()
+
+    def drop(self) -> None:
+        """PostgreSQL drops the connection of the hold that has the item's row (a restart or
+        failover): that hold is lost, an error when asked again, and the row's lock goes with
+        it, so the workflow may move the item and another launch may hold its next stay."""
+        self.lost = True
+        for hold in self.held:
+            hold.lost = True
+            self.row.release()
+        self.held.clear()
 
     def close(self, item: str, then: Callable[[], None] = lambda: None) -> threading.Thread:
         """The workflow closes the item's stay, in its own transaction (a thread), and `then`
@@ -79,13 +98,14 @@ class FakeHold:
     stays: Stays
     open: bool
     stay: tuple[str, str, int]
+    lost: bool = False  # its connection, and with it the row's lock, is gone
 
     def __bool__(self) -> bool:
         return self.open
 
     def still(self) -> bool:
         self.stays.asking()
-        if self.stays.lost:
+        if self.lost:
             raise psycopg.OperationalError("the connection to the server was lost")
         return self.open and self.stays(*self.stay)
 
@@ -307,7 +327,7 @@ def test_a_refresh_whose_hold_is_lost_has_its_token_revoked_and_a_later_launch_r
         def lose() -> None:
             # The hold's connection is gone: the item moves on, and the review is launched.
             if not y.stays.lost:
-                y.stays.lost = True
+                y.stays.drop()
                 y.dispatch(other, "reviewing", 4, limit_seconds=1800.0)
 
         jobs = launcher._jobs
@@ -370,7 +390,7 @@ def test_a_token_an_in_flight_refresh_publishes_after_the_review_read_the_secret
         def writing(name: str, token: str, stamp: str) -> bool:
             # Found held: then the hold's connection, and with it every lock, is lost; the item
             # moves on and the review is launched by another process while the token is written.
-            y.stays.lost = True
+            y.stays.drop()
             # The refresh asks its hold again only once the review's Job is being made.
             y.stays.asking = asked
             y.stays.open["ITEM-1"] = 4
