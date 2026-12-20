@@ -6,3 +6,7 @@
 ARG BASE
 FROM ${BASE}
 COPY agent.py /opt/sortyard-replica/agent.py
+# The reviewer the worker starts itself in a review (sy-review-seal-at-stdin): Codex in a real
+# lane, the scripted reviewer here.
+COPY --chmod=0755 codex /opt/sortyard-replica/codex
+ENV SORTYARD_REVIEWER=/opt/sortyard-replica/codex

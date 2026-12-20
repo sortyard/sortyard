@@ -7,10 +7,12 @@ text on standard input, as it runs any agent command:
                                    item is being built), then commit one file on the work branch;
                                    then answer what the brief asks (SY-DEC-043, the shipped
                                    one-pass workflow): a fix's answer to each finding handed in
-    agent.py review                check the brief at its standard input against the seal the
-                                   worker gives it (SORTYARD_BRIEF_SHA256, SORTYARD_BRIEF_BYTES),
-                                   as a lane's wrapper does (sy-review-seal-at-stdin), then
-                                   answer with an approval,
+    agent.py review                under the worker (SORTYARD_PREPARE): prepare the reviewer,
+                                   which the worker starts itself (the image's `codex`, which
+                                   runs this as `agent.py exec ...`); otherwise, and as that
+                                   reviewer: check the brief at its standard input against
+                                   the seal the worker gives it (SORTYARD_BRIEF_SHA256,
+                                   SORTYARD_BRIEF_BYTES), then answer with an approval,
                                    the way a reviewer is asked to; a brief that is not the sealed
                                    one is answered as tampered (exit 77), with no verdict
 
@@ -73,7 +75,12 @@ def main(argv: list[str]) -> int:
     mode = argv[1] if len(argv) > 1 else ""
     data = sys.stdin.buffer.read()
     brief = data.decode()
-    if mode == "review":
+    if mode == "review" and os.environ.get("SORTYARD_PREPARE"):
+        # The worker starts the reviewer itself (sy-review-seal-at-stdin): this only prepares,
+        # adding nothing to the reviewer's input.
+        print(json.dumps({"reviewer": {"added": "", "env": {}}}))
+        return 0
+    if mode in ("review", "exec"):  # `exec`: run as the reviewer (the image's `codex`)
         if not brief_checked(data):
             return 77
         print("Read the change against the spec.")

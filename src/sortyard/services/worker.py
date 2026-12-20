@@ -91,8 +91,12 @@ A review agent command that exits `REFUSED_STATUS` (76) with an answer whose las
 findings. That status in another mode, or with no such line, is a failed result.
 
 A review, design or design-review Job's brief text is rendered once (`brief_text`), and its
-bytes' SHA-256 and length are sealed (`brief_seal`; sy-review-seal-at-stdin). The worker starts
-the reviewer itself (`_start`): it writes those bytes to the reviewer's standard input through a
+bytes' SHA-256 and length are sealed (`brief_seal`; sy-review-seal-at-stdin). The agent command
+only prepares (`PREPARE_ENV`: its last line names the part it adds and the reviewer's home, and
+it gives no verdict); the worker starts the reviewer itself, Codex with the fixed
+`REVIEWER_ARGS` (`_reviewed`), and reads the answer only from that process's attested
+output, its end kept (`REVIEWER_OUTPUT_LIMIT`). It writes those bytes to the reviewer's
+standard input through a
 pipe it owns, and computes the digest over exactly the bytes it wrote before it closes that
 stdin. When that digest is not the sealed one, the stdin is never closed (the reviewer is killed
 first, so it never reads a whole altered brief), and both digests are sealed in the sentinel
@@ -1527,6 +1531,7 @@ REVIEWER_ENV_KEYS = re.compile(
 REVIEWER_OUTPUT_LIMIT = 1 << 20
 # Of the worker's own environment, what the reviewer keeps (an allow-list too).
 REVIEWER_BASE_KEYS = ("PATH", "LANG", "LC_ALL", "TZ", DEADLINE_ENV, LIMIT_ENV, "TRACEPARENT")
+REVIEWER_BASE_KEYS += ("SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES")  # the seal, no secret
 
 
 def reviewer_argv(brief: Mapping[str, Any]) -> list[str]:
@@ -1629,6 +1634,8 @@ def _reviewed(
             added.encode(),
             output_limit,
         )
+    except OSError as error:
+        return "1", f"the reviewer did not start: {type(error).__name__}", False
     finally:
         _remove_reviewer_home(renv)
     if status != "0" and not status.isdigit():
