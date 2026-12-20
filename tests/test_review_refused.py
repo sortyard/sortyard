@@ -136,9 +136,13 @@ def test_a_refused_review_is_retried_once_for_the_same_head_and_then_merges(
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "merged", path
         at = path.index("reviewing")
-        assert path[at : at + 4] == ["reviewing", "decision", "reviewing", "merging"], path
+        # The resumed review is the plain retry (sy-plain-retry-fresh-review): its approval is no
+        # verdict, so a normal review of the same head follows, and its approval merges.
+        assert path[at : at + 5] == [
+            "reviewing", "decision", "reviewing", "reviewing", "merging"
+        ], path  # fmt: skip
         reviews = _reviews(w)
-        assert len(reviews) == 2 and reviews[0] == reviews[1], reviews
+        assert len(reviews) == 3 and len(set(reviews)) == 1, reviews
         assert not [b for b in w.ran if b["mode"] == "fix"]
         moves = _moves(w)
         (refused,) = [m for m in moves if m.get("outcome") == "refused"]
@@ -248,7 +252,9 @@ def test_a_refusal_on_a_reviewing_state_without_review_rules_never_reaches_the_m
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "merged", path
         at = path.index("reviewing")
-        assert path[at : at + 4] == ["reviewing", "decision", "reviewing", "merging"], path
+        assert path[at : at + 5] == [
+            "reviewing", "decision", "reviewing", "reviewing", "merging"
+        ], path  # fmt: skip
         (refused,) = [m for m in _moves(w) if m.get("outcome") == "refused"]
         assert refused["to"] == "decision", refused
         _no_finding_recorded(w)
@@ -355,7 +361,11 @@ def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
         assert answered["to"] == "checking-after-fix" and "waive" in json.dumps(answered), _moves(w)
         # The merge gate takes the green head no review approved to a review first (R9).
         at = path.index("checking-after-fix")
-        assert path[at:] == ["checking-after-fix", "reviewing", "merging", "merged"]
+        # The review after the refusal of that head is the plain retry: its approval is no
+        # verdict, and a normal review of the head follows (sy-plain-retry-fresh-review).
+        assert path[at:] == [
+            "checking-after-fix", "reviewing", "reviewing", "merging", "merged"
+        ], path  # fmt: skip
         _no_finding_recorded(w)
 
     asyncio.run(_run(tmp_path, 1, check, adopted=text, policy=WAIVE_REFUSALS))
