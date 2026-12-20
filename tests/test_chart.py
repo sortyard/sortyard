@@ -1599,7 +1599,9 @@ def test_worker_jobs_on_another_cluster_are_reached_through_a_secret_reference(
         jobs = kernel.Settings.from_env(
             {k: v for k, v in started.items() if k != "SORTYARD_KUBE_CA_FILE"}
         ).jobs()
-        job = manifest("sy-far-1", LANE, settings.worker, 600, {ITEM_LABEL: "far"})
+        job = manifest(
+            "sy-far-1", LANE, settings.worker, 600, {ITEM_LABEL: "far", DISPATCH_LABEL: "1"}
+        )
         assert jobs.launch(job, brief="{}", token=lambda: TOKEN, stamp="1") is True
         assert cluster.names("job") == ["sy-far-1"] and cluster.violations == []
     # A server whose certificate the image's trust store verifies needs no CA in the Secret.
