@@ -168,6 +168,9 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     fake.push(repo, "sortyard/ITEM-2")
     second = port.open_pull(token, REPO, branch="sortyard/ITEM-2", base="main", title="ITEM-2")
     port.comment(token, REPO, second.number, "withdrawn: the reason")
+    # The lane's read of which scope growth a pull request already carries as a comment.
+    (said,) = port.comments(token, REPO, second.number)
+    assert said.body == "withdrawn: the reason" and said.bot
     port.close_pull(token, REPO, second.number)
     closed = port.find_pull(token, REPO, "sortyard/ITEM-2")
     assert closed is not None and not closed.open and not closed.merged
