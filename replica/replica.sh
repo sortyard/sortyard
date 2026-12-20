@@ -592,14 +592,30 @@ github_get() {
 
 # admission_branch ITEM: the branch the item's admission pushes to, sy/<item>@a<admission>
 # (lane.github.branch_of; sortyard/<item> before #387), where <admission> is its admission's
-# sequence number (item.position). The branch its latest push record names must be exactly
-# that one: the smoke fails otherwise.
+# sequence number (item.position). When the item has a push record, the latest one must name
+# exactly that branch. The product writes push records only for a stay whose run is bound to a
+# workspace member (credential_precedence.record_worker_acts); the replica's operator is a
+# bootstrap operator and no member, so its items' runs are unbound and they have none. Then the
+# item must have no run binding either: a bound item with no push record, or a record naming
+# no branch or another one, fails the smoke.
 admission_branch() {
-    local position pushed branch
+    local position records bound pushed branch
     position=$(psql_value "SELECT i.position FROM sortyard.item AS i
         WHERE i.workspace_id = '$LANE_WORKSPACE' AND i.id = '$1'")
     [[ $position =~ ^[0-9]+$ ]] || die "item $1 has no admission position: '$position'"
     branch="sy/$1@a$position"
+    records=$(psql_value "SELECT count(*) FROM sortyard.audit_log
+        WHERE workspace_id = '$LANE_WORKSPACE' AND action = 'push'
+          AND doc -> 'object' ->> 'kind' = 'item' AND doc -> 'object' ->> 'id' = '$1'")
+    [[ $records =~ ^[0-9]+$ ]] || die "item $1's push records cannot be counted: '$records'"
+    if ((records == 0)); then
+        bound=$(psql_value "SELECT count(*) FROM sortyard.run_binding
+            WHERE workspace_id = '$LANE_WORKSPACE' AND item_id = '$1'")
+        [[ $bound == 0 ]] ||
+            die "item $1 has a bound run ($bound) but no push record, not its admission's $branch"
+        printf '%s' "$branch"
+        return
+    fi
     pushed=$(psql_value "SELECT coalesce(doc -> 'after' ->> 'branch', '') FROM sortyard.audit_log
         WHERE workspace_id = '$LANE_WORKSPACE' AND action = 'push'
           AND doc -> 'object' ->> 'kind' = 'item' AND doc -> 'object' ->> 'id' = '$1'
