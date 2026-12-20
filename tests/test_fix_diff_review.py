@@ -2238,6 +2238,45 @@ def test_the_tables_direct_goes_to_the_fix_of_the_review_that_held_never_the_bui
     assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [_LEAK]
 
 
+# A level 10 table that gives its review no review rules (no `review` key, so no `reviewed`
+# marker on its reviewing state): its reviewer still holds fix-diff reviews.
+AUTO_BARE = AUTO.replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
+
+
+@requires_postgres
+def test_a_table_without_review_metadata_adopted_and_admitted_sends_the_hold_to_a_fix(
+    tmp_path: pathlib.Path, adopts_auto: None
+) -> None:
+    """Review finding 3 of run 6, as a user meets it: a workspace adopts (POST
+    /definitions/state-table/versions) a level 10 table with auto-direct whose review omits the
+    optional review metadata, an item is admitted on it, and the worker's review of the first
+    fix's diff holds a finding. The Job that runs next is a fix, not a build, and its brief
+    carries the held finding whole; the review of its diff approves and the item merges."""
+    assert AUTO_BARE != AUTO and "reviewing" not in rules_of(load(AUTO_BARE)).review
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        assert "escalated" not in path, path
+        assert path.count("building") == 1, path
+        held = path.index("reviewing", path.index("fixing"))
+        assert path[held : held + 3] == ["reviewing", "decision", "fixing"], path
+        (auto,) = [d for d in _decisions(w) if d.get("answer") == "direct"]
+        assert auto["source"] == "table", auto
+        # The Job after the held review's is a fix, handed the held findings as data.
+        modes = [b["mode"] for b in w.ran]
+        second_review = [n for n, m in enumerate(modes) if m == "review"][1]
+        assert modes[second_review + 1] == "fix", modes
+        assert modes.count("build") == 1, modes
+        nxt = w.ran[second_review + 1]
+        assert nxt["finding"]["findings"] == [_LEAK], nxt
+        assert "The fix logs a token." in nxt["text"], nxt["text"]
+
+    async def scenario() -> None:
+        await _run(tmp_path, "review-introduce-security-then-approve", check, adopted=AUTO_BARE)
+
+    asyncio.run(scenario())
+
+
 @requires_postgres
 def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
     tmp_path: pathlib.Path, adopts_auto: None

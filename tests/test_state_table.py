@@ -636,6 +636,30 @@ def test_auto_direct_resolves_only_to_a_fix_job() -> None:
 
 
 @requires_postgres
+def test_check_definition_holds_auto_direct_to_a_fix_job_without_review_metadata(
+    definitions_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding 3 of run 6: a level 10 table whose review omits the optional review
+    metadata (no `review` key) is checked by the same rule as one with it. Through POST
+    /definitions/state-table/check it is accepted while its review's findings go to a fix Job
+    (where the table's own direct then goes), and refused, naming auto-direct, once they lead
+    to the build instead."""
+    from sortyard import definitions
+
+    monkeypatch.setenv(definitions.ADOPT_LEVEL_ENV, str(states.AUTO_DIRECT_LEVEL))
+    check = "/definitions/state-table/check"
+    bare = _auto().replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
+    assert bare != _auto()
+    good = definitions_api.ws("POST", check, "operator", {"text": bare})
+    assert good.status == 200 and good.body == {"ok": True, "errors": []}, good.body
+    to_build = bare.replace('findings = "fixing", capacity', 'findings = "building", capacity')
+    assert to_build != bare
+    bad = definitions_api.ws("POST", check, "operator", {"text": to_build})
+    assert bad.status == 200 and bad.body["ok"] is False, bad.body
+    assert any("auto-direct" in e and "no fix Job" in e for e in bad.body["errors"]), bad.body
+
+
+@requires_postgres
 def test_check_definition_refuses_review_findings_that_do_not_go_to_a_fix(
     definitions_api: Any,
 ) -> None:
