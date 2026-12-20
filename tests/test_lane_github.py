@@ -2697,6 +2697,35 @@ def test_a_second_head_in_one_stay_leaves_the_first_heads_removal_in_place() -> 
 
 
 @requires_postgres
+def test_an_enqueue_saved_after_its_stay_closed_still_stops_the_next_dispatchs_retry() -> None:
+    """sy-merge-queue-retry-reenqueue-finding, review run 6 finding 0: GitHub accepts an
+    observer's enqueue of dispatch 4 after the item has entered dispatch 5's merging stay, so
+    the stay-keyed count (`count_in_stay`) discards its save. The head's queue state still
+    lands by item and head: dispatch 5's retry answers queued and enqueues nothing; once an
+    operator removed the head, every retry answers no-progress and enqueues nothing."""
+    from sortyard.kernel.item import NO_PROGRESS, QUEUED_OUTCOME
+    from sortyard.lane.github import QUEUED
+    from tests.test_github_contract import REPO
+
+    with _queue_lane() as (fake, pull, adapter, items, opener):
+        head = pull.head
+        _enter(opener, "ITEM-1", 4, "merging")
+        _enter(opener, "ITEM-1", 5, "merging")  # dispatch 4's stay closes before its save
+        assert adapter.observe(_merge_call(head, 4, observer=True)).outcome is None
+        assert _enqueues(fake) == 1 and pull.queued is not None
+        open_stay = {"tenant": QUEUE_TENANT, "item": "ITEM-1", "dispatch": 5}
+        assert QUEUED not in (items.stay_detail(open_stay) or {})  # the stay kept nothing
+        assert items.queue_head(QUEUE_TENANT, "ITEM-1", head)["queued"] is not None
+        retry = adapter.observe(_merge_call(head, 5, action="update-branch"))
+        assert retry.outcome == QUEUED_OUTCOME and _enqueues(fake) == 1
+        fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes it
+        for dispatch in (5, 6):
+            again = adapter.observe(_merge_call(head, dispatch, action="update-branch"))
+            assert again.outcome == NO_PROGRESS, again
+        assert _enqueues(fake) == 1 and pull.queued is None
+
+
+@requires_postgres
 def test_without_a_merge_queue_the_merge_adapter_keeps_no_queue_state() -> None:
     """CASE 4: a lane whose base requires no queue merges as today; no queue state is kept."""
     with _queue_lane(queue=False) as (fake, pull, adapter, items, opener):
