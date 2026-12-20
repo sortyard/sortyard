@@ -20,11 +20,11 @@ import pytest
 
 from sortyard.kernel import states
 from sortyard.kernel.store import LOG_TRUNCATED, NOTE_CAP, JobLogs
-from sortyard.lane.joblog import LogCollector
+from sortyard.lane.joblog import LogCollector, stamped
 from sortyard.lane.jobs import KubeJobs
 from sortyard.redaction import masked
 from tests.api_harness import ITEM, WS, Api, running_api
-from tests.fake_jobs import FakeCluster
+from tests.fake_jobs import FakeCluster, rfc3339
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 from tests.test_job_log import STAY, launched
@@ -298,19 +298,20 @@ def test_case_3_a_log_sealed_during_a_refused_read_reopens_until_its_bytes_are_k
             pod = _pod(cluster, job)
 
             def older() -> None:
-                printed = cluster.printed[(pod, "agent")][0][0]  # noqa: B023
+                # When the line was printed, as the pod's log stamps it.
+                printed = stamped(rfc3339(cluster.printed[(pod, "agent")][0][0]) + " ")[0]  # noqa: B023
                 with psycopg.connect(api.conninfo) as conn:  # noqa: B023
                     key = (WS, SEEDED)
                     conn.execute(
                         "INSERT INTO sortyard.job_log_line"
                         " (workspace_id, item_id, dispatch, seq, container, at, text)"
-                        " VALUES (%s, %s, 1, 1, 'agent', to_timestamp(%s), 'one')",
+                        " VALUES (%s, %s, 1, 1, 'agent', %s, 'one')",
                         (*key, printed),
                     )
                     conn.execute(
                         "INSERT INTO sortyard.job_log_cursor"
                         " (workspace_id, item_id, dispatch, job, container, at, seen)"
-                        " VALUES (%s, %s, 1, %s, 'agent', to_timestamp(%s), 1)",
+                        " VALUES (%s, %s, 1, %s, 'agent', %s, 1)",
                         (*key, f"{job}/{pod}", printed),  # noqa: B023
                     )
                     conn.execute(
