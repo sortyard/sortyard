@@ -95,12 +95,14 @@ bytes' SHA-256 and length are sealed (`brief_seal`; sy-review-seal-at-stdin). Th
 only prepares (`PREPARE_ENV`: its last line names the part it adds and the reviewer's home, and
 it gives no verdict); the worker starts the reviewer itself, Codex with the fixed
 `REVIEWER_ARGS` (`_reviewed`), and reads the answer only from that process's attested
-output, its end kept (`REVIEWER_OUTPUT_LIMIT`). It writes those bytes to the reviewer's
-standard input through a
-pipe it owns, and computes the digest over exactly the bytes it wrote before it closes that
-stdin. When that digest is not the sealed one, the stdin is never closed (the reviewer is killed
-first, so it never reads a whole altered brief), and both digests are sealed in the sentinel
-(`"brief": {"sha256","bytes","stdin"}`); push fails such a Job as tampered (`_brief_held`),
+output, its end kept (`REVIEWER_OUTPUT_LIMIT`), redacted of the login (the original and the
+refreshed one) before any of it, or of its standard error, is shown or sealed. Before the
+reviewer starts, the worker writes the brief then the preparer's part to a memfd, seals it
+against writes and resizing, reads both parts back from it and checks them against their seals
+(`_held_input`); only then is the reviewer started with that memfd as its stdin. When a part is
+not what was sealed the reviewer never starts, and the seals of what was read back are sealed in
+the sentinel (`"brief": {"sha256","bytes","stdin","added","launch"}`); push fails such a Job,
+and one with no such launch, as tampered (`_brief_held`),
 whatever the reviewer answered. Nothing the agent command says counts as the check. A wrapper
 that adds to the reviewer's input (estate-agent's review instructions) passes the sealed bytes
 first and unchanged, its own part following, and refuses (`TAMPERED_STATUS`, 77, with
@@ -1266,87 +1268,49 @@ def _start(
     env: dict[str, str],
     about_to_exec: Callable[[], None] | None = None,
     started: Callable[[], None] | None = None,
-    sealed: Mapping[str, Any] | None = None,
-    wrote: list[dict[str, Any]] | None = None,
-    added: bytes = b"",
+    stdin_fd: int | None = None,
+    stderr: Any = None,
 ) -> Any:
     """Start the agent command with `text` on its standard input, fed from a thread.
     `about_to_exec` is called the instant before the program is executed, while nothing can yet
-    have run on the credential-bearing env, so the credential-use record is sealed and durable
-    before the agent could possibly use it (R2): the record can never be lost to a kill in the
+    fail between it and the program running: a refused exec (`OSError`) is the only thing past
+    it, and is reported to the caller. The caller uses it to seal R2's use-record, closing the
     gap between a live credential and a durable record. `Popen` returning is the program
     executed; `Popen` raising `OSError` is a program that never ran, and `started` is then not
     called, so the caller (which holds the start key) retracts the pre-exec seal. `started` is
     called the moment the program was executed, after which no launch can fail unseen.
 
-    Given a brief seal (`sealed`, sy-review-seal-at-stdin), the bytes this process writes to the
-    command's stdin, through the pipe it owns, are digested as they are written; before stdin is
-    closed, their seal (`brief_seal`'s shape) is appended to `wrote`. When it is not `sealed`,
-    the command is killed before its stdin is closed, so it never reads an altered brief to its
-    end. Push fails such a Job as tampered (`_brief_held`)."""
+    Given `stdin_fd` (the reviewer's sealed memfd, sy-review-seal-at-stdin), that descriptor,
+    checked before this is called, is the command's standard input and `text` is not used: no
+    pipe is written, so nothing is digested after the spawn. `stderr`, given, is where the
+    command's standard error goes instead of this process's own (the reviewer's, to be
+    redacted before it is shown)."""
     if about_to_exec is not None:
         about_to_exec()  # seal the use-record BEFORE exec: durable before the credential is live
     child = subprocess.Popen(
         list(argv),
-        stdin=subprocess.PIPE,
+        stdin=subprocess.PIPE if stdin_fd is None else stdin_fd,
         stdout=stdout,
+        stderr=stderr,
         cwd=cwd,
         env=env,
-        start_new_session=sealed is not None,  # the reviewer, in a process group of its own
+        start_new_session=stdin_fd is not None,  # the reviewer, in a process group of its own
     )
     if started is not None:
         started()  # its program was executed: a command that could not be is OSError
+    if stdin_fd is not None:
+        return child
 
     def feed() -> None:
         assert child.stdin is not None
-        digest, written = hashlib.sha256(), 0
         try:
             with child.stdin as stdin:
-                view = memoryview(text.encode())
-                while view:
-                    # Unbuffered: what `write` reports written is in the pipe, and is digested.
-                    count = os.write(stdin.fileno(), view)
-                    digest.update(view[:count])
-                    written += count
-                    view = view[count:]
-                if sealed is not None:
-                    _brief_written(child, sealed, digest.hexdigest(), written, wrote)
-                if added:
-                    # The part the preparer added: written after the brief, digested apart.
-                    rest, part, size = memoryview(added), hashlib.sha256(), 0
-                    while rest:
-                        count = os.write(stdin.fileno(), rest)
-                        part.update(rest[:count])
-                        size += count
-                        rest = rest[count:]
-                    if wrote is not None:
-                        wrote.append({"sha256": part.hexdigest(), "bytes": size})
+                stdin.write(text.encode())
         except OSError:
-            # The command did not read its input to the end: what it was given is what was
-            # written, short of the brief, so a sealed brief's check fails.
-            if sealed is not None:
-                _brief_written(child, sealed, digest.hexdigest(), written, wrote)
+            pass  # the command did not read its input to the end
 
-    feeder = threading.Thread(target=feed, daemon=True)
-    feeder.start()
-    child.feeder = feeder  # type: ignore[attr-defined]  # joined before `wrote` is read
+    threading.Thread(target=feed, daemon=True).start()
     return child
-
-
-def _brief_written(
-    child: Any, sealed: Mapping[str, Any], sha: str, size: int, wrote: list[dict[str, Any]] | None
-) -> None:
-    """Record the seal of the bytes written to the reviewer's stdin; on a mismatch with the
-    brief seal, kill the reviewer while its stdin is still open (`_start`)."""
-    if wrote is not None:
-        wrote.append({"sha256": sha, "bytes": size})
-    same = size == sealed.get("bytes") and hmac.compare_digest(
-        sha.encode(), str(sealed.get("sha256")).encode()
-    )
-    if not same:
-        print("the brief at the reviewer's stdin is not the sealed one: stopped", file=sys.stderr)
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(child.pid, signal.SIGKILL)
 
 
 class AttestedOutput:
@@ -1456,10 +1420,10 @@ def _run(
     grace: float = STOP_GRACE,
     about_to_exec: Callable[[], None] | None = None,
     started: Callable[[], None] | None = None,
-    sealed: Mapping[str, Any] | None = None,
-    wrote: list[dict[str, Any]] | None = None,
-    added: bytes = b"",
     output_limit: int | None = None,
+    stdin_fd: int | None = None,
+    stderr: Any = None,
+    echo: bool = True,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -1468,13 +1432,14 @@ def _run(
     `grace` seconds SIGKILL. It then has no answer, and its status is `LIMIT_STATUS` only when it
     exited 124 itself (its work kept, its checks passed); else its own, marked as stopped.
     `about_to_exec` seals the credential-use record just before the program runs (R2); `started`
-    confirms it ran (`_start`). `sealed` and `wrote`: the brief seal the bytes the worker writes
-    to its stdin are checked against, and where the seal of those bytes is put (`_start`)."""
+    confirms it ran (`_start`). `stdin_fd` and `stderr`: the reviewer's sealed input and where
+    its standard error goes (`_start`); with `echo` False nothing it writes is copied to our
+    output (the reviewer's is shown only once redacted, `_reviewed`)."""
     until = None if limit is None else time.monotonic() + limit
     bounded = {} if output_limit is None else {"limit": output_limit}
-    with AttestedOutput(echo=sys.stdout.buffer, **bounded) as output:
+    with AttestedOutput(echo=sys.stdout.buffer if echo else None, **bounded) as output:
         child = _start(
-            argv, text, cwd, output.child_fd, env, about_to_exec, started, sealed, wrote, added
+            argv, text, cwd, output.child_fd, env, about_to_exec, started, stdin_fd, stderr
         )
         try:
             answer = output.collect(child, timeout=limit)
@@ -1485,12 +1450,6 @@ def _run(
             return (
                 LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
             ), ""
-        finally:
-            # What was written to its stdin is known once the feeder ended; one still blocked
-            # (a process it left holds the pipe unread) wrote no whole brief (`_start`).
-            feeder = getattr(child, "feeder", None)
-            if feeder is not None:
-                feeder.join(timeout=grace)
     return str(child.returncode), answer.decode(errors="replace")
 
 
@@ -1603,61 +1562,224 @@ def _reviewed(
     wrote: list[dict[str, Any]],
     output_limit: int = REVIEWER_OUTPUT_LIMIT,
 ) -> tuple[str, str, bool]:
-    """A sealed-brief Job's run: the agent command prepares (`PREPARE_ENV`), then the worker
-    starts `reviewer` with the sealed brief and the preparer's part on its stdin (`_start`).
-    The exit status, the answer (only the reviewer's) and whether the reviewer ran. A preparer
-    that fails, or names no reviewer part, gives a failed result with no verdict."""
+    """A sealed-brief Job's run: the agent command prepares (`PREPARE_ENV`), writing the
+    reviewer's login only in the memory-backed stage this process made for it
+    (`STAGE_ENV`, `_reviewer_stage`); then this process puts the sealed brief and the
+    preparer's part on a sealed memfd, checks both parts as read back from it, and only then
+    starts `reviewer` with that memfd as its stdin (`_held_input`). The exit status, the answer
+    (only that launch's attested output, redacted of the login) and whether the reviewer ran.
+    A preparer that fails, or names no reviewer part, gives a failed result with no verdict;
+    input that is not what was sealed is tampered, and the reviewer never starts. The stage,
+    and the login in it, is removed whatever happened, before this returns."""
     until = None if limit is None else time.monotonic() + limit
-    status, said = _run(
-        argv, text, cwd, {**env, PREPARE_ENV: "1"}, limit, grace, about_to_exec, started
-    )
-    if status != "0":
-        # The preparer's own end: a failure, capacity, the limit, or tampered (it found what it
-        # was given was not the sealed brief); never a reviewer's refusal.
-        kept = status if status != REFUSED_STATUS else "1"
-        return kept, said, False
-    asked = _said(said, "reviewer")
-    if not isinstance(asked, Mapping):
-        return "1", "the agent command prepared no reviewer (no reviewer line)", False
-    added, asked_env = asked.get("added", ""), asked.get("env", {})
-    if not isinstance(added, str) or not isinstance(asked_env, Mapping):
-        return "1", "the agent command's reviewer line is not text and an environment", False
-    renv = _reviewer_env(env, asked_env)
     try:
-        status, said = _run(
-            reviewer,
-            text,
-            cwd,
-            renv,
-            _left(until),
-            grace,
-            None,
-            None,
-            sealed,
-            wrote,
-            added.encode(),
-            output_limit,
-        )
+        stage = _reviewer_stage()
     except OSError as error:
-        return "1", f"the reviewer did not start: {type(error).__name__}", False
+        return "1", f"no memory-backed stage for the reviewer's login: {error}", False
+    try:
+        prepare_env = {**env, PREPARE_ENV: "1", STAGE_ENV: str(stage)}
+        status, said = _run(argv, text, cwd, prepare_env, limit, grace, about_to_exec, started)
+        if status != "0":
+            # The preparer's own end: a failure, capacity, the limit, or tampered (it found what
+            # it was given was not the sealed brief); never a reviewer's refusal.
+            kept = status if status != REFUSED_STATUS else "1"
+            return kept, said, False
+        asked = _said(said, "reviewer")
+        if not isinstance(asked, Mapping):
+            return "1", "the agent command prepared no reviewer (no reviewer line)", False
+        added, asked_env = asked.get("added", ""), asked.get("env", {})
+        if not isinstance(added, str) or not isinstance(asked_env, Mapping):
+            return "1", "the agent command's reviewer line is not text and an environment", False
+        renv = _reviewer_env(env, asked_env)
+        home = renv.get("CODEX_HOME")
+        if home and not _within(pathlib.Path(home), stage):
+            return "1", "the reviewer's login is not in the stage the worker made for it", False
+        login = _login_secrets(stage)  # the original, as the preparer wrote it
+        brief = text.encode()
+        fd = _sealed_input(brief + added.encode())
+        try:
+            found = _held_input(fd, sealed, len(brief), brief_seal(added), wrote)
+            if found is not None:
+                return TAMPERED_STATUS, json.dumps({"tampered": found}), False
+            with tempfile.TemporaryFile(dir=stage) as err:
+                try:
+                    status, said = _run(
+                        reviewer,
+                        "",
+                        cwd,
+                        renv,
+                        _left(until),
+                        grace,
+                        None,
+                        lambda: wrote[-1].update(launched=True),
+                        output_limit,
+                        fd,
+                        err,
+                        False,
+                    )
+                except OSError as error:
+                    return "1", f"the reviewer did not start: {type(error).__name__}", False
+                finally:
+                    # The refreshed login too, read before the stage is removed.
+                    login = (*login, *_login_secrets(stage))
+                    err.seek(0, os.SEEK_END)
+                    err.seek(max(0, err.tell() - output_limit))
+                    complained = err.read().decode(errors="replace")
+        finally:
+            os.close(fd)
     finally:
-        _remove_reviewer_home(renv)
+        shutil.rmtree(stage, ignore_errors=True)
+    # Nothing the reviewer wrote reaches the log or the sealed answer unredacted.
+    said, complained = _scrubbed(said, login), _scrubbed(complained, login)
+    if said:
+        print(said, flush=True)
+    if complained.strip():
+        print(complained.rstrip(), file=sys.stderr, flush=True)
     if status != "0" and not status.isdigit():
         return status, said, True  # stopped at its limit
     status, answer = _reviewer_answer(status, said)
     return status, answer, True
 
 
-def _remove_reviewer_home(env: Mapping[str, str]) -> None:
-    """The reviewer's Codex home, which holds its login, is removed when it ends: only a
-    `codex-home-*` directory directly in its HOME."""
-    home, codex_home = env.get("HOME"), env.get("CODEX_HOME")
-    if not home or not codex_home:
-        return
-    path = pathlib.Path(codex_home)
-    ours = path.parent == pathlib.Path(home) and path.name.startswith("codex-home-")
-    if ours and path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=True)
+# Where the worker stages the reviewer's login: a directory it makes, on memory-backed storage
+# (R10), named to the reviewer's preparer by `STAGE_ENV` and removed by the worker when the
+# reviewer ends, whatever the preparer printed. The Codex requirements deny its login's path.
+STAGE_ENV = "SORTYARD_REVIEWER_STAGE"
+STAGE_ROOT = "/dev/shm"
+MEMORY_FS = ("tmpfs", "ramfs")
+
+
+def _reviewer_stage(root: str = STAGE_ROOT) -> pathlib.Path:
+    """A new directory (0700) for the reviewer's login on memory-backed storage; `OSError` when
+    `root` is not memory-backed: the login is never staged on disk."""
+    where = os.path.realpath(root)
+    mounts: list[tuple[str, str]] = []
+    with open("/proc/self/mounts", encoding="utf-8", errors="replace") as listed:
+        for line in listed:
+            fields = line.split()
+            if len(fields) >= 3:
+                point = fields[1].encode().decode("unicode_escape")
+                mounts.append((point, fields[2]))
+    under = [(p, t) for p, t in mounts if where == p or where.startswith(p.rstrip("/") + "/")]
+    if not under:
+        raise OSError(f"{root} is on no mount")
+    longest = max(len(point) for point, _ in under)
+    kind = [t for p, t in under if len(p) == longest][-1]  # the last mounted there wins
+    if kind not in MEMORY_FS:
+        raise OSError(f"{root} is {kind}, not memory-backed")
+    return pathlib.Path(tempfile.mkdtemp(dir=where, prefix="sortyard-reviewer-"))
+
+
+def _within(path: pathlib.Path, root: pathlib.Path) -> bool:
+    try:
+        return os.path.realpath(path).startswith(os.path.realpath(root) + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+def _held_input(
+    fd: int,
+    sealed: Mapping[str, Any],
+    size: int,
+    added: Mapping[str, Any],
+    wrote: list[dict[str, Any]],
+) -> dict[str, str] | None:
+    """Check the reviewer's input on its sealed memfd before the reviewer starts: the memfd is
+    sealed against writes and resizing, the first `size` bytes read back from it are the sealed
+    brief, and the rest is the part the preparer said it adds (`added`). The seals of what was
+    read back (the brief part, the added part, and the launch: the whole input and what the
+    preparer said) are put in `wrote`; None when both parts are what was sealed, else what was
+    found."""
+    held = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+    needed = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+    length = os.fstat(fd).st_size
+    data = os.pread(fd, length + 1, 0)
+    brief, rest = data[:size], data[size:]
+    wrote[:] = [
+        {"sha256": hashlib.sha256(brief).hexdigest(), "bytes": len(brief)},
+        {"sha256": hashlib.sha256(rest).hexdigest(), "bytes": len(rest)},
+        {
+            "input": {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)},
+            "added": dict(added),
+            "sealed": held & needed == needed,
+        },
+    ]
+    if held & needed != needed:
+        return {"reason": "the reviewer's input is not sealed against change"}
+    found = brief_check(
+        data,
+        str(sealed.get("sha256") or ""),
+        str(sealed.get("bytes")),
+        str(added.get("sha256") or ""),
+        str(added.get("bytes")),
+    )
+    return found
+
+
+def _login_secrets(stage: pathlib.Path) -> tuple[str, ...]:
+    """The secrets of every login in the reviewer's stage: each `auth.json`'s whole text and the
+    tokens in it (`login_secrets`)."""
+    found: list[str] = []
+    for path in stage.rglob("auth.json"):
+        try:
+            if path.is_file() and not path.is_symlink():
+                found.extend(login_secrets(path.read_text(errors="replace")))
+        except OSError:
+            continue
+    return tuple(found)
+
+
+def login_secrets(auth: str) -> list[str]:
+    """The secrets of a Codex login (auth.json): the whole text and each token in it. One
+    definition, for estate-agent's redaction and the worker's alike."""
+    found = [auth.strip()] if len(auth.strip()) >= 16 else []
+    try:
+        doc = json.loads(auth)
+    except (ValueError, RecursionError):
+        return found
+    if not isinstance(doc, Mapping):
+        return found
+    tokens = _mapping(doc.get("tokens"))
+    for value in (
+        doc.get("OPENAI_API_KEY"),
+        *(tokens.get(name) for name in ("id_token", "access_token", "refresh_token")),
+    ):
+        # A real token is long; a stub of a few characters would cut every word it is in.
+        if isinstance(value, str) and len(value.strip()) >= 16:
+            found.append(value.strip())
+    return found
+
+
+def credential_forms(token: str) -> tuple[bytes, ...]:
+    """The credential as bytes, and what it looks like inside base64 text.
+
+    Base64 turns three bytes into four characters, so the same bytes read differently at each
+    of the three positions they can start at. For each position, and for the standard and the
+    URL-safe alphabet, this gives the characters that depend on the credential alone: they are
+    present whatever surrounds it.
+    """
+    raw = token.encode()
+    if not raw:
+        return ()
+    forms = {raw}
+    for offset in range(3):
+        encoded = base64.b64encode(b"\0" * offset + raw).rstrip(b"=")
+        # Leading characters mix in the bytes before the credential; the last character mixes
+        # in the byte after it unless the credential ends on a three-byte boundary.
+        start = (0, 2, 3)[offset]
+        end = len(encoded) - (0 if (offset + len(raw)) % 3 == 0 else 1)
+        core = encoded[start:end]
+        if len(core) >= 16:
+            forms.update({core, core.replace(b"+", b"-").replace(b"/", b"_")})
+    return tuple(sorted(forms, key=len, reverse=True))
+
+
+def _scrubbed(text: str, secrets: Sequence[str]) -> str:
+    """`text` without any of `secrets` or their base64 forms (estate-agent's `scrub`)."""
+    forms = sorted({f for s in secrets for f in credential_forms(s)}, key=len, reverse=True)
+    for form in forms:
+        text = text.replace(form.decode(errors="replace"), "***")
+    return text
 
 
 def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> int:
@@ -2154,6 +2276,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                     **brief_sealed,
                     "stdin": wrote[0] if wrote else None,
                     "added": wrote[1] if len(wrote) > 1 else None,
+                    "launch": wrote[2] if len(wrote) > 2 else None,
                     "reviewer": reviewer_ran,
                 }
             sealed = {
@@ -2245,6 +2368,8 @@ def _brief_held(status: str, answer: str, brief_sealed: Any) -> None:
     and one whose command said its own input was not the sealed brief (`TAMPERED_STATUS`), is
     failed as tampered, whatever it answered."""
     seal = brief_sealed if isinstance(brief_sealed, Mapping) else {}
+    if status == TAMPERED_STATUS:
+        raise WorkerError(_tampered(answer))  # the preparer's or the worker's own check failed
     if seal.get("reviewer") is False and status != "0":
         return  # the preparer failed and no reviewer ran: a failed result, never a verdict
     wrote = seal.get("stdin")
@@ -2256,8 +2381,29 @@ def _brief_held(status: str, answer: str, brief_sealed: Any) -> None:
             f"reviewer's stdin sha256 {str(seen or 'unknown')[:64]}, sealed sha256 "
             f"{str(seal.get('sha256') or 'none')[:64]}); its result is not used"
         )
-    if status == TAMPERED_STATUS:
-        raise WorkerError(_tampered(answer))
+    # The reviewer's launch: on the sealed memfd, its whole input the brief then the part the
+    # preparer said it adds, as read back before it started (`_held_input`).
+    launch: Mapping[str, Any] = _mapping(seal.get("launch"))
+    added: Mapping[str, Any] = _mapping(seal.get("added"))
+    given: Mapping[str, Any] = _mapping(launch.get("input"))
+    sizes = [seal.get("bytes"), added.get("bytes"), given.get("bytes")]
+    counted = [size for size in sizes if type(size) is int]
+    complete = len(counted) == 3 and counted[0] + counted[1] == counted[2]
+    if not (
+        seal.get("reviewer") is True
+        and launch.get("launched") is True
+        and launch.get("sealed") is True
+        and launch.get("added") == added
+        and complete
+    ):
+        raise WorkerError(
+            "tampered: the reviewer was not started on its sealed input, the sealed brief then "
+            "the part the preparer said it adds; its result is not used"
+        )
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def _sealed_input(data: bytes) -> int:

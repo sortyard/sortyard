@@ -4,6 +4,11 @@
 # The commands Codex runs in its read-only sandbox may read every file but these: the login
 # estate-agent writes for the review run (`$SORTYARD_WORKDIR/agent-home/codex-home-*/auth.json`,
 # the Job's workspace being /work). estate-agent refuses to start Codex when this file does not
-# deny its login's path (sortyard-worker/README.md, "The review's sandbox").
+# deny its login's path (sortyard-worker/README.md, "The review's sandbox"). In a review, design
+# or design-review Job the worker starts Codex itself, and the login is in the memory-backed stage
+# the worker made for it (sortyard `_reviewer_stage`: /dev/shm/sortyard-reviewer-*).
 [permissions.filesystem]
-deny_read = ["/work/agent-home/codex-home-*/auth.json"]
+deny_read = [
+  "/work/agent-home/codex-home-*/auth.json",
+  "/dev/shm/sortyard-reviewer-*/codex-home-*/auth.json",
+]

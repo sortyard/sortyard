@@ -240,8 +240,10 @@ def check_codex(argv):
     if not home.is_dir() or home.stat().st_mode & 0o777 != 0o700:
         refuse("CODEX_HOME is not a directory only its owner may open")
     agent_home = pathlib.Path(os.environ.get("HOME", "/nonexistent"))
-    if home.parent != agent_home:
-        refuse("CODEX_HOME is not in the agent home")
+    # estate-agent's own run keeps it in the agent home; the reviewer the worker starts, in the
+    # memory-backed stage the worker made (sortyard `_reviewer_stage`).
+    if home.parent != agent_home and not home.parent.name.startswith("sortyard-reviewer-"):
+        refuse("CODEX_HOME is not in the agent home nor the worker's stage")
     login = home / "auth.json"
     if login.is_symlink() or not login.is_file() or login.stat().st_mode & 0o777 != 0o600:
         refuse("CODEX_HOME holds no auth.json of mode 0600")

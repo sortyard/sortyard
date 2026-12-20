@@ -114,7 +114,6 @@ work committed and every guard passed), 128 + N stopped by signal N otherwise.
 from __future__ import annotations
 
 import argparse
-import base64
 import contextlib
 import ctypes
 import fnmatch
@@ -147,10 +146,13 @@ sys.path[:] = [
 from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
     PREPARE_ENV,
     REVIEWER_ARGS,
+    STAGE_ENV,
     AttestedOutput,
     brief_check,
+    credential_forms,
 )
 from sortyard.services.worker import _sealed_input as sealed_input  # noqa: E402
+from sortyard.services.worker import login_secrets as codex_tokens  # noqa: E402
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
@@ -654,13 +656,18 @@ class Prepared(AgentError):
 def prepare_codex(prompt: str, auth: str) -> None:
     """In a sealed mode under the worker (`PREPARE_ENV`): write Codex's home and login, and
     say, on the last line, the part this command adds after the brief and Codex's environment.
-    The worker runs Codex, writes it the brief it sealed and then this part, and removes the
-    home when Codex ends; this command never sees Codex's input or answer."""
+    The worker runs Codex, gives it the brief it sealed and then this part, and removes the
+    home when Codex ends; this command never sees Codex's input or answer. The home, with the
+    login, is made only in the memory-backed stage the worker made for it (`STAGE_ENV`), which
+    the worker removes whatever this command does or prints."""
     brief = SEALED["brief"].decode("utf-8", "replace")
     if not prompt.startswith(brief):
         raise AgentError("the prompt does not start with the sealed brief")
     home = agent_home()
-    codex_home = pathlib.Path(tempfile.mkdtemp(dir=home, prefix="codex-home-"))  # 0700
+    stage = os.environ.get(STAGE_ENV)
+    if not stage or not pathlib.Path(stage).is_dir():
+        raise AgentError("no stage from the worker for the reviewer's login; it is not written")
+    codex_home = pathlib.Path(tempfile.mkdtemp(dir=stage, prefix="codex-home-"))  # 0700
     try:
         login_unreadable(codex_home / "auth.json")
         written = os.open(
@@ -806,30 +813,6 @@ class Stopped(AgentError):
         self.status = 128 + signum
 
 
-def credential_forms(token: str) -> tuple[bytes, ...]:
-    """The credential as bytes, and what it looks like inside base64 text.
-
-    Base64 turns three bytes into four characters, so the same bytes read differently at each
-    of the three positions they can start at. For each position, and for the standard and the
-    URL-safe alphabet, this gives the characters that depend on the credential alone: they are
-    present whatever surrounds it.
-    """
-    raw = token.encode()
-    if not raw:
-        return ()
-    forms = {raw}
-    for offset in range(3):
-        encoded = base64.b64encode(b"\0" * offset + raw).rstrip(b"=")
-        # Leading characters mix in the bytes before the credential; the last character mixes
-        # in the byte after it unless the credential ends on a three-byte boundary.
-        start = (0, 2, 3)[offset]
-        end = len(encoded) - (0 if (offset + len(raw)) % 3 == 0 else 1)
-        core = encoded[start:end]
-        if len(core) >= 16:
-            forms.update({core, core.replace(b"+", b"-").replace(b"/", b"_")})
-    return tuple(sorted(forms, key=len, reverse=True))
-
-
 def set_credential(*tokens: str) -> None:
     """Scrub these credentials (and their base64 forms) from everything printed from now on."""
     global _FORMS
@@ -840,26 +823,6 @@ def set_credential(*tokens: str) -> None:
 def add_credential(*tokens: str) -> None:
     """Scrub these as well as the credentials already known."""
     set_credential(*(form.decode() for form in _FORMS), *tokens)
-
-
-def codex_tokens(auth: str) -> list[str]:
-    """The secrets of a Codex login (auth.json): the whole text and each token in it."""
-    found = [auth.strip()] if len(auth.strip()) >= 16 else []
-    try:
-        doc = json.loads(auth)
-    except ValueError:
-        return found
-    if not isinstance(doc, Mapping):
-        return found
-    tokens = doc.get("tokens") if isinstance(doc.get("tokens"), Mapping) else {}
-    for value in (
-        doc.get("OPENAI_API_KEY"),
-        *(tokens.get(name) for name in ("id_token", "access_token", "refresh_token")),
-    ):
-        # A real token is long; a stub of a few characters would cut every word it is in.
-        if isinstance(value, str) and len(value.strip()) >= 16:
-            found.append(value.strip())
-    return found
 
 
 def codex_login(auth: str) -> bool:
