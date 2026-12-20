@@ -520,6 +520,42 @@ def test_case_1_a_release_interrupted_before_the_delete_is_finished_by_the_next_
             assert _deletions(connect, name) == [RESUMED]
 
 
+@pytest.mark.parametrize("stage", ["spec", "design", "design-review"])
+@requires_postgres
+def test_case_1_an_unbound_jobs_resumed_release_is_audited_by_the_worker_for_its_own_stage(
+    stage: str,
+) -> None:
+    """CASE 1 (review run 6, finding 3): a spec, design or design-review Job has no run
+    binding, yet the production audit recorder (`credential_precedence.worker_acts`, as the
+    kernel wires it) still records its resumed release: one `delete` entry by the worker's
+    service account on behalf of the workspace's system principal, naming the Job's own stage
+    and no run."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            name = _launched(w, launcher, stay, stage)
+            w.cluster.finish(name, result("built"), condition=False)
+            w.cluster.fail(name)
+            _crash_before_delete(w, launcher, name)
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s"
+                    " AND doc -> 'after' ->> 'job' = %s",
+                    [TENANT, name],
+                ).fetchall()
+            docs = [row[0] for row in rows]
+            assert [doc["action"] for doc in docs] == ["delete"], docs
+            (doc,) = docs
+            assert doc["actor"] == {"id": "sortyard-worker", "kind": "agent"}
+            assert doc["on_behalf_of"] == {"id": "system", "kind": "system"}
+            assert doc["after"]["stage"] == stage and doc["after"]["reason"] == RESUMED
+            assert doc.get("run_id") is None
+
+
 @requires_postgres
 def test_case_1_a_completed_job_whose_let_go_pod_is_still_listed_is_finished_and_recorded() -> None:
     """CASE 1: a Job that completed is swept and the kernel crashes before the delete; its pod,
