@@ -3128,8 +3128,9 @@ class Launcher:
         item's record, which a relink or request may have moved on since. A plain Job is
         always made with that annotation, and its stay's run records `brief: plain` (migration
         0054) before the Job is made. So missing evidence is read explicitly: a readable Job
-        without the annotation was made by a kernel before plain briefs existed (a normal
-        review, a verify round's as any); a Job no longer readable is plain only when its
+        without the annotation was made by a kernel before plain briefs existed, a normal
+        review (a launch that finds it, or fails it over, never marks it later: `_start`'s
+        `fresh`); a Job no longer readable is plain only when its
         stay's run records so. Never inferred from the latest refusal."""
         held = self._jobs.get(name)
         if held:
