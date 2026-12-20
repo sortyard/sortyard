@@ -193,7 +193,7 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     assert "leak" not in escalated["detail"]["reason"]  # finding keys are withheld from reads
     # An earlier finding of a blocking kind, re-raised, holds for a person (the lead, 12-08
     # 10:00 AM ET): a fixer that answered it "fixed" without fixing it does not merge it.
-    old = {"head": "a" * 40, **done}
+    old: dict[str, Any] = {"head": "a" * 40, **done}
     old["findings"] = [{"id": "H0.0", "key": "keep-me", "text": "t", "kind": "security"}]
     held = fix_diff_bounded({"outcome": "findings", "detail": old}, earlier, None)
     assert held is not None and held["outcome"] == "unrunnable"
@@ -203,7 +203,7 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     # An earlier security finding re-raised but moved by the scope to `noticed` holds as well,
     # whether the diff review's verdict was findings or approve.
     grave = [{"key": "keep-me", "text": "t", "kind": "security"}, {"key": "done", "text": "t"}]
-    outside = {"head": "a" * 40, "findings": [], **done}
+    outside: dict[str, Any] = {"head": "a" * 40, "findings": [], **done}
     outside["noticed"] = [{"id": "H0.0", "key": "keep-me", "text": "t"}]
     for verdict in ("findings", "approved"):
         hidden = fix_diff_bounded({"outcome": verdict, "detail": outside}, grave, None)
@@ -360,7 +360,7 @@ def test_a_re_raised_earlier_security_finding_keeps_its_kind_in_the_hold() -> No
     from sortyard.lane.worker import fix_diff_bounded
 
     earlier = [{"key": "token-in-log", "text": "t", "kind": "security"}]
-    again = {"head": "a" * 40}
+    again: dict[str, Any] = {"head": "a" * 40}
     again["findings"] = [{"id": "H0.0", "key": "token-in-log", "text": "u", "kind": "other"}]
     held = fix_diff_bounded({"outcome": "findings", "detail": again}, earlier, None)
     assert held is not None and held["outcome"] == "unrunnable"
