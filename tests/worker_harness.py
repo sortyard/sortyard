@@ -540,9 +540,16 @@ elif action.startswith("review-security-refuse-plain:"):
         else:
             print(json.dumps(approve))
     elif "fix-diff-review" in text:
-        print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
-        print(json.dumps({"refused": {"reason": "flagged"}}))
-        sys.exit(76)
+        # Only the first review of a fix's diff is refused; a later one (a normal round after a
+        # person's direct) approves, answering the findings it was handed.
+        count = seen.with_name(seen.name + ".diffs")
+        runs = int(count.read_text()) if count.exists() else 0
+        count.write_text(str(runs + 1))
+        if runs == 0:
+            print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
+            print(json.dumps({"refused": {"reason": "flagged"}}))
+            sys.exit(76)
+        print(json.dumps(approve))
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "zz-earlier-key", "text": "EARLIER-FINDING-TEXT logs a token.",

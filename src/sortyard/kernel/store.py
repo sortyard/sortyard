@@ -625,7 +625,8 @@ class Items:
 
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
-        recorded that transition: what a review of the fix's diff checks the fix answers (rule
+        recorded that transition (a plain retry's approval with them open skips: it answers
+        none of them): what a review of the fix's diff checks the fix answers (rule
         fix-diff-review). A review that rule held counts: a person's direct sends its held
         findings to the fix, so the review after that fix checks those. Empty when no review
         sent findings to a fix, or when the last verdict was an approval (commits after it are
@@ -642,6 +643,9 @@ class Items:
                 "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
                 "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
                 "  'unanswered-after-fix')"
+                # A plain retry's approval with earlier findings open answers none of them
+                # (sy-plain-retry-fresh-review): they stay the item's open findings.
+                "    AND COALESCE((r.detail->'plain'->>'open')::int, 0) = 0"
                 "  UNION ALL"
                 "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"

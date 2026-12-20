@@ -1271,6 +1271,8 @@ def filed_finding(filed: Mapping[str, Any] | None) -> list[str]:
 # finding text, key or ID (no earlier findings, no filed finding, no scope-growth entries), and
 # its verdict never answers or closes an earlier finding (`plain_bounded`). Its run records it.
 PLAIN_BRIEF, PLAIN = "plain_brief", "plain"
+# The brief a review Job was given, on its choice annotation (`CHOSEN`): `plain` or `review`.
+GIVEN_BRIEF, REVIEW_BRIEF = "brief_given", "review"
 # What a plain retry's stay detail keeps for its brief: its head, the blocking kinds and the
 # outcomes it takes; never earlier findings, a fix's diff or scope growth.
 PLAIN_KEEPS = frozenset({"head", "blocking", "outcomes"})
@@ -1296,9 +1298,7 @@ def _plain_review(made: dict[str, Any], work: Work, detail: Mapping[str, Any]) -
         made["blocking"] = kinds
     named = " or ".join(f'"{k}"' for k in kinds)
     return [
-        f"This is a code review of the change on {made['branch']} against {work.base}. "
-        "The item's spec:",
-        json.dumps(made["spec"], indent=2, sort_keys=True),
+        f"This is a code review of the change on {made['branch']} against {work.base}.",
         f"Findings of kind {named} block the merge." if kinds else "No finding blocks the merge.",
         PLAIN_DATA + " End your answer with one line holding a single JSON object:",
         PLAIN_ANSWER.replace("{named}", named or '"other"').replace("{{", "{").replace("}}", "}"),
@@ -1331,6 +1331,9 @@ def plain_bounded(
         return {**reply, "detail": {**detail, "plain": record}}
     if not still and not own and not cut:
         noticed = [*(detail.get("noticed") or []), *findings]
+        # Earlier findings that block nothing stay open as they were: the item's record of open
+        # findings skips a plain approval (`Items.last_findings`, the findings view's `open`).
+        record["open"] = len(earlier)
         return {"outcome": "approved", "detail": {**said, "noticed": noticed, "plain": record}}
     outcome = (
         UNANSWERED_AFTER_FIX
@@ -1348,8 +1351,13 @@ def plain_bounded(
         "outcome": outcome,
         "detail": {
             **said,
+            # Held as a review of a fix's diff holds (rule fix-diff-review): the findings view
+            # lists the round, and a person's answer hands the fix the held list whole.
+            "rule": FIX_DIFF_RULE,
             "cause": UNANSWERED_AFTER_FIX,
-            "findings": [*still, *own],
+            # Every earlier finding still open, as its record has it (blocking or not: none is
+            # answered here), then its own blocking ones.
+            "findings": [*(dict(f) for f in earlier), *own],
             "noticed": [
                 *(detail.get("noticed") or []),
                 *(f for f in findings if f not in own),
@@ -1422,6 +1430,9 @@ def brief(
     plain = mode == REVIEW and detail.get(PLAIN_BRIEF) is True
     if plain:  # sy-plain-retry-fresh-review: nothing more than the plain review
         made["brief"] = PLAIN
+        # Not even the item's spec (CASE 3): a follow-up's spec names the finding it follows up
+        # (its source item, review run and finding index), so the brief carries none of it.
+        del made["spec"]
         if layer is not None:
             made[PROJECT_AGENT_KEY] = layer
         lines = lines[:3] + _plain_review(made, work, detail)
@@ -3070,11 +3081,16 @@ class Launcher:
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
-        if MODES[state] == REVIEW and self._plain(tenant, item, call.get("detail")):
-            # sy-plain-retry-fresh-review: the one review after a refusal of this same head
+        if MODES[state] == REVIEW and GIVEN_BRIEF not in chosen:  # a failover keeps the first's
+            plain_now = self._plain(tenant, item, call.get("detail"))
+            chosen[GIVEN_BRIEF] = PLAIN if plain_now else REVIEW_BRIEF
+        if MODES[state] == REVIEW and chosen.get(GIVEN_BRIEF) == PLAIN:
+            # sy-plain-retry-fresh-review: the one review after a refusal of this same head. The
+            # brief the Job is given is kept on its choice (`GIVEN_BRIEF`), which alone its result
+            # is judged by (`_given_brief`), whatever the item's record says by then.
             plain = {k: v for k, v in (call.get("detail") or {}).items() if k in PLAIN_KEEPS}
             if "recorded" in (call.get("detail") or {}):  # its head pinned as any review's
-                plain["recorded"] = None  # (never a list: a verify round is not a plain one)
+                plain["recorded"] = None  # (a verify round's recorded findings: never given)
             call = {**call, "detail": {**plain, PLAIN_BRIEF: True}}
         layer = chosen[PROJECT_AGENT_KEY]
         made = brief(MODES[state], work, call, self._config, chosen["agent"], layer, False)
@@ -3155,14 +3171,28 @@ class Launcher:
             facts["agent_seconds"] = made["agent_seconds"]
             self._traced.started(tenant, item, dispatch, attempt, name, facts)
 
+    def _given_brief(self, stay: Payload, name: str) -> bool:
+        """Whether the review Job `name` of `stay` was given the plain brief: as its own choice
+        annotation records it (`GIVEN_BRIEF`, set when it was made), never recomputed from the
+        item's record, which a relink or request may have moved on since. Only a Job no longer
+        readable, or one made before the brief was recorded on it, falls back to its stay's run
+        record (`brief`, migration 0054) and then to the launch's own test."""
+        held = self._jobs.get(name)
+        given = _kept(held).get(GIVEN_BRIEF) if held else None
+        if given in (PLAIN, REVIEW_BRIEF):
+            return bool(given == PLAIN)
+        detail = stay.get("detail")
+        if isinstance(detail, Mapping) and detail.get("brief") == PLAIN:
+            return True
+        return self._plain(str(stay["tenant"]), str(stay["item"]), detail)
+
     def _plain(self, tenant: str, item: str, detail: Any) -> bool:
         """Whether a review stay of `detail` follows a refused review of its same head: the one
-        plain retry (sy-plain-retry-fresh-review). A verify round (SY-DEC-024) is never one."""
+        plain retry (sy-plain-retry-fresh-review), a verify round's (SY-DEC-024) as any other."""
         detail = detail if isinstance(detail, Mapping) else {}
         head = detail.get("head")
         return (
             self._refused_head is not None
-            and not isinstance(detail.get("recorded"), list)
             and isinstance(head, str)
             and _HEAD.fullmatch(head) is not None
             and self._refused_head(tenant, item) == head
@@ -3532,16 +3562,16 @@ class Launcher:
         accepted = given.get("accepted_growth") if isinstance(given, Mapping) else None
         if MODES.get(state) == REVIEW and reply["outcome"] == "findings" and not recovered:
             reply = self._whole(stay, name, status.message, reply)
-        if MODES.get(state) == REVIEW and self._plain(tenant, item, stay.get("detail")):
+        if MODES.get(state) == REVIEW and self._given_brief(stay, name):
             # sy-plain-retry-fresh-review: a fresh review; its verdict answers no earlier finding
             reply = scoped(reply, self._lookup(tenant, item))
             detail = stay.get("detail") or {}
-            since = self._reviewed_commit(tenant, item) if self._reviewed_commit else None
-            after = since is not None and since != detail.get("head")  # a verdict before it
-            found = self._last_findings(tenant, item) if self._last_findings and after else []
+            # Every finding open before it, whatever head it is on: a head that matches the last
+            # verdict's commit (a fix that replied with no commit) settles none of them.
+            found = self._last_findings(tenant, item) if self._last_findings else []
             # After a fix round (findings sent to it, or a person's acceptance at a scope-growth
             # stop), as the launch judged it for a normal review of the fix's diff.
-            fixed = bool(found) or (after and self._accepted_scope(tenant, item))
+            fixed = bool(found) or self._accepted_scope(tenant, item)
             takes = detail.get("outcomes")
             reply = plain_bounded(reply, found, fixed, takes)
             if fixed and reply is not None and reply.get("outcome") == "approved":
