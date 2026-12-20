@@ -145,7 +145,6 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
-    CHECKED,
     AttestedOutput,
     brief_check,
 )
@@ -602,10 +601,10 @@ class AgentError(Exception):
 # as read, before anything reads it (`SEALED["brief"]`), and Codex is given those bytes
 # unchanged, at the start of its standard input; what this command adds follows them, apart.
 # Before Codex runs, its whole input, on a sealed memfd, is checked: the brief against the
-# worker's seal, the rest against the seal of the part this command added, and the check line
-# (`CHECKED`, with both seals) is the first line this command writes, which the worker requires
-# and seals. On a mismatch Codex never runs, and this command exits TAMPERED_STATUS with
-# `{"tampered":{..}}` last on its output, which the worker reports.
+# worker's seal, the rest against the seal of the part this command added. On a mismatch Codex
+# never runs, and this command exits TAMPERED_STATUS with `{"tampered":{..}}` last on its output,
+# which the worker reports. The worker's own check is of the bytes it writes to this command's
+# stdin (sortyard `_start`); nothing this command says stands in for it.
 BRIEF_SHA256_ENV, BRIEF_BYTES_ENV = "SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES"
 TAMPERED_STATUS = 77
 SEALED_MODES = ("review", "design", "design-review")
@@ -637,8 +636,8 @@ def brief_given(stdin: bytes) -> None:
 
 def codex_input(given: bytes) -> int:
     """Codex's standard input in a sealed mode: `given` on a sealed memfd, checked as Codex
-    will read it (the sealed brief, then this command's part, sealed here), with the check line
-    written first on this command's output. `Tampered` on a mismatch: Codex never runs."""
+    will read it (the sealed brief, then this command's part, sealed here). `Tampered` on a
+    mismatch: Codex never runs."""
     brief = SEALED["brief"]
     if not given.startswith(brief):
         raise Tampered(brief_check(given, os.environ.get(BRIEF_SHA256_ENV), "-1") or {})
@@ -658,8 +657,6 @@ def codex_input(given: bytes) -> int:
     except BaseException:
         os.close(fd)
         raise
-    line = {CHECKED: {"brief": seal_of(data[: len(brief)]), "added": added}}
-    print(json.dumps(line, sort_keys=True), flush=True)
     return fd
 
 

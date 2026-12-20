@@ -326,11 +326,6 @@ class Case(unittest.TestCase):
             text=True,
             timeout=60,
         )
-        # The check line written before Codex ran (the brief seal) is kept apart from the answer.
-        done.checked = None
-        first, _, rest = done.stdout.partition("\n")
-        if first.startswith('{"brief-checked"'):
-            done.checked, done.stdout = json.loads(first)["brief-checked"], rest
         return done
 
     def agent_argv(self, mode, limit="20", *args):
@@ -1346,18 +1341,8 @@ class BriefSeal(Case):
                     hashlib.sha256(given[:size]).hexdigest(), seal["SORTYARD_BRIEF_SHA256"]
                 )
                 self.assertGreater(len(given), size)  # the command's own part, after it
-                # Its own part is sealed too, in the check line written before Codex ran.
-                added = given[size:]
-                self.assertEqual(
-                    done.checked,
-                    {
-                        "brief": {"sha256": seal["SORTYARD_BRIEF_SHA256"], "bytes": size},
-                        "added": {
-                            "sha256": hashlib.sha256(added).hexdigest(),
-                            "bytes": len(added),
-                        },
-                    },
-                )
+                # Nothing this command writes reports the check: the worker makes its own.
+                self.assertNotIn("brief-checked", done.stdout)
 
     def test_no_seal_and_a_brief_altered_into_one_it_cannot_read_are_tampered(self):
         """Without the worker's seal the command does not run Codex; and a brief altered so that
@@ -1385,7 +1370,6 @@ class BriefSeal(Case):
                     )
                     self.assertEqual(done.returncode, 77, done.stderr)
                     self.assertFalse(self.claude_ran())
-                    self.assertIsNone(done.checked)
                     said = json.loads(done.stdout.strip().splitlines()[-1])
                     self.assertIn("stdin", said["tampered"])
 

@@ -8,9 +8,9 @@ text on standard input, as it runs any agent command:
                                    then answer what the brief asks (SY-DEC-043, the shipped
                                    one-pass workflow): a fix's answer to each finding handed in
     agent.py review                check the brief at its standard input against the seal the
-                                   worker gives it (SORTYARD_BRIEF_SHA256, SORTYARD_BRIEF_BYTES)
-                                   and say so first, as a lane's wrapper does (`sortyard-worker
-                                   gate`; sy-review-seal-at-stdin), then answer with an approval,
+                                   worker gives it (SORTYARD_BRIEF_SHA256, SORTYARD_BRIEF_BYTES),
+                                   as a lane's wrapper does (sy-review-seal-at-stdin), then
+                                   answer with an approval,
                                    the way a reviewer is asked to; a brief that is not the sealed
                                    one is answered as tampered (exit 77), with no verdict
 
@@ -57,7 +57,7 @@ def part(data: bytes) -> dict[str, object]:
 
 def brief_checked(data: bytes) -> bool:
     """Whether `data`, the whole standard input, is the brief the worker sealed (it adds no part
-    of its own); the check line first on the output when it is, else the tampered line."""
+    of its own); the tampered line when it is not."""
     sealed, size = (
         os.environ.get("SORTYARD_BRIEF_SHA256", ""),
         os.environ.get("SORTYARD_BRIEF_BYTES"),
@@ -66,7 +66,6 @@ def brief_checked(data: bytes) -> bool:
         found = {"stdin": part(data)["sha256"], "sealed": sealed, "reason": "not the sealed brief"}
         print(json.dumps({"tampered": found}), flush=True)
         return False
-    print(json.dumps({"brief-checked": {"brief": part(data), "added": part(b"")}}), flush=True)
     return True
 
 
