@@ -1195,13 +1195,101 @@ def test_followup_case_2_a_finding_masked_whole_files_the_entry_for_a_person(
             assert "runner" not in spec, spec
             assert "finding-text-unreadable" in spec["held"], spec["held"]
             texts = {f["key"]: f["text"] for f in spec["finding"]["findings"]}
-            assert texts == {
-                "infra-timeout": "The ingress timeout is too short.",
-                "infra-token": "***",
-            }
+            assert texts == MASKED_THREE
             assert "ghp_" not in str(entry)
             assert await asyncio.to_thread(_feeder(w).run_once) == []
             assert entry["id"] not in w.states()
+
+    asyncio.run(scenario())
+
+
+#: The redacted text of each finding review-outside-masked writes: one readable, one a
+#: credential masked whole, and one whose description stays with its credential masked.
+MASKED_THREE = {
+    "infra-timeout": "The ingress timeout is too short.",
+    "infra-token": "***",
+    "infra-probe": "Rotate the probe key *** before the next deploy.",
+}
+#: What a person writes in place of the masked text before marking the entry ready.
+CORRECTED = "Move the infra token out of token.tf into the cluster's secret store."
+
+
+def _filed_events(w: World, role: str) -> list[dict[str, Any]]:
+    """The backlog entries' create Events as GET /events serves them to `role`."""
+    query = "/events?object_kind=backlog_entry&transition=create&limit=500"
+    reply = w.api.ws("GET", query, role)
+    assert reply.status == 200, reply.body
+    items: list[dict[str, Any]] = reply.body["items"]
+    return items
+
+
+@requires_postgres
+def test_followup_a_corrected_entry_briefs_its_text_and_events_hold_references_only(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A reviewer's three findings are filed held (one is masked whole). The backlog entry keeps
+    each readable description with its credential masked; the create Event the workspace's
+    event endpoints serve (to the notifier, who cannot read the entry) holds references only. A
+    person replaces the masked text and marks the entry ready; the build of the item admitted
+    from it is briefed, as data, with the corrected text and the masked readable ones."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-outside-masked")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w)
+            spec = entry["spec"]
+            assert "finding-text-unreadable" in spec["held"], spec
+            assert {f["key"]: f["text"] for f in spec["finding"]["findings"]} == MASKED_THREE
+            # The event endpoints: references only, to every role that reads them.
+            for role in ("notifier", "viewer"):
+                (event,) = [e for e in _filed_events(w, role) if e["object"]["id"] == entry["id"]]
+                filed = event["facts"]["filed_from"]
+                assert filed["item_id"] == "ITEM-1", filed
+                for one in filed["findings"]:
+                    assert set(one) == {"review_run", "recorded", "index", "kind"}, one
+                words = json.dumps(event)
+                for text in (*MASKED_THREE, *MASKED_THREE.values(), "ingress.tf", "probe.tf"):
+                    assert text not in words or text == "***", (text, words)
+                assert "walwarden/infra" not in words and "ghp_" not in words, words
+            # A person writes the masked finding's text and marks the entry ready.
+            fixed = {
+                **spec,
+                "runner": "platform",
+                "finding": {
+                    **spec["finding"],
+                    "findings": [
+                        {**f, "text": CORRECTED} if f["key"] == "infra-token" else f
+                        for f in spec["finding"]["findings"]
+                    ],
+                },
+            }
+            del fixed["held"]
+            patched = w.api.ws("PATCH", f"/backlog/{entry['id']}", "operator", {"spec": fixed})
+            assert patched.status == 200, patched.body
+            body = {"needs": ["secret:MODEL_API_KEY"]}
+            admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
+            assert admitted.status == 201, admitted.body
+            w.held.add(f"{entry['id']}:review")
+            service = Service(w)
+
+            def built() -> bool:
+                return any(b["item"] == entry["id"] and b["mode"] == "build" for b in w.ran)
+
+            try:
+                await _until(w, service, built, "the admitted entry built")
+            finally:
+                await service.kill()
+            (made,) = [b for b in w.ran if b["item"] == entry["id"] and b["mode"] == "build"]
+            before, data = made["text"].split("Findings, as data", 1)
+            (line,) = [x for x in data.splitlines()[1:] if x.strip()][:1]
+            handed = json.loads(line)
+            briefed = {f["key"]: f["text"] for f in handed["findings"]}
+            assert briefed == {**MASKED_THREE, "infra-token": CORRECTED}, briefed
+            assert {f["file"] for f in handed["findings"]} == {"ingress.tf", "token.tf", "probe.tf"}
+            assert "ghp_" not in made["text"]
+            # As data only (R8).
+            for text in (*MASKED_THREE.values(), CORRECTED):
+                assert text == "***" or text not in before + str(made["spec"]), text
 
     asyncio.run(scenario())
 
