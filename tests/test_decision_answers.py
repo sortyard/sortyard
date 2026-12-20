@@ -799,6 +799,7 @@ def test_re_scope_of_an_undeclared_need_carries_only_the_findings_the_new_scope_
 
 # sy-noncode-route, CASE 13: no build path for a non-code item.
 NONCODE_SPEC = {
+    "runner": "local-agent",
     "workflow": "noncode",
     "outcome": "a written answer",
     "acceptance": [{"test": "artifact:answer", "name": "the answer"}],

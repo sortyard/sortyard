@@ -3258,7 +3258,13 @@ def admit_follow_up(
     places = [f["index"] for f in closes]
     stay = closes[0].get("stay") if closes else None
     where = f"stay {stay} of {item_id}" if isinstance(stay, int) else item_id
+    runner = original.get("runner")
+    if not (isinstance(runner, str) and runner.strip()):
+        runner = admission.PLATFORM_RUNNER
     spec: Doc = {
+        # Admission refuses a spec with no runner (sy-admission-checks-warn): the follow-up
+        # runs as its item did, a legacy item of none as the queue's own (platform).
+        "runner": runner,
         "outcome": (
             f"The {len(closes)} review finding(s) deferred from {item_id} are fixed: the findings"
             f" at places {places} of the fix round of {where}, read with getItemFindings and"
