@@ -586,7 +586,7 @@ def test_case_3_a_retry_recovers_the_busy_skipped_id_it_started_not_the_freed_on
     assert reply.status == 201, reply.body
     assert reply.body["item"]["id"] == "fd-busy-v3"
     assert reply.body["entry"]["item_id"] == "fd-busy-v3"
-    assert starts.sent[before:] == ["fd-busy-v3"]  # the run the engine kept, recovered: no new start
+    assert starts.sent[before:] == ["fd-busy-v3"]  # the kept run, recovered: no new start
     assert "fd-busy-v2" not in item_ids(api)
     again = admit_entry(api, "fd-busy")
     assert again.status == 200 and again.body["entry"]["item_id"] == "fd-busy-v3"
