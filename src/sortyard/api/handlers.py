@@ -4572,8 +4572,11 @@ def read_entry(
 
 
 def entry_doc(row: Mapping[str, Any]) -> Doc:
+    """An entry as the API answers it, with the warnings admission records for its spec
+    (`admission.warnings`, sy-admission-checks-warn): never refusals."""
     return {
         **row,
+        "warnings": admission.warnings(row["spec"]),
         "blocked_by": list(row["blocked_by"]),
         "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
@@ -5103,7 +5106,7 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    facts = {"item_id": item_id, "item": item}
+    facts = {"item_id": item_id, "item": item, "warnings": admission.warnings(entry["spec"])}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})
 

@@ -1434,6 +1434,12 @@ def brief(
         made["text"] = "\n".join(lines) + "\n"
         return made
     lines += filed_finding(work.filed)  # a review finding filed in the backlog
+    if mode in (BUILD, FIX) and (warned := admissions.warnings(work.spec)):
+        lines += [  # sy-admission-checks-warn: what admission warned of, never refused
+            "Admission admitted this spec with warnings (not refusals; where one matters to the"
+            " work, say so in your answer):",
+            *(f"- {warning}" for warning in warned),
+        ]
     if layer is not None:  # sy-project-agent-layer: one line names it
         made[PROJECT_AGENT_KEY] = layer
         lines.append(
