@@ -361,6 +361,7 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "01",
         "new": [],
+        "held_unread": 1,
         "noticed_dropped": 0
       },
       "agent_error": "the verify answer's fixed holds something other than true or false"
