@@ -581,6 +581,64 @@ def test_a_pin_without_a_request_is_reserved_before_a_start_so_a_lost_start_reco
 
 
 @requires_postgres
+def test_no_start_is_sent_before_requests_are_recorded_and_the_retry_after_recovers(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before migration 0054 a new item's start could not be shown, after a lost reply, to be
+    the retry's own: nothing is started (503, retryable). Once 0054 has run, the identical
+    retry records its request before its start, and when that start's reply is lost too, the
+    next identical retry reconciles to the same run (201, not 409)."""
+    api, starts, _ = recovering
+    monkeypatch.setattr(handlers, "pin_requests_ready", lambda conn: False)  # before 0054
+    starts.lost = False
+    waiting = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert waiting.status == 503, waiting.body
+    assert starts.sent == []  # no start without a committed request digest
+    assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404
+    monkeypatch.undo()  # migration 0054 lands
+    starts.lost = True  # the retry's start is taken, and its answer lost
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    assert starts.sent == ["ITEM-1"]
+    other = {**body("ITEM-1"), "spec": {**SPEC, "outcome": "Something else entirely."}}
+    assert api.ws("POST", "/items", "operator", other).status == 409
+    again = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert again.status == 201, again.body
+    assert starts.sent == ["ITEM-1"]  # the same run, read back; no second start
+
+
+@requires_postgres
+def test_a_pin_without_a_request_is_not_started_before_requests_are_recorded(
+    recovering: tuple[Api, RacingStarts, dict[str, bool]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pin kept without a request whose start the engine never took, retried before migration
+    0054: the request cannot be reserved, so no start is sent (503). After 0054 the identical
+    retry reserves it with its digest, and a lost reply to that start reconciles to its run."""
+    api, starts, _ = recovering
+    starts.lost = True
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    starts.started.clear()  # as if the engine never took that start
+    starts.tables.clear()
+    starts.sent.clear()
+    with api.db() as conn:  # as the release before 0054 left it
+        conn.execute("SET session_replication_role = replica")
+        conn.execute("UPDATE sortyard.item_pin SET request = NULL, markers = NULL")
+    monkeypatch.setattr(handlers, "pin_requests_ready", lambda conn: False)  # before 0054
+    for retry in (body("ITEM-1"), body("ITEM-1")):
+        waiting = api.ws("POST", "/items", "operator", retry)
+        assert waiting.status == 503, waiting.body
+        assert starts.sent == []  # no start without a committed request digest
+        assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404
+    monkeypatch.undo()  # migration 0054 lands
+    starts.lost = True
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    assert starts.sent == ["ITEM-1"]
+    again = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert again.status == 201, again.body
+    assert starts.sent == ["ITEM-1"]
+    assert [s[1] for s in starts.started] == ["ITEM-1"]
+
+
+@requires_postgres
 def test_an_identical_retry_is_the_same_item_whatever_was_adopted_since(
     api: Api, starts: FakeStarts
 ) -> None:
@@ -710,12 +768,15 @@ def test_a_retry_after_migration_0021_of_a_start_taken_before_it_admits_as_that_
     store._PINS_READY = False
     with api.db() as conn:  # the database before 0021, for the first attempt
         conn.execute("ALTER TABLE sortyard.item_pin RENAME TO item_pin_later")
-    try:
+    try:  # this release sends no start it cannot record the request of (migration 0054)
         assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+        assert starts.sent == []
     finally:
         with api.db() as conn:
             conn.execute("ALTER TABLE sortyard.item_pin_later RENAME TO item_pin")
         store._PINS_READY = False
+    starts.started.append((WS, "ITEM-1", "medium"))  # the release before 0021's start, taken
+    starts.tables["ITEM-1"] = states.shipped()
     first = states.to_record(starts.tables["ITEM-1"])
     assert first == states.to_record(states.shipped())
     adopt(api, THIRTY, project="proj-a")

@@ -4154,10 +4154,10 @@ def reserve(req: Request, asked: admission.Admission, pending: Pending) -> Pendi
     took) is this request's: if this start is taken and its answer lost, the retry can show the
     run to be its own (`reconcile`). A request recorded meanwhile by another retry is compared
     as any (`conflicting`): one asking for something else is refused, nothing started. Before
-    0054 nothing can be recorded, and the start is sent as the release before sent it."""
+    0054 nothing can be recorded, so nothing is started: 503, retried once it lands."""
     assert req.kernel is not None
     if not pin_requests_ready(req.conn):
-        return pending
+        raise awaiting_requests(asked)
     if req.kernel.connect is None:  # nothing can be committed ahead of the start
         raise conflict(
             f"{asked.item!r} has a pin whose request was not recorded (before migration 0054),"
@@ -4182,6 +4182,46 @@ def reserve(req: Request, asked: admission.Admission, pending: Pending) -> Pendi
         )
     conflicting(req, asked, row[0], row[1])
     return Pending(row[0], row[1])
+
+
+def awaiting_requests(asked: admission.Admission) -> ApiError:
+    """The answer to an admission whose start could not be shown, after a lost reply, to be
+    its own: the database cannot record the request a pin was kept for (before migration
+    0054). Retryable: nothing is started or written, and the same request admits once it lands."""
+    return ApiError(
+        503,
+        "Service Unavailable",
+        f"{asked.item!r} is not started until the database records the request its pin is kept"
+        " for (migration 0054): retry once it has run",
+        "migration",
+    )
+
+
+def require_request(req: Request, asked: admission.Admission) -> None:
+    """The one check before a new item's start is sent: the pin committed for its id (on a
+    connection of its own, so it outlives a rolled-back item) records this request's digest.
+    Then a start taken whose answer is lost is one the identical retry shows to be its own
+    (`reconcile`), never a run no retry can admit. Before migration 0054 (or 0021) nothing
+    records it, and nothing is started (`awaiting_requests`). A kernel that keeps no pins
+    (`Kernel.connect` None, in-process only) commits nothing ahead of a start."""
+    assert req.kernel is not None
+    if req.kernel.connect is None:
+        return
+    if not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
+        raise awaiting_requests(asked)
+    with req.kernel.connect() as conn:
+        row = conn.execute(
+            "SELECT request FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+            (asked.tenant, asked.item),
+        ).fetchone()
+    if row is None or row[0] is None:
+        raise awaiting_requests(asked)
+    if row[0] != request_digest(asked):
+        raise conflict(
+            f"{asked.item!r} was asked for with other content and its workflow may have started:"
+            " retry the same request, or admit under another id",
+            "different_request",
+        )
 
 
 def admit_under(
@@ -4346,6 +4386,8 @@ def admit(
     try:
         # An item admitted before pins starts again (only if its workflow is gone) as it was.
         started_on = table if table is not None else shipped()
+        if not recovered and created:
+            require_request(req, asked)  # every new item's start: its request is committed
         if not recovered and (created or not excluded):
             req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
     except ValueError:  # started by an earlier admission of the same item
