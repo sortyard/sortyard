@@ -8,12 +8,13 @@ repository and every need, every blocked_by link resolves to an item of the same
 the risk tier is one the state table has limits for. The rest are warnings, never refusals
 (`warnings`, sy-admission-checks-warn, owner I148): no outcome, an acceptance test without a
 name, an acceptance test's `user-flow` that is not `true`, a `feasibility` reference (`op:` or
-`field:`) that names no operation of the API or property of a packaged schema, and, for a
-spec carrying `runner: "platform"`, no named case (a `cases` entry beginning `CASE`), no `OUT OF SCOPE` entry, or a case containing a term an
-out-of-scope entry quotes in backticks (case-contradicts-scope). They are shown on the backlog
-entry and in the item's build brief. A platform spec that holds a doctrine rule or touches
-credentials, evidence, the chart or RBAC is refused (needs-local-agent), unless the state
-table designs risky items first (`designs_risky`, SY-DEC-046).
+`field:`) that names no operation of the API or property of a packaged schema, and, for a spec
+carrying `runner: "platform"`, no named case (a `cases` entry beginning `CASE`), no `OUT OF
+SCOPE` entry, or a case containing a term an out-of-scope entry quotes in backticks
+(case-contradicts-scope). They are shown on the backlog entry and in the item's build brief. A
+platform spec that holds a doctrine rule or touches credentials, evidence, the chart or RBAC is
+refused (needs-local-agent), unless the state table designs risky items first (`designs_risky`,
+SY-DEC-046).
 `check` gives every reason an item fails, not the first. `admit` writes the item, its links and
 its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
 again with the same content changes nothing; with other content it is refused, since a spec is
