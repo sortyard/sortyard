@@ -5,7 +5,7 @@ The Sortyard worker entry point (`sortyard-worker agent`, sortyard/sortyard
 src/sortyard/services/worker.py) runs this in the item's clone with the brief text on standard
 input, with no GitHub token:
 
-    estate-agent build|fix|review|spec|design|design-review [--limit SECONDS] [--model MODEL]
+    estate-agent build|fix|review|spec|design|design-review|draft|delivery-review [--limit SECONDS] [--model MODEL]
 
 build, fix   Claude Code works on the brief. Whatever it left uncommitted is committed on the
              checked-out branch; nothing is pushed (the worker's `push` container does that).
@@ -1763,6 +1763,11 @@ ANSWER_LINES = {
     "design-review": '{"design-review":"approved","checked":["..."]} or '
     '{"design-review":"revise","reason":"..."} or '
     '{"design-review":"to-doctrine","rule":"...","reason":"..."}',
+    # The non-code workflow's two (sy-noncode-delivery-jobs).
+    "draft": '{"deliverable":{"artifact":"...","text":"..."}} or {"needs-direction":"<why>"}',
+    "delivery-review": '{"delivery-review":"accepted"} or '
+    '{"delivery-review":"revise","reason":"..."} or '
+    '{"delivery-review":"unaccepted","reason":"..."}',
 }
 
 
@@ -1830,6 +1835,16 @@ def design_error(mode: str, answer: str) -> str:
         if said.get("design-review") in ("approved", "revise", "to-doctrine"):
             return ""
         return 'the design review answer names no "design-review" verdict'
+    if mode == "delivery-review":
+        if said.get("delivery-review") in ("accepted", "revise", "unaccepted"):
+            return ""
+        return 'the delivery review answer names no "delivery-review" verdict'
+    if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
+        return ""
+    if mode == "draft":
+        if isinstance(said.get("deliverable"), dict):
+            return ""
+        return 'the draft answer is neither {"deliverable": {..}} nor {"needs-direction": "<why>"}'
     if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
         return ""
     if not isinstance(said.get("design"), dict):
@@ -1878,7 +1893,7 @@ def worker_seconds() -> int | None:
 
 #: The modes that read and answer on Codex, committing nothing: the review, the spec stage
 #: (SY-DEC-045) and the design workflow's two (SY-DEC-046).
-READ_ONLY = ("review", "spec", "design", "design-review")
+READ_ONLY = ("review", "spec", "design", "design-review", "draft", "delivery-review")
 
 
 def worker_limit(given: int, mode: str) -> float:
