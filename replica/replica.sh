@@ -590,11 +590,33 @@ github_get() {
     printf '%s' "$out"
 }
 
-# merged_on_github ITEM: the item's pull request is merged, and its head is the commit the
-# worker Job pushed over git.
+# admission_branch ITEM: the branch the item's admission pushes to, sy/<item>@a<admission>
+# (lane.github.branch_of; sortyard/<item> before #387), where <admission> is its admission's
+# sequence number (item.position). The branch its latest push record names must be exactly
+# that one: the smoke fails otherwise.
+admission_branch() {
+    local position pushed branch
+    position=$(psql_value "SELECT i.position FROM sortyard.item AS i
+        WHERE i.workspace_id = '$LANE_WORKSPACE' AND i.id = '$1'")
+    [[ $position =~ ^[0-9]+$ ]] || die "item $1 has no admission position: '$position'"
+    branch="sy/$1@a$position"
+    pushed=$(psql_value "SELECT coalesce(doc -> 'after' ->> 'branch', '') FROM sortyard.audit_log
+        WHERE workspace_id = '$LANE_WORKSPACE' AND action = 'push'
+          AND doc -> 'object' ->> 'kind' = 'item' AND doc -> 'object' ->> 'id' = '$1'
+        ORDER BY recorded_at DESC LIMIT 1")
+    [[ $pushed == "$branch" ]] ||
+        die "item $1's latest push record names branch '$pushed', not its admission's $branch"
+    printf '%s' "$branch"
+}
+
+# merged_on_github ITEM: the item's pull request, on its admission's branch, is merged, and its
+# head is the commit the worker Job pushed over git.
 merged_on_github() {
-    local pull
-    pull=$(github_get "/_fake/pull?repository=$LANE_REPOSITORY&branch=sortyard/$1")
+    local pull branch
+    branch=$(admission_branch "$1") || exit 1
+    # The branch holds '/' and '@': sent percent-encoded, as a query value.
+    branch=${branch//\//%2F}
+    pull=$(github_get "/_fake/pull?repository=$LANE_REPOSITORY&branch=${branch//@/%40}")
     [[ $pull == *'"merged": true'* && $pull == *'"pushed": true'* ]] ||
         die "item $1 is merged in Sortyard but not on the fake GitHub: $pull"
     echo "    $1 merged: $pull"

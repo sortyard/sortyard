@@ -681,6 +681,91 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     host.fake.verify()
 
 
+def smoke_function(name: str) -> str:
+    """One shell function of replica.sh, as its text."""
+    found = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", SCRIPT.read_text(), re.M | re.S)
+    assert found is not None, name
+    return found[0]
+
+
+def merged_on_github(
+    url: str, item: str, position: str, pushed: str
+) -> subprocess.CompletedProcess[str]:
+    """The smoke's own `merged_on_github ITEM`, with the database's answers given (the item's
+    admission position, the branch its latest push record names) and GETs sent straight to
+    the fake GitHub instead of through a port-forward."""
+    script = "\n".join(
+        [
+            "set -euo pipefail",
+            "die() { printf 'replica: %s\\n' \"$*\" >&2; exit 1; }",
+            'psql_value() { case $1 in *audit_log*) printf %s "$PUSHED" ;;'
+            ' *) printf %s "$POSITION" ;; esac; }',
+            'github_get() { "$PYTHON" -I -c "$GET" "$URL$1" || die "fake GitHub: GET $1 failed"; }',
+            smoke_function("admission_branch"),
+            smoke_function("merged_on_github"),
+            f"LANE_REPOSITORY={REPOSITORY} LANE_WORKSPACE=ws",
+            'merged_on_github "$ITEM"',
+        ]
+    )
+    return subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            **{"URL": url, "ITEM": item, "POSITION": position, "PUSHED": pushed},
+            # curl -fsS: the body, or failure on an HTTP error.
+            "PYTHON": sys.executable,
+            "GET": "import sys, urllib.request as u; print(u.urlopen(sys.argv[1]).read().decode())",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_the_smoke_finds_the_pull_request_of_the_admissions_branch(
+    github: tuple[str, Any], tmp_path: pathlib.Path
+) -> None:
+    """sy-replica-smoke-red-since-1216: a worker Job pushes the item's admission branch,
+    sy/<item>@a<admission> (#387), and the kernel opens and merges its pull request; the
+    smoke's check finds that pull request merged on the pushed commit. Its push record naming
+    any other branch fails the smoke."""
+    url, _host = github
+    client = CheckOutput(APP_ID, PEM, base_url=url)
+    lane = capabilities.load(
+        (REPLICA / "lane.toml").read_text().replace("__WORKER_IMAGE__", WORKER_IMAGE)
+    )
+    agent = [sys.executable, str(REPLICA / "worker" / "agent.py")]
+    config = WorkerConfig(
+        agents={mode: [*agent, mode] for mode in ("build", "fix", "review")},
+        git_url=f"{url}/git/{{repository}}.git",
+    )
+    branch = "sy/replica-1-a@a7"
+    work = Work(lane, REPOSITORY, {"outcome": "a change is made"}, branch=branch)
+    takes = sorted(shipped().state("building").next)
+    call = {"tenant": "ws", "item": "replica-1-a", "dispatch": 1, "detail": {"outcomes": takes}}
+    write = client.token(REPOSITORY, {"contents": "write"})
+    status, text = run_worker(tmp_path / "job", brief("build", work, call, config), write.value)
+    built = json.loads(text)
+    assert status == 0 and built["outcome"] == "built", built
+    pulls = client.token(REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    client.open_pull(pulls, REPOSITORY, branch=branch, base="main", title="a", body="")
+    pull = client.find_pull(pulls, REPOSITORY, branch)
+    assert pull is not None and pull.head == built["head"]
+    assert client.merge(pulls, REPOSITORY, pull.number, pull.head, "squash")
+
+    done = merged_on_github(url, "replica-1-a", "7", branch)
+    assert done.returncode == 0, done.stdout + done.stderr
+    said = re.fullmatch(r" +replica-1-a merged: (\{.*\})\n", done.stdout)
+    assert said is not None, done.stdout
+    report = json.loads(said[1])
+    assert report["branch"] == branch and report["head"] == built["head"]
+    assert report["merged"] is True and report["pushed"] is True and report["open"] is False
+
+    # A push record of another branch than the admission's is not taken.
+    done = merged_on_github(url, "replica-1-a", "7", "sortyard/replica-1-a")
+    assert done.returncode != 0 and "not its admission's sy/replica-1-a@a7" in done.stderr
+
+
 @pytest.fixture
 def api() -> Iterator[Any]:
     yield from running_api()
@@ -850,7 +935,8 @@ def test_the_replica_admits_an_item_on_the_engine_on_postgres_and_sees_it_merged
     assert [item[-1] for item, _ in merged] == ["a", "b"], out
     for item, report in merged:
         told = json.loads(report)
-        assert told["branch"] == f"sortyard/{item}"
+        # Its admission's branch (#387): sy/<item>@a<admission>.
+        assert re.fullmatch(rf"sy/{item}@a\d+", told["branch"]), told
         assert told["merged"] is True and told["pushed"] is True and told["open"] is False
     # The kernel pod was deleted while the second item was in work, and another pod took over.
     # Mid-item: the script read the item in `building` with its build Job running, then deleted
