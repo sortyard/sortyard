@@ -124,8 +124,8 @@ def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
     it never runs); drafting's limit puts it to a person, who is offered no build, fix or check
     answer, and whose restart, rebuild, recheck or direct is refused 422."""
     quick = states.noncode_stage_text().replace(
-        'limit = "30m"\ndefault = { to = "decision" }\nreason = "draft-in-progress"',
-        'limit = "2s"\ndefault = { to = "decision" }\nreason = "draft-in-progress"',
+        'limit = "30m"\ndefault = { retry = 1, then = "decision" }\nreason = "draft-in-progress"',
+        'limit = "2s"\ndefault = { retry = 1, then = "decision" }\nreason = "draft-in-progress"',
     )
     assert quick != states.noncode_stage_text()
 
@@ -168,8 +168,8 @@ def _noncode_workflow(
     async def scenario() -> None:
         async with kernel(fakes, table) as k:
             identifier = await k.start("NC-W", table=table)
-            if late:  # drafting's author answers nothing: its limit passes
-                await k.idle_in(identifier, "drafting")
+            for _ in range(2 if late else 0):  # drafting's author answers nothing: its limit
+                await k.idle_in(identifier, "drafting")  # passes, its one retry's too (CASE 12)
                 await k.clock.advance(timedelta(minutes=31))
             await k.idle_in(identifier, "escalated")
 

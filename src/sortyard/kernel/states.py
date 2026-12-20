@@ -1078,7 +1078,7 @@ NONCODE_STAGE = """
 [states.drafting]
 owner = "author"
 limit = "30m"
-default = { to = "decision" }
+default = { retry = 1, then = "decision" }
 reason = "draft-in-progress"
 next = { drafted = "delivery-review", change = "{change}", needs-direction = "decision", \
 capacity = "waiting" }
@@ -1086,7 +1086,7 @@ capacity = "waiting" }
 [states.delivery-review]
 owner = "delivery-reviewer"
 limit = "30m"
-default = { to = "decision" }
+default = { retry = 1, then = "decision" }
 reason = "delivery-review-in-progress"
 next = { accepted = "delivered", revise = "drafting", unaccepted = "decision", \
 needs-direction = "decision", capacity = "waiting" }
@@ -1245,6 +1245,13 @@ def noncode_route_errors(table: StateTable) -> list[str]:
     for state in table.states.values():
         if state.owner in (AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER) and state.name not in stops:
             errors.append(f"{state.name} is a second delivery stop outside the route")
+        if state.name in stops and (state.default is None or state.default.kind != "retry"):
+            # CASE 12: a stale result gives no outcome; the stop's limit then takes one retry
+            # dispatch (which reads the latest spec), then a person: never a redispatch without
+            # end, nor a stop with no retry.
+            errors.append(f"{state.name}'s default is not one retry, then a person's decision")
+        elif state.name in stops and state.default is not None and state.default.retries != 1:
+            errors.append(f"{state.name}'s default retries {state.default.retries} times, not once")
         edges = [*state.next.items()]
         if state.default is not None and state.default.to is not None:
             edges.append(("default", state.default.to))

@@ -2680,6 +2680,35 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+DISPOSITIONS = ("accepted", "revise", "unaccepted")
+
+
+def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[str, Any]]:
+    """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7): each review stay's
+    committed disposition and its reason, the reviewer's prose, served here alone, through the
+    one masking every item read uses (`_masked`), numbered on from the item's other rounds."""
+    found: list[dict[str, Any]] = []
+    for n, row in enumerate(rows):
+        detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        before = rows[n - 1] if n else None
+        if before is None or row["cause"] != "outcome":
+            continue
+        if detail.get("disposition") not in DISPOSITIONS or detail.get("phase") != before["state"]:
+            continue
+        entry: dict[str, Any] = {
+            "kind": "delivery-review",
+            "sequence": before["sequence"],
+            "at": _when(before["left_at"]),
+            "verdict": detail["disposition"],
+            "findings": [],
+            "open": None,
+        }
+        if isinstance(reason := detail.get("reason"), str) and reason:
+            entry["reason"] = _masked(reason[:1000])
+        found.append({"round": after + len(found) + 1, **entry})
+    return found
+
+
 @handles("getItemFindings")
 def get_item_findings(req: Request) -> Reply:
     """An item's review, verify and fix rounds, each with its findings, their answers and the
@@ -2691,6 +2720,7 @@ def get_item_findings(req: Request) -> Reply:
     # from what listItemRuns would serve of each stay, never from more.
     rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
     known = [r["open"] for r in rounds if r["open"] is not None]
+    rounds += delivery_rounds(rows, len(rounds))
     return Reply(
         200,
         {"item_id": item_id, "open": known[-1] if known else None, "rounds": rounds},

@@ -3644,10 +3644,7 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
         assert ("launch", "drafting") in seen and ("_serial", "NC-1") in seen
         # Read-only, as a design Job's: its token reads, and no stored credential is mounted.
         assert all(permissions.get("contents") == "read" for _, permissions in w.tokens.minted)
-        made = json.dumps(w.cluster.get("job", draft))
-        assert "credential" not in json.loads(made)["metadata"].get("annotations", {}).get(
-            "sortyard.dev/choice", "{}"
-        )
+        assert "credential" not in made_with(w.cluster.get("job", draft))
         w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
         reviewer = owners["delivery-reviewer"]
         assert reviewer(call("NC-1", "delivery-review", 3, owner="delivery-reviewer")) is None
@@ -3658,3 +3655,41 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
         w.cluster.finish(review, result("accepted"))
         assert launcher.collect_all(TENANT, "NC-1") == []
         assert w.cluster.names("job") == []
+
+
+def test_a_noncode_job_takes_no_credential_store_secret_by_any_way() -> None:
+    """CASE 5, R1: a draft or delivery review Job (and every Job of a mode that takes no stored
+    credential) gets no Secret of the credential store, by a lane Secret reference under any
+    name, or a template's envFrom import, known by its prefix or by its credential label; a
+    Secret with no credential label passes as it does for a design Job."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest
+
+    lane = replace(LANE, secrets=("MEMO_TOKEN", "DEPLOY_TOKEN", "TRACE_LEVEL"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "MEMO_TOKEN": ("sortyard-credential-byok-anthropic", "default.ANTHROPIC_API_KEY"),
+            "TRACE_LEVEL": ("relabelled-store", "value"),
+        },
+    )
+    labels = {"deploy-token": {}, "relabelled-store": {"sortyard.io/credential": "true"}}
+    chosen = {
+        "agent": ["claude"],
+        "secrets": [],
+        "env_from": ["sortyard-credential-byos-claude", "relabelled-store", "provider-settings"],
+    }
+    for mode in ("draft", "delivery-review", "design"):
+        clean = label_check({**labels, "provider-settings": {}}.get)
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        env = {e["name"] for e in agent["env"]}
+        assert "DEPLOY_TOKEN" in env, (mode, env)
+        assert not {"MEMO_TOKEN", "TRACE_LEVEL"} & env, (mode, env)
+        imported = [e["secretRef"]["name"] for e in agent.get("envFrom", [])]
+        assert imported == ["provider-settings"], (mode, imported)
+    # A build Job's lane entries are as before: this rule is the no-stored-credential modes'.
+    job = manifest("j", lane, config, 60, {STAGE_LABEL: "build"}, chosen, label_check(labels.get))
+    (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    assert "MEMO_TOKEN" in {e["name"] for e in agent["env"]}
