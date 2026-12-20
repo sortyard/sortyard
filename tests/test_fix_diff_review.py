@@ -3632,7 +3632,7 @@ def test_held_answers_survive_scope_and_packing() -> None:
         },
     }
     work = type("W", (), {"scope": None, "repository": "o/r"})()
-    out = scoped(reply, work)  # type: ignore[arg-type]
+    out = scoped(reply, work)
     assert out is not None and out["outcome"] == "approved", out
     assert out["detail"]["held_answers"] == {"H1.0": True} and out["detail"]["held_unread"] == 1
     many = {f"H{n}.{n}": True for n in range(400)}

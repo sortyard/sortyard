@@ -374,6 +374,32 @@ elif action == "review-held-omit-security":
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "naming", "text": "A name could be clearer.", "kind": "other"},
             {"key": "leak", "text": "The change logs a token.", "kind": "security"}]}))
+elif action.startswith("review-held:"):
+    # sy-held-findings-by-id CASES 2-4: a first review's findings, then a review handed them by
+    # held ID that answers as the variant says.
+    variant = action.split(":", 1)[1]
+    handed = brief()
+    held = handed.get("held") or []
+    secret = ["ghp_" + t for t in ("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+                                   "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2")]
+    first = {
+        "twins": [{"key": "token-log", "text": "The log prints " + s, "kind": "security"}
+                  for s in secret],
+        "unknown": [{"key": "naming", "text": "A name could be clearer.", "kind": "other"}],
+        "reraise": [{"key": "naming", "text": "A name could be clearer.", "kind": "other"}],
+    }[variant]
+    if not held:
+        _print(json.dumps({"verdict": "findings", "findings": first}))
+    elif variant == "twins":  # answers the first held ID alone
+        _print(json.dumps({"verdict": "approve", "checked": ["the log"], "evidence": ["git log"],
+                           "held-answers": {held[0]: "removed"}}))
+    elif variant == "unknown":  # answers every held ID, and one the item does not hold
+        _print(json.dumps({"verdict": "approve", "checked": ["names"], "evidence": ["git log"],
+                           "held-answers": {**{h: "renamed" for h in held}, "H999.0": "fixed"}}))
+    else:  # re-raises the ordinary held finding by its ID as security
+        _print(json.dumps({"verdict": "findings", "findings": [
+            {"id": held[0], "key": "naming-leak", "kind": "security",
+             "text": "The new name is printed with the token.", "file": "feature.txt"}]}))
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")

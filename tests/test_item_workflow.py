@@ -3280,3 +3280,63 @@ def test_held_case_5_a_new_commit_after_an_approval_keeps_the_ordinary_diff_revi
     """CASE 5: A is approved, CI is red on A, the item is rebuilt as B: B's review is #459's
     ordinary review (handed no held findings, no fix-only rule), and B merges."""
     rebuilt_head_through_the_lane_runtime(tmp_path)
+
+
+@requires_postgres
+@pytest.mark.parametrize("variant", ["twins", "unknown", "reraise"])
+def test_held_cases_2_to_4_through_the_lane_runtime(tmp_path: pathlib.Path, variant: str) -> None:
+    """CASES 2-4 through the interpreter and launcher: the same commit reviewed again after a
+    fix round. CASE 2: two security reports alike after redaction are two held IDs; answering
+    one leaves the other open, for a person. CASE 4: a verdict naming an ID the item does not
+    hold answers nothing and is recorded unreadable, for a person. CASE 3: an ordinary held
+    finding re-raised by its ID as security becomes blocking; the item does not merge."""
+    from sortyard.kernel.preflight import close_gap
+    from sortyard.kernel.store import PgGapRegistry
+    from tests.api_harness import WS
+    from tests.runtime_harness import Service, drive, world
+
+    actions = {
+        "build": "commit-once:feature.txt",
+        "fix": "missing-once:repair.txt:service:cluster-api",
+        "review": f"review-held:{variant}",
+    }
+    ended = ("merged", "escalated", "withdrawn")
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=review_first_text(), actions=actions) as w:
+            gaps = PgGapRegistry(w.connect)
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w,
+                    service,
+                    lambda: bool(gaps.for_item(WS, "ITEM-1")) or w.states()["ITEM-1"] in ended,
+                    "a gap",
+                )
+                for gap in gaps.for_item(WS, "ITEM-1"):
+                    await close_gap(w.engine, gaps, gap.id)
+                await drive(w, service, lambda: w.states()["ITEM-1"] in ended, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            reviews = [b for b in w.ran if b["mode"] == "review"]
+            assert len(reviews) == 2, (path, reviews)
+            again = reviews[1]
+            assert "merged" not in path and path[-1] == "escalated", path
+            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+            fired = stop["fired"]
+            assert "fix_diff" in fired, (path, stop, again)
+            if variant == "twins":
+                assert len(again["held"]) == 2 and len(set(again["held"])) == 2, again
+                assert fired["outcome"] == "unanswered-after-fix", fired
+                assert fired["fix_diff"]["answered"] == [0], fired
+                assert fired["fix_diff"]["unanswered"] == [1], fired
+            elif variant == "unknown":
+                assert fired["outcome"] == "result-unreadable", fired
+                assert fired["fix_diff"]["answered"] == [], fired
+            else:
+                assert fired["outcome"] == "unanswered-after-fix", fired
+                assert fired["fix_diff"]["unanswered"] == [0], fired
+
+    asyncio.run(scenario())

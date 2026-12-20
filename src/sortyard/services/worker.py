@@ -2318,9 +2318,9 @@ def _report(
         if accepted is not None and verdict.get("outcome") in ("approved", "findings"):
             verdict = _with_accepted(verdict, accepted)
         held = brief.get("held")
-        answered = _held_answers(answer) if isinstance(held, list) and held else None
-        if answered is not None and verdict.get("outcome") in ("approved", "findings"):
-            verdict = _with_held_answers(verdict, *answered)
+        by_id = _held_answers(answer) if isinstance(held, list) and held else None
+        if by_id is not None and verdict.get("outcome") in ("approved", "findings"):
+            verdict = _with_held_answers(verdict, *by_id)
         return verdict
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)

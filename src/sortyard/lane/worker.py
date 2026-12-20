@@ -2052,8 +2052,8 @@ def fix_diff_bounded(
     seen = [*findings, *shown]
     # What each report claims to be: the held ID it names (`named` when the lane already gave it
     # its own, `fresh`-prefixed, ID: `with_held_ids`).
-    named = [_claim(f, fresh) for f in seen] + list(answers)
-    named = [n for n in named if n is not None]
+    claims = [_claim(f, fresh) for f in seen]
+    named = [n for n in claims if n is not None] + list(answers)
     unknown = sorted({n for n in named if n not in place})
     unread = detail.get("held_unread")
     unread = unread if isinstance(unread, int) and not isinstance(unread, bool) else 0
