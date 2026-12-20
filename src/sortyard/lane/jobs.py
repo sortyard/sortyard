@@ -843,14 +843,15 @@ class KubeJobs:
         # were held) a pod may have been removed with its results unread: never final.
         template = ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
         held = COLLECT_FINALIZER in (template.get("finalizers") or ())
-        # A Job proven never published (a probe's, whose pods are not held): made suspended for
-        # its stay (its stay-version), still suspended, and marked stay-closed, so nothing can
-        # publish it (`_publish` refuses, and the mark moved the version any earlier read had).
-        # Its controller has made no pod, and never will: read as one whose pods are held.
+        # A Job made suspended for its stay (its stay-version: every Job `launch` makes) and
+        # still suspended: its controller has made no pod unless it was published, and any pod
+        # it made is counted (`counted`, below). Read as one whose pods are held, whatever its
+        # template says (a probe made before probes held theirs), whatever marks it carries:
+        # whether its stay is closed is read in PostgreSQL by its release
+        # (`Launcher.release`), which keeps it while that stay is open.
         notes = (job.get("metadata") or {}).get("annotations") or {}
         unpublished = bool((job.get("spec") or {}).get("suspend")) and phase == RUNNING
-        unpublished = unpublished and STAY_CLOSED in notes and STAY_VERSION in notes
-        held = held or unpublished
+        held = held or (unpublished and STAY_VERSION in notes)
         # A container still running (or not yet terminated, an init container too) is not
         # final, whatever the pod's phase says: each pod is read with its containers' own
         # states, fresh (`_pod_final`).

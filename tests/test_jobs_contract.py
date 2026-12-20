@@ -1498,3 +1498,84 @@ def test_a_probe_whose_stay_closed_while_it_was_provisioned_is_collected_as_neve
             assert name not in w.cluster.names("configmap")
             assert credential_secret(name) not in w.cluster.names("secret")
             assert _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("held_open", [False, True])
+@requires_postgres
+def test_a_probe_created_after_its_stay_closed_is_collected_as_never_started(
+    held_open: bool,
+) -> None:
+    """The stay closes (its Jobs listed and marked, none yet, then closed in PostgreSQL)
+    before the probe Job's create lands: the probe is made suspended for that stay, carrying
+    no stay-closed mark, its brief and credential copy written, and it is never published. The
+    sweep reads its stay closed in PostgreSQL and collects it as never started: the probe, its
+    brief and its credential copy deleted, with an audit record. While its stay is still open
+    there (`held_open`), the sweep keeps it: its launch may still publish it."""
+    from sortyard.kernel.capabilities import Need
+    from sortyard.lane.jobs import COLLECT_FINALIZER, STAY_CLOSED, STAY_VERSION
+    from sortyard.lane.worker import WorkerProbe, credential_secret, probe_job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    chosen = {
+        "provider": "openai",
+        "agent": ["codex"],
+        "secrets": [],
+        "kinds": ["other"],
+        "credential": {
+            "secret": "stored-1",
+            "key": "token",
+            "file": "STORED_TOKEN",
+            "ref": "stored-1",
+            "slot": "other/one",
+        },
+    }
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, _stay):
+            held = _Stay()
+            # The stay as PostgreSQL holds it: closed by the close below, or (`held_open`) still
+            # open there while this launch's hold was lost.
+            stored = [True]
+            launcher._current = lambda tenant, item, dispatch, stored=stored: (
+                stored[0] and dispatch == 1
+            )
+            probe = WorkerProbe(
+                client(w.cluster),
+                CONFIG,
+                choose=lambda tenant: chosen,
+                wait=0,
+                sleep=lambda s: None,
+                fetch=lambda ref: {"token": b"stored-77d2"},
+                holding=held.holding,
+            )
+            name = probe_job_name(TENANT, "ITEM-1", 1)
+            close = _closer(w, held)
+            closed: list[bool] = []
+
+            def close_first(
+                closed: list[bool] = closed, close: Any = close, stored: list[bool] = stored
+            ) -> None:  # the close commits before the probe's POST lands
+                if not closed:
+                    closed.append(True)
+                    close()
+                    stored[0] = held_open
+
+            w.cluster.before[("POST", "/jobs")] = close_first
+            need = Need.parse("tool:git")
+            assert not probe.many([need], LANE, (TENANT, "ITEM-1", 1))[need].passed
+            made = w.cluster.get("job", name)
+            assert STAY_CLOSED not in made["metadata"]["annotations"]
+            assert made["metadata"]["annotations"][STAY_VERSION] == "1"
+            assert COLLECT_FINALIZER in made["spec"]["template"]["metadata"]["finalizers"]
+            assert made["spec"]["suspend"] is True and _pods(w, name) == []
+            assert w.cluster.names("configmap") == [name]
+            assert credential_secret(name) in w.cluster.names("secret")
+            if held_open:
+                assert _sweep(launcher) == [name]
+                assert w.cluster.names("job") == [name] and _deletions(connect, name) == []
+                stored[0] = False
+            assert _sweep(launcher) == []
+            assert name not in w.cluster.names("job") and _pods(w, name) == []
+            assert name not in w.cluster.names("configmap")
+            assert credential_secret(name) not in w.cluster.names("secret")
+            assert _deletions(connect, name) == [NEVER]

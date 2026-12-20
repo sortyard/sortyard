@@ -142,6 +142,7 @@ from sortyard.lane.jobs import (
     JOB_LABEL,
     RESULT_CONTAINER,
     RUNNING,
+    STAY_VERSION,
     SUCCEEDED,
     TOKEN_KEY,
     DeleteRefused,
@@ -3846,6 +3847,8 @@ class Launcher:
             return False
         if status is None:
             return True  # gone already: nothing is left to read
+        if status.unstarted and not status.pods and self._stay_open(tenant, item, job):
+            return False  # never published yet, its stay open: it may still be (kept)
         if not final:
             # A Job a current kernel reads as never-final (its pods not held until collected, so
             # a pod removed with its results unread leaves none listed: `JobStatus.final` false
@@ -3899,6 +3902,28 @@ class Launcher:
         except Uncollected:  # a pod not collected as read: kept, collected again
             return False
         return True
+
+    def _stay_open(self, tenant: str, item: str, job: str) -> bool:
+        """Whether the Job `job` (as read now) is one never published whose stay is still the
+        item's open one in PostgreSQL (`current`), so that its launch may still publish it.
+        A suspended Job with no pod is released as never started (audited, then deleted with
+        its brief and any credential copy) only when the stay it was made for (its
+        stay-version; else its dispatch label) is closed or missing there, whatever the order
+        in which its stay closed and its create landed: a create that lands after the close
+        listed the stay's Jobs is collected all the same. With no kernel behind the launcher
+        (`current` None) no stay is read as open here."""
+        if self._current is None:
+            return False
+        held = self._jobs.get(job) or {}
+        if not (held.get("spec") or {}).get("suspend"):
+            return False
+        meta = held.get("metadata") or {}
+        stay = (meta.get("annotations") or {}).get(STAY_VERSION)
+        if stay is None:
+            stay = (meta.get("labels") or {}).get(DISPATCH_LABEL)
+        if not str(stay or "").isdigit():
+            return False  # made for no stay: none of it is open
+        return bool(self._current(tenant, item, int(str(stay))))
 
     def collect_only(self, tenant: str, item: str) -> None:
         """A look after the item's last worker observation (its CI, its merge): every Job of the
@@ -4271,8 +4296,12 @@ def probe_manifest(
     than never starting. It mounts no per-job secret: a probe holds no token."""
     # The lane's literal settings go to work Jobs alone: none satisfies a preflight need.
     job = manifest(name, replace(lane, env={}), config, PROBE_DEADLINE, labels, chosen, clean)
-    job["spec"]["ttlSecondsAfterFinished"] = config.ttl  # a probe runs no worker action
-    job["spec"]["template"]["metadata"].pop("finalizers", None)  # nothing of it is collected
+    # Its pods are held until collected (`COLLECT_FINALIZER`), as every Job the launcher makes:
+    # it is released only by R4's rule (`Launcher.sweep`, the item's next launch or its end),
+    # never by a TTL, which would delete it with a held pod left behind. A probe its stay
+    # closed on before it was published (in whatever order the close and its create landed) is
+    # collected there as never started, with its brief, its credential copy and an audit.
+    job["spec"].pop("ttlSecondsAfterFinished", None)
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []
@@ -4314,9 +4343,9 @@ class WorkerProbe:
     attempt's timeout) and reads each need's result from its termination message. A Job that
     does not report, fails, or reports nothing for a need fails that need, with why. Launching
     is idempotent by name, and the Job is not deleted on reading: a retried preflight step
-    reads the Job the first try made, which goes with the item's next launch (`Launcher.sweep`,
-    R4's rule) or its TTL. Nothing a probe returns holds a credential's value: the pod reports
-    only whether a variable is set.
+    reads the Job the first try made, which goes with the item's next launch or its end
+    (`Launcher.sweep`, R4's rule), as every Job the launcher makes. Nothing a probe returns
+    holds a credential's value: the pod reports only whether a variable is set.
     """
 
     def __init__(
