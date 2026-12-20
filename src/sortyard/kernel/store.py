@@ -656,7 +656,8 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT findings, sequence FROM ("
-                "  SELECT r.sequence, r.detail->'findings' AS findings"
+                "  SELECT r.sequence,"
+                "    COALESCE(r.detail->'held_open', r.detail->'findings') AS findings"
                 "  FROM sortyard.item_run AS r"
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
                 "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"

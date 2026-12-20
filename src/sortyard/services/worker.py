@@ -719,24 +719,33 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
 #: What a held finding's ID, as a review names it, may be (sy-held-findings-by-id): the lane
 #: assigns them (`H<dispatch>.<place>`); anything else of this shape is kept and judged unknown.
 HELD_ID_SAID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
-#: The most held answers a review's result carries.
-HELD_ANSWER_LIMIT = 64
 
 
-def _held_answers(answer: str) -> dict[str, str] | None:
-    """sy-held-findings-by-id: what a review answered of the item's held findings, by ID: its
-    answer's `held-answers` object, each ID it names with a non-empty answer. None when it names
-    none. An ID the brief did not hold is kept: the lane records the verdict unreadable."""
+def _held_answers(answer: str) -> tuple[dict[str, bool], int] | None:
+    """sy-held-findings-by-id: what a review answered of the item's held findings, by ID: each
+    ID its answer's `held-answers` object names with a non-empty answer, as `True` (the lane
+    reads only that it was answered; the answer's words stay in its log), known or not (the
+    lane judges it against the held IDs), and how many entries it could not read: a name that
+    is no ID, an answer not text or empty. None when it names none. Nothing it says is dropped
+    unseen, and no cap: any unread entry, or a verdict too big for its message, leaves the
+    verdict unreadable, a person's (Case 4, R9)."""
     said = _last_json(answer)
     given = said.get("held-answers") if isinstance(said, Mapping) else None
-    if not isinstance(given, Mapping):
+    if given is None:
         return None
-    out: dict[str, str] = {}
-    for held, text in list(given.items())[:HELD_ANSWER_LIMIT]:
-        named = isinstance(held, str) and HELD_ID_SAID.fullmatch(held.strip())
-        if named and isinstance(text, str) and text.strip():
-            out[held.strip()] = text.strip()[:120]
-    return out
+    if not isinstance(given, Mapping):
+        return {}, 1
+    out: dict[str, bool] = {}
+    unread = 0
+    for named, text in given.items():
+        # An ID of the brief's or not, kept as named: the lane records one it does not hold
+        # unreadable, by name. Only what is no ID, or no answer, is counted instead.
+        is_id = isinstance(named, str) and HELD_ID_SAID.fullmatch(named) is not None
+        if is_id and isinstance(text, str) and text.strip():
+            out[named] = True
+        else:
+            unread += 1
+    return out, unread
 
 
 def _inside(finding: Mapping[str, Any], scope: Mapping[str, Any] | None, repository: str) -> bool:
@@ -2308,9 +2317,10 @@ def _report(
         accepted = _accepted_growth(answer) if brief.get("scope_growth") else None
         if accepted is not None and verdict.get("outcome") in ("approved", "findings"):
             verdict = _with_accepted(verdict, accepted)
-        answered = _held_answers(answer) if brief.get("held") else None
+        held = brief.get("held")
+        answered = _held_answers(answer) if isinstance(held, list) and held else None
         if answered is not None and verdict.get("outcome") in ("approved", "findings"):
-            verdict = _with_held_answers(verdict, answered)
+            verdict = _with_held_answers(verdict, *answered)
         return verdict
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
@@ -2614,12 +2624,16 @@ def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, An
     return {**verdict, "accepted_growth": accepted}
 
 
-def _with_held_answers(verdict: dict[str, Any], answered: dict[str, str]) -> dict[str, Any]:
-    """`verdict` with the review's answers to the held findings beside it (its packed result,
-    and its whole one when it has one)."""
+def _with_held_answers(
+    verdict: dict[str, Any], answered: dict[str, bool], unread: int
+) -> dict[str, Any]:
+    """`verdict` with the review's answers to the held findings beside it, and the count of the
+    entries it could not read. They go on the packed result, which `_packed` never sends
+    without them: a message that cannot carry them is unreadable, a person's (R9)."""
+    said: dict[str, Any] = {"held_answers": answered, **({"held_unread": unread} if unread else {})}
     if isinstance(verdict, Whole):
-        return Whole({**verdict, "held_answers": answered}, verdict.whole)
-    return {**verdict, "held_answers": answered}
+        return Whole({**verdict, **said}, verdict.whole)
+    return {**verdict, **said}
 
 
 def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
@@ -2773,6 +2787,13 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     kept log the whole result is printed to, which the lane puts to a person as unreadable,
     never as an ordinary failed review."""
     text = _fit(result)
+    if "held_answers" in result and json.loads(text).get("outcome") == FAILED:
+        # A verdict whose answers to held findings do not fit is never an ordinary failure, nor
+        # sent without them: a person reads it from the kept log (sy-held-findings-by-id, R9).
+        why = "the review's answers to the item's held findings do not fit the message"
+        lost = {"outcome": RESULT_UNREADABLE, "head": result.get("head"), "reason": why}
+        lost.update({k: result[k] for k in ("pushed", "branch", "ran", "used") if k in result})
+        return lost, _fit(lost)
     if result.get("outcome") != "findings" or "fixed" in result:
         return result, text
     sent = json.loads(text)

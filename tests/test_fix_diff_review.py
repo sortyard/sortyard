@@ -667,7 +667,7 @@ def test_a_repeat_finding_never_drops_another_blocking_finding_or_a_cut_report()
 
     takes = ["approved", "findings", "repeat-finding", "unanswered-after-fix"]
     secret = "ghp_" + "a" * 36
-    old = {"key": "k", "kind": "security", "text": "leak " + secret}
+    old = {"id": "H1.0", "key": "k", "kind": "security", "text": "leak " + secret}
     rounds = [{"findings": [old]}, {"findings": [old]}]
     new = {"key": "n", "kind": "data-loss", "text": "drops rows"}
     reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": [old, new]}}
@@ -3456,7 +3456,7 @@ def _reviewed(answer: dict[str, Any], held: list[str]) -> dict[str, Any]:
     verdict = job._verdict(json.dumps(answer), "a" * 40)
     said = job._held_answers(json.dumps(answer)) if held else None
     if said is not None:
-        verdict = job._with_held_answers(verdict, said)
+        verdict = job._with_held_answers(verdict, *said)
     detail = {k: v for k, v in verdict.items() if k != "outcome"}
     return {"outcome": verdict["outcome"], "detail": detail}
 
@@ -3467,9 +3467,9 @@ def _by_id(
     from sortyard.lane.worker import fix_diff_bounded, held_brief, held_id, with_held_ids
 
     held = [e["id"] for e in held_brief(earlier)]
-    bounded = fix_diff_bounded(_reviewed(answer, held), earlier, ["unanswered-after-fix"])
     known = [held_id(f, i) for i, f in enumerate(earlier)]
-    out = with_held_ids(bounded, dispatch, known)
+    stamped = with_held_ids(_reviewed(answer, held), dispatch, known)
+    out = fix_diff_bounded(stamped, earlier, ["unanswered-after-fix"], f"H{dispatch}.")
     assert out is not None
     return dict(out)
 
@@ -3560,3 +3560,90 @@ def test_case_4_a_verdict_naming_an_unknown_id_answers_nothing_and_is_unreadable
     assert out["detail"]["fix_diff"]["answered"] == []
     assert out["detail"]["person_only"] is True
     assert [f["id"] for f in out["detail"]["findings"]] == ["H5.0"]
+
+
+def test_case_3_a_contradictory_verdict_and_the_re_raise_report_reach_a_person() -> None:
+    """CASE 3, R9: a verdict that answers a held ID and re-raises it is contradictory, a
+    person's on any table (never an automatic direct); the re-raise's report (its text and
+    anchor) is what the held finding now carries, the first report's beside it."""
+    earlier = [{"id": "H2.0", "key": "naming", "kind": "other", "text": "A name is unclear."}]
+    report = {"id": "H2.0", "key": "x", "text": "It leaks a token.", "kind": "security"}
+    report["file"] = "src/a.py"
+    both = {"verdict": "findings", "findings": [report], "held-answers": {"H2.0": "fixed"}}
+    out = _by_id(both, earlier)
+    assert out["detail"]["person_only"] is True and out["detail"]["cause"] == "result-unreadable"
+    assert out["detail"]["fix_diff"]["contradictory"] == [0]
+    plain = _by_id({"verdict": "findings", "findings": [report]}, earlier)
+    assert plain["outcome"] == "unanswered-after-fix", plain
+    (held,) = plain["detail"]["findings"]
+    assert held["text"] == "It leaks a token." and held["file"] == "src/a.py"
+    assert held["first"] == {"kind": "other", "text": "A name is unclear."}
+    assert [f["id"] for f in plain["detail"]["held_open"]] == ["H2.0"]
+
+
+def test_case_4_an_unread_answer_or_a_claim_in_a_finding_is_unreadable() -> None:
+    """CASE 4: an empty answer, a name that is no ID, or a finding naming an ID the item does
+    not hold: nothing is dropped unseen, the verdict answers nothing and is a person's."""
+    earlier = [{"id": "H5.0", "key": "naming", "kind": "other", "text": "A name is unclear."}]
+    for said in ({"H5.0": "renamed", "H5.1": ""}, {"H5.0": "renamed", "not an id!": "x"}):
+        out = _by_id({**APPROVE, "held-answers": said}, earlier)
+        assert out["detail"]["person_only"] is True, out
+        assert out["detail"]["fix_diff"]["answered"] == [], out
+    claim = {"id": "H77.3", "key": "k", "text": "t", "kind": "other"}
+    named = {"verdict": "findings", "findings": [claim], "held-answers": {"H5.0": "ok"}}
+    out = _by_id(named, earlier)
+    assert out["detail"]["fix_diff"]["unreadable"] == ["H77.3"], out
+    assert out["detail"]["person_only"] is True
+
+
+def test_a_repeat_finding_never_replaces_an_unreadable_or_id_held_verdict() -> None:
+    """R9: the redesign handoff matches held findings by ID: a distinct open security finding
+    whose key looks like the repeated one is not covered, and an unreadable verdict stays one."""
+    from sortyard.lane.worker import fix_diff_bounded, repeat_finding
+
+    takes = ["approved", "findings", "repeat-finding", "unanswered-after-fix", "result-unreadable"]
+    one = {"id": "H1.0", "key": "k", "kind": "security", "text": "first"}
+    two = {"id": "H1.1", "key": "k", "kind": "security", "text": "second"}
+    rounds = [{"findings": [one, two]}, {"findings": [one, two]}]
+    reply = {"outcome": "findings", "detail": {"findings": [{**one}]}}
+    bounded = fix_diff_bounded(reply, [one, two], takes)
+    assert repeat_finding(reply, rounds, takes, bounded) is None  # H1.1 is open: a person's
+    unknown = {
+        "outcome": "findings",
+        "detail": {"findings": [{**one}], "held_answers": {"H9.9": 1}},
+    }
+    bounded = fix_diff_bounded(unknown, [one], takes)
+    assert bounded is not None and bounded["outcome"] == "result-unreadable"
+    assert repeat_finding(unknown, rounds, takes, bounded) is None
+
+
+def test_held_answers_survive_scope_and_packing() -> None:
+    """A verdict whose new findings are all outside the scope keeps its held answers; an
+    approval whose answers do not fit its message is unreadable, never a plain failure."""
+    from sortyard.lane.worker import scoped
+    from sortyard.services import worker as job
+
+    reply = {
+        "outcome": "findings",
+        "detail": {
+            "findings": [{"key": "k", "text": "t", "repository": "else/where", "file": "a"}],
+            "held_answers": {"H1.0": True},
+            "held_unread": 1,
+        },
+    }
+    work = type("W", (), {"scope": None, "repository": "o/r"})()
+    out = scoped(reply, work)  # type: ignore[arg-type]
+    assert out is not None and out["outcome"] == "approved", out
+    assert out["detail"]["held_answers"] == {"H1.0": True} and out["detail"]["held_unread"] == 1
+    many = {f"H{n}.{n}": True for n in range(400)}
+    big = {"outcome": "approved", "head": "a" * 40, "held_answers": many}
+    _, text = job._packed(big)
+    assert json.loads(text)["outcome"] == "result-unreadable", text
+
+
+def test_a_verify_round_names_two_findings_alike_apart() -> None:
+    """Rule a: two recorded findings with the same key are two names in a verify brief, so one
+    answer by name never fixes both."""
+    from sortyard.lane.worker import distinct_names
+
+    assert distinct_names(["leak", "leak", "x"]) == ["leak", "leak#2", "x"]

@@ -1578,7 +1578,11 @@ def brief(
             ids = [e.get("id") for e in held_given if isinstance(e, Mapping)]
             made["held"] = [str(e) for e in ids if e]
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
-            made["recorded"] = [found["key"] for found in recorded]  # what `fixed` answers
+            # What `fixed` answers, by place: each recorded finding under its own name, so two
+            # with the same key are two answers, never one (sy-held-findings-by-id, rule a).
+            names = distinct_names([str(found["key"]) for found in recorded])
+            recorded = [{**found, "key": n} for found, n in zip(recorded, names, strict=True)]
+            made["recorded"] = names
         blocking = detail.get("blocking")  # the table's (level 9); before, the kinds of SY-DEC-024
         kinds = [str(k) for k in blocking] if isinstance(blocking, list) else list(BLOCKING)
         if isinstance(blocking, list):
@@ -1921,11 +1925,29 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
     kept, outside = scopes.split(scope, work.repository, detail["findings"])
     if not outside:
         return reply
-    if not kept:
-        approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
+    if not kept:  # what the verdict said of held findings and growth goes with it
+        approved = {k: detail[k] for k in ("head", "dropped", *VERDICT_SAID) if k in detail}
         return {"outcome": "approved", "detail": {**approved, "noticed": outside}}
     detail.update(findings=kept, finding=kept[0]["key"], noticed=outside)
     return {**reply, "detail": detail}
+
+
+def distinct_names(keys: Sequence[str]) -> list[str]:
+    """`keys` with each repeat named apart by its place (`<key>#<n>`, a name no reviewer's slug
+    key takes), so that a verify round's answer by name stands for one recorded finding."""
+    seen: set[str] = set()
+    out = []
+    for n, key in enumerate(keys):
+        name = key if key not in seen else f"{key[:70]}#{n + 1}"
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+#: What a review's verdict says of the item's held findings (sy-held-findings-by-id): every
+#: path that rebuilds a reply carries these, so no answer, and no unread one, is lost on the way.
+HELD_SAID = ("held_answers", "held_unread")
+VERDICT_SAID = (*HELD_SAID, "accepted_growth")
 
 
 #: A held finding's ID as the lane assigns it (sy-held-findings-by-id): `H<dispatch>.<place>`,
@@ -1959,7 +1981,12 @@ def with_held_ids(
         stamped = []
         for f in given:
             if isinstance(f, Mapping):
-                if not (isinstance(f.get("id"), str) and f["id"] in known):
+                claim = f.get("id")
+                if not (isinstance(claim, str) and claim in known):
+                    # A claim to an ID the item does not hold is kept as `named`: the verdict's
+                    # bounding records it unreadable (Case 4); it never becomes the report's ID.
+                    named = {"named": str(claim)} if claim is not None else {}
+                    f = {**{k: v for k, v in f.items() if k != "named"}, **named}
                     f = {**f, "id": f"H{dispatch}.{place}"}
                 place += 1
             stamped.append(f)
@@ -1983,8 +2010,19 @@ def held_brief(
     ]
 
 
+def _claim(finding: Mapping[str, Any], fresh: str) -> str | None:
+    """The held ID a report names, if any: `named`, or its `id` unless the lane gave it that
+    one as a new report (`fresh`, `H<dispatch>.`)."""
+    if isinstance(finding.get("named"), str):
+        return str(finding["named"])
+    said = finding.get("id")
+    if not isinstance(said, str) or (fresh and said.startswith(fresh)):
+        return None
+    return said
+
+
 def fix_diff_bounded(
-    reply: Payload | None, earlier: Sequence[Mapping[str, Any]], takes: object
+    reply: Payload | None, earlier: Sequence[Mapping[str, Any]], takes: object, fresh: str = ""
 ) -> Payload | None:
     """Rule fix-diff-review on the reply of a review after the item's fix round (of a fix's diff,
     or of the same commit rebuilt): it can only approve, or put the item to a person.
@@ -2012,19 +2050,21 @@ def fix_diff_bounded(
     # A finding re-raised but moved to `noticed` (outside the item's scope) is re-raised all the
     # same; with a report cut to fit, a finding not seen may have been left out: unknown.
     seen = [*findings, *shown]
-    named = [str(f["id"]) for f in seen if isinstance(f.get("id"), str)] + list(answers)
+    # What each report claims to be: the held ID it names (`named` when the lane already gave it
+    # its own, `fresh`-prefixed, ID: `with_held_ids`).
+    named = [_claim(f, fresh) for f in seen] + list(answers)
+    named = [n for n in named if n is not None]
     unknown = sorted({n for n in named if n not in place})
+    unread = detail.get("held_unread")
+    unread = unread if isinstance(unread, int) and not isinstance(unread, bool) else 0
+    unread += sum(1 for a in answers.values() if not (a is True or (isinstance(a, str) and a)))
     reraised = [f for f in seen if isinstance(f.get("id"), str) and f["id"] in place]
     again = {str(f["id"]) for f in reraised}
-    answered = (
-        set()
-        if unknown
-        else {
-            h
-            for h, a in answers.items()
-            if h in place and h not in again and isinstance(a, str) and a.strip()
-        }
-    )
+    # A verdict that answers a held ID and raises it again says two things of one finding: a
+    # contradictory verdict, a person's before any further fix (R9).
+    contradicted = sorted(h for h in answers if h in again)
+    unreadable = bool(unknown or unread or contradicted)
+    answered = set() if unreadable else {h for h in answers if h in place}
     cut = isinstance(detail.get("dropped"), int) and detail["dropped"] > 0
     record: dict[str, Any] = {
         "rule": FIX_DIFF_RULE,
@@ -2034,6 +2074,8 @@ def fix_diff_bounded(
         # A report cut to fit may have left out a re-raise: what it did not answer is unknown.
         **({"unknown": [i for i, h in enumerate(ids) if h not in answered]} if cut else {}),
         **({"unreadable": unknown} if unknown else {}),
+        **({"unread": unread} if unread else {}),
+        **({"contradictory": [place[h] for h in contradicted]} if contradicted else {}),
     }
     kept = {k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail}
     # Each held finding as it stands now: its kind the first review's, or the blocking kind a
@@ -2043,27 +2085,42 @@ def fix_diff_bounded(
         if f.get("kind") in BLOCKING:
             at = place[str(f["id"])]
             if carried[at].get("kind") not in BLOCKING:
-                carried[at] = {**carried[at], "kind": f["kind"]}
+                # The held finding becomes blocking with the report that made it so: its text
+                # and anchors are what the person or the next fix reads, the first report's
+                # text beside them (never dropped, rule c).
+                was = {k: carried[at][k] for k in ("kind", "text") if k in carried[at]}
+                now = {k: f[k] for k in ("kind", "text", "repository", "file", "rule") if k in f}
+                carried[at] = {**carried[at], **now, "first": was}
     open_held = [f for f in carried if f["id"] not in answered]
     new = [f for f in findings if f not in reraised]
-    new = [{k: v for k, v in f.items() if k != "id"} if f.get("id") else f for f in new]
+    new = [
+        f if _claim(f, fresh) is None else {k: v for k, v in f.items() if k not in ("id", "named")}
+        for f in new
+    ]
     held: list[Mapping[str, Any]] = [f for f in open_held if f.get("kind") in BLOCKING]
     held += [f for f in new if f.get("kind") in BLOCKING]
     noticed = [
         *(f for f in shown if f not in reraised),
         *(f for f in new if f.get("kind") not in BLOCKING),
     ]
-    if not unknown and not held and not cut:
+    if not unreadable and not held and not cut:
+        # An approval merges: an open held finding of an ordinary kind holds nothing, and is
+        # recorded with it, by its ID, as noticed. Commits after it get #459's ordinary review.
+        noticed += [f for f in open_held if f not in noticed]
         return {"outcome": "approved", "detail": {**kept, "noticed": noticed, "fix_diff": record}}
-    if unknown:  # answers nothing: every held finding stays open, and a person reads it (R9)
+    # On a hold every held finding still open, of any kind, stays the item's: what the next
+    # review is handed by ID (`Items.last_findings`), the ordinary ones too (rule b).
+    kept["held_open"] = list(open_held)
+    if unreadable:  # answers nothing: every held finding stays open, and a person reads it (R9)
         held = [*open_held, *(f for f in new if f.get("kind") in BLOCKING)]
         took = takes if isinstance(takes, list) else []
         person = (RESULT_UNREADABLE, UNANSWERED_AFTER_FIX)
         outcome = next((o for o in person if o in took), UNRUNNABLE)
         why = (
             f"rule {FIX_DIFF_RULE}: the review named {len(unknown)} ID(s) the item does not "
-            f"hold, so its verdict answers none of the {len(ids)} held finding(s) and is "
-            "recorded unreadable: a person decides"
+            f"hold, {unread} answer(s) it could not read, and answered and raised again "
+            f"{len(contradicted)} held finding(s), so its verdict answers none of the "
+            f"{len(ids)} held finding(s) and is recorded unreadable: a person decides"
         )
     else:
         outcome = (
@@ -2078,13 +2135,13 @@ def fix_diff_bounded(
             + (", and its report was cut, so one may have been left out" if cut else "")
             + ": a person decides; no further fix round"
         )
-    person_only = outcome == UNRUNNABLE or bool(unknown)
+    person_only = outcome == UNRUNNABLE or unreadable
     return {
         "outcome": outcome,
         "detail": {
             **kept,
             "rule": FIX_DIFF_RULE,
-            "cause": RESULT_UNREADABLE if unknown else UNANSWERED_AFTER_FIX,
+            "cause": RESULT_UNREADABLE if unreadable else UNANSWERED_AFTER_FIX,
             "findings": held,
             "noticed": noticed,
             "fix_diff": record,
@@ -2233,8 +2290,20 @@ def repeat_finding(
     if isinstance(detail.get("dropped"), int) and detail["dropped"] > 0:
         return None  # a finding may have been left out: a person sees it (R9)
     held = (bounded or {}).get("detail") or {}
+    if bounded is not None and (
+        bounded.get("outcome") not in ("approved", "findings", UNANSWERED_AFTER_FIX, UNRUNNABLE)
+        or held.get("cause") == RESULT_UNREADABLE
+    ):
+        return None  # an unreadable verdict (sy-held-findings-by-id) is a person's (R9)
+    # A held finding is the one its ID names, never one whose key looks alike: it is covered
+    # by the redesign only when this review raised it again by its ID (sy-held-findings-by-id).
+    again = {str(f["id"]) for f in seen if isinstance(f.get("id"), str)}
     if (bounded or {}).get("outcome") in (UNANSWERED_AFTER_FIX, UNRUNNABLE) and any(
-        isinstance(f, Mapping) and str(f.get("key")) not in repeated
+        isinstance(f, Mapping)
+        and (
+            str(f.get("key")) not in repeated
+            or (isinstance(f.get("id"), str) and str(f["id"]) not in again)
+        )
         for f in held.get("findings") or []
     ):
         return None  # another blocking finding holds for a person, never dropped (R9)
@@ -2318,6 +2387,12 @@ def growth_accepted(
         "outcome": outcome,
         "detail": {
             **{k: detail[k] for k in ("head", "noticed", "fix_diff") if k in detail},
+            # The item's open held findings stay its own beside the growth (rule b).
+            **(
+                {"held_open": [*detail["held_open"], *findings]}
+                if isinstance(detail.get("held_open"), list)
+                else {}
+            ),
             "rule": "scope-growth",
             "cause": UNANSWERED_AFTER_FIX,
             "findings": findings,
@@ -2603,11 +2678,23 @@ def outcome_of(
         detail["accepted_growth"] = [str(e)[:200] for e in ids[:32] if isinstance(e, str)]
     if MODES.get(state) == REVIEW and isinstance(said := result.get("held_answers"), Mapping):
         # sy-held-findings-by-id: the review's answers to the item's held findings, by ID.
+        # Each named ID as said, never dropped: what the lane cannot read counts as unread, and
+        # an unread entry leaves the verdict unreadable (Case 4).
         detail["held_answers"] = {
-            str(k)[:40]: str(v)[:120]
-            for k, v in list(said.items())[:64]
-            if isinstance(k, str) and isinstance(v, str)
+            str(k)[:40]: True
+            for k, v in said.items()
+            if isinstance(k, str) and (v is True or (isinstance(v, str) and v.strip()))
         }
+        unread = result.get("held_unread")
+        unread = unread if isinstance(unread, int) and not isinstance(unread, bool) else 0
+        unread += sum(1 for k in said if not isinstance(k, str) or str(k)[:40] != k)
+        unread += len(said) - sum(
+            1 for v in said.values() if v is True or (isinstance(v, str) and v.strip())
+        )
+        if unread:
+            detail["held_unread"] = unread
+    elif MODES.get(state) == REVIEW and "held_answers" in result:
+        detail["held_unread"] = 1  # named, but not as answers by ID: unreadable
     outcome = str(result["outcome"])
     # The stay's contract (SY-DEC-043), whatever worker image ran it: a fix its state asks for
     # answers ends with an answer per finding, or a person sees what is left.
@@ -3723,11 +3810,13 @@ class Launcher:
             return self._design_stop(stay, name, reply)  # SY-DEC-046
         given = reply.get("detail") or {}
         accepted = given.get("accepted_growth") if isinstance(given, Mapping) else None
-        answered = given.get("held_answers") if isinstance(given, Mapping) else None
+        answered = (
+            {k: given[k] for k in HELD_SAID if k in given} if isinstance(given, Mapping) else {}
+        )
         if MODES.get(state) == REVIEW and reply["outcome"] == "findings" and not recovered:
             reply = self._whole(stay, name, status.message, reply)
-            if isinstance(answered, Mapping) and isinstance(reply.get("detail"), Mapping):
-                reply = {**reply, "detail": {**reply["detail"], "held_answers": answered}}
+            if answered and isinstance(reply.get("detail"), Mapping):
+                reply = {**reply, "detail": {**reply["detail"], **answered}}
         if MODES.get(state) == REVIEW and self._given_brief(stay, name):
             # sy-plain-retry-fresh-review: a fresh review that answers and clears no earlier
             # finding (`plain_verdict`, never matched to one). Its approval is no verdict: the
@@ -3746,7 +3835,6 @@ class Launcher:
             reply = plain_verdict(scoped(reply, self._lookup(tenant, item)), found, takes, fixed)
         elif MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
-            known: list[str] = []  # the held IDs the item had open (rule a: the rest are new)
             detail = stay.get("detail") or {}
             verify = isinstance(detail, Mapping) and isinstance(detail.get("recorded"), list)
             # A recheck's review of a new head is a full verdict (R9), never a fix-diff one.
@@ -3754,9 +3842,14 @@ class Launcher:
             earlier = self._reviewed_commit(tenant, item) if self._reviewed_commit else None
             # A whole review (a rebuilt head, a recheck) while the item has open held findings
             # answers them by ID as any review does (sy-held-findings-by-id).
-            held_open = self._last_findings(tenant, item) if whole and self._last_findings else []
-            if not verify and (held_open or (not whole and earlier is not None)):
-                found = self._last_findings(tenant, item) if self._last_findings else []
+            found = self._last_findings(tenant, item) if self._last_findings else []
+            # Each finding first held gets its own held ID, before any comparison (rule a): the
+            # held IDs the item had open stay theirs, every other report gets one by its place.
+            known = [held_id(f, i) for i, f in enumerate(found)]
+            fresh = f"H{int(stay['dispatch'])}."
+            if not verify:
+                reply = with_held_ids(reply, int(stay["dispatch"]), known)
+            if not verify and ((whole and found) or (not whole and earlier is not None)):
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
                 # Only after a fix round (findings sent to it), or after a person's acceptance at
                 # a scope-growth stop (none sent: sy-scope-waive-carries-to-merge, CASE 2):
@@ -3764,16 +3857,16 @@ class Launcher:
                 # the rule (R9): a security or data-loss finding, or a report cut to fit, is put
                 # to a person before its growth is judged, never sent to another fix.
                 if found or self._accepted_scope(tenant, item):
-                    bounded = fix_diff_bounded(reply, found, takes)
-                    known = [held_id(f, i) for i, f in enumerate(found)]
+                    bounded = fix_diff_bounded(reply, found, takes, fresh)
                     again = None
                     if found:
                         rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
                         again = repeat_finding(reply, rounds, takes, bounded, self._mask)
-                    grown = self._scope_growth(tenant, item) if self._scope_growth else []
+                    # A whole review judges the whole change against the spec, growth included,
+                    # and is never handed growth entries to accept: only a diff's review is.
+                    grow = self._scope_growth and not whole
+                    grown = self._scope_growth(tenant, item) if grow and self._scope_growth else []
                     reply = again or growth_accepted(bounded, grown, accepted, takes)
-            # Each finding first held gets its own held ID, before any comparison (rule a).
-            reply = with_held_ids(reply, int(stay["dispatch"]), known)
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
