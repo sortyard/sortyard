@@ -1594,10 +1594,12 @@ def record_worker_acts(
             action=action,
             transition=action,
             before=None,
+            # A run with no binding: bound to the item (its object) and its dispatch here; a
+            # bound run's id names its dispatch already.
             after={
                 **after,
                 "stage": stage,
-                "dispatch": dispatch,
+                **({} if run else {"dispatch": dispatch}),
                 "attempt": attempt,
                 "job": job,
                 **where,

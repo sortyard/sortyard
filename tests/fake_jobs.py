@@ -779,7 +779,10 @@ class FakeCluster:
     def unstartable(self, job: str) -> list[str]:
         """Why the Job's pod could not start: what it mounts or reads that is not there."""
         with self._lock:
-            spec = self._pod_of(job)["spec"]
+            try:
+                spec = self._pod_of(job)["spec"]
+            except StopIteration:  # suspended, not yet published: no pod made yet
+                return ["no pod yet"]
             missing: list[str] = []
             for volume in spec.get("volumes") or ():
                 if "configMap" in volume and ("configmap", volume["configMap"]["name"]) not in (

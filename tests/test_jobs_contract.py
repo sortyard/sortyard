@@ -1046,5 +1046,10 @@ def test_case_1_a_never_started_job_is_audited_even_when_its_deletes_reply_is_lo
             assert row is not None
             doc = row[0]
             assert doc["object"]["id"] == "ITEM-1"
-            assert doc["after"]["stage"] == stage and doc["after"]["dispatch"] == 1
-            assert (doc.get("run_id") is None) == (stage != "build")
+            assert doc["after"]["stage"] == stage
+            if stage == "build":  # bound: its run names the dispatch
+                from sortyard.credential_precedence import run_id_of
+
+                assert doc["run_id"] == run_id_of(TENANT, "ITEM-1", "build", 1)
+            else:  # no binding: bound to the item and its dispatch
+                assert doc.get("run_id") is None and doc["after"]["dispatch"] == 1
