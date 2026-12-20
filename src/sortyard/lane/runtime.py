@@ -838,6 +838,18 @@ def build(
             return parties(ACTOR, None if row is None else row[0])
         return None
 
+    def closing_record(transition: Payload, *args: Any, **kwargs: Any) -> None:
+        """`ledger.record`: a stay whose Jobs cannot be marked closed (`closing`) stays open
+        and the step is retried; past the cleanup limit it is escalated once, never given up."""
+        try:
+            ledger.record(transition, *args, **kwargs)
+        except JobsError as error:
+            entered = datetime.fromisoformat(transition["entered_at"]).timestamp()
+            if clock() - entered >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
+                label = worker.item_label(str(transition["tenant"]), str(transition["item"]))
+                ledger.escalate(transition, {"job_collection_pending": str(error), "jobs": label})
+            raise
+
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
         if (
@@ -875,7 +887,7 @@ def build(
             # The table says (level 9) whether this stay gives the slot back; up to level 8 a
             # person's stay did, from version 3.
             releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
-            ledger.record(
+            closing_record(
                 transition,
                 acted_on(tenant, item, transition),
                 then=lambda conn: slot(conn, transition, releases),
@@ -899,7 +911,7 @@ def build(
         try:
             spec = items.spec(tenant, item)
         except LookupError:  # not admitted with a spec: no branch, no Job
-            return ledger.record(transition)
+            return closing_record(transition)
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
         try:
@@ -926,14 +938,7 @@ def build(
         label = worker.item_label(tenant, item)
         past = waited >= max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER)
         if (read or waited >= UNREAD_FIRST_AFTER) and not done:  # ends while cleanup is retried
-            try:
-                ledger.record({**transition, "left_open": left, "detail": detail})
-            except JobsError as error:  # its stay's Jobs not marked closed: it stays open
-                if past:
-                    ledger.escalate(
-                        transition, {"job_collection_pending": str(error), "jobs": label}
-                    )
-                raise
+            closing_record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
         # What each Job's worker did (a running build that pushed, say) is audited from its
         # containers' own results, and a Job deleted only once they are final (`Launcher.sweep`,
@@ -959,7 +964,7 @@ def build(
                 ledger.escalate(transition, {"job_collection_pending": pending, "jobs": label})
             raise JobsError(pending)
         if not done:  # last when GitHub was not read, so that a retried step stores its read
-            ledger.record({**transition, "left_open": left, "detail": detail})
+            closing_record({**transition, "left_open": left, "detail": detail})
 
     def current(look: Look) -> Look:
         def guarded(stay: Payload) -> Payload | None:
