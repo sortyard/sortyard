@@ -1021,8 +1021,13 @@ class CheckOutput(HttpGitHub):
             done = self._kept(repository, job, deadline)
         if done is None:
             try:
-                # The job's reply with its steps, its detail read at most once (`_reply`).
-                named = _steps_said(self._reply(logs, repository, job, deadline))
+                # The job's reply with its steps, its detail read at most once (`_reply`): with
+                # none kept, a reply that cannot be read fails the read; with a listing's kept,
+                # the steps are unknown when its detail cannot be read, and the log is read.
+                if self._jobs.get((repository, job)) is None:
+                    named = _steps_said(self._reply(logs, repository, job, deadline))
+                else:
+                    named = self._own_steps(logs, repository, job, deadline)
                 whole, tests, total, every = self._log(logs, repository, job, deadline)
                 made = {**failure("", named or ()), "failed_tests": tests, EVERY_TEST: every}
                 if named is None:  # a reply without steps: unknown, never recorded as none
