@@ -778,6 +778,92 @@ def test_a_red_read_that_snapshots_an_empty_entry_and_times_out_keeps_a_refresh_
     assert made["ci"]["failed_tests"] == [{"test": ONE_TEST, "job": "pytest (1)"}]
 
 
+def test_a_red_read_after_one_that_timed_out_during_a_refresh_gives_the_refreshed_read() -> None:
+    """A failed check's own read is published naming no failed steps or tests (an aggregate
+    job's, say); a later red look's database look times out while the brief's refresh
+    publishes the job's failed steps and test ids. That look, and every red look after it,
+    gives the published steps and test ids: a red look's result is computed from the current
+    read every time, never kept apart from it."""
+    import time
+
+    from sortyard.lane.github import branch_of
+
+    def red_looks(g: Any, head: str) -> None:
+        port, kept = g.port, g.port._kept
+        for run in g.repo.runs[head]:
+            key = (g.repo.full_name, run["id"])
+            port._publish(key, ("", {"failed_steps": [], "failed_tests": []}), own=True)
+
+            def refresh_then_time_out(*args: Any) -> None:
+                reads = {"actions": "read", "checks": "read", "contents": "read"}
+                token = port._logs_token(g.repo.full_name, time.monotonic() + 30, reads)
+                port.head_ci(token, g.repo.full_name, branch_of("ITEM-1"))  # the refresh
+                return None  # the database look timed out (`_kept` gives none)
+
+            port._kept = refresh_then_time_out
+            first = port._job_read(key[0], key[1], time.monotonic() + 30)[1]
+            port._kept = kept
+            later = [port._job_read(key[0], key[1], time.monotonic() + 30)[1] for _ in range(2)]
+            for each in (first, *later):
+                assert each is not None
+                assert each["failed_steps"] == [STEP[0]]
+                assert [t["test"] for t in each["failed_tests"]] == [ONE_TEST]
+
+    log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
+    fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [("pytest (1)", "failure", log, {"steps": [STEP]})],
+        after=red_looks,
+    )
+
+
+def test_a_cold_red_read_asks_for_each_job_s_detail_once() -> None:
+    """On a cold cache, a red look's read of each failed job asks for the job's detail once,
+    even when that reply names no `steps`: it is not asked for again, by the look or by the
+    brief's refresh after it."""
+    import time
+
+    from sortyard.lane.github import branch_of
+
+    detail = "actions/get-job-for-workflow-run"
+
+    def cold_red_looks(g: Any, head: str) -> None:
+        port, fetch = g.port, g.port._json
+        port._reads.clear()
+        port._jobs.clear()
+        port._owns.clear()
+
+        def without_steps(path: str, *args: Any) -> Any:
+            said = fetch(path, *args)
+            if "/actions/jobs/" in path and isinstance(said, dict):
+                said = {k: v for k, v in said.items() if k != "steps"}
+            return said
+
+        port._json = without_steps
+        before = len(g.fake.seen(detail))
+        for run in g.repo.runs[head]:
+            _, read = port._job_read(g.repo.full_name, run["id"], time.monotonic() + 30)
+            assert read is not None and [t["test"] for t in read["failed_tests"]] == [ONE_TEST]
+        reads = {"actions": "read", "checks": "read", "contents": "read"}
+        token = port._logs_token(g.repo.full_name, time.monotonic() + 30, reads)
+        port.head_ci(token, g.repo.full_name, branch_of("ITEM-1"))  # the brief's refresh
+        asked = [s.path for s in g.fake.seen(detail)[before:]]
+        for run in g.repo.runs[head]:
+            assert len([p for p in asked if p.endswith(f"/jobs/{run['id']}")]) == 1, asked
+
+    log = pytest_log(f"ERROR {ONE_TEST} - KeyError")
+    fix_brief(
+        "fixing",
+        {"finding": "a person's direction", "direction": "fix"},
+        [
+            ("pytest (1)", "failure", log, {"steps": [STEP]}),
+            ("pytest (2)", "failure", log, {"steps": [STEP]}),
+        ],
+        after=cold_red_looks,
+    )
+
+
 @requires_postgres
 def test_a_job_listing_without_steps_keeps_the_detailed_reply_s_steps() -> None:
     """The run's job listing leaves out `steps` (GitHub's may): on a cold cache, the brief's

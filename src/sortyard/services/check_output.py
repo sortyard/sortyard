@@ -373,6 +373,9 @@ def _steps_said(said: object) -> list[str] | None:
     return [str(s.get("name")) for s in failed]
 
 
+# Marks a kept job reply as the job's own detail (`_reply`): read once, never asked again.
+DETAILED = "_sortyard_detailed"
+
 # What goes with a read's failed tests: kept or replaced with them, never apart.
 WITH_TESTS = ("failed_tests", EVERY_TEST, "summary_line")
 
@@ -677,13 +680,14 @@ class CheckOutput(HttpGitHub):
         # (`_job_read`), so a look reads a job once; the last `READS` of each.
         self._attempts: dict[tuple[str, int], Attempt] = {}
         self._jobs: dict[tuple[str, int], dict[str, Any]] = {}
-        # What an aggregate job's read had behind it (`_job_read`), apart from the direct reads.
-        self._aggregates: dict[tuple[str, int], tuple[str, Read]] = {}
-        # A failed check's own read (`_job_read`), apart from `_reads`: the jobs read behind an
-        # aggregate (each run seen again while one of them is not given) do not push it out.
-        self._owns: dict[tuple[str, int], tuple[str, Read]] = {}
+        # The keys of failed checks' own reads (`_job_read`), pinned in `_reads` (the last
+        # `READS`): the jobs read behind an aggregate do not push them out. Keys only, never a
+        # read: `_reads` is the one copy of each read.
+        self._owns: dict[tuple[str, int], None] = {}
         # Held for every write to the caches above (`_publish`, `_job`): each merges into the
-        # entry it finds then, never into one read before a request or a database read.
+        # entry it finds then, never into one read before a request or a database read. A red
+        # look's result is computed from the current `_reads` entry every time, never cached
+        # apart from it.
         self._lock = threading.RLock()
         self._connect = connect  # where each run's read is kept (sortyard.check_run_read)
 
@@ -703,11 +707,7 @@ class CheckOutput(HttpGitHub):
             token = self._logs_token(repository, deadline, EVIDENCE_READS)  # access still had
             if (known := self._attempts.get(key)) is not None:
                 return known
-            if (
-                key in self._reads
-                or key in self._owns
-                or self._kept(repository, int(job), deadline) is not None
-            ):
+            if key in self._reads or self._kept(repository, int(job), deadline) is not None:
                 # A red look already read this run for its output: its evidence (which does not
                 # change once the job ends) did not prove a hiccup then, or was not read; it is
                 # red as before, and the run is not read again.
@@ -715,7 +715,7 @@ class CheckOutput(HttpGitHub):
             said = self._json(f"/repos/{repository}/actions/jobs/{int(job)}", token, deadline)
             if not isinstance(said, dict):
                 return None
-            self._job(repository, int(job), said)
+            self._job(repository, int(job), said, detailed=True)
             steps = tuple(
                 (str(step["name"]), step.get("conclusion")) for step in said.get("steps") or ()
             )
@@ -907,32 +907,37 @@ class CheckOutput(HttpGitHub):
             del made["failed_steps"]
         done = (self._tail(whole_log), {**made, **({"summary_line": total} if total else {})})
         self._keep(repository, job, done, deadline, refresh=True)  # merged in SQL
-        self._publish(self._reads, (repository, job), done)
+        self._publish((repository, job), done)
 
     def _publish(
-        self,
-        cache: dict[tuple[str, int], tuple[str, Read]],
-        key: tuple[str, int],
-        done: tuple[str, Read],
+        self, key: tuple[str, int], done: tuple[str, Read], own: bool = False
     ) -> tuple[str, Read]:
-        """The one write to a cache of reads (`_reads`, `_owns`, `_aggregates`): under the
-        lock, `done` merged (`_merged`) into the entry the cache holds now, which is what it
-        gives. A read taken before a request or a database read is merged, never published
-        over what was cached meanwhile, and a read that failed in part clears nothing."""
+        """The one write to the cache of reads (`_reads`): under the lock, `done` merged
+        (`_merged`) into the entry the cache holds now, which is what it gives. A read taken
+        before a request or a database read is merged, never published over what was cached
+        meanwhile, and a read that failed in part clears nothing. `own`: a failed check's own
+        read, pinned (`_owns`); the last `READS` reads not pinned are kept besides."""
         with self._lock:
-            made = _merged(cache.get(key), done)
-            cache[key] = made
-            while len(cache) > READS:
-                cache.pop(next(iter(cache)))
+            made = _merged(self._reads.get(key), done)
+            self._reads[key] = made
+            if own:
+                self._owns.pop(key, None)
+                self._owns[key] = None
+                while len(self._owns) > READS:
+                    self._owns.pop(next(iter(self._owns)))
+            loose = [k for k in self._reads if k not in self._owns]
+            for k in loose[: max(0, len(loose) - READS)]:
+                del self._reads[k]
         return made
 
     def _reply(self, token: Token, repository: str, job: int, deadline: float) -> Any:
         """`job`'s reply with its steps: the one kept when it names them (a listing's may
-        not), else read now. Raises what the read raises."""
+        not) or when it is the job's own detailed reply (`DETAILED`: one that names no steps
+        is not asked for again), else read now, once. Raises what the read raises."""
         said = self._jobs.get((repository, job))
-        if _steps_said(said) is None:
+        if _steps_said(said) is None and not (isinstance(said, dict) and said.get(DETAILED)):
             said = self._json(f"/repos/{repository}/actions/jobs/{job}", token, deadline)
-            self._job(repository, job, said)
+            self._job(repository, job, said, detailed=True)
         return said
 
     def _own_steps(
@@ -983,38 +988,27 @@ class CheckOutput(HttpGitHub):
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no
         failed test (an aggregate job that only reports whether the run's other jobs passed) has
         the failed tests of the other failed jobs of its workflow run and attempt added, each
-        with its job's name (`_behind`, sy-ci-read-jobs-behind-aggregate-check). That result is
-        kept apart from the direct reads (`_aggregates`, never the database), and only once the
-        jobs behind it were read whole: the aggregate's own read is kept as any job's is, and
-        the jobs behind it not read are asked for again when the run is seen again. A check's
-        own read is kept apart too (`_owns`), whether or not the jobs behind it were read
-        whole, so however many of those are read (into `_reads`) it stays its evidence when
-        GitHub no longer gives its log; so does any check's own read."""
+        with its job's name (`_behind`, sy-ci-read-jobs-behind-aggregate-check). The result is
+        computed every time from the current direct reads (`_reads`, published through
+        `_publish`), never kept apart from them, so no read published meanwhile is shadowed.
+        The check's own read is pinned there (`_owns`): however many jobs are read behind it,
+        it stays its evidence when GitHub no longer gives its log."""
         logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
-        if (known := self._aggregates.get((repository, job))) is not None:
-            return self._with_steps(repository, job, known, deadline)
-        done = self._owns.get((repository, job))
-        if done is not None:
-            done = self._with_steps(repository, job, done, deadline)
-        else:
-            done = self._direct(logs, repository, job, deadline)
-        if done[1] is None:
-            return done
-        done = self._publish(self._owns, (repository, job), done)
+        done = self._direct(logs, repository, job, deadline, own=True)
         if (own := done[1]) is None or own.get("failed_tests"):
             return done
-        found, whole = self._behind(logs, repository, job, deadline)
+        found, _ = self._behind(logs, repository, job, deadline)
         if found:
             more = {**own, "failed_tests": found["failed_tests"]}
             more[EVERY_TEST] = found.get(EVERY_TEST) is True
             if "summary_line" not in more and found.get("summary_line"):
                 more["summary_line"] = found["summary_line"]
             done = (done[0], more)
-        if whole:
-            done = self._publish(self._aggregates, (repository, job), done)
         return done
 
-    def _direct(self, logs: Token, repository: str, job: int, deadline: float) -> tuple[str, Read]:
+    def _direct(
+        self, logs: Token, repository: str, job: int, deadline: float, own: bool = False
+    ) -> tuple[str, Read]:
         """A job's own log tail and `failure`, read from it once (`READS`) and kept in the
         database: only what that job's log said, never another job's. A read that failed (why,
         and no `failure`) is not kept: the run seen again is asked for again, so a transient
@@ -1027,13 +1021,8 @@ class CheckOutput(HttpGitHub):
             done = self._kept(repository, job, deadline)
         if done is None:
             try:
-                said = self._jobs.get((repository, job))
-                if said is None:
-                    said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
-                    self._job(repository, job, said)
-                named = _steps_said(said)
-                if named is None:  # a listing's reply, without steps: the job's own, if read
-                    named = self._own_steps(logs, repository, job, deadline)
+                # The job's reply with its steps, its detail read at most once (`_reply`).
+                named = _steps_said(self._reply(logs, repository, job, deadline))
                 whole, tests, total, every = self._log(logs, repository, job, deadline)
                 made = {**failure("", named or ()), "failed_tests": tests, EVERY_TEST: every}
                 if named is None:  # a reply without steps: unknown, never recorded as none
@@ -1049,17 +1038,20 @@ class CheckOutput(HttpGitHub):
         ):
             done = (done[0], {**done[1], "failed_steps": failure("", named)["failed_steps"]})
             self._keep(repository, job, done, deadline, refresh=True)
-        return self._publish(self._reads, (repository, job), done)
+        return self._publish((repository, job), done, own)
 
-    def _job(self, repository: str, job: int, said: Any) -> None:
+    def _job(self, repository: str, job: int, said: Any, detailed: bool = False) -> None:
         """Keep a completed job's reply (`READS`): it does not change once the job ends. A
-        reply without `steps` (a listing's) keeps the steps of the reply kept before it."""
+        reply without `steps` (a listing's) keeps the steps of the reply kept before it, and
+        whether the job's own detail was read (`DETAILED`, `_reply`)."""
         if not isinstance(said, dict) or said.get("status") != "completed":
             return
         with self._lock:
             held = self._jobs.get((repository, job))
             if _steps_said(said) is None and _steps_said(held) is not None:
                 said = {**said, "steps": held["steps"]}  # type: ignore[index]
+            if detailed or (isinstance(held, dict) and held.get(DETAILED)):
+                said = {**said, DETAILED: True}
             self._jobs[(repository, job)] = said
             while len(self._jobs) > READS:
                 self._jobs.pop(next(iter(self._jobs)))
@@ -1094,10 +1086,10 @@ class CheckOutput(HttpGitHub):
         attempt (`run_attempt`, which GitHub may leave out). Without it, the run's latest
         attempt: `_behind` reads the jobs behind `job` only when that attempt lists it. None
         when they cannot be read."""
-        said = self._jobs.get((repository, job)) or self._json(
-            f"/repos/{repository}/actions/jobs/{job}", token, deadline
-        )
-        self._job(repository, job, said)
+        said = self._jobs.get((repository, job))
+        if not said:
+            said = self._json(f"/repos/{repository}/actions/jobs/{job}", token, deadline)
+            self._job(repository, job, said, detailed=True)
         run, attempt = said.get("run_id"), said.get("run_attempt")
         if not isinstance(run, int) or isinstance(run, bool):
             return None
