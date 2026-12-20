@@ -964,7 +964,11 @@ def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_publi
             assert cluster.get("job", name)["spec"]["suspend"] is False
             assert len([p for p in cluster.names("pod") if p.startswith(name)]) == 1
         else:
-            cluster.before[("PATCH", f"/jobs/{name}")] = lambda: jobs.delete_collected(name, status)
+
+            def release() -> None:  # the item's end, between the read and the publication
+                jobs.delete_collected(name, status)
+
+            cluster.before[("PATCH", f"/jobs/{name}")] = release
             jobs.publish(name, lambda: True)
             assert cluster.names("job") == []
             assert not [p for p in cluster.names("pod") if p.startswith(name)]

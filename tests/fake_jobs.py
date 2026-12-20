@@ -323,8 +323,8 @@ class FakeCluster:
             return self._status(status, "Forbidden", "refused by script")
         if (method, resource, named) in self.defer:
             self.defer.discard((method, resource, named))
-            held = (method, operation, where, query, headers, copy.deepcopy(request))
-            self.in_flight.append(held)
+            pending = (method, operation, where, query, headers, copy.deepcopy(request))
+            self.in_flight.append(pending)
             return self._status(504, "Timeout", "the request is still being processed")
         if resource == "podlog":
             # The API server answers the log to `*/*` (or a JSON type) and refuses
