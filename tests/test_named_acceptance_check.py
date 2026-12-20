@@ -16,6 +16,7 @@ import json
 import pathlib
 from typing import Any
 
+from sortyard.kernel import admission
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -77,20 +78,23 @@ def test_a_review_takes_the_check_the_spec_names_as_its_user_flow_acceptance_tes
 
 
 @requires_postgres
-def test_an_acceptance_test_whose_user_flow_is_not_true_is_refused_at_admission(
+def test_an_acceptance_test_whose_user_flow_is_not_true_is_admitted_with_a_warning(
     tmp_path: pathlib.Path,
 ) -> None:
+    """A user-flow that is not `true` is a format warning, never a refusal
+    (sy-admission-checks-warn); an acceptance entry naming no test is still refused (I123)."""
+
     async def scenario() -> None:
         async with world(tmp_path, adopted=None) as w:
             spec = {**NAMED, "acceptance": [{**CHECK, "user-flow": "yes"}]}
-            refused = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec)
-            assert refused.status == 422, refused.body
-            assert "malformed-acceptance" in json.dumps(refused.body), refused.body
-            # Beside another malformed entry, both reasons are given.
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec)
+            assert admitted.status == 201, admitted.body
+            assert any(r.startswith("malformed-acceptance") for r in admission.warnings(spec))
+            # Beside an entry naming no test, that one is refused, the format only warned of.
             both = {**NAMED, "acceptance": [{**CHECK, "user-flow": False}, {"test": "t"}]}
             refused = w.admit("ITEM-2", needs=["secret:MODEL_API_KEY"], spec=both)
             assert refused.status == 422, refused.body
             said = json.dumps(refused.body)
-            assert "malformed-acceptance" in said and "no-acceptance-test" in said, said
+            assert "malformed-acceptance" not in said and "no-acceptance-test" in said, said
 
     asyncio.run(scenario())
