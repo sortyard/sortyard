@@ -1,14 +1,14 @@
 """Admission: the one way an item enters the kernel (HARNESS-V3 section 3.5, step 4).
 
 A machine check before anything is created: the id can be part of a branch name, the project
-(and the milestone, if one is named) exists, the spec has an outcome and at least one named
-acceptance test (I123), the lane is known, names the
+(and the milestone, if one is named) exists, the spec names its runner and at least one
+acceptance test file (I123), the lane is known, names the
 item's project and base branch if it names any (`projects`, `bases`), and declares the item's
 repository and every need, every blocked_by link resolves to an item of the same tenant, and
 the risk tier is one the state table has limits for. The rest are warnings, never refusals
-(`warnings`, sy-admission-checks-warn, owner I148): an acceptance test's `user-flow` that is not
-`true`, a `feasibility` reference (`op:` or `field:`) that names no operation of the API or
-property of a packaged schema, and, for a spec carrying `runner: "platform"`, no named case (a
+(`warnings`, sy-admission-checks-warn, owner I148): no outcome, an acceptance test without a
+name, an acceptance test's `user-flow` that is not `true`, a `feasibility` reference (`op:` or
+`field:`) that names no operation of the API or property of a packaged schema, and, for a spec carrying `runner: "platform"`, no named case (a
 `cases` entry beginning `CASE`), no `OUT OF SCOPE` entry, or a case containing a term an
 out-of-scope entry quotes in backticks (case-contradicts-scope). They are shown on the backlog
 entry and in the item's build brief. A platform spec that holds a doctrine rule or touches

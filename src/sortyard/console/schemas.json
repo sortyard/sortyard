@@ -5089,7 +5089,7 @@
         "type": "string"
        },
        "warnings": {
-        "description": "What admission warns of for the entry's spec (sy-admission-checks-warn): an acceptance format problem, a feasibility reference that names nothing, or a platform spec's missing named cases, missing OUT OF SCOPE entry or a case contradicting it. Never a refusal; the item's build brief shows them too.",
+        "description": "What admission warns of for the entry's spec (sy-admission-checks-warn): no outcome, an acceptance test without a name or an acceptance format problem, a feasibility reference that names nothing, or a platform spec's missing named cases, missing OUT OF SCOPE entry or a case contradicting it. Never a refusal; the item's build brief shows them too. At most 20, each at most 300 characters, and a line counting the rest.",
         "items": {
          "type": "string"
         },
