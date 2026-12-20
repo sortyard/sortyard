@@ -880,3 +880,43 @@ def test_finding_case_3_a_workflow_parsed_past_the_cutoff_is_no_evidence() -> No
         red_as_today(w, ci, saved)
         assert w.fake.seen("repos/get-content")
         assert time.monotonic() - began < 50
+
+
+# sy-hung-ci-caught-in-an-hour: a run GitHub ended at its job's timeout-minutes is a cancelled run
+# like any other (GitHub cannot be told apart from a person cancelling it at the same minute): it
+# is re-run once, never sent to a fix as red.
+
+TIMED = WORKFLOW.replace(
+    b"    runs-on: ubuntu-latest\n", b"    runs-on: ubuntu-latest\n    timeout-minutes: 60\n"
+)
+HUNG = b"===== 40 passed =====\nError: The operation was canceled.\n"
+
+
+@contextmanager
+def ended_after(minutes: int, workflow: bytes = TIMED) -> Iterator[tuple[World, CiAdapter, Saved]]:
+    """A pull request whose base requires `test`, whose latest run GitHub reports cancelled
+    after `minutes`, its job's workflow file at the head being `workflow`."""
+    with world() as w:
+        w.fake.granted["walwarden"]["actions"] = "write"
+        w.fake.protect(w.repo, "main", ["test"])
+        pull = w.open()
+        found = w.fake.workflow(w.repo, CI_FILE, name="CI")
+        run = w.fake.workflow_run(
+            w.repo, found, "cancelled", event="pull_request", branch=pull.branch, head=pull.head
+        )
+        w.repo.texts[(pull.head, CI_FILE)] = workflow
+        w.fake.check(
+            w.repo, pull.head, "test", "cancelled", log=HUNG, took=minutes * 60, workflow_run=run
+        )
+        saved = Saved()
+        yield w, CiAdapter(w.port, w.target_of, lambda: False, count=saved.count), saved
+
+
+def test_a_run_cancelled_at_or_before_its_job_timeout_is_re_run_once_never_red() -> None:
+    for minutes, workflow in ((60, TIMED), (75, TIMED), (12, TIMED), (60, WORKFLOW)):
+        with ended_after(minutes, workflow) as (w, ci, saved):
+            w.fake.fail_next(Fault(422), operation="pulls/update-branch")  # already up to date
+            seen = look(ci, saved)
+            assert seen.outcome != "red", minutes
+            assert seen.outcome is None and seen.detail["waiting"] == ASKED, minutes
+            assert len(rerun_paths(w)) == 1, minutes

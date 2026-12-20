@@ -437,3 +437,20 @@ def test_calls_on_an_unknown_or_ended_workflow_raise_the_boundarys_own_error() -
 def test_the_engine_reports_its_version() -> None:
     assert isinstance(Engine, type)
     assert engine_version().split(".")[0].isdigit()
+
+
+def test_the_start_the_engine_kept_is_read_back_whoever_sent_it() -> None:
+    """sy-admission-first-start-recovery: a retry of an ambiguous start reads the argument the
+    engine's run was started with (no worker needed), and learns that none was taken."""
+
+    async def scenario() -> None:
+        async with local_engine() as local:
+            engine = local.engine
+            with pytest.raises(WorkflowNotFound):
+                await engine.started_with("never-started")
+            await engine.start("wait-then-step", "kept", {"table": {"a": 1}, "merge_gate": True})
+            with pytest.raises(ValueError, match="already used"):
+                await engine.start("wait-then-step", "kept", {"table": {"b": 2}})
+            assert await engine.started_with("kept") == {"table": {"a": 1}, "merge_gate": True}
+
+    asyncio.run(scenario())
