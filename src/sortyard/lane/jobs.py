@@ -212,26 +212,17 @@ class Jobs(Protocol):
         True when this call created the Job, false when it was already there (or none was made:
         its stay closed). A `brief` that is a function (manifest -> str) is given the manifest.
 
-        The brief ConfigMap is written first, under the hold of the exact open stay (``still``
-        asked before it and after its answer: a write the hold did not hold across makes no Job,
-        and a stay closed before it makes no brief either); then the Job is made suspended, so
-        it makes no pod until its secrets are there, and its brief and secrets are owned by the
-        uid read back; then it is published (its suspension taken off, as the
-        version read) only when ``still()`` answers that the stay it is launched for is open
-        and held (the caller holds that stay across the call). Otherwise it stays suspended
-        and never starts: its release reads it as a Job whose pod never started. A retry
-        (after a lost reply, say) publishes a Job still suspended only on the same answer.
+        Under the hold of the exact open stay (a stay closed before it makes nothing), the Job
+        is made first, suspended and carrying its stay's version, so it makes no pod; then its
+        brief ConfigMap and secrets, owned by the uid read back (a brief that lands after the
+        stay closed is inert, and goes with its Job); then it is published (its suspension
+        taken off, as the version read) only when ``still()`` answers that the stay it is
+        launched for is open and held, and the Job is not marked stay-closed. Otherwise it
+        stays suspended and never starts: its release reads it as a Job whose pod never
+        started. A retry (after a lost reply, say) is this same call: it reads the Job that is
+        there, briefs it from that Job's own choice, and publishes it only on the same terms.
+        This is the only way a Job is published: there is no other entry point.
         """
-
-    def publish(
-        self, name: str, still: Callable[[], bool] | None, stay: int | str | None = None
-    ) -> None:
-        """Publish the Job `name` when it is still suspended as its launch made it (one whose
-        publication failed, or was never tried: a launch's reply lost), on the same terms as
-        `launch` does: only while `still()` says its stay is open and held, never one being
-        released, never one its stay's closing marked (`STAY_CLOSED`), and only one made for
-        the stay `stay` (its dispatch; None: the one its labels name). A Job gone, ended or
-        already published is left as it is."""
 
     def close_stay(self, item: str, dispatch: int) -> None:
         """Before the item's stay of `dispatch` closes: mark each of its Jobs (`item`: the
@@ -655,15 +646,6 @@ class KubeJobs:
         config["metadata"] = {"name": name, "labels": dict(labels), "ownerReferences": [owner]}
         path = f"{self._core}/configmaps"
         self._call("POST", path, {**config, "data": {BRIEF_KEY: text}}, absent=409)
-
-    def publish(
-        self, name: str, still: Callable[[], bool] | None, stay: int | str | None = None
-    ) -> None:
-        current = self.get(name)
-        if current is not None:
-            if stay is None:  # the stay it was made for, as its labels name it
-                stay = ((current.get("metadata") or {}).get("labels") or {}).get(DISPATCH_LABEL)
-            self._publish(current, still, stay)
 
     def close_stay(self, item: str, dispatch: int) -> None:
         """Mark every Job of the item's stay of `dispatch` (labelled with `item`, its item

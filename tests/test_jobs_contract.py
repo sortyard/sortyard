@@ -72,6 +72,12 @@ def mint() -> str:
     return TOKEN
 
 
+def _relaunch(jobs: Any, name: str, still: Any = lambda: True) -> None:
+    """A retried launch of the Job `name` (a lost reply's): the guarded launch path, the only
+    one that publishes a Job."""
+    jobs.launch(job(name), brief="{}", token=mint, stamp="1", still=still)
+
+
 def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_client_sends_the_documented_requests() -> (  # noqa: E501
     None
 ):
@@ -1113,7 +1119,7 @@ def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_publi
         status = jobs.results(name)
         assert status is not None and status.unstarted and status.final
         if publish_first:
-            cluster.before[("PATCH", f"/jobs/{name}")] = lambda: jobs.publish(name, lambda: True)
+            cluster.before[("PATCH", f"/jobs/{name}")] = lambda: _relaunch(jobs, name)
             with pytest.raises(Uncollected):
                 jobs.delete_collected(name, status)
             assert cluster.names("job") == [name]
@@ -1125,7 +1131,7 @@ def test_case_1_release_and_publication_racing_never_delete_a_job_that_was_publi
                 jobs.delete_collected(name, status)
 
             cluster.before[("PATCH", f"/jobs/{name}")] = release
-            jobs.publish(name, lambda: True)
+            _relaunch(jobs, name)
             assert cluster.names("job") == []
             assert not [p for p in cluster.names("pod") if p.startswith(name)]
 
@@ -1248,7 +1254,7 @@ def test_case_1_release_never_claims_a_job_published_after_it_was_read_as_never_
         assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is True
         collected = jobs.results("sy-race-1")
         assert collected is not None and collected.unstarted and not collected.pods
-        jobs.publish("sy-race-1", None)
+        _relaunch(jobs, "sy-race-1", None)
         assert cluster.get("job", "sy-race-1")["spec"]["suspend"] is False
         with pytest.raises(Uncollected, match="published"):
             jobs.delete_collected("sy-race-1", collected)
@@ -1349,7 +1355,12 @@ def test_case_2_a_close_whose_kubernetes_write_fails_leaves_the_stay_open() -> N
             _close(connect, w.cluster)  # retried under the record step's backoff
             assert not items.stay_open("ws-a", "R", building)
             assert w.cluster.get("job", name)["metadata"]["annotations"][STAY_CLOSED] == "1"
-            client(w.cluster).publish(name, lambda: True)  # even a hold that says open
+            brief = w.cluster.get("configmap", name)["data"][BRIEF_KEY]
+            # A lost reply's retry, even under a hold that says open: nothing starts.
+            retry = client(w.cluster).launch(
+                made, brief=brief, token=mint, stamp="1", still=lambda: True
+            )
+            assert retry is False
             assert w.cluster.get("job", name)["spec"]["suspend"] is True and _pods(w, name) == []
 
 
@@ -1375,8 +1386,6 @@ def test_case_2_a_publication_of_a_job_made_for_another_stay_is_refused() -> Non
             made["metadata"]["annotations"][STAY_VERSION] = "2"
             with pytest.raises(JobsError, match="stay 1"):
                 launcher.launch(stay(1))
-            with pytest.raises(JobsError, match="stay 1"):
-                client(w.cluster).publish(name, lambda: True, 1)
             assert w.cluster.get("job", name)["spec"]["suspend"] is True and _pods(w, name) == []
             made["metadata"]["annotations"][STAY_VERSION] = "1"
             assert launcher.launch(stay(1)) is None
