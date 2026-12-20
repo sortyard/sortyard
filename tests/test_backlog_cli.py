@@ -298,7 +298,7 @@ def test_unpickable_lists_the_open_entries_with_no_runner_and_changes_nothing(
     assert code == 0, out
     assert [each["id"] for each in json.loads(out)] == ["cli-up-bare"]
     with api.db() as conn:
-        spec = conn.execute(
+        kept = conn.execute(
             "SELECT spec FROM sortyard.backlog_entry WHERE id = 'cli-up-bare'"
         ).fetchone()
-    assert spec is not None and spec[0] == bare, "nothing is changed"
+    assert kept is not None and kept[0] == bare, "nothing is changed"

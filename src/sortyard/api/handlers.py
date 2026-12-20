@@ -4699,9 +4699,10 @@ def list_backlog(req: Request) -> Reply:
 # An entry the backlog accepts must be one some lane can take, or the answer says why not: a
 # create or update whose entry names a lane that runs no runner matching its spec.runner (none
 # given included) is refused with 422 and a reason naming the field, unless the entry is parked
-# (its spec says `parked`: true or a reason). An entry's read says whether it is admittable now
-# and, when not, why (runner, blocked_by, refusal, ...). Entries written before are not changed:
-# `sortyard-backlog unpickable` lists the open ones whose runner no lane takes.
+# (its spec says `parked`, or the findings filer's `held`: true or a reason). An entry's read
+# says whether it is admittable now and, when not, why (runner, blocked_by, refusal, ...).
+# Entries written before are not changed: `sortyard-backlog unpickable` lists the open ones
+# with no runner.
 
 #: How long a refused admission stands for an entry that has not changed (`sortyard-feeder`).
 REFUSAL_STANDS = timedelta(hours=6)
@@ -4715,9 +4716,22 @@ def lane_runners(req: Request, lane: str | None) -> tuple[str, ...]:
     return found_lane.runners if found_lane is not None else capabilities.KNOWN_RUNNERS
 
 
+#: The spec fields that park an entry: `parked` (a person's), `held` (the findings filer's: an
+#: entry a person takes, filed with no runner: `sortyard.services.findings_filed`).
+PARKING = ("parked", "held")
+
+
+def parked_by(spec: Mapping[str, Any]) -> str | None:
+    """The field that parks the entry (true or a reason), or None."""
+    for key in PARKING:
+        value = spec.get(key)
+        if value is True or (isinstance(value, str) and value.strip()):
+            return key
+    return None
+
+
 def parked(spec: Mapping[str, Any]) -> bool:
-    value = spec.get("parked")
-    return value is True or (isinstance(value, str) and bool(value.strip()))
+    return parked_by(spec) is not None
 
 
 def runner_problem(req: Request, entry: Mapping[str, Any]) -> str | None:
@@ -4748,8 +4762,9 @@ def admittability(req: Request, entry: Doc) -> Doc:
     reasons: list[Doc] = []
     if entry["state"] != "open":
         reasons.append({"reason": "state", "detail": f"the entry is {entry['state']}"})
-    if parked(entry["spec"]):
-        reasons.append({"reason": "parked", "detail": str(entry["spec"]["parked"])})
+    parking = parked_by(entry["spec"])
+    if parking is not None:
+        reasons.append({"reason": "parked", "detail": f"{parking}: {entry['spec'][parking]}"})
     problem = runner_problem(req, entry)
     if problem is not None:
         reasons.append({"reason": "runner", "detail": problem})

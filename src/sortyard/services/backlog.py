@@ -168,7 +168,7 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
             entries = [
                 each
                 for each in entries
-                if not (each["spec"] or {}).get("runner") and not (each["spec"] or {}).get("parked")
+                if not any((each["spec"] or {}).get(key) for key in ("runner", "parked", "held"))
             ]
         if asked:
             out.append(json.dumps(entries, indent=2))
