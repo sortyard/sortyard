@@ -1144,7 +1144,8 @@ class FakeGitHub:
                 "started_at": run.get("started", run["at"]),
                 "completed_at": run["at"] if run["conclusion"] else None,
                 "external_id": None,
-                "check_suite": {"id": 1},
+                # One workflow run is one check suite: its jobs share it.
+                "check_suite": {"id": run.get("run_id") or 1},
                 "output": {
                     "title": None,
                     "summary": None,

@@ -68,7 +68,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -153,6 +153,11 @@ EVIDENCE_READS: Mapping[str, str] = {"actions": "read", "contents": "read"}
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
+#: A read failed check's `failure` says, under this key, true only when its `failed_tests` is every
+#: test the check failed: each log behind it read whole, its count read, and none left out for
+#: room (sy-ci-adapter-sharded-jobs). A partial list is no evidence that a head failed nothing of
+#: its own.
+EVERY_TEST = "every_test"
 NO_RUN = "no check run started for head "
 # A head GitHub runs no check for because its pull request conflicts with the base branch
 # (GitHub starts no pull_request workflow then): red at once, for a fix that merges the base.
@@ -318,6 +323,9 @@ class Check:
     at: str = ""  # when it completed, else when it started: the latest run of a name counts
     id: int = 0  # the run's id (0: not known)
     started: str = ""  # when it started (empty: not known)
+    #: The check suite it ran in (0: not known): one workflow run of GitHub Actions is one suite,
+    #: so the jobs of one CI run share it (sy-ci-adapter-sharded-jobs).
+    suite: int = 0
 
     @property
     def seconds(self) -> float | None:
@@ -836,6 +844,7 @@ class HttpGitHub:
                     str(run.get("completed_at") or run.get("started_at") or ""),
                     int(run.get("id") or 0),
                     str(run.get("started_at") or ""),
+                    int((run.get("check_suite") or {}).get("id") or 0),
                 )
                 for run in reply["check_runs"]
             ]
@@ -1360,6 +1369,7 @@ class _Adapter:
         ran: dict[str, Check] | None = None,
         *,
         cancelled: bool = False,
+        every: list[Check] | None = None,
     ) -> tuple[str, list[str], dict[str, bool]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`). The latest run of each name is the one that counts. The
@@ -1368,12 +1378,15 @@ class _Adapter:
         given, is filled with the latest run of each wanted name, whatever the head's state.
         With `cancelled`, a head whose failed checks' latest runs were all cancelled is
         `cancelled` (with those checks), not red; one with a check that failed otherwise is red
-        on the checks that failed otherwise only."""
+        on the checks that failed otherwise only. `every`, when given, is filled with every run
+        GitHub listed for the head, wanted or not."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
         named = {CHECKS_CONFIGURED: names is not None}
         runs = self._port.checks(token, target.repository, pull.head)
+        if every is not None:
+            every.extend(runs)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         wanted = sorted(latest if names is None else set(names))
         if ran is not None:
@@ -1431,10 +1444,12 @@ def tests_named(entry: Any) -> set[str]:
     }
 
 
-def failed_tests(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:
-    """The failed tests each failed check's read `output` names, by check (none when unread).
-    An entry whose name was left out is keyed by its `index` into `names` (the failed list the
-    read was made for), else by the index itself, so two such entries never share a key."""
+def test_ids(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:
+    """The ids (`test_id`) of the failed tests each failed check's read `output` names, by check
+    (none when unread): a test failing in `pytest (2/4)` and in `full suite` is the same test
+    (sy-ci-adapter-sharded-jobs). An entry whose name was left out is
+    keyed by its `index` into `names` (the failed list the read was made for), else by the index
+    itself, so two such entries never share a key."""
     checks = output.get("checks") if isinstance(output, Mapping) else None
     found: dict[str, set[str]] = {}
     for entry in checks if isinstance(checks, list) else []:
@@ -1444,8 +1459,62 @@ def failed_tests(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:
         if not isinstance(name, str):
             whole = isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(names)
             name = names[at] if whole and isinstance(at, int) else f"#{at}"
-        found[name] = tests_named(entry)
+        tests = entry["failure"].get("failed_tests")
+        found[name] = {
+            test_id(t) for t in (tests if isinstance(tests, list) else []) if isinstance(t, Mapping)
+        } - {""}
     return found
+
+
+def every_test(output: Any, names: Sequence[str]) -> bool:
+    """Whether a read `output` names every failed test of each of the failed checks `names`
+    (`EVERY_TEST`, sy-ci-adapter-sharded-jobs): a check not read, read in part (a log GitHub gave
+    no more, a list cut at its cap or for room) or left out of the read (`more`) is not."""
+    checks = output.get("checks") if isinstance(output, Mapping) else None
+    whole: set[str] = set()
+    for entry in checks if isinstance(checks, list) else []:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("failure"), Mapping):
+            continue
+        name, at = entry.get("check"), entry.get("index")
+        if not isinstance(name, str):
+            known = isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(names)
+            name = names[at] if known and isinstance(at, int) else f"#{at}"
+        if entry["failure"].get(EVERY_TEST) is True:
+            whole.add(name)
+    return all(name in whole for name in names)
+
+
+def ci_suites(
+    runs: Sequence[Check], wanted: Collection[str], jobs: Collection[str] = ()
+) -> set[int]:
+    """The check suites of a commit's CI run (sy-ci-adapter-sharded-jobs): those that ran a
+    wanted check; when none has run yet (a gating `test` starts last), those that ran a job of
+    the base's CI run (`jobs`: `checks`, `select tests`), so a shard (`pytest (k/n)`) of the same
+    run counts and another workflow's job does not."""
+    held = {run.suite for run in runs if run.name in wanted}
+    return held or {run.suite for run in runs if run.name in jobs}
+
+
+#: A job that is one shard of a test run (`pytest (2/4)`): which shard a test ran in is not
+#: where it ran, so its tests are compared by id alone.
+SHARD = re.compile(r"\(\s*\d+\s*/\s*\d+\s*\)\s*$")
+#: A job that is one variant of a matrix (`api-tests (node 24)`): its variant is an environment,
+#: so a test failing there is that variant's failure.
+VARIANT = re.compile(r"\([^()]*\)\s*$")
+
+
+def test_id(test: Mapping[str, Any]) -> str:
+    """One failed test's id as red-on-base compares it (sy-ci-adapter-sharded-jobs): its id,
+    whatever job it failed in (`pytest (2/4)` on a pull request, `full suite` on the base),
+    except a test failing in a matrix variant's job (`api-tests (node 24)`), which is that job's
+    (sy-ci-read-jobs-behind-aggregate-check): the same test failing in another variant is
+    another failure. Empty when it names no test."""
+    if not test.get("test"):
+        return ""
+    job = str(test.get("job") or "")
+    if job and VARIANT.search(job) and not SHARD.search(job):
+        return json.dumps([job, str(test["test"])])
+    return str(test["test"])
 
 
 def base_head(port: GitHub, token: Token, target: Target) -> str | None:
@@ -1573,7 +1642,8 @@ class CiAdapter(_Adapter):
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
         ran: dict[str, Check] = {}
-        state, names, named = self._checks(token, target, pull, ran, cancelled=True)
+        every: list[Check] = []
+        state, names, named = self._checks(token, target, pull, ran, cancelled=True, every=every)
         # Every wanted check's run counts, not only the ones that say red: a slow check that
         # passed beside a quick failure is the one the limit must fit.
         self._keep(target.repository, pull, list(ran.values()))
@@ -1610,7 +1680,8 @@ class CiAdapter(_Adapter):
             # C3): red on the base too, no update starts a new check while the base is red;
             # the item waits on the base going green and is brought up to date after.
             red = self._red(call, token, target, pull, names)
-            on_base = self._on_base(call, token, target, names, red["output"])
+            wanted = set(ran) | set(names) if named[CHECKS_CONFIGURED] else None
+            on_base = self._on_base(call, token, target, names, red["output"], wanted)
             if on_base is not None:  # no fix: the item waits on the base going green
                 return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
         if state == "red" and not call.get("runless"):
@@ -1663,9 +1734,14 @@ class CiAdapter(_Adapter):
                     return self._unread(call, stay, pull, {**seen, **named, **red})
             return Observation("red", {**seen, **named, **red})
         if state == "pending":
-            # In progress: started and not ended. A queued run has not started executing.
-            running = sorted(n for n in names if n in ran and ran[n].status == "in_progress")
-            if call.get("runless") and call.get("running") and running:
+            # In progress: started and not ended. A queued run has not started executing. Any
+            # job of the head's CI run counts, not only the wanted checks: a gating check
+            # (`test`) starts only once the jobs it needs (the `pytest (k/n)` shards) have
+            # ended, so while they run it has not started (sy-ci-adapter-sharded-jobs).
+            running: list[str] = []
+            if call.get("runless") and call.get("running"):
+                running = self._running(token, target, every, names, named[CHECKS_CONFIGURED])
+            if running:
                 # At the limit, a run the provider reports in progress is not late: the answer
                 # says so, to a stay with a `running` ceiling (its call says so), which waits for
                 # it. Any other stay is answered as before, even one with an outcome of the name.
@@ -1692,33 +1768,77 @@ class CiAdapter(_Adapter):
             pass  # a deeper read failed: what GitHub showed before it still holds
         return {BASE_MERGED_FROM: below} if below else {}
 
+    def _running(
+        self, token: Token, target: Target, every: list[Check], wanted: list[str], named: bool
+    ) -> list[str]:
+        """The jobs of the head's CI run in progress (sy-ci-adapter-sharded-jobs), of its runs
+        `every`: the run that ran a wanted check, or, before any has started, the one that ran a
+        job of the base's CI run (`ci_suites`); another workflow's job does not count. With no
+        wanted checks named (`named` false), every check run of the head is wanted."""
+        runs = every
+        if named:
+            suites = ci_suites(every, wanted)
+            if not suites and (base := base_head(self._port, token, target)) is not None:
+                theirs = self._port.checks(token, target.repository, base)
+                ci = ci_suites(theirs, wanted)
+                suites = ci_suites(every, wanted, {run.name for run in theirs if run.suite in ci})
+            runs = [run for run in every if run.suite in suites]
+        latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
+        return sorted(n for n, run in latest.items() if run.status == "in_progress")
+
     def _on_base(
-        self, call: Payload, token: Token, target: Target, names: list[str], output: Any
+        self,
+        call: Payload,
+        token: Token,
+        target: Target,
+        names: list[str],
+        output: Any,
+        wanted: Collection[str] | None = None,
     ) -> dict[str, Any] | None:
-        """The wait on the base when every check the head failed failed on the base branch's
-        head too, on the same tests (sy-red-on-base): both reads are readable and name each
-        check's failed tests, and every test the head failed failed on the base as well, so a
-        head failing a test of its own (or a compiler error with no test named) is not held. None
-        when the base is not red on them (or its head cannot be read)."""
+        """The wait on the base when every test the head failed failed on the base branch's
+        head too (sy-red-on-base): both reads are readable, each check the head failed names its
+        failed tests, and every one of them failed on the base as well, compared by test id,
+        not by the check or job it failed in (sy-ci-adapter-sharded-jobs: a pull request's
+        `pytest (k/n)` shard against the base's `full suite`), so a head failing a test of its
+        own (or a compiler error with no test named) is not held. The wait names the base's
+        checks that failed those tests. None when the base is not red on them (or its head
+        cannot be read)."""
         base = base_head(self._port, token, target)
         if base is None:
             return None
         runs = self._port.checks(token, target.repository, base)
+        if wanted is not None:
+            # Only the base's CI run, the one that ran a wanted check (`ci_suites`): another
+            # workflow failing the same test there is no evidence about this one's.
+            suites = ci_suites(runs, wanted)
+            runs = tuple(run for run in runs if run.suite in suites)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
-        if not names or not all(n in latest and latest[n].failed for n in names):
+        # The base's failed checks, whatever their names: a pull request's tests run in shards
+        # (`pytest (k/n)`) where the base runs them in one job (`full suite`), so the same test
+        # fails under another job's name there (sy-ci-adapter-sharded-jobs).
+        failing = sorted(n for n, run in latest.items() if run.failed)
+        if not names or not failing:
             return None
         read = getattr(self._port, "failed_output", None)
-        said = read(token, target.repository, base, names, call) if read else None
+        said = read(token, target.repository, base, failing, call) if read else None
         if not readable(output) or not readable(said):
             return None  # an unread head is the output-unavailable path's, not this one's
-        ours, theirs = failed_tests(output, names), failed_tests(said, names)
-        for name in names:
-            # The same check's name is no evidence of the same failure: both reads must name
-            # the failed tests, and every one the head failed must have failed on the base.
-            if not ours.get(name) or not theirs.get(name) or not ours[name] <= theirs[name]:
-                return None
+        ours, theirs = test_ids(output, names), test_ids(said, failing)
+        if not all(ours.get(name) for name in names) or not every_test(output, names):
+            # The same check's name is no evidence of the same failure: each check the head
+            # failed must name its failed tests, every one of them. A list cut at its cap, or
+            # missing a shard whose log GitHub did not give, may leave out a test of its own.
+            return None
+        # Compared by test id, not by the job or check it failed in: every test the head failed
+        # must have failed on the base as well.
+        mine = set().union(*(ours[name] for name in names))
+        if not mine <= set().union(*theirs.values()):
+            return None
+        # The wait is on the base's checks that failed those tests, not on any other red there.
+        failing = sorted(n for n in failing if theirs.get(n, set()) & mine)
         why = (
-            f"the checks {', '.join(names)} failed on the base {target.base} at {base} too: "
+            f"the checks {', '.join(names)} failed on the base {target.base} at {base} on the "
+            "same tests: "
             "not this change's failure; no fix is sent, the item waits for the base to go "
             "green, then is brought up to date and checked again"
         )
@@ -1727,7 +1847,7 @@ class CiAdapter(_Adapter):
             "repository": target.repository,
             "base": target.base,
             "base_head": base,
-            "base_failed": list(names),
+            "base_failed": failing,
             BASE_LOG: logged(said),  # under `output`: withheld by every release
             "reason": why,
         }
