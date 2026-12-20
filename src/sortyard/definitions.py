@@ -51,9 +51,9 @@ from sortyard.kernel.preflight import CHECKER_OWNER
 from sortyard.lane.worker import (
     AGENT_SECURITY,
     DESIGN_OWNERS,
-    NONCODE_OWNERS,
     FIX,
     MODES,
+    NONCODE_OWNERS,
     REVIEW,
     REVIEWER_OWNER,
     SPEC_OWNER,
@@ -161,14 +161,19 @@ FOLLOWS = (
     FOLLOW_NONCODE_STAGE,
     FOLLOW_NONCODE_DESIGN_STAGE,
 )
+
+
+def _noncode_over_design(text: str | None = None) -> str:
+    """The default's table with the design workflow, then the non-code workflow over it."""
+    return states.noncode_stage_text(states.design_stage_text(text))
+
+
 #: The follow values only a state table takes, and the table each gives from the default's text.
 TABLE_FOLLOWS = {
     FOLLOW_SPEC_STAGE: states.spec_stage_text,
     FOLLOW_DESIGN_STAGE: states.design_stage_text,
     FOLLOW_NONCODE_STAGE: states.noncode_stage_text,
-    FOLLOW_NONCODE_DESIGN_STAGE: lambda text: states.noncode_stage_text(
-        states.design_stage_text(text)
-    ),
+    FOLLOW_NONCODE_DESIGN_STAGE: _noncode_over_design,
 }
 #: The kinds a scope can follow the default of: the table, the policy and the layer stack. The
 #: image's dependency set is no set at all (the lane's file), which no stored text says to an

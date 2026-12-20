@@ -214,7 +214,9 @@ ASK_UNBUILT = (
     "writes (or a person gives with change-spec)"
 )
 # Why a build or fix Job is not made for a non-code item (sy-noncode-route).
-NONCODE_UNBUILT = "the item is non-code (workflow noncode): it is drafted and delivered, never built"
+NONCODE_UNBUILT = (
+    "the item is non-code (workflow noncode): it is drafted and delivered, never built"
+)
 # The parts of a spec of record the spec stage keeps from what its Job wrote (SY-DEC-045).
 SPEC_KEYS = ("outcome", "cases", "acceptance", "feasibility", "holds")
 # What a spec Job is told (SY-DEC-045): the spec of record's one shape, the admission checks'.
@@ -297,7 +299,9 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
     "designing": frozenset({DESIGNED, NEEDS_DIRECTION, CAPACITY}),
     "design-review": frozenset({APPROVED, REVISE, TO_DOCTRINE, CAPACITY}),
     "drafting": frozenset({"drafted", states.CHANGE, NEEDS_DIRECTION, CAPACITY}),
-    "delivery-review": frozenset({states.ACCEPTED, REVISE, "unaccepted", NEEDS_DIRECTION, CAPACITY}),
+    "delivery-review": frozenset(
+        {states.ACCEPTED, REVISE, "unaccepted", NEEDS_DIRECTION, CAPACITY}
+    ),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"

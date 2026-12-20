@@ -1128,9 +1128,7 @@ def noncode_api() -> Iterator[tuple[Api, FakeStarts]]:
 
 
 def _admit(api: Api, item: str, spec: dict[str, Any], project_id: str = "proj-a") -> Any:
-    return api.ws(
-        "POST", "/items", "operator", body(item, spec=spec, project_id=project_id)
-    )
+    return api.ws("POST", "/items", "operator", body(item, spec=spec, project_id=project_id))
 
 
 @requires_postgres

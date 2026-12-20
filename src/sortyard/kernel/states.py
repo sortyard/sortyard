@@ -1118,10 +1118,12 @@ def noncode_stage_text(text: str | None = None) -> str:
     `delivered`. `ValueError` when the table is not one this can extend."""
     text = shipped_text() if text is None else text
     grant = re.findall(r'next = \{ dispatched = "([a-z-]+)" \}', text)
-    person = re.findall(r'(?m)^not-by-table = \{ outcomes = \[[^\]]*\]', text)
+    person = re.findall(r"(?m)^not-by-table = \{ outcomes = \[[^\]]*\]", text)
     if len(grant) != 1 or len(person) != 1 or "[states.drafting]" in text:
         raise ValueError("the table has no single grant to put a non-code stage before")
-    text = text.replace(f'next = {{ dispatched = "{grant[0]}" }}', 'next = { dispatched = "drafting" }')
+    text = text.replace(
+        f'next = {{ dispatched = "{grant[0]}" }}', 'next = { dispatched = "drafting" }'
+    )
     outcomes = person[0]
     for cause in NONCODE_ANSWERS_BY_CAUSE:
         if f'"{cause}"' not in outcomes:
@@ -1141,7 +1143,9 @@ def noncode_stage_text(text: str | None = None) -> str:
         block = re.search(rf"\[states\.{name}\]\n(?:[^\[].*\n)*?next = \{{([^}}]*)\}}", text)
         if block and "unrunnable" not in block.group(1):
             start, end = block.span(1)
-            text = text[:start] + block.group(1).rstrip() + ', unrunnable = "decision" ' + text[end:]
+            text = (
+                text[:start] + block.group(1).rstrip() + ', unrunnable = "decision" ' + text[end:]
+            )
     reasons = "\n[reasons]\n"
     said = (
         'draft-in-progress = "An author is writing the item\'s deliverable."\n'
@@ -1164,8 +1168,8 @@ def noncode_answers(table: StateTable | None, offered: tuple[str, ...]) -> tuple
     """The answers of `offered` a non-code item may be given (sy-noncode-route): none that leads
     to code work, a state the executor, reviewer, CI adapter or merge adapter owns, or to `@fix`
     (a build or a fix with a person's words). With no table, the answers to a state, never."""
-    decider = None if table is None else next(
-        (s for s in table.states.values() if s.decision), None
+    decider = (
+        None if table is None else next((s for s in table.states.values() if s.decision), None)
     )
     if table is None or decider is None:
         return ()

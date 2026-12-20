@@ -823,7 +823,13 @@ def test_a_noncode_item_at_its_drafting_limit_is_offered_no_build_fix_or_check(a
     api.signals.running.add(workflow_id(WS, "nc-q"))
     connect = functools.partial(psycopg.connect, api.conninfo)
     enter(connect, "nc-q", "admitted")
-    asked = {"state": "drafting", "cause": "limit", "outcome": None, "action": None, "detail": {}}
+    asked: dict[str, Any] = {
+        "state": "drafting",
+        "cause": "limit",
+        "outcome": None,
+        "action": None,
+        "detail": {},
+    }
     enter(connect, "nc-q", "escalated", detail={"need": "a-different-answer", "question": asked})
     got = api.ws("GET", "/items/nc-q", "viewer").body["question"]
     assert got["cause"] == "limit"
