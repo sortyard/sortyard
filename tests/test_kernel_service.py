@@ -30,7 +30,13 @@ from sortyard.kernel.capabilities import Need
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
-from sortyard.kernel.states import design_stage_text, load, shipped, spec_stage_text
+from sortyard.kernel.states import (
+    design_stage_text,
+    load,
+    noncode_stage_text,
+    shipped,
+    spec_stage_text,
+)
 from sortyard.kernel.store import Items
 from sortyard.lane.github import RepositoryProbe
 from sortyard.lane.runtime import build as runtime_build
@@ -80,6 +86,8 @@ TABLE_OWNERS = sorted(
     | (
         {state.owner for state in load(spec_stage_text()).states.values() if state.owner}
         | {state.owner for state in load(design_stage_text()).states.values() if state.owner}
+        # And the non-code workflow's author and delivery reviewer (sy-noncode-route).
+        | {state.owner for state in load(noncode_stage_text()).states.values() if state.owner}
     )
     - {state.owner for state in shipped().states.values() if state.decision}
 )
@@ -188,9 +196,12 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
     assert sorted(runtime.owners) == TABLE_OWNERS
     runtime.register(Registry())  # nothing missing
     # The capability checker and dependency planner answer in their own steps.
-    # The person observer only watches for an externally merged pull request.
+    # The person observer only watches for an externally merged pull request. The non-code
+    # author and delivery reviewer make no Job yet (part B, sy-noncode-delivery-jobs): no look.
     assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == [
+        "author",
         "capability-checker",
+        "delivery-reviewer",
         "dependency-planner",
     ]
     assert runtime.owners["person"]({"state": "merging"}) is None
