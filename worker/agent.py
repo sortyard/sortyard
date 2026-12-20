@@ -119,7 +119,6 @@ import contextlib
 import ctypes
 import fnmatch
 import hashlib
-import hmac
 import json
 import math
 import os
@@ -145,7 +144,12 @@ sys.path[:] = [
     for entry in sys.path
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
-from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
+from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
+    CHECKED,
+    AttestedOutput,
+    brief_check,
+)
+from sortyard.services.worker import _sealed_input as sealed_input  # noqa: E402
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
@@ -594,12 +598,19 @@ class AgentError(Exception):
 
 # The brief seal (sortyard sy-review-seal-at-stdin): a review, design or design-review Job's
 # worker seals the brief text it gives this command on standard input, and names its SHA-256 and
-# its length in bytes here. Codex is given those bytes unchanged, at the start of its standard
-# input; what this command adds follows them, apart. Before Codex runs, the start of its input is
-# checked against the seal (`brief_tampered`); on a mismatch Codex never runs, and this command
-# exits TAMPERED_STATUS with `{"tampered":{..}}` last on its output, which the worker reports.
+# its length in bytes here. Both are required in those modes. The brief is checked against them
+# as read, before anything reads it (`SEALED["brief"]`), and Codex is given those bytes
+# unchanged, at the start of its standard input; what this command adds follows them, apart.
+# Before Codex runs, its whole input, on a sealed memfd, is checked: the brief against the
+# worker's seal, the rest against the seal of the part this command added, and the check line
+# (`CHECKED`, with both seals) is the first line this command writes, which the worker requires
+# and seals. On a mismatch Codex never runs, and this command exits TAMPERED_STATUS with
+# `{"tampered":{..}}` last on its output, which the worker reports.
 BRIEF_SHA256_ENV, BRIEF_BYTES_ENV = "SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES"
 TAMPERED_STATUS = 77
+SEALED_MODES = ("review", "design", "design-review")
+#: The brief this command was given, as read, in a sealed mode (set by `main`).
+SEALED: dict[str, bytes] = {}
 
 
 class Tampered(AgentError):
@@ -612,24 +623,44 @@ class Tampered(AgentError):
         self.found = found
 
 
-def brief_tampered(stdin: bytes) -> dict[str, str] | None:
-    """None when `stdin` starts with the sealed brief, or when no worker sealed one (neither
-    variable is set: this command run by hand). Otherwise what was found: a seal that is set but
-    unreadable, or longer than the input, is a mismatch, never a pass."""
-    sealed, size = os.environ.get(BRIEF_SHA256_ENV), os.environ.get(BRIEF_BYTES_ENV)
-    if sealed is None and size is None:
-        return None
+def seal_of(data: bytes) -> dict[str, Any]:
+    return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
+def brief_given(stdin: bytes) -> None:
+    """`Tampered` unless `stdin`, as read and before anything interprets it, is exactly the
+    brief the worker sealed. A missing or unreadable seal is a mismatch, never a pass."""
+    found = brief_check(stdin, os.environ.get(BRIEF_SHA256_ENV), os.environ.get(BRIEF_BYTES_ENV))
+    if found is not None:
+        raise Tampered(found)
+
+
+def codex_input(given: bytes) -> int:
+    """Codex's standard input in a sealed mode: `given` on a sealed memfd, checked as Codex
+    will read it (the sealed brief, then this command's part, sealed here), with the check line
+    written first on this command's output. `Tampered` on a mismatch: Codex never runs."""
+    brief = SEALED["brief"]
+    if not given.startswith(brief):
+        raise Tampered(brief_check(given, os.environ.get(BRIEF_SHA256_ENV), "-1") or {})
+    added = seal_of(given[len(brief) :])
+    fd = sealed_input(given)
     try:
-        length = int(size or "")
-    except ValueError:
-        length = -1
-    if not sealed or length < 0 or length > len(stdin):
-        got = hashlib.sha256(stdin).hexdigest()
-        return {"stdin": got, "sealed": str(sealed or ""), "reason": "no brief seal to match"}
-    got = hashlib.sha256(stdin[:length]).hexdigest()
-    if hmac.compare_digest(got.encode(), sealed.encode()):
-        return None
-    return {"stdin": got, "sealed": sealed, "reason": "the brief at stdin is not the sealed one"}
+        data = os.pread(fd, len(given) + 1, 0)
+        found = brief_check(
+            data,
+            os.environ.get(BRIEF_SHA256_ENV),
+            os.environ.get(BRIEF_BYTES_ENV),
+            added["sha256"],
+            str(added["bytes"]),
+        )
+        if found is not None:
+            raise Tampered(found)
+    except BaseException:
+        os.close(fd)
+        raise
+    line = {CHECKED: {"brief": seal_of(data[: len(brief)]), "added": added}}
+    print(json.dumps(line, sort_keys=True), flush=True)
+    return fd
 
 
 class TimeLimit(AgentError):
@@ -1296,12 +1327,15 @@ def run_attested(
     with tempfile.TemporaryDirectory(dir=home / "tmp", prefix="run-") as scratch:
         files = {part: pathlib.Path(scratch) / part for part in ("in", "err")}
         given = prompt.encode("utf-8", "replace")
-        if name == "Codex" and (found := brief_tampered(given)) is not None:
-            raise Tampered(found)  # before Codex runs: it never reads an altered brief
-        files["in"].write_bytes(given)
+        if name == "Codex" and SEALED:
+            # Before Codex runs: it never reads an altered brief, nor an unsealed added part.
+            opened: Any = os.fdopen(codex_input(given), "rb")
+        else:
+            files["in"].write_bytes(given)
+            opened = files["in"].open("rb")
         timed_out, said_bytes = False, b""
         with (
-            files["in"].open("rb") as stdin,
+            opened as stdin,
             files["err"].open("wb") as err,
             AttestedOutput(echo=echo, limit=OUTPUT_LIMIT) as output,
         ):
@@ -1993,7 +2027,11 @@ def main(argv: list[str] | None = None) -> int:
             raise AgentError(f"{CODEX_AUTH_ENV} is not set or is not a Codex ChatGPT login")
         if not codex and not token:
             raise AgentError(f"{TOKEN_ENV} is not set")
-        brief = sys.stdin.buffer.read().decode("utf-8", "replace")
+        given = sys.stdin.buffer.read()
+        if args.mode in SEALED_MODES:
+            brief_given(given)  # before anything reads it: an altered brief is tampered
+            SEALED["brief"] = given
+        brief = given.decode("utf-8", "replace")
         if not brief.strip():
             raise AgentError("no brief on standard input")
         if args.mode == "review":

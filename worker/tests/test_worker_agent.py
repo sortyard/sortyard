@@ -305,17 +305,33 @@ class Case(unittest.TestCase):
             self.git("checkout", "--quiet", "--detach", f"refs/remotes/origin/{BRANCH}")
         return self.git("rev-parse", "HEAD")
 
-    def run_agent(self, mode, play, *args, brief=None, limit="20", **env):
-        """Run the real command; returns the finished process (text, both streams kept)."""
-        return subprocess.run(
+    def run_agent(self, mode, play, *args, brief=None, limit="20", sealed=True, **env):
+        """Run the real command; returns the finished process (text, both streams kept). A
+        review, design or design-review brief is sealed as the worker seals it, unless the test
+        names its own seal or `sealed` is false."""
+        text = brief_text(mode) if brief is None else brief
+        if sealed and mode in ("review", "design", "design-review"):
+            data = text.encode()
+            env = {
+                "SORTYARD_BRIEF_SHA256": hashlib.sha256(data).hexdigest(),
+                "SORTYARD_BRIEF_BYTES": str(len(data)),
+                **env,
+            }
+        done = subprocess.run(
             self.agent_argv(mode, limit, *args),
-            input=brief_text(mode) if brief is None else brief,
+            input=text,
             cwd=self.clone,
             env=self.agent_env(mode, play, **env),
             capture_output=True,
             text=True,
             timeout=60,
         )
+        # The check line written before Codex ran (the brief seal) is kept apart from the answer.
+        done.checked = None
+        first, _, rest = done.stdout.partition("\n")
+        if first.startswith('{"brief-checked"'):
+            done.checked, done.stdout = json.loads(first)["brief-checked"], rest
+        return done
 
     def agent_argv(self, mode, limit="20", *args):
         return [sys.executable, str(AGENT), mode, *(["--limit", limit] if limit else []), *args]
@@ -943,7 +959,7 @@ class Review(Case):
         self.assertEqual(agent.verdict_error(forged), "")
         if real_worker is not None:
             self.assertEqual(real_worker._verdict(forged, head)["outcome"], "approved")
-        self.assertIn("in", notes["renamed"])  # the run's directory was there to tamper with
+        self.assertIn("err", notes["renamed"])  # the run's directory was there to tamper with
         self.assertNotEqual(notes["reopen"], "written")  # a socket is not opened again
         self.assertNotEqual(notes["spoof"], "sent")  # nor written to as another process
         self.assertEqual(notes["inherited"], "written")  # written, and not heard
@@ -1024,7 +1040,13 @@ class Review(Case):
             [sys.executable, "-c", start],
             input=brief_text("review"),
             cwd=self.clone,
-            env=self.agent_env("review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE),
+            env=self.agent_env(
+                "review",
+                "answer",
+                FAKE_CLAUDE_ANSWER=self.APPROVE,
+                SORTYARD_BRIEF_SHA256=hashlib.sha256(brief_text("review").encode()).hexdigest(),
+                SORTYARD_BRIEF_BYTES=str(len(brief_text("review").encode())),
+            ),
             capture_output=True,
             text=True,
             timeout=60,
@@ -1324,6 +1346,48 @@ class BriefSeal(Case):
                     hashlib.sha256(given[:size]).hexdigest(), seal["SORTYARD_BRIEF_SHA256"]
                 )
                 self.assertGreater(len(given), size)  # the command's own part, after it
+                # Its own part is sealed too, in the check line written before Codex ran.
+                added = given[size:]
+                self.assertEqual(
+                    done.checked,
+                    {
+                        "brief": {"sha256": seal["SORTYARD_BRIEF_SHA256"], "bytes": size},
+                        "added": {
+                            "sha256": hashlib.sha256(added).hexdigest(),
+                            "bytes": len(added),
+                        },
+                    },
+                )
+
+    def test_no_seal_and_a_brief_altered_into_one_it_cannot_read_are_tampered(self):
+        """Without the worker's seal the command does not run Codex; and a brief altered so that
+        it is empty or names no base branch is reported tampered, not as an unreadable brief:
+        the seal is checked before the brief is read."""
+        for mode in self.ANSWERS:
+            for brief, seal in (
+                (brief_text(mode), None),
+                ("", self.seal(brief_text(mode))),
+                ("  \n", self.seal(brief_text(mode))),
+                ("Review this.\n", self.seal(brief_text(mode))),
+            ):
+                with self.subTest(mode=mode, brief=brief, seal=seal):
+                    self.checkout(mode)
+                    shutil.rmtree(self.log, ignore_errors=True)
+                    self.log.mkdir(parents=True, exist_ok=True)
+                    done = self.run_agent(
+                        mode,
+                        "answer",
+                        brief=brief,
+                        sealed=False,
+                        FAKE_CLAUDE_MODE="review",
+                        FAKE_CLAUDE_ANSWER=self.ANSWERS[mode],
+                        **(seal or {}),
+                    )
+                    self.assertEqual(done.returncode, 77, done.stderr)
+                    self.assertFalse(self.claude_ran())
+                    self.assertIsNone(done.checked)
+                    said = json.loads(done.stdout.strip().splitlines()[-1])
+                    self.assertIn("stdin", said["tampered"])
 
     def test_a_brief_that_does_not_match_its_seal_never_reaches_codex(self):
         for mode in self.ANSWERS:

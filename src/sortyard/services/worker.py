@@ -94,10 +94,15 @@ A review, design or design-review Job's brief text is rendered once (`brief_text
 bytes' SHA-256 and length are sealed in the sentinel and given to the agent command
 (`SORTYARD_BRIEF_SHA256`, `SORTYARD_BRIEF_BYTES`; sy-review-seal-at-stdin). The wrapper passes
 those bytes to the reviewer unchanged, at the start of its standard input, and anything it adds
-follows them as a separate part; before the reviewer runs, the bytes at its stdin are checked
-against the seal (`sortyard-worker gate PROGRAM..`, or estate-agent's copy of the check). On a
-mismatch the reviewer never runs and the command exits `TAMPERED_STATUS` (77) with
-`{"tampered":{..}}` last: `push` reports a failed result whose reason says it was tampered.
+follows them as a separate part with its own seal. Before the reviewer runs, its whole stdin is
+checked against both seals (`brief_check`), by `sortyard-worker gate PROGRAM..` (which then
+execs the reviewer, so its verdict stays the command's attested answer) or by estate-agent,
+which checks the brief as it reads it and Codex's input on a sealed memfd. The checker writes
+the check line (`{"brief-checked":{"brief":{..},"added":{..}}}`) first on the command's own
+output; the worker requires it (`checked_line`) and seals the added part's seal beside the
+brief's. On a mismatch the reviewer never runs and the command exits `TAMPERED_STATUS` (77)
+with `{"tampered":{..}}` last; that, or a result with no check line for this brief, is reported
+as a failed result whose reason says it was tampered (`_brief_held`).
 
 A fix whose brief names the item's earlier rounds (`history`, table version 7: SY-DEC-034) is
 told what each changed on the branch: `clone` reads each round's commit subjects and diffstat
@@ -309,6 +314,15 @@ REFUSED_STATUS, REFUSED_REASON = "76", 300
 SEALED_BRIEF_MODES = ("review", "design", "design-review")
 BRIEF_SHA256_ENV, BRIEF_BYTES_ENV = "SORTYARD_BRIEF_SHA256", "SORTYARD_BRIEF_BYTES"
 TAMPERED_STATUS = "77"
+# The check line: the first line the agent command's own process writes, before its reviewer
+# starts (`checked_line`), from the program that checked the reviewer's stdin (`gate`, or
+# estate-agent's copy of it): the brief's seal it matched, and the seal of the part the wrapper
+# added after it. The wrapper names that part's seal to `gate` (`ADDED_SHA256_ENV`,
+# `ADDED_BYTES_ENV`); the worker seals it in the sentinel with the brief's. A sealed-brief Job
+# whose command wrote no such line, or one for another brief, is failed as tampered.
+CHECKED = "brief-checked"
+ADDED_SHA256_ENV, ADDED_BYTES_ENV = "SORTYARD_ADDED_SHA256", "SORTYARD_ADDED_BYTES"
+HEAD_LIMIT = 4096
 # What an approve verdict must carry to be an approval: the findings the reviewer checked and
 # ruled out, and the evidence it ran (SORTYARD-196).
 APPROVAL_EVIDENCE = ("checked", "evidence")
@@ -1318,6 +1332,9 @@ class AttestedOutput:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
+        # The first `HEAD_LIMIT` bytes the child's own process wrote, kept whatever follows
+        # (`collect` keeps only the end): where a wrapper's brief check line is (the brief seal).
+        self.head = b""
 
     @property
     def child_fd(self) -> int:
@@ -1375,6 +1392,8 @@ class AttestedOutput:
                 self._echo.flush()
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
+                if len(self.head) < HEAD_LIMIT:
+                    self.head = (self.head + data)[:HEAD_LIMIT]
             left -= len(data) if left > 0 else 0
         if self._echo is not None:
             self._echo.flush()
@@ -1395,6 +1414,7 @@ def _run(
     grace: float = STOP_GRACE,
     about_to_exec: Callable[[], None] | None = None,
     started: Callable[[], None] | None = None,
+    head: list[bytes] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -1403,12 +1423,17 @@ def _run(
     `grace` seconds SIGKILL. It then has no answer, and its status is `LIMIT_STATUS` only when it
     exited 124 itself (its work kept, its checks passed); else its own, marked as stopped.
     `about_to_exec` seals the credential-use record just before the program runs (R2); `started`
-    confirms it ran (`_start`)."""
+    confirms it ran (`_start`). `head`, when given, gets the first bytes the command's own
+    process wrote (`AttestedOutput.head`)."""
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env, about_to_exec, started)
         try:
-            answer = output.collect(child, timeout=limit)
+            try:
+                answer = output.collect(child, timeout=limit)
+            finally:
+                if head is not None:
+                    head.append(output.head)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
         except subprocess.TimeoutExpired:
             print("the agent command ran past its limit: stopped", file=sys.stderr)
@@ -1814,12 +1839,13 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     ran: list[bool] = []
     unrun: Exception | None = None
     brief_sealed: dict[str, Any] | None = None
+    head: list[bytes] = []
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
         text = brief_text(brief, changes, deadline)
         env = _agent_env(brief, work, deadline)
-        for name in (BRIEF_SHA256_ENV, BRIEF_BYTES_ENV):
+        for name in (BRIEF_SHA256_ENV, BRIEF_BYTES_ENV, ADDED_SHA256_ENV, ADDED_BYTES_ENV):
             env.pop(name, None)  # only the seal this worker makes, never one it inherited
         if brief.get("mode") in SEALED_BRIEF_MODES:
             brief_sealed = brief_seal(text)
@@ -1850,6 +1876,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 grace,
                 seal_before_exec,
                 began_on_credential,
+                head,
             )
         finally:
             if not ran:
@@ -1888,6 +1915,10 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             # where the agent's paths and links exist, and sealed with the answer: push, in its
             # own container, could not resolve them (sy-build-own-clone-need).
             need = _classified(brief, status, answer, work / CLONE_DIR)
+            if brief_sealed is not None:
+                # What the command's own process said it checked at its reviewer's stdin, before
+                # the reviewer ran: the part it added, when it matched this brief; else None.
+                brief_sealed = {**brief_sealed, "added": checked_line(head, brief_sealed)}
             sealed = {
                 "status": status,
                 "answer": answer,
@@ -1916,10 +1947,17 @@ def brief_seal(text: str) -> dict[str, Any]:
     return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
 
 
-def brief_check(stdin: bytes, sealed: str | None, size: str | None) -> dict[str, str] | None:
-    """None when `stdin` (what a reviewer is about to read) starts with the sealed brief: the
-    SHA-256 of its first `size` bytes is `sealed`. Otherwise what was found, for the tampered
-    line: a missing or unreadable seal is a mismatch, never a pass."""
+def brief_check(
+    stdin: bytes,
+    sealed: str | None,
+    size: str | None,
+    added: str | None = None,
+    added_size: str | None = None,
+) -> dict[str, str] | None:
+    """None when `stdin` (what a reviewer is about to read) is the sealed brief (the SHA-256 of
+    its first `size` bytes is `sealed`) then the part the wrapper added, whose seal is `added`
+    and `added_size` (no part at all when neither is given). Otherwise what was found, for the
+    tampered line: a missing or unreadable seal is a mismatch, never a pass."""
     try:
         length = int(size or "")
     except ValueError:
@@ -1928,27 +1966,25 @@ def brief_check(stdin: bytes, sealed: str | None, size: str | None) -> dict[str,
         got = hashlib.sha256(stdin).hexdigest()
         return {"stdin": got, "sealed": str(sealed or ""), "reason": "no brief seal to match"}
     got = hashlib.sha256(stdin[:length]).hexdigest()
-    if hmac.compare_digest(got.encode(), sealed.encode()):
-        return None
-    return {"stdin": got, "sealed": sealed, "reason": "the brief at stdin is not the sealed one"}
-
-
-def gate(argv: Sequence[str]) -> int:
-    """`sortyard-worker gate PROGRAM [ARGS..]`: what a wrapper launches its reviewer through. It
-    reads its standard input whole, checks it starts with the sealed brief (`brief_check`), and
-    only then runs PROGRAM with exactly those bytes on its standard input, exiting with its
-    status. On a mismatch PROGRAM never runs: the tampered line is printed and it exits
-    `TAMPERED_STATUS`."""
-    if not argv:
-        print("usage: sortyard-worker gate PROGRAM [ARGS..]", file=sys.stderr)
-        return 2
-    data = sys.stdin.buffer.read()
-    found = brief_check(data, os.environ.get(BRIEF_SHA256_ENV), os.environ.get(BRIEF_BYTES_ENV))
-    if found is not None:
-        print(json.dumps({"tampered": found}), flush=True)
-        return int(TAMPERED_STATUS)
-    sys.stdout.flush()
-    return subprocess.run(list(argv), input=data, check=False).returncode
+    if not hmac.compare_digest(got.encode(), sealed.encode()):
+        return {
+            "stdin": got,
+            "sealed": sealed,
+            "reason": "the brief at stdin is not the sealed one",
+        }
+    rest = stdin[length:]
+    if added is None and added_size is None:
+        added, added_size = hashlib.sha256(b"").hexdigest(), "0"
+    rest_got = hashlib.sha256(rest).hexdigest()
+    if str(len(rest)) != (added_size or "").strip() or not hmac.compare_digest(
+        rest_got.encode(), str(added or "").encode()
+    ):
+        return {
+            "stdin": rest_got,
+            "sealed": str(added or ""),
+            "reason": "the part the wrapper added at stdin is not the one it sealed",
+        }
+    return None
 
 
 def _tampered(answer: str) -> str:
@@ -1958,12 +1994,117 @@ def _tampered(answer: str) -> str:
     if isinstance(found, Mapping):
         seen = str(found.get("stdin") or "")[:64]
         sealed = str(found.get("sealed") or "")[:64]
+        why = str(found.get("reason") or "the brief at stdin is not the sealed one")[:120]
         return (
-            "tampered: the brief at the reviewer's stdin (sha256 "
-            f"{seen or 'unknown'}) is not the sealed brief (sha256 {sealed or 'none'}); "
-            "the reviewer did not run"
+            f"tampered: {why} (at the reviewer's stdin sha256 {seen or 'unknown'}, sealed "
+            f"sha256 {sealed or 'none'}); the reviewer did not run"
         )
     return "tampered: the agent command said the brief at the reviewer's stdin was not sealed"
+
+
+def _brief_held(status: str, answer: str, brief_sealed: Any) -> None:
+    """For a review, design or design-review Job, before any of its result is read: a command
+    that said the brief at its reviewer's stdin was not the sealed one, and one whose own process
+    did not say first that it checked that stdin against this brief's seal (`checked_line`), is
+    failed as tampered. Only a capacity wait, which carries nothing the reviewer said, needs no
+    check line."""
+    if status == TAMPERED_STATUS:
+        raise WorkerError(_tampered(answer))
+    if status == CAPACITY_STATUS:
+        return
+    added = brief_sealed.get("added") if isinstance(brief_sealed, Mapping) else None
+    if not isinstance(added, Mapping):
+        raise WorkerError(
+            "tampered: the agent command gave no evidence that the brief at the reviewer's "
+            "stdin was checked against the sealed brief; its result is not used"
+        )
+
+
+def _seal_of(found: Any) -> dict[str, Any] | None:
+    """A part's seal as a check line names it, when it is one: `{"sha256","bytes"}`."""
+    if not isinstance(found, Mapping):
+        return None
+    sha, size = found.get("sha256"), found.get("bytes")
+    if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+        return None
+    if type(size) is not int or size < 0:
+        return None
+    return {"sha256": sha, "bytes": size}
+
+
+def checked_line(head: Sequence[bytes], sealed: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The seal of the part the wrapper added after the brief, from the check line the agent
+    command's own process wrote first (`head`, `CHECKED`), when that line names this `sealed`
+    brief; else None. Only the first line counts: it was written before the reviewer started,
+    so nothing the reviewer says can stand in for it."""
+    first = (head[0] if head else b"").split(b"\n", 1)
+    if len(first) < 2:
+        return None
+    try:
+        said = json.loads(first[0])
+    except (ValueError, RecursionError):
+        return None
+    checked = said.get(CHECKED) if isinstance(said, Mapping) else None
+    if not isinstance(checked, Mapping):
+        return None
+    brief = _seal_of(checked.get("brief"))
+    if brief != {"sha256": sealed.get("sha256"), "bytes": sealed.get("bytes")}:
+        return None
+    return _seal_of(checked.get("added"))
+
+
+def _part(data: bytes) -> dict[str, Any]:
+    return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
+def gate(argv: Sequence[str]) -> int:
+    """`sortyard-worker gate PROGRAM [ARGS..]`: what a wrapper starts its reviewer through,
+    with the reviewer's whole input on standard input: the sealed brief unchanged, then the part
+    the wrapper added, whose seal it names (`ADDED_SHA256_ENV`, `ADDED_BYTES_ENV`; no part, when
+    it names none). Both parts are checked (`brief_check`); on a match the check line
+    (`CHECKED`) is written first, and this process becomes PROGRAM (exec: the same process, so
+    a wrapper that hears its child's attested output hears the reviewer's), with exactly those
+    bytes on a sealed, unwritable standard input. On a mismatch PROGRAM never runs: the
+    tampered line is printed and it exits `TAMPERED_STATUS`."""
+    if not argv:
+        print("usage: sortyard-worker gate PROGRAM [ARGS..]", file=sys.stderr)
+        return 2
+    data = sys.stdin.buffer.read()
+    stdin = _sealed_input(data)
+    data = os.pread(stdin, len(data) + 1, 0)  # what the reviewer will read, and nothing else
+    found = brief_check(
+        data,
+        os.environ.get(BRIEF_SHA256_ENV),
+        os.environ.get(BRIEF_BYTES_ENV),
+        os.environ.get(ADDED_SHA256_ENV),
+        os.environ.get(ADDED_BYTES_ENV),
+    )
+    if found is not None:
+        print(json.dumps({"tampered": found}), flush=True)
+        return int(TAMPERED_STATUS)
+    size = int(os.environ[BRIEF_BYTES_ENV])
+    line = {CHECKED: {"brief": _part(data[:size]), "added": _part(data[size:])}}
+    print(json.dumps(line, sort_keys=True), flush=True)
+    os.dup2(stdin, 0)
+    os.close(stdin)
+    try:
+        os.execvp(argv[0], list(argv))
+    except OSError as error:
+        print(f"gate: {argv[0]} did not start: {error}", file=sys.stderr)
+    return 127
+
+
+def _sealed_input(data: bytes) -> int:
+    """A descriptor holding `data`, which nothing can change: a memfd sealed against writes and
+    resizing (`/proc/<pid>/fd` opens it again, but not for writing)."""
+    fd = os.memfd_create("brief", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return fd
 
 
 def _in_clone(need: str, clone: pathlib.Path) -> str | None:
@@ -2042,10 +2183,11 @@ def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> st
 
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, int], dict[str, Any] | None]:
+) -> tuple[str, str, dict[str, int], dict[str, Any] | None, Any]:
     """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
-    entry point of the agent container sealed them. Anything else at that path is
-    `WorkerError`."""
+    entry point of the agent container sealed them, and the brief's seal (with what the agent
+    command said it checked at its reviewer's stdin) for a sealed-brief Job. Anything else at
+    that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -2064,6 +2206,8 @@ def _sealed(
             raise ValueError("not a classification")
         if (brief_sealed is None) != (brief.get("mode") not in SEALED_BRIEF_MODES):
             raise ValueError("a brief seal where none belongs, or none where one does")
+        if brief_sealed is not None and not isinstance(brief_sealed, dict):
+            raise ValueError("not a brief seal")
         sealed_with = _digest(key, status, answer, stats, need, brief_sealed)
         if not hmac.compare_digest(digest.encode(), sealed_with.encode()):
             raise ValueError("another digest")
@@ -2071,7 +2215,7 @@ def _sealed(
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, telemetry.clean_stats(stats), need
+    return status, answer, telemetry.clean_stats(stats), need, brief_sealed
 
 
 def _stuck(answer: str) -> str:
@@ -2287,8 +2431,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     record = json.loads((state / RECORD).read_text())
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
-    status, answer, stats, need = _sealed(brief, work, key)
+    status, answer, stats, need, brief_sealed = _sealed(brief, work, key)
     try:
+        if brief.get("mode") in SEALED_BRIEF_MODES:
+            _brief_held(status, answer, brief_sealed)
         result = _report(brief, work, state, record, status, answer, need)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")

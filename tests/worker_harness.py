@@ -52,9 +52,19 @@ name = "cluster-api"
 )
 
 AGENT = r"""
-import json, os, pathlib, re, subprocess, sys
+import hashlib, json, os, pathlib, re, subprocess, sys
 
 seen, action = pathlib.Path(sys.argv[1]), sys.argv[2]
+given = sys.stdin.read()
+if "SORTYARD_BRIEF_SHA256" in os.environ:
+    # A review, design or design-review Job's brief is sealed (sy-review-seal-at-stdin): its
+    # reviewer is this script, which reads the brief as given and adds nothing, so it says so
+    # first, as a checking wrapper does.
+    data = given.encode()
+    print(json.dumps({"brief-checked": {
+        "brief": {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)},
+        "added": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0},
+    }}), flush=True)
 if action.startswith("stats:"):
     # stats:<json>|<action>: report this run's stats (I123, traces) where the worker says, then
     # do the action.
@@ -68,7 +78,7 @@ def git(*args):
 
 seen.write_text(json.dumps({
     "env": dict(os.environ),
-    "stdin": sys.stdin.read(),
+    "stdin": given,
     "cwd": os.getcwd(),
     "config": pathlib.Path(".git/config").read_text(),
     "remotes": git("remote", "-v"),
