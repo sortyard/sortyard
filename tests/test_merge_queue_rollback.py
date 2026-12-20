@@ -210,3 +210,60 @@ def test_a_retry_never_re_enqueues_a_head_whose_removal_github_recorded() -> Non
     _, fakes, _ = _queue_flow(play, computing=1)
     assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
     assert "MANUAL" in str(fakes.questions[-1])
+
+
+@requires_postgres
+def test_a_head_removed_while_the_observers_enqueue_is_unsaved_is_never_enqueued_again() -> None:
+    """CASE 2, across the dispatch deadline (review run 6 finding 0): GitHub takes the
+    observer's enqueue, and that look's save has not landed when the merging limit passes. An
+    operator removes the head before the limit's retry, in a new dispatch: the retry sends no
+    second enqueue, and the item reaches a person (no-progress)."""
+    import asyncio
+    import threading
+
+    from sortyard.services.red_main import ActionsGitHub
+    from tests.test_github_contract import REPO, _item_states, _queue_flow, asyncio_sleep
+
+    taken, release = threading.Event(), threading.Event()
+    sent = ActionsGitHub.enqueue
+
+    def held(self: Any, *args: Any) -> Any:
+        entry = sent(self, *args)
+        if taken.is_set():  # a later enqueue (a retry's) is answered at once
+            return entry
+        taken.set()  # GitHub took the observer's; its look saves nothing until released
+        release.wait(60)
+        return entry
+
+    async def play(k: Any, fake: Any, pull: Any, observe: Any, settled: Any) -> Any:
+        await settled()
+        assert pull.queued is None and _enqueues(fake) == 0  # still calculating mergeability
+        look = asyncio.ensure_future(observe())
+        try:
+            while not taken.is_set():
+                await asyncio_sleep()
+            fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes it
+            for _ in range(4):
+                if _item_states(k.fakes)[-1:] == ["escalated"] or _enqueues(fake) > 1:
+                    break
+                await k.clock.advance(timedelta(minutes=31))
+                for _ in range(40):
+                    if _item_states(k.fakes)[-1:] == ["escalated"] or _enqueues(fake) > 1:
+                        break
+                    await asyncio_sleep()
+        finally:
+            release.set()
+        assert await look is None  # the observer's late save sends nothing
+        assert _enqueues(fake) == 1 and pull.queued is None  # never enqueued again
+        return None
+
+    ActionsGitHub.enqueue = held  # type: ignore[method-assign,assignment]
+    try:
+        _, fakes, _ = _queue_flow(play, computing=1)
+    finally:
+        ActionsGitHub.enqueue = sent  # type: ignore[method-assign]
+    assert len(_dispatches(fakes)) == 2, fakes.calls_for("merging")
+    states = _item_states(fakes)
+    assert states[states.index("merging") :] == ["merging", "merging", "decision", "escalated"]
+    assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
+    assert "MANUAL" in str(fakes.questions[-1])
