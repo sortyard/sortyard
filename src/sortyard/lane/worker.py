@@ -213,6 +213,8 @@ ASK_UNBUILT = (
     "the item's spec is an ask: it is built only on its spec of record, which the spec stage "
     "writes (or a person gives with change-spec)"
 )
+# Where a draft or delivery review Job's choice keeps the sha256 of the brief it was given.
+BRIEF_DIGEST = "brief_sha256"
 #: The bound of a draft's deliverable (sy-noncode-delivery-jobs): its text, in bytes. A larger
 #: one, or one not recovered whole, is not written: the stay ends needs-direction for a person.
 DELIVERABLE_LIMIT = 64 * 1024
@@ -2411,6 +2413,8 @@ def _noncode_outcome(result: Mapping[str, Any], detail: dict[str, Any]) -> Paylo
     deliverable or the digest of its whole one; anything but a draft or an acceptance says why,
     or it is no outcome."""
     outcome = result["outcome"]
+    if isinstance(given := result.get("brief"), str) and re.fullmatch(r"[0-9a-f]{64}", given):
+        detail["brief"] = given  # the brief push read, for `_noncode_stop` to match
     if outcome == "drafted":
         written, full = result.get("deliverable"), result.get("full")
         if isinstance(written, Mapping):
@@ -3306,6 +3310,12 @@ class Launcher:
         # Secret of their own, never on its annotations: a capacity failover in place briefs
         # its Job with the same rounds (`_failover`), however long the bounded rounds are.
         history = json.dumps(made["history"], ensure_ascii=False) if "history" in made else None
+        if MODES[state] in (DRAFT, DELIVERY_REVIEW):  # the brief written, as its push reads it
+            # (lead, 2026-12-18 (b)): its digest kept on the Job's choice, which the agent cannot
+            # write; an acceptance is stamped only on a result naming this same digest.
+            given = hashlib.sha256(text(job).encode()).hexdigest()
+            annotations = job["metadata"]["annotations"]
+            annotations[CHOSEN] = json.dumps({**_kept(job), BRIEF_DIGEST: given})
         if made.get("brief") == PLAIN and fresh and self._briefed is not None:  # before its Job
             self._briefed(tenant, item, dispatch, PLAIN)
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)
@@ -3644,6 +3654,10 @@ class Launcher:
                 return refused("the item has no deliverable to accept")
             if earlier.get("accepted") == dispatch:
                 return reply  # the same acceptance looked at again
+            held = self._jobs.get(name)
+            given = _kept(held).get(BRIEF_DIGEST) if held else None
+            if not given or detail.get("brief") != given:
+                return refused("the review's result does not name the brief it was given")
             stamped = {**earlier, "accepted": dispatch}
             if self._write_deliverable(tenant, item, dispatch, stamped, spec) is None:
                 return None

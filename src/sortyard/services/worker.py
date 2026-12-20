@@ -2232,6 +2232,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
     ran = {**result, "ran": True}
+    if brief.get("mode") in NONCODE_WORKS:  # the brief bytes the agent was given (its digest)
+        ran["brief"] = hashlib.sha256(pathlib.Path(os.environ[BRIEF_ENV]).read_bytes()).hexdigest()
     if isinstance(result, Whole):  # a review's whole result stays beside it, for `main` to print
         ran = Whole(ran, result.whole)
     return _with_stats(ran, stats)

@@ -3634,6 +3634,13 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
         assert owners["author"](call("NC-1", "drafting", 2, owner="author")) is None
         draft = job_name(TENANT, "NC-1", 2)
         assert w.cluster.names("job") == [draft]
+        # Lead (b): the Job keeps the digest of its brief, where the agent cannot write.
+        from sortyard.lane.jobs import BRIEF_KEY
+        from sortyard.lane.worker import BRIEF_DIGEST, made_with
+
+        given = w.cluster.get("configmap", draft)["data"][BRIEF_KEY].encode()
+        kept = made_with(w.cluster.get("job", draft))[BRIEF_DIGEST]
+        assert kept == hashlib.sha256(given).hexdigest()
         assert ("launch", "drafting") in seen and ("_serial", "NC-1") in seen
         # Read-only, as a design Job's: its token reads, and no stored credential is mounted.
         assert all(permissions.get("contents") == "read" for _, permissions in w.tokens.minted)

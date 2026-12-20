@@ -695,11 +695,18 @@ def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
         written.append(dict(value))
         return len(written) + 1
 
-    from sortyard.lane.worker import Launcher, Work, WorkerConfig
+    from sortyard.lane.worker import BRIEF_DIGEST, CHOSEN, Launcher, Work, WorkerConfig
     from tests.worker_harness import LANE
 
+    given = "b" * 64  # the digest of the brief the review Job was launched with
+
+    class Kept:
+        def get(self, name: str) -> dict[str, Any]:
+            choice = json.dumps({BRIEF_DIGEST: given})
+            return {"metadata": {"name": name, "annotations": {CHOSEN: choice}}}
+
     launcher = Launcher(
-        jobs=None,  # type: ignore[arg-type]
+        jobs=Kept(),  # type: ignore[arg-type]
         lookup=lambda tenant, item: Work(LANE, "walwarden/app", current["spec"]),
         tokens=lambda repository, permissions: "token",
         config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"], "draft": ["d"]}),
@@ -729,7 +736,12 @@ def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
         got = launcher._noncode_stop(_stay("drafting", 4), "job", drafted)
         assert got is not None and got["outcome"] == "drafted"
     assert len(written) == 1 and written[0]["dispatch"] == 4
-    accepted = {"outcome": "accepted", "detail": {"head": "a" * 40}}
+    # Lead (b): an acceptance naming another brief than the one launched is not stamped.
+    other = {"outcome": "accepted", "detail": {"head": "a" * 40, "brief": "c" * 64}}
+    refused = launcher._noncode_stop(_stay("delivery-review", 5), "job", other)
+    assert refused is not None and refused["outcome"] == "needs-direction"
+    assert len(written) == 1
+    accepted = {"outcome": "accepted", "detail": {"head": "a" * 40, "brief": given}}
     for _ in range(2):
         assert launcher._noncode_stop(_stay("delivery-review", 5), "job", accepted) == accepted
     assert len(written) == 2 and written[-1]["accepted"] == 5
