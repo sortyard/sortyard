@@ -3398,3 +3398,55 @@ def test_the_plain_briefs_configmap_holds_no_finding_text_key_or_id(
     normal = [b for b in reviews if b.get("brief") != "plain"]
     assert any(EARLIER_KEY in b["text"] for b in normal)
     assert all(FOLLOW_UP_REF in json.dumps(b, ensure_ascii=False) for b in normal)
+
+
+def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record_now() -> None:
+    """sy-plain-retry-fresh-review: a relink or request can move the item's record while a
+    review Job runs. Its result is judged by the brief the Job was given (kept on the Job): a
+    plain Job's approval answers no earlier finding though the record no longer shows a refusal,
+    and a normal Job's verdict stays a normal one though the record now shows one. A verify
+    round's same-head retry is plain too, its recorded findings never given."""
+    earlier = [{"key": "k-earlier", "kind": "security", "text": "EARLIER logs a token."}]
+    takes = ["approved", "findings", "unanswered-after-fix"]
+    with world() as w:
+        w.verdicts.update({"ITEM-1": "cd" * 20, "ITEM-2": "cd" * 20})
+        refused: dict[str, str | None] = {"ITEM-1": HEAD, "ITEM-2": None, "ITEM-3": HEAD}
+        launcher = w.launcher()
+        launcher._refused_head = lambda tenant, item: refused[item]
+        launcher._last_findings = lambda tenant, item: earlier
+        plain, normal = (
+            call(item, "reviewing", 6, detail={"head": HEAD, "outcomes": takes})
+            for item in ("ITEM-1", "ITEM-2")
+        )
+        recorded = [{"key": "k-earlier", "kind": "security"}]
+        verify = call(
+            "ITEM-3", "reviewing", 6, detail={"head": HEAD, "recorded": recorded, "outcomes": takes}
+        )
+        for made in (plain, normal, verify):
+            launcher.launch(made)
+        given = {
+            item: json.loads(
+                w.cluster.get("configmap", job_name(TENANT, item, 6))["data"][BRIEF_KEY]
+            )
+            for item in ("ITEM-1", "ITEM-2", "ITEM-3")
+        }
+        assert given["ITEM-1"].get("brief") == "plain" and "brief" not in given["ITEM-2"]
+        assert given["ITEM-3"].get("brief") == "plain", given["ITEM-3"]
+        assert "k-earlier" not in json.dumps(given["ITEM-3"]), given["ITEM-3"]
+        # The record moves while the Jobs run: a relink's request out of reviewing, a refusal.
+        refused.update({"ITEM-1": None, "ITEM-2": HEAD, "ITEM-3": None})
+        for item in ("ITEM-1", "ITEM-2", "ITEM-3"):
+            approve = result("approved", checked=["the change"], evidence=["git diff"])
+            w.cluster.finish(job_name(TENANT, item, 6), approve)
+        launcher = w.launcher()  # a new process: nothing carried over but the Jobs
+        launcher._refused_head = lambda tenant, item: refused[item]
+        launcher._last_findings = lambda tenant, item: earlier
+        for made in (plain, verify):
+            held = launcher.observe(made)
+            assert held is not None and held["outcome"] == "unanswered-after-fix", held
+            assert held["detail"]["rule"] == "fix-diff-review", held
+            assert held["detail"]["findings"] == earlier, held
+            assert held["detail"]["plain"]["answered"] == [], held
+        answered = launcher.observe(normal)
+        assert answered is not None and answered["outcome"] == "approved", answered
+        assert "plain" not in answered["detail"], answered

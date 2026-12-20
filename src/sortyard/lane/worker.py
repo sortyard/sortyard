@@ -3512,6 +3512,16 @@ class Launcher:
         # status): a failed Job's report never moves the item on, whatever it says.
         pushed = status.exits.get(RESULT_CONTAINER)
         readable = status.phase == SUCCEEDED and pushed in (0, None)
+        given = stay.get("detail")
+        if (
+            MODES.get(state) == REVIEW
+            and isinstance(given, Mapping)
+            and isinstance(given.get("recorded"), list)
+            and self._given_brief(stay, name)
+        ):
+            # A verify round's plain retry (sy-plain-retry-fresh-review) was given no recorded
+            # findings: its result is a plain verdict on its pinned head, never a verify report.
+            stay = {**stay, "detail": {**given, "recorded": None}}
         reply = None
         recovered = False  # a review's findings read back whole from the kept log already
         if readable:
