@@ -1689,7 +1689,11 @@ def brief(
                 "after the fix rounds; every one is yours to answer), and the findings each fix "
                 "round was sent:",
                 json.dumps(
-                    {"raised-again": detail.get("findings"), "history": detail.get("history")},
+                    {
+                        "raised-again": detail.get("findings"),
+                        "history": detail.get("history"),
+                        **({"held": detail["held_open"]} if "held_open" in detail else {}),
+                    },
                     indent=2,
                     sort_keys=True,
                 ),
@@ -2051,9 +2055,12 @@ def _claim(finding: Mapping[str, Any], fresh: str) -> str | None:
 
 def verify_bounded(reply: Payload | None, stay: Payload) -> Payload | None:
     """A verify round's reply judged by held ID (sy-held-findings-by-id, rules b and Case 4):
-    its `fixed` answers the round's held IDs (the pin's `recorded`) only when it names no other
-    and every answer is read. Otherwise it answers nothing: unreadable, a person's (R9), the
-    round's held findings kept open beside it."""
+    its `fixed` answers the round's held IDs (the pin's `recorded`) only when the worker says it
+    checked them (`held_checked`), it names no other, in its answers or in the IDs its new
+    reports claim, and every answer is read. Otherwise it answers nothing: unreadable, a
+    person's (R9), never read as positional bits; the round's held findings kept open beside
+    it, each a blocking report naming it re-raises made blocking with that report (rule c), and
+    the report's new blocking findings with them."""
     if reply is None or not isinstance(reply.get("detail"), Mapping):
         return reply
     detail = reply["detail"]
@@ -2061,36 +2068,74 @@ def verify_bounded(reply: Payload | None, stay: Payload) -> Payload | None:
         return reply
     asked = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
     recorded = asked.get("recorded") if isinstance(asked, Mapping) else None
-    ids = (
-        {held_id(f, i) for i, f in enumerate(recorded) if isinstance(f, Mapping)}
-        if isinstance(recorded, list)
-        else set()
+    held = (
+        [dict(f) for f in recorded if isinstance(f, Mapping)] if isinstance(recorded, list) else []
     )
+    ids = [held_id(f, i) for i, f in enumerate(held)]
+    reports = [
+        f for part in ("new", "outside") for f in (detail.get(part) or []) if isinstance(f, Mapping)
+    ]
+    claims = [f.get("id") for f in reports if f.get("id") is not None]
     named = detail.get("held_named")
     strange = [n for n in named if n not in ids] if isinstance(named, list) else []
+    strange += [str(c) for c in claims if c not in ids and str(c) not in strange]
     counts = [detail.get(k) for k in ("held_unknown", "held_unread")]
-    if not strange and not any(isinstance(c, int) and c > 0 for c in counts):
+    checked = detail.get("held_checked")
+    # An item with held IDs is answered only by a verdict checked by ID: a result without the
+    # worker's check (an older image's positional bits) is a person's, never bits (R9).
+    unchecked = bool(ids) and not (type(checked) is int and checked >= 0)
+    if not unchecked and not strange and not any(type(c) is int and c > 0 for c in counts):
         return reply
-    unknown = detail.get("held_unknown") if isinstance(detail.get("held_unknown"), int) else 0
-    unread = detail.get("held_unread") if isinstance(detail.get("held_unread"), int) else 0
+    unknown = detail.get("held_unknown") if type(detail.get("held_unknown")) is int else 0
+    unread = detail.get("held_unread") if type(detail.get("held_unread")) is int else 0
+    unknown = max(unknown, len(strange))
     out = _unreadable(
         stay,
         detail.get("head"),
-        f"the verify round's verdict named {max(unknown, len(strange))} ID(s) the round does not "
-        f"hold and {unread} answer(s) it could not read, so it answers none of its held "
-        "findings: a person decides",
+        (
+            "the verify round's result does not say it checked the round's held IDs (a worker "
+            "before held IDs), so it answers none of its held findings: a person decides"
+            if unchecked and not (unknown or unread)
+            else f"the verify round's verdict named {unknown} ID(s) the round does not hold "
+            f"and {unread} answer(s) it could not read, so it answers none of its held "
+            "findings: a person decides"
+        ),
     )
-    kept = (
-        [dict(f) for f in recorded if isinstance(f, Mapping)] if isinstance(recorded, list) else []
-    )
-    record = {"unreadable": max(unknown, len(strange)), **({"unread": unread} if unread else {})}
+    place = {h: i for i, h in enumerate(ids)}
+    kept: list[dict[str, Any]] = [{**f, "id": ids[i]} for i, f in enumerate(held)]
+    fresh: list[dict[str, Any]] = []
+    for f in reports:
+        if f.get("kind") not in BLOCKING:
+            continue
+        at = place.get(str(f.get("id")))
+        if at is None:  # a new blocking report (or one naming an unknown ID): held beside them
+            fresh.append({k: v for k, v in f.items() if k != "id"})
+            continue
+        # A blocking re-raise of a held ID makes it blocking with this report (rule c), each
+        # earlier report kept beside it: the current report is never lost to the prior one.
+        anchors = ("kind", "text", "repository", "file", "rule")
+        was = {k: kept[at][k] for k in anchors if k in kept[at]}
+        before = kept[at].get("reports")
+        kept[at] = {
+            **{k: v for k, v in kept[at].items() if k not in anchors},
+            **{k: f[k] for k in anchors if k in f},
+            "reports": [*(before if isinstance(before, list) else []), was],
+        }
+    record = {
+        "unreadable": unknown,
+        **({"unread": unread} if unread else {}),
+        **({"unchecked": True} if unchecked else {}),
+    }
+    held_open = [*kept, *fresh]
+    blocking = [f for f in held_open if f.get("kind") in BLOCKING]
     return {
         **out,
         "detail": {
             **out["detail"],
             "cause": RESULT_UNREADABLE,
             "fix_diff": {"rule": FIX_DIFF_RULE, **record},
-            **({"held_open": kept} if kept else {}),
+            **({"findings": blocking} if blocking else {}),
+            **({"held_open": held_open} if held_open else {}),
         },
     }
 
@@ -2392,13 +2437,18 @@ def repeat_finding(
         for f in held.get("findings") or []
     ):
         return None  # another blocking finding holds for a person, never dropped (R9)
+    # Each report whole as the review gave it, its anchors included: the designer reads where
+    # it is, and the held findings' whole record (`held_open`, the reports each one had) stays
+    # the item's, as rule fix-diff-review kept it (R9).
+    whole = ("key", "kind", "text", "id", "repository", "file", "rule")
     found = [
         {
-            **{k: str(f[k]) for k in ("key", "kind", "text", "id") if f.get(k) is not None},
+            **{k: str(f[k]) for k in whole if f.get(k) is not None},
             "repeated": _claim(f, fresh) in repeated,
         }
         for f in seen
     ]
+    held_open = held.get("held_open") if isinstance(held.get("held_open"), list) else None
     history = [
         {"round": n, "findings": [dict(g) for g in r.get("findings") or []]}
         for n, r in enumerate(rounds, 1)
@@ -2417,6 +2467,11 @@ def repeat_finding(
             "repeated": [n for n, f in enumerate(found) if f["repeated"]],
             "findings": _redact(found, mask),
             "history": _redact(history, mask),
+            # The item's open held findings, whole (ID, kind, anchors, earlier reports, the text
+            # redacted as every finding here is, R7): what a later review is handed by ID
+            # (`Items.last_findings`), and what the designer reads beside those raised again.
+            **({"held_open": _redact(held_open, mask)} if held_open is not None else {}),
+            **{k: held[k] for k in ("fix_diff", "noticed") if k in held},
             "reason": why,
         },
     }
@@ -2493,7 +2548,8 @@ def _verify_report(result: Mapping[str, Any]) -> bool:
     string of 0 and 1, `new` a list of findings (objects), the counts whole numbers or absent."""
     fixed, new = result.get("fixed"), result.get("new", [])
     counts = (
-        result.get(key) for key in ("dropped", "noticed_dropped", "held_unknown", "held_unread")
+        result.get(key)
+        for key in ("dropped", "noticed_dropped", "held_checked", "held_unknown", "held_unread")
     )
     named = result.get("held_named", [])
     return (
@@ -2713,7 +2769,7 @@ def outcome_of(
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
         # sy-held-findings-by-id (Case 4): what the verdict named that the lane must judge.
-        for count in ("held_unknown", "held_unread"):
+        for count in ("held_checked", "held_unknown", "held_unread"):
             if result.get(count) is not None:
                 detail[count] = result[count]
         if isinstance(result.get("held_named"), list):
@@ -3131,7 +3187,11 @@ class Launcher:
             # designer gets the finding history again, and it is never waved through.
             pending = self._redesign(str(call["tenant"]), str(call["item"]))
             if pending and pending.get("rule") == REPEAT_FINDING:
-                kept = {k: pending[k] for k in ("rule", "findings", "history") if k in pending}
+                kept = {
+                    k: pending[k]
+                    for k in ("rule", "findings", "history", "held_open")
+                    if k in pending
+                }
                 call = {**call, "detail": {**detail, **kept}}
         repeat = (call.get("detail") or {}).get("rule") == REPEAT_FINDING
         if not holds and not repeat:  # a finding that survived its fix rounds is designed for

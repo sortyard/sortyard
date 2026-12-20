@@ -830,12 +830,23 @@ def _verified(
     # sy-held-findings-by-id (Case 4): every name `fixed` gives is the lane's to judge, never
     # dropped here. A name the brief did not hold, or an answer that is not true or false, is
     # counted and sent with the bits; the lane records the whole verdict unreadable (R9).
+    # The IDs its new reports name are checked the same way (Case 4): a report naming an ID the
+    # round does not hold, or one that is no ID, leaves the whole verdict unreadable.
     expected = set(recorded)
-    unknown = sum(1 for key in fixed if key not in expected)
-    unread = sum(1 for value in fixed.values() if not isinstance(value, bool))
-    strange = [str(key)[:40] for key in fixed if key not in expected][:HELD_NAMED_LIMIT]
+    claims = [f.get("id") for f in new if isinstance(f, Mapping) and f.get("id") is not None]
+    reported = [
+        c.strip() for c in claims if isinstance(c, str) and HELD_ID_SAID.fullmatch(c.strip())
+    ]
+    misnamed = len(claims) - len(reported)
+    names = [*fixed, *reported]
+    strange = [str(key)[:40] for key in names if key not in expected]
+    unknown = len(strange)
+    unread = sum(1 for value in fixed.values() if not isinstance(value, bool)) + misnamed
     said: dict[str, Any] = {
-        **({"held_unknown": unknown, "held_named": strange} if unknown else {}),
+        # Every verify result says it checked the held IDs: one without it (an older worker
+        # image's, its unknown names dropped) is a person's, never read as bits (R9).
+        "held_checked": len(names) + misnamed,
+        **({"held_unknown": unknown, "held_named": strange[:HELD_NAMED_LIMIT]} if unknown else {}),
         **({"held_unread": unread} if unread else {}),
     }
     found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
@@ -860,7 +871,7 @@ def _verified(
         more = f"{left} more {named} findings did not fit"
         placed.append({"key": "more-blocking-findings", "text": more, "kind": blocking_kinds[0]})
     result["noticed_dropped"] = len(found) - len(placed) - left + (1 if left else 0)
-    every = len(bits) == len(recorded) and "0" not in bits and not said
+    every = len(bits) == len(recorded) and "0" not in bits and not (unknown or unread)
     return {"outcome": "approved" if every and not blocking else "findings", **result}
 
 

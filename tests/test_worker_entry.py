@@ -1487,6 +1487,7 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
         "head": "a" * 40,
         "noticed_dropped": 0,
         "fixed": "100",
+        "held_checked": 3,
         "held_unknown": 1,
         "held_named": ["k4"],
         "held_unread": 1,

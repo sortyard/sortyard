@@ -3928,3 +3928,205 @@ def test_an_approval_too_big_for_its_message_is_read_back_whole_with_its_held_an
     altered = [(RESULT_CONTAINER, job.FULL_MARKER + job.full_line({**result.whole, "x": 1}))]
     gone = Launcher._whole(_KeptLog(altered), stay, "job", text, stop)  # type: ignore[arg-type]
     assert gone["outcome"] == "result-unreadable", gone
+
+
+# sy-held-findings-by-id, the two held findings of the 2026-12-20 directed round, each tested.
+
+_VERIFY_STAY: dict[str, Any] = {
+    "tenant": "t",
+    "item": "ITEM-1",
+    "dispatch": 4,
+    "state": "reviewing",
+    "detail": {
+        "head": HELD,
+        "recorded": [{"id": "H3.0", "key": "leak", "kind": "security", "text": "A token."}],
+        "outcomes": ["approved", "findings", "result-unreadable"],
+    },
+}
+
+
+def test_a_verify_result_without_the_held_id_check_is_a_persons_never_positional_bits() -> None:
+    """verify-round-still-answers-by-key (0): an item with held IDs is answered only by a verify
+    verdict the worker checked by ID. The old image's shape, positional bits with no held-ID
+    metadata (its unknown names already dropped), is unreadable, a person's: never an approval
+    that closes the held security finding. The current worker always says it checked."""
+    from sortyard.lane.worker import outcome_of, verify_bounded
+    from sortyard.services import worker as job
+
+    old = {"outcome": "approved", "head": HELD, "fixed": "1", "new": [], "noticed_dropped": 0}
+    read = outcome_of("reviewing", json.dumps(old), 0.0, _VERIFY_STAY["detail"])
+    assert read is not None and read["outcome"] == "approved", read
+    out = verify_bounded(read, _VERIFY_STAY)
+    assert out is not None and out["outcome"] == "result-unreadable", out
+    assert out["detail"]["person_only"] is True
+    assert out["detail"]["fix_diff"]["unchecked"] is True
+    assert [f["id"] for f in out["detail"]["held_open"]] == ["H3.0"]
+    # The current worker's approval of the same held ID says it checked, and stands.
+    answer = {"verdict": "verify", "fixed": {"H3.0": True}, "new": [], "evidence": ["git diff"]}
+    result = job._verified(answer, HELD, ["H3.0"])
+    assert result["outcome"] == "approved" and result["held_checked"] == 1, result
+    read = outcome_of("reviewing", json.dumps(result), 0.0, _VERIFY_STAY["detail"])
+    assert read is not None and verify_bounded(read, _VERIFY_STAY) == read
+
+
+def test_an_unknown_id_in_a_verify_rounds_new_report_answers_nothing_for_a_person() -> None:
+    """verify-round-still-answers-by-key (0), Case 4: the IDs a verify verdict's new reports
+    name are checked as its answers are. A report naming an ID the round does not hold, or one
+    that is no ID, leaves the whole verdict unreadable, its valid answer included; a report
+    naming the round's own held ID is a re-raise and passes the check."""
+    from sortyard.lane.worker import outcome_of, verify_bounded
+    from sortyard.services import worker as job
+
+    for claim in ("H9.9", "not an id!"):
+        report = {"key": "other", "kind": "other", "text": "A name.", "id": claim}
+        answer = {
+            "verdict": "verify", "fixed": {"H3.0": True}, "new": [report], "evidence": ["diff"]
+        }  # fmt: skip
+        result = job._verified(answer, HELD, ["H3.0"])
+        assert result["outcome"] == "findings", result
+        read = outcome_of("reviewing", json.dumps(result), 0.0, _VERIFY_STAY["detail"])
+        assert read is not None, result
+        out = verify_bounded(read, _VERIFY_STAY)
+        assert out is not None and out["outcome"] == "result-unreadable", (claim, out)
+        assert out["detail"]["person_only"] is True
+    # The lane checks the claims itself too: a report naming an unknown ID with no worker count.
+    read = {
+        "outcome": "findings",
+        "detail": {"head": HELD, "fixed": "1", "held_checked": 1,
+                   "new": [{"key": "x", "text": "t", "id": "H9.9"}]},
+    }  # fmt: skip
+    out = verify_bounded(read, _VERIFY_STAY)
+    assert out is not None and out["outcome"] == "result-unreadable", out
+    report = {"key": "leak", "kind": "security", "text": "Still logged.", "id": "H3.0"}
+    answer = {"verdict": "verify", "fixed": {"H3.0": False}, "new": [report], "evidence": ["d"]}
+    result = job._verified(answer, HELD, ["H3.0"])
+    assert "held_unknown" not in result and "held_unread" not in result, result
+    read = outcome_of("reviewing", json.dumps(result), 0.0, _VERIFY_STAY["detail"])
+    assert read is not None and verify_bounded(read, _VERIFY_STAY) == read
+
+
+def test_an_unreadable_verify_verdict_keeps_its_reports_blocking_re_raises() -> None:
+    """blocking-reraise-loses-its-report (3): an unreadable verify verdict carries the current
+    report's blocking re-raise of a held ID (the held finding blocking with that report, the
+    earlier report beside it) and its new blocking findings, not only the round's recorded
+    findings."""
+    from sortyard.lane.worker import verify_bounded
+
+    stay = {
+        **_VERIFY_STAY,
+        "detail": {
+            **_VERIFY_STAY["detail"],
+            "recorded": [
+                {"id": "H3.0", "key": "leak", "kind": "security", "text": "A token."},
+                {"id": "H3.1", "key": "name", "kind": "other", "text": "A name."},
+            ],
+        },
+    }
+    again = {"id": "H3.1", "key": "name", "kind": "data-loss", "text": "Rows lost.",
+             "file": "src/a.py", "repository": "o/r"}  # fmt: skip
+    new = {"key": "fresh", "kind": "security", "text": "Another leak.", "file": "src/b.py"}
+    read = {
+        "outcome": "findings",
+        "detail": {"head": HELD, "fixed": "00", "held_checked": 2, "held_unknown": 1,
+                   "held_named": ["H9.9"], "new": [again, new]},
+    }  # fmt: skip
+    out = verify_bounded(read, stay)
+    assert out is not None and out["outcome"] == "result-unreadable", out
+    held = out["detail"]["held_open"]
+    assert [f.get("id") for f in held] == ["H3.0", "H3.1", None], held
+    assert held[1]["kind"] == "data-loss" and held[1]["file"] == "src/a.py"
+    assert held[1]["reports"] == [{"kind": "other", "text": "A name."}]
+    assert held[2]["key"] == "fresh" and held[2]["file"] == "src/b.py"
+    assert [f.get("id") for f in out["detail"]["findings"]] == ["H3.0", "H3.1", None]
+
+
+def test_a_repeat_finding_keeps_the_whole_held_report_for_its_designer() -> None:
+    """blocking-reraise-loses-its-report (3): on the redesign route a blocking re-raise keeps
+    its whole bounded report: each finding's anchor, and the item's open held findings with
+    their report history (`held_open`), which the designer's brief carries, redacted."""
+    from sortyard.lane.worker import fix_diff_bounded, repeat_finding
+
+    one = {"id": "H1.0", "key": "leak", "kind": "security", "text": "A token is logged."}
+    rounds = [{"findings": [one]}, {"findings": [one]}]
+    report = {"id": "H1.0", "key": "leak", "kind": "security", "text": "Still logged.",
+              "file": "src/a.py", "repository": "o/r", "rule": "R1"}  # fmt: skip
+    reply = {"outcome": "findings", "detail": {"head": HELD, "findings": [report]}}
+    takes = ["approved", "findings", "repeat-finding", "unanswered-after-fix"]
+    bounded = fix_diff_bounded(reply, [one], takes, "H5.")
+    assert bounded is not None and bounded["outcome"] == "unanswered-after-fix", bounded
+    again = repeat_finding(reply, rounds, takes, bounded, None, "H5.")
+    assert again is not None and again["outcome"] == "repeat-finding", again
+    found = again["detail"]["findings"][0]
+    assert (found["file"], found["repository"], found["rule"]) == ("src/a.py", "o/r", "R1")
+    held = again["detail"]["held_open"]
+    assert held[0]["id"] == "H1.0" and held[0]["file"] == "src/a.py", held
+    assert held[0]["reports"] == [{"kind": "security"}]  # no mask given: the text withheld
+    masked = repeat_finding(reply, rounds, takes, bounded, lambda v: v, "H5.")
+    assert masked is not None and masked["detail"]["held_open"] == bounded["detail"]["held_open"]
+    assert masked["detail"]["held_open"][0]["reports"] == [
+        {"kind": "security", "text": "A token is logged."}
+    ]
+    assert again["detail"]["fix_diff"] == bounded["detail"]["fix_diff"]
+
+
+@requires_postgres
+def test_last_findings_reads_a_repeat_finding_as_it_reads_other_outcomes() -> None:
+    """blocking-reraise-loses-its-report (3): after a repeat-finding the item's open held
+    findings are that outcome's (`held_open`, whole), never the older report's; a repeat-finding
+    recorded before it kept `held_open` is read by its findings, as other outcomes are."""
+    import functools
+
+    import psycopg
+    import psycopg.conninfo
+    from psycopg.types.json import Jsonb
+
+    from sortyard.kernel.ledger import Ledger
+    from sortyard.kernel.store import Items
+    from tests.api_harness import INSTALLATION, WS
+    from tests.pg import migrated_database
+    from tests.test_ledger_projection import transition
+
+    older = {"id": "H1.0", "key": "leak", "kind": "other", "text": "A token may be logged."}
+    whole = {
+        "id": "H1.0", "key": "leak", "kind": "security", "text": "Still logged.",
+        "file": "src/a.py", "repository": "o/r",
+        "reports": [{"kind": "other", "text": "A token may be logged."}],
+    }  # fmt: skip
+    for db in migrated_database():
+        opener = functools.partial(psycopg.connect, psycopg.conninfo.make_conninfo(dbname=db.name))
+        with opener(autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO sortyard.installation (doc) VALUES (%s)", [Jsonb(INSTALLATION)]
+            )
+            doc = {"id": WS, "installation_id": INSTALLATION["id"], "name": WS}
+            conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(doc)])
+        books, items = Ledger(opener), Items(opener)
+        books.create_item(tenant=WS, item="ITEM-1", project="p", title="t")
+        books.record(transition(1, "reviewing"))
+        books.record(
+            transition(
+                2, "fixing", from_state="reviewing", from_kind="work", cause="outcome",
+                outcome="findings", detail={"findings": [older]},
+            )
+        )  # fmt: skip
+        books.record(transition(3, "reviewing", from_state="fixing", cause="outcome"))
+        books.record(
+            transition(
+                4, "decision", from_state="reviewing", from_kind="work", cause="outcome",
+                outcome="repeat-finding",
+                detail={"rule": "repeat-finding", "findings": [{**whole, "repeated": True}],
+                        "held_open": [whole]},
+            )
+        )  # fmt: skip
+        assert items.last_findings(WS, "ITEM-1") == [whole]
+        books.record(transition(5, "reviewing", from_state="decision", cause="outcome"))
+        new = {"id": "H6.0", "key": "leak2", "kind": "security", "text": "Logged.",
+               "file": "src/b.py", "repeated": True}  # fmt: skip
+        books.record(
+            transition(
+                6, "decision", from_state="reviewing", from_kind="work", cause="outcome",
+                outcome="repeat-finding", detail={"rule": "repeat-finding", "findings": [new]},
+            )
+        )  # fmt: skip
+        found = items.last_findings(WS, "ITEM-1")
+        assert found == [{k: v for k, v in new.items() if k != "repeated"}], found

@@ -651,7 +651,9 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
     pinned = {"recorded": ["k1"], "head": HEAD}
     for bad in ({"fixed": "1", "new": 1}, {"fixed": 1, "new": []}, {"fixed": "2", "new": []}):
         assert outcome_of("reviewing", result("approved", **bad), 0.0, pinned) is None
-    assert outcome_of("reviewing", result("approved", fixed="1", new=[]), 0.0, pinned)
+    assert outcome_of(
+        "reviewing", result("approved", fixed="1", new=[], held_checked=1), 0.0, pinned
+    )
     with world() as w:
         launcher = w.launcher()
         review = call("ITEM-1", "reviewing", 6)
@@ -989,6 +991,7 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
             "new": [],
             "dropped": None,
             "noticed_dropped": 0,
+            "held_checked": 2,
         }
         assert reported[3]["detail"] == verified
         told = json.loads((tmp_path / "review.json").read_text())["stdin"]
@@ -3470,7 +3473,9 @@ def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record
             "approved", checked=["the change"], evidence=["git diff"], held_answers={"H0.0": "ok"}
         )
         w.cluster.finish(job_name(TENANT, "ITEM-2", 6), answers)
-        w.cluster.finish(job_name(TENANT, "ITEM-3", 6), result("approved", fixed="1", new=[]))
+        w.cluster.finish(
+            job_name(TENANT, "ITEM-3", 6), result("approved", fixed="1", new=[], held_checked=1)
+        )
         launcher = w.launcher()  # a new process: nothing carried over but the Jobs
         launcher._refused_head = lambda tenant, item: refused[item]
         launcher._last_findings = lambda tenant, item: earlier

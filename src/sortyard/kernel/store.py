@@ -685,7 +685,7 @@ class Items:
                 " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
                 "   AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
                 "   AND (e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
-                "     'unanswered-after-fix') OR r.detail ? 'held_open')"
+                "     'unanswered-after-fix', 'repeat-finding') OR r.detail ? 'held_open')"
                 " ORDER BY r.sequence DESC LIMIT 1",
                 {"w": tenant, "i": item},
             ).fetchone()

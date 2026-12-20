@@ -229,7 +229,8 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "11",
         "new": [],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       }
     },
     {
@@ -240,7 +241,8 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "10",
         "new": [],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       }
     },
     {
@@ -251,7 +253,8 @@
         "head": "0000000000000000000000000000000000000000",
         "fixed": "10",
         "new": [],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 1
       }
     },
     {
@@ -267,7 +270,8 @@
             "text": "README.md:3 says teh"
           }
         ],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       }
     },
     {
@@ -284,7 +288,8 @@
             "kind": "security"
           }
         ],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       }
     },
     {
@@ -300,7 +305,8 @@
             "text": "another one at b.py:4"
           }
         ],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       }
     },
     {
@@ -362,7 +368,8 @@
         "fixed": "01",
         "new": [],
         "held_unread": 1,
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       },
       "agent_error": "the verify answer's fixed holds something other than true or false"
     },
@@ -379,7 +386,8 @@
             "text": "b.py is slow"
           }
         ],
-        "noticed_dropped": 0
+        "noticed_dropped": 0,
+        "held_checked": 2
       },
       "agent_error": "a new finding's kind is not security, data-loss or other"
     }
