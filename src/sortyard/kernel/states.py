@@ -1218,7 +1218,18 @@ def noncode_answers(
     return tuple(answer for answer in offered if not code(answer))
 
 
-def noncode_route_errors(table: StateTable) -> list[str]:
+def _noncode_retry_errors(stop: State) -> list[str]:
+    """Why a delivery stop's default is not the committed recovery route (CASE 12): a stale
+    result gives no outcome; the stop's limit then takes one retry dispatch (which reads the
+    latest spec), then a person: never a redispatch without end, nor a stop with no retry."""
+    if stop.default is None or stop.default.kind != "retry":
+        return [f"{stop.name}'s default is not one retry, then a person's decision"]
+    if stop.default.retries != 1:
+        return [f"{stop.name}'s default retries {stop.default.retries} times, not once"]
+    return []
+
+
+def noncode_route_errors(table: StateTable, adopting: bool = False) -> list[str]:
     """Why `table`'s non-code route is not one a marked item may be pinned to (sy-noncode-route);
     empty when it is. The full reachable marked route is walked: every queue grant enters one
     author's drafting; drafting's `drafted` alone enters the delivery reviewer (a committed draft
@@ -1226,7 +1237,12 @@ def noncode_route_errors(table: StateTable) -> list[str]:
     `delivered` terminal; no outcome or default of a delivery stop leads to code work (drafting's
     `change`, the unmarked item's way on, aside) or skips a stop; and each person's cause a
     delivery stop asks (`NONCODE_ANSWERS_BY_CAUSE`, and `limit`) is listed at the decision with
-    an answer a non-code item may be given."""
+    an answer a non-code item may be given.
+
+    `adopting` (a table adopted or pinned now, `definitions`) also asks each delivery stop's
+    default to be one retry, then a person (`_noncode_retry_errors`). Activation of a table
+    already pinned (`noncode_route`) does not (R11): a table an earlier release validated and
+    pinned keeps its non-code route, never turning its marked items into code work."""
     queued = [s for s in table.states.values() if s.queue]
     targets = {t for s in queued for t in s.next.values()}
     if not queued or len(targets) != 1:
@@ -1245,13 +1261,8 @@ def noncode_route_errors(table: StateTable) -> list[str]:
     for state in table.states.values():
         if state.owner in (AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER) and state.name not in stops:
             errors.append(f"{state.name} is a second delivery stop outside the route")
-        if state.name in stops and (state.default is None or state.default.kind != "retry"):
-            # CASE 12: a stale result gives no outcome; the stop's limit then takes one retry
-            # dispatch (which reads the latest spec), then a person: never a redispatch without
-            # end, nor a stop with no retry.
-            errors.append(f"{state.name}'s default is not one retry, then a person's decision")
-        elif state.name in stops and state.default is not None and state.default.retries != 1:
-            errors.append(f"{state.name}'s default retries {state.default.retries} times, not once")
+        if adopting and state.name in stops:
+            errors += _noncode_retry_errors(state)
         edges = [*state.next.items()]
         if state.default is not None and state.default.to is not None:
             edges.append(("default", state.default.to))
@@ -1280,10 +1291,11 @@ def noncode_route_errors(table: StateTable) -> list[str]:
     return errors
 
 
-def noncode_route(table: StateTable | None) -> State | None:
+def noncode_route(table: StateTable | None, adopting: bool = False) -> State | None:
     """The table's drafting state when its non-code route is whole (`noncode_route_errors`);
-    None when the table has no such route, or one a marked item may not be pinned to."""
-    if table is None or noncode_route_errors(table):
+    None when the table has no such route, or one a marked item may not be pinned to.
+    `adopting`: as a table pinned now (admission), with the retry requirement too."""
+    if table is None or noncode_route_errors(table, adopting):
         return None
     queued = next(s for s in table.states.values() if s.queue)
     return table.states[next(iter(queued.next.values()))]

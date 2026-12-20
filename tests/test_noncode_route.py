@@ -204,3 +204,35 @@ def test_drafting_retries_spent_is_a_persons_stop_before_any_policy() -> None:
     path = [event["state"] for event in events]
     assert "withdrawn" not in path and path[-2:] == ["decision", "escalated"]
     assert events[-1]["decision"]["source"] == "escalation"
+
+
+def test_a_table_pinned_before_the_retry_route_keeps_its_noncode_route() -> None:
+    """R11: a non-code table an earlier release validated and pinned (its delivery stops'
+    default straight to the decision, no retry) is still the non-code route once read back
+    from its saved record: its marked items are never turned into code work, and the launch
+    guard refuses to build them. Only a table adopted or pinned now must carry the one retry
+    (CASE 12): adoption and a new admission refuse the earlier one."""
+    from sortyard import definitions
+    from sortyard.kernel import admission
+    from sortyard.lane.worker import Launcher, Work
+
+    earlier = states.noncode_stage_text().replace(
+        'default = { retry = 1, then = "decision" }', 'default = { to = "decision" }'
+    )
+    assert earlier.count('default = { to = "decision" }') >= 2
+    pinned = states.from_record(states.to_record(states.load(earlier)))
+    assert states.noncode_active(NONCODE_SPEC, pinned)
+    drafting = states.noncode_route(pinned)
+    assert drafting is not None and drafting.name == "drafting"
+    assert not states.noncode_active({**NONCODE_SPEC, "workflow": "change"}, pinned)
+    # The launch guard reads the same activation: a build of the pinned item is unrunnable.
+    launcher = Launcher.__new__(Launcher)
+    launcher._lookup = lambda tenant, item: Work(None, "o/r", NONCODE_SPEC)  # type: ignore
+    launcher._pinned_table = lambda tenant, item: pinned
+    assert launcher._noncode("t", "NC-1")
+    # A table adopted or pinned now must carry the retry route.
+    errors, _ = definitions._table_errors(earlier, definitions.READ)
+    assert any("one retry" in e for e in errors), errors
+    assert any("no-noncode-stage" in r for r in admission.noncode_reasons(NONCODE_SPEC, pinned))
+    current = states.load(states.noncode_stage_text())
+    assert admission.noncode_reasons(NONCODE_SPEC, current) == []

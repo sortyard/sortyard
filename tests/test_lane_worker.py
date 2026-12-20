@@ -3706,8 +3706,53 @@ def test_a_noncode_job_takes_no_credential_store_secret_by_any_way() -> None:
         assert "DEPLOY_TOKEN" in env, (mode, env)
         assert not {"MEMO_TOKEN", "TRACE_LEVEL"} & env, (mode, env)
         imported = [e["secretRef"]["name"] for e in agent.get("envFrom", [])]
-        assert imported == ["provider-settings"], (mode, imported)
+        # A draft or delivery review Job takes no whole-Secret import at all (its keys are
+        # unknown here); a design Job's are as before.
+        assert imported == ([] if mode != "design" else ["provider-settings"]), (mode, imported)
     # A build Job's lane entries are as before: this rule is the no-stored-credential modes'.
     job = manifest("j", lane, config, 60, {STAGE_LABEL: "build"}, chosen, label_check(labels.get))
     (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
     assert "MEMO_TOKEN" in {e["name"] for e in agent["env"]}
+
+
+def test_a_noncode_job_gets_a_model_credential_by_its_provider_binding_alone() -> None:
+    """R1, CASE 5: a draft or delivery review Job's model credential is the one its chosen
+    provider template renders (its own variable, read where the deployment maps it). Every
+    other model credential source a lane or template names is left off: the documented
+    `models` Secret under another name, an alias of a configured model key, a key named for
+    one, a model credential's own name, and every whole-Secret import. A plain setting and a
+    Secret with no model credential pass."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest
+
+    lane = replace(
+        LANE,
+        secrets=("MODEL_ALIAS", "LLM_KEY", "OPENAI_API_KEY", "RAW_KEY", "DEPLOY_TOKEN"),
+    )
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "ANTHROPIC_API_KEY": ("deployment-models", "anthropic"),  # the provider's binding
+            "MODEL_ALIAS": ("models", "api-key"),  # the documented models Secret
+            "LLM_KEY": ("deployment-models", "anthropic"),  # an alias of the bound key
+            "RAW_KEY": ("vault", "ANTHROPIC_API_KEY"),  # a key named for one
+        },
+    )
+    chosen = {
+        "agent": ["claude"],
+        "secrets": ["ANTHROPIC_API_KEY"],
+        "env_from": ["provider-settings", "openai-keys"],
+    }
+    clean = label_check({"deploy-token": {}, "provider-settings": {}, "openai-keys": {}}.get)
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["ANTHROPIC_API_KEY"] == {"name": "deployment-models", "key": "anthropic"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"MODEL_ALIAS", "LLM_KEY", "OPENAI_API_KEY", "RAW_KEY"} & set(given), (
+            mode,
+            given,
+        )
+        assert "envFrom" not in agent, (mode, agent.get("envFrom"))

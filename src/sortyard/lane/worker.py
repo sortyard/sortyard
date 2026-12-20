@@ -197,6 +197,9 @@ READ_ONLY = (REVIEW, SPEC, DESIGN, DESIGN_REVIEW, DRAFT, DELIVERY_REVIEW)
 #: The modes that answer for a stage with no run of its own in the credential precedence
 #: (SY-DEC-028): they take no stored credential and bind no run (SY-DEC-045, SY-DEC-046).
 UNBOUND = (SPEC, DESIGN, DESIGN_REVIEW, DRAFT, DELIVERY_REVIEW)
+#: The non-code workflow's modes: their Jobs get a model credential by their provider binding
+#: alone (`manifest`, R1).
+NONCODE_MODES = (DRAFT, DELIVERY_REVIEW)
 # A need found only during the work (G3, plan P1/P9): `{"need": "tool:ssh", "output": ".."}`.
 # The item goes back to the wait a failed probe puts it in, on a gap item for that need. Only a
 # stay whose table takes it (its `outcomes`) is answered it; any other stay never sees it.
@@ -1864,9 +1867,21 @@ def manifest(
     # lane or template entry, and no import, that reads a Secret of the credential store, known
     # by its name's prefix or by its credential label (`clean`: a Secret whose labels cannot be
     # read is not known to be none, and is left off too).
-    if str((labels or {}).get(STAGE_LABEL, "")) in UNBOUND:
+    stage = str((labels or {}).get(STAGE_LABEL, ""))
+    if stage in UNBOUND:
         lane_secrets = [e for e in lane_secrets if not reads_credential_store(e, clean)]
         env_from = [e for e in env_from if not reads_credential_store(e, clean)]
+    # A draft or delivery review Job (`NONCODE_MODES`) is given a model credential by the
+    # provider binding it was chosen on alone (R1): the variables the chosen provider template
+    # renders (`chosen["secrets"]`, read where the deployment maps them). Every other lane or
+    # template entry passes only by the source rule (`may_pass`): one that reads a model
+    # credential source (the `models` Secret, a Secret and key a model credential name is read
+    # from here, under any alias, or a Secret or key named for one) is left off, and no
+    # whole-Secret import passes (its keys are unknown here).
+    if stage in NONCODE_MODES:
+        bound = {str(v) for v in (chosen or {}).get("secrets", ())}
+        lane_secrets = [e for e in lane_secrets if e["name"] in bound or passes(e)]
+        env_from = []
     # The lessons token's Secret is the kernel's alone (R1): no reference to it, under any
     # name or as a whole-Secret import, and no mount or copy of it, credential or not.
     lane_secrets = [e for e in lane_secrets if not reads_lessons_secret(config, e)]

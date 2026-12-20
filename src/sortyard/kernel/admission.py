@@ -539,7 +539,7 @@ def noncode_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[s
         " work goes through the change or design workflow)"
         for rule in declared_holds(spec)
     ]
-    if states.noncode_route(table) is None:
+    if states.noncode_route(table, adopting=True) is None:  # pinned now: the retry route too
         reasons.append(
             "no-noncode-stage: a non-code item (workflow noncode) is admitted only under a state"
             " table with the non-code workflow (follow noncode-stage)"
