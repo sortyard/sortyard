@@ -1397,7 +1397,24 @@ class AttestedOutput:
             left -= len(data) if left > 0 else 0
         if self._echo is not None:
             self._echo.flush()
-        return answer
+        return self._with_check_line(answer)
+
+    def _with_check_line(self, answer: bytes) -> bytes:
+        """`answer`, with the child's check line (`CHECKED`, the first line it wrote) kept first
+        when the end kept no longer starts with it: a wrapper that relays this answer then
+        relays the brief seal's evidence with it, however much the child wrote (R9)."""
+        first, newline, _ = self.head.partition(b"\n")
+        if not newline or answer.startswith(first + b"\n"):
+            return answer
+        try:
+            said = json.loads(first)
+        except (ValueError, RecursionError):
+            return answer
+        if not (isinstance(said, Mapping) and isinstance(said.get(CHECKED), Mapping)):
+            return answer
+        line = first + b"\n"
+        keep = max(0, self._limit - len(line))
+        return line + answer[len(answer) - keep :]
 
 
 def _left(until: float | None) -> float | None:

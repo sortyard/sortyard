@@ -2623,3 +2623,65 @@ def test_the_brief_check_fails_closed() -> None:
         ("0" * 64, "10"),
     ):
         assert entry.brief_check(data, sealed, size, *added) is not None, (sealed, size)
+
+
+# A wrapper that relays its reviewer's attested answer (`AttestedOutput.collect`) after starting
+# it through `gate`: the reviewer says more than the wrapper keeps of it, then its verdict.
+GATE_RELAY_WRAPPER = r"""
+import subprocess, sys
+from sortyard.services.worker import AttestedOutput
+
+limit = int(sys.argv[1])
+brief = sys.stdin.buffer.read()
+reviewer = (
+    "import sys; sys.stdin.read(); print('progress ' * 200, flush=True); "
+    "print('progress ' * 200, flush=True); print(sys.argv[1])"
+)
+gate = [sys.executable, "-m", "sortyard.services.worker", "gate"]
+with AttestedOutput(limit=limit) as output:
+    child = subprocess.Popen(
+        [*gate, sys.executable, "-c", reviewer, sys.argv[2]],
+        stdin=subprocess.PIPE,
+        stdout=output.child_fd,
+    )
+    output.started()
+    assert child.stdin is not None
+    child.stdin.write(brief)
+    child.stdin.close()
+    said = output.collect(child, timeout=60)
+child.wait()
+sys.stdout.buffer.write(said)
+sys.exit(child.returncode)
+"""
+
+
+@pytest.mark.parametrize("limit", [1 << 20, 1024])
+def test_a_wrapper_relaying_a_gated_reviewers_answer_keeps_the_check_line_and_the_verdict(
+    tmp_path: pathlib.Path, limit: int
+) -> None:
+    """gate-drops-attested-verdict (R9): a wrapper that starts its reviewer through `gate` and
+    relays the answer `AttestedOutput.collect` returned keeps gate's check line first, even
+    when the reviewer said more than the wrapper keeps: the complete verdict is the result,
+    never refused as tampered."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "feature.txt")
+    script = tmp_path / "relay-wrapper.py"
+    script.write_text(GATE_RELAY_WRAPPER)
+    argv = [sys.executable, str(script), str(limit), SEAL_ANSWERS["review"][0]]
+    status, text = run_worker(tmp_path / "job", brief(bare, "review", argv))
+    result = json.loads(text)
+    assert (status, result["outcome"]) == (0, "approved"), result
+
+
+def test_attested_output_keeps_the_check_line_first_past_its_limit(tmp_path: pathlib.Path) -> None:
+    """What `collect` returns starts with the child's check line when the end it keeps does not;
+    any other first line is not kept, and the result never exceeds the limit."""
+    check = json.dumps({"brief-checked": {"brief": {}, "added": {}}})
+    for first, kept in ((check, True), ('{"other": 1}', False)):
+        code = f"print({first!r}); print('x' * 5000); print('verdict')"
+        with entry.AttestedOutput(limit=1024) as output:
+            child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
+            said = output.collect(child, timeout=30)
+        child.wait()
+        assert said.startswith((first + "\n").encode()) is kept, said[:80]
+        assert said.endswith(b"verdict\n") and len(said) <= 1024
