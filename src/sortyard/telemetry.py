@@ -281,6 +281,19 @@ class _Sender:
             self._queue_locked(record)
 
     def _queue_locked(self, record: dict[str, Any]) -> None:
+        """Queue `record` for the next send. The caller holds `_lock`. Once the sender is
+        closed nothing is sent again: a record that arrives then (a trace pass that was under
+        way in a thread when the process shut down) is dropped, counted and said, never left
+        queued where nothing would send or count it."""
+        if self._closed.is_set():
+            self.dropped += 1
+            log.warning(
+                "%s export to %s closed: 1 %s arrived after it stopped, dropped",
+                self.KIND,
+                self._shown,
+                self.UNIT,
+            )
+            return
         if len(self._outbox) == self._outbox.maxlen:
             self.dropped += 1  # the oldest goes
         self._outbox.append(record)

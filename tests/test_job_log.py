@@ -314,8 +314,8 @@ def test_a_failed_read_does_not_end_a_log_and_a_later_pass_ends_it_whole(api: Ap
         collector(api, cluster, []).run_pass()
         with api.db() as conn:
             assert read_log(conn, WS, SEEDED, 1).complete
-        # The agent's own lines, besides the end markers each container printed last.
-        said = [line for line in lines(api) if not line.startswith(markers.END)]
+        # The agent's own lines, besides the start and end markers each container printed.
+        said = [line for line in lines(api) if not line.startswith((markers.START, markers.END))]
         assert said == ["last words"]
 
 

@@ -315,6 +315,7 @@ class LogCollector:
                 into=reached,
                 answered=answered,
                 ends=ends,
+                result=pod,
             )
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
@@ -333,6 +334,25 @@ class LogCollector:
         # whole rather than incomplete.
         self._logs.drained(tenant, item, dispatch, job)
         return True
+
+    def _closed(
+        self, tenant: str, item: str, dispatch: int, text: str, step: str, result: str
+    ) -> bool:
+        """Whether the read `text` of the container `step`, to its end, ends with the end marker
+        of a run whose start was read and retained (in this read, or kept on the dispatch's log
+        before it) and, when the container reported a result (its termination message),
+        whose digest is that result's. An end marker alone proves nothing (R4): one of another
+        run, of another result, or whose start was never read (a prefix rotated away) leaves
+        the stream incomplete."""
+        end = markers.closing(text, step)
+        if end is None:
+            return False
+        nonce, digest = end
+        if result and digest != markers.digest(step, nonce, result):
+            return False  # it ended a run of another result than the one it reported
+        if markers.opened(text, step, nonce):
+            return True
+        return self._logs.started(tenant, item, dispatch, step, markers.start_line(step, nonce))
 
     def _marked(self, job: str) -> bool:
         """Whether the Job's containers print the worker's start and end markers (its
@@ -385,7 +405,9 @@ class LogCollector:
         kept = 0
         for pod in pods:
             ends: set[str] = set()
-            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final, ends=ends)
+            read = self._read_pod(
+                tenant, item, dispatch, job, pod.name, final=final, ends=ends, result=pod
+            )
             if read is None:
                 return None
             kept += read
@@ -406,6 +428,7 @@ class LogCollector:
         into: dict[str, Cursor] | None = None,
         answered: set[str] | None = None,
         ends: set[str] | None = None,
+        result: Any = None,
     ) -> int | None:
         """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
         pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
@@ -429,14 +452,31 @@ class LogCollector:
         for step, text in read.items():
             was = cursors.get(step)
             whole = len(text.encode()) < READ_CAP
-            if ends is not None and whole and markers.ended(text, step):
+            messages = dict(getattr(result, "messages", {}) or {})
+            exits = dict(getattr(result, "exits", {}) or {})
+            if (
+                ends is not None
+                and whole
+                and self._closed(tenant, item, dispatch, text, step, messages.get(step, ""))
+            ):
                 ends.add(step)
-            elif ends is not None and final and whole and was is None and not text.strip():
+            elif (
+                ends is not None
+                and final
+                and whole
+                and was is None
+                and not text.strip()
+                and not messages.get(step)
+                and exits.get(step) in markers.KILLED
+            ):
                 # Lead decision 2026-12-20 under R4: an ended container whose log is readable,
-                # read to its end now, and empty, with nothing of it ever kept, printed nothing:
-                # it was killed (its Job's deadline, say) before any output, and nothing is
-                # lost. It is collected complete-empty, with a record of it on the dispatch's
-                # log. One whose log cannot be read is not (`read` is None: kept, R4's gap).
+                # read to its end now, and empty, with nothing of it ever kept, that reported no
+                # result and that Kubernetes' terminated state shows was killed by a signal (its
+                # Job's deadline), printed nothing: nothing is lost. One that exited of itself,
+                # or left a result, printed at least its markers: an empty read of it is never
+                # its whole stream (rotated, say), and it is kept. A killed one is complete-empty,
+                # with a record of it on the dispatch's log. One whose log cannot be read is not
+                # (`read` is None: kept, R4's gap).
                 self._logs.note(tenant, item, dispatch, empty_note(job, pod, step))
                 ends.add(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)

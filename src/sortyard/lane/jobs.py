@@ -191,11 +191,14 @@ class Jobs(Protocol):
         function (Job -> str) is given the Job the cluster holds, so a call that lost the race
         to create it publishes the brief of the Job that won.
 
-        ``held``: whether the stay the Job is made for is open and held open now, asked after
-        the Job's UID is read and before its brief mount is published (and again before its
-        token is written). When it says no, nothing more is written: the Job, made but never
-        given its brief or secret, never starts, and its release collects it as never-started.
-        Asked on every call, a retry after a lost reply included.
+        ``held``: whether the stay the Job is made for is open and held open now (an error
+        asking it is a no), asked after the Job's UID is read, after its token is minted,
+        before each of its token, credential copy and brief is published, and after the brief,
+        published last (the one mount every container needs: nothing starts before it). When
+        it says no, nothing more is written, and what this call sent is withdrawn (deleted):
+        the Job, never given its brief, never starts, and its release collects it as
+        never-started. Asked on every call, a retry after a lost reply included, and after a
+        failure on the way (a lost reply), withdrawing what was sent when the hold is gone.
         """
 
     def get(self, name: str) -> Mapping[str, Any] | None:
@@ -280,6 +283,21 @@ def result_line(message: str) -> str:
     after it, which push appends its report as and never writes over the record with."""
     lines = message.split("\n")
     return lines[-1] if len(lines) > 1 else message
+
+
+def _asking(held: Callable[[], bool] | None) -> Callable[[], bool]:
+    """`held`, asked safely: an error asking it (the hold's connection, and its lock, lost)
+    is a hold no longer held. No `held`: nothing to hold, always true."""
+    if held is None:
+        return lambda: True
+
+    def still() -> bool:
+        try:
+            return bool(held())
+        except Exception:
+            return False
+
+    return still
 
 
 def _never_starts(pod: Mapping[str, Any], unmounted: bool = False) -> bool:
@@ -496,52 +514,96 @@ class KubeJobs:
         current = created or self.get(name)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
-        if held is not None and not held():
+        still = _asking(held)
+        if not still():
             # The stay closed since the Job was made (or before this retry): its brief mount is
-            # never published, so its pod never starts; its release collects it as such.
+            # never published, so its pod never starts; its release collects it as such. A brief
+            # an earlier call published was published while the stay was held, and is left with
+            # what its pod runs on; with none, no pod ever started, and a token or credential
+            # copy an earlier call sent before it failed is withdrawn.
+            if self._unmounted(name):
+                self._withdraw(name, [f"secrets/{name}", f"secrets/{name}-credential"])
             return created is not None
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
         labels = dict(job["metadata"].get("labels") or {})
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
-        config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
-        self._call(
-            "POST",
-            f"{self._core}/configmaps",
-            {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
-            absent=409,
-        )
-        if self.secret_minted(name) is None and (held is None or held()):
-            secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
-            secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
-            secret["stringData"] = {TOKEN_KEY: token()}
-            self._call("POST", f"{self._core}/secrets", secret, absent=409)
-        files = credential(current) if credential is not None else None
-        copied = f"{name}-credential"
-        path = f"{self._core}/secrets/{copied}"
-        if files and self._call("GET", path, absent=404, accept=METADATA_ONLY) is None:
-            # The value the Job was chosen on, copied (R3: a pod cannot read the credentials
-            # namespace, and the Job must run on that value, never on one written since):
-            # immutable, owned by the Job (deleted with it), labelled a credential Secret (R1).
-            copy: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
-            copy["immutable"] = True
-            copy["metadata"] = {
-                "name": copied,
-                "labels": {**labels, CREDENTIAL_LABEL: "true"},
-                "ownerReferences": [owner],
-            }
-            copy["data"] = {k: base64.b64encode(v).decode() for k, v in files.items()}
-            self._call("POST", f"{self._core}/secrets", copy, absent=409, accept=METADATA_ONLY)
+        sent: list[str] = []  # what this call sent, landed or not (a reply may be lost)
+        try:
+            # The token and credential copy first, the brief last: the brief's ConfigMap is the
+            # one mount every container of every Job (a preflight probe's included) needs, so
+            # nothing starts before it, and it is published only while the stay is held now.
+            if self.secret_minted(name) is None:
+                secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
+                secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
+                minted = token()
+                if not still():  # lost while minting: the token is never published
+                    return created is not None
+                secret["stringData"] = {TOKEN_KEY: minted}
+                sent.append(f"secrets/{name}")
+                self._call("POST", f"{self._core}/secrets", secret, absent=409)
+            files = credential(current) if credential is not None else None
+            copied = f"{name}-credential"
+            path = f"{self._core}/secrets/{copied}"
+            if files and self._call("GET", path, absent=404, accept=METADATA_ONLY) is None:
+                # The value the Job was chosen on, copied (R3: a pod cannot read the credentials
+                # namespace, and the Job must run on that value, never on one written since):
+                # immutable, owned by the Job (deleted with it), labelled a credential Secret
+                # (R1).
+                copy: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
+                copy["immutable"] = True
+                copy["metadata"] = {
+                    "name": copied,
+                    "labels": {**labels, CREDENTIAL_LABEL: "true"},
+                    "ownerReferences": [owner],
+                }
+                copy["data"] = {k: base64.b64encode(v).decode() for k, v in files.items()}
+                if not still():
+                    self._withdraw(name, sent)
+                    return created is not None
+                sent.append(f"secrets/{copied}")
+                self._call("POST", f"{self._core}/secrets", copy, absent=409, accept=METADATA_ONLY)
+            config: dict[str, Any] = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
+            text = brief(current) if callable(brief) else brief
+            if not still():
+                self._withdraw(name, sent)
+                return created is not None
+            sent.append(f"configmaps/{name}")
+            config["data"] = {BRIEF_KEY: text}
+            self._call("POST", f"{self._core}/configmaps", config, absent=409)
+        except BaseException:
+            # A reply lost (or any failure) on the way: when the hold went with it, the stay may
+            # have closed before what was sent landed; all of it is withdrawn.
+            if not still():
+                self._withdraw(name, sent)
+            raise
+        if not still():
+            # The hold went while the brief was sent: it may have landed after the stay closed.
+            # Withdrawn: the Job is left as one whose stay closed before its bootstrap.
+            self._withdraw(name, sent)
+            return created is not None
         if history is not None:
             # The rounds the brief was made with, for a failover in place to brief its Job
-            # with again: in a Secret of their own (up to 1 MiB), owned by the Job and mounted
-            # by none of its containers, never on its annotations (256 KiB, all of them).
+            # with again: in a Secret of their own (up to 1 MiB), owned by the Job and
+            # mounted by none of its containers (no start gate, written after the brief, which
+            # `history` falls back to), never on its annotations (256 KiB, all of them).
             kept: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             kept["immutable"] = True
             kept["metadata"] = {**metadata, "name": f"{name}-history"}
             kept["stringData"] = {HISTORY_KEY: history}
             self._call("POST", f"{self._core}/secrets", kept, absent=409, accept=METADATA_ONLY)
         return created is not None
+
+    def _withdraw(self, job: str, sent: list[str]) -> None:
+        """Delete what a launch sent for the Job `job`'s pod (`kind/name`: its token, credential
+        copy or brief) while its stay's hold was lost: the stay may have closed before it
+        landed, so none of it is left for a pod to start on. Only the Job's own (one of the name
+        it does not own is never touched); what is already gone stays gone."""
+        for made in sent:
+            path = f"{self._core}/{made}"
+            found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
+            if found is not None and _owned(found, job):
+                self._call("DELETE", path, absent=404)
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)

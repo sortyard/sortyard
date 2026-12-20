@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import pathlib
 import subprocess
 import sys
@@ -703,3 +704,28 @@ def test_stats_fit_the_termination_message() -> None:
     full = {"outcome": "findings", "head": "a" * 40, "findings": [{"text": "y" * 2700}]}
     assert "stats" not in worker._with_stats(full, most)
     assert telemetry.clean_stats({"turns": True, "tool_calls": 2.0, "compactions": 10**13}) == {}
+
+
+def test_a_record_arriving_after_close_is_dropped_counted_and_said(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A trace pass under way in a thread when the process shut down may queue its spans and
+    points after `close`: each is dropped at once, counted and logged, never left queued where
+    nothing would send or count it."""
+    now = datetime.now(UTC)
+    with collecting() as otlp:
+        otlp.refusing = True
+        tracer = telemetry.Tracer("t", otlp.url + "/v1/traces", interval=3600)
+        meter = telemetry.Meter("t", otlp.url + "/v1/metrics", interval=3600)
+        tracer.close(timeout=0.1)
+        meter.close(timeout=0.1)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            tracer.span(
+                "late", trace="ab" * 16, span="0" * 15 + "1", start=now, end=now, attributes={}
+            )
+            meter.add("sortyard.items", 1, unit="1", attributes={})
+        assert tracer.dropped == 1 and not tracer._outbox
+        assert "1 spans arrived after it stopped, dropped" in caplog.text
+        assert meter.dropped >= 1 and not meter._outbox
+        assert tracer.close() == 0 and meter.close() == 0

@@ -824,6 +824,11 @@ class FakeCluster:
                     if not (kept and markers.ended(kept[-1][1], made["name"])):
                         result = cut if made["name"] == container else said.get(made["name"], "")
                         line = markers.end_line(made["name"], "0" * 16, result)
+                        if not any(markers.started(text) for _, text in kept):
+                            # And its start marker first, as it printed when it began.
+                            at = kept[0][0] if kept else time.time()
+                            start = markers.start_line(made["name"], "0" * 16)
+                            kept.insert(0, (at, start + "\n"))
                         kept.append((time.time(), line + "\n"))
 
             all_codes = [exit_code, *others.values()]

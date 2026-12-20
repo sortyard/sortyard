@@ -1090,6 +1090,19 @@ class JobLogs:
             )
             return len(kept)
 
+    def started(self, tenant: str, item: str, dispatch: int, container: str, line: str) -> bool:
+        """Whether the dispatch's kept log holds the line `line` of `container` (a worker's
+        start marker, `sortyard.lane.markers`): its start was read and retained."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return False
+            row = conn.execute(
+                f"SELECT 1 FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
+                " AND position(%s in text) > 0 LIMIT 1",
+                (tenant, item, dispatch, container, line),
+            ).fetchone()
+        return row is not None
+
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)
         on the dispatch's log, after what its Jobs printed: what a person reading the item's

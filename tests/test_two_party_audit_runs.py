@@ -1515,10 +1515,20 @@ def _print_end_markers(w: Any, pod: dict[str, Any]) -> None:
     (`sortyard.lane.markers`): its log ended whole."""
     from sortyard.lane import markers
 
-    spec = pod["spec"]
+    spec, status = pod["spec"], pod.get("status") or {}
+    reported = {
+        made["name"]: str(((made.get("state") or {}).get("terminated") or {}).get("message") or "")
+        for made in [
+            *status.get("initContainerStatuses", ()),
+            *status.get("containerStatuses", ()),
+        ]
+    }
     for made in [*spec.get("initContainers", ()), *spec["containers"]]:
         kept = w.cluster.printed.setdefault((pod["metadata"]["name"], made["name"]), [])
-        kept.append((time.time(), markers.end_line(made["name"], "0" * 16, "") + "\n"))
+        start = markers.start_line(made["name"], "0" * 16)
+        kept.insert(0, (kept[0][0] if kept else time.time(), start + "\n"))
+        result = reported.get(made["name"], "")
+        kept.append((time.time(), markers.end_line(made["name"], "0" * 16, result) + "\n"))
 
 
 def _statuses(pod: dict[str, Any], **states: dict[str, Any]) -> dict[str, list[Any]]:

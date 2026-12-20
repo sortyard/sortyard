@@ -82,3 +82,27 @@ def ended(text: str, step: str) -> bool:
     tail = [line for line in _lines(text) if line.strip()]
     found = _END.match(tail[-1]) if tail else None
     return found is not None and found["step"] == step
+
+
+def closing(text: str, step: str) -> tuple[str, str] | None:
+    """The nonce and digest of the end marker of `step` the stream `text` ends with (its last
+    line that is not blank), or None: it ends with none."""
+    tail = [line for line in _lines(text) if line.strip()]
+    found = _END.match(tail[-1]) if tail else None
+    if found is None or found["step"] != step:
+        return None
+    return found["nonce"], found["digest"]
+
+
+def opened(text: str, step: str, nonce: str) -> bool:
+    """Whether the stream `text` holds the start marker of `step`'s run `nonce`."""
+    for line in _lines(text):
+        found = _START.match(line)
+        if found and (found["step"], found["nonce"]) == (step, nonce):
+            return True
+    return False
+
+
+# Exit codes of a container killed by a signal (SIGKILL, SIGTERM): what Kubernetes' terminated
+# state shows of one its Job's deadline killed.
+KILLED = frozenset({137, 143})

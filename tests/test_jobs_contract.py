@@ -265,13 +265,14 @@ def test_a_launch_that_died_is_completed_by_the_next_and_an_ended_job_gets_nothi
 
     with cluster_with_lane_secrets() as cluster:
         jobs = client(cluster)
-        # The first launch dies after the Job and the brief exist: the secret is refused.
+        # The first launch dies after the Job exists: the secret is refused, and the brief,
+        # published last (the start gate), is never sent.
         cluster.refuse[("POST", "secret")] = 403
         with pytest.raises(JobsError) as refused:
             jobs.launch(job("sy-one-1"), brief='{"n":1}', token=token, stamp="100")
         assert minted[0] not in str(refused.value) and "403" in str(refused.value)
         assert cluster.names("job") == ["sy-one-1"] and "sy-one-1" not in cluster.names("secret")
-        assert cluster.unstartable("sy-one-1") == ["secret sy-one-1"]
+        assert cluster.unstartable("sy-one-1") == ["configmap sy-one-1", "secret sy-one-1"]
         cluster.refuse.clear()
         # The next launch completes it: still one Job, and now it can start.
         assert jobs.launch(job("sy-one-1"), brief='{"n":1}', token=token, stamp="100") is False
@@ -781,7 +782,8 @@ def test_launch_path_case_2_a_lost_publication_reply_retried_after_the_stay_clos
             w.cluster.refuse_once[("POST", "configmap", name)] = 503
             with pytest.raises(JobsError):
                 launcher.launch(stay(1))
-            _unpublished(w, name)
+            # The brief, published last, never landed: nothing of the Job can start.
+            assert name not in w.cluster.names("configmap")
             _close_at_the_job_create(w, open_now)
             assert launcher.launch(stay(1)) is None
             _unpublished(w, name)
@@ -791,6 +793,63 @@ def test_launch_path_case_2_a_lost_publication_reply_retried_after_the_stay_clos
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == []
             assert _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("at", ["/secrets", "/configmaps"])
+@requires_postgres
+def test_launch_path_case_1_a_hold_lost_while_publishing_withdraws_what_was_sent(at: str) -> None:
+    """CASE 1, the hold lost on the way: the stay closes while the token (its Secret) or the
+    brief (its ConfigMap, the start gate every container mounts, published last) is being
+    sent. What was sent is withdrawn, so the Job holds no brief and no token, never starts, and
+    its release collects it as never-started."""
+    from tests import kernel_db
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            open_now = _closing(w, launcher)
+
+            def close(flag: list[bool] = open_now) -> None:
+                flag[0] = False
+
+            w.cluster.before[("POST", at)] = close  # it lands, after the stay closed
+            assert launcher.launch(stay(1)) is None
+            name = job_name(*_ids(), 1)
+            _unpublished(w, name)
+            w.cluster.fail(name)
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+            assert _deletions(connect, name) == [NEVER]
+
+
+@pytest.mark.parametrize("lost", ["mint", "ask"])
+def test_launch_path_case_1_a_hold_lost_while_minting_publishes_no_token(lost: str) -> None:
+    """CASE 1 at the port (`Jobs.launch`): the hold is lost while the token is minted (its
+    stay may close then), or asking it fails (the hold's connection gone): the token, the
+    credential copy and the brief are never published."""
+    with FakeCluster() as cluster:
+        jobs = client(cluster)
+        open_now = [True]
+
+        def held() -> bool:
+            if not open_now[0] and lost == "ask":
+                raise OSError("the hold's connection is gone")
+            return open_now[0]
+
+        def minting() -> str:
+            open_now[0] = False  # the stay closes while the token is minted
+            return TOKEN
+
+        jobs.launch(
+            job("sy-mint-1"),
+            brief="{}",
+            token=minting,
+            stamp="1",
+            credential=lambda _: {"auth.json": b"{}"},
+            held=held,
+        )
+        assert cluster.names("job") == ["sy-mint-1"]
+        assert cluster.names("configmap") == []
+        assert cluster.names("secret") == []
 
 
 def _ids() -> tuple[str, str]:
@@ -824,6 +883,48 @@ def test_launch_path_case_4_a_log_without_its_end_marker_keeps_the_job_pending()
             assert _sweep(launcher) == [name]
             assert w.cluster.names("job") == [name]
             printed.append(end)  # its end marker readable: whole
+            assert _sweep(launcher) == []
+            assert w.cluster.names("job") == []
+
+
+@pytest.mark.parametrize("cut", ["rotated", "another-run", "another-result", "exited-empty"])
+@requires_postgres
+def test_launch_path_case_4_an_end_marker_alone_does_not_make_a_log_complete(cut: str) -> None:
+    """CASE 4 (R4), what an end marker must prove: a log whose start marker was never read
+    (its prefix rotated away), whose end marker is of another run (another nonce) or of
+    another result than the container reported, or that is empty for a container that exited
+    of itself and reported its result, is not complete: the Job is kept, pending, and its
+    dispatch's log is not ended whole. Restored, the next sweep collects it."""
+    from sortyard.lane import markers
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from tests import kernel_db
+    from tests.test_lane_worker import result
+    from tests.test_two_party_audit_runs import _item_row, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            _with_collector(connect, launcher)
+            _item_row(connect)
+            name = _launched(w, launcher, stay)
+            step = RESULT_CONTAINER if cut == "another-result" else "agent"
+            w.cluster.write(name, step, markers.start_line(step, "0" * 16) + "\nworking\n")
+            w.cluster.finish(name, result("built"))
+            pod = w.cluster._pod_of(name)["metadata"]["name"]
+            printed = w.cluster.printed[(pod, step)]
+            whole = list(printed)
+            reported = whole[-1][1].split("sha256=")[0]
+            if cut == "rotated":
+                del printed[0]  # the start marker rotated away: the end marker survives alone
+            elif cut == "another-run":
+                printed[-1] = (printed[-1][0], markers.end_line(step, "1" * 16, "") + "\n")
+            elif cut == "another-result":
+                assert reported.startswith(markers.END)
+                printed[-1] = (printed[-1][0], markers.end_line(step, "0" * 16, "x") + "\n")
+            else:
+                printed.clear()  # read empty, though the agent printed and ended of itself
+            assert _sweep(launcher) == [name]  # kept: not collected
+            assert w.cluster.names("job") == [name]
+            printed[:] = whole  # the whole stream readable again
             assert _sweep(launcher) == []
             assert w.cluster.names("job") == []
 
