@@ -787,12 +787,12 @@ def test_scope_growth_reads_code_not_comments_and_the_spec_by_whole_words(
         ([["scripts/refresh", "scripts/refresh#round-2"], ["scripts/refresh"]], 3),
     ],
 )
-def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_accepting_one_holds(
+def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_recorded(
     tmp_path: pathlib.Path, rounds: list[list[str]], reported: int
 ) -> None:
     """CASE 1: two fix rounds each add a retry in a different function of the same file; the
-    review of the second fix's diff is told of both, and accepting only the first holds the
-    item for a person, the second round's retry unaccepted."""
+    review of the second fix's diff is told of both, and accepting only the first no longer
+    holds the item (sy-scope-growth-record-not-hold): it merges, every entry recorded."""
 
     async def scenario() -> None:
         actions = {
@@ -811,30 +811,28 @@ def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_accepting_one_
                 reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
                 assert reply.status in (200, 201, 202), reply.body
 
-                def held_again() -> bool:
+                def ended_again() -> bool:
                     return _state(w) in ENDED and w.path("ITEM-1").count("fixing") == 2
 
-                await drive(w, service, held_again, "the second held review")
+                await drive(w, service, ended_again, "the second review")
             finally:
                 await service.kill()
             path = w.path("ITEM-1")
-            assert path[-1] == "escalated" and path.count("fixing") == 2, path
+            assert path[-1] == "merged" and path.count("fixing") == 2, path
             reviews = [b for b in w.ran if b["mode"] == "review"]
             told = reviews[-1]["scope_growth"]
             assert len(told) == reported and len(set(told)) == reported, told
             assert all(i.startswith("retry:" + rounds[0][0]) for i in told), told
             last = reviews[-1]["text"]
             assert all(i in last for i in told), told
-            stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-            assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
             with w.connect() as conn:
                 row = conn.execute(
                     "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
-                    " AND from_state = 'reviewing' AND detail->'scope_growth' ? 'unaccepted'"
+                    " AND from_state = 'reviewing' AND detail->'scope_growth' ? 'kept'"
                     " ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
             assert row is not None
-            assert row[0]["unaccepted"] == told[1:], row
+            assert row[0]["kept"] == told and row[0]["accepted"] == told[:1], row
 
     asyncio.run(scenario())
 

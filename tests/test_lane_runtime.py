@@ -1604,6 +1604,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     declared = Repository(REPOSITORY)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
     spec = SimpleNamespace(
+        tenant=WS,
         lane="l",
         repository=REPOSITORY,
         base="main",
@@ -1710,6 +1711,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
     declared = Repository(REPOSITORY)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
     spec = SimpleNamespace(
+        tenant=WS,
         lane="l",
         repository=REPOSITORY,
         base="main",
@@ -1905,6 +1907,7 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
 
     lane: Any = SimpleNamespace(repositories={REPOSITORY: Repository(REPOSITORY)})
     spec = SimpleNamespace(
+        tenant=WS,
         lane="l",
         repository=REPOSITORY,
         base="main",
@@ -1917,6 +1920,7 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
     )
     items = MagicMock()
     items.spec = lambda t, i: spec
+    items.recorded_growth = lambda t, i: []  # no scope growth recorded
     monkeypatch.setattr(runtime, "Items", lambda connect: items)
     replies: list[Any] = []
 
@@ -1982,6 +1986,7 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
 
     lane: Any = SimpleNamespace(repositories={REPOSITORY: Repository(REPOSITORY)})
     spec = SimpleNamespace(
+        tenant=WS,
         lane="l",
         repository=REPOSITORY,
         base="main",
@@ -1994,6 +1999,7 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
     )
     items = MagicMock()
     items.spec = lambda t, i: spec
+    items.recorded_growth = lambda t, i: []  # no scope growth recorded
     monkeypatch.setattr(runtime, "Items", lambda connect: items)
     status: dict[str, bool | None] = {"read": None}  # None: the status page cannot be read
     with github_world() as w:
