@@ -4124,27 +4124,64 @@ def keep_engine_pin(
     """Correct, once, the pin kept for this id to the start the engine kept instead (one that
     landed before this admission's own and pinned nothing): the engine's run is the truth, so
     the pin names the table it runs on and the markers it was started with (migration 0054).
-    Before 0054 the pin stays."""
-    assert req.kernel is not None
-    if req.kernel.connect is None:
+    Before 0054 the pin stays.
+
+    Written in the item's own transaction, never committed ahead of it: if the item rolls back,
+    so does the correction, and an identical retry finds the pin as its request kept it and
+    reads the engine's run again (a correction committed alone would refuse that retry for
+    markers the installation does not start with, and strand the run without an item)."""
+    if not pin_requests_ready(req.conn):
         return
-    with req.kernel.connect() as conn:
-        if not pin_requests_ready(conn):
-            return
-        conn.execute(
-            "UPDATE sortyard.item_pin SET definitions = %s, table_record = %s,"
-            " merged_states = %s, decision_policy = %s, markers = %s, legacy_start = true"
-            " WHERE workspace_id = %s AND item_id = %s AND NOT legacy_start",
-            (
-                Jsonb(dict(pinned.definitions)),
-                Jsonb(states.to_record(table)),
-                list(pinned.merged_states),
-                Jsonb(dict(pinned.decision_policy or {})),
-                Jsonb(dict(markers)),
-                asked.tenant,
-                asked.item,
-            ),
+    req.conn.execute(
+        "UPDATE sortyard.item_pin SET definitions = %s, table_record = %s,"
+        " merged_states = %s, decision_policy = %s, markers = %s, legacy_start = true"
+        " WHERE workspace_id = %s AND item_id = %s AND NOT legacy_start",
+        (
+            Jsonb(dict(pinned.definitions)),
+            Jsonb(states.to_record(table)),
+            list(pinned.merged_states),
+            Jsonb(dict(pinned.decision_policy or {})),
+            Jsonb(dict(markers)),
+            asked.tenant,
+            asked.item,
+        ),
+    )
+
+
+def reserve(req: Request, asked: admission.Admission, pending: Pending) -> Pending:
+    """Record, committed before any start is sent, that the pin an unfinished admission left
+    without a request (kept before migration 0054, and whose start the engine shows it never
+    took) is this request's: if this start is taken and its answer lost, the retry can show the
+    run to be its own (`reconcile`). A request recorded meanwhile by another retry is compared
+    as any (`conflicting`): one asking for something else is refused, nothing started. Before
+    0054 nothing can be recorded, and the start is sent as the release before sent it."""
+    assert req.kernel is not None
+    if not pin_requests_ready(req.conn):
+        return pending
+    if req.kernel.connect is None:  # nothing can be committed ahead of the start
+        raise conflict(
+            f"{asked.item!r} has a pin whose request was not recorded (before migration 0054),"
+            " and it cannot be recorded before a start: admit under another id",
+            "unverifiable_request",
         )
+    with req.kernel.connect() as conn:
+        conn.execute(
+            "UPDATE sortyard.item_pin SET request = %s, markers = COALESCE(markers, %s)"
+            " WHERE workspace_id = %s AND item_id = %s AND request IS NULL",
+            (request_digest(asked), Jsonb(dict(req.kernel.markers())), asked.tenant, asked.item),
+        )
+        row = conn.execute(
+            "SELECT request, markers FROM sortyard.item_pin"
+            " WHERE workspace_id = %s AND item_id = %s",
+            (asked.tenant, asked.item),
+        ).fetchone()
+    if row is None or row[0] is None:
+        raise conflict(
+            f"{asked.item!r}: its pin's request could not be recorded before a start",
+            "unverifiable_request",
+        )
+    conflicting(req, asked, row[0], row[1])
+    return Pending(row[0], row[1])
 
 
 def admit_under(
@@ -4289,12 +4326,17 @@ def admit(
         keep_pin(req, asked, table, pinned)
     # The pin an unfinished admission left: its start may have been taken and its answer lost.
     # What the engine kept is read first; a run it has is reconciled with, never started again.
+    # A pin whose request was not recorded (before migration 0054) and whose run the engine
+    # does not have is reserved for this request before a start is sent: every start sent is
+    # one a retry can show to be its own.
     recovered = False
-    if created and pending is not None and req.kernel.started is not None:
-        run = engine_run(req, asked)
+    if created and pending is not None:
+        run = engine_run(req, asked) if req.kernel.started is not None else None
         if run is not None:
             created = reconcile(req, asked, run, table, pinned, pending)
             recovered = True
+        elif pending.request is None:
+            pending = reserve(req, asked, pending)
     # An identical retry of an item on a base its lane no longer takes is answered as admitted,
     # and starts nothing: a workflow that runs goes on, one that is gone is not started again
     # on an excluded base (#229 review).

@@ -7,7 +7,9 @@
 --   request      a digest of the admission request the pin was kept for (id, project, title,
 --                lane, repository, spec, base, needs, blocked_by, risk tier, milestone,
 --                replaces, scope): a retry with another digest is refused, nothing written.
---                NULL: a pin kept before this migration (nothing is checked).
+--                NULL: a pin kept before this migration. Its workflow, if the engine has
+--                one, cannot be shown to be a retry's (refused); if the engine has none, the
+--                next start's request is recorded here once, committed before that start.
 --   markers      the workflow markers the start was made with (merge_gate, ...): a retry the
 --                installation would start with others is refused. NULL as for `request`.
 --   legacy_start the engine kept a start no pin was kept for (one from before migration 0021
@@ -40,6 +42,17 @@ CREATE TRIGGER immutable BEFORE DELETE OR TRUNCATE ON sortyard.item_pin
 CREATE FUNCTION sortyard.item_pin_legacy_start() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- A pin kept without a request (before this migration) is reserved once for the request
+    -- that next starts its workflow, before that start is sent; nothing else of it changes.
+    IF OLD.request IS NULL AND NEW.request IS NOT NULL
+        AND NOT OLD.legacy_start AND NOT NEW.legacy_start
+        AND (NEW.workspace_id, NEW.item_id, NEW.pinned_at, NEW.definitions, NEW.table_record,
+             NEW.merged_states, NEW.decision_policy) IS NOT DISTINCT FROM
+            (OLD.workspace_id, OLD.item_id, OLD.pinned_at, OLD.definitions, OLD.table_record,
+             OLD.merged_states, OLD.decision_policy)
+        AND (OLD.markers IS NULL OR NEW.markers IS NOT DISTINCT FROM OLD.markers) THEN
+        RETURN NEW;
+    END IF;
     IF OLD.legacy_start OR NOT NEW.legacy_start
         OR (NEW.workspace_id, NEW.item_id, NEW.pinned_at) IS DISTINCT FROM
            (OLD.workspace_id, OLD.item_id, OLD.pinned_at)
