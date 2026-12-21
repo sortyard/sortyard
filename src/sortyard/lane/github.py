@@ -2084,6 +2084,8 @@ class CiAdapter(_Adapter):
                     return None
                 if self._flakes.known(scope, test, said, until) is None:
                     return None
+        if not flake_registry.left(until):
+            return None  # matched, but after the deadline: discarded, red
         struck = {}
         for name in names:
             run = ran[name]

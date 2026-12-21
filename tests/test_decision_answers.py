@@ -1370,3 +1370,107 @@ def test_a_flake_ticket_is_found_by_its_id_of_immutable_facts_and_its_id_is_rese
             }  # fmt: skip
             refused = api.ws("POST", "/items", "operator", asked)
             assert refused.status == 422, refused.body
+
+
+@requires_postgres
+def test_a_flake_ticket_never_takes_an_id_a_committed_admission_pin_holds() -> None:
+    """flake-ticket-pending-admission: an admission whose start answer was lost leaves its pin
+    committed with no item row. Under the id's claim the filer reads pins as taken (as it reads
+    items, entries and reservations: `admission.id_taken`), so the ticket gets the next derived
+    id, the pinned id stays the admission's, and a retried filing finds the same ticket. The
+    findings filer reads the same rule."""
+    from psycopg.types.json import Jsonb
+
+    from sortyard import flake_tickets
+    from sortyard.kernel.flake_registry import FlakeScope, fix_entry
+    from sortyard.services.findings_filed import FindingFiler
+    from tests.test_definitions_follow_default import admit
+
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
+        admit(api, "ITEM-1", "proj-a")
+        scope = FlakeScope(WS, "proj-a", FLAKY_REPO, "ITEM-1")
+        pinned = flake_tickets.entry_id(scope, FLAKY)
+        with api.db() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.item_pin (workspace_id, item_id, definitions,"
+                " table_record, merged_states, decision_policy) VALUES (%s, %s, %s, %s, %s, %s)",
+                (WS, pinned, Jsonb({}), Jsonb({}), ["merged"], Jsonb({})),
+            )
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s", (WS, pinned)
+                ).fetchone()
+                is None
+            )  # a pin with no item row
+
+        def file(api: Api = api, scope: FlakeScope = scope) -> str | None:
+            entry = fix_entry(scope, FLAKY, 2, [], FLAKE_TODAY)
+            with api.db() as conn, conn.transaction():
+                return flake_tickets.file_fix(conn, scope, entry)
+
+        ticket = file()
+        assert ticket == f"{pinned}-2"  # the next derived id, never the pinned one
+        assert api.ws("GET", f"/backlog/{ticket}", "viewer").status == 200
+        assert api.ws("GET", f"/backlog/{pinned}", "viewer").status == 404
+        assert file() == ticket  # filed again: the same ticket, no second one
+        with api.db() as conn:
+            counted = conn.execute(
+                "SELECT count(*) FROM sortyard.backlog_entry WHERE source LIKE 'flake:%'"
+            ).fetchone()
+            assert counted is not None and counted[0] == 1
+            assert FindingFiler._taken(conn, WS, pinned)  # the findings filer's rule too
+
+
+@requires_postgres
+@pytest.mark.parametrize("late", ["after", "cancelled"])
+def test_a_flake_state_read_done_after_the_deadline_records_nothing(
+    monkeypatch: pytest.MonkeyPatch, late: str
+) -> None:
+    """flake-signature-unbounded-regex: every registry read runs within the time left before
+    the observation's shared match deadline (statement_timeout) and is checked against it again
+    once done. A state read that finishes after the deadline (`after`), or one the database
+    cancels at it (`cancelled`), is discarded: no strike, no recheck, no quarantine, and the
+    test counts red."""
+    import time
+
+    from sortyard import flake_tickets
+    from sortyard.kernel import flake_registry
+    from sortyard.kernel import store as kstore
+    from sortyard.kernel.store import StoredFlakes
+    from tests.test_definitions_follow_default import admit
+
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
+        asked = {"text": FLAKY_SIGNATURE, "project_id": "proj-a"}
+        adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", asked)
+        assert adopted.status == 201, adopted.body
+        admit(api, "ITEM-1", "proj-a")
+        connect = functools.partial(psycopg.connect, api.conninfo, autocommit=True)
+        real = kstore._flake_state
+
+        def slow(conn: Any, scope: Any, test: str, real: Any = real) -> Any:
+            if late == "cancelled":
+                conn.execute("SELECT pg_sleep(30)")  # cut off by statement_timeout
+            else:
+                time.sleep(1.2)  # a read that returns, but after the deadline
+            return real(conn, scope, test)
+
+        monkeypatch.setattr(flake_registry, "MATCH_SECONDS", 1.0)
+        monkeypatch.setattr(kstore, "_flake_state", slow)
+        registry = StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix)
+        with _flaky_pull(registry=registry) as (w, ci, _, _, _):
+            started = time.monotonic()
+            stay = {"outcomes": ["green", "red"]}
+            call = {"tenant": WS, "item": "ITEM-1", "state": "checking", "dispatch": 4}
+            seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
+            assert time.monotonic() - started < 10
+            assert seen.outcome == "red" and w.repo.reruns == []  # counted red, not re-run
+        monkeypatch.setattr(kstore, "_flake_state", real)
+        with api.db() as conn:
+            for table in ("flake", "flake_strike", "flake_fix"):
+                counted = conn.execute(f"SELECT count(*) FROM sortyard.{table}").fetchone()
+                assert counted == (0,), table  # no strike, no quarantine, no fix entry
+        # The same failure read in time is a flake: rechecked, one strike.
+        monkeypatch.setattr(flake_registry, "MATCH_SECONDS", 30.0)
+        with _flaky_pull(registry=registry) as (w, ci, _, _, _):
+            seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
+            assert seen.outcome is None and len(w.repo.reruns) == 1

@@ -15,11 +15,12 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 import psycopg
 from psycopg.rows import dict_row
@@ -32,6 +33,7 @@ from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
 Conn = psycopg.Connection[Any]
+T = TypeVar("T")
 Connect = Callable[[], Conn]
 # The kinds of state an owner moves an item out of (a decision is a pass, not a stay).
 OPEN_KINDS = ("queue", "work", "need")
@@ -353,6 +355,46 @@ def flakes_ready(conn: Conn) -> bool:
     return _FLAKES_READY
 
 
+class Late(Exception):
+    """A bounded read (`read_by`) not done before its deadline: its result, if any, is not
+    used."""
+
+
+def read_by(connect: Connect, until: float, read: Callable[[Conn], T]) -> T:
+    """`read(conn)` in one transaction whose statements run with `statement_timeout` set to the
+    time left before `until` (a `time.monotonic` deadline, the observation's shared match
+    deadline: `sortyard.kernel.flake_registry.deadline`). The deadline is checked before the
+    read and again after it: a read not started, cancelled, or done after it raises `Late`, and
+    its result is discarded."""
+    seconds = left(until)
+    if not seconds:
+        raise Late
+    try:
+        with connect() as conn, conn.transaction():
+            conn.execute(
+                "SELECT set_config('statement_timeout', %s, true)",
+                (str(max(1, math.ceil(seconds * 1000))),),
+            )
+            result = read(conn)
+    except psycopg.errors.QueryCanceled as cancelled:
+        raise Late from cancelled
+    if not left(until):
+        raise Late
+    return result
+
+
+def _flake_state(conn: Conn, scope: FlakeScope, test: str) -> Flake | None:
+    """The scope's kept state of `test` (None before its first strike, or before 0056)."""
+    if not flakes_ready(conn):
+        return None
+    row = conn.execute(
+        "SELECT strikes, quarantined_at IS NOT NULL FROM sortyard.flake"
+        " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)",
+        (*scope.key, test),
+    ).fetchone()
+    return None if row is None else Flake(test, int(row[0]), bool(row[1]))
+
+
 class StoredFlakes:
     """The flake registry (`sortyard.kernel.flake_registry.FlakeRegistry`) in sortyard.flake,
     flake_strike and flake_fix (migration 0056), each row the scope's (workspace, project,
@@ -381,21 +423,21 @@ class StoredFlakes:
         return None if row is None else FlakeScope(workspace, str(row[0]), repository, item)
 
     def known(self, scope: FlakeScope, test: str, output: str, until: float) -> Flake | None:
-        if not self._registered(scope, test, output, until) or not left(until):
+        """Every read runs within the time left before `until` (`read_by`) and is checked
+        against it again once it is done: a result that arrives after the deadline is
+        discarded, and the test is red (no strike, no recheck, no quarantine)."""
+        try:
+            if not self._registered(scope, test, output, until) or not left(until):
+                return None
+            flake = read_by(self._connect, until, lambda conn: _flake_state(conn, scope, test))
+        except Late:
             return None
-        return self.state(scope, test) or Flake(test)
+        return flake or Flake(test)
 
     def state(self, scope: FlakeScope, test: str) -> Flake | None:
         """The scope's kept state of `test` (None before its first strike)."""
         with self._connect() as conn:
-            if not flakes_ready(conn):
-                return None
-            row = conn.execute(
-                "SELECT strikes, quarantined_at IS NOT NULL FROM sortyard.flake"
-                " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)",
-                (*scope.key, test),
-            ).fetchone()
-        return None if row is None else Flake(test, int(row[0]), bool(row[1]))
+            return _flake_state(conn, scope, test)
 
     def strike(self, scope: FlakeScope, test: str, run: int, head: str) -> Flake:
         key = (*scope.key, test)

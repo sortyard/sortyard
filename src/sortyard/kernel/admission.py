@@ -151,6 +151,16 @@ _TAKEN = (
     "            AND ev.doc -> 'facts' ->> 'item_id' = %(id)s)"
 )
 
+
+def id_taken(conn: Conn, tenant: str, oid: str) -> bool:
+    """Whether the id `oid` is taken (`_TAKEN`): by an item, a backlog entry, a committed
+    admission pin with no item row yet (an admission whose start answer was lost), or any
+    entry's reservation. A system filer naming a new backlog entry (the findings filer, the
+    flake fix filer) reads it under the id's claim (`handlers.claim_id`), as admission does."""
+    row = conn.execute(_TAKEN, {"ws": tenant, "id": oid, "entry": ""}).fetchone()
+    return bool(row and row[0])
+
+
 #: The id this entry reserved last (a retry of an admission whose answer was lost).
 _RESERVED = (
     "SELECT ev.doc -> 'facts' ->> 'item_id' FROM sortyard.event AS ev"

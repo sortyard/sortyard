@@ -652,15 +652,9 @@ class FindingFiler:
 
     @staticmethod
     def _taken(conn: Any, tenant: str, oid: str) -> bool:
-        """Whether a backlog entry or an item already has the id `oid`."""
-        return (
-            conn.execute(
-                "SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = %s"
-                " UNION ALL SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s",
-                (tenant, oid, tenant, oid),
-            ).fetchone()
-            is not None
-        )
+        """Whether the id `oid` is taken: an item, a backlog entry, a committed admission pin
+        with no item row yet, or a reservation (`admission.id_taken`)."""
+        return admission.id_taken(conn, tenant, oid)
 
 
 _FILED_FROM = (
