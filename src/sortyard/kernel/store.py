@@ -253,6 +253,11 @@ class Hold:
     def __bool__(self) -> bool:
         return self._open
 
+    @property
+    def conn(self) -> Conn:
+        """The hold's own connection, for a write that commits under its row lock."""
+        return self._conn
+
     def still(self) -> bool:
         """Whether the stay is open and held open now, asked on the hold's own connection and
         transaction: an error when the connection, and with it the row's lock, was lost (a

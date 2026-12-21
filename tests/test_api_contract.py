@@ -404,6 +404,7 @@ BODIES: dict[str, Any] = {
         "blocked_by": ["item-1"],
         "spec": {
             "outcome": "the contract test admits an item",
+            "runner": "platform",
             "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is admitted"}],
         },
     },

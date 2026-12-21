@@ -2063,7 +2063,16 @@ _masked = redaction.masked
 # carries are stored under an `output` key (sortyard.kernel.item.logged), which every release
 # withholds; `check_output`, `fixer_output` and `base_output` are where 358f800 stored them flat.
 PRINTED = frozenset(
-    {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
+    {
+        "output",
+        "reason",
+        "said",
+        "reasons",
+        "check_output",
+        "fixer_output",
+        "base_output",
+        "review_reason",  # a person-only delivery stop's reviewer prose (getItemFindings alone)
+    }
 )
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
 # `recorded` ones a verify round answers, those outside the item's scope a review noticed (plan
@@ -2758,6 +2767,38 @@ def finding_rounds(
     ]
 
 
+DISPOSITIONS = ("accepted", "revise", "unaccepted")
+
+
+def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[str, Any]]:
+    """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7): each review stay's
+    committed disposition and its reason, the reviewer's prose, served here alone, through the
+    one masking every item read uses (`_masked`), numbered on from the item's other rounds."""
+    found: list[dict[str, Any]] = []
+    for n, row in enumerate(rows):
+        detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        before = rows[n - 1] if n else None
+        if before is None or row["cause"] != "outcome":
+            continue
+        if detail.get("disposition") not in DISPOSITIONS or detail.get("phase") != before["state"]:
+            continue
+        entry: dict[str, Any] = {
+            "kind": "delivery-review",
+            "sequence": before["sequence"],
+            "at": _when(before["left_at"]),
+            "verdict": detail["disposition"],
+            "findings": [],
+            "open": None,
+        }
+        # A person-only stop's reason is its fixed status message; the reviewer's prose is
+        # kept under `review_reason` (sortyard.lane.worker.REVIEW_REASON) for this read alone.
+        reason = detail.get("review_reason") or detail.get("reason")
+        if isinstance(reason, str) and reason:
+            entry["reason"] = _masked(reason[:1000])
+        found.append({"round": after + len(found) + 1, **entry})
+    return found
+
+
 @handles("getItemFindings")
 def get_item_findings(req: Request) -> Reply:
     """An item's review, verify and fix rounds, each with its findings, their answers and the
@@ -2773,6 +2814,7 @@ def get_item_findings(req: Request) -> Reply:
         [{**row, "detail": redacted(row["detail"])} for row in rows], design_objections(rows)
     )
     known = [r["open"] for r in rounds if r["open"] is not None]
+    rounds += delivery_rounds(rows, len(rounds))
     return Reply(
         200,
         {"item_id": item_id, "open": known[-1] if known else None, "rounds": rounds},
@@ -3347,7 +3389,13 @@ def admit_follow_up(
     places = [f["index"] for f in closes]
     stay = closes[0].get("stay") if closes else None
     where = f"stay {stay} of {item_id}" if isinstance(stay, int) else item_id
+    runner = original.get("runner")
+    if not (isinstance(runner, str) and runner.strip()):
+        runner = admission.PLATFORM_RUNNER
     spec: Doc = {
+        # Admission refuses a spec with no runner (sy-admission-checks-warn): the follow-up
+        # runs as its item did, a legacy item of none as the queue's own (platform).
+        "runner": runner,
         "outcome": (
             f"The {len(closes)} review finding(s) deferred from {item_id} are fixed: the findings"
             f" at places {places} of the fix round of {where}, read with getItemFindings and"
@@ -4661,8 +4709,11 @@ def read_entry(
 
 
 def entry_doc(row: Mapping[str, Any]) -> Doc:
+    """An entry as the API answers it, with the warnings admission records for its spec
+    (`admission.warnings`, sy-admission-checks-warn): never refusals."""
     return {
         **row,
+        "warnings": admission.shown_warnings(row["spec"]),
         "blocked_by": list(row["blocked_by"]),
         "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
@@ -4836,6 +4887,19 @@ def list_backlog(req: Request) -> Reply:
 REFUSAL_STANDS = timedelta(hours=6)
 
 
+def standing_refusal(reason: str) -> str:
+    """SQL true when a recorded refusal's `reason` (its kinds as `kind: …`, joined by `; `)
+    still refuses: it names no kind, or one admission still refuses. A refusal for kinds that
+    now only warn (`admission.WARNING_KINDS`, sy-admission-checks-warn) no longer stands, so an
+    entry refused for them before the change is taken again at once."""
+    kinds = f"regexp_matches({reason}, '(?:^|; )([a-z][a-z-]*):', 'g')"
+    warned = ", ".join(f"'{kind}'" for kind in admission.WARNING_KINDS)
+    return (
+        f"(NOT EXISTS (SELECT 1 FROM {kinds} AS k(m))"
+        f" OR EXISTS (SELECT 1 FROM {kinds} AS k(m) WHERE m[1] NOT IN ({warned})))"
+    )
+
+
 def lane_runners(req: Request, lane: str | None) -> tuple[str, ...]:
     """The runners whose entries `lane` takes: its capability file's `runners` (the feeder takes
     no other: `sortyard.services.feeder.fed_runners`); none for a lane this deployment has no
@@ -4968,7 +5032,7 @@ def admittability(req: Request, entry: Doc) -> Doc:
         row = req.conn.execute(
             "SELECT status, reason FROM sortyard.backlog_admit_refusal"
             " WHERE workspace_id = %s AND entry_id = %s AND entry_updated_at = %s"
-            " AND refused_at >= now() - %s",
+            " AND refused_at >= now() - %s AND " + standing_refusal("reason"),
             (req.workspace_id, entry["id"], entry["updated_at"], REFUSAL_STANDS),
         ).fetchone()
         if row is not None:
@@ -5192,7 +5256,7 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    facts = {"item_id": item_id, "item": item}
+    facts = {"item_id": item_id, "item": item, "warnings": admission.shown_warnings(entry["spec"])}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})
 

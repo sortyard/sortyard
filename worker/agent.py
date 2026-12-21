@@ -5,7 +5,7 @@ The Sortyard worker entry point (`sortyard-worker agent`, sortyard/sortyard
 src/sortyard/services/worker.py) runs this in the item's clone with the brief text on standard
 input, with no GitHub token:
 
-    estate-agent build|fix|review|spec|design|design-review [--limit SECONDS] [--model MODEL]
+    estate-agent build|fix|review|spec|design|design-review|draft|delivery-review [--limit SECONDS] [--model MODEL]
 
 build, fix   Claude Code works on the brief. Whatever it left uncommitted is committed on the
              checked-out branch; nothing is pushed (the worker's `push` container does that).
@@ -142,12 +142,13 @@ sys.path[:] = [
     for entry in sys.path
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
+from sortyard.providers import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
 from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
 
-TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+TOKEN_ENV = MODEL_CREDENTIAL_ENV[0]  # "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
 # login of the Codex CLI (its auth.json) from the lane secret of this name.
-CODEX_AUTH_ENV = "CODEX_AUTH_JSON"
+CODEX_AUTH_ENV = MODEL_CREDENTIAL_ENV[1]  # "CODEX_AUTH_JSON"
 REVIEW_MODEL = "gpt-6.2-sol"
 REVIEW_EFFORT = "high"
 REVIEWER = f"reviewer: codex {REVIEW_MODEL} effort {REVIEW_EFFORT}"
@@ -523,8 +524,9 @@ CLAUDE_GIT = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull))
 # worker image has 2.47), not from the clone. The sandbox drops this for the commands it runs,
 # whose git keeps the repository's attributes (line endings, say).
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-# Other model credentials never reach the agent (the legacy worker unsets the same ones).
-DROPPED_ENV = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+# Other model credentials never reach the agent (the legacy worker unsets the same ones): every
+# one of the one list (sortyard.providers.MODEL_CREDENTIAL_ENV, R1) but the two read above.
+DROPPED_ENV = tuple(n for n in MODEL_CREDENTIAL_ENV if n not in (TOKEN_ENV, CODEX_AUTH_ENV))
 # Never part of the commit this command makes of what the agent left, unless tracked already:
 # installed dependencies and tool caches, which a repository without a .gitignore would
 # otherwise have committed whole.
@@ -1763,6 +1765,11 @@ ANSWER_LINES = {
     "design-review": '{"design-review":"approved","checked":["..."]} or '
     '{"design-review":"revise","reason":"..."} or '
     '{"design-review":"to-doctrine","rule":"...","reason":"..."}',
+    # The non-code workflow's two (sy-noncode-delivery-jobs).
+    "draft": '{"deliverable":{"artifact":"...","text":"..."}} or {"needs-direction":"<why>"}',
+    "delivery-review": '{"delivery-review":"accepted"} or '
+    '{"delivery-review":"revise","reason":"..."} or '
+    '{"delivery-review":"unaccepted","reason":"..."}',
 }
 
 
@@ -1830,6 +1837,16 @@ def design_error(mode: str, answer: str) -> str:
         if said.get("design-review") in ("approved", "revise", "to-doctrine"):
             return ""
         return 'the design review answer names no "design-review" verdict'
+    if mode == "delivery-review":
+        if said.get("delivery-review") in ("accepted", "revise", "unaccepted"):
+            return ""
+        return 'the delivery review answer names no "delivery-review" verdict'
+    if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
+        return ""
+    if mode == "draft":
+        if isinstance(said.get("deliverable"), dict):
+            return ""
+        return 'the draft answer is neither {"deliverable": {..}} nor {"needs-direction": "<why>"}'
     if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
         return ""
     if not isinstance(said.get("design"), dict):
@@ -1878,7 +1895,7 @@ def worker_seconds() -> int | None:
 
 #: The modes that read and answer on Codex, committing nothing: the review, the spec stage
 #: (SY-DEC-045) and the design workflow's two (SY-DEC-046).
-READ_ONLY = ("review", "spec", "design", "design-review")
+READ_ONLY = ("review", "spec", "design", "design-review", "draft", "delivery-review")
 
 
 def worker_limit(given: int, mode: str) -> float:

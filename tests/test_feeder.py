@@ -786,3 +786,39 @@ def test_a_confined_reader_learns_nothing_of_a_blocker_in_another_project(api: A
     assert [r["reason"] for r in seen[0]] == ["blocked_by"]
     assert reasons("un-xp-merged") is None, "a workspace-wide reader sees it merged"
     assert [r["reason"] for r in reasons("un-xp-open")] == ["blocked_by"]
+
+
+@requires_postgres
+def test_a_refusal_recorded_for_what_admission_now_only_warns_of_no_longer_stands(
+    api: Api,
+) -> None:
+    """sy-admission-checks-warn: an entry refused before the change only for kinds admission
+    now warns of (no-out-of-scope, malformed-acceptance, ...) is taken again at once, unchanged;
+    a refusal naming a kind admission still refuses stands its six hours."""
+    entry(api, "fd-warned", 1.0)
+    entry(api, "fd-mixed", 2.0)
+    entry(api, "fd-unkinded", 3.0)
+    reasons = {
+        "fd-warned": "no-out-of-scope: a platform spec must state what it will not do; "
+        "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
+        " with no finite list of cases, like D2) is refused; malformed-acceptance: x",
+        "fd-mixed": "no-out-of-scope: a platform spec must state what it will not do; "
+        "unknown-lane: no lane 'x'",
+        "fd-unkinded": "no reason given",
+    }
+    with api.db() as conn:
+        for entry_id, reason in reasons.items():
+            conn.execute(
+                "INSERT INTO sortyard.backlog_admit_refusal"
+                " (workspace_id, entry_id, entry_updated_at, status, reason)"
+                " SELECT workspace_id, id, updated_at, 422, %s FROM sortyard.backlog_entry"
+                " WHERE id = %s",
+                (reason, entry_id),
+            )
+    shown = {
+        entry_id: api.ws("GET", f"/backlog/{entry_id}", "viewer").body["admittable"]
+        for entry_id in reasons
+    }
+    assert shown == {"fd-warned": True, "fd-mixed": False, "fd-unkinded": False}, shown
+    assert [(a.entry, a.status) for a in make(api).run_once()] == [("fd-warned", 201)]
+    assert states(api, "fd-mixed", "fd-unkinded") == {"fd-mixed": "open", "fd-unkinded": "open"}

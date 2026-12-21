@@ -677,7 +677,11 @@ def test_admission_leaves_an_undeclared_need_to_a_planning_stage_only() -> None:
 
             return Found()
 
-    spec = {"outcome": "it works", "acceptance": [{"test": "tests/test_x.py", "name": "x"}]}
+    spec = {
+        "outcome": "it works",
+        "runner": "platform",
+        "acceptance": [{"test": "tests/test_x.py", "name": "x"}],
+    }
 
     def reasons(table: Any, **over: Any) -> list[str]:
         fields: dict[str, Any] = {
