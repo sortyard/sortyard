@@ -1,0 +1,72 @@
+
+
+# --- bisect harness (sy-replica-smoke-red-since-1216 finding 1), appended per commit --------
+def test_bisect_smoke_lookup_against_this_commits_product(
+    github: tuple[str, Any], tmp_path: pathlib.Path
+) -> None:
+    """This commit's product names the branch an admitted item pushes to (runtime's own
+    `branch_of(item, admission, pushed)`); the real worker pushes it, the real client opens and
+    merges its pull request on the fake GitHub; then this commit's own replica.sh
+    `merged_on_github` (its admission_branch too, when present) runs against the fake."""
+    import inspect
+    from sortyard.lane import github as gh
+
+    url, host = github
+    item, admission = "replica-1-a", 7
+    params = inspect.signature(gh.branch_of).parameters
+    branch = gh.branch_of(item, admission, None) if "admission" in params else gh.branch_of(item)
+    client = CheckOutput(APP_ID, PEM, base_url=url)
+    lane = capabilities.load(
+        (REPLICA / "lane.toml").read_text().replace("__WORKER_IMAGE__", WORKER_IMAGE)
+    )
+    agent = [sys.executable, str(REPLICA / "worker" / "agent.py")]
+    config = WorkerConfig(
+        agents={mode: [*agent, mode] for mode in ("build", "fix", "review")},
+        git_url=f"{url}/git/{{repository}}.git",
+    )
+    extra = {"branch": branch} if "branch" in inspect.signature(Work).parameters else {}
+    work = Work(lane, REPOSITORY, {"outcome": "a change is made"}, **extra)
+    takes = sorted(shipped().state("building").next)
+    call = {"tenant": "ws", "item": item, "dispatch": 1, "detail": {"outcomes": takes}}
+    write = client.token(REPOSITORY, {"contents": "write"})
+    status, text = run_worker(tmp_path / "job", brief("build", work, call, config), write.value)
+    built = json.loads(text)
+    assert status == 0 and built["outcome"] == "built", built
+    pulls = client.token(REPOSITORY, {"contents": "write", "pull_requests": "write"})
+    client.open_pull(pulls, REPOSITORY, branch=branch, base="main", title=item, body="")
+    pull = client.find_pull(pulls, REPOSITORY, branch)
+    assert pull is not None and client.merge(pulls, REPOSITORY, pull.number, pull.head, "squash")
+
+    text = SCRIPT.read_text()
+    funcs = [
+        m[0]
+        for name in ("admission_branch", "merged_on_github")
+        if (m := re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S))
+    ]
+    script = "\n".join(
+        [
+            "set -euo pipefail",
+            "die() { printf 'replica: %s\\n' \"$*\" >&2; exit 1; }",
+            # the database's answers, as the replica's would give them after the push
+            "psql_value() { case $1 in *'count(*) FROM sortyard.audit_log'*) printf 1 ;;"
+            " *run_binding*) printf 1 ;; *audit_log*) printf %s \"$PUSHED\" ;;"
+            " *) printf %s \"$POSITION\" ;; esac; }",
+            'github_get() { "$PYTHON" -I -c "$GET" "$URL$1" || die "fake GitHub: GET $1 failed"; }',
+            *funcs,
+            f"LANE_REPOSITORY={REPOSITORY} LANE_WORKSPACE=ws",
+            'merged_on_github "$ITEM"',
+        ]
+    )
+    done = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ, "URL": url, "ITEM": item, "POSITION": str(admission),
+            "PUSHED": branch, "PYTHON": sys.executable,
+            "GET": "import sys, urllib.request as u; print(u.urlopen(sys.argv[1]).read().decode())",
+        },
+        capture_output=True, text=True, timeout=60,
+    )
+    lookup = re.findall(r"branch=[^\"' )]+", "".join(funcs))
+    print(f"\nBISECT pushed={branch} lookup={lookup} rc={done.returncode}"
+          f" stderr={done.stderr.strip()[-200:]!r}")
+    assert done.returncode == 0, done.stderr
