@@ -9217,8 +9217,12 @@
             },
             "stop": {
              "additionalProperties": false,
-             "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `log`: the log of the dispatch it came from. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
+             "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `log`: the log of the dispatch it came from (null for a design disagreement). `findings`: a second unagreed design review's stop (design-disagreement) links the item's findings, which serve both reviews' objections, instead of a dispatch log. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
              "properties": {
+              "findings": {
+               "description": "A design disagreement only (a second unagreed design review, SY-DEC-046): where getItemFindings serves the item's findings, which list both reviews' objections redacted: `/v1/workspaces/{workspace_id}/items/{item_id}/findings`, each segment percent-encoded. Its `log` is then null: the stop links no review's dispatch log.",
+               "type": "string"
+              },
               "fired": {
                "additionalProperties": false,
                "properties": {
@@ -9504,12 +9508,20 @@
                    "type": "integer"
                   },
                   "kind": {
-                   "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
+                   "description": "`security` or `data-loss` where the finding is of a kind that blocks; `design-review` for a design review's objection; null otherwise.",
                    "enum": [
                     "security",
                     "data-loss",
+                    "design-review",
                     null
                    ],
+                   "type": [
+                    "string",
+                    "null"
+                   ]
+                  },
+                  "text": {
+                   "description": "A design-review round's finding only: the review's objection in full, credential-shaped text masked (`***`) as a filed finding's text is; null where the review recorded none.",
                    "type": [
                     "string",
                     "null"
@@ -9537,7 +9549,7 @@
                 ]
                },
                "kind": {
-                "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043), fix (the fix round the review's findings went to) or design-review (a design review of the design workflow, SY-DEC-046: its objection, when it asked for a revision, is its one finding, by place alone; its `open` is null).",
+                "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043), fix (the fix round the review's findings went to) or design-review (a design review of the design workflow, SY-DEC-046: its objection, when it asked for a revision, is its one finding, of kind design-review, with its redacted text; its `open` is null).",
                 "enum": [
                  "review",
                  "verify",

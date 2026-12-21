@@ -608,13 +608,18 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 3: under a decision policy adopted to answer `unagreed` by itself, the second
-    unagreed design review still stops for a person, once, carrying both reviews by reference
-    (their text stays on their dispatches' logs, never on the spec nor in the item's read); no
-    third design round runs, and the stop is a design disagreement, not a pipeline fault."""
+    unagreed design review still stops for a person, once, carrying both reviews by reference;
+    no third design round runs, and the stop is a design disagreement, not a pipeline fault.
+    CASE 4: the person's question links the item's findings, which serve both objections in
+    full, redacted as every finding is, and never a review's dispatch log."""
 
     async def scenario() -> None:
         first = {"design-review": "revise", "reason": "two places: env.py and job.py"}
-        second = {"design-review": "revise", "reason": "the rule does not cover the refresh"}
+        leaked = "ghp_" + "A1b2C3d4E5" * 3
+        second = {
+            "design-review": "revise",
+            "reason": f"the rule does not cover the refresh; it printed {leaked} in job.py",
+        }
         actions = {
             "design": each({"design": DESIGN}, {"design": DESIGN}, {"design": DESIGN}),
             "design-review": each(first, second, first),
@@ -642,21 +647,32 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             assert named == [("design-review", "revise")] * 2
             dispatches = [r["dispatch"] for r in reviews]
             assert dispatches == sorted(set(dispatches)) and len(dispatches) == 2
-            # Each reference resolves through the item's redacted findings path (R7): a
-            # design-review round of that dispatch, its objection a finding by place alone.
+            # The person's question links the item's findings, never a review's dispatch log.
+            stop = got["stop"]
+            assert stop["log"] is None, stop
+            assert stop["findings"].endswith("/items/LOOP-1/findings"), stop
+            assert "/log" not in json.dumps(got)
             assert {r["link"] for r in reviews} == {"/items/LOOP-1/findings"}
+            # The person reads both objections in full through the findings endpoint, each its
+            # review's one finding of kind design-review, redacted as every finding is (R7).
             found = w.api.ws("GET", "/items/LOOP-1/findings", "viewer")
             assert found.status == 200, found.body
             rounds = found.body["rounds"]
             designed = {r["dispatch"]: r for r in rounds if r["kind"] == "design-review"}
-            for ref in reviews:
+            redacted_second = second["reason"].replace(leaked, "***")
+            for ref, text in zip(reviews, (first["reason"], redacted_second), strict=True):
                 one = designed[ref["dispatch"]]
                 assert one["verdict"] == "revise"
-                assert one["findings"][ref["index"]] == {"index": ref["index"], "kind": None}
-            # No reviewer's text in the item's reads, nor on the spec a worker is given (R7, R8).
-            for text in (first["reason"], second["reason"]):
+                assert one["findings"][ref["index"]] == {
+                    "index": ref["index"],
+                    "kind": "design-review",
+                    "text": text,
+                }
+            assert leaked not in json.dumps(found.body)
+            # No reviewer's text in the item's other read, nor on the spec a worker is given
+            # (R7, R8).
+            for text in (first["reason"], second["reason"], redacted_second):
                 assert text not in json.dumps(got)
-                assert text not in json.dumps(found.body)
                 assert text not in json.dumps(latest_spec(w, "LOOP-1"))
                 assert text not in json.dumps(w.ran[2]["spec"])
             # The second design round is given the first objection only as findings-as-data

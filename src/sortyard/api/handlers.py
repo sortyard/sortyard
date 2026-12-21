@@ -16,6 +16,7 @@ import copy
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -1981,6 +1982,23 @@ def log_path(workspace: str, item: str, dispatch: int) -> str:
     return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
 
 
+def findings_path(workspace: str, item: str) -> str:
+    """Where getItemFindings serves an item's review rounds and their findings."""
+    ws, it = urllib.parse.quote(workspace, safe=""), urllib.parse.quote(item, safe="")
+    return f"/v1/workspaces/{ws}/items/{it}/findings"
+
+
+#: The person stop a second unagreed design review ends at (sortyard.lane.worker).
+DESIGN_DISAGREEMENT = "design-disagreement"
+
+
+def _disagreement(detail: Mapping[str, Any]) -> bool:
+    """Whether a stay's detail (or the question it carries) is the person stop of a second
+    unagreed design review."""
+    asked = _doc(_doc(detail.get("question")).get("detail"))
+    return DESIGN_DISAGREEMENT in (detail.get("person_stop"), asked.get("person_stop"))
+
+
 @handles("getItemLog")
 def get_item_log(req: Request) -> Reply:
     """The log of one dispatch's worker Jobs (owner intent I123, the job-log addendum): what
@@ -2599,7 +2617,26 @@ def _design_verdict(state: str, detail: Mapping[str, Any]) -> str | None:
     return None
 
 
-def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def design_objections(rows: Sequence[Mapping[str, Any]]) -> dict[int, str]:
+    """Each design review's objection (its revise reason, SY-DEC-046), keyed by the sequence
+    of the stay its review left for, read from the stored rows (`rows`, not redacted) and
+    redacted as every finding's text is served (`redaction.masked`, the redaction the
+    findings filer gives each finding's text, `findings_filed.reference`): the one reviewer
+    text getItemFindings serves (R7, sy-design-routing-narrow CASE 4)."""
+    said: dict[int, str] = {}
+    for before, row in itertools.pairwise(rows):
+        detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        reason = detail.get("reason")
+        if before["state"] != DESIGN_REVIEW_STATE or row["cause"] != "outcome":
+            continue
+        if isinstance(reason, str) and reason.strip():
+            said[int(row["sequence"])] = str(redaction.masked(reason))
+    return said
+
+
+def finding_rounds(
+    rows: Sequence[Mapping[str, Any]], objections: Mapping[int, str] | None = None
+) -> list[dict[str, Any]]:
     """The review, verify and fix rounds of an item's stays (in sequence order), each with its
     findings and how many were open after it.
 
@@ -2651,9 +2688,15 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
         if before["state"] == DESIGN_REVIEW_STATE and row["cause"] == "outcome":
             # A design review (SY-DEC-046, sy-design-routing-narrow): its objection is its one
-            # finding, by place alone; never its text (R7). An escalation names it by its
+            # finding, of kind design-review, with its redacted text where the caller read it
+            # (`design_objections`: getItemFindings, R7). An escalation names it by its
             # dispatch, and resolves here.
             said = _design_verdict(row["state"], detail)
+            objection = {
+                "index": 0,
+                "kind": DESIGN_REVIEW_STATE,
+                "text": (objections or {}).get(int(row["sequence"])),
+            }
             asked = before["detail"] if isinstance(before["detail"], dict) else {}
             if said is not None:
                 rounds.append(
@@ -2664,7 +2707,7 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                         "head": _head(asked) or _head(detail),
                         "at": _when(before["left_at"]),
                         "verdict": said,
-                        "findings": [{"index": 0, "kind": None}] if said == "revise" else [],
+                        "findings": [objection] if said == "revise" else [],
                         "open": None,
                     }
                 )
@@ -2724,7 +2767,11 @@ def get_item_findings(req: Request) -> Reply:
         rows = cursor.execute(FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
     # Read through the one redaction every item read uses (audit S1): the rounds are built
     # from what listItemRuns would serve of each stay, never from more.
-    rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
+    # A design review's objection is served as its round's finding, its text redacted as every
+    # finding's is (`design_objections`, R7); nothing else a reviewer wrote is.
+    rounds = finding_rounds(
+        [{**row, "detail": redacted(row["detail"])} for row in rows], design_objections(rows)
+    )
     known = [r["open"] for r in rounds if r["open"] is not None]
     return Reply(
         200,
@@ -3070,11 +3117,18 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
         return None
     ref = (found.get("definitions") or {}).get("state-table")
     version = pinned.get("version") if isinstance(pinned, dict) else None
-    # The log of the dispatch the stop came from: its latest stay in the phase (I123).
-    logged = None if phase is None else stay_log(conn, workspace, str(found["id"]), phase)
+    # The log of the dispatch the stop came from: its latest stay in the phase (I123). A
+    # second unagreed design review (sy-design-routing-narrow CASE 4) links the item's findings
+    # instead, which serve both reviews' objections redacted: never a review's dispatch log.
+    disagreed = kind == "decision" or found.get("owner") == PERSON_OWNER
+    disagreed = disagreed and _disagreement(detail)
+    logged = (
+        None if phase is None or disagreed else stay_log(conn, workspace, str(found["id"]), phase)
+    )
     return {
         "phase": phase,
         "log": None if logged is None else log_path(workspace, str(found["id"]), logged),
+        **({"findings": findings_path(workspace, str(found["id"]))} if disagreed else {}),
         "workflow": {
             "name": ITEM_WORKFLOW,
             "table": ref if isinstance(ref, dict) else None,
