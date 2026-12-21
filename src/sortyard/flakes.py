@@ -18,9 +18,9 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-#: The longest a bounded match (`match_bounded`) may run, in seconds, all of its signatures
-#: together: an operator's pattern can cost unbounded time on a crafted output, and a match runs
-#: in the shared kernel's sequential observer pass.
+#: The longest one bounded match (`match_bounded`) may run, in seconds, all of its signatures
+#: together, by default. The runtime passes the time left of its observation's one shared match
+#: deadline instead (`sortyard.kernel.flake_registry.MATCH_SECONDS`, all checks and tests).
 MATCH_SECONDS = 2.0
 #: The most output a bounded match reads, in characters (its tail: where a failure is said).
 OUTPUT_LIMIT = 256 * 1024

@@ -77,6 +77,7 @@ from typing import Any, ClassVar, Protocol, TypeVar
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from sortyard.kernel import flake_registry
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.flake_registry import FlakeRegistry
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
@@ -1950,7 +1951,6 @@ class CiAdapter(_Adapter):
         named: dict[str, bool],
         infrastructure: Mapping[str, str] | None = None,
         kind: str | None = None,
-        most: int = 0,
     ) -> Observation:
         """A head whose failed checks were all cancelled, or (`infrastructure`, what proves it
         by check) failed only at GitHub infrastructure steps beside any cancelled: each such run
@@ -1961,9 +1961,6 @@ class CiAdapter(_Adapter):
         limit and default do what they do. Nothing here raises on GitHub's refusal."""
         repository, head = target.repository, pull.head
         kept = self._reruns.kept(repository, head)
-        # The head's claims: `RERUNS_PER_HEAD`, and on top (`most`, a flake's recheck) one for
-        # each run asked for, so every first strike is rechecked once, whatever else was re-run.
-        budget = RERUNS_PER_HEAD + most
         todo: list[Check] = []
         said: list[str] = []
         for run in runs:
@@ -1971,7 +1968,7 @@ class CiAdapter(_Adapter):
                 said.append(self._claimed(run, kept[run.id][1]))
             elif not run.id:
                 said.append(f"{run.name}'s run has no id to re-run it by")
-            elif len(kept) >= budget:
+            elif len(kept) >= RERUNS_PER_HEAD:
                 said.append(self._spent(run))
             else:
                 todo.append(run)
@@ -1988,7 +1985,7 @@ class CiAdapter(_Adapter):
                 # Claimed before it is asked: the claim, not the answer, is what keeps another
                 # look (at once, after a lost answer, in a retried stay or after a restart)
                 # from asking again.
-                claim = self._reruns.claim(repository, head, run.id, run.name, budget)
+                claim = self._reruns.claim(repository, head, run.id, run.name, RERUNS_PER_HEAD)
                 if claim == TAKEN:
                     said.append(RERUN_ASKED.removeprefix("cancelled: "))
                     continue
@@ -2057,9 +2054,9 @@ class CiAdapter(_Adapter):
         (sy-flake-auto-recheck, owner I141: two strikes, then quarantine and a fix entry the
         same day). Each failed test's failure in its check run is a strike on the registry.
         While any of them is under its second strike the failed checks are rechecked once each
-        (on the re-run ledger, apart from the head's budget for cancelled and infrastructure
-        re-runs) and the look waits (`FLAKE_ASKED`); once every one is quarantined (its fix entry
-        filed with the strike that did it) the head is not red on them: green when every other
+        (on the re-run ledger, within the head's `RERUNS_PER_HEAD`) and the look waits
+        (`FLAKE_ASKED`); once every one is quarantined (its fix entry filed with the strike
+        that did it) the head is not red on them: green when every other
         check the head needs passed, else the look waits on them.
 
         Only whole, direct evidence counts (`_flake_evidence`), else None (red as before):
@@ -2078,9 +2075,14 @@ class CiAdapter(_Adapter):
         evidence = _flake_evidence(red["output"], names, ran)
         if evidence is None:
             return None
+        # One shared match deadline for the whole observation, every check and test together
+        # (`flake_registry.MATCH_SECONDS`): a test not matched by then is red, not a flake.
+        until = flake_registry.deadline()
         for tests in evidence.values():
             for test, said in tests.items():
-                if self._flakes.known(scope, test, said) is None:
+                if not flake_registry.left(until):
+                    return None
+                if self._flakes.known(scope, test, said, until) is None:
                     return None
         struck = {}
         for name in names:
@@ -2102,9 +2104,7 @@ class CiAdapter(_Adapter):
                 return Observation("green", {**seen, **named, **about, "checks": every})
             return _waiting(f"{FLAKE_QUARANTINED}; other checks pending", **seen, **named, **about)
         failed = [ran[name] for name in names]
-        looked = self._rerun(
-            call, stay, target, pull, failed, seen, named, kind=f"{FLAKE}: ", most=len(failed)
-        )
+        looked = self._rerun(call, stay, target, pull, failed, seen, named, kind=f"{FLAKE}: ")
         return Observation(looked.outcome, {**looked.detail, **about})
 
     @staticmethod

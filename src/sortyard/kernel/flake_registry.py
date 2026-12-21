@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -22,6 +23,21 @@ from typing import Any, Protocol
 
 #: The strikes after which a registered flake is quarantined and its fix entry filed.
 STRIKES = 2
+#: The most time, in seconds, one observation spends matching failures against the registry, all
+#: of its checks and tests together (one shared deadline): an operator's signature pattern can
+#: cost unbounded time on a crafted output, and the match runs in the shared kernel's sequential
+#: observer pass. A test not matched by the deadline is red, not a flake.
+MATCH_SECONDS = 5.0
+
+
+def deadline() -> float:
+    """One observation's shared match deadline (a `time.monotonic` instant)."""
+    return time.monotonic() + MATCH_SECONDS
+
+
+def left(until: float) -> float:
+    """The seconds left before the deadline `until` (0 once it has passed)."""
+    return max(0.0, until - time.monotonic())
 
 
 @dataclass(frozen=True)
@@ -49,8 +65,9 @@ class Flake:
 
 
 #: Whether `test`, failing with `output`, is a registered flake of the scope: its project's
-#: flake-signatures definition names it with a pattern found in that output.
-Registered = Callable[[FlakeScope, str, str], bool]
+#: flake-signatures definition names it with a pattern found in that output, matched before the
+#: deadline (the observation's shared one, `deadline`): a match not done by then is no match.
+Registered = Callable[[FlakeScope, str, str, float], bool]
 
 
 class FlakeRegistry(Protocol):
@@ -61,9 +78,10 @@ class FlakeRegistry(Protocol):
         """The scope of `item`'s check in `repository`, else None (no item: nothing is known)."""
         ...
 
-    def known(self, scope: FlakeScope, test: str, output: str) -> Flake | None:
+    def known(self, scope: FlakeScope, test: str, output: str, until: float) -> Flake | None:
         """The scope's registered flake `test`, failing with `output`, else None (an
-        unregistered failure, or one whose output its signature does not match)."""
+        unregistered failure, one whose output its signature does not match, or one not
+        matched before `until`, the observation's shared match deadline)."""
         ...
 
     def strike(self, scope: FlakeScope, test: str, run: int, head: str) -> Flake:
@@ -120,11 +138,13 @@ class MemoryFlakeRegistry:
     def scope(self, workspace: str, item: str, repository: str) -> FlakeScope | None:
         return FlakeScope(workspace, self._project, repository, item)
 
-    def known(self, scope: FlakeScope, test: str, output: str) -> Flake | None:
+    def known(self, scope: FlakeScope, test: str, output: str, until: float) -> Flake | None:
         if self._registered is not None:
-            if not self._registered(scope, test, output):
+            if not self._registered(scope, test, output, until):
                 return None
         elif (scope.key, test) not in self._names:
+            return None
+        if not left(until):
             return None
         with self._lock:
             return self._flakes.get((scope.key, test), Flake(test))

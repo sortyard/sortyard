@@ -3955,25 +3955,32 @@ _ADMIT_LISTS = ("needs", "blocked_by")
 #: Who files the review findings a merged item left open in its project's backlog
 #: (sortyard.services.findings_filed), on its AuditLog entries and ledger Events.
 FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
+#: Who files a quarantined flaky test's fix ticket in its project's backlog
+#: (sortyard.flake_tickets, sy-flake-auto-recheck).
+FLAKE_FILER = {"kind": "system", "id": "flake-registry"}
+#: The system filers whose backlog entries' ids admitItem never takes (`not_a_filed_reference`).
+FILERS = (FINDING_FILER, FLAKE_FILER)
 _FILED_ENTRY = (
     "SELECT b.project_id, b.state FROM sortyard.backlog_entry AS b"
     " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
     "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
-    "   AND e.doc->'actor' = %s"
+    "   AND e.doc->'actor' = ANY(%s::jsonb[])"
     " WHERE b.workspace_id = %s AND b.id = %s LIMIT 1"
 )
 
 
 def claim_id(conn: Any, tenant: str, oid: str) -> None:
-    """Hold the id `oid` until the transaction ends. The findings filer takes it before it
-    checks and names an entry `oid`, admitItem before it checks and admits an item `oid`, so
-    neither checks the id while the other is claiming it (sy-review-findings-filed)."""
+    """Hold the id `oid` until the transaction ends. The findings filer and the flake ticket
+    filer take it before they check and name an entry `oid`, admitItem before it checks and
+    admits an item `oid`, so neither checks the id while the other is claiming it
+    (sy-review-findings-filed, sy-flake-auto-recheck)."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"id:{tenant}:{oid}",))
 
 
 def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
-    """Refuse (422) an admitItem that takes the id of an entry the findings filer made, in any
-    state (open, admitted or dropped) and any project, or whose spec names another project's
+    """Refuse (422) an admitItem that takes the id of an entry a system filer made (`FILERS`:
+    the findings filer's, or a flaky test's fix ticket), in any state (open, admitted or
+    dropped) and any project, or whose spec names another project's
     item as the finding it came from: an item admitted from a filed finding is admitted from
     its entry, in its own project (POST /backlog/{id}/admit), and reads only its own project's
     findings. The id is claimed first, as the filer claims it, so a filing and this admission
@@ -3981,12 +3988,12 @@ def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
     project = text["project_id"]
     claim_id(req.conn, req.workspace_id, text["id"])
     row = req.conn.execute(
-        _FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
+        _FILED_ENTRY, ([Jsonb(filer) for filer in FILERS], req.workspace_id, text["id"])
     ).fetchone()
     if row is not None:
         raise unprocessable(
-            "id is a filed review finding's backlog entry: admit it through its entry,"
-            " in its own project"
+            "id is a filed backlog entry (a review finding's or a flaky test's fix):"
+            " admit it through its entry, in its own project"
         )
     finding = spec.get("finding")
     source = finding.get("item_id") if isinstance(finding, dict) else None

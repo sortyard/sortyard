@@ -27,7 +27,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
-from sortyard.kernel.flake_registry import STRIKES, Flake, FlakeScope, fix_entry
+from sortyard.kernel.flake_registry import STRIKES, Flake, FlakeScope, fix_entry, left
 from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
@@ -366,7 +366,7 @@ class StoredFlakes:
     def __init__(
         self,
         connect: Connect,
-        registered: Callable[[FlakeScope, str, str], bool],
+        registered: Callable[[FlakeScope, str, str, float], bool],
         file_fix: Callable[[Conn, FlakeScope, Mapping[str, Any]], str | None] | None = None,
     ) -> None:
         self._connect, self._registered, self._file_fix = connect, registered, file_fix
@@ -380,8 +380,8 @@ class StoredFlakes:
             ).fetchone()
         return None if row is None else FlakeScope(workspace, str(row[0]), repository, item)
 
-    def known(self, scope: FlakeScope, test: str, output: str) -> Flake | None:
-        if not self._registered(scope, test, output):
+    def known(self, scope: FlakeScope, test: str, output: str, until: float) -> Flake | None:
+        if not self._registered(scope, test, output, until) or not left(until):
             return None
         return self.state(scope, test) or Flake(test)
 
