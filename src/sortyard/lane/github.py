@@ -1681,6 +1681,12 @@ class CiAdapter(_Adapter):
             # the item waits on the base going green and is brought up to date after.
             red = self._red(call, token, target, pull, names)
             wanted = set(ran) | set(names) if named[CHECKS_CONFIGURED] else None
+            if wanted is None:
+                # No checks configured: the head's failed checks are its own CI runs', so the
+                # base's corresponding run is the one that ran a job of theirs (`checks`), not
+                # another workflow failing the same test there (sy-ci-adapter-sharded-jobs).
+                suites = {ran[n].suite for n in names if n in ran}
+                wanted = {run.name for run in every if run.suite in suites}
             on_base = self._on_base(call, token, target, names, red["output"], wanted)
             if on_base is not None:  # no fix: the item waits on the base going green
                 return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})

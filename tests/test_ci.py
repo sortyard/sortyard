@@ -376,13 +376,17 @@ def _shard(name: str, log: bytes | None, conclusion: str = "failure") -> tuple[s
 
 
 def _sharded(
-    *shards: tuple[str, str, bytes | None], base_jobs: tuple[Any, ...] = (), other: Any = ()
+    *shards: tuple[str, str, bytes | None],
+    base_jobs: tuple[Any, ...] = (),
+    other: Any = (),
+    gate: bool = True,
 ) -> list[str]:
     """Run the item through the kernel, its checking stays owned by the CI adapter on a fake
     GitHub, up to the base-green wait or the fix round. The pull request's CI run has the
     `pytest (k/n)` `shards` (name, conclusion, log) behind the failed gate `test`; main's CI run
     has `full suite` red on TEST_X (and `base_jobs`); `other` is another workflow's checks on
-    main (name, conclusion, log). Returned: the states the item went through."""
+    main (name, conclusion, log). Without `gate`, no check is configured and neither run has the
+    gate `test`. Returned: the states the item went through."""
     import asyncio
 
     from sortyard.kernel.states import load, shipped_text
@@ -393,7 +397,8 @@ def _sharded(
     table = load(shipped_text())
     with world() as w:
         w.fake.granted["walwarden"]["actions"] = "read"
-        w.fake.protect(w.repo, "main", [REQUIRED_CHECK])
+        if gate:
+            w.fake.protect(w.repo, "main", [REQUIRED_CHECK])
         said = {"title": "", "summary": ""}
         base = w.repo.refs["refs/heads/main"]
         main = (("full suite", "failure", _pytest_log(TEST_X)), *base_jobs)
@@ -401,7 +406,7 @@ def _sharded(
             for name, conclusion, log in (
                 ("checks", "success", b"ok\n"),
                 *jobs,
-                (REQUIRED_CHECK, "failure", GATE_LOG),
+                *([(REQUIRED_CHECK, "failure", GATE_LOG)] if gate else []),
             ):
                 w.fake.check(
                     w.repo,
@@ -519,3 +524,23 @@ def test_another_workflow_failing_the_test_on_main_is_no_evidence_for_the_ci_run
     states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other)
     assert "fixing-checks" in states and "waiting-on-base" not in states, states
     _fixed_on(TEST_Y)
+
+
+def test_with_no_checks_configured_another_workflow_on_main_is_no_evidence_either() -> None:
+    # No required check and no gate: the head's failed shard is compared with main's CI run (the
+    # one that ran its `checks` job), which passes TEST_Y; an optional workflow on main fails it.
+    other = (("nightly extras", "failure", _pytest_log(TEST_Y)),)
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other, gate=False)
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
+    (fix,) = _seen
+    assert TEST_Y in json.dumps(fix["detail"]["output"])
+
+
+def test_with_no_checks_configured_a_shard_failing_only_what_main_fails_waits() -> None:
+    from sortyard.lane.github import BASE_GREEN
+
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_X)), gate=False)
+    assert states[-2:] == ["checking", "waiting-on-base"], states
+    (wait,) = _seen
+    assert wait["detail"]["need"] == BASE_GREEN
+    assert wait["detail"]["base_failed"] == ["full suite"]
