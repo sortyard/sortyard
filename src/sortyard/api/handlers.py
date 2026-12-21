@@ -4398,6 +4398,43 @@ def reconcile(
     return created
 
 
+def kept_runner(req: Request, asking: Callable[[str | None], admission.Admission]) -> str | None:
+    """The runner an earlier admission of the same id gave a spec naming none, so a retry of
+    that request is the same request whatever the lane's default is now (a lane file's first
+    runner changed meanwhile): the stored item's, else the one whose request the pin an
+    unfinished admission left records. None for a spec naming its runner, or a first admission:
+    it takes the lane's default of now."""
+    assert req.kernel is not None
+    asked = asking(None)
+    if asked.spec == admission.as_asked(asked.spec):  # names its runner, or no lane here
+        return None
+    req.conn.execute(  # the lock admission takes (`pin_for`): one admission of an id at a time
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
+    )
+    stored = req.conn.execute(
+        "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (asked.tenant, asked.item),
+    ).fetchone()
+    if stored is not None:
+        spec = stored[0]
+        if isinstance(spec, Mapping) and spec.get(admission.RUNNER_DEFAULTED) is True:
+            runner = spec.get("runner")
+            return runner if isinstance(runner, str) and runner else None
+        return None
+    if not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
+        return None
+    pin = req.conn.execute(
+        "SELECT request FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+        (asked.tenant, asked.item),
+    ).fetchone()
+    if pin is None or pin[0] is None:
+        return None
+    for runner in capabilities.KNOWN_RUNNERS:  # the request digest names the runner it took
+        if request_digest(asking(runner)) == pin[0]:
+            return runner
+    return None
+
+
 def admit(
     req: Request, text: Mapping[str, Any], lists: Mapping[str, list[str]], spec: Doc
 ) -> tuple[bool, Doc]:
@@ -4426,25 +4463,31 @@ def admit(
         raise ApiError(
             503, "Service Unavailable", "this service runs without a workflow kernel", "engine"
         )
-    asked = admission.Admission(
-        tenant=req.workspace_id,
-        item=text["id"],
-        project=text["project_id"],
-        title=text["title"],
-        lane=text["lane"],
-        repository=text["repository"],
-        # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-from-
-        # lane): pinned, digested and stored naming it.
-        spec=admission.with_runner(spec, req.kernel.lanes.get(text["lane"])),
-        base=text["base"],
-        needs=tuple(lists["needs"]),
-        blocked_by=tuple(lists["blocked_by"]),
-        risk_tier=text["risk_tier"],
-        milestone=text["milestone_id"],
-        milestone_label=bool(text.get("milestone_label")),
-        replaces=text["replaces"],
-        scope=text.get("scope"),
-    )
+    lane = req.kernel.lanes.get(text["lane"])
+
+    def asking(runner: str | None) -> admission.Admission:
+        return admission.Admission(
+            tenant=req.workspace_id,
+            item=text["id"],
+            project=text["project_id"],
+            title=text["title"],
+            lane=text["lane"],
+            repository=text["repository"],
+            # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-
+            # from-lane): pinned, digested and stored naming it. The mark that says so is
+            # admission's: a caller's own is dropped (`admission.as_asked`).
+            spec=admission.with_runner(admission.as_asked(spec), lane, runner),
+            base=text["base"],
+            needs=tuple(lists["needs"]),
+            blocked_by=tuple(lists["blocked_by"]),
+            risk_tier=text["risk_tier"],
+            milestone=text["milestone_id"],
+            milestone_label=bool(text.get("milestone_label")),
+            replaces=text["replaces"],
+            scope=text.get("scope"),
+        )
+
+    asked = asking(kept_runner(req, asking))
     table, pinned, fresh, pending = pin_for(req, asked)
     # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
     # started already by an attempt that pinned nothing (before migration 0021, its answer
@@ -4553,7 +4596,8 @@ _BACKLOG_ROW = (
     "       b.blocked_by, b.needs, b.milestone, b.rank, b.state, b.drop_reason, b.source,"
     "       b.created_at, b.updated_at,"
     "       CASE WHEN b.state = 'admitted' THEN a.item_id END AS item_id,"
-    "       i.state AS item_state, i.state_kind AS item_state_kind"
+    "       i.state AS item_state, i.state_kind AS item_state_kind,"
+    "       s.spec AS admitted_spec"
     " FROM sortyard.backlog_entry AS b"
     # The item an admitted entry names: the one given (%s, the admission writing it now), else
     # the one its admit Event records (sy-feeder-admit-ended-id-under-new-id).
@@ -4561,6 +4605,9 @@ _BACKLOG_ROW = (
     f" {admission.entry_item('b.workspace_id', 'b.id')}) AS item_id) AS a"
     " LEFT JOIN sortyard.item AS i"
     "   ON (i.workspace_id, i.id) = (b.workspace_id, a.item_id) AND b.state = 'admitted'"
+    # An admitted entry's warnings are its item's, as admitted (its lane, its runner).
+    " LEFT JOIN sortyard.item_spec AS s"
+    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
 )
 
 
@@ -4628,12 +4675,19 @@ def kernel_lanes(req: Request) -> Mapping[str, Lane]:
 
 def entry_doc(row: Mapping[str, Any], lanes: Mapping[str, Lane]) -> Doc:
     """An entry as the API answers it, with the warnings admission records for its spec
-    (`admission.warnings`, sy-admission-checks-warn): never refusals. A spec naming no runner
-    is warned of as admitted on its lane's default (`admission.with_runner`)."""
-    lane = lanes.get(row["lane"]) if row.get("lane") is not None else None
+    (`admission.warnings`, sy-admission-checks-warn): never refusals. An admitted entry's are
+    those of its item's spec as admitted (the lane and runner admission took, which the admit
+    call may have overridden); an entry not admitted is warned of as it would be admitted on
+    its own lane, a spec naming no runner on that lane's default (`admission.with_runner`)."""
+    doc = {key: value for key, value in row.items() if key != "admitted_spec"}
+    if row.get("admitted_spec") is not None:
+        spec = row["admitted_spec"]
+    else:
+        lane = lanes.get(row["lane"]) if row.get("lane") is not None else None
+        spec = admission.with_runner(admission.as_asked(row["spec"]), lane)
     return {
-        **row,
-        "warnings": admission.shown_warnings(admission.with_runner(row["spec"], lane)),
+        **doc,
+        "warnings": admission.shown_warnings(spec),
         "blocked_by": list(row["blocked_by"]),
         "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
@@ -4797,8 +4851,9 @@ def list_backlog(req: Request) -> Reply:
 # --- what the backlog takes (sy-backlog-refuses-unpickable; lead decision 2026-12-19, I140) -----
 #
 # An entry the backlog accepts must be one some lane can take, or the answer says why not: a
-# create or update whose entry names a lane that runs no runner matching its spec.runner (none
-# given included) is refused with 422 and a reason naming the field, unless the entry is parked
+# create or update whose entry names a lane that runs no runner matching its spec.runner is
+# refused with 422 and a reason naming the field (none given is not: it is admitted on the lane's
+# default runner, sy-runner-defaults-from-lane), unless the entry is parked
 # (its spec says `parked`, or the findings filer's `held`: true or a reason). An entry's read
 # says whether it is admittable now and, when not, why (runner, blocked_by, refusal, ...).
 # Entries written before are not changed: `sortyard-backlog unpickable` lists the open ones
@@ -4874,8 +4929,10 @@ def runner_problem(req: Request, entry: Mapping[str, Any]) -> str | None:
     if lane is not None and not runners:
         return f"spec.runner cannot be taken: lane {lane!r} has no capability file here"
     where = "this lane runs" if lane is not None else "a lane runs one of"
-    if runner is None or runner == "":
-        return f"spec.runner missing; {where} {', '.join(runners)}"
+    if not admission.names_runner(spec):
+        # None given: admitted on the admitting lane's default runner, the first it runs
+        # (sy-runner-defaults-from-lane), with a no-runner warning, never refused.
+        return None
     if runner not in runners:
         return f"spec.runner {runner!r} is not run here; {where} {', '.join(runners)}"
     return None
@@ -4903,10 +4960,12 @@ def admittability(req: Request, entry: Doc) -> Doc:
     if parking is not None:
         reasons.append({"reason": "parked", "detail": f"{parking}: {entry['spec'][parking]}"})
     problem = runner_problem(req, entry)
-    runner = entry["spec"].get("runner")
+    # Its runner as admitted on its lane: the one named, else the lane's default.
+    lane = kernel_lanes(req).get(entry["lane"]) if entry["lane"] is not None else None
+    runner = admission.entry_runner(entry["spec"], lane)
     if problem is not None:
         reasons.append({"reason": "runner", "detail": problem})
-    elif runner not in admission.FED_RUNNERS:
+    elif runner is not None and runner not in admission.FED_RUNNERS:
         reasons.append(
             {
                 "reason": "runner",
@@ -5177,7 +5236,12 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    admitted_spec = admission.with_runner(spec, kernel_lanes(req).get(text["lane"]))
+    # The warnings of the item as admitted: its spec as stored (the lane and runner it took).
+    stored = req.conn.execute(
+        "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    admitted_spec = stored[0] if stored is not None else spec
     facts = {"item_id": item_id, "item": item, "warnings": admission.shown_warnings(admitted_spec)}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})

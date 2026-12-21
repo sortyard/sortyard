@@ -295,7 +295,7 @@ def admission_spec_reasons(spec: Mapping[str, Any]) -> list[str]:
 RUNNER_DEFAULTED = "runner-defaulted"
 
 
-def _names_runner(spec: Mapping[str, Any]) -> bool:
+def names_runner(spec: Mapping[str, Any]) -> bool:
     runner = spec.get("runner")
     return isinstance(runner, str) and bool(runner.strip())
 
@@ -307,20 +307,47 @@ def lane_default(lane: Lane | None) -> str:
     return runners[0] if runners else PLATFORM_RUNNER
 
 
-def with_runner(spec: Any, lane: Lane | None) -> Any:
+def as_asked(spec: Any) -> Any:
+    """`spec` as a caller gave it, without the `RUNNER_DEFAULTED` mark: only admission
+    (`with_runner`) sets it, so a spec a caller sends (one read back from an item included)
+    never claims a runner admission did not choose (CASE 4)."""
+    if not isinstance(spec, Mapping):
+        return spec
+    return {key: value for key, value in spec.items() if key != RUNNER_DEFAULTED}
+
+
+def with_runner(spec: Any, lane: Lane | None, runner: str | None = None) -> Any:
     """`spec` as admitted on `lane` (sy-runner-defaults-from-lane, I148, I156): one that names
-    no runner takes the lane's default (`lane_default`), written into the spec with the
+    no runner takes `runner` when given (the choice an earlier admission of the same request
+    made), else the lane's default (`lane_default`), written into the spec with the
     `RUNNER_DEFAULTED` mark, so later stages read one value and its warning is recorded. A spec
     naming a runner, and one for a lane not known here (refused unknown-lane, no-runner), are
-    unchanged, as is anything that is not a mapping. Applying it again changes nothing."""
-    if not isinstance(spec, Mapping) or _names_runner(spec) or lane is None:
+    unchanged, as is anything that is not a mapping. Applying it again changes nothing. A
+    caller's spec is taken `as_asked` first: the mark is admission's alone."""
+    if not isinstance(spec, Mapping) or names_runner(spec) or lane is None:
         return dict(spec) if isinstance(spec, Mapping) else spec
-    return {**spec, "runner": lane_default(lane), RUNNER_DEFAULTED: True}
+    return {**spec, "runner": runner or lane_default(lane), RUNNER_DEFAULTED: True}
+
+
+def names_runner_sql(spec: str) -> str:
+    """`names_runner` as SQL over the jsonb column `spec` (the feeder's candidates)."""
+    return (
+        f"COALESCE(jsonb_typeof({spec} -> 'runner') = 'string'"
+        f" AND ({spec} ->> 'runner') ~ '[^[:space:]]', false)"
+    )
+
+
+def entry_runner(spec: Mapping[str, Any], lane: Lane | None) -> str | None:
+    """The runner a backlog entry's spec is admitted on: the one it names, else its lane's
+    default (`with_runner`); None when it names none and no lane known here takes it."""
+    if names_runner(spec):
+        return str(spec["runner"])
+    return lane_default(lane) if lane is not None else None
 
 
 def runner_warnings(spec: Mapping[str, Any]) -> list[str]:
     """The warning of a spec admitted on its lane's default runner (`with_runner`)."""
-    if spec.get(RUNNER_DEFAULTED) is True and _names_runner(spec):
+    if spec.get(RUNNER_DEFAULTED) is True and names_runner(spec):
         return [f"no-runner: took the lane default {spec['runner']}"]
     return []
 

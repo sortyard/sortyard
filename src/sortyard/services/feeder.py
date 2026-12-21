@@ -15,12 +15,13 @@ An entry is ready when:
 - it is open, in the fed project, and names the fed lane;
 - its spec says `runner = "platform"` (`sortyard.kernel.admission.PLATFORM_RUNNER`, the runner
   whose specs admission holds to named cases and an out-of-scope list): work specified well
-  enough for the queue to build unattended. An entry with no runner, or `runner =
-  "local-agent"` (design, security, credentials, installs: work a person or a local agent
-  does), is never admitted by the feeder.
+  enough for the queue to build unattended. An entry with no runner takes its lane's default,
+  the first of the lane file's `runners` (sy-runner-defaults-from-lane), and is fed when that
+  is one the feeder takes. One with `runner = "local-agent"` (design, security, credentials,
+  installs: work a person or a local agent does) is never admitted by the feeder.
   The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`).
-  The backlog refuses an entry whose lane runs no runner matching its spec.runner, none
-  included, unless it is parked, and a read of one entry says whether it is admittable and
+  The backlog refuses an entry whose lane runs no runner matching its spec.runner, unless it
+  is parked, and a read of one entry says whether it is admittable and
   why not (sy-backlog-refuses-unpickable). A parked entry (`spec.parked`, or the findings
   filer's `held`: true or a reason) is never admitted by the feeder, whatever its runner.
   A lane that says `take-asks = true` (its capability file's `runners` lists "ask", exactly
@@ -108,7 +109,7 @@ from typing import Any
 import psycopg
 
 from sortyard.api import auth, handlers
-from sortyard.kernel import scheduler
+from sortyard.kernel import admission, scheduler
 from sortyard.kernel.admission import ASK_RUNNER, PLATFORM_RUNNER, entry_item
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.states import merged_states
@@ -152,7 +153,9 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         " LEFT JOIN sortyard.backlog_admit_refusal AS r"
         "   ON (r.workspace_id, r.entry_id) = (e.workspace_id, e.id)"
         " WHERE e.workspace_id = %(ws)s AND e.project_id = %(project)s AND e.lane = %(lane)s"
-        "   AND e.state = 'open' AND e.spec ->> 'runner' = ANY(%(runners)s)"
+        "   AND e.state = 'open' AND (e.spec ->> 'runner' = ANY(%(runners)s)"
+        # One naming no runner is admitted on the lane's default (sy-runner-defaults-from-lane).
+        "        OR (%(default_fed)s AND NOT " + admission.names_runner_sql("e.spec") + "))"
         "   AND NOT " + handlers.parked_sql("e.spec") + ""
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
         "        OR r.refused_at < now() - %(retry)s"
@@ -362,6 +365,7 @@ class Feeder:
             **values,
             "merged": merged,
             "runners": list(fed_runners(fed)),
+            "default_fed": admission.lane_default(fed.lane) in fed_runners(fed),
             "retry": RETRY_AFTER,
             "limit": free + LOOK_AHEAD,
         }
