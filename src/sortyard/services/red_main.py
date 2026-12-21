@@ -210,7 +210,7 @@ class ActionsGitHub(CheckOutput):
 
     def job_names(self, token: Token, repository: str, run: Run) -> frozenset[str]:
         """The names of the jobs (each a check run of that name) of a run's attempt."""
-        jobs, _whole = self._listed(
+        jobs, _whole, _ended = self._listed(
             token, repository, run.id, run.attempt, time.monotonic() + TESTS_SECONDS
         )
         return frozenset(str(job.get("name")) for job in jobs if job.get("name"))
@@ -356,7 +356,7 @@ class ActionsGitHub(CheckOutput):
         another workflow's checks of the same commit) name in their job logs, as the fix brief
         reads them; none when none can be read."""
         deadline = time.monotonic() + TESTS_SECONDS
-        jobs, _whole = self._listed(token, repository, run.id, run.attempt, deadline)
+        jobs, _whole, _ended = self._listed(token, repository, run.id, run.attempt, deadline)
         found: list[str] = []
         for job in jobs:
             if job.get("conclusion") not in RED or not isinstance(job.get("id"), int):

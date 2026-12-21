@@ -122,6 +122,8 @@ CANCELLED = "cancelled"
 # most once, and a head (all its checks together) at most `RERUNS_PER_HEAD` times.
 RERUNS = "reruns"
 RERUNS_PER_HEAD = 2
+# How many check suites' workflows the CI adapter keeps (`CiAdapter._workflows`).
+SUITES = 1024
 RERUN_ASKED = "cancelled: re-run requested"
 # What a re-run asks of a token, and GitHub's answers that refuse it (never retried).
 RERUN_WRITES: Mapping[str, str] = {"actions": "write"}
@@ -874,6 +876,19 @@ class HttpGitHub:
             if not runs or len(found) >= total:
                 return tuple(found)
             query["page"] += 1
+
+    def workflow_of(self, token: Token, repository: str, job: int) -> str:
+        """The workflow the Actions job `job` (a check run's id) ran in, by the name GitHub
+        reports for it (`workflow_name`), on a token that reads Actions: what tells one
+        workflow's check suite from another's on another commit (sy-ci-adapter-sharded-jobs)."""
+
+        def shape(reply: Any) -> str:
+            name = reply["workflow_name"]
+            if not isinstance(name, str) or not name:
+                raise TypeError("no workflow name")
+            return name
+
+        return self._read(shape, "GET", f"/repos/{repository}/actions/jobs/{int(job)}", token)
 
     def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
         # A write: sent once (`_call`), so the same job is never asked to re-run twice here.
@@ -1665,6 +1680,9 @@ class CiAdapter(_Adapter):
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
         self._reruns: Reruns = MemoryReruns() if reruns is None else reruns
+        # The workflow each check suite ran (`_workflows`), by repository and suite: a suite is
+        # one workflow run, whose workflow never changes (the last `SUITES` read).
+        self._suites: dict[tuple[str, int], str] = {}
 
     def head_green(self, tenant: str, item: str, head: str) -> dict[str, Any] | None:
         """The green record of `head` when it is the item's pull request's head and its required
@@ -1774,7 +1792,12 @@ class CiAdapter(_Adapter):
             # the item waits on the base going green and is brought up to date after.
             red = self._red(call, token, target, pull, names)
             wanted = set(ran) | set(names) if named[CHECKS_CONFIGURED] else None
-            on_base = self._on_base(call, token, target, names, red["output"], wanted)
+            if wanted is None:
+                # No checks configured, on a port that cannot tell workflows apart (none has
+                # `workflow_of`): the base's run that ran a job of the head's failed CI runs.
+                suites = {ran[n].suite for n in names if n in ran}
+                wanted = {run.name for run in every if run.suite in suites}
+            on_base = self._on_base(call, token, target, names, red["output"], wanted, ran)
             if on_base is not None:  # no fix: the item waits on the base going green
                 return Observation(RED_ON_BASE, {**seen, **named, **red, **on_base})
         if state == "red" and not call.get("runless"):
@@ -1869,7 +1892,10 @@ class CiAdapter(_Adapter):
         job of the base's CI run (`ci_suites`); another workflow's job does not count. With no
         wanted checks named (`named` false), every check run of the head is wanted."""
         runs = every
-        if named:
+        scoped = self._ci_runs(token, target, every, wanted) if named else None
+        if scoped is not None:
+            runs = scoped
+        elif named:  # a port that cannot tell workflows apart: by the jobs' names, as before
             suites = ci_suites(every, wanted)
             if not suites and (base := base_head(self._port, token, target)) is not None:
                 theirs = self._port.checks(token, target.repository, base)
@@ -1879,6 +1905,62 @@ class CiAdapter(_Adapter):
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         return sorted(n for n, run in latest.items() if run.status == "in_progress")
 
+    def _workflows(self, target: Target, runs: Iterable[Check]) -> dict[int, str]:
+        """The workflow each check suite of `runs` ran (the port's `workflow_of`, one job read
+        per suite, on a token that reads Actions), by suite: only those known. A run with no
+        suite or id, one that is no Actions job (another App's check), and a read GitHub refused
+        or failed leave its suite out."""
+        found: dict[int, str] = {}
+        todo: dict[int, int] = {}
+        for run in runs:
+            if run.suite in found or run.suite in todo or not run.suite or not run.id:
+                continue
+            if (known := self._suites.get((target.repository, run.suite))) is not None:
+                found[run.suite] = known
+            else:
+                todo[run.suite] = run.id
+        if not todo:
+            return found
+        read = self._port.workflow_of  # type: ignore[attr-defined]
+        try:
+            token = self._port.token(target.repository, {"actions": "read"})
+        except (GitHubError, KeyError, TypeError, ValueError, OSError):
+            return found
+        for suite, job in todo.items():
+            try:
+                name = read(token, target.repository, job)
+            except (GitHubError, KeyError, TypeError, ValueError, OSError):
+                continue
+            if isinstance(name, str) and name:
+                found[suite] = self._suites[(target.repository, suite)] = name
+                while len(self._suites) > SUITES:
+                    self._suites.pop(next(iter(self._suites)))
+        return found
+
+    def _ci_runs(
+        self, token: Token, target: Target, every: list[Check], wanted: list[str]
+    ) -> list[Check] | None:
+        """The runs of `every` (a head's) in the head's CI workflow, by workflow identity
+        (`_workflows`), never by a job's name another workflow may share: the workflow that ran
+        a wanted check on the head, or, before any has started there (a gating `test` starts
+        last), the one that ran a wanted check on the base. None when the port cannot tell
+        workflows apart or the CI workflow is not known (sy-ci-adapter-sharded-jobs)."""
+        if not hasattr(self._port, "workflow_of"):
+            return None
+        held = [run for run in every if run.name in wanted]
+        if not held and (base := base_head(self._port, token, target)) is not None:
+            held = [
+                r for r in self._port.checks(token, target.repository, base) if r.name in wanted
+            ]
+        if not held:
+            return []  # no CI run known on either: none of the head's jobs is its
+        theirs = self._workflows(target, held)
+        if any(run.suite not in theirs for run in held):
+            return None  # the CI workflow is not known: by the jobs' names, as before
+        ci = {theirs[run.suite] for run in held}
+        mine = self._workflows(target, every)  # a suite not known is not the CI workflow's
+        return [run for run in every if mine.get(run.suite) in ci]
+
     def _on_base(
         self,
         call: Payload,
@@ -1887,6 +1969,7 @@ class CiAdapter(_Adapter):
         names: list[str],
         output: Any,
         wanted: Collection[str] | None = None,
+        ran: Mapping[str, Check] | None = None,
     ) -> dict[str, Any] | None:
         """The wait on the base when every test the head failed failed on the base branch's
         head too (sy-red-on-base): both reads are readable, each check the head failed names its
@@ -1900,12 +1983,28 @@ class CiAdapter(_Adapter):
         if base is None:
             return None
         runs = self._port.checks(token, target.repository, base)
-        if wanted is not None:
-            # Only the base's CI run, the one that ran a wanted check (`ci_suites`): another
-            # workflow failing the same test there is no evidence about this one's.
+        # Each check the head failed is compared with the base's run of the same workflow, by
+        # its identity (`_workflows`), never by a job name another workflow may share: another
+        # workflow failing the same test there is no evidence about this one's.
+        flows: dict[str, str] | None = None  # the head's failed checks' workflows, by check
+        based: dict[str, str] = {}  # the base's checks' workflows, by check
+        on_base: dict[int, str] = {}
+        if ran is not None and hasattr(self._port, "workflow_of"):
+            heads = [ran[name] for name in names if name in ran]
+            on_head = self._workflows(target, heads)
+            if len(heads) != len(names) or any(run.suite not in on_head for run in heads):
+                return None  # what workflow failed is not known: no evidence of the same one
+            flows = {name: on_head[ran[name].suite] for name in names}
+            # The base's runs' workflows; one not known is not the same workflow.
+            on_base = self._workflows(target, runs)
+            runs = tuple(run for run in runs if on_base.get(run.suite) in flows.values())
+        elif wanted is not None:
+            # A port that cannot tell workflows apart: the base's run that ran a wanted check.
             suites = ci_suites(runs, wanted)
             runs = tuple(run for run in runs if run.suite in suites)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
+        if flows is not None:  # each of the base's checks compared: its run's workflow
+            based = {name: on_base[run.suite] for name, run in latest.items()}
         # The base's failed checks, whatever their names: a pull request's tests run in shards
         # (`pytest (k/n)`) where the base runs them in one job (`full suite`), so the same test
         # fails under another job's name there (sy-ci-adapter-sharded-jobs).
@@ -1913,7 +2012,10 @@ class CiAdapter(_Adapter):
         if not names or not failing:
             return None
         read = getattr(self._port, "failed_output", None)
-        said = read(token, target.repository, base, failing, call) if read else None
+        # The log read is of the very runs chosen here (`ids`), not of a newer run of the same
+        # name another workflow made on the base.
+        pinned = {"ids": {name: latest[name].id for name in failing}} if flows else {}
+        said = read(token, target.repository, base, failing, call, **pinned) if read else None
         if not readable(output) or not readable(said):
             return None  # an unread head is the output-unavailable path's, not this one's
         ours, theirs = test_ids(output, names), test_ids(said, failing)
@@ -1925,7 +2027,13 @@ class CiAdapter(_Adapter):
         # Compared by test id, not by the job or check it failed in: every test the head failed
         # must have failed on the base as well.
         mine = set().union(*(ours[name] for name in names))
-        if not mine <= set().union(*theirs.values()):
+        if flows is not None:
+            # Workflow by workflow: what a head's check failed failed in the base's same one.
+            for name in names:
+                same = [t for n, t in theirs.items() if based.get(n) == flows[name]]
+                if not ours[name] <= set().union(*same):
+                    return None
+        elif not mine <= set().union(*theirs.values()):
             return None
         # The wait is on the base's checks that failed those tests, not on any other red there.
         failing = sorted(n for n in failing if theirs.get(n, set()) & mine)

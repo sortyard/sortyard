@@ -378,13 +378,19 @@ def _shard(name: str, log: bytes | None, conclusion: str = "failure") -> tuple[s
 
 
 def _sharded(
-    *shards: tuple[str, str, bytes | None], base_jobs: tuple[Any, ...] = (), other: Any = ()
+    *shards: tuple[str, str, bytes | None],
+    base_jobs: tuple[Any, ...] = (),
+    other: Any = (),
+    gate: bool = True,
+    lost_page: bool = False,
 ) -> list[str]:
     """Run the item through the kernel, its checking stays owned by the CI adapter on a fake
     GitHub, up to the base-green wait or the fix round. The pull request's CI run has the
     `pytest (k/n)` `shards` (name, conclusion, log) behind the failed gate `test`; main's CI run
     has `full suite` red on TEST_X (and `base_jobs`); `other` is another workflow's checks on
-    main (name, conclusion, log). Returned: the states the item went through."""
+    main (name, conclusion, log), of a workflow named otherwise than CI. Without `gate`, no check
+    is configured and neither run has the gate `test`. With `lost_page`, the second page of a
+    job listing is not found (404). Returned: the states the item went through."""
     import asyncio
 
     from sortyard.kernel.states import load, shipped_text
@@ -395,7 +401,8 @@ def _sharded(
     table = load(shipped_text())
     with world() as w:
         w.fake.granted["walwarden"]["actions"] = "read"
-        w.fake.protect(w.repo, "main", [REQUIRED_CHECK])
+        if gate:
+            w.fake.protect(w.repo, "main", [REQUIRED_CHECK])
         said = {"title": "", "summary": ""}
         base = w.repo.refs["refs/heads/main"]
         main = (("full suite", "failure", _pytest_log(TEST_X)), *base_jobs)
@@ -403,7 +410,7 @@ def _sharded(
             for name, conclusion, log in (
                 ("checks", "success", b"ok\n"),
                 *jobs,
-                (REQUIRED_CHECK, "failure", GATE_LOG),
+                *([(REQUIRED_CHECK, "failure", GATE_LOG)] if gate else []),
             ):
                 w.fake.check(
                     w.repo,
@@ -415,10 +422,20 @@ def _sharded(
                     log=log,
                     workflow_run=run,
                 )
+        w.fake.workflow_names[OTHER_RUN] = "Extras"  # another workflow than main's CI
         for name, conclusion, log in other:
             w.fake.check(
-                w.repo, base, name, conclusion, output=said, log=log, workflow_run=OTHER_RUN
+                w.repo,
+                base,
+                name,
+                conclusion,
+                again=True,
+                output=said,
+                log=log,
+                workflow_run=OTHER_RUN,
             )
+        if lost_page:  # the listing of the head's CI run's jobs: a later page GitHub has not
+            w.fake.failed_job_pages[2] = 404
         stop = {"outcome": "stuck", "detail": {"reason": "stop here"}}
         fakes = OnGitHub(script={"fixing-checks": [stop]}, ci=CiAdapter(w.port, w.target_of))
 
@@ -521,6 +538,65 @@ def test_another_workflow_failing_the_test_on_main_is_no_evidence_for_the_ci_run
     states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other)
     assert "fixing-checks" in states and "waiting-on-base" not in states, states
     _fixed_on(TEST_Y)
+
+
+def test_with_no_checks_configured_another_workflow_on_main_is_no_evidence_either() -> None:
+    # No required check and no gate: the head's failed shard is compared with main's CI run (the
+    # one that ran its `checks` job), which passes TEST_Y; an optional workflow on main fails it.
+    other = (("nightly extras", "failure", _pytest_log(TEST_Y)),)
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other, gate=False)
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
+    (fix,) = _seen
+    assert TEST_Y in json.dumps(fix["detail"]["output"])
+
+
+def test_with_no_checks_configured_a_shard_failing_only_what_main_fails_waits() -> None:
+    from sortyard.lane.github import BASE_GREEN
+
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_X)), gate=False)
+    assert states[-2:] == ["checking", "waiting-on-base"], states
+    (wait,) = _seen
+    assert wait["detail"]["need"] == BASE_GREEN
+    assert wait["detail"]["base_failed"] == ["full suite"]
+
+
+# The base's corresponding CI run is told by its workflow, never by a job name another workflow
+# shares, and the base's log read is of the very run compared (sy-ci-adapter-sharded-jobs).
+
+
+def test_with_no_checks_configured_a_workflow_sharing_a_job_name_on_main_is_no_evidence() -> None:
+    # An optional workflow on main has a `checks` job too, and its `nightly extras` fails TEST_Y;
+    # main's CI run passes TEST_Y.
+    other = (
+        ("checks", "success", b"ok\n"),
+        ("nightly extras", "failure", _pytest_log(TEST_Y)),
+    )
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other, gate=False)
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
+    (fix,) = _seen
+    assert TEST_Y in json.dumps(fix["detail"]["output"])
+
+
+def test_a_newer_job_of_main_s_ci_name_in_another_workflow_is_not_read_for_it() -> None:
+    # Main's CI `full suite` fails TEST_X only; an optional workflow's newer `full suite` job
+    # fails TEST_Y. The shard fails TEST_Y: main's CI run passes it.
+    other = (("full suite", "failure", _pytest_log(TEST_Y)),)
+    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other)
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
+    _fixed_on(TEST_Y)
+
+
+def test_a_job_listing_ended_short_of_its_end_is_no_evidence_of_every_failed_test() -> None:
+    # The head's CI run has more than a page of jobs: the first page shows a shard failing only
+    # TEST_X (which main fails too); the second, not found (404), a shard failing TEST_Y.
+    passing = tuple(_shard(f"lint ({n})", None, "success") for n in range(100))
+    states = _sharded(
+        ("pytest (1/4)", "failure", _pytest_log(TEST_X)),
+        *passing,
+        ("pytest (2/4)", "failure", _pytest_log(TEST_Y)),
+        lost_page=True,
+    )
+    assert "fixing-checks" in states and "waiting-on-base" not in states, states
 
 
 # --- the fix brief carries the head's CI failures (sy-fix-brief-carries-ci-failures) -----------

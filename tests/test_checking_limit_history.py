@@ -729,3 +729,37 @@ def test_case_4_no_job_of_the_ci_run_in_progress_and_no_test_the_limit_does_what
         assert passed["from_state"] == "checking" and passed["action"] == "rerun-checks"
         asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
         assert [c["cause"] for c in asked] == ["outcome", LIMIT_STATUS]
+
+
+def test_case_4_another_workflow_sharing_a_ci_job_name_is_not_the_head_s_ci_run() -> None:
+    """Shards done, `test` absent, and another workflow on the head has a `checks` job too (as
+    main's CI run does) beside its `docs preview` job in progress: the head's CI run is told by
+    its workflow, not by a job name, so the 10-minute limit takes its default."""
+    with world() as w:
+        w.fake.granted["walwarden"]["actions"] = "read"  # the workflow a job ran is read
+        w.fake.workflow_names[OTHER_CI] = "Docs"
+        w.fake.protect(w.repo, "main", ["test"])
+        base = w.repo.refs["refs/heads/main"]
+        for name in ("checks", "select tests", "full suite", "test"):
+            w.fake.check(w.repo, base, name, log=b"ok\n", workflow_run=MAIN_CI)
+        head = w.open().head
+        for name in ("checks", "select tests", *SHARDS):
+            w.fake.check(w.repo, head, name, log=b"ok\n", workflow_run=PR_CI)
+        w.fake.check(w.repo, head, "checks", log=b"ok\n", again=True, workflow_run=OTHER_CI)
+        w.fake.check(w.repo, head, "docs preview", None, log=b"", workflow_run=OTHER_CI)
+        fakes = on_ci(w)
+
+        async def scenario() -> None:
+            async with kernel(fakes, SHIPPED) as k:
+                identifier = await k.start(table=SHIPPED)
+                await k.idle_in(identifier, "checking")
+                await k.clock.advance(TEN)
+                await until(
+                    lambda: asyncio.sleep(0, limits_passed(fakes)), bool, "the default at 10m"
+                )
+
+        asyncio.run(scenario())
+        (passed, *_) = limits_passed(fakes)
+        assert passed["from_state"] == "checking" and passed["action"] == "rerun-checks"
+        asked = [c for c in fakes.calls_for("checking") if c["attempt"] == 1]
+        assert [c["cause"] for c in asked] == ["outcome", LIMIT_STATUS]

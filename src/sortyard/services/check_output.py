@@ -724,7 +724,13 @@ class CheckOutput(HttpGitHub):
         return found
 
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
+        self,
+        token: Token,
+        repository: str,
+        sha: str,
+        names: Sequence[str],
+        call: Payload,
+        ids: Mapping[str, int] | None = None,
     ) -> dict[str, Any] | str:
         """The output of the first `ENTRIES` of the failed checks `names` of a commit, read
         within what the owner call `call` has left (`deadline`), counted from `begun`, the
@@ -734,7 +740,10 @@ class CheckOutput(HttpGitHub):
         call with no `limit_seconds` (the observer's look at a checking stay a run in progress
         outlasted; never a merging stay's) bounds nothing (`stale`). The step's own timeout
         less 10 s bounds it too. The field takes what the names and the finding (whole, as the
-        lane makes them) and the rest of the detail leave under `TOTAL`, at most `CAP`."""
+        lane makes them) and the rest of the detail leave under `TOTAL`, at most `CAP`. `ids`,
+        when given, are the check runs chosen for those names (by the run's id): a run of the
+        same name another workflow made on the commit is not read for it
+        (sy-ci-adapter-sharded-jobs)."""
         finding = CHECKS_FAILED + ", ".join(names)
         left = TOTAL - REST - len(json.dumps(list(names))) - size(finding)
         share = min(ENTRY, (min(CAP, left) - WRAP) // ENTRIES)
@@ -749,7 +758,7 @@ class CheckOutput(HttpGitHub):
         else:
             ends = begun + 1e9
         deadline = min(ends, begun + STEP_TIMEOUT.seconds - 10) - LOOKUP
-        runs, lost = self._latest(token, repository, sha, deadline)
+        runs, lost = self._latest(token, repository, sha, deadline, ids)
         failed = set(names)
         # The first `ENTRIES` in GitHub's order; those its listing did not reach come after.
         chosen = [name for name in runs if name in failed][:ENTRIES]
@@ -974,11 +983,15 @@ class CheckOutput(HttpGitHub):
 
     def _listed(
         self, token: Token, repository: str, run: int, attempt: int, deadline: float
-    ) -> tuple[list[dict[str, Any]], bool]:
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
         """The jobs of workflow run `run`'s `attempt`, from at most `PAGES` pages of its
-        listing, and whether the listing was read to its end. A page that failed keeps the
-        jobs of the pages before it (and the listing is not whole); a run GitHub has not (404,
-        410) has no more jobs."""
+        listing; whether reading it is settled (nothing more will be given by asking again);
+        and whether it was read to the end it reports (`total_count`), every job of it listed.
+        A page that failed keeps the jobs of the pages before it (and neither holds); a run
+        GitHub has not (404, 410) has no more jobs to ask for, but a listing it ended short of
+        its reported end (a later page gone, more than `PAGES` pages, an empty page before the
+        end) did not list every job: a failed job it left out may have failed a test of its own
+        (sy-ci-adapter-sharded-jobs)."""
         jobs: list[dict[str, Any]] = []
         path = f"/repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs"
         try:
@@ -987,13 +1000,16 @@ class CheckOutput(HttpGitHub):
                 reply = json.loads(self._get(path, token, deadline, LISTING, query)[0])
                 got = [j for j in reply["jobs"] if isinstance(j, dict)]
                 jobs += got
-                if not got or page * 100 >= int(reply["total_count"]):
-                    return jobs, True
+                total = int(reply["total_count"])
+                if len(jobs) >= total:
+                    return jobs, True, True
+                if not got or page * 100 >= total:
+                    return jobs, True, False
         except GitHubError as error:
-            return jobs, error.status in GONE
+            return jobs, error.status in GONE, False
         except FAILED:
-            return jobs, False
-        return jobs, True  # more than `PAGES` pages: the rest are not read
+            return jobs, False, False
+        return jobs, True, False  # more than `PAGES` pages: the rest are not read
 
     def _attempt(
         self, token: Token, repository: str, job: int, deadline: float
@@ -1039,7 +1055,7 @@ class CheckOutput(HttpGitHub):
         if at is None:
             return {}, True
         run, attempt, said = at
-        jobs, whole = self._listed(token, repository, run, attempt, deadline)
+        jobs, whole, ended = self._listed(token, repository, run, attempt, deadline)
         if not said and not any(each.get("id") == job for each in jobs):
             return {}, whole  # its attempt not established: no other job stands for it
         others = [
@@ -1054,8 +1070,9 @@ class CheckOutput(HttpGitHub):
         total, named = "", 0
         # Whether `tests` is every test the failed jobs behind it failed (EVERY_TEST): each of
         # them read, its own read naming every test it failed, and none left out here (`TESTS`,
-        # `BEHIND`) (sy-ci-adapter-sharded-jobs).
-        every = whole
+        # `BEHIND`), and the listing read to its reported end, so no failed job is left out
+        # (sy-ci-adapter-sharded-jobs).
+        every = whole and ended
         for each in others:
             if named >= BEHIND or len(tests) >= TESTS:
                 every = False
@@ -1167,10 +1184,16 @@ class CheckOutput(HttpGitHub):
         return json.loads(self._get(path, token, deadline, LISTING, body=body)[0])
 
     def _latest(
-        self, token: Token, repository: str, sha: str, deadline: float
+        self,
+        token: Token,
+        repository: str,
+        sha: str,
+        deadline: float,
+        ids: Mapping[str, int] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], str]:
         """The latest run of each name, in the order GitHub lists the names (what pages were
-        read: a page that fails ends the listing), and why the listing stopped, if it did."""
+        read: a page that fails ends the listing), and why the listing stopped, if it did. A
+        name `ids` pins has only the run of that id."""
         runs: dict[str, dict[str, Any]] = {}
         path, page = f"/repos/{repository}/commits/{sha}/check-runs", 1
         while True:
@@ -1186,6 +1209,8 @@ class CheckOutput(HttpGitHub):
                 if not isinstance(run, dict):
                     continue
                 name = str(run.get("name"))
+                if ids is not None and name in ids and run.get("id") != ids[name]:
+                    continue  # another run of the name than the one chosen
                 at = str(run.get("completed_at") or run.get("started_at") or "")
                 if name in runs and at < runs[name]["at"]:
                     continue
