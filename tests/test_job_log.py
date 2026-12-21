@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import pathlib
 import threading
 from collections.abc import Iterator
@@ -410,3 +411,139 @@ def test_logs_refuses_usage_and_names_what_is_missing(monkeypatch: pytest.Monkey
     err = io.StringIO()
     assert cli.main(["logs", ITEM], stderr=err) == 1
     assert "t0ken-value" not in err.getvalue()
+
+
+# -- a whole result kept apart from the log (sy-whole-result-kept-apart) -----------------------
+
+
+def _review_result(findings: int, size: int) -> tuple[Any, str]:
+    """A review result of `findings` findings of `size` characters each, as the worker entry
+    point packs it: the result (its whole one beside it when cut) and its termination message."""
+    from sortyard.services import worker as entry
+
+    found = [
+        {"key": f"whole-{n:02d}", "text": f"{n:02d} " + "z" * size, "kind": "other"}
+        for n in range(findings)
+    ]
+    result = entry._verdict(json.dumps({"verdict": "findings", "findings": found}), "a" * 40)
+    return entry._packed(result)
+
+
+def _reader(keeper: LogCollector) -> Any:
+    """The lane's reader of a review's result, given the dispatch's whole results as the kernel
+    service wires them (sortyard.lane.runtime: the collector's `whole_result`)."""
+    from sortyard.lane.worker import Launcher, Work
+
+    return Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: Work(LANE, "walwarden/app", {}),
+        tokens=lambda repository, permissions: "token",
+        config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
+        choose=lambda tenant, mode: ("codex", "", None),
+        whole_result=lambda t, i, d, job, digest: keeper.whole_result(t, i, d, digest),
+    )
+
+
+REVIEW_STAY = {
+    "tenant": WS,
+    "item": SEEDED,
+    "dispatch": 1,
+    "owner": "reviewer",
+    "state": "reviewing",
+    "detail": {"outcomes": ["findings", "result-unreadable"]},
+}
+
+
+def _printed_after_three_megabytes(
+    api: Api, cluster: FakeCluster, full: str, message: str
+) -> tuple[str, LogCollector]:
+    """A review Job prints 3 MB of log, then its push container prints the full-result line
+    `full` and ends with `message`; the collector keeps the log on (cut at its cap)."""
+    job = launched(cluster)
+    keeper = collector(api, cluster, [{**REVIEW_STAY}])
+    for chunk in range(6):  # 3 MB, half a megabyte a read
+        cluster.write(job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000)))
+        keeper.run_pass()
+    cluster.write(job, "push", f"{full}\n")
+    cluster.finish(job, message)
+    keeper.run_pass()
+    return job, keeper
+
+
+@requires_postgres
+def test_case_1_a_whole_result_after_three_megabytes_of_log_is_stored_whole_and_read(
+    api: Api,
+) -> None:
+    """CASE 1. A 50 KB whole result printed after 3 MB of log output: the log is cut at its cap,
+    before the result's line, yet the result is stored whole, verified, and the lane's reader
+    gets every finding of it, also once the Job and its pod are gone."""
+    from sortyard.kernel.item import WHOLE, WHOLE_BY_DIGEST
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    assert isinstance(result, entry.Whole)
+    full = entry.FULL_MARKER + entry.full_line(result.whole)
+    assert len(full) > 50_000 and len(message.encode()) <= entry.RESULT_BUDGET
+    with FakeCluster() as cluster:
+        job, keeper = _printed_after_three_megabytes(api, cluster, full, message)
+        kept = lines(api)
+        assert LOG_TRUNCATED in kept  # the log hit its cap before the line
+        assert not any(text.startswith(entry.FULL_MARKER) for text in kept)
+        digest = json.loads(message)["full"]["sha256"]
+        stored = JobLogs(connect(api)).result(WS, SEEDED, 1, digest)
+        assert stored == entry.canonical(result.whole)
+        collect_delete(KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token), job)
+        assert cluster.names("pod") == []
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+        got = _reader(keeper)._whole(REVIEW_STAY, job, message, reply)
+        assert got["outcome"] == "findings", got
+        assert got["detail"][WHOLE] == WHOLE_BY_DIGEST
+        found = got["detail"]["findings"]
+        assert [f["key"] for f in found] == [f"whole-{n:02d}" for n in range(25)]
+        assert all(len(f["text"]) > 2000 for f in found)  # whole texts, not packed ones
+
+
+@requires_postgres
+def test_case_2_a_digest_no_line_matches_leaves_the_result_unavailable_for_a_person(
+    api: Api,
+) -> None:
+    """CASE 2. The termination message names a digest no full-result line of the log has (the
+    line printed is another result's): nothing partial is read; the result is unavailable and
+    goes to a person as result-unreadable."""
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    other, _ = _review_result(24, 2000)
+    assert isinstance(result, entry.Whole) and isinstance(other, entry.Whole)
+    full = entry.FULL_MARKER + entry.full_line(other.whole)
+    with FakeCluster() as cluster:
+        job, keeper = _printed_after_three_megabytes(api, cluster, full, message)
+        digest = json.loads(message)["full"]["sha256"]
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, digest) is None
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+        got = _reader(keeper)._whole(REVIEW_STAY, job, message, reply)
+        assert got["outcome"] == "result-unreadable", got
+        assert got["detail"]["person_only"] is True
+        assert "findings" not in got["detail"]
+        assert "matches the digest" in got["detail"]["reason"]
+
+
+@requires_postgres
+def test_case_3_a_small_result_in_the_termination_message_is_read_as_before(api: Api) -> None:
+    """CASE 3. A small result fits the termination message: no full-result line, nothing stored
+    apart, and the lane reads the message's result unchanged."""
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(2, 50)
+    assert not isinstance(result, entry.Whole) and "full" not in json.loads(message)
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        keeper = collector(api, cluster, [{**REVIEW_STAY}])
+        cluster.write(job, "agent", "reviewed\n")
+        cluster.finish(job, message)
+        keeper.run_pass()
+        with api.db() as conn:
+            row = conn.execute("SELECT results FROM sortyard.job_log").fetchone()
+        assert row is not None and row[0] == {}
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": ["kept"]}}
+        assert _reader(keeper)._whole(REVIEW_STAY, job, message, reply) is reply

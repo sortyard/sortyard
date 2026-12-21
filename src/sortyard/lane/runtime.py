@@ -71,6 +71,7 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -166,6 +167,7 @@ from sortyard.lane.worker import (
     Launcher,
     Work,
     WorkerConfig,
+    full_bodies,
 )
 from sortyard.lane.worker import probes as worker_probes
 
@@ -528,6 +530,9 @@ def build(
         used=credential_use,
         acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
+        whole_result=lambda tenant, item, dispatch, job, digest: whole_result(
+            tenant, item, dispatch, job, digest
+        ),
         drained=lambda tenant, item, dispatch, job, status=None: log_drained(
             tenant, item, dispatch, job, status
         ),
@@ -1073,6 +1078,20 @@ def build(
             for step, text in read.items()
             for line in text.splitlines()
         ]
+
+    def whole_result(tenant: str, item: str, dispatch: int, job: str, digest: str) -> str | None:
+        """A dispatch's whole result by the digest its termination message names, kept apart
+        from its log before the cap (sy-whole-result-kept-apart), verified; None: none matches.
+        Without a collector (no mask) no log is kept: the line read from the Job's pod log."""
+        if collector is None:
+            lines = full_log(tenant, item, dispatch, job)
+            if lines is None:
+                raise LookupError("the Job's log could not be read")
+            said = full_bodies(lines)
+            return next((b for b in said if hashlib.sha256(b.encode()).hexdigest() == digest), None)
+        JobLogs(connect).open(tenant, item, dispatch)  # as a collector pass opens it
+        collector.collect(tenant, item, dispatch, stay_open=True)
+        return collector.whole_result(tenant, item, dispatch, digest)
 
     def log_drained(
         tenant: str, item: str, dispatch: int | None, job: str, status: Any = None
