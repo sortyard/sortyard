@@ -936,6 +936,25 @@ def test_ci_github_answering_502_to_every_read_never_holds_the_launch_past_its_b
     assert "CI failures could not be read in full: CI on the head was not read" in made["text"]
 
 
+def test_ci_github_answering_502_to_every_check_listing_never_holds_the_launch() -> None:
+    """The check-run listing, like the branch read, is held to the CI read's own budget, its
+    retries included: a GitHub that answers 502 to every listing never holds the launch."""
+    import time
+
+    from sortyard.services.check_output import CI_SECONDS
+    from tests.fake_github import Fault
+
+    def down(g: Any, head: str) -> None:
+        g.fake.fail_next(*[Fault(502)] * 50, operation="checks/list-for-ref")
+
+    began = time.monotonic()
+    made, _, _ = _fix_brief(
+        "fixing-checks", RED, [("pytest (1/4)", "failure", b"x\n")], arrange=down
+    )
+    assert time.monotonic() - began < CI_SECONDS + 5
+    assert "CI failures could not be read in full: CI on the head was not read" in made["text"]
+
+
 def test_ci_error_lines_are_read_for_the_brief_only_never_for_check_routing() -> None:
     """The check-state adapter's evidence reads FAILED lines as before: an ERROR line is the
     fix brief's alone (check routing is out of scope)."""
