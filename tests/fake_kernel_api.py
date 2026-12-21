@@ -254,6 +254,8 @@ class FakeKernelApi:
         self.mutate: Callable[[str, Any], Any] | None = None
         # Answers requestItemChange refuses (422), as for an item whose pinned table lists none.
         self.refused_answers: set[str] = set()
+        # Operations that answer 503 (the API cannot take them now), each for that many calls.
+        self.unavailable: dict[str, int] = {}
         self.url = "http://fake.invalid"
         self._lock = threading.Lock()
         self._seq = 0
@@ -361,6 +363,9 @@ class FakeKernelApi:
                 if problems:
                     self.violations += [f"{operation.id}: {each}" for each in problems]
                     raise Refused(400, "; ".join(problems))
+                if self.unavailable.get(operation.id, 0) > 0:
+                    self.unavailable[operation.id] -= 1
+                    raise Refused(503, f"{operation.id} is unavailable now")
                 handler = getattr(self, "_" + re.sub(r"([A-Z])", r"_\1", operation.id).lower())
                 status, payload = handler(params, body, role, project)
                 media = "application/json"

@@ -28,7 +28,9 @@ never admits it, then dropped at once) whose incident names the head and the ite
 it (`answered_by`). It is never a fix of its own; it is read back each pass, so the head is
 never filed again, after the item ended and after a restart too. While the item is queued the
 run is put on the item itself as well (`amendItem`: its incident's `heads` and `later_runs`, and
-the `amend` Event on its timeline), so getItem and getItemTimeline show it (SY-DEC-014). An item
+the `amend` Event on its timeline), so getItem and getItemTimeline show it (SY-DEC-014). An
+amendment the API cannot take now (5xx) records nothing, so the next pass asks again; a record
+filed before is no proof the queued item carries the head, which is read from the item. An item
 in work takes no amendment, and every answer the shipped table offers it moves it, so there the
 backlog record alone holds the evidence; the act says so. Nothing is recorded while the
 item is landing (its state is the merge adapter's, read fresh after the run) or has ended: the
@@ -847,6 +849,15 @@ class Act:
     detail: str = ""
 
 
+def _carries(doc: Mapping[str, Any], head: str) -> bool:
+    """Whether a queued item's spec already names a later failing head (its incident's heads)."""
+    spec = doc.get("spec")
+    incident = spec.get("incident") if isinstance(spec, dict) else None
+    if not isinstance(incident, dict):
+        return False
+    return head in [str(h) for h in incident.get("heads") or () if h]
+
+
 @dataclass
 class Observer:
     github: Apps[ActionsGitHub]  # each repository is read as the App that serves it
@@ -1130,10 +1141,9 @@ class Observer:
             if run.head in (here.head, *here.heads) or run.id == here.run:
                 return [self.rank(api, here, repository, run)] if here.open and not here.top else []
             if not here.open:
-                if (repository, workflow.path, run.head) in self.answered or item_id(
-                    repository, workflow.path, run.id
-                ) in self.listed:
-                    return []  # recorded before (an evidence record, or the item's timeline)
+                # Recorded before (an evidence record, or the item's timeline) or not, the item
+                # is read: a queued item not yet carrying the head gets it (an amendment the API
+                # refused for a while is asked again once it recovers).
                 return self.evidence(api, watch, repository, run, here)
             return [self.update(api, watch, repository, token, here, run)]
         # Green after the failure: a newer run, or the failing run itself re-run green (a re-run
@@ -1173,7 +1183,30 @@ class Observer:
         doc = api.item(here.item)
         if doc.get("state") in LANDING or doc.get("state_kind") == "terminal":
             return []
+        recorded = (repository, run.workflow.path, run.head) in self.answered or item_id(
+            repository, run.workflow.path, run.id
+        ) in self.listed
+        carried = _carries(doc, run.head)
         on_item = self._on_item(api, doc, here, run)
+        if on_item is None:
+            # The API could not take the amendment now (5xx): nothing is recorded, so the head
+            # is not answered and the next pass, in this process or a fresh one, asks again.
+            return [
+                Act(
+                    "evidence-deferred",
+                    repository,
+                    run.workflow.path,
+                    here.item,
+                    run.id,
+                    "the item did not take the amendment now: asked again next pass",
+                )
+            ]
+        if recorded:
+            if on_item and not carried:  # recorded before, put on the item only now
+                return [
+                    Act("evidence", repository, run.workflow.path, here.item, run.id, "on the item")
+                ]
+            return []
         body = admission(watch, repository, run)
         path = _safe(_PATH, run.workflow.path, "the workflow")
         head = _safe(_SHA, run.head, "a later head")
@@ -1200,13 +1233,14 @@ class Observer:
         detail = "on the item" if on_item else "item in work: on the backlog record only"
         return [Act("evidence", repository, run.workflow.path, here.item, run.id, detail)]
 
-    def _on_item(self, api: KernelApi, doc: Mapping[str, Any], here: Open, run: Run) -> bool:
+    def _on_item(self, api: KernelApi, doc: Mapping[str, Any], here: Open, run: Run) -> bool | None:
         """The later failing run put on the item itself while it is queued (amendItem): its
         spec's incident names the head (`heads`) and the run (`later_runs`), so getItem shows
         it and the item's timeline has the `amend` Event that wrote it (SY-DEC-014: evidence on
         the item). An item in work takes no amendment (409) and no request that changes
         nothing (the shipped table's answers all move it): its evidence is the backlog record
-        alone. Whether the item now carries it."""
+        alone. Whether the item now carries it; None when the API could not take it now (a
+        5xx answer), so the caller records nothing and asks again next pass."""
         spec = doc.get("spec")
         if doc.get("state_kind") != "queue" or not isinstance(spec, dict):
             return False
@@ -1235,7 +1269,10 @@ class Observer:
         try:
             api.amend(here.item, made, reason)
         except ApiError as error:
-            if error.status not in (409, 422, 503):
+            if error.status >= 500 or error.status == 0:
+                log.warning("evidence for item %s not taken now: %s", here.item, error)
+                return None
+            if error.status not in (409, 422):
                 raise
             log.warning("evidence for item %s not on the item: %s", here.item, error)
             return False

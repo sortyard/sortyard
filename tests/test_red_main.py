@@ -1473,3 +1473,62 @@ def test_review_run_6_finding_1_of_sy_red_main_finding_74dc_later_run_is_on_the_
         assert what == "evidence" and "backlog record only" in detail
         assert w.api.seen("amendItem") == [] and len(records(w.api)) == 1
         w.verify()
+
+
+def test_review_run_6_finding_queued_evidence_amendment_is_retried_after_a_refusal() -> None:
+    """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f-finding-74dc1fa78302283b, the fix
+    round's finding queued-evidence-amendment-never-retried. The API answers 503 to amendItem
+    for a queued admitted fix: nothing is recorded, the act says the evidence is deferred, and
+    the next pass (here a fresh observer, as after a restart) puts the later run on the item
+    once the API takes it: getItem names the head and getItemTimeline has its `amend` Event. A
+    record filed before without the item write (as the release before did on a 503) is not
+    taken as proof: the queued item is amended on the next pass, and the record is not filed
+    again."""
+
+    def amend_events(w: World, item: str) -> list[dict[str, Any]]:
+        timeline = w.observer.apis[LANE].timeline(item)
+        return [e for e in timeline if e["transition"]["name"] == "amend"]
+
+    for outage in (1, 2):
+        with world() as w:
+            w.api.refused_answers = {"resume"}
+            w.github.workflow_run(w.repo, w.workflow, "failure")
+            assert [a.what for a in w.observe()] == ["filed"]
+            (entry,) = triage(w.api)
+            w.api.admit_entry(entry)  # admitted, queued
+            later = w.github.push(w.repo, "main")
+            run = w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+            w.api.unavailable["amendItem"] = outage
+            for _ in range(outage):
+                assert [(a.what, a.item, a.run) for a in w.observe()] == [
+                    ("evidence-deferred", entry, run)
+                ]
+                assert records(w.api) == [] and amend_events(w, entry) == []
+            assert [(a.what, a.item, a.run, a.detail) for a in w.again().run_once()] == [
+                ("evidence", entry, run, "on the item")
+            ]
+            incident = w.observer.apis[LANE].item(entry)["spec"]["incident"]
+            assert later in incident["heads"]
+            assert [r["run"] for r in incident["later_runs"]] == [run]
+            assert len(amend_events(w, entry)) == 1 and len(records(w.api)) == 1
+            assert w.again().run_once() == [] and len(amend_events(w, entry)) == 1
+            w.verify()
+
+    # A record already filed, the item never written (the release before, after a 503): the
+    # queued item gets the run on the next pass, after a restart too; no second record.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry)
+        later = w.github.push(w.repo, "main")
+        run = w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        w.api.admit_entry(entry, "building", "work")  # in work: the record alone
+        assert [a.what for a in w.observe()] == ["evidence"] and len(records(w.api)) == 1
+        w.api.admit_entry(entry)  # queued, as an item the API failed to amend
+        assert [(a.what, a.detail) for a in w.again().run_once()] == [("evidence", "on the item")]
+        assert later in w.observer.apis[LANE].item(entry)["spec"]["incident"]["heads"]
+        assert len(amend_events(w, entry)) == 1 and len(records(w.api)) == 1
+        assert w.again().run_once() == []
+        w.verify()
