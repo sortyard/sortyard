@@ -125,7 +125,10 @@ boundary. Only the product's branch moved, from `sortyard/replica-1-a` to `sy/re
 The boundary is `da69e90f` (green) to `0bfd6edb` (red). #500's body is a merged pull request's and
 can't be edited from a build, so this record holds the root cause and the bisect in its place.
 
-## Text for #500's Bisect section (for a person to paste)
+## Text for #500's Bisect section (pasted by the lead)
+
+The lead pasted the section below into #500's body on 2026-12-21, from `af086bbb`. #500's live
+Bisect section now carries the `da69e90f`/`0bfd6edb` boundary and the link to the full table.
 
 #527's review asks for the boundary results and the full table in #500's own body. A build has no
 GitHub access and #500 is merged, so only a person can edit that body. This is the replacement
