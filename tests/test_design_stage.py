@@ -1098,3 +1098,97 @@ def test_a_draft_whose_whole_deliverable_cannot_be_read_is_a_persons() -> None:
     assert got["detail"]["person_only"] is True and got["detail"]["phase"] == "drafting"
     assert "could not be read" in got["detail"]["reason"]
     assert written == []
+
+
+@requires_postgres
+def test_a_draft_withdrawn_while_it_runs_writes_nothing_and_frees_its_slot(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 12 and 4, end to end: a person withdraws an item whose draft Job is still running; the
+    Job's result, arriving after, writes nothing onto the spec and gives the closed stay no
+    outcome, and the item's slot goes to the item that waited for it."""
+
+    async def scenario() -> None:
+        actions = {"draft": said({"deliverable": MEMO}), "delivery-review": said(ACCEPTED)}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            follow_noncode(w)
+            w.held.update({"MEMO-7", "MEMO-8", "MEMO-9"})
+            for item in ("MEMO-7", "MEMO-8"):
+                assert w.admit(item, spec=NONCODE).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w,
+                    service,
+                    lambda: {w.states().get("MEMO-7"), w.states().get("MEMO-8")} == {"drafting"},
+                    "both drafting",
+                )
+                assert w.admit("MEMO-9", spec=NONCODE).status == 201
+                await settle(w, service)
+                assert w.states().get("MEMO-9") not in ("drafting", "delivery-review")
+                # Its draft Job ends with its deliverable; before the observer looks, a person
+                # withdraws the item (the observer is let pass only after the withdrawal).
+                w.held.discard("MEMO-7")
+                await w.turn()
+                assert ("MEMO-7", "draft") in {(b["item"], b["mode"]) for b in w.ran}
+                body = {"answer": "withdraw", "reason": "a person withdraws the memo"}
+                asked = w.api.ws("POST", "/items/MEMO-7/requests", "operator", body)
+                assert asked.status == 202, asked.body
+                for _ in range(500):
+                    if w.states().get("MEMO-7") == "withdrawn":
+                        break
+                    await asyncio.sleep(0.02)
+                assert w.states().get("MEMO-7") == "withdrawn", w.states()
+                await drive(
+                    w, service, lambda: w.states().get("MEMO-9") == "drafting", "the next item"
+                )
+                await settle(w, service)
+            finally:
+                await service.kill()
+            assert w.states().get("MEMO-7") == "withdrawn"
+            # Its draft Job ran and answered, after the withdrawal: nothing of it was written.
+            assert ("MEMO-7", "draft") in {(b["item"], b["mode"]) for b in w.ran}
+            assert "deliverable" not in latest_spec(w, "MEMO-7")
+            assert "drafted" not in outcomes(w, "MEMO-7")
+            assert "delivery-review" not in w.path("MEMO-7")
+            _code_untouched(w)
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_draft_whose_whole_deliverable_is_lost_goes_to_a_person(tmp_path: pathlib.Path) -> None:
+    """CASE 10, R9, end to end: a draft too big for its termination message names its whole
+    deliverable's digest; when the whole one cannot be read back (its full-result line in the
+    log does not match that digest), nothing is written and the item stops for a person,
+    needs-direction in the phase drafting, with no automatic answer."""
+    from sortyard.lane.worker import FULL_MARKER
+
+    async def scenario() -> None:
+        big = {"artifact": "memo", "text": "y" * 6000}
+        async with world(
+            tmp_path, adopted=None, actions={"draft": said({"deliverable": big})}
+        ) as w:
+            printed = w._printed
+
+            def garbled(job: str, step: str, line: str) -> None:
+                if line.startswith(FULL_MARKER):  # the whole deliverable, not as sealed
+                    line = line.replace("eXl5eXl5", "enp6enp6", 1)  # yyyyyy as zzzzzz
+                printed(job, step, line)
+
+            w._printed = garbled  # type: ignore[method-assign]
+            follow_noncode(w)
+            assert w.admit("MEMO-10", spec=NONCODE).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("MEMO-10") == "escalated", "asked")
+                await settle(w, service)
+            finally:
+                await service.kill()
+            assert [b["mode"] for b in w.ran] == ["draft"]
+            assert "deliverable" not in latest_spec(w, "MEMO-10")
+            assert "needs-direction" in outcomes(w, "MEMO-10")
+            got = w.api.ws("GET", "/items/MEMO-10", "viewer").body
+            assert got["state"] == "escalated" and got["stop"]["phase"] == "drafting", got
+
+    asyncio.run(scenario())

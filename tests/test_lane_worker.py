@@ -3657,7 +3657,15 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
         assert ("launch", "drafting") in seen and ("_serial", "NC-1") in seen
         # Read-only, as a design Job's: its token reads, and no stored credential is mounted.
         assert all(permissions.get("contents") == "read" for _, permissions in w.tokens.minted)
+        # The Job's record keeps a stored credential under `credential` when it was given one
+        # (`Launcher.choice`); the pod it made mounts none, and its env holds only the one
+        # model credential its provider template binds (the Codex login).
         assert "credential" not in made_with(w.cluster.get("job", draft))
+        pod = w.cluster.get("job", draft)["spec"]["template"]["spec"]
+        assert [v for v in pod.get("volumes", ()) if v["name"] == "credential"] == []
+        from sortyard.lane.worker import model_bindings
+
+        assert model_bindings(w.cluster.get("job", draft), config) == ["CODEX_AUTH_JSON"]
         # R4: the kept log's drain (the log read to its end into the kept log, committed) is
         # what lets a Job go; until then, or when that read fails, it is kept.
         from sortyard.lane.jobs import JobsError
