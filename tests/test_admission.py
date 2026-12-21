@@ -1249,6 +1249,19 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
             "no-outcome",
             "unnamed-acceptance",
         ]
+        # A nonblank path to a file the base does not hold yet is a test file named, admitted:
+        # the item's build writes its acceptance test (BUILD_STEPS, one that fails on the base),
+        # so admission asks the spec to name one, never the repository to hold it already.
+        unwritten = {
+            **SPEC,
+            "runner": "platform",
+            "cases": BOUNDED,
+            "acceptance": [{"test": "tests/test_not_written_yet.py", "name": "it counts"}],
+        }
+        assert entry("unwritten", unwritten).status == 201
+        written_later = admit("unwritten")
+        assert written_later.status == 201, written_later.body
+        assert written_later.body["entry"]["warnings"] == []
 
         # CASE 3: the build brief the lane worker delivers to the admitted item's build Job (its
         # ConfigMap) shows the warning, and a spec of thousands of warnings still fits it.
