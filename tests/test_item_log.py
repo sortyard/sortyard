@@ -1,7 +1,8 @@
-"""Acceptance (sy-unagreed-redesign, CASE 3): a design review's objection, the reason of its
-revise outcome, is written to the item's log, so a person reading GET /items/{item}/log sees
-why the review did not agree. Through the real kernel service, engine and ledger, the strict
-fakes and the real worker entry point (tests/runtime_harness), on the design workflow."""
+"""Acceptance (sy-unagreed-redesign, CASE 3; sy-design-routing-narrow, CASE 4): a design
+review's objection, the reason of its revise outcome, is read through the item's findings
+(GET /items/{item}/findings), never copied onto a dispatch's log; the log notes the kernel
+writes are kept to the dispatch's cap. Through the real kernel service, engine and ledger,
+the strict fakes and the real worker entry point (tests/runtime_harness), on the design workflow."""
 
 from __future__ import annotations
 
@@ -43,7 +44,9 @@ def logged(w: World, item: str, dispatch: int) -> list[str]:
 
 
 @requires_postgres
-def test_the_design_reviews_objection_is_in_the_item_log(tmp_path: pathlib.Path) -> None:
+def test_the_design_reviews_objection_is_in_the_item_findings_not_its_log(
+    tmp_path: pathlib.Path,
+) -> None:
     async def scenario() -> None:
         second = {**DESIGN, "place": "src/widget/job.py: job()"}
         actions = {
@@ -63,16 +66,19 @@ def test_the_design_reviews_objection_is_in_the_item_log(tmp_path: pathlib.Path)
                 await service.kill()
             reviews = [b["dispatch"] for b in w.ran if b["mode"] == "design-review"]
             assert len(reviews) == 2, [b["mode"] for b in w.ran]
-            # Each review's objection, on that review's log: the revision it asked for and the
-            # one that stopped for a person (unagreed), once each.
-            for dispatch, reason in zip(reviews, (FIRST, SECOND), strict=True):
+            # No kernel note copies an objection onto a review's dispatch log (R7,
+            # sy-design-routing-narrow): the log holds what the Job printed, as for every Job.
+            for dispatch in reviews:
                 lines = logged(w, "RISKY-L", dispatch)
-                told = f"design-review asked for a revision: {reason}"
-                assert [line for line in lines if line == told] == [told], lines
-            # The default read (the latest dispatch with a log) shows the last objection.
-            latest = w.api.ws("GET", "/items/RISKY-L/log", "viewer").body
-            told = f"design-review asked for a revision: {SECOND}"
-            assert any(line["text"] == told for line in latest["lines"]), latest
+                assert not any("asked for a revision" in line for line in lines), lines
+            # Each objection is its review's one finding, read through the item's findings.
+            found = w.api.ws("GET", "/items/RISKY-L/findings", "viewer")
+            assert found.status == 200, found.body
+            designed = {
+                r["dispatch"]: r for r in found.body["rounds"] if r["kind"] == "design-review"
+            }
+            for dispatch, reason in zip(reviews, (FIRST, SECOND), strict=True):
+                assert [f["text"] for f in designed[dispatch]["findings"]] == [reason]
             w.verify()
 
     asyncio.run(scenario())
