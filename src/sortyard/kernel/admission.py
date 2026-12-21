@@ -587,17 +587,22 @@ def held_rules(holds: Any) -> list[str]:
     return found
 
 
+#: A red-main fix entry's evidence (`sortyard.services.red_main`): data read from GitHub.
+INCIDENT_KEY = "incident"
+
+
 def declared_holds(spec: Mapping[str, Any]) -> list[str]:
     """The one rule of what is risky (SY-DEC-046): every doctrine rule a spec declares it holds,
     those its `holds` field names and those a `Holds:` line names wherever it starts a line of
     any other text of the spec (RUNNER-DOCTRINE: credential, evidence, chart and RBAC work lists
     "Holds: R1, R4" next to its cases). Prose that is not such a line is not read, so mentioning
     R2 is not holding it, and "Holds: none" holds none. A design the workflow wrote (`design`)
-    is not the item's declaration and is not read."""
+    is not the item's declaration and is not read, nor is a red-main entry's `incident` (what
+    GitHub showed of a failing run: repository-written commit subjects and test names, data,
+    never a declaration; sy-red-main-watch-sortyard)."""
     found = held_rules(spec.get("holds"))
-    for text in _strings(
-        {k: v for k, v in spec.items() if k not in ("holds", DESIGN_KEY, DELIVERABLE_KEY)}
-    ):
+    unread = ("holds", DESIGN_KEY, DELIVERABLE_KEY, INCIDENT_KEY)
+    for text in _strings({k: v for k, v in spec.items() if k not in unread}):
         for line in _HOLDS_LINE.findall(text):
             found += [rule for rule in held_rules(line) if rule not in found]
     return found

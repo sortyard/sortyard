@@ -325,6 +325,7 @@ class FakeRepo:
     refs: dict[str, str]
     commits: dict[str, list[str]] = field(default_factory=dict)  # a commit's parents
     signed: set[str] = field(default_factory=set)  # the commits GitHub made and signed
+    messages: dict[str, str] = field(default_factory=dict)  # a commit's message, when set
     methods: set[str] = field(default_factory=lambda: {"merge", "squash", "rebase"})
     required: dict[str, list[str]] = field(default_factory=dict)
     strict: set[str] = field(default_factory=set)
@@ -1216,8 +1217,12 @@ class FakeGitHub:
             "behind_by": len(behind),
             "total_commits": len(ahead),
             # Oldest first, as GitHub lists them.
+            # GitHub pages a comparison's commits (`per_page`, `page`; at most 250 in all).
             "commits": [
-                self._commit(repo, sha) for sha in ahead[::-1][: int(query.get("per_page", 30))]
+                self._commit(repo, sha)
+                for sha in ahead[::-1][:250][
+                    (int(query.get("page", 1)) - 1) * int(query.get("per_page", 250)) :
+                ][: int(query.get("per_page", 250))]
             ],
         }
 
@@ -1244,7 +1249,7 @@ class FakeGitHub:
                 "author": None,
                 "committer": None,
                 "comment_count": 0,
-                "message": "a change",
+                "message": repo.messages.get(sha, "a change"),
                 "tree": {"sha": sha, "url": f"{url}/git/trees/{sha}"},
                 "url": f"{url}/git/commits/{sha}",
             },
