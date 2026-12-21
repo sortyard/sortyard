@@ -924,9 +924,10 @@ class HttpGitHub:
 
     def _graphql(self, token: Token, query: str, variables: Mapping[str, Any]) -> Any:
         """One GraphQL call; GitHub's `errors` (answered with 200) are a `GitHubError`: a 422
-        (a refusal) only when the reply carries no data at all, every field of it null; a
-        partial reply (`errors` beside a field GitHub did answer: a mutation it took, say) is
-        no refusal, and is a 0 (the answer does not say what happened)."""
+        (a refusal) only when the reply carries no data at all, every field of it null, and no
+        error is of a field below a root field; a partial reply (`errors` beside a field GitHub
+        did answer, or of a field below one it ran: a mutation it took, say) is no refusal, and
+        is a 0 (the answer does not say what happened)."""
         body = {"query": query, "variables": dict(variables)}
         reply = self._call("POST", GRAPHQL, token.value, body=body)
         errors = reply.get("errors") if isinstance(reply, Mapping) else None
@@ -942,7 +943,19 @@ class HttpGitHub:
             # an `enqueuePullRequest` it accepted, with an error in a field of its answer, is
             # not read as a refusal, which would clear the head's saved enqueue.
             answered = isinstance(data, Mapping) and any(v is not None for v in data.values())
-            status = 0 if answered or (data is not None and not isinstance(data, Mapping)) else 422
+            # A field error below a root field (its path longer than that field) means GitHub
+            # ran the root field's resolver, the mutation taken: a non-null field's error nulls
+            # its parents up to the root (`{"enqueuePullRequest": null}`), and that is no
+            # refusal either. Only errors of the root field itself, or of no field, refuse, and
+            # a reply with no `data` at all (a request GitHub never executed) always does.
+            below = "data" in reply and any(
+                isinstance(each, Mapping)
+                and isinstance(each.get("path"), list)
+                and len(each["path"]) > 1
+                for each in (errors if isinstance(errors, list) else [])
+            )
+            garbled = data is not None and not isinstance(data, Mapping)
+            status = 0 if answered or below or garbled else 422
             raise GitHubError(status, "POST", GRAPHQL, shown[:300])
         if not isinstance(reply, Mapping) or not isinstance(reply.get("data"), Mapping):
             raise GitHubError(0, "POST", GRAPHQL, "the reply does not have the shape")

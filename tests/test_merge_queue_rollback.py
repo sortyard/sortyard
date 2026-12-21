@@ -313,3 +313,90 @@ def test_a_partial_enqueue_answer_never_lets_a_retry_re_enqueue_a_removed_head()
     assert states[states.index("merging") :] == ["merging", "merging", "decision", "escalated"]
     assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
     assert "MANUAL" in str(fakes.questions[-1])
+
+
+@requires_postgres
+@pytest.mark.parametrize("order", ["answer-after-expiry", "retry-while-pending"])
+def test_a_pending_partial_enqueue_answer_never_lets_a_retry_re_enqueue_a_removed_head(
+    order: str,
+) -> None:
+    """CASE 2 at the GitHub boundary (review run 6 finding 0, round 4): GitHub takes the
+    observer's enqueue and its answer is still on its way while an operator removes the head
+    and the merging stay's dispatch expires. The answer, when it lands, is partial as GitHub's
+    schema gives it (a field error in the nullable `headCommit`, the payload present): no
+    refusal, so the head's saved enqueue is kept. Whether that answer is handled before the new
+    dispatch reads GitHub (`answer-after-expiry`) or after its retry (`retry-while-pending`),
+    the new dispatch sends no second enqueue for the same SHA and the item reaches a person
+    with the manual removal named (no-progress)."""
+    import threading
+
+    from tests.test_github_contract import REPO, _item_states, _queue_flow, asyncio_sleep
+
+    error = {
+        "type": "FORBIDDEN",
+        "path": ["enqueuePullRequest", "mergeQueueEntry", "headCommit"],
+        "message": "Resource not accessible by integration",
+    }
+    taken, release = threading.Event(), threading.Event()
+    answers: list[Any] = []
+
+    def ended(k: Any, fake: Any) -> bool:
+        return _item_states(k.fakes)[-1:] == ["escalated"] or _enqueues(fake) > 1
+
+    async def until_ended(k: Any, fake: Any) -> None:
+        for _ in range(4):
+            if ended(k, fake):
+                break
+            await k.clock.advance(timedelta(minutes=31))
+            for _ in range(40):
+                if ended(k, fake):
+                    break
+                await asyncio_sleep()
+
+    async def play(k: Any, fake: Any, pull: Any, observe: Any, settled: Any) -> Any:
+        await settled()
+        assert pull.queued is None and _enqueues(fake) == 0  # still calculating mergeability
+        fake.partial_enqueues.append([error])
+        fake.held_enqueue = (taken, release)
+        look = asyncio.ensure_future(observe())
+        try:
+            while not taken.is_set():
+                await asyncio_sleep()
+            assert _enqueues(fake) == 1 and pull.queued is not None  # GitHub took it
+            fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes it
+            if order == "answer-after-expiry":
+                # The dispatch expires; whatever runs after it waits at GitHub until the
+                # observer's pending answer has landed and been handled.
+                fake.gate = gate = threading.Event()
+                expiry = asyncio.ensure_future(k.clock.advance(timedelta(minutes=31)))
+                for _ in range(200):
+                    if fake.gated:
+                        break
+                    await asyncio_sleep()
+                assert fake.gated, "nothing ran after the dispatch expired"
+                release.set()
+                with pytest.raises(GitHubError) as raised:  # partial: no refusal
+                    await look
+                answers.append(raised.value.status)
+                fake.gate = None
+                gate.set()
+                await expiry
+            await until_ended(k, fake)
+        finally:
+            release.set()
+            if fake.gate is not None:
+                fake.gate.set()
+        if order == "retry-while-pending":
+            with pytest.raises(GitHubError) as raised:  # partial: no refusal
+                await look
+            answers.append(raised.value.status)
+        assert _enqueues(fake) == 1 and pull.queued is None  # never enqueued again
+        return None
+
+    _, fakes, _ = _queue_flow(play, computing=1)
+    assert answers == [0]
+    assert len(_dispatches(fakes)) == 2, fakes.calls_for("merging")
+    states = _item_states(fakes)
+    assert states[states.index("merging") :] == ["merging", "merging", "decision", "escalated"]
+    assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
+    assert "MANUAL" in str(fakes.questions[-1])
