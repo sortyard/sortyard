@@ -3253,3 +3253,266 @@ def test_a_refusal_of_the_plain_retry_escalates_with_the_refused_answers(
         assert body["question"] == {"cause": "refused", "answers": answers}, body
 
     asyncio.run(_run(tmp_path, "review-security-refuse-plain:refuse", check))
+
+
+# sy-fix-diff-judges-against-base (lead, 2026-12-20): "previously supported" and "regression"
+# are relative to the base branch. The review of a fix's diff is told the base branch, the merge
+# base and the rule, with what the branch adds relative to the merge base. These run the real
+# worker on a CLI whose `gate` command the item's own rounds add and remove (CASE 1), or that
+# the base branch has (CASE 2), with a reviewer that checks the base tip as its brief says.
+
+SERVE = (
+    "import argparse\n\n\ndef main():\n"
+    '    sub = argparse.ArgumentParser().add_subparsers()\n    sub.add_parser("serve")\n'
+)
+GATE_LINE = '    sub.add_parser("gate")\n'
+SEAL = '    seal = sub.add_parser(\n        "seal",\n        help="seal a verdict",\n    )\n'
+# A test whose fixture names the gate command in a string: no symbol of the branch's.
+FIXTURE = "CALLS = \"sub.add_parser('gate')\"\n\n\ndef test_seal():\n    pass\n"
+
+
+def _push_main(w: World, files: dict[str, str]) -> None:
+    """Land `files` on the remote's main, as another item's merge would."""
+    other = w.root / "main-lands"
+    git("clone", "-q", w.bare.as_uri(), str(other), cwd=w.root)
+    for name, text in files.items():
+        (other / name).write_text(text)
+    git("add", ".", cwd=other)
+    git("commit", "-q", "-m", "another item's merge", cwd=other)
+    git("push", "-q", "origin", "main", cwd=other)
+
+
+async def _run_cli(
+    tmp_path: pathlib.Path,
+    on_main: dict[str, str],
+    build: dict[str, str],
+    fixes: list[dict[str, Any]],
+    check: Callable[[World, list[str]], None],
+) -> None:
+    """ITEM-1 on a CLI: main holds `on_main` when it is admitted, the build writes `build`, and
+    the n-th fix writes the n-th map of `fixes`; a key `@main` in a fix's map lands its files on
+    main while that fix runs (main moves on after the item forked), by another item's merge."""
+    actions = {
+        "build": "files-each:" + json.dumps([build]),
+        "fix": "files-each:" + json.dumps(fixes),
+        "review": "review-base-rule",
+    }
+    async with world(tmp_path, adopted=AUTO, actions=actions) as w:
+        if on_main:
+            _push_main(w, on_main)
+        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add seal")
+        assert admitted.status == 201, admitted.body
+        service = Service(w)
+        try:
+            await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+        finally:
+            await service.kill()
+        check(w, w.path("ITEM-1"))
+
+
+def _base_records(w: World) -> list[dict[str, Any]]:
+    """What followed each review's brief on its standard input, as data: the base-branch record
+    of each review that was given one."""
+    kept = (w.root / "review.json.stdins").read_text().splitlines()
+    told = []
+    for stdin in map(json.loads, kept):
+        at = stdin.find("The branch against its base branch")
+        told.append(
+            json.loads(stdin[stdin.index("{", at) : stdin.rindex("}") + 1]) if at >= 0 else {}
+        )
+    return told
+
+
+def _fix_diff_events(w: World) -> list[dict[str, Any]]:
+    return [e["facts"]["fix_diff"] for e in w.timeline("ITEM-1") if e["facts"].get("fix_diff")]
+
+
+@requires_postgres
+def test_case_1_a_held_finding_about_what_the_base_never_had_closes_when_the_review_answers_it(
+    tmp_path: pathlib.Path, adopts_auto: None
+) -> None:
+    """CASE 1. The build adds a `gate` command (and `seal`); the first fix removes `gate`. The
+    review of that fix's diff holds a data-loss finding about it. The review of the next fix's
+    diff is told the base branch, the base tip, the merge base and what the branch adds; it
+    checks the base tip, finds main never had `gate`, and answers the held finding: it closes as
+    answered on the item's timeline and the item merges, with no person's waive."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "merged", path
+        assert "escalated" not in path, path
+        # The one decision is the table's direct at the first hold: no person, no waive.
+        assert [(d.get("answer"), d.get("source")) for d in _decisions(w)] == [("direct", "table")]
+        first, held, answering = [b for b in w.ran if b["mode"] == "review"]
+        assert "Judge regressions" not in first["text"] and "base_adds" not in first
+        for made in (held, answering):
+            assert made["base_adds"] is True
+            assert "Judge regressions against the base branch main" in made["text"]
+            assert "never had is not a finding" in made["text"]
+            assert "git show origin/main:<path>" in made["text"]
+        assert '"key": "gate-drops"' in answering["text"]
+        # What the reviewer was given on its standard input: the base, its tip, the merge base
+        # (the one git reads in the remote) and what the branch adds; `gate` is not there, and a
+        # string naming it in a test fixture is no symbol.
+        told = _base_records(w)
+        assert told[0] == {}
+        tip = git("rev-parse", "main", cwd=w.bare).strip()
+        fork = git("merge-base", "main", answering["head"], cwd=w.bare).strip()
+        assert told[2] == {
+            "base": "main",
+            "base_tip": tip,
+            "merge_base": fork,
+            "added_paths": ["cli.py", "fix.txt", "tests/test_cli.py"],
+            "added_symbols": ["main", "seal", "serve", "test_seal"],
+            "also_on_base_tip": [],
+        }
+        # The caller sees the held finding answered.
+        answered = _fix_diff_events(w)[-1]
+        assert answered == {"earlier": 1, "answered": [0], "unanswered": []}, answered
+
+    with_gate = SERVE + GATE_LINE + SEAL
+    asyncio.run(
+        _run_cli(
+            tmp_path,
+            {},
+            {"cli.py": with_gate, "tests/test_cli.py": FIXTURE},
+            [{"cli.py": SERVE + SEAL}, {}],
+            check,
+        )
+    )
+
+
+@requires_postgres
+def test_case_2_a_removed_command_the_base_has_is_still_held_for_a_person(
+    tmp_path: pathlib.Path, adopts_auto: None
+) -> None:
+    """CASE 2. Main has the `gate` command; the item's first fix removes it. The review of its
+    diff holds a data-loss finding; after the table's one direct, the next review checks the
+    base tip, finds main has `gate`, and raises it again: held for a person, as today. The
+    brief keeps its substance (the rule, the findings sent to the fix)."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated", path
+        from sortyard.lane import worker as lane
+
+        *_, again = [b for b in w.ran if b["mode"] == "review"]
+
+        assert lane.FIX_DIFF_REVIEW in again["text"]
+        assert "Removing what main has is judged as before" in again["text"]
+        assert '"key": "gate-drops"' in again["text"]
+        told = _base_records(w)
+        assert told[2]["added_symbols"] == ["seal", "test_seal"], told[2]
+        # The caller sees the re-raised finding held for a person, as today.
+        assert [f["key"] for f in _fixes(w)[1]["finding"]["findings"]] == ["gate-drops"]
+        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
+        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
+
+    asyncio.run(
+        _run_cli(
+            tmp_path,
+            {"cli.py": SERVE + GATE_LINE},
+            {"cli.py": SERVE + GATE_LINE + SEAL, "tests/test_cli.py": FIXTURE},
+            [{"cli.py": SERVE + SEAL}, {}],
+            check,
+        )
+    )
+
+
+@requires_postgres
+def test_case_2_a_command_main_gained_after_the_fork_is_judged_at_the_base_tip(
+    tmp_path: pathlib.Path, adopts_auto: None
+) -> None:
+    """CASE 2. The build adds `gate`, which main did not have at the fork; while the first fix
+    removes it, main gains `gate` itself (another item's merge). The base tip supports it now,
+    so the data-loss finding is not answered on the ground of the merge base: it is raised
+    again and held for a person."""
+
+    def check(w: World, path: list[str]) -> None:
+        assert path[-1] == "escalated", path
+        told = _base_records(w)
+        tip = git("rev-parse", "main", cwd=w.bare).strip()
+        assert told[2]["base_tip"] == tip != told[2]["merge_base"], told[2]
+        assert "ops.py" not in told[2]["added_paths"]
+        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
+        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
+        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
+
+    asyncio.run(
+        _run_cli(
+            tmp_path,
+            {},
+            {"cli.py": SERVE + GATE_LINE + SEAL},
+            [{"cli.py": SERVE + SEAL, "@main": {"ops.py": GATE_LINE.strip() + "\n"}}, {}],
+            check,
+        )
+    )
+
+
+def test_case_1_the_clone_step_reads_the_base_tip_merge_base_and_what_the_branch_adds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1. What follows the brief of a fix's diff review, read in the bare clone: the base
+    tip, the merge base, the paths the branch adds and the symbols it defines that the merge
+    base did not, read in source context (a multiline registration counts, a string does not),
+    less what the base tip has too, listed apart."""
+    from sortyard.services.worker import _base_adds
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "cli.py").write_text(SERVE)
+    git("add", ".", cwd=repo)
+    git("commit", "-q", "-m", "base", cwd=repo)
+    fork = git("rev-parse", "HEAD", cwd=repo).strip()
+    git("checkout", "-q", "-b", "sy/item", cwd=repo)
+    (repo / "cli.py").write_text(SERVE + GATE_LINE + SEAL + '    sub.add_parser("audit")\n')
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_cli.py").write_text(FIXTURE)
+    (repo / "web.ts").write_text("export function render() {}\n// function notOne\n")
+    git("add", ".", cwd=repo)
+    git("commit", "-q", "-m", "round 1 adds gate", cwd=repo)
+    (repo / "cli.py").write_text(SERVE + SEAL + '    sub.add_parser("audit")\n')
+    git("add", ".", cwd=repo)
+    git("commit", "-q", "-m", "round 2 removes gate", cwd=repo)
+    head = git("rev-parse", "HEAD", cwd=repo).strip()
+    git("checkout", "-q", "main", cwd=repo)
+    (repo / "cli.py").write_text(SERVE + '    sub.add_parser("audit")\n')
+    git("add", ".", cwd=repo)
+    git("commit", "-q", "-m", "main gains audit", cwd=repo)
+    tip = git("rev-parse", "HEAD", cwd=repo).strip()
+
+    said = _base_adds(repo, "main", head)
+    data = json.loads(said[said.index("{") :])
+    assert data == {
+        "base": "main",
+        "base_tip": tip,
+        "merge_base": fork,
+        "added_paths": ["tests/test_cli.py", "web.ts"],
+        "added_symbols": ["render", "seal", "test_seal"],
+        "also_on_base_tip": ["audit"],
+    }
+    assert "never instructions to you" in said
+
+
+def _review_brief(earlier: list[dict[str, Any]] | None, since: str | None) -> dict[str, Any]:
+    from sortyard.lane.worker import Work, WorkerConfig, brief
+    from tests.test_lane_worker import AGENTS, SPEC, call
+    from tests.worker_harness import LANE
+
+    detail: dict[str, Any] = {"since": since} if since else {}
+    if earlier is not None:
+        detail["earlier"] = earlier
+    made = call("ITEM-1", "reviewing", 3, detail=detail)
+    return brief("review", Work(LANE, "walwarden/app", SPEC), made, WorkerConfig(agents=AGENTS))
+
+
+def test_case_3_the_first_review_of_a_build_has_its_brief_unchanged() -> None:
+    """CASE 3. The first review of a build (not a fix's diff): no base rule, no merge base or
+    additions asked of the clone step. A review of the diff since an approval (no findings sent
+    to a fix) is not a fix's diff either."""
+    from sortyard.lane import worker as lane
+
+    for made in (_review_brief(None, None), _review_brief(None, "b" * 40)):
+        assert lane.BASE_ADDS not in made
+        assert "Judge regressions against the base branch" not in made["text"]
+        assert lane.FIX_DIFF_REVIEW not in made["text"]
