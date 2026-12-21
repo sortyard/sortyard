@@ -34,7 +34,7 @@ from sortyard.api import handlers
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import GRANTED_HELD, register, start_item, workflow_id
+from sortyard.kernel.item import APPROVED, GRANTED_HELD, register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_text
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
@@ -147,6 +147,10 @@ def review(head: str, *findings: dict[str, Any]) -> dict[str, Any]:
     return {"outcome": "findings", "detail": detail}
 
 
+def green(head: str) -> dict[str, Any]:
+    return {"outcome": "green", "detail": {"head": head}}
+
+
 def unresolved(head: str, *places: int) -> dict[str, Any]:
     """A one-pass fix that left findings without a settling answer (sortyard.services.worker)."""
     codes = ",".join("d" if n in places else "f" for n in range(max(places) + 1))
@@ -223,17 +227,53 @@ def path_of(api: Api, item: str) -> list[str]:
     return [state for state, _ in runs_of(api, item)]
 
 
+class MergeGate:
+    """The scripted owners, with a merge owner that merges as the merge adapter does
+    (sortyard.lane.github, R9): a stay that names its approved head (`approved_head`, a level 9
+    table's) is merged only when that is the live head, the last one a build or fix reported,
+    and its checks reported it green. Any other goes back to a review of the live head
+    (`unreviewed`), whatever the script says, so a test using it merges no head nobody
+    authorized."""
+
+    def __init__(self, owners: Owners) -> None:
+        self.owners = owners
+        self.live: str | None = None
+        self.green: set[str] = set()
+
+    def owner(self, call: Mapping[str, Any]) -> Any:
+        reply = self.owners.owner(call)
+        state, stay = call["state"], call.get("detail") or {}
+        got = (reply or {}).get("detail") or {}
+        if state in ("building", "fixing") and isinstance(got.get("head"), str):
+            self.live = got["head"]
+        if state.startswith("checking") and (reply or {}).get("outcome") == "green":
+            head = got.get("head", stay.get("head"))
+            if isinstance(head, str):
+                self.green.add(head)
+        if state != "merging" or (reply or {}).get("outcome") != "merged":
+            return reply
+        if APPROVED not in stay or self.live is None:
+            return reply  # a stay before the gate, or a script that names no head: as scripted
+        approved = stay[APPROVED]
+        if approved == self.live and approved in self.green:
+            return reply
+        return {"outcome": "unreviewed", "detail": {"head": self.live}}
+
+
 def answered(
     item: str,
     script: dict[str, list[Any]],
     ask: Callable[[Api], Any],
     until_state: str,
     before: Callable[[Api], Any] | None = None,
+    gate: bool = False,
 ) -> dict[str, Any]:
     """Admit `item` through the API (after `before`, given the API, runs), run it on the
     owners' `script` until it is escalated, send what `ask` sends, and run it until it is in
-    `until_state`. What was answered, and the path."""
+    `until_state`. With `gate`, the merge owner merges as the merge adapter does (MergeGate).
+    What was answered, and the path."""
     owners = Owners(script={f"{item}/{state}": list(r) for state, r in script.items()})
+    owner = MergeGate(owners).owner if gate else owners.owner
 
     async def scenario() -> dict[str, Any]:
         async with time_skipping_engine() as skipping:
@@ -243,7 +283,7 @@ def answered(
             api = await asyncio.to_thread(next, serving)
             running.conninfo = api.conninfo
             registry = Registry()
-            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+            by_owner = {s.owner: owner for s in shipped().states.values() if s.owner}
             record = Ledger(functools.partial(psycopg.connect, api.conninfo)).record
             register(registry, owners=by_owner, decide=running.decide, record=record)
             worker = asyncio.create_task(skipping.engine.run_worker(registry))
@@ -1518,13 +1558,22 @@ def test_case2_an_operators_closing_of_a_cut_held_review_merges_on_a_table_listi
             {"outcome": "unanswered-after-fix", "detail": hold},
         ],
         "fixing": [{"outcome": "fixed", "detail": {"head": B}}],
-        # The merge adapter sends the fix's head to the review of its diff (T2).
-        "merging": [{"outcome": "unreviewed", "detail": {"head": B}}],
+        # The fix's head B is green before its review and again after the waiver. The merge
+        # owner is the merge adapter's gate (MergeGate): it sends B, which no review approved,
+        # to the review of its diff (T2), and merges only a stay authorizing B.
+        "checking-after-fix": [green(B), green(B)],
     }
-    ran = answered(item, script, send(item, closing), "merged", before=without_answers)
+    ran = answered(item, script, send(item, closing), "merged", before=without_answers, gate=True)
     assert ran["reply"].status == 202, ran["reply"].body
     path = ran["path"]
     assert path[-1] == "merged", path
+    # The waiver is what authorized the held head: the merge before it named no approval, the
+    # one after it names B, after green checks on B.
+    merges = [call for call in ran["calls"] if call["state"] == "merging"]
+    assert [call["detail"][APPROVED] for call in merges] == [None, B], merges
+    after_waiver = ran["calls"][ran["calls"].index(merges[0]) + 1 :]
+    checked = [call["state"] for call in after_waiver].index("checking-after-fix")
+    assert after_waiver[checked]["detail"]["head"] == B, after_waiver
     assert path.count("escalated") == 1 and path.count("reviewing") == 2, path
     after = path[path.index("escalated") + 1 :]
     assert "reviewing" not in after and "fixing" not in after, path
