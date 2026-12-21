@@ -1136,3 +1136,120 @@ def test_a_reporting_pod_still_running_is_kept_unavailable_before_another_pods_l
         keeper.run_pass()
         assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, None)
         assert kept_whole_result(connect(api), keeper, WS, SEEDED, 1, job, digest) is None
+
+
+class _OnceReadable:
+    """A Kubernetes API whose log of the pod `pod` is read once, then cannot be read again (the
+    kubelet refuses it, or the node is gone): every later read of it fails."""
+
+    def __init__(self, jobs: KubeJobs) -> None:
+        self._jobs = jobs
+        self.pod: str | None = None
+        self.reads = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._jobs, name)
+
+    def logs(self, name: str, since: Any, limit: int, pod: str | None = None) -> Any:
+        if self.pod is not None and pod == self.pod:
+            self.reads += 1
+            if self.reads > 1:
+                raise OSError("the reporting pod's log could not be read again")
+        return self._jobs.logs(name, since, limit, pod=pod)
+
+
+@requires_postgres
+def test_a_reporting_pods_mismatch_a_read_saw_reaches_a_person_though_its_log_is_not_read_again(
+    api: Api,
+) -> None:
+    """Review run 6 of the kept-apart follow-up (findings 0 and 1). The review's push container
+    has ended naming a digest its own full-result line does not match, while its pod is not
+    final; a failover Job of the dispatch printed the line with that digest. The collector reads
+    the reporting pod's mismatching line once, and its log cannot be read again after. That read
+    is the pod's answer: it is kept unavailable, and the lane's reader, wired as the lane runtime
+    wires it, gives result-unreadable (a person decides, R9), never the other pod's line."""
+    from sortyard.lane.runtime import kept_whole_result
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    digest = json.loads(message)["full"]["sha256"]
+    _, fitting = _review_result(1, 10)
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        failover = f"{job}-f1"
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        labels = {ITEM_LABEL: item_label(WS, SEEDED), DISPATCH_LABEL: "1"}
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        plain.launch(
+            manifest(failover, LANE, config, 1800, labels), brief="{}", token=str, stamp="1"
+        )
+        jobs = _OnceReadable(plain)
+        keeper = LogCollector(
+            jobs=jobs,
+            logs=JobLogs(connect(api)),
+            stays=lambda: [REVIEW_STAY],
+            mask=masked,
+        )
+        cluster.write(failover, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
+        cluster.finish(failover, fitting)
+        keeper.run_pass()
+        other = {"verdict": "findings", "findings": [{"key": "o", "text": "x", "kind": "other"}]}
+        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(other)}\n")
+        cluster.finish(job, message, running=["agent"])
+        status = plain.results(job)
+        assert status is not None
+        jobs.pod = status.pods[0].name
+        keeper.run_pass()
+        assert jobs.reads >= 2  # its log was read once, and then refused
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, None)
+
+        def whole(tenant: str, item: str, dispatch: int, name: str, named: str) -> Any:
+            return kept_whole_result(connect(api), keeper, tenant, item, dispatch, name, named)
+
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+        got = _reader(keeper, whole)._whole(REVIEW_STAY, job, message, reply)
+        assert got["outcome"] == "result-unreadable", got
+
+
+@requires_postgres
+def test_a_lookup_takes_no_dispatch_line_for_a_listed_reporting_pod_with_nothing_kept(
+    api: Api,
+) -> None:
+    """Review run 6 of the kept-apart follow-up (finding 1). A listed pod of the review's Job
+    names the digest, but nothing is kept for it (the dispatch's row refuses it), while the
+    dispatch's kept log holds a matching line a failover Job printed. The lookup the lane
+    runtime wires takes that pod's own answer, never a line the dispatch's log holds (whose
+    lines say no pod): the lane's reader gives result-unreadable (a person decides, R9)."""
+    from sortyard.lane.runtime import kept_whole_result
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    _, fitting = _review_result(1, 10)
+    digest = json.loads(message)["full"]["sha256"]
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        failover = f"{job}-f1"
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        labels = {ITEM_LABEL: item_label(WS, SEEDED), DISPATCH_LABEL: "1"}
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        plain.launch(
+            manifest(failover, LANE, config, 1800, labels), brief="{}", token=str, stamp="1"
+        )
+        keeper = LogCollector(
+            jobs=plain, logs=_Refusing(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        cluster.write(failover, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
+        cluster.finish(failover, fitting)
+        other = {"verdict": "findings", "findings": [{"key": "o", "text": "x", "kind": "other"}]}
+        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(other)}\n")
+        cluster.finish(job, message)
+        keeper.run_pass()
+        keeper.run_pass()
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (False, None)
+
+        def whole(tenant: str, item: str, dispatch: int, name: str, named: str) -> Any:
+            return kept_whole_result(connect(api), keeper, tenant, item, dispatch, name, named)
+
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+        got = _reader(keeper, whole)._whole(REVIEW_STAY, job, message, reply)
+        assert got["outcome"] == "result-unreadable", got

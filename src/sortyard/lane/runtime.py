@@ -1217,6 +1217,18 @@ def kept_whole_result(
     # another pod printed never makes it good.
     if JobLogs(connect).unavailable(tenant, item, dispatch, job, digest):
         return None
+    # A pod of the Job listed now names this digest, yet nothing is kept for it (its log could
+    # not be read whole, its record not written yet): its own line, not one the dispatch's log
+    # holds (whose lines say no pod, a sibling's or another Job's), is its answer, so none is
+    # taken for it (a person decides, R9). Unknown (the listing failed): none either.
+    try:
+        reporting = collector.named_by_pod(job, digest)
+    except Exception as error:
+        raise failed or error from None
+    if reporting:
+        if failed is not None:
+            raise failed
+        return None
     # No record kept apart matches the digest asked for (whatever other pods kept: the pod
     # that named it may have gone, or the Job was collected before 0056): its full-result
     # line, kept in the dispatch's log as before, is read from there, verified by the same

@@ -460,7 +460,12 @@ class LogCollector:
         # person decides, R9), never made good by a line another pod printed.
         own = bool(seen)
         if body is None:
-            read = self._jobs.logs(job, {}, READ_CAP, pod=pod.name)
+            try:
+                read = self._jobs.logs(job, {}, READ_CAP, pod=pod.name)
+            except Exception:
+                if not own:
+                    raise
+                read = None  # its own mismatching line, seen already, is its answer
             if read is not None:
                 text = read.get(RESULT_CONTAINER, "")
                 body = _matching(_printed_bodies(text), named)
@@ -472,8 +477,16 @@ class LogCollector:
             # made good only by its own line, never by a line another pod printed.
             logged = self._logs.printed(tenant, item, dispatch, RESULT_CONTAINER, FULL_MARKER)
             body = _matching(full_bodies((RESULT_CONTAINER, text) for text in logged), named)
-        if body is None and (read is None or not read.get(RESULT_CONTAINER, "").strip()):
-            return False  # nothing read of its push log now: not evidence it printed none
+        if (
+            body is None
+            and not own
+            and (read is None or not read.get(RESULT_CONTAINER, "").strip())
+        ):
+            # Nothing read of its push log now: not evidence it printed none. A full-result line
+            # of its own this read or the one just made saw is: a mismatch kept as unavailable
+            # (a person decides, R9) whether or not the whole read again succeeds, so no line
+            # another pod printed is ever taken for it meanwhile.
+            return False
         if self._logs.keep_result(tenant, item, dispatch, source, named, body):
             return True
         log.warning(
@@ -564,6 +577,17 @@ class LogCollector:
                 if self._audit is not None:  # as `collect` does: audited, then marked (R4)
                     self._audit(tenant, item, name)  # raises: not marked, read again
                 self._logs.drained(tenant, item, dispatch, name)
+
+    def named_by_pod(self, job: str, digest: str) -> bool:
+        """Whether a pod of the Job `job`, as read now, names `digest` in its own push
+        container's termination message: its own record, not a line another pod printed,
+        is then its answer (R9)."""
+        status = self._results(job)
+        pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
+        return any(
+            named_digest(getattr(pod, "messages", {}).get(RESULT_CONTAINER, "")) == digest
+            for pod in pods
+        )
 
     def whole_result(
         self, tenant: str, item: str, dispatch: int, job: str, digest: str
