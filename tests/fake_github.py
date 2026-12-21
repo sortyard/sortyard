@@ -32,6 +32,7 @@ import pathlib
 import re
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -423,6 +424,10 @@ class FakeGitHub:
         # The workflow each workflow run (`check`'s `workflow_run`) ran, as a job's reply names
         # it (`workflow_name`); a run not named here ran `CI`.
         self.workflow_names: dict[int, str] = {}
+        # The workflow (its id, as a workflow run's reply names it: `workflow_id`) each such
+        # workflow run ran; a run not named here ran the workflow its display name has, so two
+        # workflows sharing a display name are told apart only by an entry here.
+        self.workflow_ids: dict[int, int] = {}
         # Pages of a run attempt's job listing answered with a status in place of their jobs.
         self.failed_job_pages: dict[int, int] = {}
         # Runs as each request arrives, before it is served: someone acting between two calls.
@@ -1385,9 +1390,28 @@ class FakeGitHub:
     ) -> Any:
         """The workflow run of an id, as the listing gives it."""
         found = [run for run in repo.actions if str(run["id"]) == params["run_id"]]
-        if not found:
+        if found:
+            return 200, self._run(repo, found[0])
+        # A workflow run a check run was made in (`check`'s `workflow_run`): what its jobs ran.
+        made = [
+            (sha, r)
+            for sha, each in repo.runs.items()
+            for r in each
+            if r["log"] is not None and str(r.get("run_id") or 9000) == params["run_id"]
+        ]
+        if not made:
             raise Refused(404, "Not Found")
-        return 200, self._run(repo, found[0])
+        sha, first = made[0]
+        workflow_run = int(first.get("run_id") or 9000)
+        name = self.workflow_names.get(workflow_run, "CI")
+        workflow = self.workflow_ids.get(workflow_run, zlib.crc32(name.encode()))
+        made_run = {
+            **{"id": workflow_run, "branch": None, "head": sha, "event": "pull_request"},
+            **{"attempt": first.get("attempt") or 1, "at": first["at"]},
+            **{"status": first["status"], "conclusion": first["conclusion"]},
+            "workflow": {"id": workflow, "name": name, "path": f".github/workflows/{workflow}.yml"},
+        }
+        return 200, self._run(repo, made_run)
 
     def _actions_download_job_logs_for_workflow_run(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any

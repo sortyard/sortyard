@@ -22,6 +22,7 @@ import re
 import subprocess
 from typing import Any
 
+import pytest
 import yaml
 
 from tests.pg import requires_postgres
@@ -383,14 +384,17 @@ def _sharded(
     other: Any = (),
     gate: bool = True,
     lost_page: bool = False,
+    same_name: bool = False,
 ) -> list[str]:
     """Run the item through the kernel, its checking stays owned by the CI adapter on a fake
     GitHub, up to the base-green wait or the fix round. The pull request's CI run has the
     `pytest (k/n)` `shards` (name, conclusion, log) behind the failed gate `test`; main's CI run
     has `full suite` red on TEST_X (and `base_jobs`); `other` is another workflow's checks on
-    main (name, conclusion, log), of a workflow named otherwise than CI. Without `gate`, no check
-    is configured and neither run has the gate `test`. With `lost_page`, the second page of a
-    job listing is not found (404). Returned: the states the item went through."""
+    main (name, conclusion, log), of another workflow (its id) named otherwise than CI. Without
+    `gate`, no check is configured and neither run has the gate `test`. With `same_name`, the
+    other workflow is shown by the same name as main's CI (`CI`), told apart only by its id.
+    With `lost_page`, the second page of a job listing is not found (404).
+    Returned: the states the item went through."""
     import asyncio
 
     from sortyard.kernel.states import load, shipped_text
@@ -422,7 +426,8 @@ def _sharded(
                     log=log,
                     workflow_run=run,
                 )
-        w.fake.workflow_names[OTHER_RUN] = "Extras"  # another workflow than main's CI
+        w.fake.workflow_names[OTHER_RUN] = "CI" if same_name else "Extras"
+        w.fake.workflow_ids[OTHER_RUN] = 4242  # another workflow than main's CI
         for name, conclusion, log in other:
             w.fake.check(
                 w.repo,
@@ -564,24 +569,39 @@ def test_with_no_checks_configured_a_shard_failing_only_what_main_fails_waits() 
 # shares, and the base's log read is of the very run compared (sy-ci-adapter-sharded-jobs).
 
 
-def test_with_no_checks_configured_a_workflow_sharing_a_job_name_on_main_is_no_evidence() -> None:
+@pytest.mark.parametrize("same_name", [False, True], ids=["named-otherwise", "named-the-same"])
+def test_with_no_checks_configured_a_workflow_sharing_a_job_name_on_main_is_no_evidence(
+    same_name: bool,
+) -> None:
     # An optional workflow on main has a `checks` job too, and its `nightly extras` fails TEST_Y;
-    # main's CI run passes TEST_Y.
+    # main's CI run passes TEST_Y. Named the same as main's CI, it is still another workflow (its
+    # id): GitHub's display name is no identity.
     other = (
         ("checks", "success", b"ok\n"),
         ("nightly extras", "failure", _pytest_log(TEST_Y)),
     )
-    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other, gate=False)
+    states = _sharded(
+        ("pytest (2/4)", "failure", _pytest_log(TEST_Y)),
+        other=other,
+        gate=False,
+        same_name=same_name,
+    )
     assert "fixing-checks" in states and "waiting-on-base" not in states, states
     (fix,) = _seen
     assert TEST_Y in json.dumps(fix["detail"]["output"])
 
 
-def test_a_newer_job_of_main_s_ci_name_in_another_workflow_is_not_read_for_it() -> None:
+@pytest.mark.parametrize("same_name", [False, True], ids=["named-otherwise", "named-the-same"])
+def test_a_newer_job_of_main_s_ci_name_in_another_workflow_is_not_read_for_it(
+    same_name: bool,
+) -> None:
     # Main's CI `full suite` fails TEST_X only; an optional workflow's newer `full suite` job
-    # fails TEST_Y. The shard fails TEST_Y: main's CI run passes it.
+    # fails TEST_Y. The shard fails TEST_Y: main's CI run passes it. Named the same as main's
+    # CI, the optional workflow is still told apart by its id.
     other = (("full suite", "failure", _pytest_log(TEST_Y)),)
-    states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other)
+    states = _sharded(
+        ("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other, same_name=same_name
+    )
     assert "fixing-checks" in states and "waiting-on-base" not in states, states
     _fixed_on(TEST_Y)
 

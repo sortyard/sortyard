@@ -626,17 +626,21 @@ MAIN_CI, PR_CI, OTHER_CI = 77_001, 77_002, 77_003
 def sharded(w: Any, *, done: bool, other: bool = False) -> str:
     """Main's CI run (green), and the pull request's: `checks`, `select tests` and the shards,
     the last one still in progress unless `done`; its gate `test` has not started. `other`:
-    another workflow's job in progress on the head. Returned: the head."""
+    another workflow's job in progress on the head. Every check is an Actions job, and the
+    workflow each ran is read (Actions read). Returned: the head."""
+    w.fake.granted["walwarden"]["actions"] = "read"
     w.fake.protect(w.repo, "main", ["test"])
     base = w.repo.refs["refs/heads/main"]
     for name in ("checks", "select tests", "full suite", "test"):
-        w.fake.check(w.repo, base, name, workflow_run=MAIN_CI)
+        w.fake.check(w.repo, base, name, log=b"ok\n", workflow_run=MAIN_CI)
     head = w.open().head
     for name in ("checks", "select tests", SHARDS[0]):
-        w.fake.check(w.repo, head, name, workflow_run=PR_CI)
-    w.fake.check(w.repo, head, SHARDS[1], "success" if done else None, workflow_run=PR_CI)
+        w.fake.check(w.repo, head, name, log=b"ok\n", workflow_run=PR_CI)
+    shard = "success" if done else None
+    w.fake.check(w.repo, head, SHARDS[1], shard, log=b"", workflow_run=PR_CI)
     if other:
-        w.fake.check(w.repo, head, "docs preview", None, workflow_run=OTHER_CI)
+        w.fake.workflow_names[OTHER_CI] = "Docs"
+        w.fake.check(w.repo, head, "docs preview", None, log=b"", workflow_run=OTHER_CI)
     return str(head)
 
 
@@ -731,17 +735,24 @@ def test_case_4_no_job_of_the_ci_run_in_progress_and_no_test_the_limit_does_what
         assert [c["cause"] for c in asked] == ["outcome", LIMIT_STATUS]
 
 
-def test_case_4_another_workflow_sharing_a_ci_job_name_is_not_the_head_s_ci_run() -> None:
+@pytest.mark.parametrize("how", ["named-otherwise", "named-the-same", "base-gate-unread"])
+def test_case_4_another_workflow_sharing_a_ci_job_name_is_not_the_head_s_ci_run(how: str) -> None:
     """Shards done, `test` absent, and another workflow on the head has a `checks` job too (as
     main's CI run does) beside its `docs preview` job in progress: the head's CI run is told by
-    its workflow, not by a job name, so the 10-minute limit takes its default."""
+    its workflow's identity (its id), not by a job name nor by the name GitHub shows it by
+    (`named-the-same`: shown as `CI`, as main's CI is), so the 10-minute limit takes its
+    default. When what workflow main's gate ran is not read (`base-gate-unread`: GitHub answers
+    404 for its job), no job of the head is matched to it by name instead."""
     with world() as w:
         w.fake.granted["walwarden"]["actions"] = "read"  # the workflow a job ran is read
-        w.fake.workflow_names[OTHER_CI] = "Docs"
+        w.fake.workflow_names[OTHER_CI] = "CI" if how == "named-the-same" else "Docs"
+        w.fake.workflow_ids[OTHER_CI] = 4242
         w.fake.protect(w.repo, "main", ["test"])
         base = w.repo.refs["refs/heads/main"]
         for name in ("checks", "select tests", "full suite", "test"):
-            w.fake.check(w.repo, base, name, log=b"ok\n", workflow_run=MAIN_CI)
+            gate_unread = name == "test" and how == "base-gate-unread"
+            log = None if gate_unread else b"ok\n"  # no Actions job: its read is a 404
+            w.fake.check(w.repo, base, name, log=log, workflow_run=MAIN_CI)
         head = w.open().head
         for name in ("checks", "select tests", *SHARDS):
             w.fake.check(w.repo, head, name, log=b"ok\n", workflow_run=PR_CI)
