@@ -3666,34 +3666,83 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
         from sortyard.lane.worker import model_bindings
 
         assert model_bindings(w.cluster.get("job", draft), config) == ["CODEX_AUTH_JSON"]
-        # R4: the kept log's drain (the log read to its end into the kept log, committed) is
-        # what lets a Job go; until then, or when that read fails, it is kept.
-        from sortyard.lane.jobs import JobsError
 
-        drained = {"now": "unread"}
-        asked: list[str] = []
 
-        def drain(tenant: str, item: str, number: int, job: str, status: Any) -> bool:
-            asked.append(job)
-            if drained["now"] == "failed":
-                raise JobsError("the pod's log could not be read")
-            return drained["now"] == "read"
+@requires_postgres
+def test_a_noncode_job_is_released_only_once_the_kernel_collector_read_its_log() -> None:
+    """CASE 14, R4, through the kernel's own log collector (`LogCollector.final_read`, as the
+    kernel's runtime wires it into the sweep: `log_drained`), never a stub: a draft Job and a
+    delivery review Job that ended, whose pods' logs the Kubernetes API refuses to give, are
+    both kept, by the next launch's sweep and by the item's end, until a read of their logs
+    succeeds and their lines are in the kept log; only then are they deleted."""
+    from psycopg.types.json import Jsonb
 
-        launcher._drained = drain
-        w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
-        reviewer = owners["delivery-reviewer"]
-        assert reviewer(call("NC-1", "delivery-review", 3, owner="delivery-reviewer")) is None
-        review = job_name(TENANT, "NC-1", 3)
-        assert ("launch", "delivery-review") in seen
-        assert ("release", "NC-1") in seen  # the draft Job, swept by the next launch
-        assert draft in asked and draft in w.cluster.names("job")  # its log unread: kept
-        w.cluster.finish(review, result("accepted"))
-        drained["now"] = "failed"
-        assert set(launcher.collect_all(TENANT, "NC-1")) == {draft, review}  # a failed read
-        assert set(w.cluster.names("job")) == {draft, review}
-        drained["now"] = "read"
-        assert launcher.collect_all(TENANT, "NC-1") == []
-        assert w.cluster.names("job") == []
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane.joblog import LogCollector
+    from sortyard.lane.worker import Provider
+    from tests import kernel_db
+    from tests.api_harness import INSTALLATION
+
+    codex = Provider(argv=["codex", "{stage}"], secrets=["CODEX_AUTH_JSON"])
+    config = WorkerConfig(agents=AGENTS, providers={"codex": codex})
+    for connect in kernel_db.database():
+        with connect() as conn:  # the workspace and item the kept logs are of
+            ws = {"id": TENANT, "installation_id": INSTALLATION["id"], "name": TENANT}
+            conn.execute("INSERT INTO sortyard.workspace (doc) VALUES (%s)", [Jsonb(ws)])
+            conn.execute(
+                "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                " VALUES (%s, 'NC-1', 'proj-a', 't', 'medium')",
+                [TENANT],
+            )
+        with world(config) as w:
+            w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": LANE_SECRET_VALUE})
+            launcher, seen = _noncode_launcher(w)
+            logs = JobLogs(connect)
+            collector = LogCollector(
+                jobs=launcher._jobs, logs=logs, stays=lambda: [], mask=lambda text: text
+            )
+
+            def drained(tenant: str, item: str, dispatch: Any, job: str, status: Any) -> bool:
+                if dispatch is None or status is None:
+                    return False
+                return collector.final_read(tenant, item, dispatch, job, status)
+
+            launcher._drained = drained  # the kernel runtime's callback (`log_drained`)
+            owners = launcher.owners()
+            assert owners["author"](call("NC-1", "drafting", 2, owner="author")) is None
+            draft = job_name(TENANT, "NC-1", 2)
+            w.cluster.write(draft, "agent", "drafting the memo\n")
+            w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
+            refused: set[tuple[str, str]] = set()
+
+            def refuse(job: str) -> None:  # the Kubernetes log read fails, for every container
+                pod = w.cluster._pod_of(job)
+                spec = pod["spec"]
+                for made in [*spec.get("initContainers", ()), *spec["containers"]]:
+                    refused.add((pod["metadata"]["name"], made["name"]))
+                w.cluster.unreadable.update(refused)
+
+            refuse(draft)
+            reviewer = owners["delivery-reviewer"]
+            assert reviewer(call("NC-1", "delivery-review", 3, owner="delivery-reviewer")) is None
+            review = job_name(TENANT, "NC-1", 3)
+            assert ("release", "NC-1") in seen  # the draft Job, swept by the next launch
+            assert draft in w.cluster.names("job")  # its log not read: kept
+            w.cluster.write(review, "agent", "reviewing the memo\n")
+            w.cluster.finish(review, result("accepted"))
+            refuse(review)
+            # The item's end, however many times it looks: both kept while the read fails.
+            for _ in range(2):
+                assert set(launcher.collect_all(TENANT, "NC-1")) == {draft, review}
+                assert set(w.cluster.names("job")) == {draft, review}
+            assert draft not in logs.state(TENANT, "NC-1", 2).drained
+            assert review not in logs.state(TENANT, "NC-1", 3).drained
+            # The logs can be read again: collected into the kept log, and only then deleted.
+            w.cluster.unreadable.clear()
+            assert launcher.collect_all(TENANT, "NC-1") == []
+            assert w.cluster.names("job") == []
+            assert draft in logs.state(TENANT, "NC-1", 2).drained
+            assert review in logs.state(TENANT, "NC-1", 3).drained
 
 
 def test_a_noncode_job_takes_no_credential_store_secret_by_any_way() -> None:
