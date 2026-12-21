@@ -64,6 +64,7 @@ def admission(iid: str) -> dict[str, Any]:
         "repository": "example/app",
         "spec": {
             "outcome": "it is admitted",
+            "runner": "platform",
             "acceptance": [{"test": "tests/test_api_auth.py", "name": "it is admitted"}],
         },
     }

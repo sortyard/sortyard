@@ -1,8 +1,9 @@
-"""A platform spec whose cases contradict its out-of-scope list is refused at admission
-(sy-spec-case-scope-contradiction, SORTYARD-278).
+"""A platform spec whose cases contradict its out-of-scope list is admitted with a warning
+(sy-spec-case-scope-contradiction, SORTYARD-278; a warning, never a refusal, since
+sy-admission-checks-warn).
 
 An `OUT OF SCOPE` entry names what it excludes as backtick-quoted terms; a `CASE` entry of the
-same spec containing one of those terms is refused with reason `case-contradicts-scope`, naming
+same spec containing one of those terms is warned of as `case-contradicts-scope`, naming
 the case and the term, through admitItem and admitBacklogEntry alike. Free text outside
 backticks is not compared, and a spec for another runner, or none, is never checked.
 """
@@ -16,7 +17,7 @@ import psycopg
 import pytest
 
 from sortyard.api import handlers
-from sortyard.kernel import capabilities
+from sortyard.kernel import admission, capabilities
 from tests.api_harness import Api, FakeStarts, running_api
 from tests.pg import requires_postgres
 
@@ -55,10 +56,10 @@ def item(iid: str, spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def contradictions(reply: Any) -> list[str]:
-    assert reply.status == 422, reply.body
-    assert reply.body["reason_code"] == "admission", reply.body
-    return [r for r in reply.body["reasons"] if r.startswith("case-contradicts-scope:")]
+def contradictions(reply: Any, spec: dict[str, Any]) -> list[str]:
+    """The contradictions admission warns of for `spec`, which `reply` admitted."""
+    assert reply.status == 201, reply.body
+    return [r for r in admission.warnings(spec) if r.startswith("case-contradicts-scope:")]
 
 
 def item_rows(api: Api) -> int:
@@ -74,20 +75,19 @@ def api() -> Iterator[Api]:
 
 
 @requires_postgres
-def test_case_1_a_case_quoting_an_excluded_term_is_refused(api: Api) -> None:
-    before = item_rows(api)
-    reply = api.ws("POST", "/items", "operator", item("CON-1", platform(CONTRADICTING)))
-    found = contradictions(reply)
-    assert len(found) == 1, reply.body
+def test_case_1_a_case_quoting_an_excluded_term_is_admitted_with_a_warning(api: Api) -> None:
+    spec = platform(CONTRADICTING)
+    reply = api.ws("POST", "/items", "operator", item("CON-1", spec))
+    found = contradictions(reply, spec)
+    assert len(found) == 1, found
     assert "CASE 2" in found[0] and "getItemLog" in found[0]
-    assert item_rows(api) == before
-    # The whole term is found bare, quoted, or at the end of a sentence; one reason per term.
+    # The whole term is found bare, quoted, or at the end of a sentence; one warning per term.
     for iid, wording in (("CON-1b", "`getItemLog`"), ("CON-1c", "(getItemLog).")):
         cases = ["CASE 1. The console lists items.", f"CASE 2. It calls {wording}", SCOPE]
-        found = contradictions(api.ws("POST", "/items", "operator", item(iid, platform(cases))))
+        spec = platform(cases)
+        found = contradictions(api.ws("POST", "/items", "operator", item(iid, spec)), spec)
         assert len(found) == 1 and "CASE 2" in found[0] and "getItemLog" in found[0], found
-    assert api.ws("GET", "/items/CON-1", "viewer").status == 404
-    assert not [s for s in STARTS.started if s[1] == "CON-1"]
+    assert api.ws("GET", "/items/CON-1", "viewer").status == 200
 
 
 @requires_postgres
@@ -115,8 +115,8 @@ def test_case_3_unquoted_scope_and_other_runners_are_not_checked(api: Api) -> No
     assert reply.status == 201, reply.body
     only_cases = ["CASE 1. `renderScope` prints the OUT OF SCOPE heading of `getItemLog`."]
     reply = api.ws("POST", "/items", "operator", item("CON-7", platform(only_cases)))
-    assert reply.status == 422 and any(
-        r.startswith("no-out-of-scope:") for r in reply.body["reasons"]
+    assert reply.status == 201 and any(
+        r.startswith("no-out-of-scope:") for r in admission.warnings(platform(only_cases))
     ), reply.body
     # An excluded term matches as a whole, never inside a longer identifier.
     partial = [
@@ -125,14 +125,18 @@ def test_case_3_unquoted_scope_and_other_runners_are_not_checked(api: Api) -> No
     ]
     reply = api.ws("POST", "/items", "operator", item("CON-8", platform(partial)))
     assert reply.status == 201, reply.body
-    for iid, runner in (("CON-4", {"runner": "local-agent"}), ("CON-5", {})):
-        spec = {**BASE, "cases": CONTRADICTING, **runner}
-        reply = api.ws("POST", "/items", "operator", item(iid, spec))
-        assert reply.status == 201, (runner, reply.body)
+    spec = {**BASE, "cases": CONTRADICTING, "runner": "local-agent"}
+    reply = api.ws("POST", "/items", "operator", item("CON-4", spec))
+    assert reply.status == 201, reply.body
+    # No runner at all is refused (no-runner), never for its cases.
+    reply = api.ws("POST", "/items", "operator", item("CON-5", {**BASE, "cases": CONTRADICTING}))
+    assert reply.status == 422 and reply.body["reasons"] == [
+        "no-runner: the spec names no runner"
+    ], reply.body
 
 
 @requires_postgres
-def test_case_4_admitting_from_the_backlog_gives_the_same_refusal(api: Api) -> None:
+def test_case_4_admitting_from_the_backlog_gives_the_same_warning(api: Api) -> None:
     entry = {
         "id": "con-bl",
         "project_id": "proj-a",
@@ -142,11 +146,10 @@ def test_case_4_admitting_from_the_backlog_gives_the_same_refusal(api: Api) -> N
     }
     created = api.ws("POST", "/backlog", "operator", entry)
     assert created.status == 201, created.body
-    before = api.ws("GET", "/backlog/con-bl", "viewer").body
+    warned = [w for w in created.body["warnings"] if w.startswith("case-contradicts-scope:")]
+    assert len(warned) == 1 and "CASE 2" in warned[0] and "getItemLog" in warned[0], warned
     reply = api.ws("POST", "/backlog/con-bl/admit", "operator", {"repository": "example/app"})
-    found = contradictions(reply)
-    assert len(found) == 1 and "CASE 2" in found[0] and "getItemLog" in found[0], reply.body
-    after = api.ws("GET", "/backlog/con-bl", "viewer").body
-    assert after == before and after["state"] == "open"
-    assert api.ws("GET", "/items/con-bl", "viewer").status == 404
-    assert not [s for s in STARTS.started if s[1] == "con-bl"]
+    assert reply.status == 201, reply.body
+    assert reply.body["entry"]["state"] == "admitted"
+    assert reply.body["entry"]["warnings"] == created.body["warnings"]
+    assert api.ws("GET", "/items/con-bl", "viewer").status == 200

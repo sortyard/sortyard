@@ -27,6 +27,7 @@ from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 
 NONCODE_SPEC = {
+    "runner": "local-agent",
     "workflow": "noncode",
     "outcome": "a written answer to the owner's question",
     "acceptance": [{"test": "artifact:answer", "name": "the answer"}],

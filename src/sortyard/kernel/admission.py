@@ -1,18 +1,20 @@
 """Admission: the one way an item enters the kernel (HARNESS-V3 section 3.5, step 4).
 
 A machine check before anything is created: the id can be part of a branch name, the project
-(and the milestone, if one is named) exists, the spec has an outcome and at least one named
-acceptance test, every `op:` or `field:` reference of its `feasibility` list (if it has one)
-names an operation of the API or a property of a packaged schema, the lane is known, names the
+(and the milestone, if one is named) exists, the spec names its runner and at least one
+acceptance test file (I123), the lane is known, names the
 item's project and base branch if it names any (`projects`, `bases`), and declares the item's
 repository and every need, every blocked_by link resolves to an item of the same tenant, and
-the risk tier is one the state table has limits for. A spec carrying `runner: "platform"` also
-names its cases (a `cases` entry beginning `CASE`) and states what it will not do (a `cases`
-entry containing `OUT OF SCOPE`), and none of its cases contains a term an out-of-scope entry
-quotes in backticks (case-contradicts-scope); a spec with any other runner, or none, is not asked
-to. A platform spec that holds a doctrine rule or touches credentials, evidence, the chart or
-RBAC is refused (needs-local-agent), unless the state table designs risky items first
-(`designs_risky`, SY-DEC-046).
+the risk tier is one the state table has limits for. The rest are warnings, never refusals
+(`warnings`, sy-admission-checks-warn, owner I148): no outcome, an acceptance test without a
+name, an acceptance test's `user-flow` that is not `true`, a `feasibility` reference (`op:` or
+`field:`) that names no operation of the API or property of a packaged schema, and, for a spec
+carrying `runner: "platform"`, no named case (a `cases` entry beginning `CASE`), no `OUT OF
+SCOPE` entry, or a case containing a term an out-of-scope entry quotes in backticks
+(case-contradicts-scope). They are shown on the backlog entry and in the item's build brief. A
+platform spec that holds a doctrine rule or touches credentials, evidence, the chart or RBAC is
+refused (needs-local-agent), unless the state table designs risky items first (`designs_risky`,
+SY-DEC-046).
 `check` gives every reason an item fails, not the first. `admit` writes the item, its links and
 its spec in the caller's transaction, or nothing: a refused item leaves no row. Admitting an id
 again with the same content changes nothing; with other content it is refused, since a spec is
@@ -262,12 +264,105 @@ def spec_reasons(spec: Mapping[str, Any]) -> list[str]:
         reasons.append(
             "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
         )
+    return reasons
+
+
+def _test_path(test: Any) -> bool:
+    return isinstance(test, Mapping) and isinstance(test.get("test"), str) and test["test"].strip()
+
+
+def admission_spec_reasons(spec: Mapping[str, Any]) -> list[str]:
+    """What admission refuses of a spec itself (sy-admission-checks-warn, I148): no runner, or
+    an acceptance list naming no test file (I123). Everything else of the spec only warns
+    (`warnings`): an entry's missing display name or outcome among them."""
+    reasons: list[str] = []
+    runner = spec.get("runner")
+    if not isinstance(runner, str) or not runner.strip():
+        reasons.append("no-runner: the spec names no runner")
+    acceptance = spec.get("acceptance")
+    if not isinstance(acceptance, list) or not any(map(_test_path, acceptance)):
+        reasons.append(
+            "no-acceptance-test: the spec's acceptance names no test file (each is {test, name})"
+        )
+    return reasons
+
+
+def format_warnings(spec: Mapping[str, Any]) -> list[str]:
+    """What `spec_reasons` asks of a spec beyond `admission_spec_reasons`: an outcome and a
+    name on every acceptance test. A warning at admission, never a refusal."""
+    found: list[str] = []
+    outcome, acceptance = spec.get("outcome"), spec.get("acceptance")
+    if not isinstance(outcome, str) or not outcome.strip():
+        found.append("no-outcome: the spec states no outcome")
+    if (
+        isinstance(acceptance, list)
+        and any(map(_test_path, acceptance))
+        and not all(map(_named, acceptance))
+    ):
+        found.append("unnamed-acceptance: an acceptance test is not {test, name}")
+    return found
+
+
+#: The kinds admission only warns of (`warnings`): a refusal recorded before
+#: sy-admission-checks-warn for these alone no longer stands (the feeder and the backlog's
+#: admittable reasons, `handlers.standing_refusal`).
+WARNING_KINDS = (
+    "no-outcome",
+    "unnamed-acceptance",
+    "malformed-acceptance",
+    "bad-feasibility",
+    "infeasible-ref",
+    "no-named-cases",
+    "no-out-of-scope",
+    "case-contradicts-scope",
+)
+
+
+def acceptance_warnings(spec: Mapping[str, Any]) -> list[str]:
+    """A spec's acceptance format problem: an acceptance test's `user-flow` that is not `true`
+    (only `true` names a check as the user-flow acceptance test, lead decision 2026-12-08). A
+    warning at admission (sy-admission-checks-warn), never a refusal."""
+    acceptance = spec.get("acceptance")
     if isinstance(acceptance, list) and any(
         isinstance(test, Mapping) and "user-flow" in test and test["user-flow"] is not True
         for test in acceptance
-    ):  # only `true` names a check as the user-flow acceptance test (lead decision 2026-12-08)
-        reasons.append("malformed-acceptance: an acceptance test's user-flow is true or left out")
-    return reasons
+    ):
+        return ["malformed-acceptance: an acceptance test's user-flow is true or left out"]
+    return []
+
+
+def warnings(spec: Any, known: Known | None = None) -> list[str]:
+    """Every warning admission records for a spec (sy-admission-checks-warn, I148): its
+    acceptance format (`acceptance_warnings`), its `feasibility` references
+    (`feasibility_reasons`) and, for a platform spec, its named cases, out-of-scope entry and
+    their consistency (`consistency_reasons`). Admission refuses none of these: they are kept
+    on the backlog entry and shown in the item's build brief. Not a mapping: none."""
+    if not isinstance(spec, Mapping):
+        return []
+    ask = spec.get("runner") == ASK_RUNNER  # an ask: the spec stage writes its outcome and tests
+    return [
+        *([] if ask else format_warnings(spec)),
+        *acceptance_warnings(spec),
+        *feasibility_reasons(spec, known),
+        *consistency_reasons(spec),
+    ]
+
+
+#: The most warnings shown in a build brief or kept on an admit Event, and the most characters
+#: of each: advisory text never grows the brief past its size budget (a ConfigMap's 1 MiB).
+WARNINGS_SHOWN = 20
+WARNING_CHARS = 300
+
+
+def shown_warnings(spec: Any, known: Known | None = None) -> list[str]:
+    """`warnings`, bounded: at most `WARNINGS_SHOWN` of them, each cut to `WARNING_CHARS`, and
+    one line counting the rest. At most about 6 kB, whatever the spec's size."""
+    found = warnings(spec, known)
+    shown = [w if len(w) <= WARNING_CHARS else w[: WARNING_CHARS - 1] + "…" for w in found]
+    rest = len(shown) - WARNINGS_SHOWN
+    if rest > 0:
+        shown = [*shown[:WARNINGS_SHOWN], f"and {rest} more warnings, not shown"]
+    return shown
 
 
 #: The kinds of a spec's `feasibility` reference: an operation id of the API, a property of a
@@ -682,6 +777,7 @@ def spec_of_record_reasons(spec: Mapping[str, Any], known: Known | None = None) 
     platform = {**spec, "runner": PLATFORM_RUNNER}
     return [
         *spec_reasons(platform),
+        *acceptance_warnings(platform),
         *feasibility_reasons(platform, known),
         *consistency_reasons(platform),
     ]
@@ -750,7 +846,7 @@ def consistency_reasons(spec: Mapping[str, Any]) -> list[str]:
     elif not any(entry.startswith("CASE") for entry in entries):
         reasons.append(
             "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
-            " with no finite list of cases, like D2) is refused"
+            " with no finite list of cases, like D2) is not bounded"
         )
     scope = [entry for entry in entries if _is_scope(entry)]
     if not scope and not states.noncode(spec):
@@ -813,7 +909,8 @@ def check(
     table: StateTable | None = None,
     known: Known | None = None,
 ) -> list[str]:
-    """Every reason the item cannot be admitted; empty when it can."""
+    """Every reason the item cannot be admitted; empty when it can. What only warns (`warnings`)
+    is not among them."""
     reasons: list[str] = []
     if not capabilities.branch_name(asked.base):  # a NUL, a space, `..`: no branch git takes
         reasons.append(f"malformed-base: {asked.base!r} is not a branch name git accepts")
@@ -838,10 +935,10 @@ def check(
                 " spec stage; give a spec of record instead"
             )
     else:
-        reasons.extend(spec_reasons(asked.spec))
+        reasons.extend(admission_spec_reasons(asked.spec))
     reasons.extend(reserved_reasons(asked.spec))
-    reasons.extend(feasibility_reasons(asked.spec, known))
-    reasons.extend(consistency_reasons(asked.spec))
+    # Acceptance format, feasibility and the named-cases, out-of-scope and consistency checks
+    # are warnings (`warnings`), never refusals (sy-admission-checks-warn, I148).
     if states.noncode(asked.spec):
         reasons[:0] = noncode_reasons(asked.spec, table)
     else:

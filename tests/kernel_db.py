@@ -23,7 +23,11 @@ from tests.verify_table import verify_table
 
 Connect = Callable[[], "psycopg.Connection[Any]"]
 PROJECTS = {WS: "proj-a", OTHER_WS: "proj-theirs"}  # each tenant's one project
-SPEC = {"outcome": "it works", "acceptance": [{"test": "tests/test_it.py", "name": "it works"}]}
+SPEC = {
+    "runner": "local-agent",
+    "outcome": "it works",
+    "acceptance": [{"test": "tests/test_it.py", "name": "it works"}],
+}
 
 
 def database() -> Iterator[Connect]:

@@ -140,12 +140,15 @@ def test_case_3_a_case_citing_a_rule_as_a_whole_token_is_refused(api: Api) -> No
 @requires_postgres
 def test_case_4_other_runners_are_admitted(api: Api) -> None:
     for n, spec in enumerate((HOLDS, TOUCHES, CITES)):
-        for runner, suffix in (({"runner": "local-agent"}, "l"), ({}, "n")):
-            other = {k: v for k, v in spec.items() if k != "runner"}
-            reply = api.ws(
-                "POST", "/items", "operator", item(f"RL-4{suffix}{n}", {**other, **runner})
-            )
-            assert reply.status == 201, (runner, reply.body)
+        other = {k: v for k, v in spec.items() if k != "runner"}
+        local = {**other, "runner": "local-agent"}
+        reply = api.ws("POST", "/items", "operator", item(f"RL-4l{n}", local))
+        assert reply.status == 201, reply.body
+        # No runner at all is refused for that alone (sy-admission-checks-warn), never routed.
+        reply = api.ws("POST", "/items", "operator", item(f"RL-4n{n}", other))
+        assert reply.status == 422 and reply.body["reasons"] == [
+            "no-runner: the spec names no runner"
+        ], reply.body
 
 
 @requires_postgres

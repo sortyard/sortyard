@@ -458,6 +458,7 @@ def test_admit_creates_the_item_and_starts_its_workflow(api: Api) -> None:
     assert facts is not None and facts[0] == {
         "item_id": "ad-1",
         "item": r.body["item"],
+        "warnings": [],  # what admission warned of (sy-admission-checks-warn): nothing here
         "break_glass": True,
     }
     assert entry_audit == ("open", "admitted")
