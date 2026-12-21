@@ -1500,36 +1500,48 @@ def test_a_probe_whose_stay_closed_while_it_was_provisioned_is_collected_as_neve
             assert _deletions(connect, name) == [NEVER]
 
 
+def _lane_pass(launcher: Any) -> list[str]:
+    """One lane pass's Job sweep (`Launcher.sweep_lane`, as `runtime.build` wires it to every
+    observer pass), over every item the kernel holds: the names kept of those swept."""
+    from tests.test_lane_worker import TENANT
+
+    return list(launcher.sweep_lane(lambda: [(TENANT, "ITEM-0"), (TENANT, "ITEM-1")]))
+
+
+_PROBE_CHOSEN = {
+    "provider": "openai",
+    "agent": ["codex"],
+    "secrets": [],
+    "kinds": ["other"],
+    "credential": {
+        "secret": "stored-1",
+        "key": "token",
+        "file": "STORED_TOKEN",
+        "ref": "stored-1",
+        "slot": "other/one",
+    },
+}
+
+
 @pytest.mark.parametrize("held_open", [False, True])
 @requires_postgres
-def test_a_probe_created_after_its_stay_closed_is_collected_as_never_started(
+def test_a_probe_created_after_terminal_cleanup_returned_is_collected_by_the_next_lane_pass(
     held_open: bool,
 ) -> None:
-    """The stay closes (its Jobs listed and marked, none yet, then closed in PostgreSQL)
-    before the probe Job's create lands: the probe is made suspended for that stay, carrying
-    no stay-closed mark, its brief and credential copy written, and it is never published. The
-    sweep reads its stay closed in PostgreSQL and collects it as never started: the probe, its
+    """The item's terminal record step closes the stay (its Jobs listed and marked, none yet,
+    then closed in PostgreSQL) and its cleanup (`collect_all`) returns, finding nothing, while
+    the probe Job's create is still in flight. The create lands: the probe is made suspended
+    for that stay, with no stay-closed mark, its brief and credential copy written, and never
+    published. Nothing of the ended item runs again; the next lane pass, keyed on Jobs and not
+    items, reads its stay closed in PostgreSQL and collects it as never started: the probe, its
     brief and its credential copy deleted, with an audit record. While its stay is still open
-    there (`held_open`), the sweep keeps it: its launch may still publish it."""
+    there (`held_open`), the lane pass keeps it: its launch may still publish it."""
     from sortyard.kernel.capabilities import Need
-    from sortyard.lane.jobs import COLLECT_FINALIZER, STAY_CLOSED, STAY_VERSION
+    from sortyard.lane.jobs import STAY_CLOSED, STAY_VERSION
     from sortyard.lane.worker import WorkerProbe, credential_secret, probe_job_name
     from tests import kernel_db
     from tests.test_lane_worker import TENANT
 
-    chosen = {
-        "provider": "openai",
-        "agent": ["codex"],
-        "secrets": [],
-        "kinds": ["other"],
-        "credential": {
-            "secret": "stored-1",
-            "key": "token",
-            "file": "STORED_TOKEN",
-            "ref": "stored-1",
-            "slot": "other/one",
-        },
-    }
     for connect in kernel_db.database():
         with _lane(connect) as (w, launcher, _alice, _stay):
             held = _Stay()
@@ -1537,12 +1549,12 @@ def test_a_probe_created_after_its_stay_closed_is_collected_as_never_started(
             # open there while this launch's hold was lost.
             stored = [True]
             launcher._current = lambda tenant, item, dispatch, stored=stored: (
-                stored[0] and dispatch == 1
+                stored[0] and item == "ITEM-1" and dispatch == 1
             )
             probe = WorkerProbe(
                 client(w.cluster),
                 CONFIG,
-                choose=lambda tenant: chosen,
+                choose=lambda tenant: _PROBE_CHOSEN,
                 wait=0,
                 sleep=lambda s: None,
                 fetch=lambda ref: {"token": b"stored-77d2"},
@@ -1550,32 +1562,88 @@ def test_a_probe_created_after_its_stay_closed_is_collected_as_never_started(
             )
             name = probe_job_name(TENANT, "ITEM-1", 1)
             close = _closer(w, held)
-            closed: list[bool] = []
+            ended: list[Any] = []
 
-            def close_first(
-                closed: list[bool] = closed, close: Any = close, stored: list[bool] = stored
-            ) -> None:  # the close commits before the probe's POST lands
-                if not closed:
-                    closed.append(True)
+            def terminal(
+                ended: list[Any] = ended, close: Any = close, stored: list[bool] = stored
+            ) -> None:  # the record step closes the stay and its cleanup returns, then lands
+                if not ended:
                     close()
                     stored[0] = held_open
+                    ended.append(_sweep(launcher))
 
-            w.cluster.before[("POST", "/jobs")] = close_first
+            w.cluster.before[("POST", "/jobs")] = terminal
             need = Need.parse("tool:git")
             assert not probe.many([need], LANE, (TENANT, "ITEM-1", 1))[need].passed
+            assert ended == [[]]  # the terminal cleanup returned before the create landed
             made = w.cluster.get("job", name)
             assert STAY_CLOSED not in made["metadata"]["annotations"]
             assert made["metadata"]["annotations"][STAY_VERSION] == "1"
-            assert COLLECT_FINALIZER in made["spec"]["template"]["metadata"]["finalizers"]
             assert made["spec"]["suspend"] is True and _pods(w, name) == []
             assert w.cluster.names("configmap") == [name]
             assert credential_secret(name) in w.cluster.names("secret")
             if held_open:
-                assert _sweep(launcher) == [name]
+                assert _lane_pass(launcher) == []
                 assert w.cluster.names("job") == [name] and _deletions(connect, name) == []
                 stored[0] = False
-            assert _sweep(launcher) == []
+            assert _lane_pass(launcher) == []
             assert name not in w.cluster.names("job") and _pods(w, name) == []
             assert name not in w.cluster.names("configmap")
             assert credential_secret(name) not in w.cluster.names("secret")
             assert _deletions(connect, name) == [NEVER]
+
+
+@requires_postgres
+def test_a_finished_probe_of_a_queued_item_leaves_no_credential_copy_once_its_stay_closes() -> None:
+    """A planning probe is published and finishes while the item's stay is open, and the item
+    stays queued (no worker launch, no terminal sweep follows). The probe is made to go with its
+    TTL, its pods not held, so the TTL leaves none behind. While its stay is open the lane pass
+    keeps it (its step may read it again); once the stay closes, the next lane pass deletes the
+    probe with its credential copy and brief, and leaves every other Job alone."""
+    from sortyard.kernel.capabilities import Need
+    from sortyard.lane.jobs import COLLECT_FINALIZER
+    from sortyard.lane.worker import WorkerProbe, credential_secret, probe_job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            work = _launched(w, launcher, stay)  # a work Job, published: not the sweep's
+            held = _Stay()
+            stored = [True]
+            launcher._current = lambda tenant, item, dispatch, stored=stored: (
+                stored[0] and item == "ITEM-1" and dispatch == 1
+            )
+            name = probe_job_name(TENANT, "ITEM-1", 1)
+
+            probe = WorkerProbe(
+                client(w.cluster),
+                CONFIG,
+                choose=lambda tenant: _PROBE_CHOSEN,
+                wait=0,
+                sleep=lambda s: None,
+                fetch=lambda ref: {"token": b"stored-77d2"},
+                holding=held.holding,
+            )
+            need = Need.parse("tool:git")
+            probe.many([need], LANE, (TENANT, "ITEM-1", 1))
+            (pod,) = _pods(w, name)  # published: its pod runs and ends
+            container = w.cluster.get("pod", pod)["spec"]["containers"][0]["name"]
+            w.cluster.finish(name, '{"tool:git": [true, "ok"]}', container=container)
+            made = w.cluster.get("job", name)
+            assert made["spec"]["ttlSecondsAfterFinished"] == CONFIG.ttl
+            template = made["spec"]["template"]["metadata"]
+            assert COLLECT_FINALIZER not in (template.get("finalizers") or ())
+            assert made["spec"].get("suspend") is not True and _pods(w, name)
+            assert any(
+                c.get("type") == "Complete" for c in made.get("status", {}).get("conditions", ())
+            )
+            assert credential_secret(name) in w.cluster.names("secret")
+            assert _lane_pass(launcher) == []  # its stay open: kept
+            assert name in w.cluster.names("job")
+            stored[0] = False  # the stay closes; the item stays queued
+            assert _lane_pass(launcher) == []
+            assert name not in w.cluster.names("job") and _pods(w, name) == []
+            assert name not in w.cluster.names("configmap")
+            assert credential_secret(name) not in w.cluster.names("secret")
+            assert work in w.cluster.names("job")

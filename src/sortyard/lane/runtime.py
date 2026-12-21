@@ -298,6 +298,9 @@ class Runtime:
     watch: drain.Watch | None = None
     #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
     sweep: Callable[[], None] | None = None
+    #: Collects every lane Job whose stay is closed and that never started, or a finished
+    #: probe (`Launcher.sweep_lane`), once a pass, whatever its item's state.
+    jobs_sweep: Callable[[], Any] | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -308,6 +311,8 @@ class Runtime:
         ticks: list[Callable[[], Any]] = []
         if self.sweep is not None:
             ticks.append(self.sweep)
+        if self.jobs_sweep is not None:
+            ticks.append(self.jobs_sweep)
         if self.watch is not None:
             ticks.append(self.watch.run_pass)
 
@@ -1107,6 +1112,13 @@ def build(
         job_state,
     )
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
+
+    def every_item() -> list[tuple[str, str]]:
+        """Every item the kernel holds, by which the lane sweep reads a Job's item label."""
+        with connect() as conn:
+            rows = conn.execute("SELECT workspace_id, id FROM sortyard.item").fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
     return Runtime(
         owners,
         looks,
@@ -1120,4 +1132,5 @@ def build(
         closer,
         watch,
         scheduler.sweep,
+        lambda: launcher.sweep_lane(every_item),
     )

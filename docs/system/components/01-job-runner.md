@@ -60,7 +60,11 @@ out of capacity.
    need proof from the kept log.
 
 Probe Jobs ([`probe_manifest`](../../../src/sortyard/lane/worker.py#L2705)) are the exception that has a TTL and no
-finalizer.
+finalizer. Every observer pass also sweeps the lane, keyed on Jobs and not items
+(`Launcher.sweep_lane`): each Job with the item label whose stay is closed or missing in PostgreSQL
+is released under R4 when it is suspended with no pod ever counted (never started: audited, then
+deleted with its brief and credential copy) or is a finished probe. An ended or queued item, or an
+item's end whose own sweep returned before a late create landed, is covered the same way.
 
 ## Built versus vision
 

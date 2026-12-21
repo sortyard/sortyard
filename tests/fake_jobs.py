@@ -709,14 +709,17 @@ class FakeCluster:
         return {"apiVersion": "batch/v1", "kind": "Job", "name": meta["name"], "uid": meta["uid"]}
 
     def _list(self, resource: str, selector: str) -> dict[str, Any]:
-        wanted = dict(part.split("=", 1) for part in selector.split(",") if "=" in part)
-        if selector and (len(wanted) != len(selector.split(",")) or "!" in selector):
+        parts = [part for part in selector.split(",") if part]
+        wanted = dict(part.split("=", 1) for part in parts if "=" in part)
+        present = [part for part in parts if "=" not in part]  # `key`: the label exists
+        if "!" in selector or any(not k or " " in k for k in present):
             self.violations.append(f"label selector {selector!r} is not key=value pairs")
         items = [
             copy.deepcopy(found)
             for (kind, _), found in sorted(self.objects.items())
             if kind == resource
             and all((found["metadata"].get("labels") or {}).get(k) == v for k, v in wanted.items())
+            and all(k in (found["metadata"].get("labels") or {}) for k in present)
         ]
         kind = {"pod": "PodList", "job": "JobList"}[resource]
         version = "v1" if resource == "pod" else "batch/v1"

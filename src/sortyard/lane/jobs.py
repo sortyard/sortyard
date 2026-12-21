@@ -272,6 +272,10 @@ class Jobs(Protocol):
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
 
+    def lane(self) -> list[tuple[str, str]]:
+        """Every Job carrying the item label (`ITEM_LABEL`), whatever its item or state: each
+        one's name and item label. What the lane-wide sweep (`Launcher.sweep_lane`) reads."""
+
     def secret_tokens(self, name: str) -> list[str]:
         """The tokens the Job's own per-job secret holds: its token and the ones a refresh
         replaced. None when there is no such Secret or the Job does not own the one there."""
@@ -1153,6 +1157,17 @@ class KubeJobs:
             path = f"{self._core}/pods/{meta.get('name')}"
             self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
         return job
+
+    def lane(self) -> list[tuple[str, str]]:
+        found = (
+            self._call("GET", f"{self._batch}/jobs?labelSelector={urllib.parse.quote(ITEM_LABEL)}")
+            or {}
+        )
+        return [
+            (str(job["metadata"]["name"]), str((job["metadata"].get("labels") or {})[ITEM_LABEL]))
+            for job in found.get("items") or ()
+            if (job["metadata"].get("labels") or {}).get(ITEM_LABEL)
+        ]
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []

@@ -77,7 +77,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -3873,7 +3873,11 @@ class Launcher:
         # and its pods let go (`KubeJobs._release`); none is left to read again. Deleted now,
         # and that release recorded once, by the sweep whose delete it was.
         resumed = bool(getattr(status, "released", False))
-        if not status.unstarted and not resumed and self._drained is not None:
+        # A probe's result is read from its pod by its step (`WorkerProbe`), and it runs no
+        # worker action and keeps no log: once final there is nothing of it left to collect.
+        labels = ((self._jobs.get(job) or {}).get("metadata") or {}).get("labels") or {}
+        probe = labels.get(STAGE_LABEL) == PROBE
+        if not status.unstarted and not resumed and not probe and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):
                     return False
@@ -3912,10 +3916,16 @@ class Launcher:
         in which its stay closed and its create landed: a create that lands after the close
         listed the stay's Jobs is collected all the same. With no kernel behind the launcher
         (`current` None) no stay is read as open here."""
-        if self._current is None:
-            return False
         held = self._jobs.get(job) or {}
         if not (held.get("spec") or {}).get("suspend"):
+            return False
+        return self._held_open(tenant, item, held)
+
+    def _held_open(self, tenant: str, item: str, held: Mapping[str, Any]) -> bool:
+        """Whether the stay the Job `held` (as read) was made for (its stay-version; else its
+        dispatch label) is the item's open one in PostgreSQL (`current`). A Job made for no
+        stay, or with no kernel behind the launcher, has none open."""
+        if self._current is None:
             return False
         meta = held.get("metadata") or {}
         stay = (meta.get("annotations") or {}).get(STAY_VERSION)
@@ -3924,6 +3934,61 @@ class Launcher:
         if not str(stay or "").isdigit():
             return False  # made for no stay: none of it is open
         return bool(self._current(tenant, item, int(str(stay))))
+
+    def sweep_lane(self, items: Callable[[], Iterable[tuple[str, str]]]) -> list[str]:
+        """The lane-wide sweep, once every lane pass and independent of any item's state or
+        workflow (an ended item, a queued one, an end whose own sweep returned before a late
+        create landed): every Job carrying the item label (`Jobs.lane`) is read, and put to
+        R4's rule (`release`, after its tokens are revoked as `sweep` does) when its stay (as
+        `_held_open` reads it, in PostgreSQL) is closed or missing and it is either
+
+        - suspended with no pod ever counted: one never published, released as never started
+          (audited, then deleted with its brief and any credential copy); or
+        - a probe that has finished (its result was read from its pod already, and it runs no
+          worker action): deleted with its credential copy, as its TTL would.
+
+        Every other Job is left to its item's own sweep. `items` gives every (tenant, item) the
+        kernel holds, by which a Job's item label is read back; a Job of none is kept. With no
+        kernel behind the launcher (`current` None) nothing is read as closed: none is swept.
+        Answers the names kept of those swept."""
+        if self._current is None:
+            return []
+        listed = self._jobs.lane()
+        if not listed:
+            return []
+        owners = {item_label(tenant, item): (tenant, item) for tenant, item in items()}
+        kept: list[str] = []
+        for name, label in listed:
+            if label not in owners:
+                continue  # an item this kernel does not hold: not its to collect
+            tenant, item = owners[label]
+            try:
+                held = self._jobs.get(name)
+                if held is None or not self._lane_due(tenant, item, held):
+                    continue
+                self._jobs.revoke_secret(name, self._revoke)
+                if not self.release(tenant, item, name):
+                    kept.append(name)
+            except JobsError:  # read again on the next pass
+                kept.append(name)
+        return kept
+
+    def _lane_due(self, tenant: str, item: str, held: Mapping[str, Any]) -> bool:
+        """Whether the lane-wide sweep (`sweep_lane`) releases the Job `held` (as read)."""
+        if self._held_open(tenant, item, held):
+            return False  # its stay is open: its launch, or its item's workflow, holds it
+        counts = held.get("status") or {}
+        uncounted = counts.get("uncountedTerminatedPods") or {}
+        started = any(counts.get(k) for k in ("active", "terminating", "succeeded", "failed"))
+        started = started or any(uncounted.get(k) for k in ("succeeded", "failed"))
+        if (held.get("spec") or {}).get("suspend") and not started:
+            return True  # never published: never started
+        labels = (held.get("metadata") or {}).get("labels") or {}
+        ended = any(
+            c.get("status") == "True" and c.get("type") in ("Complete", "Failed")
+            for c in counts.get("conditions") or ()
+        )
+        return labels.get(STAGE_LABEL) == PROBE and ended
 
     def collect_only(self, tenant: str, item: str) -> None:
         """A look after the item's last worker observation (its CI, its merge): every Job of the
@@ -4296,12 +4361,14 @@ def probe_manifest(
     than never starting. It mounts no per-job secret: a probe holds no token."""
     # The lane's literal settings go to work Jobs alone: none satisfies a preflight need.
     job = manifest(name, replace(lane, env={}), config, PROBE_DEADLINE, labels, chosen, clean)
-    # Its pods are held until collected (`COLLECT_FINALIZER`), as every Job the launcher makes:
-    # it is released only by R4's rule (`Launcher.sweep`, the item's next launch or its end),
-    # never by a TTL, which would delete it with a held pod left behind. A probe its stay
-    # closed on before it was published (in whatever order the close and its create landed) is
-    # collected there as never started, with its brief, its credential copy and an audit.
-    job["spec"].pop("ttlSecondsAfterFinished", None)
+    # A finished probe goes with its TTL, its owned credential copy with it: it runs no worker
+    # action, and its result is read from its pod by its step. Its pods are not held, so the
+    # TTL leaves none behind. One its stay closed on before it was published (in whatever
+    # order the close and its create landed) never finishes: the lane-wide sweep
+    # (`Launcher.sweep_lane`, every lane pass) collects it as never started, with its brief,
+    # its credential copy and an audit, and a finished one whose stay is closed too.
+    job["spec"]["ttlSecondsAfterFinished"] = config.ttl
+    job["spec"]["template"]["metadata"].pop("finalizers", None)
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []
@@ -4343,8 +4410,8 @@ class WorkerProbe:
     attempt's timeout) and reads each need's result from its termination message. A Job that
     does not report, fails, or reports nothing for a need fails that need, with why. Launching
     is idempotent by name, and the Job is not deleted on reading: a retried preflight step
-    reads the Job the first try made, which goes with the item's next launch or its end
-    (`Launcher.sweep`, R4's rule), as every Job the launcher makes. Nothing a probe returns
+    reads the Job the first try made, which goes with its TTL once finished, or with the
+    lane-wide sweep (`Launcher.sweep_lane`) once its stay is closed. Nothing a probe returns
     holds a credential's value: the pod reports only whether a variable is set.
     """
 
