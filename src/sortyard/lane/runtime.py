@@ -85,7 +85,6 @@ from sortyard.engine import Engine, Registry
 from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
-from sortyard.kernel.flake_registry import StoredFlakes
 from sortyard.kernel.item import (
     ENDED,
     JOB_ENDED,
@@ -138,6 +137,7 @@ from sortyard.lane.github import (
     MERGE_OWNER,
     BranchUnknown,
     CiAdapter,
+    Flakes,
     GitHub,
     GitHubError,
     MergeAdapter,
@@ -370,6 +370,7 @@ def build(
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     compose: worker.Compose | None = None,
+    flakes: Flakes | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -389,6 +390,9 @@ def build(
     records of it, or None when the run has no binding; none: no run is bound. `filed` reads
     the review finding an item admitted from a filed backlog entry came from, by (tenant, item),
     for its brief (sy-review-findings-filed); none: no item is briefed with one.
+    `flakes` is the flake registry the CI adapter re-runs a red of registered flaky tests by
+    (sy-flake-two-strikes-v2; `sortyard.services.flake_registry.StoredFlakes`, given by the
+    service since its ticket filing is the backlog's); none: every red is red as before.
     `credential_use` records each worker Job attempt's use of the stored credential it was
     made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
     (`worker.CredentialUse`); none: none recorded.
@@ -606,7 +610,7 @@ def build(
                 repository, base, head, runs
             ),
             reruns=StoredReruns(connect),
-            flakes=StoredFlakes(connect),
+            flakes=flakes,
         ),
         MergeAdapter(
             github,

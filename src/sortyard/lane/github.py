@@ -1061,7 +1061,7 @@ class Reruns(Protocol):
 
 
 class Flakes(Protocol):
-    """The flake registry (`sortyard.kernel.flake_registry`): tests registered by exact test
+    """The flake registry (`sortyard.services.flake_registry`): tests registered by exact test
     id per project and repository, with strikes, quarantine and fix ticket
     (sy-flake-two-strikes-v2)."""
 

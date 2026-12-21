@@ -998,9 +998,9 @@ def flaky_world(register_flake: bool = True) -> Iterator[Any]:
     stored re-run ledger and flake registry; `register_flake`: FLAKE is registered."""
     from types import SimpleNamespace
 
-    from sortyard.kernel import flake_registry
     from sortyard.kernel.store import StoredReruns
     from sortyard.lane.github import CiAdapter, Target
+    from sortyard.services import flake_registry
     from tests.api_harness import ITEM
     from tests.test_lane_github import REPO
     from tests.test_red_carries_failure import world as github_world
@@ -1093,7 +1093,7 @@ def test_flake_case_2_the_second_strike_quarantines_and_files_one_linked_ticket(
 def test_flake_case_3_the_second_strike_seen_twice_or_filing_retried_files_one_ticket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sortyard.kernel import flake_registry
+    from sortyard.services import flake_registry
     from tests.test_lane_github import REPO
 
     for fw in flaky_world():
