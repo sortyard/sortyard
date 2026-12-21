@@ -480,25 +480,67 @@ elif action == "review-introduce-security-then-approve":
                  {"key": "keep-me", "text": "Something to change.", "kind": "other"})
         print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action == "review-base-rule":
-    # sy-fix-diff-judges-against-base, CASE 1: the first review finds one ordinary thing; the
-    # review of the fix's diff holds a data-loss finding (the fix removed a command); the review
-    # of the next fix's diff answers it when its brief says the base branch never had it: told
-    # the base branch, the merge base (checked against git here) and the rule, it approves.
+    # sy-fix-diff-judges-against-base: a reviewer of a CLI's commands. The first review finds
+    # one ordinary thing. A review of a fix's diff that sees the `gate` command gone (registered
+    # at an earlier commit of the branch or at its fork, not at the head) holds a data-loss
+    # finding the first time, as the reviewer of sy-review-seal-at-stdin did. Handed that held
+    # finding, with the base rule in its brief and the base tip in what follows it, it checks
+    # the base tip as the brief says: if the base never had the command it answers the finding
+    # (approves); if the base has it, it raises it again. Every standard input is kept.
     handed = brief()
     text, told = handed.get("text", ""), json.loads(seen.read_text())["stdin"]
-    fork = git("merge-base", "origin/" + handed.get("base", "main"), "HEAD").strip()
-    gate = {"key": "gate-drops", "kind": "data-loss", "file": "feature.txt",
+    with seen.with_name(seen.name + ".stdins").open("a") as kept:
+        kept.write(json.dumps(told) + "\n")
+    base = "origin/" + handed.get("base", "main")
+
+    def gate_at(ref):  # the gate command registered in the CLI's sources (not its tests)
+        found = subprocess.run(["git", "grep", "-q", "-E", "add_parser\\(\\s*[\"']gate[\"']", ref,
+                                "--", "*.py", ":!tests"], capture_output=True)
+        return found.returncode == 0
+
+    fork = git("merge-base", base, "HEAD").strip()
+    ours = git("rev-list", fork + "..HEAD").split()
+    removed = not gate_at("HEAD") and any(gate_at(c) for c in [fork, *ours])
+    gate = {"key": "gate-drops", "kind": "data-loss", "file": "cli.py",
             "text": "The fix removes the gate command, a supported command."}
+    told_base = "Judge regressions against the base branch" in text and '"base_tip"' in told
     if "fix-diff-review" not in text:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
-    elif '"key": "gate-drops"' not in text:
+    elif removed and '"key": "gate-drops"' in text and told_base and not gate_at(base):
+        print(json.dumps({"verdict": "approve", "checked": [
+            "gate-drops: answered, " + base + " never had the gate command; this item added it"],
+            "evidence": ["git show " + base + ":cli.py"]}))
+    elif removed:
         print(json.dumps({"verdict": "findings", "findings": [gate]}))
-    elif fork in told and "never had" in told and '"merge_base"' in told:
-        print(json.dumps({"verdict": "approve", "checked": ["gate-drops: main never had it"],
-                          "evidence": ["git merge-base: " + fork]}))
     else:
-        print(json.dumps({"verdict": "findings", "findings": [gate]}))
+        print(json.dumps({"verdict": "approve", "checked": ["the fix"], "evidence": ["read"]}))
+elif action.startswith("files-each:"):
+    # files-each:<json list>: the n-th run writes the n-th map of files (path to text; the last
+    # map for every later run), then commits them with its own fix.txt and answers the findings.
+    rounds = json.loads(action.split(":", 1)[1])
+    marker = seen.with_name(seen.name + ".rounds")
+    n = int(marker.read_text()) if marker.exists() else 0
+    marker.write_text(str(n + 1))
+    files = dict(rounds[min(n, len(rounds) - 1)])
+    landed = files.pop("@main", None)
+    if landed:  # another item's merge lands these on the remote's main meanwhile
+        other = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / f"main-lands-{os.getpid()}"
+        remote = git("remote", "get-url", "origin").strip()
+        subprocess.run(["git", "clone", "-q", remote, str(other)], check=True, capture_output=True)
+        for name, text in landed.items():
+            (other / name).write_text(text)
+            subprocess.run(["git", "-C", str(other), "add", name], check=True, capture_output=True)
+        who = ["-c", "user.name=another item", "-c", "user.email=other@sortyard.invalid"]
+        for step in (["commit", "-q", "-m", "another merge"], ["push", "-q", "origin", "main"]):
+            subprocess.run(["git", "-C", str(other), *who, *step], check=True, capture_output=True)
+    for name, text in files.items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git("add", str(path))
+    commit("fix.txt")
+    answer_the_brief()
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).

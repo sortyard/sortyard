@@ -647,13 +647,16 @@ FIX_DIFF_REVIEW = (
 BASE_ADDS = "base_adds"
 FIX_DIFF_BASE_RULE = (
     ' Judge regressions against the base branch {base}: "previously supported", '
-    '"regression" and "data loss" mean relative to {base}, never to an earlier round of this '
-    "item. Code this item's earlier rounds added and a later round removes is not a "
-    "regression and not data loss: removing what {base} never had is not a finding of kind "
-    '"data-loss", and a held finding that says otherwise is answered on that ground (do not '
-    "raise it again; say so in your answer's text). Removing what {base} has is judged as "
-    "before. The merge base of this branch with {base}, and the paths and symbols the branch "
-    "adds relative to it, follow this brief; check with git (git show <merge base>:<path>)."
+    '"regression" and "data loss" mean relative to {base} as it is now (its tip, '
+    "origin/{base}), never to an earlier round of this item. Code this item's earlier rounds "
+    "added and a later round removes is not a regression and not data loss: removing what "
+    '{base} never had is not a finding of kind "data-loss", and a held finding that says '
+    "otherwise is answered on that ground (do not raise it again; say so in your answer's "
+    "text). Removing what {base} has is judged as before, including what {base} gained after "
+    "this branch forked. The base tip, the merge base of this branch with {base}, and the "
+    "paths and symbols the branch adds relative to that merge base follow this brief; check "
+    "whether {base} supports something with git show origin/{base}:<path>, never at the merge "
+    "base."
 )
 
 ANSWER_RULE = (
