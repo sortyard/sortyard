@@ -40,6 +40,7 @@ from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
 from sortyard.kernel.item import (
+    GRANTED_HELD,
     INPUT_SIGNAL,
     ITEM_WORKFLOW,
     NEED,
@@ -3402,12 +3403,27 @@ def request_item_change(req: Request) -> Reply:
     brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
-    grave_floor(req, item_id, row, answer)
     # D3: the item's table lists the answers its questions take; and a recheck of a held review
     # is checked by where the decision it is put to sends it, whether the table lists any or not.
     if offered_by or asks_recheck(row, answer):
         request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
         reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
+    elif answer in policies.CLOSING:
+        # A closing answer on a table that lists none (an item admitted before them). Who may
+        # close a security or data-loss finding is the item's pinned decision policy's (I156),
+        # its rules for a person's answers, asked as for a checked request; one it grants is
+        # sent marked checked, with what it closes (a held review too), so the workflow's
+        # decision matches the same grant. A finding of kind other is sent as it always was, for
+        # the pinned policy to decide: nothing else refuses on finding kind.
+        # A policy pinned before its rules for a person's answers (none names `via`) has none
+        # to ask: the shipped default's are asked, so an admin's is granted as it always was.
+        closing, closes = closing_carried(req, item_id, row, answer)
+        if closing["kind"] in policies.GRAVE:
+            rules = (row["policy"] or {}).get("rules") or []
+            asked = row if any("via" in rule for rule in rules) else {**row, "policy": None}
+            granted_closing(req, item_id, asked, answer, reason, closing, closes)
+            request.update(closing)
+            reply.update({k: request[k] for k in ("follow_up",) if k in request})
     payload = {
         "kind": "request",
         # Who asked, with the role the token carries: the decision policy may grant by role.
@@ -3446,29 +3462,6 @@ def request_item_change(req: Request) -> Reply:
         reason,
     )
     return Reply(202, reply)
-
-
-def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str) -> None:
-    """Refuse (403) an answer that would close a security or data-loss finding of the item's open
-    question unless the sender is an admin (audit of 2026-12-07, S4): whatever policy the item
-    pinned and whether or not its table lists answers, so an item admitted under an earlier
-    policy or table is held to it too. A pinned policy may restrict further; it is asked after."""
-    if answer not in policies.CLOSING or req.principal.role == "admin":
-        return
-    question = open_question(row["detail"])
-    closes = (
-        closed_findings(req.conn, req.workspace_id, item_id, question, answer) if question else []
-    )
-    kind = gravest(closes)
-    if kind in policies.GRAVE:
-        raise ApiError(
-            403,
-            "Forbidden",
-            f"the answer {answer} would close a {kind} finding: it takes the role admin"
-            f" (the role {req.principal.role} may not close one)",
-            "decision_policy",
-            {"answer": answer, "role": req.principal.role, "roles": ["admin"]},
-        )
 
 
 def asks_recheck(row: Mapping[str, Any], answer: str) -> bool:
@@ -3518,21 +3511,9 @@ def answer_checked(
     # only such a request.
     carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
     closes: list[Doc] = []
-    if answer in policies.CLOSING:  # no open question closes nothing: no grave kind
-        closes = (
-            closed_findings(req.conn, req.workspace_id, item_id, question, answer)
-            if question
-            else []
-        )
-        carried["kind"] = gravest(closes)
-        carried["closes"] = [f["index"] for f in closes]
-        rule = _held_rule(question, answer) if question is not None else None
-        if rule is not None:  # the held review it closes (a scope-growth hold's too)
-            carried["closes_held"] = (
-                closes[0]["stay"]
-                if closes
-                else _held_stay(req.conn, req.workspace_id, item_id, rule)
-            )
+    if answer in policies.CLOSING:
+        closing, closes = closing_carried(req, item_id, row, answer)
+        carried.update(closing)
     elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
         # The findings left open go on with the person's words, never dropped: the fix answers
         # each again, and a security or data-loss one not settled comes back to a person.
@@ -3568,6 +3549,65 @@ def answer_checked(
         carried["carries"] = [
             n for n, f in enumerate(handed) if scopes.inside(scope, row["repository"], f)
         ]
+    if answer in policies.CLOSING:
+        granted_closing(req, item_id, row, answer, reason, carried, closes)
+    else:
+        policy_granted(req, item_id, row, answer, carried)
+    if needed is not None:
+        carried["input_version"] = answer_inputs(req, item_id, row, needed, brought, reason)
+    return carried
+
+
+def closing_carried(
+    req: Request, item_id: str, row: Mapping[str, Any], answer: str
+) -> tuple[Doc, list[Doc]]:
+    """What a closing answer to the item's open question carries, checked (`via`) and bound to
+    its stay: the gravest kind of the findings it would close, their places, and the held review
+    it closes by its stay (a scope-growth hold's too); and those findings. No open question
+    closes nothing."""
+    question = open_question(row["detail"])
+    carried: Doc = {"stay": row["sequence"], "via": policies.CHECKED}
+    closes = (
+        closed_findings(req.conn, req.workspace_id, item_id, question, answer) if question else []
+    )
+    carried["kind"] = gravest(closes)
+    carried["closes"] = [f["index"] for f in closes]
+    rule = _held_rule(question, answer) if question is not None else None
+    if rule is not None:
+        carried["closes_held"] = (
+            closes[0]["stay"] if closes else _held_stay(req.conn, req.workspace_id, item_id, rule)
+        )
+    return carried, closes
+
+
+def granted_closing(
+    req: Request,
+    item_id: str,
+    row: Mapping[str, Any],
+    answer: str,
+    reason: str,
+    carried: Doc,
+    closes: list[Doc],
+) -> None:
+    """Ask the item's pinned decision policy for a checked closing answer (403 decision_policy
+    when it does not grant it), then mark what a granted one carries: a granted waiver of a held
+    review, by whatever role (I156), approves its head as an admin's does (GRANTED_HELD), and a
+    defer admits its follow-up item. The one path every checked closing answer takes, whether
+    or not the item's table lists answers."""
+    policy_granted(req, item_id, row, answer, carried)
+    if "closes_held" in carried:
+        carried[GRANTED_HELD] = True
+    if answer == "defer" and closes:
+        carried["follow_up"] = admit_follow_up(req, item_id, row, closes, reason)
+
+
+def policy_granted(
+    req: Request, item_id: str, row: Mapping[str, Any], answer: str, carried: Mapping[str, Any]
+) -> None:
+    """Refuse (403 decision_policy) a request the item's pinned decision policy (the shipped
+    one if it pinned none) does not grant the sender's role, naming the roles it would grant it.
+    The one place requestItemChange asks the policy: a closing answer on a security or
+    data-loss finding is refused here alone, with the body it always had (audit S4, I156)."""
     rules = row["policy"]
     policy = policies.from_record(rules) if rules else policies.shipped()
     asked = {
@@ -3582,22 +3622,23 @@ def answer_checked(
         "detail": row["detail"] or {},
     }
     role = req.principal.role
-    if not policies.grants(policy, asked, answer, role):
-        roles = [r for r in policies.ROLES if policies.grants(policy, asked, answer, r)]
-        of = f" of a {carried['kind']} finding" if carried.get("kind") in policies.GRAVE else ""
-        takes = f"it takes the role {' or '.join(roles)}" if roles else "no role is granted it"
-        raise ApiError(
-            403,
-            "Forbidden",
-            f"the decision policy does not grant the role {role} the answer {answer}{of}: " + takes,
-            "decision_policy",
-            {"answer": answer, "role": role, "roles": roles},
-        )
-    if needed is not None:
-        carried["input_version"] = answer_inputs(req, item_id, row, needed, brought, reason)
-    if answer == "defer" and closes:
-        carried["follow_up"] = admit_follow_up(req, item_id, row, closes, reason)
-    return carried
+    if policies.grants(policy, asked, answer, role):
+        return
+    roles = [r for r in policies.ROLES if policies.grants(policy, asked, answer, r)]
+    takes = f"it takes the role {' or '.join(roles)}" if roles else "no role is granted it"
+    kind = carried.get("kind")
+    if answer in policies.CLOSING and kind in policies.GRAVE:
+        detail = f"the answer {answer} would close a {kind} finding: {takes}"
+        detail += f" (the role {role} may not close one)"
+    else:
+        detail = f"the decision policy does not grant the role {role} the answer {answer}: {takes}"
+    raise ApiError(
+        403,
+        "Forbidden",
+        detail,
+        "decision_policy",
+        {"answer": answer, "role": role, "roles": roles},
+    )
 
 
 def answer_inputs(
