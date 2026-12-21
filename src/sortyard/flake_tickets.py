@@ -11,8 +11,11 @@ The fix entry is filed as an open backlog entry of that project, in the strike's
 transaction, under the id `flake_registry.ticket_id` (`flake-fix-` and 12 hex characters of
 sha256(repository + test id)). Only this filer names anything under that prefix: admission and
 backlog creation refuse it to everyone else (`handlers.not_a_flake_ticket`), so no other project
-can reserve or exhaust it. Filing is idempotent on the id: where it already exists, filing
-records the strike against the existing ticket and never raises (decided b).
+can reserve or exhaust it. Filing is idempotent on the id: where this filer's ticket already
+exists, filing records the strike against it and never raises (decided b). A row under the id
+that this filer did not create (one an earlier release admitted before the prefix was
+reserved) is left untouched and never linked: the ticket takes the next suffix, `<id>-2`,
+`<id>-3` and so on.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard import definitions
 from sortyard.api import handlers, store
+from sortyard.kernel import admission
 from sortyard.kernel.flake_registry import FlakeScope, named, ticket_id
 from sortyard.kernel.store import Conn, Connect
 
@@ -63,17 +67,42 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
     if not scope.project:
         return None
     test = str(entry["test"])
-    oid = entry_id(scope, test)
-    # The id is claimed (as admitItem claims an id) and then looked up: one that exists is this
-    # test's ticket (only this filer names an entry under the prefix), and the strike is
-    # recorded against it; no second ticket is filed and nothing raises.
-    handlers.claim_id(conn, scope.workspace, oid)
-    if conn.execute(
-        "SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = %s",
-        (scope.workspace, oid),
-    ).fetchone():
-        _struck_again(conn, scope, oid, entry)
-        return oid
+    base_id = entry_id(scope, test)
+    # The ticket's id is the first of `<id>`, `<id>-2`, `<id>-3` ... that is either this filer's
+    # own entry (its provenance: the entry's create event, by `ACTOR`, on the append-only
+    # ledger) or held by nothing at all. A row another writer holds under the id (an entry or
+    # item an earlier release admitted before the prefix was reserved, its pin or reservation)
+    # is never reused, linked or changed: the next suffix is taken. Each id is claimed (as
+    # admitItem claims an id) before it is looked at.
+    suffix = 1
+    while True:
+        oid = base_id if suffix == 1 else f"{base_id}-{suffix}"
+        suffix += 1
+        handlers.claim_id(conn, scope.workspace, oid)
+        if _filed_here(conn, scope.workspace, oid):
+            # This test's ticket: the strike is recorded against it; nothing raises.
+            _struck_again(conn, scope, oid, entry)
+            return oid
+        if _taken(conn, scope.workspace, oid):
+            continue
+        if _insert(conn, scope, oid, test, entry):
+            return oid
+
+
+def _filed_here(conn: Conn, tenant: str, oid: str) -> bool:
+    """Whether the backlog entry `oid` exists and was created by this filer (`ACTOR`)."""
+    return conn.execute(handlers.FILED_ENTRY, (Jsonb(ACTOR), tenant, oid)).fetchone() is not None
+
+
+def _taken(conn: Conn, tenant: str, oid: str) -> bool:
+    """Whether anything holds the id `oid` (`admission.TAKEN`: an item, a backlog entry, an
+    admission's pin or another entry's reservation)."""
+    row = conn.execute(admission.TAKEN, {"ws": tenant, "id": oid, "entry": oid}).fetchone()
+    return bool(row and row[0])
+
+
+def _insert(conn: Conn, scope: FlakeScope, oid: str, test: str, entry: Mapping[str, Any]) -> bool:
+    """File the ticket as the backlog entry `oid`; False when the id was taken meanwhile."""
     where = conn.execute(
         "SELECT lane, base FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
         (scope.workspace, scope.item),
@@ -131,9 +160,8 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
             store.content_hash({"id": oid, **asked}),
         ),
     ).fetchone()
-    if row is None:  # filed meanwhile (the claim makes this unreachable): still the ticket
-        _struck_again(conn, scope, oid, entry)
-        return oid
+    if row is None:  # taken meanwhile (the claim makes this unreachable): the next suffix
+        return False
     after = {
         "id": oid,
         **asked,
@@ -156,7 +184,7 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
         facts={"flake": {"test": test, "project_id": scope.project, "item": scope.item}},
         channel="system",
     )
-    return oid
+    return True
 
 
 def _struck_again(conn: Conn, scope: FlakeScope, oid: str, entry: Mapping[str, Any]) -> None:

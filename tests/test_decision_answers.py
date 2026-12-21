@@ -30,6 +30,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from sortyard.api import handlers
 from sortyard.engine import Registry
@@ -1294,3 +1295,83 @@ def test_flake_fix_ids_are_the_filers_alone_and_filing_twice_makes_one_ticket() 
         # entry's, by the project's admission table).
         admitted = api.ws("POST", f"/backlog/{expected}/admit", "operator", {"lane": LANE.name})
         assert "fix ticket id" not in json.dumps(admitted.body), admitted.body
+
+
+@requires_postgres
+def test_a_pre_upgrade_row_holding_a_flake_fix_id_is_untouched_and_the_ticket_is_the_next() -> None:
+    """A row an earlier release let another writer create under a flake fix ticket's id (before
+    the prefix was the filer's, so migration 0056 leaves it in place) is never taken for the
+    ticket: not by its id, not by a `source` that reads like the filer's. It is left untouched,
+    the second strike files a genuine ticket under `<id>-2` and the quarantine links to that.
+    An item (rather than a backlog entry) holding the id is passed over the same way."""
+    from sortyard import flake_tickets
+    from sortyard.api import store as api_store
+    from sortyard.kernel.flake_registry import FlakeScope, fix_entry
+    from sortyard.kernel.store import StoredFlakes
+    from tests.test_definitions_follow_default import admit
+
+    base = "flake-fix-" + hashlib.sha256((FLAKY_REPO + FLAKY).encode()).hexdigest()[:12]
+    person = {"kind": "user", "id": "usr-earlier"}
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
+        asked = {"text": FLAKY_SIGNATURE, "project_id": "proj-a"}
+        adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", asked)
+        assert adopted.status == 201, adopted.body
+        admit(api, "ITEM-1", "proj-a")
+        # The pre-upgrade row: an ordinary entry of another project, created by a person through
+        # an earlier release, whose source even reads like the filer's.
+        with api.db() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec,"
+                " rank, source, created_hash) VALUES (%s, %s, 'proj-b', 'Ordinary', %s, 1.0,"
+                " 'flake:ITEM-1', 'h')",
+                (WS, base, Jsonb(SPEC)),
+            )
+            api_store.record(
+                conn, WS, person, "backlog_entry", base, action="create",
+                transition="create", before=None, after={"id": base},
+            )  # fmt: skip
+        before = api.ws("GET", f"/backlog/{base}", "viewer")
+        assert before.status == 200, before.body
+
+        def stored(conninfo: str = api.conninfo) -> StoredFlakes:
+            connect = functools.partial(psycopg.connect, conninfo, autocommit=True)
+            return StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix)
+
+        with _flaky_pull(registry=stored()) as (w, ci, saved, head, _):
+            assert _look(ci, saved, WS).outcome is None  # the first strike: rechecked
+            _red_check(w, head, FLAKY_LOG)
+            assert _look(ci, saved, WS).outcome == "green"  # the second: quarantined
+        (fix,) = stored().fixes(WS)
+        assert fix["backlog_id"] == f"{base}-2"  # the quarantine links the genuine ticket
+        ticket = api.ws("GET", f"/backlog/{base}-2", "viewer")
+        assert ticket.status == 200 and ticket.body["project_id"] == "proj-a", ticket.body
+        assert FLAKY in ticket.body["title"] and ticket.body["repository"] == FLAKY_REPO
+        after = api.ws("GET", f"/backlog/{base}", "viewer")
+        assert after.body == before.body  # the ordinary row: untouched
+        with api.db() as conn:
+            touched = conn.execute(
+                "SELECT count(*) FROM sortyard.event WHERE workspace_id = %s"
+                " AND object_kind = 'backlog_entry' AND object_id = %s",
+                (WS, base),
+            ).fetchone()
+        assert touched is not None and touched[0] == 1  # only its own create: never struck
+        # Filing again finds the filer's own ticket, not the ordinary row.
+        mine = FlakeScope(WS, "proj-a", FLAKY_REPO, "ITEM-1")
+
+        def file(test: str, api: Api = api, mine: FlakeScope = mine) -> str | None:
+            entry = fix_entry(mine, test, 2, [{"run": 7}], FLAKE_TODAY)
+            with api.db() as conn, conn.transaction():
+                return flake_tickets.file_fix(conn, mine, entry)
+
+        assert file(FLAKY) == f"{base}-2"
+        # An item of the id an earlier release admitted: passed over the same way.
+        other = "tests/test_widget.py::test_other"
+        held = "flake-fix-" + hashlib.sha256((FLAKY_REPO + other).encode()).hexdigest()[:12]
+        with api.db() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                " VALUES (%s, %s, 'proj-b', 'Ordinary item', 'low')",
+                (WS, held),
+            )
+        assert file(other) == f"{held}-2"
+        assert api.ws("GET", f"/backlog/{held}", "viewer").status == 404

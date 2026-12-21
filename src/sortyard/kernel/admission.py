@@ -141,7 +141,7 @@ RESERVE = "reserve"
 
 #: Is an id taken: by an item, a backlog entry, the pin an unfinished admission of it left
 #: (whose workflow may have started), or another entry's reservation (`fresh_id`).
-_TAKEN = (
+TAKEN = (
     "SELECT EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %(ws)s AND id = %(id)s)"
     " OR EXISTS (SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %(ws)s AND id = %(id)s)"
     " OR EXISTS (SELECT 1 FROM sortyard.item_pin WHERE workspace_id = %(ws)s AND item_id = %(id)s)"
@@ -179,7 +179,7 @@ def fresh_id(conn: Conn, tenant: str, entry: str, reserve: Callable[[str], None]
     retry of an admission whose start timed out finds its own pin and workflow): one another
     admission holds now is waited for, never skipped, since the engine may run this entry's
     start under it (sy-admission-first-start-recovery); else the first
-    `<entry>-vN`, N from 2, that is not taken (`_TAKEN`) and that no other admission holds. It is
+    `<entry>-vN`, N from 2, that is not taken (`TAKEN`) and that no other admission holds. It is
     claimed under admission's locks for the rest of the transaction, checked again under them,
     and `reserve`d (committed) before the item's workflow can start."""
     merged = merged_of("s", pins_ready(conn))
@@ -194,7 +194,7 @@ def fresh_id(conn: Conn, tenant: str, entry: str, reserve: Callable[[str], None]
         return entry
 
     def taken(candidate: str) -> bool:
-        row = conn.execute(_TAKEN, {"ws": tenant, "id": candidate, "entry": entry}).fetchone()
+        row = conn.execute(TAKEN, {"ws": tenant, "id": candidate, "entry": entry}).fetchone()
         return bool(row and row[0])
 
     own = conn.execute(_RESERVED, (tenant, entry)).fetchone()

@@ -3966,7 +3966,7 @@ FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
 #: Who files a quarantined flaky test's fix ticket in its project's backlog
 #: (sortyard.flake_tickets, sy-flake-auto-recheck).
 FLAKE_FILER = {"kind": "system", "id": "flake-registry"}
-_FILED_ENTRY = (
+FILED_ENTRY = (
     "SELECT b.project_id, b.state FROM sortyard.backlog_entry AS b"
     " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
     "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
@@ -3999,7 +3999,7 @@ def not_a_flake_ticket(oid: str) -> None:
 def filed_by(req: Request, oid: str, filer: Doc) -> bool:
     """Whether the backlog entry `oid` was created by the system filer `filer`."""
     return (
-        req.conn.execute(_FILED_ENTRY, (Jsonb(filer), req.workspace_id, oid)).fetchone() is not None
+        req.conn.execute(FILED_ENTRY, (Jsonb(filer), req.workspace_id, oid)).fetchone() is not None
     )
 
 
@@ -4015,7 +4015,7 @@ def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
     not_a_flake_ticket(text["id"])
     claim_id(req.conn, req.workspace_id, text["id"])
     row = req.conn.execute(
-        _FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
+        FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
     ).fetchone()
     if row is not None:
         raise unprocessable(
