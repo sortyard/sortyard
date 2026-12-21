@@ -82,6 +82,7 @@ INFRASTRUCTURE = {
     "principal",
     "workspace_member",
     "acting_identity",
+    "identity_token",
     "workspace_invite",
     "principal_session",
     "browser_sign_in",
