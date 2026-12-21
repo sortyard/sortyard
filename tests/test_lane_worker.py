@@ -3702,25 +3702,29 @@ def test_a_noncode_job_is_released_only_once_the_kernel_collector_read_its_log()
                 jobs=launcher._jobs, logs=logs, stays=lambda: [], mask=lambda text: text
             )
 
-            def drained(tenant: str, item: str, dispatch: Any, job: str, status: Any) -> bool:
+            def drained(
+                tenant: str, item: str, dispatch: Any, job: str, status: Any, read: Any = collector
+            ) -> bool:
                 if dispatch is None or status is None:
                     return False
-                return collector.final_read(tenant, item, dispatch, job, status)
+                return bool(read.final_read(tenant, item, dispatch, job, status))
 
             launcher._drained = drained  # the kernel runtime's callback (`log_drained`)
             owners = launcher.owners()
             assert owners["author"](call("NC-1", "drafting", 2, owner="author")) is None
             draft = job_name(TENANT, "NC-1", 2)
             w.cluster.write(draft, "agent", "drafting the memo\n")
-            w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
+            w.cluster.finish(
+                draft, result("drafted", deliverable={"artifact": "memo", "text": "x"})
+            )
             refused: set[tuple[str, str]] = set()
 
-            def refuse(job: str) -> None:  # the Kubernetes log read fails, for every container
-                pod = w.cluster._pod_of(job)
+            def refuse(job: str, cluster: Any = w.cluster, kept: Any = refused) -> None:
+                pod = cluster._pod_of(job)  # the Kubernetes log read fails, for every container
                 spec = pod["spec"]
                 for made in [*spec.get("initContainers", ()), *spec["containers"]]:
-                    refused.add((pod["metadata"]["name"], made["name"]))
-                w.cluster.unreadable.update(refused)
+                    kept.add((pod["metadata"]["name"], made["name"]))
+                cluster.unreadable.update(kept)
 
             refuse(draft)
             reviewer = owners["delivery-reviewer"]

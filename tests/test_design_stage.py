@@ -844,7 +844,8 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
 
 @requires_postgres
 def test_a_deliverable_over_its_bound_is_not_written(tmp_path: pathlib.Path) -> None:
-    """CASE 10: a deliverable over the bound is not written: the stay ends needs-direction."""
+    """CASE 10, R9: a deliverable over the bound is not written: the stay ends needs-direction,
+    a person's, under a policy that would otherwise answer it with a fresh draft."""
 
     async def scenario() -> None:
         big = {"artifact": "memo", "text": "x" * (70 * 1024)}
@@ -852,6 +853,7 @@ def test_a_deliverable_over_its_bound_is_not_written(tmp_path: pathlib.Path) -> 
             tmp_path, adopted=None, actions={"draft": said({"deliverable": big})}
         ) as w:
             follow_noncode(w)
+            auto_continue(w)  # R9: the person-only mark alone sends it to a person
             assert w.admit("MEMO-4", spec=NONCODE).status == 201
             service = Service(w)
             try:
@@ -860,7 +862,7 @@ def test_a_deliverable_over_its_bound_is_not_written(tmp_path: pathlib.Path) -> 
                 await service.kill()
             assert "deliverable" not in latest_spec(w, "MEMO-4")
             assert "needs-direction" in outcomes(w, "MEMO-4")
-            assert [b["mode"] for b in w.ran] == ["draft"]
+            assert [b["mode"] for b in w.ran] == ["draft"]  # no automatic fresh draft
 
     asyncio.run(scenario())
 
@@ -1348,5 +1350,84 @@ def test_a_review_committed_before_a_withdrawal_keeps_its_reason_and_binds_its_v
             assert REVISE_MEMO["reason"] not in json.dumps(shown)
             log = w.api.ws("GET", f"/items/MEMO-12/log?dispatch={dispatch}", "viewer").body
             assert REVISE_MEMO["reason"] not in json.dumps(log), log
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_inputs_advanced_while_a_draft_runs_take_a_fresh_draft_on_them_in_the_same_slot(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 12 and 4, end to end: while an item's drafting stay is open and its draft Job still
+    runs, the item's inputs advance (a link writer appends an input version: identical JSON, a
+    newer version). The Job's result, launched on the earlier version, writes nothing and gives
+    no outcome; drafting's limit takes its one retry, a fresh draft Job launched on the latest
+    version, whose deliverable is written; and through it all the item keeps its slot: the item
+    queued behind the lane's two slots still waits. Nothing is withdrawn."""
+    quick = states.noncode_stage_text().replace(
+        'limit = "30m"\ndefault = { retry = 1, then = "decision" }\nreason = "draft-in-progress"',
+        'limit = "20s"\ndefault = { retry = 1, then = "decision" }\nreason = "draft-in-progress"',
+    )
+    assert quick != states.noncode_stage_text()
+
+    async def scenario() -> None:
+        actions = {"draft": said({"deliverable": MEMO}), "delivery-review": said(ACCEPTED)}
+        async with world(tmp_path, adopted=quick, actions=actions) as w:
+            w.held.update({"MEMO-13", "MEMO-13:delivery-review", "MEMO-14", "MEMO-15"})
+            for item in ("MEMO-13", "MEMO-14"):
+                assert w.admit(item, spec=NONCODE).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w,
+                    service,
+                    lambda: {w.states().get("MEMO-13"), w.states().get("MEMO-14")} == {"drafting"},
+                    "both drafting",
+                )
+                assert w.admit("MEMO-15", spec=NONCODE).status == 201
+                await settle(w, service)
+                assert w.states().get("MEMO-15") not in ("drafting", "delivery-review")
+                # The inputs advance while the draft Job runs: a newer input version.
+                before = Items(w.connect).spec(WS, "MEMO-13")
+                with w.connect() as conn:
+                    by = {"kind": "kernel", "id": "a replacement's link"}
+                    admission.relinked(conn, WS, "MEMO-13", by, "a replacement links the item")
+                advanced = Items(w.connect).spec(WS, "MEMO-13")
+                assert isinstance(before.version, int)
+                assert advanced.version == before.version + 1
+                assert advanced.spec == before.spec  # identical JSON, a newer version
+                # The draft Job, launched on the earlier version, ends with its deliverable.
+                w.held.discard("MEMO-13")
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states().get("MEMO-13") == "delivery-review",
+                    "a fresh draft written",
+                )
+                # The item kept its slot all along: the queued item still waits.
+                assert w.states().get("MEMO-15") not in ("drafting", "delivery-review")
+            finally:
+                await service.kill()
+            drafts = [b for b in w.ran if (b["item"], b["mode"]) == ("MEMO-13", "draft")]
+            assert len(drafts) == 2, w.ran  # the stale one, and the one fresh dispatch
+            limits = [
+                (e["transition"]["from"], e["transition"]["to"])
+                for e in w.timeline("MEMO-13")
+                if e["transition"]["name"] == "limit"
+            ]
+            assert limits == [("drafting", "drafting")], limits  # the one retry, no decision
+            assert outcomes(w, "MEMO-13").count("drafted") == 1
+            assert "withdrawn" not in w.path("MEMO-13")
+            assert not {"waiting", "decision"} & set(w.path("MEMO-13")), w.path("MEMO-13")
+            # Written once, by the fresh dispatch, on the latest version: the next one.
+            latest = Items(w.connect).spec(WS, "MEMO-13")
+            assert isinstance(advanced.version, int)
+            assert latest.version == advanced.version + 1
+            runs = w.api.ws("GET", "/items/MEMO-13/runs", "viewer").body["items"]
+            drafting = sorted(r["dispatch"] for r in runs if r["state"] == "drafting")
+            assert len(drafting) == 2, runs
+            assert latest.spec["deliverable"]["dispatch"] == drafting[-1]
+            assert latest.spec["deliverable"]["round"] == 1
+            _code_untouched(w)
 
     asyncio.run(scenario())
