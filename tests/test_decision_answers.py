@@ -1300,14 +1300,16 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
 ) -> None:
     """An unregistered test failing on every head, through the running service: no automatic
     recheck, a fix is sent, and the fix that cannot make it pass stops the item for a person
-    (a decision the queue shows as a person's), with no strike and no ticket."""
+    at a decision (the question a person answers, as GET /items/{id} serves it), with no strike
+    and no ticket."""
     from sortyard.services import flake_registry
 
     item = "FLAKE-2"
     own = OWN_LOG
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None) as w:
+        fixer = {"fix": "stuck-until-answered:repair.txt"}  # a fix that cannot make it pass
+        async with world(tmp_path, adopted=None, actions=fixer) as w:
             w.fake.granted["walwarden"]["actions"] = "write"
             with w.connect() as conn:
                 assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
@@ -1316,9 +1318,10 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
             assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
             try:
-                await drive(
-                    w, service, lambda: w.states()[item] in ("decision", "escalated"), "a person"
-                )
+                try:
+                    await drive(w, service, lambda: w.states()[item] == "decision", "person")
+                except AssertionError as error:
+                    raise AssertionError(f"{error}; path {w.path(item)}") from None
             finally:
                 await service.kill()
             path = w.path(item)
@@ -1327,7 +1330,10 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
             assert registry_row_w(w) == (0, False, None)
             queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer").body["items"]
             (row,) = [row for row in queue if row["id"] == item]
-            assert row["owner"] == "person", row
+            assert row["state"] == "decision", row
+            shown = w.api.ws("GET", f"/items/{item}", "viewer").body
+            assert shown["stop"]["phase"] == "fixing-checks", shown
+            assert "withdraw" in shown["question"]["answers"], shown  # a person's to answer
 
     asyncio.run(scenario())
 
