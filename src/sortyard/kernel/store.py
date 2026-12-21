@@ -23,9 +23,9 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard.flakes import STRIKES, Flake
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
+from sortyard.kernel.flake_registry import STRIKES, Flake
 from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 

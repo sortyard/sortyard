@@ -77,8 +77,8 @@ from typing import Any, ClassVar, Protocol, TypeVar
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from sortyard.flakes import FlakeRegistry
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
+from sortyard.kernel.flake_registry import FlakeRegistry
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
     BASE_LOG,

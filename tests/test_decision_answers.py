@@ -945,7 +945,7 @@ def _flaky_pull(
     """A pull request whose base requires `test`, red on its head with `log`; the CI adapter
     keeps a flake registry (`registry`, else one in memory) where FLAKY is registered with no
     strike."""
-    from sortyard.flakes import MemoryFlakeRegistry
+    from sortyard.kernel.flake_registry import MemoryFlakeRegistry
     from sortyard.lane.github import CiAdapter, MemoryReruns
     from tests.test_ci_cancelled_rerun import Saved
     from tests.test_red_carries_failure import world as github_world
@@ -1049,7 +1049,7 @@ def test_flake_strikes_quarantine_and_fix_entries_are_kept_in_the_database() -> 
         with _flaky_pull(registry=StoredFlakes(connect)) as (w, ci, saved, head, _):
             assert StoredFlakes(connect).known("tests/test_other.py::test_x") is None
             assert _look(ci, saved).outcome is None  # the first strike: rechecked
-            assert StoredFlakes(connect).known(FLAKY).strikes == 1
+            assert getattr(StoredFlakes(connect).known(FLAKY), "strikes", None) == 1
             _red_check(w, head, FLAKY_LOG)  # the recheck fails on the flake again
             again = CiAdapter(  # after a restart: the strikes are the database's
                 w.port, w.target_of, lambda: False, count=saved.count, reruns=MemoryReruns(),
