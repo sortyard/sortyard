@@ -1206,6 +1206,11 @@ def kept_whole_result(
     body = JobLogs(connect).result(tenant, item, dispatch, job, digest)[1]
     if body is not None:
         return body
+    # A pod of the Job that named this digest was read printing no line that matches it: its
+    # answer stands (a person decides, R9). The dispatch's kept log says no pod, so a line
+    # another pod printed never makes it good.
+    if JobLogs(connect).unavailable(tenant, item, dispatch, job, digest):
+        return None
     # No record kept apart matches the digest asked for (whatever other pods kept: the pod
     # that named it may have gone, or the Job was collected before 0056): its full-result
     # line, kept in the dispatch's log as before, is read from there, verified by the same

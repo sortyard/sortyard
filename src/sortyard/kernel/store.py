@@ -1261,7 +1261,9 @@ class JobLogs:
     ) -> tuple[bool, str | None]:
         """The whole result kept apart for the Job `job` of the dispatch (`keep_result`) whose
         sha256 is `digest`, from a pod of that Job whose own termination message named it,
-        verified again as it is read; None when none is (never part of one). First: whether
+        verified again as it is read; None when none is (never part of one), or when any pod of
+        the Job that named it was kept as printing no line that matches it (`unavailable`: that
+        pod's answer, which no sibling's body overrides, R9). First: whether
         anything was kept for the Job at all (a Job collected before 0056 has nothing)."""
         with self._connect() as conn:
             if not logs_ready(conn) or not results_ready(conn):
@@ -1271,13 +1273,35 @@ class JobLogs:
             ).fetchone()
         held = row[0] if row is not None and isinstance(row[0], Mapping) else {}
         mine = [said for source, said in held.items() if source.startswith(f"{job}/")]
-        for said in mine:
-            if not isinstance(said, Mapping) or said.get("sha256") != digest:
-                continue
+        named = [s for s in mine if isinstance(s, Mapping) and s.get("sha256") == digest]
+        # A pod that named this digest and was kept as printing no line that matches it is
+        # that pod's answer (a person decides, R9): a sibling pod's body never stands for it.
+        if any(said.get("body") is None for said in named):
+            return bool(mine), None
+        for said in named:
             body = said.get("body")
             if isinstance(body, str) and hashlib.sha256(body.encode()).hexdigest() == digest:
                 return True, body
         return bool(mine), None
+
+    def unavailable(self, tenant: str, item: str, dispatch: int, job: str, digest: str) -> bool:
+        """Whether a pod of the Job `job` whose own termination message named `digest` was
+        kept as printing no line that matches it (`keep_result` with no body): that pod's
+        answer, which no line kept in the dispatch's log (whose lines say no pod) overrides."""
+        with self._connect() as conn:
+            if not logs_ready(conn) or not results_ready(conn):
+                return False
+            row = conn.execute(
+                f"SELECT results FROM sortyard.job_log WHERE {_KEY}", (tenant, item, dispatch)
+            ).fetchone()
+        held = row[0] if row is not None and isinstance(row[0], Mapping) else {}
+        return any(
+            source.startswith(f"{job}/")
+            and isinstance(said, Mapping)
+            and said.get("sha256") == digest
+            and said.get("body") is None
+            for source, said in held.items()
+        )
 
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)

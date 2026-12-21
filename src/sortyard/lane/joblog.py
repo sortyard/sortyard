@@ -436,7 +436,9 @@ class LogCollector:
         the Job `job` named in its own termination message (`full`: its sha256): the first
         whose digest is the one named of the full-result lines this pod's push container
         printed in the read just made (`seen`), then of those read again from the pod's start,
-        then of those the dispatch's kept log holds (a dispatch kept before 0056). Only when
+        then, only when this pod's own push log shows no full-result line at all and nothing
+        is kept for it yet, of those the dispatch's kept log holds (a dispatch kept before
+        0056). Only when
         none of them matches, and the pod's push log was read and printed something, is it kept
         as unavailable (a person decides, R9): an empty or failed read is no evidence, so the
         Job is kept and read again. Kept by the pod, so the record says which pod named it.
@@ -446,17 +448,28 @@ class LogCollector:
         if named is None:
             return True
         source = f"{job}/{pod.name}"
-        if self._logs.kept_result(tenant, item, dispatch, source) == named:
+        prior = self._logs.kept_result(tenant, item, dispatch, source)
+        if prior == named:
             got, body = self._logs.result(tenant, item, dispatch, job, named)
             if got and body is not None:
                 return True
         body = _matching(seen, named)
         read: Mapping[str, str] | None = None
+        # Whether this pod's own push log shows a full-result line: one that does not match
+        # the digest its own termination message names is that pod's answer (unavailable, a
+        # person decides, R9), never made good by a line another pod printed.
+        own = bool(seen)
         if body is None:
             read = self._jobs.logs(job, {}, READ_CAP, pod=pod.name)
             if read is not None:
-                body = _matching(_printed_bodies(read.get(RESULT_CONTAINER, "")), named)
-        if body is None:
+                text = read.get(RESULT_CONTAINER, "")
+                body = _matching(_printed_bodies(text), named)
+                own = own or _prints_full(text)
+        if body is None and not own and prior is None:
+            # Only a pod whose own log shows no full-result line now (a dispatch kept before
+            # 0056, its pod's line read back no more) and that has no record kept yet is looked
+            # for in the dispatch's kept log, whose lines say no pod: one kept unavailable is
+            # made good only by its own line, never by a line another pod printed.
             logged = self._logs.printed(tenant, item, dispatch, RESULT_CONTAINER, FULL_MARKER)
             body = _matching(full_bodies((RESULT_CONTAINER, text) for text in logged), named)
         if body is None and (read is None or not read.get(RESULT_CONTAINER, "").strip()):
@@ -480,17 +493,33 @@ class LogCollector:
         seen: Mapping[str, Sequence[str]],
     ) -> None:
         """Keep apart, now, each whole result a read just saw (`seen`, by pod) whose digest is
-        the one its pod's termination message names: only a verified body is kept here, never
-        a pod's result as unavailable (that is `_keep_pod_result`'s, on a whole read), and
-        `JobLogs.keep_result` never writes over a kept body. A row that refuses it is passed
-        over: `_keep_pod_result` finds it unkept, so the Job is not collected (R4)."""
+        the one its pod's termination message names, and `JobLogs.keep_result` never writes
+        over a kept body. A pod whose push message names a digest has its push container ended,
+        its log whole: one whose own lines this read saw match none of it is kept now as
+        `_keep_pod_result` keeps it, on a whole read from its start (unavailable when its own
+        log shows no matching line), whether or not the pod is final, so no line another pod
+        printed is ever taken for it before it is (R9). A row that refuses it, or a read that
+        fails, is passed over: `_keep_pod_result` finds it unkept, so the Job is not collected
+        (R4)."""
         pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
         for pod in pods:
             bodies = seen.get(pod.name) or ()
             named = named_digest(getattr(pod, "messages", {}).get(RESULT_CONTAINER, ""))
-            body = _matching(bodies, named) if named is not None and bodies else None
-            if named is not None and body is not None:
+            if named is None:
+                continue
+            body = _matching(bodies, named) if bodies else None
+            if body is not None:
                 self._logs.keep_result(tenant, item, dispatch, f"{job}/{pod.name}", named, body)
+            else:
+                try:
+                    self._keep_pod_result(tenant, item, dispatch, job, pod, bodies)
+                except Exception as error:  # read again by the next pass
+                    log.warning(
+                        "the whole result of %s (pod %s) was not kept now: %s",
+                        job,
+                        pod.name,
+                        type(error).__name__,
+                    )
 
     def _keep_job_results(
         self,
@@ -564,6 +593,11 @@ class LogCollector:
 def _printed_bodies(text: str) -> list[str]:
     """The whole results on the full-result lines of a push container's log `text`."""
     return full_bodies((RESULT_CONTAINER, stamped(piece)[1]) for piece in text.split("\n") if piece)
+
+
+def _prints_full(text: str) -> bool:
+    """Whether a push container's log `text` has a full-result line, decodable or not."""
+    return any(stamped(piece)[1].startswith(FULL_MARKER) for piece in text.split("\n"))
 
 
 def _matching(bodies: Iterable[str], digest: str) -> str | None:
