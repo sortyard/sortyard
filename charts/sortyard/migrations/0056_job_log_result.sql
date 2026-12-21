@@ -1,0 +1,17 @@
+-- 0056 — a dispatch keeps its Jobs' whole results apart from its log (sy-whole-result-kept-apart).
+--
+-- `results` holds, by the pod that printed it (`job/pod`), the sha256 (hex) the pod's own
+-- termination message names for its whole result and that result's canonical JSON, read from
+-- the pod's full-result line (sortyard.services.worker.FULL_MARKER) once the pod has ended and
+-- verified against that digest (`body` null: no line matched; a person decides, R9). The
+-- collector keeps it before the log's cap (LOG_CAP) applies, and a Job is not released before
+-- it is kept, so a result printed after more than the cap of log output is still read whole. A
+-- Job collected before this migration has nothing here: its reader falls back to the kept log,
+-- by the same digest.
+--
+-- Reverses with (the column and its migration record in one transaction):
+--   BEGIN;
+--   ALTER TABLE sortyard.job_log DROP COLUMN IF EXISTS results;
+--   DELETE FROM sortyard.schema_migration WHERE version = '0056_job_log_result';
+--   COMMIT;
+ALTER TABLE sortyard.job_log ADD COLUMN results jsonb NOT NULL DEFAULT '{}'::jsonb;

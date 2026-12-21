@@ -22,6 +22,15 @@ reads them again from the pod and keeps no state of its own. Held lines are boun
 (`HOLD_LINES`, `HOLD_BYTES`): past that, and once the Job has ended, everything is masked and
 kept. A dispatch keeps at most `LOG_CAP` bytes (sortyard.kernel.store), then one marker line.
 
+A whole result the push container prints on its full-result line (FULL_MARKER, named by its
+digest in the pod's own termination message when the message could not carry it) is kept
+apart, in the dispatch's own row by the pod that named it (`JobLogs.keep_result`), read from
+the pod's start once it has ended and before the cap is applied: so it is read whole however
+much the Job printed before it (sy-whole-result-kept-apart). A pod whose line does not match
+is kept as unavailable (a person decides, R9). A Job is not collected (`final_read`) until its
+pods' results are kept. A reader asks for it by the Job and the digest it was told
+(`whole_result`).
+
 A read asks for up to `READ_CAP` bytes, well past that cap, from a little before the last kept
 line (`OVERLAP` seconds: the pod's clock and ours may differ, and what is read twice is passed
 over by its time and count), so a burst never pins the read to a prefix it already kept. Any
@@ -31,6 +40,8 @@ failure is logged and that log is read again next pass; it ends only on a read t
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
 import re
@@ -40,8 +51,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
-from sortyard.lane.jobs import RUNNING, Jobs, JobStatus
-from sortyard.lane.worker import FAILOVERS, item_label, job_name
+from sortyard.lane.jobs import RESULT_CONTAINER, RUNNING, Jobs, JobStatus, PodResult, result_line
+from sortyard.lane.worker import FAILOVERS, FULL_MARKER, full_bodies, item_label, job_name
 
 log = logging.getLogger("sortyard.lane.joblog")
 
@@ -237,6 +248,8 @@ class LogCollector:
         """Read on the dispatch's log; end it once its stay has closed. Lines kept."""
         state = self._logs.state(tenant, item, dispatch)
         if state.done:
+            if state.truncated:  # cut at its cap: each Job's whole result is still kept apart
+                self._results_past_cap(tenant, item, dispatch, state.drained)
             return 0
         kept, lost, running = 0, False, False
         for name in self._chain(tenant, item, dispatch):
@@ -248,11 +261,18 @@ class LogCollector:
             # prints on, whatever the Job's condition says.
             ended = status is None or (status.phase != RUNNING and status.final)
             running = running or not ended
-            read = self._read(tenant, item, dispatch, name, status, final=ended)
+            seen: dict[str, list[str]] = {}
+            read = self._read(tenant, item, dispatch, name, status, final=ended, seen=seen)
+            # A whole result any read saw is kept the moment it is seen, before anything else
+            # this read found (a pod gone, a log refused) can send it round again.
+            self._keep_seen(tenant, item, dispatch, name, status, seen)
             if read is None:
                 lost = lost or ended  # its pod is gone: its last lines cannot be read
                 continue
             kept += read
+            if ended and not self._keep_job_results(tenant, item, dispatch, name, status, seen):
+                running = True  # its whole result is not kept yet: not collected, read again
+                continue
             if ended:
                 if status is not None and self._audit is not None:
                     self._audit(tenant, item, name)  # raises: not marked, read again
@@ -286,14 +306,30 @@ class LogCollector:
         for pod in pods:
             reached: dict[str, Cursor] = {}
             answered: set[str] = set()
+            seen: list[str] = []
             read = self._read_pod(
-                tenant, item, dispatch, job, pod.name, final=True, into=reached, answered=answered
+                tenant,
+                item,
+                dispatch,
+                job,
+                pod.name,
+                final=True,
+                into=reached,
+                answered=answered,
+                seen=seen,
             )
+            # Kept the moment this read saw it, before any other container's log is checked:
+            # a later read that no longer sees it (or sees only the summary) never loses it.
+            self._keep_seen(tenant, item, dispatch, job, status, {pod.name: seen})
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
             # Every container that ran (each has ended, its result read) had its log read: one
             # whose read was refused (the kubelet could not give it) is not collected.
             if not set(pod.messages) | set(pod.exits) <= answered:
+                return False
+            # Its whole result, by the digest its own termination message names, is kept apart
+            # from the log (or recorded unavailable): one the row refused is not collected.
+            if not self._keep_pod_result(tenant, item, dispatch, job, pod, seen):
                 return False
         # Read to its end now: marked, so the collector, finding the Job gone, ends its log
         # whole rather than incomplete.
@@ -328,15 +364,18 @@ class LogCollector:
         status: JobStatus | None,
         *,
         final: bool,
+        seen: dict[str, list[str]] | None = None,
     ) -> int | None:
         """Keep what every pod of the Job printed since their cursors; None: no pod, or one
-        whose log could not be read (gone)."""
+        whose log could not be read (gone). `seen` is given, by pod, the whole results its push
+        container's full-result lines in this read carry (`_read_pod`)."""
         pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
         if not pods:
             return None
         kept = 0
         for pod in pods:
-            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final)
+            bodies = seen.setdefault(pod.name, []) if seen is not None else None
+            read = self._read_pod(tenant, item, dispatch, job, pod.name, final=final, seen=bodies)
             if read is None:
                 return None
             kept += read
@@ -353,11 +392,14 @@ class LogCollector:
         final: bool,
         into: dict[str, Cursor] | None = None,
         answered: set[str] | None = None,
+        seen: list[str] | None = None,
     ) -> int | None:
         """Keep what the containers of the Job's pod `pod` printed since their cursors (kept by
         pod: `job/pod`); None: the pod is gone. `into` is given, by container, the cursor of
         the last line read (whether the kept log took it or not); `answered`, the containers
-        whose log was read."""
+        whose log was read; `seen`, the whole results on the full-result lines its push
+        container printed in this read, whether the kept log took them or it was at its cap
+        (`_keep_pod_result` keeps the one the pod named)."""
         key = f"{job}/{pod}"
         cursors = self._logs.cursors(tenant, item, dispatch, key)
         now = time.time()  # the pod's clock is a real one: so is this
@@ -370,6 +412,8 @@ class LogCollector:
         kept = 0
         if answered is not None:
             answered |= set(read)
+        if seen is not None and RESULT_CONTAINER in read:
+            seen += _printed_bodies(read[RESULT_CONTAINER])
         for step, text in read.items():
             was = cursors.get(step)
             lines, cursor = take(text, was, final=final, mask=self._mask)
@@ -378,3 +422,162 @@ class LogCollector:
             if cursor is not None:
                 kept += self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
         return kept
+
+    def _keep_pod_result(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        pod: PodResult,
+        seen: Sequence[str] = (),
+    ) -> bool:
+        """Keep apart, before the log's cap is applied, the whole result the ended pod `pod` of
+        the Job `job` named in its own termination message (`full`: its sha256): the first
+        whose digest is the one named of the full-result lines this pod's push container
+        printed in the read just made (`seen`), then of those read again from the pod's start,
+        then of those the dispatch's kept log holds (a dispatch kept before 0056). Only when
+        none of them matches, and the pod's push log was read and printed something, is it kept
+        as unavailable (a person decides, R9): an empty or failed read is no evidence, so the
+        Job is kept and read again. Kept by the pod, so the record says which pod named it.
+        Whether it is kept (also: the pod names none): False when its log cannot be read or the
+        dispatch's row refuses it, so the Job is not collected and is kept (R4)."""
+        named = named_digest(pod.messages.get(RESULT_CONTAINER, ""))
+        if named is None:
+            return True
+        source = f"{job}/{pod.name}"
+        if self._logs.kept_result(tenant, item, dispatch, source) == named:
+            got, body = self._logs.result(tenant, item, dispatch, job, named)
+            if got and body is not None:
+                return True
+        body = _matching(seen, named)
+        read: Mapping[str, str] | None = None
+        if body is None:
+            read = self._jobs.logs(job, {}, READ_CAP, pod=pod.name)
+            if read is not None:
+                body = _matching(_printed_bodies(read.get(RESULT_CONTAINER, "")), named)
+        if body is None:
+            logged = self._logs.printed(tenant, item, dispatch, RESULT_CONTAINER, FULL_MARKER)
+            body = _matching(full_bodies((RESULT_CONTAINER, text) for text in logged), named)
+        if body is None and (read is None or not read.get(RESULT_CONTAINER, "").strip()):
+            return False  # nothing read of its push log now: not evidence it printed none
+        if self._logs.keep_result(tenant, item, dispatch, source, named, body):
+            return True
+        log.warning(
+            "the whole result of %s (pod %s) could not be kept apart: the Job is kept",
+            job,
+            pod.name,
+        )
+        return False
+
+    def _keep_seen(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        status: JobStatus | None,
+        seen: Mapping[str, Sequence[str]],
+    ) -> None:
+        """Keep apart, now, each whole result a read just saw (`seen`, by pod) whose digest is
+        the one its pod's termination message names: only a verified body is kept here, never
+        a pod's result as unavailable (that is `_keep_pod_result`'s, on a whole read), and
+        `JobLogs.keep_result` never writes over a kept body. A row that refuses it is passed
+        over: `_keep_pod_result` finds it unkept, so the Job is not collected (R4)."""
+        pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
+        for pod in pods:
+            bodies = seen.get(pod.name) or ()
+            named = named_digest(getattr(pod, "messages", {}).get(RESULT_CONTAINER, ""))
+            body = _matching(bodies, named) if named is not None and bodies else None
+            if named is not None and body is not None:
+                self._logs.keep_result(tenant, item, dispatch, f"{job}/{pod.name}", named, body)
+
+    def _keep_job_results(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        status: JobStatus | None,
+        seen: Mapping[str, Sequence[str]] | None = None,
+    ) -> bool:
+        """`_keep_pod_result` for each ended pod of the Job `status` reads, given what its
+        last read saw (`seen`, by pod). Whether each was."""
+        pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
+        whole = True
+        failed: Exception | None = None
+        for pod in pods:
+            if getattr(pod, "final", False):
+                bodies = (seen or {}).get(pod.name, ())
+                try:  # one pod that cannot be read now never keeps its siblings' unkept
+                    kept = self._keep_pod_result(tenant, item, dispatch, job, pod, bodies)
+                except Exception as error:
+                    kept, failed = False, failed or error
+                whole = kept and whole
+        if failed is not None:
+            raise failed
+        return whole
+
+    def _results_past_cap(
+        self, tenant: str, item: str, dispatch: int, drained: Sequence[str]
+    ) -> None:
+        """A log cut at its cap keeps no more lines, but each Job of it that has ended since
+        (and was not read to its end yet) has its whole results kept apart
+        (`_keep_job_results`), is audited, and is then marked read to its end: nothing else it
+        printed is kept, by design."""
+        for name in self._chain(tenant, item, dispatch):
+            if name in drained:
+                continue
+            status = self._results(name)
+            if status is None or status.phase == RUNNING or not status.final:
+                continue  # still printing: its result line comes at its end
+            if self._keep_job_results(tenant, item, dispatch, name, status):
+                if self._audit is not None:  # as `collect` does: audited, then marked (R4)
+                    self._audit(tenant, item, name)  # raises: not marked, read again
+                self._logs.drained(tenant, item, dispatch, name)
+
+    def whole_result(
+        self, tenant: str, item: str, dispatch: int, job: str, digest: str
+    ) -> str | None:
+        """The whole result of the Job `job` whose sha256 is `digest`, verified, as kept apart
+        from its log; read from the Job's pods first when nothing is kept for it yet. None: no
+        pod of the Job named that digest and printed its line (never part of a result; a person
+        decides, R9). The kept result is read first: a pod log that cannot be read now never
+        hides one already kept; a Job none of whose pods kept it is read again (a sibling pod
+        not kept yet, or one kept unavailable whose line can be read now)."""
+        body = self._logs.result(tenant, item, dispatch, job, digest)[1]
+        if body is not None:
+            return body
+        self._logs.open(tenant, item, dispatch)
+        try:
+            self._keep_job_results(tenant, item, dispatch, job, self._results(job))
+        except Exception:
+            # A pod (or the listing) that could not be read now: one kept before it failed is
+            # the result, verified; only with none kept does the failure stand.
+            body = self._logs.result(tenant, item, dispatch, job, digest)[1]
+            if body is not None:
+                return body
+            raise
+        return self._logs.result(tenant, item, dispatch, job, digest)[1]
+
+
+def _printed_bodies(text: str) -> list[str]:
+    """The whole results on the full-result lines of a push container's log `text`."""
+    return full_bodies((RESULT_CONTAINER, stamped(piece)[1]) for piece in text.split("\n") if piece)
+
+
+def _matching(bodies: Iterable[str], digest: str) -> str | None:
+    """The first of `bodies` whose sha256 is `digest`."""
+    return next((b for b in bodies if hashlib.sha256(b.encode()).hexdigest() == digest), None)
+
+
+def named_digest(message: str) -> str | None:
+    """The sha256 of the whole result a push container's termination message names (`full`),
+    or None when it names none."""
+    try:
+        said = json.loads(result_line(message))
+    except ValueError:
+        return None
+    full = said.get("full") if isinstance(said, Mapping) else None
+    digest = full.get("sha256") if isinstance(full, Mapping) else None
+    return digest if isinstance(digest, str) else None

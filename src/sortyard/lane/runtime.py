@@ -71,6 +71,7 @@ Three things happen here that no single adapter owns:
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -166,6 +167,7 @@ from sortyard.lane.worker import (
     Launcher,
     Work,
     WorkerConfig,
+    full_bodies,
 )
 from sortyard.lane.worker import probes as worker_probes
 
@@ -529,6 +531,9 @@ def build(
         used=credential_use,
         acted=worker_acts,
         full_log=lambda tenant, item, dispatch, job: full_log(tenant, item, dispatch, job),
+        whole_result=lambda tenant, item, dispatch, job, digest: whole_result(
+            tenant, item, dispatch, job, digest
+        ),
         drained=lambda tenant, item, dispatch, job, status=None: log_drained(
             tenant, item, dispatch, job, status
         ),
@@ -1075,6 +1080,19 @@ def build(
             for line in text.splitlines()
         ]
 
+    def whole_result(tenant: str, item: str, dispatch: int, job: str, digest: str) -> str | None:
+        """A Job's whole result by the digest its termination message names, kept apart from
+        its log before the cap (sy-whole-result-kept-apart), verified; None: none matches. The
+        kept one is read first (a pod log that cannot be read never hides it). Without a
+        collector (no mask) no log is kept: the line read from the Job's pod log."""
+        if collector is None:
+            lines = full_log(tenant, item, dispatch, job)
+            if lines is None:
+                raise LookupError("the Job's log could not be read")
+            said = full_bodies(lines)
+            return next((b for b in said if hashlib.sha256(b.encode()).hexdigest() == digest), None)
+        return kept_whole_result(connect, collector, tenant, item, dispatch, job, digest)
+
     def log_drained(
         tenant: str, item: str, dispatch: int | None, job: str, status: Any = None
     ) -> bool:
@@ -1143,3 +1161,59 @@ def build(
         watch,
         scheduler.sweep,
     )
+
+
+def kept_whole_result(
+    connect: Callable[[], Any],
+    collector: LogCollector,
+    tenant: str,
+    item: str,
+    dispatch: int,
+    job: str,
+    digest: str,
+) -> str | None:
+    """A Job's whole result by the digest `digest` its termination message names, verified:
+    the one kept apart from its log (`LogCollector.whole_result`, read from the Job's pods when
+    none is kept yet); when no kept record matches that digest, whatever other pods of the Job
+    kept (the pod that named it may be gone from the listing, or the Job was collected before
+    0056), the full-result line whose digest it is that the dispatch's kept log holds, once
+    brought up to what the Job's live pods print now (as `full_log` does). None: none matches
+    (a person decides, R9); a failure to read the pods stands only when none does."""
+    failed: Exception | None = None
+    try:  # the kept one first, then read from the Job's pods when none is kept yet
+        kept = collector.whole_result(tenant, item, dispatch, job, digest)
+    except Exception as error:  # its pods could not be read now
+        kept, failed = None, error
+    if kept is not None:
+        return kept
+    # Read the store again: a pod's verified result may have been kept before a sibling
+    # pod's read failed; that one is the result, whatever the failure.
+    body = JobLogs(connect).result(tenant, item, dispatch, job, digest)[1]
+    if body is not None:
+        return body
+    # None kept: the kept log is brought up to what the Job's live pods print now, as before
+    # (a pod not yet final, a container's status still missing, is read too, and a whole
+    # result that read sees is kept apart by the digest its pod names), before anything is
+    # found missing: the background collector may not have read the Job yet (R9).
+    try:
+        JobLogs(connect).open(tenant, item, dispatch)  # as a collector pass opens it
+        collector.collect(tenant, item, dispatch, stay_open=True)
+    except Exception as error:  # its pods could not be read now
+        failed = failed or error
+    body = JobLogs(connect).result(tenant, item, dispatch, job, digest)[1]
+    if body is not None:
+        return body
+    # No record kept apart matches the digest asked for (whatever other pods kept: the pod
+    # that named it may have gone, or the Job was collected before 0056): its full-result
+    # line, kept in the dispatch's log as before, is read from there, verified by the same
+    # digest.
+    bodies: list[str] = []
+    after = 0
+    with connect() as conn:
+        while page := read_log(conn, tenant, item, dispatch, after).lines:
+            bodies += full_bodies((str(line["container"]), str(line["text"])) for line in page)
+            after = int(page[-1]["seq"])
+    found = next((b for b in bodies if hashlib.sha256(b.encode()).hexdigest() == digest), None)
+    if found is None and failed is not None:
+        raise failed
+    return found
