@@ -124,7 +124,6 @@ from sortyard.kernel.store import (
     JobLogs,
     PgGapRegistry,
     StoredReruns,
-    inputs_ready,
     merged_of,
     pins_ready,
     read_log,
@@ -340,33 +339,6 @@ class Runtime:
 _COMMIT_REVIEW = "SELECT sortyard.delivery_review_on_stay(%s, %s, %s, %s)"
 
 
-#: The latest input version of an item, with who wrote it, under the delivery write lock.
-_LATEST_WRITE = (
-    "SELECT version, spec, amended_by FROM sortyard.item_input"
-    " WHERE workspace_id = %s AND item_id = %s ORDER BY version DESC LIMIT 1"
-)
-
-
-def _replayed(
-    conn: Any, tenant: str, item: str, spec: Mapping[str, Any], by: Mapping[str, Any]
-) -> int | None:
-    """A delivery write a Job launched before its input version was kept (an earlier release's
-    Job, no `INPUT_VERSION`) committed already, looked at again: its version only while the
-    item's latest input version is the very one its own dispatch wrote (`amended_by`), with that
-    spec, so nothing is written and nothing a later input version holds is stamped. None
-    otherwise (the inputs moved on since that write, or it was never made)."""
-    if not inputs_ready(conn):
-        return None
-    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"design:{tenant}:{item}",))
-    row = conn.execute(_LATEST_WRITE, (tenant, item)).fetchone()
-    if row is None or not isinstance(row[1], Mapping) or not isinstance(row[2], Mapping):
-        return None
-    version, latest, wrote = row
-    if dict(latest) != dict(spec) or {k: wrote.get(k) for k in by} != dict(by):
-        return None
-    return int(version)
-
-
 def write_delivery(
     items: Items,
     tenant: str,
@@ -381,9 +353,7 @@ def write_delivery(
     deliverable, or a review's disposition (with its acceptance stamp), on the item's spec as
     its next input version, inside `Items.holding_open`'s transaction (its FOR SHARE item-row
     lock held through commit), under the `based_on` guard and only while `launched`, the input
-    version the Job was launched on, is still the latest (`admission.designed`); `launched`
-    None (a Job of an earlier release) only looks again at a write already made (`_replayed`),
-    so a disposition that release committed still has its evidence kept. A review's
+    version the Job was launched on, is still the latest (`admission.designed`). A review's
     `evidence` (its disposition, dispatch and the reviewer's masked reason) is committed in the
     same transaction on its review stay (R9): a withdrawal that closes the stay after this
     commit, before the workflow reads its outcome, never loses the reason. None: the stay
@@ -392,21 +362,17 @@ def write_delivery(
         if not hold:
             return None
         by = {"stage": "drafting", "dispatch": dispatch}
-        if launched is None:  # a Job launched before input versions were kept: replay alone
-            written = {**dict(based_on), "deliverable": dict(deliverable)}
-            version = _replayed(hold.conn, tenant, item, written, by)
-        else:
-            version = admission.designed(
-                hold.conn,
-                tenant,
-                item,
-                deliverable,
-                based_on,
-                by,
-                "the item's deliverable",
-                key="deliverable",
-                launched=launched,
-            )
+        version = admission.designed(
+            hold.conn,
+            tenant,
+            item,
+            deliverable,
+            based_on,
+            by,
+            "the item's deliverable",
+            key="deliverable",
+            launched=launched,
+        )
         if version is not None and evidence is not None:
             said = Jsonb(dict(evidence))
             hold.conn.execute(_COMMIT_REVIEW, (tenant, item, dispatch, said))
