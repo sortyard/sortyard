@@ -3406,7 +3406,9 @@ def request_item_change(req: Request) -> Reply:
     # D3: the item's table lists the answers its questions take; and a recheck of a held review
     # is checked by where the decision it is put to sends it, whether the table lists any or not.
     if offered_by or asks_recheck(row, answer):
-        request.update(answer_checked(req, item_id, row, offered_by, answer, reason, brought))
+        request.update(
+            answer_checked(req, item_id, row, offered_by, answer, reason, brought, request_id)
+        )
         reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
     elif answer in policies.CLOSING:
         # A closing answer on a table that lists none (an item admitted before them). Who may
@@ -3484,6 +3486,7 @@ def answer_checked(
     answer: str,
     reason: str,
     brought: Doc,
+    request_id: str | None = None,
 ) -> Doc:
     """A person's answer to the item's question, checked before it is sent (D3): it must be one
     the question's cause lists (422), the decision policy must grant it to the sender's role
@@ -3558,7 +3561,9 @@ def answer_checked(
     else:
         policy_granted(req, item_id, row, answer, carried)
     if needed is not None:
-        carried["input_version"] = answer_inputs(req, item_id, row, needed, brought, reason)
+        carried["input_version"] = answer_inputs(
+            req, item_id, row, needed, brought, reason, request_id
+        )
     return carried
 
 
@@ -3646,10 +3651,17 @@ def policy_granted(
 
 
 def answer_inputs(
-    req: Request, item_id: str, row: Mapping[str, Any], key: str, brought: Doc, reason: str
+    req: Request,
+    item_id: str,
+    row: Mapping[str, Any],
+    key: str,
+    brought: Doc,
+    reason: str,
+    request_id: str | None = None,
 ) -> int:
     """Write the input a change-spec, re-scope or relink brings as the item's next input
-    version (migration 0022, as amendItem writes one); the version."""
+    version (migration 0022, as amendItem writes one); the version. Its Event names the
+    request it answers (`request_id`), so the request and its amendment count as one hand."""
     if not row["has_spec"]:
         raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
     if not inputs_ready(req.conn):
@@ -3665,7 +3677,14 @@ def answer_inputs(
         )
     asked = amended_inputs({key: brought[key]})
     version, _ = write_inputs(
-        req, item_id, asked, reason, row["spec"], row["links"], transition="answer"
+        req,
+        item_id,
+        asked,
+        reason,
+        row["spec"],
+        row["links"],
+        transition="answer",
+        request_id=request_id,
     )
     return version
 
@@ -3865,6 +3884,7 @@ def write_inputs(
     admitted_spec: Any,
     links: Sequence[str],
     transition: str = "amend",
+    request_id: str | None = None,
 ) -> tuple[int, Doc]:
     """Write the item's inputs `asked` changes as a new input version (migration 0022), with its
     Event (`transition`) and the previous values; the version of now and the inputs. The same
@@ -3987,6 +4007,8 @@ def write_inputs(
             "changed": changed,
             "by": by,
             "reason": reason,
+            # The request this input answers (a change-spec, re-scope or relink): one hand.
+            **({"request_id": request_id} if request_id is not None else {}),
         },
     )
     return version + 1, inputs

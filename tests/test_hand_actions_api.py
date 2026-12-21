@@ -19,12 +19,14 @@ from urllib.parse import quote
 import psycopg
 import pytest
 
-from sortyard.api import auth, store
+from sortyard.api import auth, handlers, store
+from sortyard.kernel.item import workflow_id
 from sortyard.kernel.ledger import Ledger
 from sortyard.report.exit_report import report
-from tests.api_harness import WS, Api, role_binding, running_api
-from tests.kernel_db import enter
+from tests.api_harness import WS, Api, FakeSignals, FakeStarts, role_binding, running_api
+from tests.kernel_db import SPEC, enter
 from tests.pg import requires_postgres
+from tests.worker_harness import LANE
 
 PROJECT = "proj-a"
 START = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
@@ -309,3 +311,226 @@ def test_case_7_an_admit_event_is_no_hand_an_update_after_it_is_one(api: Api) ->
     assert reported["admitted-only"]["hands"] == [] and reported["admitted-only"]["hands_off"]
     assert len(reported["updated"]["hands"]) == 1
     assert found["hand_count"] == reply.body["totals"]["hands"] == 1
+
+
+# --- sy-hand-actions-count-once: one person's request is one hand, whatever records it leaves --
+#
+# Requests are sent through requestItemChange (POST /items/{id}/requests) on items the workflow
+# holds in a decision, as a person sends them; what the workflow then records is recorded through
+# the ledger's record step. The count is read through getProjectHandActions.
+
+
+@pytest.fixture
+def asking() -> Iterator[Api]:
+    signals = FakeSignals(set())
+    holder: dict[str, str] = {}
+    kernel = handlers.Kernel(
+        {LANE.name: LANE}, FakeStarts(), connect=lambda: psycopg.connect(holder["conninfo"])
+    )
+    serving = running_api(signal_item=signals, kernel=kernel)
+    api = next(serving)
+    holder["conninfo"] = api.conninfo
+    yield api
+    next(serving, None)
+
+
+_STUCK = {
+    "need": "a-different-answer",
+    "question": {"state": "fixing", "cause": "outcome", "outcome": "stuck", "action": None,
+                 "detail": {}},
+}  # fmt: skip
+NEW_SPEC = {
+    "outcome": "the changed outcome",
+    "acceptance": [{"name": "the changed test", "test": "tests/test_changed.py"}],
+}
+
+
+def _connect(api: Api) -> Any:
+    return functools.partial(psycopg.connect, api.conninfo)
+
+
+def _held(api: Api, item: str) -> None:
+    """Admit `item` through the API and hold it in a decision, as its workflow would."""
+    body = {"id": item, "project_id": PROJECT, "title": item, "lane": LANE.name,
+            "repository": "walwarden/app", "spec": SPEC}  # fmt: skip
+    reply = api.ws("POST", "/items", "operator", body)
+    assert reply.status == 201, reply.body
+    assert api.signals is not None
+    api.signals.running.add(workflow_id(WS, item))
+    enter(_connect(api), item, "admitted")
+    enter(_connect(api), item, "escalated", detail=_STUCK)
+
+
+def _ask(api: Api, item: str, answer: str, **body: Any) -> str:
+    """A person's request; the workflow takes it (its decision carries the request). Its id."""
+    sent = {"answer": answer, "reason": f"a person answers {answer}", **body}
+    reply = api.ws("POST", f"/items/{item}/requests", "operator", sent)
+    assert reply.status == 202, reply.body
+    rid = str(reply.body["id"])
+    request = {"id": rid, "answer": answer, "reason": sent["reason"], "by": {"id": "op"}}
+    enter(_connect(api), item, "decision", cause="request", request=request)
+    return rid
+
+
+def _merge(api: Api, item: str) -> None:
+    for state in ("fixing", "checking", "reviewing", "merging", "merged"):
+        enter(_connect(api), item, state)
+
+
+def _counted(api: Api) -> Any:
+    until = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    reply = _window(api, START.isoformat(), until)
+    assert reply.status == 200, reply.body
+    with psycopg.connect(api.conninfo) as conn:
+        found = report(conn, WS, PROJECT, START, datetime.fromisoformat(until))
+    assert found["hand_count"] == reply.body["totals"]["hands"]
+    return reply.body
+
+
+@requires_postgres
+def test_count_once_case_1_a_change_spec_request_and_its_amendment_are_one_hand(
+    asking: Api,
+) -> None:
+    _held(asking, "spec-a")
+    _ask(asking, "spec-a", "change-spec", spec=NEW_SPEC)
+    _merge(asking, "spec-a")
+    with psycopg.connect(asking.conninfo) as conn:  # the request left both records
+        (amendments,) = conn.execute(
+            "SELECT count(*) FROM sortyard.event WHERE object_kind = 'item'"
+            " AND object_id = 'spec-a' AND doc->'transition'->>'name' = 'answer'"
+        ).fetchone() or (0,)
+    assert amendments == 1
+    body = _counted(asking)
+    spec = by_id(body)["spec-a"]
+    assert spec["merged"] is True and spec["hand_count"] == 1
+    assert [hand["kind"] for hand in spec["hands"]] == ["request"]
+    assert body["totals"] == {"merged": 1, "hands": 1, "hands_per_merged_item": 1.0}
+
+
+@requires_postgres
+def test_count_once_case_2_a_direct_a_continue_and_a_withdraw_are_three(asking: Api) -> None:
+    _held(asking, "steered")
+    _ask(asking, "steered", "direct")
+    enter(_connect(asking), "steered", "fixing")
+    enter(_connect(asking), "steered", "escalated", detail=_STUCK)
+    _ask(asking, "steered", "continue")
+    _merge(asking, "steered")
+    _held(asking, "dropped")
+    _ask(asking, "dropped", "withdraw")
+    enter(_connect(asking), "dropped", "withdrawn")
+    body = _counted(asking)
+    items = by_id(body)
+    assert items["steered"]["hand_count"] == 2 and items["dropped"]["hand_count"] == 1
+    assert body["totals"]["hands"] == 3
+
+
+@requires_postgres
+def test_count_once_the_outcome_a_change_spec_a_direct_and_a_withdraw_are_three(
+    asking: Api,
+) -> None:
+    for item, answer, extra in (
+        ("spec-b", "change-spec", {"spec": NEW_SPEC}),
+        ("steer-b", "direct", {}),
+    ):
+        _held(asking, item)
+        _ask(asking, item, answer, **extra)
+        _merge(asking, item)
+    _held(asking, "drop-b")
+    _ask(asking, "drop-b", "withdraw")
+    enter(_connect(asking), "drop-b", "withdrawn")
+    body = _counted(asking)
+    assert body["totals"] == {"merged": 2, "hands": 3, "hands_per_merged_item": 1.5}
+
+
+@requires_postgres
+def test_count_once_case_3_a_recovery_act_with_no_request_counts_once(api: Api) -> None:
+    seed = Seed(api)
+    seed.item("recovered", STRAIGHT)
+    with seed.connect() as conn:
+        # A pipeline-recovery act by a person, recorded only as an item Event: no request.
+        store.append_event(conn, WS, OPERATOR, "item", "recovered", "recover",
+                           facts={"reason": "unstick the pipeline"})  # fmt: skip
+    body = _counted(api)
+    recovered = by_id(body)["recovered"]
+    assert recovered["hand_count"] == 1
+    assert [hand["kind"] for hand in recovered["hands"]] == ["operator"]
+    assert body["totals"]["hands"] == 1
+
+
+@requires_postgres
+def test_count_once_case_3_a_standalone_answer_event_with_no_request_counts_once(
+    asking: Api,
+) -> None:
+    # A recovery act recorded only as an item Event named `answer`: no request, no audit entry.
+    seed = Seed(asking)
+    seed.item("answered-alone", STRAIGHT)
+    with seed.connect() as conn:
+        store.append_event(conn, WS, OPERATOR, "item", "answered-alone", "answer",
+                           facts={"reason": "recover the pipeline"})  # fmt: skip
+    # And one beside a change-spec whose amendment names its request: the request is one hand,
+    # the standalone `answer` Event (even one shaped as an input write) another.
+    _held(asking, "spec-c")
+    _ask(asking, "spec-c", "change-spec", spec=NEW_SPEC)
+    with seed.connect() as conn:
+        store.append_event(conn, WS, OPERATOR, "item", "spec-c", "answer",
+                           facts={"version": 9, "changed": ["spec"],
+                                  "reason": "a person answers change-spec"})  # fmt: skip
+    _merge(asking, "spec-c")
+    body = _counted(asking)
+    items = by_id(body)
+    assert items["answered-alone"]["hand_count"] == 1
+    assert [hand["kind"] for hand in items["answered-alone"]["hands"]] == ["operator"]
+    assert sorted(hand["kind"] for hand in items["spec-c"]["hands"]) == ["operator", "request"]
+    assert body["totals"]["hands"] == 3
+
+
+_LEGACY: dict[str, Any] = {"ts": "2026-12-07T09:01:00Z", "operator": True, "requested": False,
+           "transition": "answer", "_refs": ["audit-log:a-1"], "_id": "evt-1",
+           "_facts": {"version": 2, "previous_version": 1, "changed": ["spec"],
+                      "reason": "change it"}}  # fmt: skip
+_AMEND_AUDIT = {"ts": "2026-12-07T09:01:00Z", "action": "update item", "audit_id": "a-1",
+                "id": "x"}  # fmt: skip
+_CHANGE_SPEC = {"ts": "2026-12-07T09:01:00Z", "action": "create item_request", "audit_id": "a-2",
+                "id": "req-9", "answer": "change-spec", "reason": "change it"}  # fmt: skip
+
+
+def test_count_once_an_amendment_recorded_before_it_named_its_request_is_that_request() -> None:
+    # A change-spec answered before its amendment Event carried `request_id`: the request's
+    # audit entry counts it; the amendment (and its own referenced audit entry) adds nothing.
+    from sortyard.report.exit_report import hands_of
+
+    hands = hands_of([_LEGACY], [_AMEND_AUDIT, _CHANGE_SPEC])
+    assert [hand["kind"] for hand in hands] == ["request"]
+
+
+@pytest.mark.parametrize(
+    "facts, requests",
+    [
+        ({"reason": "recover"}, []),  # no request, no input written
+        (_LEGACY["_facts"], []),  # an input write with no request beside it
+        ({"reason": "change it"}, [_CHANGE_SPEC]),  # not an input write
+        (_LEGACY["_facts"], [{**_CHANGE_SPEC, "answer": "direct"}]),  # brings no input
+        (_LEGACY["_facts"], [{**_CHANGE_SPEC, "reason": "another"}]),  # another request's
+        (_LEGACY["_facts"], [{**_CHANGE_SPEC, "ts": "2026-12-07T10:00:00Z"}]),  # long after
+    ],
+    ids=["bare", "no-request", "no-input", "no-input-answer", "other-reason", "far-apart"],
+)
+def test_count_once_an_answer_event_no_request_claims_is_a_hand_by_its_own_event(
+    facts: dict[str, Any], requests: list[dict[str, Any]]
+) -> None:
+    from sortyard.report.exit_report import hands_of
+
+    hands = hands_of([{**_LEGACY, "_facts": facts}], [_AMEND_AUDIT, *requests])
+    assert sorted(hand["kind"] for hand in hands) == ["operator"] + ["request"] * len(requests)
+
+
+def test_count_once_one_request_claims_one_amendment() -> None:
+    # Two legacy amendments with one request beside them: the request and one hand more; and a
+    # request already named by an amendment is claimed by it, not by a legacy one.
+    from sortyard.report.exit_report import hands_of
+
+    second = {**_LEGACY, "_id": "evt-2", "_refs": []}
+    assert len(hands_of([_LEGACY, second], [_AMEND_AUDIT, _CHANGE_SPEC])) == 2
+    named = {**_LEGACY, "_id": "evt-3", "_refs": [],
+             "_facts": {**_LEGACY["_facts"], "request_id": "req-9"}}  # fmt: skip
+    assert len(hands_of([named, _LEGACY], [_AMEND_AUDIT, _CHANGE_SPEC])) == 2
