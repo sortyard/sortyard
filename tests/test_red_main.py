@@ -12,6 +12,7 @@ token is issued for the observer is proved against the real API on Postgres at t
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import pathlib
 from collections.abc import Callable, Iterator
@@ -23,6 +24,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from sortyard.api import auth
 from sortyard.kernel.capabilities import load as load_lane
 from sortyard.services import red_main
 from sortyard.services.github_apps import Apps
@@ -883,3 +885,54 @@ def test_a_triage_item_the_release_before_admitted_is_reconciled_not_filed_again
         assert [(a.what, a.item, a.run) for a in w.observe()] == [("withdrawn", legacy, passed)]
         assert w.api.items[legacy].state == "withdrawn" and triage(w.api) == []
         w.verify()
+
+
+def test_review_run_6_findings_of_sy_red_main_watch_sortyard_hold_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-red-main-watch-sortyard review run 6, findings 4, 5 and 8, through the observer:
+    a red workflow none of whose jobs is a required check files nothing, also when branch
+    protection requires no check at all (5); another red run of a failing head an ended entry
+    answered files nothing, after a restart too (8); a binding confined to another project is
+    refused by name before a token is issued (4)."""
+    with world() as w:
+        # (5) The lane file names no checks for the repository: branch protection's (none).
+        unnamed = dataclasses.replace(w.observer.watches[0], checks=())
+        w.observer = Observer(w.observer.github, w.observer.apis, [unnamed])
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert w.observe() == [] and triage(w.api) == []
+        # A publish workflow fails while the required `test` is supplied by ci only.
+        w.repo.required["main"] = ["test"]
+        publish = w.github.workflow(w.repo, ".github/workflows/publish.yml", "publish")
+        head = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, publish, "failure", head=head)
+        assert w.observe() == [] and triage(w.api) == []
+        # The ci workflow supplies `test`: its red run is answered.
+        run = red(w, head)
+        assert [(a.what, a.workflow, a.run) for a in w.observe()] == [("filed", CI, run)]
+        # (8) The fix ends; another red run id of the same failing head files nothing, in this
+        # observer and in a fresh one (a restart remembers nothing of its own).
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "merged", "terminal")
+        red(w, head)
+        assert w.observe() == [] and w.again().run_once() == []
+        assert triage(w.api) == [entry]
+        w.verify()
+
+    # (4) A binding confined to the canary project cannot file for the sortyard lane's project.
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    issued: list[str] = []
+    monkeypatch.setattr(
+        auth, "_binding", lambda _c, _b: {"scope": {"kind": "project", "ref": "canary"}}
+    )
+    monkeypatch.setattr(auth, "issue_operator_token", lambda *a, **k: issued.append("token"))
+    tokens = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "op", "sortyard")  # type: ignore[arg-type,return-value]
+    with pytest.raises(ValueError, match="confined to project 'canary'"):
+        tokens()
+    assert issued == []
