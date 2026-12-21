@@ -1509,12 +1509,20 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
                 # CI is still red on the quarantined test (no success is ever posted): the
                 # item still goes on to its review, which approves it, and on to merging.
                 await drive(w, service, lambda: "merging" in w.path(item), "merging")
+                # GitHub requires the check it reads red, so it will not merge: the merge stay
+                # ends with a person's no-progress question, never a fix.
+                await drive(w, service, lambda: w.states()[item] == "escalated", "a person")
             finally:
                 await service.kill()
             path = w.path(item)
             assert path.index("reviewing") < path.index("merging"), path
-            assert "fixing-checks" not in path and "decision" not in path, path
-            assert "fixing" not in path and "escalated" not in path, path
+            merged = path.index("merging")
+            assert "fixing-checks" not in path and "decision" not in path[:merged], path
+            assert "fixing" not in path and "escalated" not in path[:merged], path
+            assert path[merged:].index("decision") < path[merged:].index("escalated"), path
+            shown = w.api.ws("GET", f"/items/{item}", "viewer").body
+            assert shown["owner"] == "person", shown
+            assert shown["question"]["cause"] == "no-progress", shown
             assert len(w.repo.reruns) == 1  # one automatic recheck, no third run
             latest = [r for r in w.repo.runs[str(head())] if r["name"] == "test"]
             assert latest and latest[-1]["conclusion"] == "failure"  # red throughout
@@ -1522,6 +1530,65 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
             assert (strikes, quarantined) == (2, True) and ticket
             entry = w.api.ws("GET", f"/backlog/{ticket}", "admin")
             assert entry.status == 200 and FLAKE in entry.body["title"]
+
+    asyncio.run(scenario())
+
+
+def checking_limit(seconds: int) -> str:
+    """The shipped table with its checking stay's limit `seconds` (a real deadline, soon)."""
+    text = shipped_text()
+    at = text.index("[states.checking]")
+    at = text.index('limit = "10m"', at)
+    return text[:at] + f'limit = "{seconds}s"' + text[at + len('limit = "10m"') :]
+
+
+@requires_postgres
+def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limit_goes_on(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Finding acceptance-not-user-flow (quarantine-does-not-unblock at the limit), through the
+    running kernel service and the shipped workflow with a real checking deadline: the item's
+    check fails on a registered flaky test and is re-run once; the re-run fails on it again,
+    and no observer pass looks before the checking stay's deadline does. That deadline's look
+    records the second strike (nothing re-run), quarantines the test, files its ticket, and the
+    item goes on to its review: never to a fix or a person."""
+    from sortyard.services import flake_registry
+
+    item = "FLAKE-3"
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=checking_limit(20)) as w:
+            w.fake.granted["walwarden"]["actions"] = "write"
+            w.ci_held = True
+            with w.connect() as conn:
+                assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
+            assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+
+            def fail() -> None:
+                (pull,) = [p for p in w.repo.pulls if p.open]
+                said = {"title": "test", "summary": "1 failed"}
+                w.fake.check(w.repo, str(pull.head), "test", "failure", output=said, log=FLAKE_LOG)
+
+            try:
+                await drive(w, service, lambda: w.states()[item] == "checking", "checking")
+                fail()
+                await drive(w, service, lambda: len(w.repo.reruns) == 1, "the automatic recheck")
+                assert registry_row_w(w)[:2] == (1, False)
+                fail()  # the recheck fails on it again; only the deadline's look sees it
+                loop = asyncio.get_running_loop()
+                until = loop.time() + 120
+                while w.states()[item] == "checking":
+                    assert loop.time() < until, w.path(item)
+                    await asyncio.sleep(0.2)
+                assert w.states()[item] == "reviewing", w.path(item)
+            finally:
+                await service.kill()
+            path = w.path(item)
+            assert "fixing-checks" not in path and "decision" not in path, path
+            assert len(w.repo.reruns) == 1  # nothing re-run at the deadline
+            strikes, quarantined, ticket = registry_row_w(w)
+            assert (strikes, quarantined) == (2, True) and ticket
 
     asyncio.run(scenario())
 
