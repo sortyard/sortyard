@@ -59,11 +59,13 @@ out of capacity.
    ([`_release`](../../../src/sortyard/lane/jobs.py#L636)) and deletes. Unstarted Jobs are recorded; pre-finalizer Jobs
    need proof from the kept log.
 
-Probe Jobs ([`probe_manifest`](../../../src/sortyard/lane/worker.py#L2705)) are the exception that has a TTL and no
-finalizer. Every observer pass also sweeps the lane, keyed on Jobs and not items
+Probe Jobs ([`probe_manifest`](../../../src/sortyard/lane/worker.py#L2705)) have no TTL and hold their pods with the
+finalizer, as every Job does: a probe's step may stop waiting while its pod runs on, so it is
+collected before delete like any other Job (its log read to its end, and its termination result
+kept on its dispatch's log). Every observer pass also sweeps the lane, keyed on Jobs and not items
 (`Launcher.sweep_lane`): each Job with the item label whose stay is closed or missing in PostgreSQL
 is released under R4 when it is suspended with no pod ever counted (never started: audited, then
-deleted with its brief and credential copy) or is a finished probe. An ended or queued item, or an
+deleted with its brief and credential copy) or is a finished probe (collected first; one still running is kept until it ends). An ended or queued item, or an
 item's end whose own sweep returned before a late create landed, is covered the same way.
 
 ## Built versus vision
@@ -77,7 +79,7 @@ delete, a kept log. What is not there:
 - no stop or pause call: a Job ends by finishing, its limit, or deletion under R4.
 
 Stale text elsewhere: [`charts/sortyard/values.yaml:286`](../../../charts/sortyard/values.yaml#L286) says `ttlSeconds` is how long a
-finished Job is kept; only probe Jobs use it. Two docstrings ([`lane/jobs.py:233`](../../../src/sortyard/lane/jobs.py#L233),
+finished Job is kept; no Job uses it. Two docstrings ([`lane/jobs.py:233`](../../../src/sortyard/lane/jobs.py#L233),
 [`lane/worker.py:1611`](../../../src/sortyard/lane/worker.py#L1611)) still say the use record is the first line of push's message; it comes
 from the witness.
 

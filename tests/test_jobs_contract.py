@@ -1597,9 +1597,10 @@ def test_a_probe_created_after_terminal_cleanup_returned_is_collected_by_the_nex
 def test_a_finished_probe_of_a_queued_item_leaves_no_credential_copy_once_its_stay_closes() -> None:
     """A planning probe is published and finishes while the item's stay is open, and the item
     stays queued (no worker launch, no terminal sweep follows). The probe is made to go with its
-    TTL, its pods not held, so the TTL leaves none behind. While its stay is open the lane pass
-    keeps it (its step may read it again); once the stay closes, the next lane pass deletes the
-    probe with its credential copy and brief, and leaves every other Job alone."""
+    no TTL and holds its pods until collected, as every Job the launcher makes. While its stay
+    is open the lane pass keeps it (its step may read it again); once the stay closes, the next
+    lane pass collects the probe and deletes it with its credential copy and brief, and leaves
+    every other Job alone."""
     from sortyard.kernel.capabilities import Need
     from sortyard.lane.jobs import COLLECT_FINALIZER
     from sortyard.lane.worker import WorkerProbe, credential_secret, probe_job_name
@@ -1631,9 +1632,9 @@ def test_a_finished_probe_of_a_queued_item_leaves_no_credential_copy_once_its_st
             container = w.cluster.get("pod", pod)["spec"]["containers"][0]["name"]
             w.cluster.finish(name, '{"tool:git": [true, "ok"]}', container=container)
             made = w.cluster.get("job", name)
-            assert made["spec"]["ttlSecondsAfterFinished"] == CONFIG.ttl
+            assert "ttlSecondsAfterFinished" not in made["spec"]
             template = made["spec"]["template"]["metadata"]
-            assert COLLECT_FINALIZER not in (template.get("finalizers") or ())
+            assert COLLECT_FINALIZER in (template.get("finalizers") or ())
             assert made["spec"].get("suspend") is not True and _pods(w, name)
             assert any(
                 c.get("type") == "Complete" for c in made.get("status", {}).get("conditions", ())
@@ -1647,3 +1648,71 @@ def test_a_finished_probe_of_a_queued_item_leaves_no_credential_copy_once_its_st
             assert name not in w.cluster.names("configmap")
             assert credential_secret(name) not in w.cluster.names("secret")
             assert work in w.cluster.names("job")
+
+
+@requires_postgres
+def test_a_probe_that_finishes_after_its_planner_timed_out_is_collected_before_it_is_deleted() -> (
+    None
+):
+    """R4, collect before delete: a planning probe is published, and its step stops waiting and
+    records a timeout while its pod still runs. Its stay closes. While its pod runs the lane
+    pass keeps it; the pod then prints and finishes, and the next lane pass reads its log to its
+    end into the kept log and keeps its termination result there before it deletes the probe,
+    its brief and its credential copy. No TTL deletes it before that."""
+    from sortyard.kernel.capabilities import Need
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane.worker import WorkerProbe, credential_secret, probe_job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT
+    from tests.test_two_party_audit_runs import _item_row, _kept_lines, _with_collector
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, _stay):
+            _item_row(connect)  # the item the kept log is of
+            _with_collector(connect, launcher)
+            logs = JobLogs(connect)
+            launcher._note = lambda tenant, item, dispatch, text, logs=logs: logs.note(
+                tenant, item, dispatch, text
+            )
+            held = _Stay()
+            stored = [True]
+            launcher._current = lambda tenant, item, dispatch, stored=stored: (
+                stored[0] and item == "ITEM-1" and dispatch == 1
+            )
+            name = probe_job_name(TENANT, "ITEM-1", 1)
+            probe = WorkerProbe(
+                client(w.cluster),
+                CONFIG,
+                choose=lambda tenant: _PROBE_CHOSEN,
+                wait=0,
+                sleep=lambda s: None,
+                fetch=lambda ref: {"token": b"stored-77d2"},
+                holding=held.holding,
+            )
+            need = Need.parse("tool:git")
+            (result,) = probe.many([need], LANE, (TENANT, "ITEM-1", 1)).values()
+            assert not result.passed and "did not finish" in result.output  # its timeout
+            made = w.cluster.get("job", name)
+            assert "ttlSecondsAfterFinished" not in made["spec"]
+            (pod,) = _pods(w, name)
+            container = w.cluster.get("pod", pod)["spec"]["containers"][0]["name"]
+            stored[0] = False  # its stay closes while its pod still runs
+            w.cluster.write(name, container, "probing tool:git\n")
+            assert _lane_pass(launcher) == []
+            assert name in w.cluster.names("job") and _pods(w, name) == [pod]
+            # The pod prints its last line and finishes after the planner's timeout.
+            w.cluster.write(name, container, "git version 2.47.0\n")
+            reported = '{"needs": {"tool:git": {"passed": true, "output": "git 2.47"}}}'
+            w.cluster.finish(name, reported, container=container)
+            assert _lane_pass(launcher) == []
+            assert name not in w.cluster.names("job") and _pods(w, name) == []
+            assert name not in w.cluster.names("configmap")
+            assert credential_secret(name) not in w.cluster.names("secret")
+            kept = _kept_lines(connect, 1)
+            texts = [text for _container, text in kept]
+            assert "probing tool:git" in texts and "git version 2.47.0" in texts
+            assert any(
+                text.startswith(f"probe {name}/{pod} {container} result [1/1]: ")
+                and text.endswith(reported)
+                for text in texts
+            ), kept

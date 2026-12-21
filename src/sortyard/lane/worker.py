@@ -963,8 +963,8 @@ class WorkerConfig:
     Kubernetes Secret and key holding it; a name not listed is read from the Secret named
     after it in lower case with dashes, under the key of the same name. `services` maps a
     declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
-    call names no limit, `ttl` is how long a finished probe Job is kept (a worker Job has none:
-    it is deleted only once its results are collected, `Launcher.sweep`), and `token_age` is how old
+    call names no limit, `ttl` is unused (no Job, probe or worker, is deleted by a TTL: each is
+    deleted only once its results are collected, `Launcher.release`), and `token_age` is how old
     a running Job's token may get before `observe` replaces it. `doctrine` is the text of the
     standing rules (R1..Rn) every build, fix and review brief carries.
     """
@@ -3873,16 +3873,21 @@ class Launcher:
         # and its pods let go (`KubeJobs._release`); none is left to read again. Deleted now,
         # and that release recorded once, by the sweep whose delete it was.
         resumed = bool(getattr(status, "released", False))
-        # A probe's result is read from its pod by its step (`WorkerProbe`), and it runs no
-        # worker action and keeps no log: once final there is nothing of it left to collect.
-        labels = ((self._jobs.get(job) or {}).get("metadata") or {}).get("labels") or {}
-        probe = labels.get(STAGE_LABEL) == PROBE
-        if not status.unstarted and not resumed and not probe and self._drained is not None:
+        # Every Job that ran, probes included, has every pod's log read to its end into the
+        # kept log before it is let go (R4): a probe's step may have stopped waiting for it
+        # (its timeout recorded) while its pod ran on, so what it printed is read here.
+        if not status.unstarted and not resumed and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):
                     return False
             except JobsError:
                 return False
+        # A probe keeps no worker result the audit reads (`_audit`): its own termination
+        # result is kept on its dispatch's log, each pod's each container's, before its delete.
+        labels = ((self._jobs.get(job) or {}).get("metadata") or {}).get("labels") or {}
+        probe = labels.get(STAGE_LABEL) == PROBE and not status.unstarted and not resumed
+        if probe and not self._probe_kept(tenant, item, number, job, status):
+            return False
         # The one exception (its pod never started), or a release resumed: recorded once its
         # release is done and just before its Job's delete is sent (`deleting`), never after
         # it, so neither a lost reply nor a stop after the delete loses the record; a delete
@@ -3905,6 +3910,33 @@ class Launcher:
                 self._jobs.delete_collected(job, status, deleting=record)
         except Uncollected:  # a pod not collected as read: kept, collected again
             return False
+        return True
+
+    def _probe_kept(
+        self, tenant: str, item: str, number: int | None, job: str, status: JobStatus
+    ) -> bool:
+        """Keep the final probe Job `job`'s termination result (each pod's each container's
+        message, as `status` read it) on its dispatch's kept log (`note`, once each), in parts
+        that each fit a kernel line whole. Whether it is kept: without a kept log (`note`
+        None) there is none to lose; with no dispatch to keep it under, kept as a Job (False)."""
+        if self._note is None:
+            return True
+        if number is None:
+            return False
+        pods = tuple(getattr(status, "pods", ()) or ())
+        results = [(pod.name, pod.messages) for pod in pods] or [("", status.messages)]
+        for pod, messages in results:
+            for container, message in sorted(messages.items()):
+                if not message:
+                    continue
+                parts = [message[at : at + PROBE_NOTE] for at in range(0, len(message), PROBE_NOTE)]
+                for n, part in enumerate(parts, 1):
+                    where = f"{job}/{pod}" if pod else job
+                    said = f"probe {where} {container} result [{n}/{len(parts)}]: {part}"
+                    try:
+                        self._note(tenant, item, number, said)
+                    except JobsError:
+                        return False
         return True
 
     def _stay_open(self, tenant: str, item: str, job: str) -> bool:
@@ -3944,8 +3976,10 @@ class Launcher:
 
         - suspended with no pod ever counted: one never published, released as never started
           (audited, then deleted with its brief and any credential copy); or
-        - a probe that has finished (its result was read from its pod already, and it runs no
-          worker action): deleted with its credential copy, as its TTL would.
+        - a probe that has finished: collected first as every Job is (`release`: its every
+          pod final, its log read to its end, its termination result kept), then deleted with
+          its brief and credential copy. One whose pod still runs is kept, to be collected
+          once it ends, whatever its step recorded (a timeout, say).
 
         Every other Job is left to its item's own sweep. `items` gives every (tenant, item) the
         kernel holds, by which a Job's item label is read back; a Job of none is kept. With no
@@ -4301,6 +4335,7 @@ def probes(
 
 
 PROBE = "probe"  # the step, and the brief's mode, of a probe Job
+PROBE_NOTE = 900  # characters of a probe's result per kept line: its every byte fits `NOTE_CAP`
 PROBE_DEADLINE = 300  # seconds a probe Job may run
 # Seconds one preflight attempt waits for its probe Job: under the owner step's timeout
 # (`sortyard.kernel.item.STEP_TIMEOUT`, 60 s), so that an attempt is over before its retry
@@ -4361,14 +4396,15 @@ def probe_manifest(
     than never starting. It mounts no per-job secret: a probe holds no token."""
     # The lane's literal settings go to work Jobs alone: none satisfies a preflight need.
     job = manifest(name, replace(lane, env={}), config, PROBE_DEADLINE, labels, chosen, clean)
-    # A finished probe goes with its TTL, its owned credential copy with it: it runs no worker
-    # action, and its result is read from its pod by its step. Its pods are not held, so the
-    # TTL leaves none behind. One its stay closed on before it was published (in whatever
-    # order the close and its create landed) never finishes: the lane-wide sweep
-    # (`Launcher.sweep_lane`, every lane pass) collects it as never started, with its brief,
-    # its credential copy and an audit, and a finished one whose stay is closed too.
-    job["spec"]["ttlSecondsAfterFinished"] = config.ttl
-    job["spec"]["template"]["metadata"].pop("finalizers", None)
+    # A probe is collected before it is deleted (R4), as every Job the launcher makes: its pods
+    # are held until collected (`COLLECT_FINALIZER`) and no TTL deletes it, since its step may
+    # stop waiting while its pod runs on, and a TTL would delete what it printed and its
+    # result unread. It goes only by R4's rule (`Launcher.release`): its log read to its end
+    # and its termination result kept, then deleted with its brief and credential copy, by
+    # its item's sweep or the lane-wide sweep (`Launcher.sweep_lane`, every lane pass) once its
+    # stay is closed; one its stay closed on before it was published is collected there as
+    # never started, with an audit.
+    job["spec"].pop("ttlSecondsAfterFinished", None)
     pod = job["spec"]["template"]["spec"]
     agent = next(c for c in pod["containers"] if c["name"] == AGENT)
     env = []
@@ -4410,9 +4446,9 @@ class WorkerProbe:
     attempt's timeout) and reads each need's result from its termination message. A Job that
     does not report, fails, or reports nothing for a need fails that need, with why. Launching
     is idempotent by name, and the Job is not deleted on reading: a retried preflight step
-    reads the Job the first try made, which goes with its TTL once finished, or with the
-    lane-wide sweep (`Launcher.sweep_lane`) once its stay is closed. Nothing a probe returns
-    holds a credential's value: the pod reports only whether a variable is set.
+    reads the Job the first try made, which is collected (its log and result kept) and then
+    deleted by R4's rule, as every Job the launcher makes, once its stay is closed. Nothing a
+    probe returns holds a credential's value: the pod reports only whether a variable is set.
     """
 
     def __init__(
