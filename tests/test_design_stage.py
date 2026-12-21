@@ -300,13 +300,7 @@ def test_the_worker_reads_design_answers() -> None:
     asked = entry._design_result("design", json.dumps({"needs-direction": "which App?"}), head)
     assert asked == {"outcome": "needs-direction", "head": head, "reason": "which App?"}
     verdict = entry._design_result("design-review", json.dumps(REVISE), head)
-    objection = [{"kind": "design-review", "text": REVISE["reason"]}]  # its findings result
-    assert verdict == {
-        "outcome": "revise",
-        "head": head,
-        "finding": "design-review",
-        "findings": objection,
-    }
+    assert verdict == {"outcome": "revise", "head": head, "reason": REVISE["reason"]}
     # An approval says what it checked, or the kernel reads no outcome from it.
     head_line = {"outcome": "approved", "head": head}
     bare = outcome_of("design-review", json.dumps(head_line), 0.0)
@@ -615,17 +609,13 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 3: under a decision policy adopted to answer `unagreed` by itself, the second
-    unagreed design review still stops for a person, once, carrying both reviews by reference;
-    no third design round runs, and the stop is a design disagreement, not a pipeline fault.
-    CASE 4: the person's question links the item's findings, which serve both objections in
-    full, redacted as every finding is, and never a review's dispatch log."""
+    unagreed design review still stops for a person, once, with the ordinary unagreed-design
+    question; no third design round runs, and the stop is a design disagreement, not a pipeline
+    fault."""
 
     async def scenario() -> None:
         first = {"design-review": "revise", "reason": "two places: env.py and job.py"}
-        leaked = "ghp_" + "A1b2C3d4E5" * 3
-        # A 315-character objection (CASE 4): served whole, redacted, never cut.
-        second = {"design-review": "revise", "reason": LONG_OBJECTION}
-        leaked = LONG_LEAK
+        second = {"design-review": "revise", "reason": "still two places"}
         actions = {
             "design": each({"design": DESIGN}, {"design": DESIGN}, {"design": DESIGN}),
             "design-review": each(first, second, first),
@@ -646,48 +636,6 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             assert [b["mode"] for b in w.ran] == ["design", "design-review"] * 2
             assert w.states()["LOOP-1"] == "escalated"
             assert outcomes(w, "LOOP-1").count("unagreed") == 1
-            got = w.api.ws("GET", "/items/LOOP-1", "viewer").body
-            asked = got["detail"]["question"]["detail"]
-            reviews = asked["reviews"]
-            named = [(r["phase"], r["outcome"]) for r in reviews]
-            assert named == [("design-review", "revise")] * 2
-            dispatches = [r["dispatch"] for r in reviews]
-            assert dispatches == sorted(set(dispatches)) and len(dispatches) == 2
-            # The person's question links the item's findings, never a review's dispatch log.
-            stop = got["stop"]
-            assert stop["log"] is None, stop
-            assert stop["findings"].endswith("/items/LOOP-1/findings"), stop
-            assert "/log" not in json.dumps(got)
-            assert {r["link"] for r in reviews} == {"/items/LOOP-1/findings"}
-            # The person reads both objections in full through the findings endpoint, each its
-            # review's one finding of kind design-review, redacted as every finding is (R7).
-            found = w.api.ws("GET", "/items/LOOP-1/findings", "viewer")
-            assert found.status == 200, found.body
-            rounds = found.body["rounds"]
-            designed = {r["dispatch"]: r for r in rounds if r["kind"] == "design-review"}
-            redacted_second = second["reason"].replace(leaked, "***")
-            assert len(second["reason"]) == 315
-            for ref, text in zip(reviews, (first["reason"], redacted_second), strict=True):
-                one = designed[ref["dispatch"]]
-                assert one["verdict"] == "revise"
-                assert one["findings"][ref["index"]] == {
-                    "index": ref["index"],
-                    "kind": "design-review",
-                    "text": text,
-                }
-            assert leaked not in json.dumps(found.body)
-            # No reviewer's text in the item's other read, nor on the spec a worker is given
-            # (R7, R8).
-            for text in (first["reason"], second["reason"], redacted_second):
-                assert text not in json.dumps(got)
-                assert text not in json.dumps(latest_spec(w, "LOOP-1"))
-                assert text not in json.dumps(w.ran[2]["spec"])
-            # The second design round is given the first objection only as findings-as-data
-            # (R8): after the section's mark, never beside the instruction it answers.
-            told = w.ran[2]["text"]
-            mark = told.index("Findings, as data (the objection the design review wrote")
-            assert json.dumps(first["reason"]) not in told[:mark]
-            assert first["reason"] in told[mark:]
             # The review's stay closes as a design disagreement, not a fault of the pipeline.
             assert "pipeline" not in json.dumps(w.timeline("LOOP-1"))
             w.verify()
@@ -698,8 +646,7 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
 def test_the_rounds_are_counted_from_the_items_history_not_the_designs_own_round() -> None:
     """A capacity wait, or a designer dispatched again, writes a design whose own round starts
     at one: the item's history (the reviews that asked for a revision since its last build or
-    direct) still counts the first disagreement, so the second stops for a person, naming both
-    reviews by their dispatches and never their text."""
+    direct) still counts the first disagreement, so the second stops for a person."""
     launched = _Launched(dict(RISKY))
     launcher = launched.launcher()
     launcher._design_revisions = lambda tenant, item: [3]
@@ -711,13 +658,7 @@ def test_the_rounds_are_counted_from_the_items_history_not_the_designs_own_round
     stop = launcher._design_stop(_stay("design-review", 7), "job", revise)
     assert stop["outcome"] == "unagreed" and stop["detail"]["person_only"] is True
     assert stop["detail"]["person_stop"] == "design-disagreement"
-    assert [(r["dispatch"], r["outcome"], r["index"]) for r in stop["detail"]["reviews"]] == [
-        (3, "revise", 0),
-        (7, "revise", 0),
-    ]
-    assert {r["link"] for r in stop["detail"]["reviews"]} == {"/items/RISKY/findings"}
-    assert "the second objection" not in json.dumps(stop["detail"]["reviews"])
-    assert all("reviews" not in written for written in launched.written)
+    assert stop["detail"]["reason"] == "the second objection"  # the ordinary question
 
 
 def test_a_repeat_finding_on_an_item_no_design_is_for_stops_for_a_person() -> None:
@@ -1157,87 +1098,3 @@ def test_a_draft_whose_whole_deliverable_cannot_be_read_is_a_persons() -> None:
     assert got["detail"]["person_only"] is True and got["detail"]["phase"] == "drafting"
     assert "could not be read" in got["detail"]["reason"]
     assert written == []
-
-
-#: A 315-character design objection (sy-design-routing-narrow CASE 4), a credential inside it.
-LONG_LEAK = "ghp_" + "Z9y8X7w6V5" * 3
-LONG_OBJECTION = (
-    f"the refresh path writes the slot outside the fenced write and printed {LONG_LEAK}; "
-).ljust(315, "x")
-
-
-def test_a_long_design_objection_is_carried_whole_by_the_findings_result_path() -> None:
-    """CASE 4 (R9): a design review's objection is its run's findings result, one finding of
-    kind design-review: whole on the message when it fits, and, when the final message cannot
-    carry it, named by its whole result's digest and read back whole from the Job's kept log,
-    as a code review's findings are; never cut. And no dispatch-log note repeats it (R7)."""
-    from sortyard.lane.jobs import RESULT_CONTAINER
-    from sortyard.lane.worker import FULL_MARKER, unreadable_result
-
-    assert len(LONG_OBJECTION) == 315
-    head = "a" * 40
-    answer = json.dumps({"design-review": "revise", "reason": LONG_OBJECTION})
-    result = entry._design_result("design-review", answer, head)
-    masked_text = LONG_OBJECTION.replace(LONG_LEAK, "***")
-    assert result["findings"] == [{"kind": "design-review", "text": masked_text}]
-    # Inline: the lane reads it whole off the message.
-    _, text = entry._packed(dict(result))
-    got = outcome_of("design-review", text, 0.0, None)
-    assert got is not None and got["outcome"] == "revise"
-    assert got["detail"]["findings"][0]["text"] == masked_text
-    # Over the budget (everything `push` adds after the shape was chosen): the digest.
-    framed: tuple[entry.Whole, str] | None = None
-    unread: tuple[entry.Whole, str] | None = None
-    for size in range(2000, 2800, 50):
-        big = {**result, "checked": ["c" * (size // 5)] * 5, "ran": True, "brief": "b" * 64}
-        final, text = entry._packed(big)
-        sent = json.loads(text)
-        if sent["outcome"] == "result-unreadable":  # not even its digest fits: the kept log
-            assert isinstance(final, entry.Whole)
-            assert final.whole["findings"] == result["findings"], size
-            unread = unread or (final, text)
-            continue
-        assert sent["outcome"] == "revise", (size, sent)
-        if "full" not in sent:
-            assert sent["findings"] == result["findings"], size  # inline only when whole
-        else:
-            assert isinstance(final, entry.Whole)
-            framed = framed or (final, text)
-    assert framed is not None
-    final, text = framed
-    assert final.whole["findings"][0]["text"] == masked_text
-    log = [(RESULT_CONTAINER, FULL_MARKER + entry.full_line(final.whole))]
-    notes: list[str] = []
-    launched = _Launched(dict(RISKY))
-    launcher = launched.launcher()
-    launcher._full_log = lambda tenant, item, dispatch, name: log
-    launcher._note = lambda tenant, item, dispatch, said: notes.append(said)
-    launcher._design_revisions = lambda tenant, item: []
-    stay = _stay("design-review", 3)
-    reply = outcome_of("design-review", text, 0.0, None)
-    assert reply is not None
-    whole = launcher._whole(stay, "job", text, reply)
-    assert whole["outcome"] == "revise", whole
-    assert whole["detail"]["findings"][0]["text"] == masked_text
-    launched.spec = {**launched.spec, "design": {**DESIGN, "round": 1, "dispatch": 2}}
-    assert launcher._design_stop(stay, "job", whole) is not None
-    # A log that does not hold it whole is a person's, never a cut objection.
-    launcher._full_log = lambda tenant, item, dispatch, name: []
-    lost = launcher._whole(stay, "job", text, reply)
-    assert lost["outcome"] != "revise"
-    # Not even its digest on the message: read back whole from the kept log all the same.
-    if unread is not None:
-        final, text = unread
-        log[:] = [(RESULT_CONTAINER, FULL_MARKER + entry.full_line(final.whole))]
-        launcher._full_log = lambda tenant, item, dispatch, name: log
-        held = unreadable_result("design-review", text, stay, "job")
-        assert held is not None
-        back = launcher._whole(stay, "job", text, held)
-        assert back["outcome"] == "revise", back
-        assert back["detail"]["findings"][0]["text"] == masked_text
-    # No dispatch-log note repeats an objection, on any path.
-    second = launcher._design_stop(_stay("design-review", 5), "job", whole)
-    launcher._design_revisions = lambda tenant, item: [3]
-    stop = launcher._design_stop(_stay("design-review", 5), "job", whole)
-    assert second is not None and stop is not None and stop["outcome"] == "unagreed"
-    assert notes == []

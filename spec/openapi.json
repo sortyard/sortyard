@@ -17522,7 +17522,7 @@
                       }
                     },
                     "stop": {
-                      "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `log`: the log of the dispatch it came from (null for a design disagreement). `findings`: a second unagreed design review's stop (design-disagreement) links the item's findings, which serve both reviews' objections, instead of a dispatch log. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
+                      "description": "Why the item stopped, in plain fields (owner, I112 addendum); null while it is not stopped. A stop is what the project's open asks list: a stay a decision or a person owns (a decision, an escalation: unproven, unresolved, stuck, a limit, an ended Job), a wait on model capacity the lane escalated, or an ended item whose Job cleanup was refused. `phase`: the state it stopped from. `workflow`: the item workflow's name, the state table it is pinned to (as `definitions`; null for an item admitted before pinning) and that table's version. `log`: the log of the dispatch it came from. `fired`: what fired, from the Events that entered the stay (its question, for an escalation): the cause, and the outcome, limit action, request answer, decision answer and who decided it, or need. Names only: never free text.",
                       "type": [
                         "object",
                         "null"
@@ -17547,10 +17547,6 @@
                             "string",
                             "null"
                           ]
-                        },
-                        "findings": {
-                          "description": "A design disagreement only (a second unagreed design review, SY-DEC-046): where getItemFindings serves the item's findings, which list both reviews' objections redacted: `/v1/workspaces/{workspace_id}/items/{item_id}/findings`, each segment percent-encoded. Its `log` is then null: the stop links no review's dispatch log.",
-                          "type": "string"
                         },
                         "workflow": {
                           "type": "object",
@@ -18303,7 +18299,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason, but for a design review's objection (SY-DEC-046), served as its round's one finding with its text redacted as a filed finding's (credential-shaped text masked): what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
+        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18350,22 +18346,16 @@
                             "minimum": 1
                           },
                           "kind": {
-                            "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043), fix (the fix round the review's findings went to) or design-review (a design review of the design workflow, SY-DEC-046: its objection, when it asked for a revision, is its one finding, of kind design-review, with its redacted text; its `open` is null).",
+                            "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043) or fix (the fix round the review's findings went to).",
                             "type": "string",
                             "enum": [
                               "review",
                               "verify",
-                              "fix",
-                              "design-review"
+                              "fix"
                             ]
                           },
                           "sequence": {
-                            "description": "The stay (listItemRuns) of the round: its reviewing, fixing or design-review stay.",
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "dispatch": {
-                            "description": "A design-review round: the dispatch of its review, by which an escalation's `reviews` names it (R7).",
+                            "description": "The stay (listItemRuns) of the round: its reviewing or fixing stay.",
                             "type": "integer",
                             "minimum": 1
                           },
@@ -18385,12 +18375,11 @@
                             "format": "date-time"
                           },
                           "verdict": {
-                            "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it. A design-review round reads approved or revise (it asked for a revision: the next design round, or the person a second unagreed review stops for, whose escalation names it by its dispatch).",
+                            "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it.",
                             "type": "string",
                             "enum": [
                               "approved",
-                              "findings",
-                              "revise"
+                              "findings"
                             ]
                           },
                           "committed": {
@@ -18481,7 +18470,7 @@
                                   "minimum": 0
                                 },
                                 "kind": {
-                                  "description": "`security` or `data-loss` where the finding is of a kind that blocks; `design-review` for a design review's objection; null otherwise.",
+                                  "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
                                   "type": [
                                     "string",
                                     "null"
@@ -18489,15 +18478,7 @@
                                   "enum": [
                                     "security",
                                     "data-loss",
-                                    "design-review",
                                     null
-                                  ]
-                                },
-                                "text": {
-                                  "description": "A design-review round's finding only: the review's objection in full, credential-shaped text masked (`***`) as a filed finding's text is; null where the review recorded none.",
-                                  "type": [
-                                    "string",
-                                    "null"
                                   ]
                                 },
                                 "fixed": {

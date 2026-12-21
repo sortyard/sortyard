@@ -161,17 +161,7 @@ loop did not converge (I112). Two changes:
   so no third design round runs automatically. A person's `continue` or `direct` is unchanged.
   The rounds are counted from the item's history (the design reviews that asked for a revision
   since its last build or a person's `direct`), so a capacity wait or a designer dispatched
-  again never resets them. The stop carries both reviews as references (`reviews`, oldest
-  first: item, the review's dispatch, its objection's index and kind, and the link
-  `/items/{id}/findings`), which resolve through the item's redacted findings path: it lists each
-  design review as a `design-review` round of that dispatch, its objection its one finding, of
-  kind `design-review`, with its full text redacted as every finding's is (credential-shaped
-  text masked). The objection is the review run's ordinary findings result (one finding,
-  kind `design-review`), carried as a code review's findings are: whole on the termination
-  message, or named by its whole result's digest and read back whole from the Job's kept log,
-  a person's when it cannot be; never cut. No kernel note copies it onto a dispatch log.
-  The stop (`getItem`'s `stop`) links those findings (`findings`), never a review's
-  dispatch log (`log` is null); dispatch logs are served as for every Job. The objection's text is
-  never on the spec a worker gets nor in the item's other reads (R7); the next design round gets
-  it only in a findings-as-data section of its brief (R8). Its stay closes as a
-  `design-disagreement`, not a pipeline fault.
+  again never resets them. The stop is the ordinary unagreed-design question, as before; its stay
+  closes as a `design-disagreement`, not a pipeline fault. How the reviews' objections reach the
+  person is unchanged here (the 2026-12-21 amendment dropped a separate hand-off; whole results
+  are sy-whole-result-kept-apart's).

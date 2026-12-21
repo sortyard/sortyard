@@ -638,15 +638,7 @@ def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
         if verdict not in ("approved", "revise", "to-doctrine"):
             raise WorkerError('the design review answer names no "design-review" verdict')
         result: dict[str, Any] = {"outcome": verdict, "head": head}
-        if verdict == "revise":
-            # Its objection is the review's one finding, kind design-review, whole: the
-            # findings-result path (`_packed`) carries it, by digest from the kept log when the
-            # message cannot (R9, sy-design-routing-narrow CASE 4). Never cut here.
-            if not isinstance(said.get("reason"), str) or not said["reason"].strip():
-                raise WorkerError("the design review asks for a revision without its reason")
-            result["finding"] = "design-review"
-            result["findings"] = [{"kind": "design-review", "text": said["reason"]}]
-        for key in ("reason", "rule") if verdict != "revise" else ():
+        for key in ("reason", "rule"):
             if isinstance(said.get(key), str):
                 result[key] = said[key][:TEXT_LIMIT]
         if isinstance(said.get("checked"), list):
@@ -2826,15 +2818,10 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     kept log the whole result is printed to, which the lane puts to a person as unreadable,
     never as an ordinary failed review."""
     text = _fit(result)
-    # A design review's revise is a findings report too: its objection is its one finding.
-    reported = result.get("outcome") == "findings" or (
-        result.get("outcome") == "revise" and isinstance(result.get("findings"), list)
-    )
-    if not reported or "fixed" in result:
+    if result.get("outcome") != "findings" or "fixed" in result:
         return result, text
-    outcome = result["outcome"]
     sent = json.loads(text)
-    fits = sent.get("outcome") == outcome
+    fits = sent.get("outcome") == "findings"
     whole: Mapping[str, Any]
     if isinstance(result, Whole):  # `_verdict` cut it already, and named the whole one
         whole = result.whole
@@ -2860,7 +2847,7 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
             "full": full,
         }
         text = _fit(out)
-        if json.loads(text).get("outcome") == outcome:
+        if json.loads(text).get("outcome") == "findings":
             return Whole(out, whole), text
     size = _size({**result, "full": full})
     kept: dict[str, Any] = {
