@@ -2331,7 +2331,7 @@ def list_item_runs(req: Request) -> Reply:
     verdicts = {
         r["sequence"]: r["verdict"]
         for r in finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
-        if "verdict" in r
+        if "verdict" in r and r["kind"] != DESIGN_REVIEW_STATE
     }
     runs = [
         {
@@ -2584,6 +2584,21 @@ def _person_closed(rounds: list[dict[str, Any]], detail: Mapping[str, Any]) -> N
         )
 
 
+#: The design workflow's review state (SY-DEC-046): its rounds are listed with the item's.
+DESIGN_REVIEW_STATE = "design-review"
+
+
+def _design_verdict(state: str, detail: Mapping[str, Any]) -> str | None:
+    """A design review's verdict from the stay it left for: `approved` (its build), `revise`
+    (the next design round, or the person a second unagreed review stops for, which names its
+    reviews); None for any other (to-doctrine, a design with nothing to approve)."""
+    if state == "building":
+        return "approved"
+    if state == "designing" or isinstance(detail.get("reviews"), list):
+        return "revise"
+    return None
+
+
 def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The review, verify and fix rounds of an item's stays (in sequence order), each with its
     findings and how many were open after it.
@@ -2633,6 +2648,26 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 entry["open"] = sum(f["answer"] not in SETTLED for f in entry["findings"])
             rounds.append(entry)
             handed, fix = None, None
+            continue
+        if before["state"] == DESIGN_REVIEW_STATE and row["cause"] == "outcome":
+            # A design review (SY-DEC-046, sy-design-routing-narrow): its objection is its one
+            # finding, by place alone; never its text (R7). An escalation names it by its
+            # dispatch, and resolves here.
+            said = _design_verdict(row["state"], detail)
+            asked = before["detail"] if isinstance(before["detail"], dict) else {}
+            if said is not None:
+                rounds.append(
+                    {
+                        "kind": DESIGN_REVIEW_STATE,
+                        "sequence": before["sequence"],
+                        "dispatch": before["dispatch"],
+                        "head": _head(asked) or _head(detail),
+                        "at": _when(before["left_at"]),
+                        "verdict": said,
+                        "findings": [{"index": 0, "kind": None}] if said == "revise" else [],
+                        "open": None,
+                    }
+                )
             continue
         verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
         # A review of a fix's diff that held findings for a person (rule fix-diff-review).

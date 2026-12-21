@@ -9455,6 +9455,11 @@
                  "null"
                 ]
                },
+               "dispatch": {
+                "description": "A design-review round: the dispatch of its review, by which an escalation's `reviews` names it (R7).",
+                "minimum": 1,
+                "type": "integer"
+               },
                "dropped": {
                 "description": "Findings the reviewer raised that did not fit its result, counted.",
                 "minimum": 1,
@@ -9532,11 +9537,12 @@
                 ]
                },
                "kind": {
-                "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043) or fix (the fix round the review's findings went to).",
+                "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043), fix (the fix round the review's findings went to) or design-review (a design review of the design workflow, SY-DEC-046: its objection, when it asked for a revision, is its one finding, by place alone; its `open` is null).",
                 "enum": [
                  "review",
                  "verify",
-                 "fix"
+                 "fix",
+                 "design-review"
                 ],
                 "type": "string"
                },
@@ -9664,7 +9670,7 @@
                 "type": "integer"
                },
                "sequence": {
-                "description": "The stay (listItemRuns) of the round: its reviewing or fixing stay.",
+                "description": "The stay (listItemRuns) of the round: its reviewing, fixing or design-review stay.",
                 "minimum": 1,
                 "type": "integer"
                },
@@ -9673,10 +9679,11 @@
                 "type": "string"
                },
                "verdict": {
-                "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it.",
+                "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it. A design-review round reads approved or revise (it asked for a revision: the next design round, or the person a second unagreed review stops for, whose escalation names it by its dispatch).",
                 "enum": [
                  "approved",
-                 "findings"
+                 "findings",
+                 "revise"
                 ],
                 "type": "string"
                }

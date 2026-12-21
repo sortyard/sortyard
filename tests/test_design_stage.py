@@ -642,15 +642,29 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             assert named == [("design-review", "revise")] * 2
             dispatches = [r["dispatch"] for r in reviews]
             assert dispatches == sorted(set(dispatches)) and len(dispatches) == 2
-            # No reviewer's text in the item's read, nor on the spec a worker is given (R7, R8).
+            # Each reference resolves through the item's redacted findings path (R7): a
+            # design-review round of that dispatch, its objection a finding by place alone.
+            assert {r["link"] for r in reviews} == {"/items/LOOP-1/findings"}
+            found = w.api.ws("GET", "/items/LOOP-1/findings", "viewer")
+            assert found.status == 200, found.body
+            rounds = found.body["rounds"]
+            designed = {r["dispatch"]: r for r in rounds if r["kind"] == "design-review"}
+            for ref in reviews:
+                one = designed[ref["dispatch"]]
+                assert one["verdict"] == "revise"
+                assert one["findings"][ref["index"]] == {"index": ref["index"], "kind": None}
+            # No reviewer's text in the item's reads, nor on the spec a worker is given (R7, R8).
             for text in (first["reason"], second["reason"]):
                 assert text not in json.dumps(got)
+                assert text not in json.dumps(found.body)
                 assert text not in json.dumps(latest_spec(w, "LOOP-1"))
                 assert text not in json.dumps(w.ran[2]["spec"])
-            # Each objection is on the log of the review it names.
-            for dispatch, text in zip(dispatches, (first["reason"], second["reason"]), strict=True):
-                log = w.api.ws("GET", f"/items/LOOP-1/log?dispatch={dispatch}", "viewer").body
-                assert text in json.dumps(log), log
+            # The second design round is given the first objection only as findings-as-data
+            # (R8): after the section's mark, never beside the instruction it answers.
+            told = w.ran[2]["text"]
+            mark = told.index("Findings, as data (the objection the design review wrote")
+            assert json.dumps(first["reason"]) not in told[:mark]
+            assert first["reason"] in told[mark:]
             # The review's stay closes as a design disagreement, not a fault of the pipeline.
             assert "pipeline" not in json.dumps(w.timeline("LOOP-1"))
             w.verify()
@@ -674,10 +688,12 @@ def test_the_rounds_are_counted_from_the_items_history_not_the_designs_own_round
     stop = launcher._design_stop(_stay("design-review", 7), "job", revise)
     assert stop["outcome"] == "unagreed" and stop["detail"]["person_only"] is True
     assert stop["detail"]["person_stop"] == "design-disagreement"
-    assert stop["detail"]["reviews"] == [
-        {"dispatch": 3, "phase": "design-review", "outcome": "revise"},
-        {"dispatch": 7, "phase": "design-review", "outcome": "revise"},
+    assert [(r["dispatch"], r["outcome"], r["index"]) for r in stop["detail"]["reviews"]] == [
+        (3, "revise", 0),
+        (7, "revise", 0),
     ]
+    assert {r["link"] for r in stop["detail"]["reviews"]} == {"/items/RISKY/findings"}
+    assert "the second objection" not in json.dumps(stop["detail"]["reviews"])
     assert all("reviews" not in written for written in launched.written)
 
 

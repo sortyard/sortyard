@@ -161,7 +161,10 @@ loop did not converge (I112). Two changes:
   so no third design round runs automatically. A person's `continue` or `direct` is unchanged.
   The rounds are counted from the item's history (the design reviews that asked for a revision
   since its last build or a person's `direct`), so a capacity wait or a designer dispatched
-  again never resets them. The stop carries both reviews as references (`reviews`: each one's
-  dispatch, oldest first); each objection's text stays on its dispatch's kept log, never on the
-  spec a worker gets (R8) nor in the item's ordinary read (R7). Its stay closes as a
-  `design-disagreement`, not a pipeline fault.
+  again never resets them. The stop carries both reviews as references (`reviews`, oldest
+  first: item, the review's dispatch, its objection's index and kind, and the link
+  `/items/{id}/findings`), which resolve through the item's redacted findings path: it lists each
+  design review as a `design-review` round of that dispatch, its objection a finding by place
+  alone. The objection's text is never on the spec a worker gets nor in the item's reads (R7);
+  the next design round gets it only in a findings-as-data section of its brief (R8). Its stay
+  closes as a `design-disagreement`, not a pipeline fault.
