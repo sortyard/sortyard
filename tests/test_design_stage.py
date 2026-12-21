@@ -1055,12 +1055,19 @@ def test_the_delivery_review_brief_shows_answers_that_parse() -> None:
 
 def test_the_delivery_stops_retry_once_and_never_redispatch() -> None:
     """CASE 12: each delivery stop's limit takes one retry, then a person; a table whose drafting
-    or delivery review redispatches, or goes straight to the decision, is refused at adoption and
-    pinning (`adopting`)."""
+    or delivery review redispatches, goes straight to the decision, or retries once and then
+    goes anywhere but the decision (a terminal, or the stop again: a cycle without end), is
+    refused at adoption and pinning (`adopting`)."""
     text = states.noncode_stage_text()
     assert states.noncode_route_errors(states.load(text), adopting=True) == []
     for state in ("draft-in-progress", "delivery-review-in-progress"):
-        for default in ("{ redispatch = true }", '{ to = "decision" }'):
+        for default in (
+            "{ redispatch = true }",
+            '{ to = "decision" }',
+            '{ retry = 1, then = "withdrawn" }',
+            '{ retry = 1, then = "drafting" }',
+            '{ retry = 1, then = "delivery-review" }',
+        ):
             changed = text.replace(
                 f'default = {{ retry = 1, then = "decision" }}\nreason = "{state}"',
                 f'default = {default}\nreason = "{state}"',

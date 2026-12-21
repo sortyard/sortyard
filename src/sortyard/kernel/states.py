@@ -1218,7 +1218,7 @@ def noncode_answers(
     return tuple(answer for answer in offered if not code(answer))
 
 
-def _noncode_retry_errors(stop: State) -> list[str]:
+def _noncode_retry_errors(stop: State, table: StateTable) -> list[str]:
     """Why a delivery stop's default is not the committed recovery route (CASE 12): a stale
     result gives no outcome; the stop's limit then takes one retry dispatch (which reads the
     latest spec), then a person: never a redispatch without end, nor a stop with no retry."""
@@ -1226,6 +1226,9 @@ def _noncode_retry_errors(stop: State) -> list[str]:
         return [f"{stop.name}'s default is not one retry, then a person's decision"]
     if stop.default.retries != 1:
         return [f"{stop.name}'s default retries {stop.default.retries} times, not once"]
+    then = table.states.get(stop.default.to or "")
+    if then is None or not then.decision:  # never a terminal, nor the stop again (no end)
+        return [f"{stop.name}'s default retries once, then not to a person's decision"]
     return []
 
 
@@ -1262,7 +1265,7 @@ def noncode_route_errors(table: StateTable, adopting: bool = False) -> list[str]
         if state.owner in (AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER) and state.name not in stops:
             errors.append(f"{state.name} is a second delivery stop outside the route")
         if adopting and state.name in stops:
-            errors += _noncode_retry_errors(state)
+            errors += _noncode_retry_errors(state, table)
         edges = [*state.next.items()]
         if state.default is not None and state.default.to is not None:
             edges.append(("default", state.default.to))
