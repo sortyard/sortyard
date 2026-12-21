@@ -1087,3 +1087,118 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_the_item(
             assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
 
     asyncio.run(scenario())
+
+
+# --- a table listing no answers: the grant reaches the workflow; kind other as it was -----------
+
+
+def legacy_escalated(api: Api, item: str, finding: dict[str, str]) -> None:
+    """Admit `item` under a table listing no answers and set it escalated on an unresolved
+    fix whose finding is `finding`."""
+    without_answers(api)
+    held(api, item, "fixing", {"findings": [finding]})
+    enter(functools.partial(psycopg.connect, api.conninfo), item, "escalated", detail=GRAVE_OPEN)
+
+
+def without_waive_for_an_operator() -> str:
+    """The shipped policy with an operator's checked waive granted on no kind at all."""
+    text = policies.shipped_text()
+    rule = 'request = "waive"\nrole = "operator"\nvia = "answers"\nkind = "other"\n'
+    assert rule in text
+    return text.replace(rule, rule.replace('role = "operator"', 'role = "viewer"'))
+
+
+@requires_postgres
+def test_case2_a_granted_waiver_on_a_table_listing_no_answers_is_sent_checked(api: Api) -> None:
+    """CASE 2 on an item whose table lists no answers: the adopted policy grants an operator the
+    waiver of a security finding, and the request reaches the workflow checked, with the kind
+    it closes, so the workflow's decision matches the same grant (legacy-held-waiver-lost)."""
+    adopt(looser_policy())(api)
+    legacy_escalated(api, "legacy-loose", found("leak", "security"))
+    body = {"answer": "waive", "reason": "accepted as is"}
+    reply = api.ws("POST", "/items/legacy-loose/requests", "operator", body)
+    assert reply.status == 202, reply.body
+    assert api.signals is not None
+    (_, payload), = api.signals.sent  # fmt: skip
+    sent = payload["request"]
+    assert sent["via"] == policies.CHECKED and sent["kind"] == "security", sent
+    assert sent["by"]["role"] == "operator" and sent["closes"] == [0], sent
+
+
+@requires_postgres
+def test_case1_an_admins_grave_closing_is_granted_under_a_policy_pinned_before_answer_rules(
+    api: Api,
+) -> None:
+    """CASE 1 on an item whose table lists no answers and whose pinned policy has no rules for
+    a person's answers (pinned before them): the shipped default decides who may close a grave
+    finding, so an operator's is refused 403 decision_policy and an admin's still accepted."""
+    rules = [rule for rule in policies.shipped().rules if "via" not in rule]
+    text = policies.shipped_text()
+    text = text[: text.index('[[rules]]\ncause = "request"\nrequest = "continue"')]
+    assert len(policies.load(text).rules) == len(rules)
+    adopt(text)(api)
+    legacy_escalated(api, "legacy-old-policy", found("leak", "security"))
+    body = {"answer": "waive", "reason": "accepted as is"}
+    refused = api.ws("POST", "/items/legacy-old-policy/requests", "operator", body)
+    assert refused.status == 403 and refused.body["reason_code"] == "decision_policy"
+    assert refused.body["roles"] == ["admin"], refused.body
+    granted = api.ws("POST", "/items/legacy-old-policy/requests", "admin", body)
+    assert granted.status == 202, granted.body
+
+
+@requires_postgres
+@pytest.mark.parametrize("closing", ["waive", "defer", "accept-out-of-scope"])
+def test_case4_a_closing_answer_on_a_finding_of_kind_other_on_a_table_listing_no_answers_is_sent(
+    api: Api, closing: str
+) -> None:
+    """CASE 4 (ordinary-closing-legacy-regression): on an item whose table lists no answers, a
+    closing answer on a finding of kind other is accepted (202) and sent as it always was, for
+    the item's pinned policy to decide, even one that grants an operator no checked waive."""
+    adopt(without_waive_for_an_operator())(api)
+    item = f"legacy-other-{closing}"
+    legacy_escalated(api, item, found("naming"))
+    body = {"answer": closing, "reason": "accepted as is"}
+    reply = api.ws("POST", f"/items/{item}/requests", "operator", body)
+    assert reply.status == 202, reply.body
+    assert api.signals is not None
+    (_, payload), = api.signals.sent  # fmt: skip
+    assert "via" not in payload["request"] and "kind" not in payload["request"], payload
+
+
+@requires_postgres
+def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_on_a_table_listing_none(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2 through the production lane on an item whose table lists no answers
+    (legacy-held-waiver-lost): the operator's waiver the adopted policy grants counts as
+    approval of the held head, and green checks merge it with no further review."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-introduce-security",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            adopt(looser_policy())(w.api)
+            without_answers(w.api)
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                ended = {"merged", "escalated", "withdrawn"}
+                await drive(w, service, lambda: w.states().get("ITEM-1") in ended, "the hold")
+                held_path = w.path("ITEM-1")
+                assert held_path[-1] == "escalated" and held_path.count("reviewing") == 2
+                sent = {"answer": "waive", "reason": "the re-raised finding is accepted as is"}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status == 202, reply.body
+                ended_again = {"merged", "withdrawn"}
+                await drive(w, service, lambda: w.states().get("ITEM-1") in ended_again, "merged")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", " ".join(path)
+            assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
+
+    asyncio.run(scenario())
