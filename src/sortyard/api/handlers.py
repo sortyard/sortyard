@@ -4433,7 +4433,9 @@ def admit(
         title=text["title"],
         lane=text["lane"],
         repository=text["repository"],
-        spec=spec,
+        # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-from-
+        # lane): pinned, digested and stored naming it.
+        spec=admission.with_runner(spec, req.kernel.lanes.get(text["lane"])),
         base=text["base"],
         needs=tuple(lists["needs"]),
         blocked_by=tuple(lists["blocked_by"]),
@@ -4616,15 +4618,22 @@ def read_entry(
     query += " FOR UPDATE OF b" if lock else ""
     with req.conn.cursor(row_factory=dict_row) as cursor:
         row = cursor.execute(query, (admitted_as, req.workspace_id, entry_id)).fetchone()
-    return None if row is None else entry_doc(row)
+    return None if row is None else entry_doc(row, kernel_lanes(req))
 
 
-def entry_doc(row: Mapping[str, Any]) -> Doc:
+def kernel_lanes(req: Request) -> Mapping[str, Lane]:
+    """The lanes this service admits on; none without a workflow kernel."""
+    return req.kernel.lanes if req.kernel is not None else {}
+
+
+def entry_doc(row: Mapping[str, Any], lanes: Mapping[str, Lane]) -> Doc:
     """An entry as the API answers it, with the warnings admission records for its spec
-    (`admission.warnings`, sy-admission-checks-warn): never refusals."""
+    (`admission.warnings`, sy-admission-checks-warn): never refusals. A spec naming no runner
+    is warned of as admitted on its lane's default (`admission.with_runner`)."""
+    lane = lanes.get(row["lane"]) if row.get("lane") is not None else None
     return {
         **row,
-        "warnings": admission.shown_warnings(row["spec"]),
+        "warnings": admission.shown_warnings(admission.with_runner(row["spec"], lane)),
         "blocked_by": list(row["blocked_by"]),
         "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
@@ -4779,7 +4788,8 @@ def list_backlog(req: Request) -> Reply:
                 paging.offset,
             ),
         ).fetchall()
-    items = [entry_doc(row) for row in rows[: paging.limit]]
+    lanes = kernel_lanes(req)
+    items = [entry_doc(row, lanes) for row in rows[: paging.limit]]
     more = len(rows) > paging.limit
     return Reply(200, {"items": items, "next_cursor": paging.cursor_after(len(items), more)})
 
@@ -5167,7 +5177,8 @@ def admit_backlog_entry(req: Request) -> Reply:
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec)
-    facts = {"item_id": item_id, "item": item, "warnings": admission.shown_warnings(entry["spec"])}
+    admitted_spec = admission.with_runner(spec, kernel_lanes(req).get(text["lane"]))
+    facts = {"item_id": item_id, "item": item, "warnings": admission.shown_warnings(admitted_spec)}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})
 

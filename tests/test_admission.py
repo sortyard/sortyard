@@ -122,7 +122,6 @@ def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
     refused: dict[str, dict[str, Any]] = {
         "malformed-need": {"needs": ["secret:"]},
         "no-acceptance-test": {"spec": {**SPEC, "acceptance": []}},
-        "no-runner": {"spec": {"outcome": "it works", "acceptance": SPEC["acceptance"]}},
         "unresolved-link": {"blocked_by": ["NO-SUCH-ITEM"]},
     }
     more: list[tuple[str, dict[str, Any]]] = [
@@ -170,7 +169,6 @@ def test_admit_item_refuses_what_fails_the_check_and_creates_nothing() -> None:
             assert rules(api.ws("POST", "/items", "admin", everything)) == [
                 "malformed-need",
                 "no-acceptance-test",
-                "no-runner",
                 "undeclared-need",
                 "unknown-milestone",
                 "unknown-project",
@@ -851,7 +849,7 @@ def test_a_spec_whose_feasibility_names_what_does_not_exist_is_admitted_with_a_w
             # The mechanical refusals stand, without the feasibility warnings among them.
             spec = {"notes": "no outcome", "feasibility": [nowhere, "?"]}
             reply = api.ws("POST", "/items", "operator", body(spec=spec, blocked_by=["NOPE"]))
-            assert rules(reply) == ["no-acceptance-test", "no-runner", "unresolved-link"]
+            assert rules(reply) == ["no-acceptance-test", "unresolved-link"]
 
     asyncio.run(scenario())
 
@@ -989,15 +987,14 @@ def test_a_spec_not_for_the_platform_runner_admits_unchanged_and_reasons_come_to
 
     async def scenario() -> None:
         async with admitting() as (api, _engine):
-            # Another runner: no cases asked of it (no runner at all is refused, no-runner).
+            # Another runner: no cases asked of it (no runner at all takes the lane's default).
             for item, extra in (("LOCAL-1", {"runner": "local"}), ("NONE-1", {})):
                 spec = {**SPEC, **extra}
                 reply = api.ws("POST", "/items", "operator", body(item, spec=spec))
                 assert reply.status == 201, reply.body
             bare = {key: value for key, value in SPEC.items() if key != "runner"}
-            assert rules(api.ws("POST", "/items", "operator", body("BARE", spec=bare))) == [
-                "no-runner"
-            ]
+            reply = api.ws("POST", "/items", "operator", body("BARE", spec=bare))
+            assert reply.status == 201, reply.body
             plain = api.ws(
                 "POST",
                 "/items",
@@ -1208,8 +1205,9 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
         assert api.ws("GET", "/items/warn-1", "viewer").status == 200
 
         # CASE 2: acceptance naming no test file: refused (I123), the entry stays open, no item.
-        # No runner is refused too; an entry with an existing test file is not refused because
-        # another entry lacks a display name, nor for a missing outcome: those only warn.
+        # An entry with an existing test file is not refused because another entry lacks a
+        # display name, nor for a missing outcome: those only warn. No runner takes the lane's
+        # default (sy-runner-defaults-from-lane).
         no_runner = {key: value for key, value in WARNED.items() if key != "runner"}
         for n, (spec, kind) in enumerate(
             [
@@ -1220,8 +1218,6 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
                     )
                     for acceptance in ([], [{"name": "it counts"}], [{"test": " ", "name": "x"}])
                 ),
-                # A parked entry (no lane takes it yet) admitted by hand, with no runner.
-                ({**no_runner, "parked": "a person reads it first"}, "no-runner"),
             ]
         ):
             assert entry(f"refuse-{n}", spec).status == 201
@@ -1231,7 +1227,7 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
             assert api.ws("GET", f"/items/refuse-{n}", "viewer").status == 404
         for n, spec in enumerate((no_runner, {**no_runner, "runner": " "})):
             direct = api.ws("POST", "/items", "operator", body(f"direct-{n}", spec=spec))
-            assert rules(direct) == ["no-runner"], direct.body
+            assert direct.status == 201, direct.body
         loose = {
             key: value
             for key, value in {
@@ -1290,3 +1286,88 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
         assert "with warnings" not in plain["text"]
     finally:
         next(apis, None)
+
+
+# sy-runner-defaults-from-lane (lead decision 2026-12-21, I148, I156): a spec naming no runner is
+# admitted on its lane's default runner, the first of the lane file's `runners` (platform when
+# it lists none), with one no-runner warning; the admitted spec names that runner.
+NO_RUNNER_DEFAULT = "no-runner: took the lane default platform"
+
+
+@requires_postgres
+def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> None:
+    """CASE 1: a spec with no runner on a lane listing [platform, local-agent] is admitted as
+    platform, with one no-runner warning, and the admitted spec names platform. CASE 2: on a
+    lane with no runners list, the same. CASE 3: a spec naming a runner the lane does not list
+    is refused as before. CASE 4: a spec naming a listed runner has no such warning and is
+    stored as given.
+
+    A caller admits over POST /items (and a person admits a parked backlog entry over POST
+    /backlog/{id}/admit), then reads the item over GET /items/{id}; the warning is the one the
+    item's build brief shows (`admission.shown_warnings` of the stored spec)."""
+    listing = load(
+        LANE_TEXT.replace("slots = 2", 'slots = 2\nrunners = ["platform", "local-agent"]')
+    )
+    assert listing.runners == ("platform", "local-agent")
+    unlisted = load(LANE_TEXT)  # a lane file with no runners list
+    assert "\nrunners =" not in LANE_TEXT
+    bare = {key: value for key, value in {**SPEC, "cases": BOUNDED}.items() if key != "runner"}
+
+    def stored(api: Api, item: str) -> dict[str, Any]:
+        reply = api.ws("GET", f"/items/{item}", "viewer")
+        assert reply.status == 200, reply.body
+        return dict(reply.body["spec"])
+
+    async def scenario(lane: Lane, item: str) -> None:
+        async with admitting([lane]) as (api, engine):
+            # CASE 1 / CASE 2: admitted on platform, with one warning; the spec names platform.
+            reply = api.ws("POST", "/items", "operator", body(item, spec=bare))
+            assert reply.status == 201, reply.body
+            assert not await unknown(engine, item)
+            spec = stored(api, item)
+            assert spec == {**bare, "runner": "platform", admission.RUNNER_DEFAULTED: True}
+            warned = admission.shown_warnings(spec)
+            assert [w for w in warned if w.startswith("no-runner")] == [NO_RUNNER_DEFAULT], warned
+            # The same request again is the same item, not another spec.
+            again = api.ws("POST", "/items", "operator", body(item, spec=bare))
+            assert again.status == 200, again.body
+            # CASE 4: a listed runner is stored as given, with no no-runner warning.
+            named = {**bare, "runner": "local-agent"}
+            reply = api.ws("POST", "/items", "operator", body(f"{item}-named", spec=named))
+            assert reply.status == 201, reply.body
+            assert stored(api, f"{item}-named") == named
+            assert not any(w.startswith("no-runner") for w in admission.shown_warnings(named))
+            # A parked backlog entry with no runner: the entry shows the warning, and a person's
+            # admission takes the lane's default.
+            entry = {
+                "id": f"{item}-entry",
+                "project_id": "proj-a",
+                "title": "Parked, no runner",
+                "spec": {**bare, "parked": "a person reads it first"},
+                "lane": lane.name,
+            }
+            created = api.ws("POST", "/backlog", "operator", entry)
+            assert created.status == 201, created.body
+            assert NO_RUNNER_DEFAULT in created.body["warnings"], created.body
+            admitted = api.ws(
+                "POST",
+                f"/backlog/{item}-entry/admit",
+                "operator",
+                {"repository": "walwarden/app"},
+            )
+            assert admitted.status == 201, admitted.body
+            assert stored(api, f"{item}-entry")["runner"] == "platform"
+            # CASE 3: a runner the lane does not list is refused, as before.
+            for runner in ("ask", "someone-else"):
+                refused = api.ws(
+                    "POST",
+                    "/backlog",
+                    "operator",
+                    {**entry, "id": f"{item}-{runner}", "spec": {**bare, "runner": runner}},
+                )
+                assert refused.status == 422, refused.body
+                assert refused.body["reason_code"] == "unpickable_entry", refused.body
+                assert f"spec.runner {runner!r} is not run here" in refused.body["detail"]
+
+    asyncio.run(scenario(listing, "DEFAULT-1"))
+    asyncio.run(scenario(unlisted, "DEFAULT-2"))

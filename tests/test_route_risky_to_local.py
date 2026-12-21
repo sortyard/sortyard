@@ -144,11 +144,11 @@ def test_case_4_other_runners_are_admitted(api: Api) -> None:
         local = {**other, "runner": "local-agent"}
         reply = api.ws("POST", "/items", "operator", item(f"RL-4l{n}", local))
         assert reply.status == 201, reply.body
-        # No runner at all is refused for that alone (sy-admission-checks-warn), never routed.
+        # No runner at all takes the lane's default, platform (sy-runner-defaults-from-lane),
+        # and is refused as a platform spec would be: never routed.
         reply = api.ws("POST", "/items", "operator", item(f"RL-4n{n}", other))
-        assert reply.status == 422 and reply.body["reasons"] == [
-            "no-runner: the spec names no runner"
-        ], reply.body
+        assert reply.status == 422, reply.body
+        assert {r.split(":")[0] for r in reply.body["reasons"]} == {"needs-local-agent"}
 
 
 @requires_postgres
