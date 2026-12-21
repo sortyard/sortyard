@@ -130,8 +130,11 @@ def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
     assert quick != states.noncode_stage_text()
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=quick) as w:
-            w.held.add("NC-1:draft")  # its draft Job never runs: the limit is reached
+        # A valid binding (the codex template's Codex login), so each draft Job is made and the
+        # limit is reached by the Job never answering, not by a launch that made none.
+        draft = 'say:{"deliverable": {"artifact": "memo", "text": "x"}}'
+        async with world(tmp_path, adopted=quick, actions={"draft": draft}) as w:
+            w.held.add("NC-1:draft")  # its draft Jobs never run: the limit is reached
             assert w.admit("NC-1", spec=NONCODE_SPEC).status == 201
             service = Service(w)
             try:
@@ -140,6 +143,16 @@ def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
                 await service.kill()
             path = w.path("NC-1")
             assert "drafting" in path
+            # CASE 12: the limit's one retry is spent (a second draft Job, a new dispatch)
+            # before the decision, and no stay answered at once as a person's (no binding).
+            facts = [e["facts"] for e in w.timeline("NC-1")]
+            assert "needs-direction" not in [f.get("outcome") for f in facts], facts
+            limits = [
+                (e["transition"]["from"], e["transition"]["to"])
+                for e in w.timeline("NC-1")
+                if e["transition"]["name"] == "limit"
+            ]
+            assert limits == [("drafting", "drafting"), ("drafting", "decision")], limits
             assert not {"building", "checking", "reviewing", "fixing"} & set(path)
             assert w.ran == []  # its draft Job never ran, and nothing was built
             assert ref_writes(w) == []  # planning read the repository and wrote no ref

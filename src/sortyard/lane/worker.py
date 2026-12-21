@@ -1224,6 +1224,35 @@ def noncode_binding(chosen: Mapping[str, Any] | None) -> list[str]:
     return [variable for variable in named if variable in own]
 
 
+def model_bindings(job: Mapping[str, Any], config: WorkerConfig) -> list[str]:
+    """The model credential bindings the final, filtered Job manifest `job` gives its pod (R1):
+    what a draft or delivery review Job is counted by, right before it is made (`Launcher._start`:
+    exactly one, or no Job). Each `env` entry of any container that is a model credential, by
+    its variable's name (`MODEL_NAMES`) or by the Secret and key it reads (`known_model_source`,
+    `names_model_credential`); each whole-Secret import (its keys are unknown here, so it may
+    hold one); and each stored credential the pod mounts. Never the template's declarations."""
+    pod = job["spec"]["template"]["spec"]
+    found: list[str] = []
+    for container in (*pod.get("initContainers", ()), *pod.get("containers", ())):
+        for entry in container.get("env") or ():
+            name = str(entry.get("name", ""))
+            ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+            if isinstance(ref, Mapping):
+                secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
+                if (
+                    name in MODEL_NAMES
+                    or names_model_credential(secret, key)
+                    or known_model_source(config, secret, key)
+                ):
+                    found.append(name)
+            elif name in MODEL_NAMES:  # a literal value under a model credential's name
+                found.append(name)
+        for entry in container.get("envFrom") or ():
+            found.append(f"envFrom:{(entry.get('secretRef') or {}).get('name', '?')}")
+    found += [f"volume:{v['name']}" for v in pod.get("volumes", ()) if v["name"] == "credential"]
+    return found
+
+
 def reads_credential_store(entry: Mapping[str, Any], clean: Clean | None) -> bool:
     """Whether an `env` or `envFrom` entry reads a Secret of the credential store: one named
     with its prefix (`CREDENTIAL_SECRET_PREFIX`), or, with a label check (`clean`), one that
@@ -3242,6 +3271,8 @@ class Launcher:
             self._start(call, name, chosen, work, mint, fresh)
         except drain.Drained:  # a drain started since the look above: held all the same
             return drain.held()
+        except NoBinding as unbound:  # R1: the final manifest binds none, or more than one
+            return _noncode_person(call, None, str(unbound))
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
 
@@ -3453,6 +3484,15 @@ class Launcher:
             annotations = job["metadata"]["annotations"]
             on = spec_digest(work.spec)  # the spec it was launched on: its writes bind to it
             annotations[CHOSEN] = json.dumps({**_kept(job), BRIEF_DIGEST: given, SPEC_DIGEST: on})
+        # R1, one check at the last moment: a draft or delivery review Job is made only when its
+        # final, filtered manifest gives exactly one model credential binding. A sole binding
+        # the filters left off (a credential-store-labelled Secret, one whose labels cannot be
+        # read, the lessons token's) or more than one: no Job, a person's (`_launch`).
+        if MODES[state] in NONCODE_MODES and len(bound := model_bindings(job, self._config)) != 1:
+            raise NoBinding(
+                f"the {MODES[state]} Job would be given {len(bound)} model credentials, not one"
+                f" ({', '.join(bound) or 'none'}): a person decides"
+            )
         if made.get("brief") == PLAIN and fresh and self._briefed is not None:  # before its Job
             self._briefed(tenant, item, dispatch, PLAIN)
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)

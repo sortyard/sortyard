@@ -3887,3 +3887,70 @@ def test_a_noncode_mode_with_no_binding_does_not_launch() -> None:
                 assert stopped["detail"][policies.PERSON_ONLY_MARK] is True, stopped
             assert w.cluster.names("job") == []
             assert w.posts("job") == []
+
+
+@pytest.mark.parametrize("removed", ["credential-labelled", "unreadable-labels", "lessons-secret"])
+def test_a_sole_binding_the_filters_remove_makes_no_noncode_job(removed: str) -> None:
+    """R1, one check at the last moment: a draft or delivery review Job is made only when its
+    final, filtered manifest gives exactly one model credential binding, counted on the pod,
+    never on the template's declarations. The template's sole binding (the Codex login) read
+    from a Secret the filters leave off (one carrying the credential store's label, one whose
+    labels cannot be read, the lessons token's) makes no Job: the stay is a person's."""
+    from sortyard.kernel import policy as policies
+    from sortyard.lane.jobs import CREDENTIAL_LABEL
+    from sortyard.lane.worker import NEEDS_DIRECTION, Lessons, Provider
+
+    codex = Provider(argv=["codex", "{stage}"], secrets=["CODEX_AUTH_JSON"])
+    lessons = (
+        Lessons(None, secret=("codex-auth-json", "CODEX_AUTH_JSON"))
+        if removed == "lessons-secret"
+        else None
+    )
+    config = WorkerConfig(agents=AGENTS, providers={"codex": codex}, lessons=lessons)
+    with world(config) as w:
+        w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": LANE_SECRET_VALUE})
+        if removed == "credential-labelled":
+            w.cluster.objects[("secret", "codex-auth-json")]["metadata"]["labels"] = {
+                CREDENTIAL_LABEL: "true"
+            }
+        launcher, _ = _noncode_launcher(w)
+        if removed == "unreadable-labels":
+            jobs: Any = launcher._jobs
+            read = jobs.secret_labels
+
+            def labels(name: str) -> Any:
+                if name == "codex-auth-json":
+                    raise RuntimeError("forbidden")
+                return read(name)
+
+            jobs.secret_labels = labels
+        owners = launcher.owners()
+        for owner, state, dispatch in (
+            ("author", "drafting", 2),
+            ("delivery-reviewer", "delivery-review", 3),
+        ):
+            stopped = owners[owner](call("NC-1", state, dispatch, owner=owner))
+            assert stopped is not None and stopped["outcome"] == NEEDS_DIRECTION, stopped
+            assert stopped["detail"][policies.PERSON_ONLY_MARK] is True, stopped
+            assert "0 model credentials" in stopped["detail"]["reason"], stopped
+        assert w.cluster.names("job") == []
+        assert w.posts("job") == []
+
+
+def test_model_bindings_counts_the_final_manifest_not_the_declarations() -> None:
+    """R1: the count is of what the pod is given: one bound variable is one; a second model
+    credential, by its name or by a whole-Secret import, makes more than one."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest, model_bindings
+
+    config = WorkerConfig(agents=AGENTS)
+    clean = label_check({"codex-auth-json": {}, "deploy-token": {}}.get)
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON"]}
+    job = manifest("j", LANE, config, 60, {STAGE_LABEL: "draft"}, chosen, clean)
+    assert model_bindings(job, config) == ["CODEX_AUTH_JSON"]
+    (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    ref = {"secretKeyRef": {"name": "elsewhere", "key": "x"}}
+    agent["env"].append({"name": "OPENAI_API_KEY", "valueFrom": ref})
+    assert len(model_bindings(job, config)) == 2
+    agent["env"].pop()
+    agent["envFrom"] = [{"secretRef": {"name": "anything"}}]
+    assert len(model_bindings(job, config)) == 2
