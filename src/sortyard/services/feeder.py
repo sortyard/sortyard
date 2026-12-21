@@ -157,7 +157,7 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         "   AND (r.entry_id IS NULL OR r.entry_updated_at <> e.updated_at"
         "        OR r.refused_at < now() - %(retry)s"
         "        OR NOT "
-        + handlers.standing_refusal("r.reason")
+        + handlers.standing_refusal("r.reason", "e.spec")
         + ")"
         + ("" if take_filed else _FILED)
         + ""

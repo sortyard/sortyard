@@ -849,7 +849,14 @@ def test_a_refusal_recorded_for_what_admission_now_only_warns_of_no_longer_stand
     entry(api, "fd-warned", 1.0)
     entry(api, "fd-mixed", 2.0)
     entry(api, "fd-unkinded", 3.0)
+    # Refused under the old check for a missing display name, the entry naming a test file
+    # (now an unnamed-acceptance warning); one naming no test file is still refused for it.
+    entry(api, "fd-unnamed", 4.0, {**SPEC, "acceptance": [{"test": "tests/test_feeder.py"}]})
+    entry(api, "fd-untested", 5.0, {**SPEC, "acceptance": [{"name": "it is fed"}]})
+    legacy = "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
     reasons = {
+        "fd-unnamed": legacy,
+        "fd-untested": legacy,
         "fd-warned": "no-out-of-scope: a platform spec must state what it will not do; "
         "no-named-cases: a platform spec must name its cases; an open-ended spec (a guard"
         " with no finite list of cases, like D2) is refused; malformed-acceptance: x",
@@ -870,6 +877,15 @@ def test_a_refusal_recorded_for_what_admission_now_only_warns_of_no_longer_stand
         entry_id: api.ws("GET", f"/backlog/{entry_id}", "viewer").body["admittable"]
         for entry_id in reasons
     }
-    assert shown == {"fd-warned": True, "fd-mixed": False, "fd-unkinded": False}, shown
-    assert [(a.entry, a.status) for a in make(api).run_once()] == [("fd-warned", 201)]
-    assert states(api, "fd-mixed", "fd-unkinded") == {"fd-mixed": "open", "fd-unkinded": "open"}
+    assert shown == {
+        "fd-warned": True,
+        "fd-mixed": False,
+        "fd-unkinded": False,
+        "fd-unnamed": True,
+        "fd-untested": False,
+    }, shown
+    taken = [(a.entry, a.status) for a in make(api).run_once()]
+    assert taken == [("fd-warned", 201), ("fd-unnamed", 201)], taken
+    assert states(api, "fd-mixed", "fd-unkinded", "fd-untested") == dict.fromkeys(
+        ("fd-mixed", "fd-unkinded", "fd-untested"), "open"
+    )
