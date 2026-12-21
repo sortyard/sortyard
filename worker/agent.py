@@ -142,12 +142,13 @@ sys.path[:] = [
     for entry in sys.path
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
+from sortyard.harness import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
 from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
 
-TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+TOKEN_ENV = MODEL_CREDENTIAL_ENV[0]  # "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
 # login of the Codex CLI (its auth.json) from the lane secret of this name.
-CODEX_AUTH_ENV = "CODEX_AUTH_JSON"
+CODEX_AUTH_ENV = MODEL_CREDENTIAL_ENV[1]  # "CODEX_AUTH_JSON"
 REVIEW_MODEL = "gpt-6.2-sol"
 REVIEW_EFFORT = "high"
 REVIEWER = f"reviewer: codex {REVIEW_MODEL} effort {REVIEW_EFFORT}"
@@ -523,8 +524,9 @@ CLAUDE_GIT = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull))
 # worker image has 2.47), not from the clone. The sandbox drops this for the commands it runs,
 # whose git keeps the repository's attributes (line endings, say).
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-# Other model credentials never reach the agent (the legacy worker unsets the same ones).
-DROPPED_ENV = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+# Other model credentials never reach the agent (the legacy worker unsets the same ones): every
+# one of the one list (sortyard.harness.MODEL_CREDENTIAL_ENV, R1) but the two read above.
+DROPPED_ENV = tuple(n for n in MODEL_CREDENTIAL_ENV if n not in (TOKEN_ENV, CODEX_AUTH_ENV))
 # Never part of the commit this command makes of what the agent left, unless tracked already:
 # installed dependencies and tool caches, which a repository without a .gitignore would
 # otherwise have committed whole.

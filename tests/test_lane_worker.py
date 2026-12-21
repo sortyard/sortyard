@@ -3623,8 +3623,13 @@ def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path(
     Job. CASE 14: the draft and delivery review Jobs go through the Launcher's launch and its
     item lock, read-only, with no stored credential, and are deleted only by `release`, once
     they ended and were collected."""
-    config = WorkerConfig(agents={**AGENTS, "draft": ["writer"], "delivery-review": ["reader"]})
+    from sortyard.lane.worker import Provider
+
+    # Made only by the provider template's one binding (R1): codex, the Codex login alone.
+    codex = Provider(argv=["codex", "{stage}"], secrets=["CODEX_AUTH_JSON"])
+    config = WorkerConfig(agents=AGENTS, providers={"codex": codex})
     with world(config) as w:
+        w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": LANE_SECRET_VALUE})
         launcher, seen = _noncode_launcher(w)
         for state in ("building", "fixing"):
             refused = launcher.launch(call("NC-1", state, 1))
@@ -3824,3 +3829,61 @@ def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:
             launcher.choice(TENANT, mode)
     assert launcher.choice(TENANT, "build")["provider"] == "claude"  # other modes as before
     assert NEEDS_DIRECTION == "needs-direction"
+
+
+def test_codex_access_token_is_one_model_credential_by_name_and_by_source() -> None:
+    """R1: the one list of model credentials (`harness.MODEL_CREDENTIAL_ENV`, which the estate
+    agent drops and reads its own from) holds CODEX_ACCESS_TOKEN, so a draft or delivery review
+    Job never gets it beside its bound credential: not under its own name, and not under a
+    generic alias of the generic Secret and key the deployment maps it to."""
+    from sortyard.harness import MODEL_CREDENTIAL_ENV
+    from sortyard.lane.worker import MODEL_NAMES, STAGE_LABEL, label_check, manifest
+
+    assert "CODEX_ACCESS_TOKEN" in MODEL_CREDENTIAL_ENV
+    assert set(MODEL_CREDENTIAL_ENV) <= MODEL_NAMES
+    lane = replace(LANE, secrets=("CODEX_ACCESS_TOKEN", "SESSION_DATA", "DEPLOY_TOKEN"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "CODEX_ACCESS_TOKEN": ("shared-config", "session"),  # generic names
+            "SESSION_DATA": ("shared-config", "session"),  # an alias of the same pair
+        },
+    )
+    clean = label_check({"deploy-token": {}, "shared-config": {}, "codex-auth-json": {}}.get)
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON"]}
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["CODEX_AUTH_JSON"] == {"name": "codex-auth-json", "key": "CODEX_AUTH_JSON"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"CODEX_ACCESS_TOKEN", "SESSION_DATA"} & set(given), (mode, given)
+        assert {"name": "shared-config", "key": "session"} not in given.values(), given
+
+
+def test_a_noncode_mode_with_no_binding_does_not_launch() -> None:
+    """R1: a draft or delivery review Job is made only through its provider template's one
+    binding. A per-mode command (kernel.worker.agents) is no way around it: with no template,
+    or one that binds no model credential, no Job is made and the stay is a person's."""
+    from sortyard.kernel import policy as policies
+    from sortyard.lane.worker import NEEDS_DIRECTION, Provider
+
+    for providers in ({}, {"codex": Provider(argv=["codex", "{stage}"], secrets=[])}):
+        config = WorkerConfig(
+            agents={**AGENTS, "draft": ["writer"], "delivery-review": ["reader"]},
+            providers=providers,
+        )
+        with world(config) as w:
+            launcher, _ = _noncode_launcher(w)
+            owners = launcher.owners()
+            for owner, state, dispatch in (
+                ("author", "drafting", 2),
+                ("delivery-reviewer", "delivery-review", 3),
+            ):
+                stopped = owners[owner](call("NC-1", state, dispatch, owner=owner))
+                assert stopped is not None and stopped["outcome"] == NEEDS_DIRECTION, stopped
+                assert stopped["detail"][policies.PERSON_ONLY_MARK] is True, stopped
+            assert w.cluster.names("job") == []
+            assert w.posts("job") == []

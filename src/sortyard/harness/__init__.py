@@ -82,3 +82,18 @@ __all__ = [
     "USAGE",
     "VERDICT_KEY",
 ]
+
+# Every variable a model agent reads a model credential from: the one list (R1). The estate
+# agent (worker/agent.py) builds its own names from it (its Claude token, its Codex login, and
+# every other one it drops before the agent starts), and the lane's source rule
+# (sortyard.lane.worker `MODEL_NAMES`) leaves off every entry under one of these names, or that
+# reads a Secret and key one of them is read from here, under any alias. Never copied.
+MODEL_CREDENTIAL_ENV: tuple[str, ...] = (
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_AUTH_JSON",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+)

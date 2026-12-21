@@ -86,6 +86,7 @@ from itertools import pairwise
 from typing import Any, Protocol
 
 from sortyard import providers
+from sortyard.harness import MODEL_CREDENTIAL_ENV
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
@@ -692,14 +693,14 @@ MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 # The Secret the documented lane mapping reads model keys from (`MODEL_API_KEY`: models/api-key),
 # and the prefix of every credential kind's Secret (sortyard.secrets.slots.secret_name).
 MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
-# Every name that is a model credential's: the model variables, and the lane's MODEL_API_KEY
-# (by default read from the `model-api-key` Secret).
-# The review's Codex login (`CODEX_AUTH_JSON`, worker/agent.py) is one too, read from wherever
-# the deployment maps it (`model_sources`), so an alias of its Secret and key is caught (R1).
-CODEX_LOGIN = "CODEX_AUTH_JSON"
-MODEL_NAMES = frozenset(
-    {"MODEL_API_KEY", CODEX_LOGIN, *(v for _, names in MODEL_CREDENTIALS for v in names)}
-)
+# Every name that is a model credential's: the one list the estate agent (worker/agent.py)
+# drops and reads its own from (`harness.MODEL_CREDENTIAL_ENV`: CODEX_AUTH_JSON and
+# CODEX_ACCESS_TOKEN included, never a second copy), and the lane's MODEL_API_KEY (by default
+# read from the `model-api-key` Secret). Each is read from wherever the deployment maps it
+# (`model_sources`), so an alias of its Secret and key is caught too (R1).
+CODEX_LOGIN = MODEL_CREDENTIAL_ENV[1]
+MODEL_NAMES = frozenset({"MODEL_API_KEY", *MODEL_CREDENTIAL_ENV})
+assert all(names <= MODEL_NAMES for _, names in MODEL_CREDENTIALS), "R1: one list"
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
@@ -1466,7 +1467,8 @@ def brief(
         # a guess for an admission whose own push records name none (`_launch` stops it first).
         "branch": _briefed_branch(work, item),
         "spec": spec_without_finding_text(work.spec),
-        "agent": list(agent or config.agents.get(mode, ())),
+        # A draft or delivery review Job never falls back on a per-mode command (R1, `choice`).
+        "agent": list(agent or (() if mode in NONCODE_MODES else config.agents.get(mode, ()))),
         "limit_seconds": seconds,  # the Job's deadline, clone and push included
         "agent_seconds": agent_seconds(seconds),  # what the agent has: it is stopped there
     }
@@ -2489,16 +2491,30 @@ def spec_digest(spec: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(spec, sort_keys=True, default=str).encode()).hexdigest()
 
 
+#: What a person-only delivery stop (a second revise, CASE 6) says, in place of the reviewer's
+#: prose: the kernel shows a person-only stop's reason as its run's `waiting` (listItemRuns),
+#: which no redaction withholds, so it is this fixed status message alone (R7).
+DELIVERY_PERSON = "the delivery review asked for a person: see the item's findings"
+#: Where a person-only delivery stop keeps the reviewer's prose: withheld by every item read
+#: (`api.handlers.PRINTED`) and served only by the item's findings path (getItemFindings).
+REVIEW_REASON = "review_reason"
+
+
 def _disposed(review: Mapping[str, Any], detail: Mapping[str, Any]) -> Payload:
     """A delivery review's committed disposition as its stay's outcome, with its evidence: a
-    second revise (`asked` revise, disposed unaccepted) is marked person-only (CASE 6, R9)."""
+    second revise (`asked` revise, disposed unaccepted) is marked person-only (CASE 6, R9), and
+    its reason is the fixed `DELIVERY_PERSON`, never the reviewer's prose (R7), which it keeps
+    under `REVIEW_REASON` for the findings path alone."""
     said = {**dict(detail), "dispatch": review.get("dispatch")}
     said["disposition"] = str(review.get("disposition"))  # what getItemFindings lists (R7)
     if isinstance(said.get("reason"), str):  # the reviewer's prose, the stay's alone (R7)
         said["reason"] = said["reason"][:1000]
     disposition = str(review.get("disposition"))
     if disposition == "unaccepted" and review.get("asked") == REVISE:
-        said["reason"] = f"a second revise of the deliverable: {said.get('reason') or ''}".strip()
+        prose = said.pop("reason", None)
+        if isinstance(prose, str) and prose:
+            said[REVIEW_REASON] = prose
+        said["reason"] = DELIVERY_PERSON
         said[policies.PERSON_ONLY_MARK] = True
     return {"outcome": disposition, "detail": said}
 
@@ -3112,6 +3128,13 @@ class Launcher:
                 made["kinds"] = list(template.credentials)
                 if pool and (credential := self._credential(provider, made["kinds"], tenant)):
                     made["credential"] = credential
+        elif mode in NONCODE_MODES:
+            # No per-mode command (kernel.worker.agents) for a draft or delivery review Job: it
+            # is made only by its provider template's one binding (R1), so none binds none.
+            raise NoBinding(
+                f"no kernel.worker.providers.{provider} template binds a model credential for "
+                f"{mode}: a person decides"
+            )
         elif agents := self._config.agents.get(mode):
             made = {"agent": list(agents), "secrets": []}
         else:
@@ -3805,8 +3828,8 @@ class Launcher:
         if not isinstance(artifact, str) or not artifact or not isinstance(text, str):
             return refused("the deliverable names no artifact and text")
         if artifact not in declared_artifacts(spec):
-            return refused(
-                f"the deliverable's artifact {artifact[:80]!r} is not one the spec's acceptance "
+            return refused(  # its name is the agent's text: never in a person stop's waiting
+                "the deliverable's artifact is not one the spec's acceptance "
                 "names (artifact:<name>)"
             )
         if len(text.encode()) > DELIVERABLE_LIMIT:

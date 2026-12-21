@@ -26,7 +26,7 @@ import pytest
 from sortyard import definitions
 from sortyard.kernel import admission, states
 from sortyard.kernel.store import Items
-from sortyard.lane.worker import outcome_of
+from sortyard.lane.worker import DELIVERY_PERSON, outcome_of
 from sortyard.services import worker as entry
 from tests.api_harness import WS
 from tests.pg import requires_postgres
@@ -665,7 +665,14 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
             delivery = [r for r in found if r["kind"] == "delivery-review"]
             assert [r["verdict"] for r in delivery] == ["revise", "unaccepted"], found
             assert all(REVISE_MEMO["reason"] in r["reason"] for r in delivery)
+            # R7: the person-only stop says a fixed status message, never the reviewer's prose:
+            # listItemRuns serves the closed review run's `waiting`, and nothing of the prose.
+            runs = w.api.ws("GET", "/items/MEMO-3/runs", "viewer").body["items"]
+            assert REVISE_MEMO["reason"] not in json.dumps(runs), runs
+            waiting = [r["detail"]["waiting"] for r in runs if "waiting" in (r["detail"] or {})]
+            assert waiting == [DELIVERY_PERSON], runs
             got = w.api.ws("GET", "/items/MEMO-3", "viewer").body
+            assert REVISE_MEMO["reason"] not in json.dumps(got), got
             assert got["stop"]["phase"] == "delivery-review", got["stop"]
             assert set(got["question"]["answers"]) <= {"continue", "withdraw", "wait", "escalate"}
             _code_untouched(w)
@@ -853,7 +860,10 @@ def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted(
     got = launcher._noncode_stop(_stay("delivery-review", 5), "job", revise)
     assert got is not None and got["outcome"] == "unaccepted", got
     assert got["detail"]["person_only"] is True
-    assert REVISE_MEMO["reason"] in got["detail"]["reason"]
+    # R7: the person-only stop's reason (its run's `waiting`) is the fixed status message; the
+    # reviewer's prose is kept for the findings path alone, under a key every read withholds.
+    assert got["detail"]["reason"] == DELIVERY_PERSON
+    assert got["detail"]["review_reason"] == REVISE_MEMO["reason"]
     assert written[-1]["review"]["disposition"] == "unaccepted"
 
 

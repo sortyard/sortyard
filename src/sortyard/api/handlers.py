@@ -2045,7 +2045,16 @@ _masked = redaction.masked
 # carries are stored under an `output` key (sortyard.kernel.item.logged), which every release
 # withholds; `check_output`, `fixer_output` and `base_output` are where 358f800 stored them flat.
 PRINTED = frozenset(
-    {"output", "reason", "said", "reasons", "check_output", "fixer_output", "base_output"}
+    {
+        "output",
+        "reason",
+        "said",
+        "reasons",
+        "check_output",
+        "fixer_output",
+        "base_output",
+        "review_reason",  # a person-only delivery stop's reviewer prose (getItemFindings alone)
+    }
 )
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
 # `recorded` ones a verify round answers, those outside the item's scope a review noticed (plan
@@ -2703,7 +2712,10 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
             "findings": [],
             "open": None,
         }
-        if isinstance(reason := detail.get("reason"), str) and reason:
+        # A person-only stop's reason is its fixed status message; the reviewer's prose is
+        # kept under `review_reason` (sortyard.lane.worker.REVIEW_REASON) for this read alone.
+        reason = detail.get("review_reason") or detail.get("reason")
+        if isinstance(reason, str) and reason:
             entry["reason"] = _masked(reason[:1000])
         found.append({"round": after + len(found) + 1, **entry})
     return found
