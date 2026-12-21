@@ -76,6 +76,15 @@ def runs_of(run_key: str) -> list[str]:
     return sorted({run for run in str(run_key).split(",") if run}) or [str(run_key)]
 
 
+#: A row's struck job runs, one id an element (finding flake-strike-counts-same-job-twice): an
+#: element a registry wrote before (a joint strike's run key, "A,B") is split into its runs, so
+#: a run struck beside another is struck already when it fails alone. `{}`: the array read.
+_RUNS = (
+    "ARRAY(SELECT DISTINCT run FROM unnest({}) AS kept(runs),"
+    " unnest(string_to_array(kept.runs, ',')) AS run WHERE run <> '' ORDER BY run)"
+)
+
+
 class StoredFlakes:
     """The CI adapter's flake registry (`sortyard.lane.github.Flakes`) in Postgres."""
 
@@ -138,12 +147,11 @@ class StoredFlakes:
             for test in sorted(set(tests)):
                 row = conn.execute(
                     "UPDATE sortyard.flake_registry SET strikes = strikes + 1,"
-                    " struck_runs = struck_runs || ARRAY(SELECT unnest(%s::text[])"
-                    "   EXCEPT SELECT unnest(struck_runs)),"
+                    f" struck_runs = {_RUNS.format('struck_runs || %s::text[]')},"
                     " quarantined_at = CASE WHEN strikes + 1 >= %s"
                     "   THEN COALESCE(quarantined_at, now()) ELSE quarantined_at END"
                     " WHERE workspace_id = %s AND project_id = %s AND repository = %s"
-                    " AND test_id = %s AND NOT (%s::text[] <@ struck_runs)"
+                    f" AND test_id = %s AND NOT (%s::text[] <@ {_RUNS.format('struck_runs')})"
                     " RETURNING strikes, quarantined_at IS NOT NULL, ticket",
                     (runs, STRIKES_TO_QUARANTINE, tenant, project, repository, test, runs),
                 ).fetchone()
