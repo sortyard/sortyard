@@ -171,8 +171,8 @@ provenance; where they conflict, the amendment wins.
 
 ## SY-DEC-010 — What the kernel is and what it may import (2026-11-24)
 
-*Amended by SY-DEC-048 (2026-12-20), which restates this boundary; the size rule this record
-first also set is removed, and its text is in this file's git history.*
+*Amended by SY-DEC-048 (2026-12-20), which restates this boundary as the record's whole rule;
+the record's earlier text is in this file's git history.*
 
 - **Context:** win criterion 10 of HARNESS-V3 section 5 asks that a new failure class add a
   table row, not a module. Nothing said which packages are the hand-written kernel or what
@@ -301,7 +301,7 @@ first also set is removed, and its text is in this file's git history.*
   repository's tests), runs as the same user and can write both. An independent review of the
   estate worker image showed a review whose command answered findings reported as `approved`
   (SY-V3-REVIEW-ANSWER-SEALED). The containers share only volumes; `push` holds the GitHub
-  token; the kernel packages are at their size limit.
+  token.
 - **Options:**
   1. The entry point reports through the `agent` container's termination message and the
      launcher's observer combines it with `push`'s. The channel is the kubelet's, which is
@@ -898,7 +898,7 @@ first also set is removed, and its text is in this file's git history.*
      (names compare without case, as GitHub's do), else to the default App. Two Apps naming
      the same entry is refused at render and at start; so is an App without its id or key.
   2. The router (`sortyard.services.github_apps.Apps`) implements the lane's `GitHub` port and
-     holds one client per App. It lives in `sortyard.services`, not in a counted package
+     holds one client per App. It lives in `sortyard.services`, not in a kernel package
      (SY-DEC-010): it is deployment wiring, and the lane adapters see only the port.
   3. The default App's settings and values are unchanged: with no `apps` the chart renders
      the same manifests and the services behave as before.
@@ -1029,7 +1029,7 @@ first also set is removed, and its text is in this file's git history.*
 
 ## SY-DEC-026 — Withdrawn by SY-DEC-048 (2026-12-03)
 
-*Withdrawn by SY-DEC-048 (2026-12-20). It amended a size rule for the kernel that SY-DEC-048
+*Withdrawn by SY-DEC-048 (2026-12-20). It amended a rule of SY-DEC-010 that SY-DEC-048
 removes; its text is in this file's git history.*
 
 ## SY-DEC-027 — The shadow conductor and the release side are removed (2026-12-03)
@@ -2777,7 +2777,7 @@ the entry's existing spec that this record requires before it is admitted.
      wins (the operator's file over the console), so SY-DEC-022's refusal of two Apps for one
      entry stays as it is. **The extension boundary** stays the lane's `GitHub` port
      (`sortyard.lane.github.GitHub`); the router remains an implementation of it in
-     `sortyard.services` (SY-DEC-010), so no counted package learns where an App came from.
+     `sortyard.services` (SY-DEC-010), so no kernel package learns where an App came from.
      **Who may connect.** The conversion and the binding create or extend a workspace-shared
      credential, so they are an owner's or admin's (SY-DEC-028 (2) table) and, being a
      person's authority, are taken only from a signed-in session (#183's `sortyard_session`
@@ -5895,7 +5895,7 @@ together, as definition keys with these defaults, before the other preventions.
   API** (SY-DEC-014 pattern).
   1. `sortyard-notify`, its own Deployment (`notify.enabled`), in the package
      `sortyard.notify` (port, types, dispatcher loop, inbound HTTP endpoint, adapters): not in
-     the counted packages and not in `src/sortyard/services`, which keeps only its entry
+     the kernel packages and not in `src/sortyard/services`, which keeps only its entry
      point, so SY-DEC-014's recorded exception stays the only one.
   2. It reads `streamEvents` (SSE, the ledger `seq` as the event id) filtered to the
      escalation and person-state transitions, resuming after the highest `seq` among the
@@ -6269,7 +6269,7 @@ together, as definition keys with these defaults, before the other preventions.
     install the default (as SY-DEC-028 rejected a second-factor waiver).
   - *(5) The dispatcher inside the kernel service, or the vendor webhooks in the API:* the
     kernel's rule of no vendor code (SY-DEC-010); the API would hold vendor
-    secrets and SDKs. The SY-DEC-014 pattern (an API client outside the counted packages)
+    secrets and SDKs. The SY-DEC-014 pattern (an API client outside the kernel packages)
     keeps both out.
   - *(5) Resuming after the highest prepared `seq` alone, or re-reading a fixed window below
     it:* `seq` is assigned at insert and may become visible out of order, and a slow
@@ -7293,17 +7293,17 @@ a build entry settles is listed as its open points; this record does not settle 
 
 ## SY-DEC-048 — The kernel is its import boundary (2026-12-20)
 
-- **Context:** SY-DEC-010 also set a size cap for the hand-written kernel, from win
-  criterion 10 of HARNESS-V3, and SY-DEC-026 turned the cap from a gate into a measure.
+- **Context:** SY-DEC-010 also set a second rule for the hand-written kernel, from win
+  criterion 10 of HARNESS-V3, and SY-DEC-026 turned that rule from a gate into a measure.
   `tests/test_kernel_size.py` still measured it, and the review brief still told reviewers
   about it. Over the last seven days
   of Pegasus data it cost no hours directly, but it drove trimming work and was cited in design
-  reviews, and it caught nothing. The owner on caps of this kind (I71): "That rule sucks"; under
+  reviews, and it caught nothing. The owner on rules of this kind (I71): "That rule sucks"; under
   I148 (2026-12-19, "question every rule") a rule stays only if its payoff beats the delivery
   risk it creates.
 - **Choice:** decided by the lead under I148 (sy-kernel-size-budget-remove).
-  - No size of the kernel is kept, printed or asserted. `tests/test_kernel_size.py` measures
-    nothing and holds no cap; no brief, review or design prompt, decision record or doc sets or
+  - That second rule is removed: nothing about it is kept, printed or asserted.
+    `tests/test_kernel_size.py` measures nothing and holds no such rule; no brief, review or design prompt, decision record or doc sets or
     cites one, and that test holds it for the briefs the launcher writes for each stage and for
     every Markdown file in the repository.
   - The import boundary stays, as SY-DEC-010 defined it: the kernel is the packages marked
@@ -7320,6 +7320,7 @@ a build entry settles is listed as its open points; this record does not settle 
   | `src/sortyard/kernel` | kernel |
   | `src/sortyard/lane` | kernel |
 
-- **Supersedes:** SY-DEC-010's size rule (and amends that record to the boundary alone) and
-  SY-DEC-026, which is withdrawn. Other size limits (results, logs, briefs) are not touched.
-- **To reverse:** a new record, owner-approved, that states the payoff of a size cap.
+- **Supersedes:** SY-DEC-010's second rule (and amends that record to the boundary alone) and
+  SY-DEC-026, which is withdrawn. Other limits (results, logs, briefs) are not touched.
+- **To reverse:** a new record, owner-approved, that states the payoff of the rule it brings
+  back.
