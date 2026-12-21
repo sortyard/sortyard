@@ -158,8 +158,8 @@ in `listProjectAsks`, and withdraws by default after 24 hours.
 
 A person answers with `requestItemChange`
 ([`request_item_change`](../../src/sortyard/api/handlers.py#L3046)). The API checks the answer fits the cause and
-the caller's role may give it ([`answer_checked`](../../src/sortyard/api/handlers.py#L3135)); only an admin may close
-a grave finding ([`grave_floor`](../../src/sortyard/api/handlers.py#L3114)). `change-spec`, `re-scope` and `relink`
+the caller's role may give it ([`answer_checked`](../../src/sortyard/api/handlers.py#L3135)); under the shipped
+default policy only an admin may close a grave finding, and an adopted policy may grant it to an operator. `change-spec`, `re-scope` and `relink`
 write a new input version first. The answer reaches the workflow as a signal and the item moves
 on. A request sent while the item works interrupts the stay between Jobs; nothing reaches a
 running agent.

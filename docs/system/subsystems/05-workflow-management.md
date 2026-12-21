@@ -22,8 +22,7 @@ in [Concepts: the workflow](../concepts.md#the-workflow); the states one by one 
   rules levels 1–9);
 - the decision step as the kernel wires it: [`decide`](../../../src/sortyard/lane/runtime.py#L650) in `lane/runtime.py`;
 - the checks a person's answer passes before it reaches the workflow:
-  [`request_item_change`](../../../src/sortyard/api/handlers.py#L3046), [`answer_checked`](../../../src/sortyard/api/handlers.py#L3135),
-  [`grave_floor`](../../../src/sortyard/api/handlers.py#L3114).
+  [`request_item_change`](../../../src/sortyard/api/handlers.py#L3046), [`answer_checked`](../../../src/sortyard/api/handlers.py#L3135).
 
 **Outside:**
 
@@ -49,7 +48,7 @@ in [Concepts: the workflow](../concepts.md#the-workflow); the states one by one 
 | **One-pass decision** | A decision state answers in the pass that asks: the policy's answer, else the item's own default, else the table's, recorded with the question, the answer, how to reverse it and its source. | [decision block](../../../src/sortyard/kernel/item.py#L773), [`_is_answer`](../../../src/sortyard/kernel/item.py#L160), [`Policy.decide`](../../../src/sortyard/kernel/policy.py#L59) |
 | **Stop on evidence, never on a count** | The table's own answer is given to a question once; a repeat, a cause in `not-by-table` or `always-person`, or a wait on "a different answer" gets the `on-repeat` answer (escalate). A recheck that fails on the same head, or (with `progress`) the same work on the same head, is `no-progress`, which a person answers. | [escalation rule](../../../src/sortyard/kernel/item.py#L796), [recheck no-progress](../../../src/sortyard/kernel/item.py#L1134), [progress check](../../../src/sortyard/kernel/item.py#L1149) |
 | **Change by request only** | Nothing outside the workflow changes an item's state. A person sends a request; the workflow takes the item to its decision with the request as the question. A request is applied once, and a request bound to a stay is taken only in that stay. | [`send_request`](../../../src/sortyard/kernel/item.py#L240), [`_Inputs._new_request`](../../../src/sortyard/kernel/item.py#L575); served as [`requestItemChange`](../../../spec/openapi.json#L19248) (admin, operator) |
-| **Checked person answers (D3)** | An answer must be one the question's cause lists (422), the pinned policy must grant it to the caller's role (403 naming the role that would be granted), and closing a security or data-loss finding takes an admin (403). | [`answer_checked`](../../../src/sortyard/api/handlers.py#L3135), [`policy.grants`](../../../src/sortyard/kernel/policy.py#L78), [`policy.cause_of`](../../../src/sortyard/kernel/policy.py#L90), [`grave_floor`](../../../src/sortyard/api/handlers.py#L3114) |
+| **Checked person answers (D3)** | An answer must be one the question's cause lists (422), the pinned policy must grant it to the caller's role (403 naming the role that would be granted), and under the shipped default policy closing a security or data-loss finding takes an admin (403); an adopted policy may grant it to an operator. | [`answer_checked`](../../../src/sortyard/api/handlers.py#L3135), [`policy.grants`](../../../src/sortyard/kernel/policy.py#L78), [`policy.cause_of`](../../../src/sortyard/kernel/policy.py#L90) |
 | **Readable question** | `getItem` lists an open question's cause and the answers it takes, from the item's pinned table. | [`question_answers`](../../../src/sortyard/api/handlers.py#L2861), [`getItem`](../../../spec/openapi.json#L16956); escalations in [`listProjectAsks`](../../../spec/openapi.json#L16024) |
 | **Transition record** | Every transition is recorded by the record step before the item moves on; the record carries the table version and, from level 9, whether the stay gives the slot back. | [record step call](../../../src/sortyard/kernel/item.py#L740); read back as [`getItemTimeline`](../../../spec/openapi.json#L17394) |
 
@@ -281,7 +280,7 @@ The request never reaches a running agent; it is a signal to the workflow betwee
   checkDefinition refuses a review that takes none of the fallback outcomes and defaults to a
   fix, one without `unanswered-after-fix` that leads `unrunnable` (or its default) to the
   executor, and a table with a review, no decision and no person's state. Closing a grave finding takes an
-  admin ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); a person's answer carries open findings forward
+  admin under the shipped default policy (an adopted one may grant it to an operator); a person's answer carries open findings forward
   (`carry`, [item.py:813](../../../src/sortyard/kernel/item.py#L813)).
 - [R4. Collect before delete](../doctrine.md#r4-collect-before-delete): the workflow's record step
   for a terminal state does not let the item end until every Job of it is collected

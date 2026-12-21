@@ -4,9 +4,11 @@ accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait.
 
 - Each question offers only the answers that fit its cause (the shipped table's `answers` on its
   decision state), and requestItemChange refuses any other with 422.
-- Who may give which is the decision policy's, by role: an operator's answer that would close a
-  security or data-loss finding (waive, defer, accept-out-of-scope; audit of 2026-12-07, S4) is
-  refused (403) naming the role it takes, admin.
+- Who may give which is the decision policy's, by role: under the shipped default policy an
+  operator's answer that would close a security or data-loss finding (waive, defer,
+  accept-out-of-scope; audit of 2026-12-07, S4) is refused (403) naming the role it takes, admin.
+  A workspace's adopted policy may grant those answers to an operator (I156), and an item keeps
+  the policy it pinned at admission (sy-grave-close-role-in-policy).
 - defer of an unresolved finding (a one-pass fix round) closes it, admits a linked follow-up item
   carrying it, and the item goes on to its checks and merges.
 - change-spec on an item with a branch writes a new input version and sends the item to fixing
@@ -222,10 +224,15 @@ def path_of(api: Api, item: str) -> list[str]:
 
 
 def answered(
-    item: str, script: dict[str, list[Any]], ask: Callable[[Api], Any], until_state: str
+    item: str,
+    script: dict[str, list[Any]],
+    ask: Callable[[Api], Any],
+    until_state: str,
+    before: Callable[[Api], Any] | None = None,
 ) -> dict[str, Any]:
-    """Admit `item` through the API, run it on the owners' `script` until it is escalated, send
-    what `ask` sends, and run it until it is in `until_state`. What was answered, and the path."""
+    """Admit `item` through the API (after `before`, given the API, runs), run it on the
+    owners' `script` until it is escalated, send what `ask` sends, and run it until it is in
+    `until_state`. What was answered, and the path."""
     owners = Owners(script={f"{item}/{state}": list(r) for state, r in script.items()})
 
     async def scenario() -> dict[str, Any]:
@@ -241,6 +248,8 @@ def answered(
             register(registry, owners=by_owner, decide=running.decide, record=record)
             worker = asyncio.create_task(skipping.engine.run_worker(registry))
             try:
+                if before is not None:
+                    await asyncio.to_thread(before, api)
                 admitted = await asyncio.to_thread(api.ws, "POST", "/items", "operator",
                                                    admit_body(item))  # fmt: skip
                 assert admitted.status == 201, admitted.body
@@ -698,40 +707,91 @@ def test_an_answer_brings_its_input_and_no_other(api: Api) -> None:
     assert relinked.status == 422 and relinked.body["reason_code"] == "cycle", relinked.body
 
 
-@requires_postgres
-def test_an_item_pinned_to_an_earlier_policy_still_keeps_closing_a_grave_finding_for_an_admin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    """Audit of 2026-12-07, S4: an item admitted under a policy that let an operator defer
-    (the shipped one before S4, pinned at its admission) is refused all the same."""
+def looser_policy() -> str:
+    """The shipped policy with closing answers on grave kinds granted to an operator too."""
     text = policies.shipped_text()
-    for answer in ("defer", "accept-out-of-scope"):
+    for answer in policies.CLOSING:
         rule = f'request = "{answer}"\nrole = "operator"\nvia = "answers"\nkind = "other"\n'
         assert rule in text
         text = text.replace(rule, rule.replace('kind = "other"\n', ""))
-    before = policies.load(text)
-    assert policies.grants(before, question("security", "defer"), "defer", "operator")
-    earlier = tmp_path / "decision_policy.toml"
-    earlier.write_text(text)
-    monkeypatch.setenv("SORTYARD_DECISION_POLICY", str(earlier))
-    ran = answered("pinned-before", ESCALATES, send("pinned-before", "defer"), "escalated")
-    reply = ran["reply"]
-    assert reply.status == 403, reply.body
-    assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
+    assert policies.grants(policies.load(text), question("security"), "waive", "operator")
+    return text
+
+
+def adopt(text: str) -> Callable[[Api], Any]:
+    """Adopt `text` as the workspace's decision policy through the API."""
+
+    def adopting(api: Api) -> Any:
+        body = {"text": text, "reason": "safeguards are our policy (I156)"}
+        reply = api.ws("POST", "/definitions/decision-policy/versions", "admin", body)
+        assert reply.status == 201, reply.body
+        return reply
+
+    return adopting
 
 
 @requires_postgres
-def test_an_item_whose_table_lists_no_answers_still_keeps_closing_a_grave_finding_for_an_admin(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("closing", ["waive", "defer", "accept-out-of-scope"])
+def test_case1_default_policy_refuses_an_operators_closing_of_a_data_loss_finding(
+    closing: str,
 ) -> None:
-    """Audit of 2026-12-07, S4: the admin floor is checked before, and apart from, the table's
-    answers: an item whose table lists none (one admitted before them) is refused all the same."""
-    monkeypatch.setattr(handlers, "item_answers", lambda record: {})
-    ran = answered("no-answers", ESCALATES, send("no-answers", "defer"), "escalated")
+    """CASE 1: under the shipped default policy an operator's closing answer on a data-loss
+    finding is refused 403 decision_policy, naming admin; an admin's is accepted."""
+    grave = {**ESCALATES, "reviewing": [review(A, found("drop", "data-loss"), found("naming"))]}
+    item = f"dl-{closing}"
+    ran = answered(item, grave, send(item, closing), "escalated")
     reply = ran["reply"]
     assert reply.status == 403, reply.body
+    assert reply.body["reason_code"] == "decision_policy"
+    assert "data-loss" in reply.body["detail"] and reply.body["roles"] == ["admin"]
+    assert ran["path"][-1] == "escalated"
+    item = f"dl-admin-{closing}"
+    ran = answered(item, grave, send(item, closing, "admin"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+
+
+@requires_postgres
+def test_case2_an_adopted_policy_may_grant_an_operator_the_waiver_of_a_grave_finding() -> None:
+    """CASE 2 (I156): a workspace that adopts a policy granting closing answers on grave kinds
+    to an operator has an operator's waiver of a security finding accepted on an item admitted
+    under it. No code path refuses on finding kind outside the policy."""
+    item = "loose-waive"
+    ran = answered(item, ESCALATES, send(item, "waive"), "merged", before=adopt(looser_policy()))
+    assert ran["reply"].status == 202, ran["reply"].body
+    path = ran["path"]
+    assert path[path.index("escalated") + 1 :][:3] == ["decision", "admitted", "checking-after-fix"]
+
+
+@requires_postgres
+def test_case3_an_item_admitted_under_the_default_keeps_it_when_a_looser_one_is_adopted() -> None:
+    """CASE 3: pinning. An item admitted under the default policy, before a looser one is
+    adopted, keeps the default: an operator's waiver of its security finding is refused."""
+    item = "pinned-default"
+    loosen = adopt(looser_policy())
+
+    def ask(api: Api) -> Any:
+        loosen(api)
+        return send(item, "waive")(api)
+
+    ran = answered(item, ESCALATES, ask, "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["reason_code"] == "decision_policy"
     assert reply.body["roles"] == ["admin"] and "security" in reply.body["detail"]
     assert ran["path"][-1] == "escalated"
+
+
+@requires_postgres
+def test_an_item_pinned_to_a_policy_letting_an_operator_defer_a_grave_finding_is_granted_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """I156: the policy an item pinned at admission (here the deployment's, one that lets an
+    operator defer a grave finding) decides; nothing outside it refuses on finding kind."""
+    earlier = tmp_path / "decision_policy.toml"
+    earlier.write_text(looser_policy())
+    monkeypatch.setenv("SORTYARD_DECISION_POLICY", str(earlier))
+    ran = answered("pinned-before", ESCALATES, send("pinned-before", "defer"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
 
 
 @requires_postgres

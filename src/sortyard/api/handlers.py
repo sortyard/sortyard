@@ -3402,7 +3402,6 @@ def request_item_change(req: Request) -> Reply:
     brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
-    grave_floor(req, item_id, row, answer)
     # D3: the item's table lists the answers its questions take; and a recheck of a held review
     # is checked by where the decision it is put to sends it, whether the table lists any or not.
     if offered_by or asks_recheck(row, answer):
@@ -3446,29 +3445,6 @@ def request_item_change(req: Request) -> Reply:
         reason,
     )
     return Reply(202, reply)
-
-
-def grave_floor(req: Request, item_id: str, row: Mapping[str, Any], answer: str) -> None:
-    """Refuse (403) an answer that would close a security or data-loss finding of the item's open
-    question unless the sender is an admin (audit of 2026-12-07, S4): whatever policy the item
-    pinned and whether or not its table lists answers, so an item admitted under an earlier
-    policy or table is held to it too. A pinned policy may restrict further; it is asked after."""
-    if answer not in policies.CLOSING or req.principal.role == "admin":
-        return
-    question = open_question(row["detail"])
-    closes = (
-        closed_findings(req.conn, req.workspace_id, item_id, question, answer) if question else []
-    )
-    kind = gravest(closes)
-    if kind in policies.GRAVE:
-        raise ApiError(
-            403,
-            "Forbidden",
-            f"the answer {answer} would close a {kind} finding: it takes the role admin"
-            f" (the role {req.principal.role} may not close one)",
-            "decision_policy",
-            {"answer": answer, "role": req.principal.role, "roles": ["admin"]},
-        )
 
 
 def asks_recheck(row: Mapping[str, Any], answer: str) -> bool:
