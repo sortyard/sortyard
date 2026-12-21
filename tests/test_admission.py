@@ -1562,6 +1562,70 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
 
 
 @requires_postgres
+def test_a_resubmitted_spec_with_its_runner_and_a_runner_defaulted_field_has_no_warning() -> None:
+    """Review finding 3 of run 6 (sy-runner-defaults-from-lane): admission must not take a
+    caller-writable `runner-defaulted` field as proof that it chose the runner. Admission
+    decides that by comparing the spec as asked against the spec as admitted, not by reading a
+    spec field. A caller who reads back a spec admitted on its lane's default (GET /items/{id})
+    and submits it again with its explicit, listed runner and `runner-defaulted: true` gets no
+    no-runner warning (CASE 4), through POST /items or a backlog entry, and the spec is stored
+    as given."""
+    lanes = {"listing": runner_lane("listing", ["platform", "local-agent"])}
+    bare = {key: value for key, value in {**SPEC, "cases": BOUNDED}.items() if key != "runner"}
+
+    def no_runner(warnings: list[str]) -> list[str]:
+        return [warning for warning in warnings if warning.startswith("no-runner")]
+
+    def admit_warnings(api: Api, item: str) -> list[str]:
+        query = f"/events?object_kind=item&object_id={item}&transition=admit&limit=500"
+        reply = api.ws("GET", query, "viewer")
+        assert reply.status == 200, reply.body
+        (event,) = reply.body["items"]
+        return list((event.get("facts") or {}).get("warnings", []))
+
+    async def scenario() -> None:
+        async with admitting_on(lanes) as (api, _engine):
+            first = api.ws("POST", "/items", "operator", body("dflt", lane="listing", spec=bare))
+            assert first.status == 201, first.body
+            assert no_runner(admit_warnings(api, "dflt")) == [no_runner_warning("platform")]
+            returned = api.ws("GET", "/items/dflt", "viewer").body["spec"]
+            assert returned == {**bare, "runner": "platform"}
+            for runner in ("platform", "local-agent"):
+                again = {**returned, "runner": runner, "runner-defaulted": True}
+                reply = api.ws(
+                    "POST", "/items", "operator", body(f"re-{runner}", lane="listing", spec=again)
+                )
+                assert reply.status == 201, reply.body
+                assert no_runner(admit_warnings(api, f"re-{runner}")) == []
+                assert api.ws("GET", f"/items/re-{runner}", "viewer").body["spec"] == again
+                filed = api.ws(
+                    "POST",
+                    "/backlog",
+                    "operator",
+                    {
+                        "id": f"be-{runner}",
+                        "project_id": "proj-a",
+                        "title": "Count to ten",
+                        "spec": again,
+                        "lane": "listing",
+                    },
+                )
+                assert filed.status == 201, filed.body
+                assert no_runner(filed.body["warnings"]) == [], filed.body
+                admitted = api.ws(
+                    "POST",
+                    f"/backlog/be-{runner}/admit",
+                    "operator",
+                    {"repository": "walwarden/app"},
+                )
+                assert admitted.status == 201, admitted.body
+                assert no_runner(admitted.body["entry"]["warnings"]) == [], admitted.body
+                assert no_runner(admit_warnings(api, f"be-{runner}")) == []
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_a_feeder_whose_lane_file_is_stale_never_admits_on_a_runner_it_did_not_choose() -> None:
     """The feeder takes an entry naming no runner when its view of the lane's default is one it
     feeds (platform). While the lane file changes (rolled out to the API first, its default now
