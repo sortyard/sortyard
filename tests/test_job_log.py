@@ -1406,3 +1406,158 @@ def test_a_dispatch_line_never_replaces_an_unavailable_record_kept_during_the_re
     assert not logs.keep_result(WS, SEEDED, 1, source, digest, body, absent=True)
     assert logs.result(WS, SEEDED, 1, "sy-job-1", digest) == (True, None)
     assert logs.unavailable(WS, SEEDED, 1, "sy-job-1", digest)
+
+
+def _add_pod(cluster: Any, job: str, suffix: str, phase: str, said: str, line: str) -> str:
+    """A pod of the review's Job beside its own (a replica the Job retried): it ended in
+    `phase`, its push message `said`, its push log `line`. Its name."""
+    import copy
+    import time
+    import uuid
+
+    with cluster._lock:
+        mine = cluster._pod_of(job)
+        pod = copy.deepcopy(mine)
+        name = f"{mine['metadata']['name']}-{suffix}"
+        pod["metadata"].update(name=name, uid=str(uuid.uuid4()))
+        statuses = []
+        for made in pod["spec"]["containers"]:
+            done: dict[str, Any] = {"exitCode": 1 if phase == "Failed" else 0, "reason": "Error"}
+            if made["name"] == "push":
+                done["message"] = said
+            statuses.append(
+                {
+                    "name": made["name"],
+                    "image": made["image"],
+                    "imageID": made["image"],
+                    "ready": False,
+                    "restartCount": 0,
+                    "state": {"terminated": done},
+                }
+            )
+        pod["status"] = {"phase": phase, "containerStatuses": statuses}
+        cluster.objects[("pod", name)] = pod
+        cluster.printed[(name, "push")] = [(time.time(), line)]
+    return name
+
+
+def _whole_reply(api: Api, keeper: LogCollector, jobs: Any, job: str) -> Any:
+    """The review's reply as the lane reads it: the Job's status read fresh, its whole result
+    looked up as the lane runtime wires the lookup."""
+    from sortyard.lane.runtime import kept_whole_result
+
+    def whole(
+        tenant: str, item: str, dispatch: int, name: str, named: str, pods: Any = None
+    ) -> Any:
+        return kept_whole_result(connect(api), keeper, tenant, item, dispatch, name, named, pods)
+
+    status = jobs.results(job)
+    assert status is not None
+    reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+    return _reader(keeper, whole)._whole(REVIEW_STAY, job, status.message, reply, status)
+
+
+@requires_postgres
+def test_a_racing_dispatch_line_kept_for_the_reporting_pod_never_outlives_its_own_mismatch(
+    api: Api,
+) -> None:
+    """Review run 6 of the source item, finding collection-ignores-named-digest. Another
+    collector pass, seeing only a markerless summary of the reporting pod's push log, kept a
+    line the dispatch's log holds under the reporting pod first. The pass that read the pod's
+    own mismatching line then keeps it unavailable over that fallback; and a fallback whose
+    line another pod kept as its own is never written for the reporting pod at all. Either
+    way the lane gives result-unreadable (a person decides, R9)."""
+    import hashlib
+
+    from sortyard.lane.worker import full_bodies
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    digest = json.loads(message)["full"]["sha256"]
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        other = {"verdict": "findings", "findings": [{"key": "o", "text": "x", "kind": "other"}]}
+        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(other)}\n")
+        cluster.finish(job, message)
+        status = plain.results(job)
+        assert status is not None
+        pod = status.pods[0].name
+        logs = JobLogs(connect(api))
+        body = full_bodies([("push", entry.FULL_MARKER + entry.full_line(result.whole))])[0]
+        assert hashlib.sha256(body.encode()).hexdigest() == digest
+        # The racing pass's fallback, committed first: a line from the dispatch's log.
+        assert logs.keep_result(WS, SEEDED, 1, f"{job}/{pod}", digest, body, absent=True)
+        keeper = LogCollector(jobs=plain, logs=logs, stays=lambda: [REVIEW_STAY], mask=masked)
+        keeper.run_pass()
+        assert logs.result(WS, SEEDED, 1, job, digest) == (True, None)
+        assert _whole_reply(api, keeper, plain, job)["outcome"] == "result-unreadable"
+        # A line another pod kept as its own is never written as the reporting pod's.
+        logs.keep_result(WS, SEEDED, 2, f"{job}-f1/x", digest, body)
+        assert not logs.keep_result(WS, SEEDED, 2, f"{job}/{pod}", digest, body, absent=True)
+        assert logs.kept_result(WS, SEEDED, 2, f"{job}/{pod}") is None
+
+
+@requires_postgres
+def test_a_failed_replica_naming_the_digest_never_hides_the_selected_pods_verified_result(
+    api: Api,
+) -> None:
+    """Review run 6 of the source item, finding failed-sibling-hides-selected-result. The
+    Job's succeeded pod, whose report is its outcome, printed its whole result and kept it,
+    verified; a failed replica of the Job names the same digest, its log cannot be read and
+    nothing is kept for it. The lane reads the succeeded pod's complete findings."""
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
+        cluster.finish(job, message)
+        failed = _add_pod(cluster, job, "f", "Failed", message, "pushed\n")
+        status = plain.results(job)
+        assert status is not None
+        jobs = _SiblingFails(plain, failed)
+        keeper = LogCollector(
+            jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        keeper.run_pass()
+        assert jobs.refused >= 1
+        assert JobLogs(connect(api)).kept_result(WS, SEEDED, 1, f"{job}/{failed}") is None
+        got = _whole_reply(api, keeper, jobs, job)
+        assert got["outcome"] == "findings", got
+        assert len(got["detail"]["findings"]) == 25
+
+
+@requires_postgres
+def test_a_result_kept_before_0056_is_read_though_the_reporting_pods_log_is_unavailable(
+    api: Api,
+) -> None:
+    """Review run 6 of the source item, finding legacy-kept-result-lost. The dispatch was
+    kept before migration 0056 (its line kept in the dispatch's log, nothing kept apart); its
+    one reporting pod's push log cannot be read now. The lane reads the whole result from the
+    dispatch's kept log, verified by its digest, as before 0056: its findings, not
+    result-unreadable."""
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
+        cluster.finish(job, message)
+        before = LogCollector(
+            jobs=plain, logs=_Refusing(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        before.run_pass()  # its lines kept, as before 0056; nothing kept apart
+        status = plain.results(job)
+        assert status is not None
+        pod = status.pods[0].name
+        assert JobLogs(connect(api)).kept_result(WS, SEEDED, 1, f"{job}/{pod}") is None
+        jobs = _SiblingFails(plain, pod)  # its push log is unavailable now
+        keeper = LogCollector(
+            jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        got = _whole_reply(api, keeper, jobs, job)
+        assert got["outcome"] == "findings", got
+        assert len(got["detail"]["findings"]) == 25

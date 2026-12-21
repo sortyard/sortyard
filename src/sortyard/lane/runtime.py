@@ -1237,13 +1237,7 @@ def kept_whole_result(
     # that named it may have gone, or the Job was collected before 0056): its full-result
     # line, kept in the dispatch's log as before, is read from there, verified by the same
     # digest.
-    bodies: list[str] = []
-    after = 0
-    with connect() as conn:
-        while page := read_log(conn, tenant, item, dispatch, after).lines:
-            bodies += full_bodies((str(line["container"]), str(line["text"])) for line in page)
-            after = int(page[-1]["seq"])
-    found = next((b for b in bodies if hashlib.sha256(b.encode()).hexdigest() == digest), None)
+    found = _logged_result(connect, tenant, item, dispatch, digest)
     if found is None and failed is not None:
         raise failed
     return found
@@ -1275,9 +1269,42 @@ def _reporting_result(
         collector.collect(tenant, item, dispatch, stay_open=True)
     except Exception as error:  # its pods could not be read now
         failed = failed or error
-    body = JobLogs(connect).result(tenant, item, dispatch, job, digest, pods)[1]
+    logs = JobLogs(connect)
+    body = logs.result(tenant, item, dispatch, job, digest, pods)[1]
     if body is not None:
         return body
-    if failed is not None and not JobLogs(connect).unavailable(tenant, item, dispatch, job, digest):
+    if logs.unavailable(tenant, item, dispatch, job, digest):
+        return None  # a pod that named it printed none that matches: a person decides (R9)
+    # No reporting pod has a record of its own at all (its push log cannot be read now, or the
+    # Job was collected before 0056): its full-result line kept in the dispatch's log, verified
+    # by the digest, is the result, as it was before the result was kept apart. Never when a
+    # reporting pod has a record (its own body, or its own mismatch: only that answers), when
+    # another pod kept that line as its own (the kept log holds that pod's line, not the
+    # reporting pod's), or when the reporting pod's own push log, read now, shows a
+    # full-result line of its own (none matched: its answer, R9).
+    sources = [f"{job}/{pod}" for pod in pods]
+    if (
+        all(logs.kept_result(tenant, item, dispatch, source) is None for source in sources)
+        and not logs.claimed(tenant, item, dispatch, digest, sources)
+        and not any(collector.prints_full(job, pod) for pod in pods)
+    ):
+        found = _logged_result(connect, tenant, item, dispatch, digest)
+        if found is not None:
+            return found
+    if failed is not None:
         raise failed
     return None
+
+
+def _logged_result(
+    connect: Callable[[], Any], tenant: str, item: str, dispatch: int, digest: str
+) -> str | None:
+    """The full-result line whose sha256 is `digest` the dispatch's kept log holds, verified;
+    None: none does."""
+    bodies: list[str] = []
+    after = 0
+    with connect() as conn:
+        while page := read_log(conn, tenant, item, dispatch, after).lines:
+            bodies += full_bodies((str(line["container"]), str(line["text"])) for line in page)
+            after = int(page[-1]["seq"])
+    return next((b for b in bodies if hashlib.sha256(b.encode()).hexdigest() == digest), None)

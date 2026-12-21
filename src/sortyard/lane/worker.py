@@ -2631,22 +2631,34 @@ def _bodies(
 
 
 def reporting_pods(status: Any, digest: str) -> tuple[str, ...] | None:
-    """The names of the pods of the Job status `status` whose own push container's
-    termination message names the whole result `digest` (`full.sha256`); None when the status
-    lists no pod (the store looks the Job up itself)."""
+    """The name of the pod of the Job status `status` whose report is the Job's outcome (its
+    succeeded pod, as `Jobs.results` selects it; with none, the first that reported) when its
+    own push container's termination message names the whole result `digest`
+    (`full.sha256`): that pod's own record answers it (R9). A failed replica that merely
+    names the same digest is not the outcome's pod, and its unreadable log never hides the
+    selected pod's verified result. Empty when the selected pod names another digest (or
+    none); None when the status lists no pod (the store looks the Job up itself)."""
     pods = tuple(getattr(status, "pods", ()) or ())
     if not pods:
         return None
-    named = []
-    for pod in pods:
+
+    def names(pod: Any) -> str | None:
         try:
             said = json.loads(result_line(getattr(pod, "messages", {}).get(RESULT_CONTAINER, "")))
         except ValueError:
-            continue
+            return None
         full = said.get("full") if isinstance(said, Mapping) else None
-        if isinstance(full, Mapping) and full.get("sha256") == digest:
-            named.append(pod.name)
-    return tuple(named)
+        sha = full.get("sha256") if isinstance(full, Mapping) else None
+        return sha if isinstance(sha, str) else None
+
+    succeeded = [pod for pod in pods if getattr(pod, "phase", "") == "Succeeded"]
+    if succeeded:
+        selected = succeeded[0]
+    else:
+        selected = next((pod for pod in pods if names(pod) is not None), None)
+    if selected is None or names(selected) != digest:
+        return ()
+    return (selected.name,)
 
 
 def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:

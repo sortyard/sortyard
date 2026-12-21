@@ -15,6 +15,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
@@ -984,6 +985,24 @@ WORKER_OWNERS = ("executor", "reviewer")
 #: not collected and is kept (R4), never released with its result unkept.
 RESULTS_KEPT = 16
 
+
+def _claimed(held: Mapping[str, Any], digest: str, sources: Collection[str]) -> bool:
+    """Whether a source of the results `held` other than `sources` kept, from its own push log
+    (not one read from the dispatch's log), a body whose sha256 is `digest`."""
+    return any(
+        source not in sources
+        and isinstance(said, Mapping)
+        and said.get("sha256") == digest
+        and said.get("body") is not None
+        and said.get("from") != LOGGED
+        for source, said in held.items()
+    )
+
+
+# A whole result kept for a pod from the dispatch's kept log (whose lines say no pod), not its
+# own push log (`JobLogs.keep_result` with `absent`): its own mismatching line replaces it.
+LOGGED = "log"
+
 _LOGS_READY = False
 _TRACES_READY = False
 _RESULTS_READY = False
@@ -1204,6 +1223,7 @@ class JobLogs:
         body: str | None,
         *,
         absent: bool = False,
+        mismatch: bool = False,
     ) -> bool:
         """Keep, in the dispatch's own row apart from the log and its cap
         (sy-whole-result-kept-apart), what the pod `source` (`job/pod`) said of its whole
@@ -1214,7 +1234,12 @@ class JobLogs:
         the Job is kept (R4). `absent`: kept only when nothing is kept for `source` yet (a
         line whose pod is unknown, read from the dispatch's log), checked under the row's lock,
         so it never replaces a record another collector kept meanwhile (R9); False when one
-        was, unless it is this very body."""
+        was, unless it is this very body. Such a record is marked as read from the dispatch's
+        log (`from`), never as the pod's own line. `mismatch`: `body` is None because the
+        pod's own push log was seen printing a full-result line that does not match `named`:
+        that is its answer (unavailable, a person decides, R9), and it replaces a record kept
+        from the dispatch's log (another collector's fallback that won the race), never one
+        the pod's own line made."""
         if body is not None and hashlib.sha256(body.encode()).hexdigest() != named:
             body = None  # never a result that is not the one named
         key = (tenant, item, dispatch)
@@ -1227,17 +1252,32 @@ class JobLogs:
             ).fetchone()
             held = dict(row[0] or {}) if row is not None else {}
             was = held.get(source)
+            if absent and _claimed(held, named, (source,)):
+                return False  # the line is another pod's own: never this pod's (R9)
             if absent and source in held:
-                return isinstance(was, Mapping) and was == {"sha256": named, "body": body}
+                return (
+                    isinstance(was, Mapping)
+                    and was.get("sha256") == named
+                    and was.get("body") == body
+                    and body is not None
+                )
             if isinstance(was, Mapping) and was.get("sha256") == named:
-                if was.get("body") is not None or body is None:
+                logged = was.get("from") == LOGGED and was.get("body") is not None
+                if mismatch and body is None and logged:
+                    pass  # its own mismatching line replaces a line read from the dispatch's log
+                elif not absent and body is not None and logged:
+                    pass  # its own matching line: kept as its own, no longer from the log
+                elif was.get("body") is not None or body is None:
                     return True
             elif source not in held and len(held) >= RESULTS_KEPT:
                 return False
+            record: dict[str, Any] = {"sha256": named, "body": body}
+            if absent:
+                record["from"] = LOGGED
             conn.execute(
                 "UPDATE sortyard.job_log SET results = results || jsonb_build_object(%s::text,"
-                f" jsonb_build_object('sha256', %s::text, 'body', %s::text)) WHERE {_KEY}",
-                (source, named, body, *key),
+                f" %s::jsonb) WHERE {_KEY}",
+                (source, json.dumps(record), *key),
             )
             return True
 
@@ -1314,6 +1354,21 @@ class JobLogs:
             if isinstance(body, str) and hashlib.sha256(body.encode()).hexdigest() == digest:
                 return True, body
         return bool(mine), None
+
+    def claimed(
+        self, tenant: str, item: str, dispatch: int, digest: str, sources: Collection[str]
+    ) -> bool:
+        """Whether a pod other than `sources` (`job/pod`, of any Job of the dispatch) kept a
+        body of its own whose sha256 is `digest`: the dispatch's kept log, whose lines say no
+        pod, then holds that pod's line, never one of `sources` (R9)."""
+        with self._connect() as conn:
+            if not logs_ready(conn) or not results_ready(conn):
+                return False
+            row = conn.execute(
+                f"SELECT results FROM sortyard.job_log WHERE {_KEY}", (tenant, item, dispatch)
+            ).fetchone()
+        held = row[0] if row is not None and isinstance(row[0], Mapping) else {}
+        return _claimed(held, digest, sources)
 
     def unavailable(self, tenant: str, item: str, dispatch: int, job: str, digest: str) -> bool:
         """Whether a pod of the Job `job` whose own termination message named `digest` was

@@ -462,11 +462,14 @@ class LogCollector:
             return True
         source = f"{job}/{pod.name}"
         prior = self._logs.kept_result(tenant, item, dispatch, source)
-        if prior == named:
-            got, body = self._logs.result(tenant, item, dispatch, job, named)
-            if got and body is not None:
-                return True
         body = _matching(seen, named)
+        if prior == named and (body is not None or not seen):
+            # Kept already, unless this read saw its own full-result line match none of it:
+            # that mismatch is its answer, and replaces a line kept for it from the
+            # dispatch's log by another collector that did not see it (R9).
+            got, kept = self._logs.result(tenant, item, dispatch, job, named)
+            if got and kept is not None:
+                return True
         read: Mapping[str, str] | None = None
         # Whether this pod's own push log shows a full-result line: one that does not match
         # the digest its own termination message names is that pod's answer (unavailable, a
@@ -505,10 +508,17 @@ class LogCollector:
             # printed (R9).
             logged = self._logs.printed(tenant, item, dispatch, RESULT_CONTAINER, FULL_MARKER)
             body = _matching(full_bodies((RESULT_CONTAINER, text) for text in logged), named)
+            if body is not None and self._logs.claimed(tenant, item, dispatch, named, (source,)):
+                # Another pod (of this Job or another Job of the dispatch) kept that line as
+                # its own: the kept log holds its line, not this pod's, which printed none
+                # that matches (unavailable, a person decides, R9).
+                body = None
             legacy = body is not None
         if legacy:
             return self._logs.keep_result(tenant, item, dispatch, source, named, body, absent=True)
-        if self._logs.keep_result(tenant, item, dispatch, source, named, body):
+        if self._logs.keep_result(
+            tenant, item, dispatch, source, named, body, mismatch=body is None and own
+        ):
             return True
         log.warning(
             "the whole result of %s (pod %s) could not be kept apart: the Job is kept",
@@ -598,6 +608,16 @@ class LogCollector:
                 if self._audit is not None:  # as `collect` does: audited, then marked (R4)
                     self._audit(tenant, item, name)  # raises: not marked, read again
                 self._logs.drained(tenant, item, dispatch, name)
+
+    def prints_full(self, job: str, pod: str) -> bool:
+        """Whether the push log of the Job's pod `pod`, read whole now, shows a full-result
+        line of its own (its answer, whatever the dispatch's kept log holds); False when it
+        cannot be read now or shows none (no evidence either way)."""
+        try:
+            read = self._jobs.logs(job, {}, READ_CAP, pod=pod)
+        except Exception:
+            return False
+        return read is not None and _prints_full(read.get(RESULT_CONTAINER, ""))
 
     def reporting(self, job: str, digest: str) -> tuple[str, ...]:
         """The pods of the Job `job`, as listed now, whose own push container's termination
