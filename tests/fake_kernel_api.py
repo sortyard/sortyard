@@ -465,6 +465,12 @@ class FakeKernelApi:
     # The backlog (createBacklogEntry, listBacklog, updateBacklogEntry, rankBacklogEntry,
     # dropBacklogEntry): entries kept as the API answers them, ranked by `rank` (lower first).
 
+    def _changed(self) -> str:
+        """The API's clock for a backlog write (`updated_at = now()`): each write is later."""
+        self._writes = getattr(self, "_writes", 0) + 1
+        at = dt.datetime(2026, 11, 24, 20, tzinfo=dt.UTC) + dt.timedelta(seconds=self._writes)
+        return at.isoformat().replace("+00:00", "Z")
+
     def _entry(self, params: Mapping[str, str], project: str | None) -> dict[str, Any]:
         entry = self.backlog.get(params["backlog_entry_id"])
         if entry is None:
@@ -500,8 +506,8 @@ class FakeKernelApi:
             "state": "open",
             "drop_reason": None,
             "source": body.get("source", "native"),
-            "created_at": WHEN,
-            "updated_at": WHEN,
+            "created_at": (now := self._changed()),
+            "updated_at": now,
             "item_id": None,
             "item_state": None,
             "item_state_kind": None,
@@ -529,7 +535,7 @@ class FakeKernelApi:
         entry = self._entry(params, project)
         if entry["state"] != "open":
             raise Refused(409, f"the entry is {entry['state']}")
-        entry.update(body)
+        entry.update(body, updated_at=self._changed())
         return 200, entry
 
     def _rank_backlog_entry(
@@ -543,6 +549,7 @@ class FakeKernelApi:
             entry["rank"] = max(ranks) + 1.0
         else:
             raise Refused(400, "this fake ranks to top or bottom only")
+        entry["updated_at"] = self._changed()
         return 200, entry
 
     def _drop_backlog_entry(
@@ -551,7 +558,7 @@ class FakeKernelApi:
         entry = self._entry(params, project)
         if entry["state"] != "open":
             raise Refused(409, f"the entry is {entry['state']}")
-        entry.update(state="dropped", drop_reason=body["reason"])
+        entry.update(state="dropped", drop_reason=body["reason"], updated_at=self._changed())
         return 200, entry
 
     def _get_project_queue(

@@ -132,8 +132,20 @@ def world(since: datetime = SINCE, routed: bool = False) -> Iterator[World]:
 
 
 def triage(api: FakeKernelApi) -> list[str]:
-    """Every red-main fix entry ever filed."""
-    return [i for i in api.backlog if i.startswith(red_main.PREFIX)]
+    """Every red-main fix entry ever filed (an evidence record is none)."""
+    return [i for i in api.backlog if i.startswith(red_main.PREFIX) and not _record(api, i)]
+
+
+def _record(api: FakeKernelApi, entry: str) -> bool:
+    return bool(api.backlog[entry]["spec"].get("incident", {}).get("answered_by"))
+
+
+def records(api: FakeKernelApi) -> list[str]:
+    """Every evidence record filed: parked, and dropped."""
+    found = [i for i in api.backlog if i.startswith(red_main.PREFIX) and _record(api, i)]
+    for each in found:
+        assert api.backlog[each]["spec"]["parked"] and api.backlog[each]["state"] == "dropped"
+    return found
 
 
 def open_entries(api: FakeKernelApi) -> list[str]:
@@ -382,7 +394,7 @@ def _entry_like(entry: str) -> dict[str, Any]:
 def test_red_runs_of_any_kind_file_one_entry_and_an_admitted_one_is_left_to_the_kernel() -> None:
     """A run that failed to start or timed out is red too, and a scheduled run and one started
     by hand count; while the entry's item is in work nothing else is filed or dropped: a red
-    run on a later head is recorded on the item as evidence (once), and main green again
+    run on a later head is recorded as evidence (once, on the backlog), and main green again
     withdraws the item as moot; once it has ended a new red run files a new entry."""
     with world() as w:
         assert w.observe() == []  # nothing has run yet
@@ -393,7 +405,7 @@ def test_red_runs_of_any_kind_file_one_entry_and_an_admitted_one_is_left_to_the_
         w.github.push(w.repo, "main")
         later = w.github.workflow_run(w.repo, w.workflow, "timed_out", event="workflow_dispatch")
         assert [(a.what, a.item, a.run) for a in w.observe()] == [("evidence", entry, later)]
-        assert w.observe() == [] and w.again().run_once() == []  # once: it is on the timeline
+        assert w.observe() == [] and w.again().run_once() == []  # once: on the backlog
         assert len(triage(w.api)) == 1
         passed = w.github.workflow_run(w.repo, w.workflow, "success")
         assert [(a.what, a.item, a.run) for a in w.observe()] == [("withdrawn", entry, passed)]
@@ -1002,7 +1014,8 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answer
         assert w.api.backlog[entry]["state"] == "dropped"
         w.verify()
 
-    # (3, 8) An admitted fix whose table takes no resume; a later head; the item ends.
+    # (3, 8) An admitted fix whose table takes no resume; a later head; the item ends. The
+    # later head is recorded on the backlog, never asked of the item (see the test below).
     with world() as w:
         w.api.refused_answers = {"resume"}
         w.github.workflow_run(w.repo, w.workflow, "failure")
@@ -1011,16 +1024,12 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answer
         w.api.admit_entry(entry, "building", "work")
         later = w.github.push(w.repo, "main")
         w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
-        assert [a.what for a in w.observe()] == ["evidence-refused"]
-        assert w.observe() == [] and triage(w.api) == [entry]
-        # Recorded on the timeline (a table that takes it): a fresh observer, after the item
-        # ended, files nothing for that head.
-        w.api.refused_answers = set()
-        fresh = w.again()
-        assert [a.what for a in fresh.run_once()] == ["evidence"]
+        assert [a.what for a in w.observe()] == ["evidence"]
+        assert w.observe() == [] and w.again().run_once() == [] and triage(w.api) == [entry]
         w.api.admit_entry(entry, "merged", "terminal")
         w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
         assert w.again().run_once() == [] and triage(w.api) == [entry]
+        assert w.api.seen("requestItemChange") == []
         w.verify()
 
     # (8) A legacy item admitted directly that has ended answered its head.
@@ -1086,6 +1095,107 @@ def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answer
         incident = w.api.backlog[entry]["spec"]["incident"]
         assert incident["last_green"] == {"run": green, "head": green_head}
         assert incident["merges_complete"] is False and incident["merges"] == []
+
+
+def test_review_run_6_findings_1_2_4_of_sy_red_main_watch_sortyard_finding_5361_hold_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f review run 6, findings 1, 2 and 4,
+    through the observer. The fake refuses `resume` (422) as the real requestItemChange does on
+    the shipped table for an item in work: a later red head of an admitted fix, or of a triage
+    item the release before admitted, is recorded on the backlog as a parked, dropped evidence
+    record, and a green run in the red run's second with a higher id withdraws the fix (1). A
+    fresh observer files nothing for a head so recorded once the item ended, nor for the head of
+    an ended legacy item (2). A second incident appended beneath an existing one whose own run
+    is older, its rank lost, is ranked top by a fresh observer (4)."""
+    from tests.fake_kernel_api import FakeItem
+
+    # (1, 2) An admitted fix: its later head is recorded, never asked of the item.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        at = "2026-01-01T00:10:00Z"
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "building", "work")
+        later = w.github.push(w.repo, "main")
+        run = w.github.workflow_run(w.repo, w.workflow, "failure", head=later, at=at)
+        assert [(a.what, a.item, a.run) for a in w.observe()] == [("evidence", entry, run)]
+        (record,) = records(w.api)
+        incident = w.api.backlog[record]["spec"]["incident"]
+        assert incident["answered_by"] == entry and incident["heads"] == [later]
+        assert w.observe() == [] and w.again().run_once() == []
+        assert triage(w.api) == [entry] and records(w.api) == [record]
+        # Green in the second of the later red run, with the higher id: the fix is moot.
+        passed = w.github.workflow_run(w.repo, w.workflow, "success", head=later, at=at)
+        assert [(a.what, a.run) for a in w.again().run_once()] == [("withdrawn", passed)]
+        # The item ended; a new failed run of the head it answered files nothing, in a fresh
+        # observer too.
+        w.api.admit_entry(entry, "withdrawn", "terminal")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert w.again().run_once() == [] and triage(w.api) == [entry]
+        assert w.api.seen("requestItemChange")[0].body["answer"] == "withdraw"
+        assert len(w.api.seen("requestItemChange")) == 1
+        w.verify()
+
+    # (1, 2) A triage item the release before admitted: the same, and once it has ended.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        head = w.github.push(w.repo, "main")
+        first = w.github.workflow_run(w.repo, w.workflow, "failure", head=head)
+        legacy = red_main.item_id(REPO, CI, first)
+        w.api.items[legacy] = FakeItem(
+            {
+                "id": legacy,
+                "project_id": PROJECT,
+                "lane": LANE,
+                "repository": REPO,
+                "title": "Red main",
+                "spec": {
+                    "incident": {
+                        "kind": "red-main",
+                        "repository": REPO,
+                        "workflow": CI,
+                        "run": first,
+                        "head": head,
+                        "failed_at": "2026-01-01T00:00:00Z",
+                    }
+                },
+            },
+            0,
+            "building",
+            "work",
+        )
+        later = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert [(a.what, a.item) for a in w.observe()] == [("evidence", legacy)]
+        w.api.items[legacy].state, w.api.items[legacy].state_kind = "merged", "terminal"
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert w.again().run_once() == [] and triage(w.api) == []
+        w.verify()
+
+    # (4) The first incident's run is the newer; the second, appended under it, lost its rank.
+    with world() as w:
+        health = w.github.workflow(w.repo, ".github/workflows/health.yml", "health")
+        w.github.workflow_run(w.repo, w.workflow, "failure", at="2026-01-01T00:20:00Z")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (first_entry,) = open_entries(w.api)
+        real_top = red_main.KernelApi.top
+
+        def lost(self: red_main.KernelApi, entry: str) -> None:
+            raise red_main.ApiError(0, "POST", "rank", "no answer")
+
+        monkeypatch.setattr(red_main.KernelApi, "top", lost)
+        w.github.workflow_run(w.repo, health, "failure", at="2026-01-01T00:05:00Z")
+        assert [a.what for a in w.observe()] == ["unread"]
+        monkeypatch.setattr(red_main.KernelApi, "top", real_top)
+        (second,) = [e for e in open_entries(w.api) if e != first_entry]
+        assert w.api.backlog[second]["rank"] > w.api.backlog[first_entry]["rank"]
+        fresh = w.again()
+        assert [(a.what, a.item) for a in fresh.run_once()] == [("ranked", second)]
+        assert w.api.backlog[second]["rank"] < w.api.backlog[first_entry]["rank"]
+        assert fresh.run_once() == [] and w.again().run_once() == []
+        w.verify()
 
 
 def test_a_found_lane_resolves_a_project_and_a_binding_it_can_file_with(
