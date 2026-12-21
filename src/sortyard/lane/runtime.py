@@ -620,6 +620,7 @@ def build(
             saved=lambda stay: items.stay_detail(stay),
             queue_of=lambda tenant, item, head: items.queue_head(tenant, item, head),
             keep_queue=lambda *kept: items.keep_queue(*kept),
+            flakes=flakes,
         ),
     )
 
