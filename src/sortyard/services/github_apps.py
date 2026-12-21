@@ -132,9 +132,18 @@ class Apps(Generic[C]):
         return self.of(repository).checks(token, repository, sha)
 
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
+        self,
+        token: Token,
+        repository: str,
+        sha: str,
+        names: Sequence[str],
+        call: Payload,
+        **pinned: Any,
     ) -> dict[str, Any] | str:
-        return self.of(repository).failed_output(token, repository, sha, names, call)
+        return self.of(repository).failed_output(token, repository, sha, names, call, **pinned)
+
+    def workflow_of(self, token: Token, repository: str, job: int) -> str:
+        return self.of(repository).workflow_of(token, repository, job)
 
     def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
         self.of(repository).rerun_job(token, repository, run_id)

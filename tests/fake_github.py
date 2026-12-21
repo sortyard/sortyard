@@ -415,6 +415,9 @@ class FakeGitHub:
         self.short_logs = False  # a download that ends before its Content-Length
         self.gone_logs: dict[int, int] = {}  # job id: the status its log is answered with
         self.bare_attempts: set[int] = set()  # job ids whose replies leave out `run_attempt`
+        # The workflow each workflow run (`check`'s `workflow_run`) ran, as a job's reply names
+        # it (`workflow_name`); a run not named here ran `CI`.
+        self.workflow_names: dict[int, str] = {}
         # Pages of a run attempt's job listing answered with a status in place of their jobs.
         self.failed_job_pages: dict[int, int] = {}
         # Runs as each request arrives, before it is served: someone acting between two calls.
@@ -1432,7 +1435,8 @@ class FakeGitHub:
             "name": run["name"],
             **{"run_url": f"{url}/runs/{workflow_run}", "url": f"{url}/jobs/{run['id']}"},
             "html_url": None,
-            **{"head_sha": sha, "workflow_name": "CI", "head_branch": None, "labels": []},
+            **{"head_sha": sha, "workflow_name": self.workflow_names.get(workflow_run, "CI")},
+            **{"head_branch": None, "labels": []},
             **{"status": run["status"], "conclusion": run["conclusion"], "steps": steps},
             **{"started_at": run["at"], "completed_at": run["at"], "created_at": run["at"]},
             "check_run_url": f"{API}/repos/{repo.full_name}/check-runs/{run['id']}",
