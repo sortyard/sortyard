@@ -790,18 +790,19 @@ class CheckOutput(HttpGitHub):
         A run is a check suite (one workflow run). The lane's CI is a suite that holds one of
         its named checks (`names`, else `base`'s required ones, each from the App branch
         protection requires of it, when it requires one); with none named, a suite of GitHub
-        Actions. Its jobs are its check runs, each by its own id: two jobs may share a name,
-        and a run of a name is only taken for a re-run of an earlier one when GitHub says it
-        ran in a later attempt of the same workflow run (`_latest_attempt`). It is finished
-        when each of its jobs completed, and the
-        latest finished one is the one that completed last. Each job that did not pass has its
-        log read once, with no retry (one request for that job), for the test ids pytest's
-        FAILED and ERROR lines name, each whole and unmasked (`Summaries(brief=True)`): the
-        caller masks them, then caps them (`ci_section`). A log that breaks part way keeps the
-        tests read before the break. Given: `head` (None: the branch is not on GitHub), `jobs`
-        (None: no finished run on the head), each with `name`, `conclusion`, `failed_tests`
-        (the ids) and `left_out` (named past the cap or on a line too long to read whole), and
-        `unread`, why a job's log was not read in full, when one was not. Raises `GitHubError`
+        Actions. Its jobs are its check runs of every attempt (`filter=all`), each by its own
+        id: no job ever replaces another, whatever its name or attempt, so a job failed in
+        attempt 1 and its re-run in attempt 2 are both listed, each failed one with the attempt
+        its own reply says (`attempt`, None when it says none). It is finished when each of its
+        jobs completed, and the latest finished one is the one that completed last. Each job
+        that did not pass has its log read once, with no retry (one request for that job), for
+        the test ids pytest's FAILED and ERROR lines name, each whole and unmasked
+        (`Summaries(brief=True)`): the caller masks them, then caps them (`ci_section`). A log
+        that breaks part way keeps the tests read before the break. Given: `head` (None: the
+        branch is not on GitHub), `jobs` (None: no finished run on the head), each with `name`,
+        `conclusion`, `attempt` (a job that did not pass), `failed_tests` (the ids) and
+        `left_out` (named past the cap or on a line too long to read whole), and `unread`, why
+        a job's log was not read in full, when one was not. Raises `GitHubError`
         (or `TimeoutError`) when the token, the branch or its checks cannot be read."""
         deadline = time.monotonic() + seconds
 
@@ -847,7 +848,9 @@ class CheckOutput(HttpGitHub):
         runs: list[dict[str, Any]] = []
         path, page = f"/repos/{repository}/commits/{head}/check-runs", 1
         while True:
-            query = urllib.parse.urlencode({"per_page": 100, "page": page})
+            # Every attempt's runs (`filter=all`): GitHub's default lists only the latest run
+            # of each name, which would leave out a job one of the same name replaced.
+            query = urllib.parse.urlencode({"filter": "all", "per_page": 100, "page": page})
             try:
                 reply = self._ci_json(path, token, deadline, query)
                 total, got = int(reply["total_count"]), list(reply["check_runs"])
@@ -891,7 +894,6 @@ class CheckOutput(HttpGitHub):
         if not finished:
             return {"head": head, "jobs": None}
         chosen = max(finished, key=lambda jobs: max((job.at, job.id) for job in jobs))
-        chosen = self._latest_attempt(token, repository, chosen, deadline)
         read: list[dict[str, Any]] = []
         unread: list[str] = []
         logs: Token | None = None
@@ -905,6 +907,7 @@ class CheckOutput(HttpGitHub):
                 if not job.id:
                     raise GitHubError(0, "GET", "", "the check run has no job id")
                 logs = logs or self._logs_token(repository, deadline)
+                said["attempt"] = self._said_attempt(logs, repository, job.id, deadline)
                 self._log(logs, repository, job.id, deadline, summaries)
             except FAILED as error:
                 status = getattr(error, "status", 0)
@@ -935,41 +938,19 @@ class CheckOutput(HttpGitHub):
             time.sleep(wait)
             wait = min(wait * 2, 4.0)
 
-    def _latest_attempt(
-        self, token: Token, repository: str, jobs: list[Check], deadline: float
-    ) -> list[Check]:
-        """The jobs of one suite, each by its own id: a job is left out as re-run only when
-        GitHub says another job of its name ran in a later attempt of the same workflow run
-        (`_attempt`). Jobs of one name in one attempt, whether they overlap or one starts after
-        the other ends, are distinct jobs (`name:` is not unique in a workflow), and each is
-        kept; so is a job whose attempt cannot be read, and one whose own reply does not say
-        its attempt (`run_attempt` left out): the workflow run's latest attempt `_attempt`
-        falls back to is not that job's (another job may be what re-ran in it), so it neither
-        stands for nor is left out for a job of its name."""
-        shared = {job.name for job in jobs if sum(other.name == job.name for other in jobs) > 1}
-        if not shared:
-            return jobs
-        attempts: dict[int, tuple[int, int] | None] = {}
-        for job in jobs:
-            if job.name in shared and job.id:
-                try:
-                    at = self._attempt(token, repository, job.id, deadline)
-                except (*FAILED, AttributeError):
-                    at = None
-                attempts[job.id] = at[:2] if at and at[2] else None
-        kept = []
-        for job in jobs:
-            mine = attempts.get(job.id)
-            later = mine is not None and any(
-                other.name == job.name
-                and (theirs := attempts.get(other.id)) is not None
-                and theirs[0] == mine[0]
-                and theirs[1] > mine[1]
-                for other in jobs
+    def _said_attempt(self, token: Token, repository: str, job: int, deadline: float) -> int | None:
+        """The attempt of its workflow run job `job` ran in, as its own reply says it
+        (`run_attempt`); None when that reply cannot be read or leaves it out (never the run's
+        latest attempt, which need not be this job's)."""
+        try:
+            said = self._jobs.get((repository, job)) or self._json(
+                f"/repos/{repository}/actions/jobs/{job}", token, deadline
             )
-            if not later:
-                kept.append(job)
-        return kept
+            self._job(repository, job, said)
+        except (*FAILED, AttributeError):
+            return None
+        attempt = said.get("run_attempt") if isinstance(said, dict) else None
+        return attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else None
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no

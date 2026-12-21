@@ -677,10 +677,14 @@ def test_ci_case_1_red_checks_failing_two_tests_across_shards_the_brief_names_bo
     ci = made["ci"]
     assert ci["head"] == head
     assert ci["failed_tests"] == [
-        {"test": BRIEF_X, "job": "pytest (1/4)"},
-        {"test": BRIEF_Y, "job": "pytest (2/4)"},
+        {"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1},
+        {"test": BRIEF_Y, "job": "pytest (2/4)", "attempt": 1},
     ]
-    assert ci["failed_jobs"] == ["pytest (1/4)", "pytest (2/4)", "test"]
+    assert ci["failed_jobs"] == [
+        "pytest (1/4) (attempt 1)",
+        "pytest (2/4) (attempt 1)",
+        "test (attempt 1)",
+    ]
     for said in (BRIEF_X, BRIEF_Y, "pytest (1/4)", "pytest (2/4)", "no GitHub access"):
         assert said in made["text"]
     assert "could not be read" not in made["text"]
@@ -697,7 +701,7 @@ def test_ci_case_2_a_directed_fix_carries_the_earlier_red_runs_failures() -> Non
         directed,
         [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
     )
-    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1}]
     assert "make the widget count to ten" in made["text"] and BRIEF_X in made["text"]
 
 
@@ -711,9 +715,9 @@ def test_ci_case_3_a_job_ended_by_timeout_is_named_as_timed_out() -> None:
             ("pytest (3/4)", "success", b"ok\n"),
         ],
     )
-    assert made["ci"]["timed_out"] == ["pytest (1/4)"]
-    assert made["ci"]["cancelled"] == ["pytest (2/4)"]
-    assert '"timed_out": [\n    "pytest (1/4)"' in made["text"]
+    assert made["ci"]["timed_out"] == ["pytest (1/4) (attempt 1)"]
+    assert made["ci"]["cancelled"] == ["pytest (2/4) (attempt 1)"]
+    assert '"timed_out": [\n    "pytest (1/4) (attempt 1)"' in made["text"]
 
 
 def test_ci_case_4_no_finished_run_on_the_head_the_brief_says_so() -> None:
@@ -745,7 +749,7 @@ def test_ci_case_5_a_job_log_read_that_fails_is_said_with_what_was_read() -> Non
     )
     ci = made["ci"]
     # What was read: the second shard's test; and the line for the one that was not.
-    assert ci["failed_tests"] == [{"test": BRIEF_Y, "job": "pytest (2/4)"}]
+    assert ci["failed_tests"] == [{"test": BRIEF_Y, "job": "pytest (2/4)", "attempt": 1}]
     assert "CI failures could not be read in full: pytest (1/4): log not read (502" in made["text"]
     # Exactly one request for each job's log: the failed one is not asked again.
     paths = [seen.path for seen in fake.seen(LOG_OP)]
@@ -820,9 +824,9 @@ def test_ci_red_checks_through_the_lane_the_fix_job_s_brief_names_tests_jobs_and
     (fix, *_) = [brief for brief in ran if brief["mode"] == "fix"]
     assert "fixing-checks" in path, path
     ci = fix["ci"]
-    assert {"test": BRIEF_X, "job": "pytest (1/4)"} in ci["failed_tests"]
-    assert {"test": BRIEF_Y, "job": "pytest (2/4)"} in ci["failed_tests"]
-    assert ci["timed_out"] == ["pytest (3/4)"]
+    assert {"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1} in ci["failed_tests"]
+    assert {"test": BRIEF_Y, "job": "pytest (2/4)", "attempt": 1} in ci["failed_tests"]
+    assert ci["timed_out"] == ["pytest (3/4) (attempt 1)"]
     assert BRIEF_X in fix["text"] and "pytest (3/4)" in fix["text"]
     secret = "A1b2C3d4" * 6
     for cut in range(8, len(secret) + 1):  # no part of the credential is in the brief
@@ -858,8 +862,8 @@ def test_ci_a_successful_suite_of_another_app_finishing_later_does_not_hide_the_
         ],
         arrange=other_app_later,
     )
-    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
-    assert made["ci"]["failed_jobs"] == ["pytest (1/4)", "test"]
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1}]
+    assert made["ci"]["failed_jobs"] == ["pytest (1/4) (attempt 1)", "test (attempt 1)"]
     assert BRIEF_X in made["text"]
     assert len(fake.seen(LOG_OP)) == 2  # the red suite's failed jobs' logs, read
 
@@ -881,8 +885,8 @@ def test_ci_two_jobs_sharing_a_name_in_one_run_are_both_read() -> None:
         arrange=same_name,
     )
     assert made["ci"]["failed_tests"] == [
-        {"test": BRIEF_X, "job": "pytest"},
-        {"test": BRIEF_Y, "job": "pytest"},
+        {"test": BRIEF_X, "job": "pytest", "attempt": 1},
+        {"test": BRIEF_Y, "job": "pytest", "attempt": 1},
     ]
     paths = [seen.path for seen in fake.seen(LOG_OP)]
     assert len(paths) == len(set(paths)) == 2, paths
@@ -903,28 +907,42 @@ def test_ci_a_same_named_job_starting_after_another_ended_in_one_attempt_is_its_
         [("pytest", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
         arrange=after,
     )
-    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest"}]
-    assert made["ci"]["timed_out"] == ["pytest"]
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest", "attempt": 1}]
+    assert made["ci"]["timed_out"] == ["pytest (attempt 1)"]
     assert len({seen.path for seen in fake.seen(LOG_OP)}) == 2
 
 
-def test_ci_a_job_re_run_in_a_later_attempt_stands_for_its_earlier_run() -> None:
-    """A job re-run (a later attempt of the same workflow run) replaces its earlier run: the
-    earlier run's failure is not the head's any more."""
+def test_ci_no_job_replaces_another_a_re_run_and_the_job_not_re_run_are_both_listed() -> None:
+    """Two failed `pytest` jobs in attempt 1 of one workflow run; one is re-run in attempt 2 and
+    fails again, and the one not re-run has null started_at and completed_at in its check run
+    (as GitHub's schema permits). No job replaces another: both attempt-1 failures and the
+    re-run's are listed, each with its job's name and attempt, and every failed job's log is
+    read once."""
+    x = _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9")
+    y = _actions_log(f"FAILED {BRIEF_Y} - KeyError")
 
     def rerun(g: Any, head: str) -> None:
-        log = _actions_log(f"FAILED {BRIEF_Y} - KeyError")
+        g.fake.check(g.repo, head, "pytest", "failure", log=y, again=True, workflow_run=77)
+        g.repo.runs[head][-1].update(at=None, started=None)  # null started_at, completed_at
         g.fake.check(
-            g.repo, head, "pytest", "failure", log=log, again=True, workflow_run=77, attempt=2
+            g.repo, head, "pytest", "failure", log=x, again=True, workflow_run=77, attempt=2
         )
 
-    made, _, _ = _fix_brief(
-        "fixing-checks",
-        RED,
-        [("pytest", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
-        arrange=rerun,
-    )
-    assert made["ci"]["failed_tests"] == [{"test": BRIEF_Y, "job": "pytest"}]
+    made, _, fake = _fix_brief("fixing-checks", RED, [("pytest", "failure", x)], arrange=rerun)
+    ci = made["ci"]
+    assert sorted(ci["failed_tests"], key=lambda t: (t["attempt"], t["test"])) == [
+        {"test": BRIEF_Y, "job": "pytest", "attempt": 1},
+        {"test": BRIEF_X, "job": "pytest", "attempt": 1},
+        {"test": BRIEF_X, "job": "pytest", "attempt": 2},
+    ]
+    assert sorted(ci["failed_jobs"]) == [
+        "pytest (attempt 1)",
+        "pytest (attempt 1)",
+        "pytest (attempt 2)",
+    ]
+    assert "unread" not in ci and "could not be read" not in made["text"]
+    paths = [seen.path for seen in fake.seen(LOG_OP)]
+    assert len(paths) == len(set(paths)) == 3, paths
 
 
 def test_ci_a_same_named_job_whose_reply_leaves_out_its_attempt_is_never_taken_for_a_re_run() -> (
@@ -966,7 +984,7 @@ def test_ci_a_log_that_breaks_after_its_failures_keeps_them_and_says_why() -> No
         [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
         arrange=short,
     )
-    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1}]
     assert "CI failures could not be read in full: pytest (1/4): log not read" in made["text"]
 
 
@@ -1012,7 +1030,7 @@ def test_ci_a_launch_called_again_once_its_brief_is_written_reads_no_ci_again() 
         [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
         twice=True,
     )
-    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1}]
     assert len(fake.seen(LOG_OP)) == 1
     assert len(fake.seen("checks/list-for-ref")) == 1
 
@@ -1132,5 +1150,5 @@ def test_ci_a_person_s_direction_through_the_lane_carries_the_red_run_on_the_hea
     # The head the directed fix was sent on (the branch may have been brought up to its base
     # since the stuck fix: still red, as the item's own code is what fails).
     assert len(directed["ci"]["head"]) == 40 and head
-    assert {"test": BRIEF_X, "job": "pytest (1/4)"} in directed["ci"]["failed_tests"]
+    assert {"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1} in directed["ci"]["failed_tests"]
     assert BRIEF_X in directed["text"]

@@ -1587,32 +1587,46 @@ def ci_section(said: Mapping[str, Any]) -> dict[str, Any]:
     """The fix brief's CI section from what `head_ci` read (sy-fix-brief-carries-ci-failures),
     made after the launcher masked that read whole (`Launcher._ci_read`), so no cap here cuts a
     credential below what the mask knows: the failed test ids, each with its job (pytest's
-    FAILED and ERROR lines, every job, shards included), the jobs that failed, timed out or were
-    cancelled, and why any job's log was not read in full (`unread`). Every list and text is
-    capped (`CI_TESTS`, `CI_JOBS`, `CI_TEXT`); what a list left out, at this cap or at the
-    read's, is counted in `more`."""
+    FAILED and ERROR lines, every job, shards included) with its job's attempt, the jobs that
+    failed, timed out or were cancelled, each with its attempt when GitHub said it, and why
+    any job's log was not read in full (`unread`). Every list and text is capped (`CI_TESTS`,
+    `CI_JOBS`, `CI_TEXT`); what a list left out, at this cap or at the read's, is counted in
+    `more`."""
     head = said.get("head")
     if head is None:
         return {"head": None, "said": "the work branch is not on GitHub"}
     jobs = said.get("jobs")
     if jobs is None:
         return {"head": str(head), "said": NO_FINISHED_RUN + str(head)}
-    tests: list[dict[str, str]] = []
+    tests: list[dict[str, Any]] = []
     omitted = 0
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, Any]] = set()
+
+    def attempt(job: Mapping[str, Any]) -> int | None:
+        said = job.get("attempt")
+        return said if isinstance(said, int) and not isinstance(said, bool) else None
+
     for job in jobs:
         omitted += int(job.get("left_out") or 0)
         for test in job.get("failed_tests") or ():
             # Told apart whole, before any clip: ids that share their first `CI_TEXT`
-            # characters are distinct tests, each listed.
-            whole = (str(test), str(job["name"]))
+            # characters are distinct tests, each listed; each with its job's attempt, so a
+            # test failed in attempt 1 and again in its re-run is listed for both.
+            whole = (str(test), str(job["name"]), attempt(job))
             if test and whole not in seen:
                 seen.add(whole)
-                tests.append({"test": whole[0][:CI_TEXT], "job": whole[1][:CI_TEXT]})
+                tests.append(
+                    {"test": whole[0][:CI_TEXT], "job": whole[1][:CI_TEXT], "attempt": whole[2]}
+                )
+
+    def label(job: Mapping[str, Any]) -> str:
+        at = attempt(job)
+        name = str(job["name"])[:CI_TEXT]
+        return name if at is None else f"{name} (attempt {at})"
 
     def named(conclusions: Sequence[str] | None) -> list[str]:
         return [
-            str(job["name"])[:CI_TEXT]
+            label(job)
             for job in jobs
             if (
                 job.get("conclusion") in conclusions
