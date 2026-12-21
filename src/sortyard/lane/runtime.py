@@ -524,6 +524,7 @@ def build(
         scope_growth=getattr(items, "last_scope_growth", None),
         scope_accepted=getattr(items, "scope_accepted", None),
         redesign=getattr(items, "pending_redesign", None),
+        design_revisions=getattr(items, "design_revisions", None),
         mask=mask,
         traced=None if tracer is None and meter is None else JobTraces(connect),
         resolved=resolved_run,
