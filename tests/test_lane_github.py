@@ -16,6 +16,7 @@ import random
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -49,6 +50,7 @@ from sortyard.lane.github import (
     Token,
     branch_of,
     observe_external_merge,
+    refused,
 )
 from sortyard.lane.retry import Policy
 from sortyard.services import check_output
@@ -2761,6 +2763,71 @@ def test_an_enqueue_github_refuses_leaves_the_head_free_to_be_enqueued() -> None
         assert _enqueues(fake) == 0 and kept.get("queued") is None, kept
         assert adapter.observe(_merge_call(head, 4)).outcome == QUEUED_OUTCOME
         assert _enqueues(fake) == 1 and pull.queued is not None
+
+
+#: A field error GitHub answers beside an enqueue it took (a partial GraphQL reply).
+FIELD_ERROR = {
+    "type": "FORBIDDEN",
+    "path": ["enqueuePullRequest", "mergeQueueEntry", "headCommit"],
+    "message": "Resource not accessible by integration",
+}
+
+
+@requires_postgres
+def test_a_partial_enqueue_answer_keeps_the_head_and_a_removal_is_never_re_enqueued() -> None:
+    """sy-merge-queue-retry-reenqueue, review run 6 finding 0 (round 2): GitHub takes the
+    observer's enqueue and answers it with a field error beside the `enqueuePullRequest` it
+    answered (a partial GraphQL reply). That is no refusal: the head stays kept by item and
+    head. An operator removes it; the retry in a new dispatch (and the next) answers
+    no-progress and never sends a second enqueue for the same SHA."""
+    from sortyard.kernel.item import NO_PROGRESS
+    from tests.test_github_contract import REPO
+
+    with _queue_lane() as (fake, pull, adapter, items, opener):
+        head = pull.head
+        fake.partial_enqueues.append([FIELD_ERROR])
+        _enter(opener, "ITEM-1", 4, "merging")
+        with pytest.raises(GitHubError) as raised:
+            adapter.observe(_merge_call(head, 4, observer=True))
+        assert raised.value.status == 0 and not refused(raised.value)
+        assert _enqueues(fake) == 1 and pull.queued is not None  # GitHub took it
+        fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes the head
+        for dispatch in (5, 6):  # dispatch 4's stay closes; the retries, each a new dispatch
+            _enter(opener, "ITEM-1", dispatch, "merging")
+            retry = adapter.observe(_merge_call(head, dispatch, action="update-branch"))
+            assert retry.outcome == NO_PROGRESS, retry
+            assert "not enqueued again" in retry.detail["finding"]
+        assert _enqueues(fake) == 1 and pull.queued is None
+        assert items.queue_head(QUEUE_TENANT, "ITEM-1", head)["removed"]
+
+
+def test_only_a_graphql_answer_with_no_data_is_read_as_a_refusal() -> None:
+    """The adapter's one GraphQL entry (`_graphql`, every query and mutation): errors with no
+    data, or every field null, are a refusal (422); errors beside a field GitHub answered (a
+    partial reply, to a mutation or a read) are not (0, the answer does not say)."""
+    replies: list[Any] = []
+
+    class Port(HttpGitHub):
+        def __init__(self) -> None:
+            self._minted: deque[str] = deque()
+
+        def _call(self, *args: Any, **kwargs: Any) -> Any:
+            return replies.pop(0)
+
+    port, token = Port(), Token("t", "2026-12-21T00:00:00Z", {})
+    errors = [FIELD_ERROR]
+    for reply, status in [
+        ({"data": None, "errors": errors}, 422),
+        ({"errors": errors}, 422),
+        ({"data": {"enqueuePullRequest": None}, "errors": errors}, 422),
+        ({"data": {"enqueuePullRequest": {"mergeQueueEntry": None}}, "errors": errors}, 0),
+        ({"data": {"repository": {"pullRequest": None}}, "errors": errors}, 0),
+        ({"data": "garbled", "errors": errors}, 0),
+    ]:
+        replies.append(reply)
+        with pytest.raises(GitHubError) as raised:
+            port._graphql(token, "query", {})
+        assert raised.value.status == status, reply
 
 
 @requires_postgres
