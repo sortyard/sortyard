@@ -128,11 +128,9 @@ def test_case_3_unquoted_scope_and_other_runners_are_not_checked(api: Api) -> No
     spec = {**BASE, "cases": CONTRADICTING, "runner": "local-agent"}
     reply = api.ws("POST", "/items", "operator", item("CON-4", spec))
     assert reply.status == 201, reply.body
-    # No runner at all is refused (no-runner), never for its cases.
+    # No runner at all takes the lane's default (sy-runner-defaults-from-lane), never refused.
     reply = api.ws("POST", "/items", "operator", item("CON-5", {**BASE, "cases": CONTRADICTING}))
-    assert reply.status == 422 and reply.body["reasons"] == [
-        "no-runner: the spec names no runner"
-    ], reply.body
+    assert reply.status == 201, reply.body
 
 
 @requires_postgres

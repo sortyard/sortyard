@@ -197,6 +197,10 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   of an entry takes instead of the entry's own fields, with the meaning they have in
   `admitItem`. Nothing else of an entry is overridden at admission; it is changed with
   `updateBacklogEntry` first.
+- `runner` (`admitBacklogEntry`): the runner the caller admits the entry on (the feeder sends the
+  one it chose the entry by). A condition, not an override: an admission whose item would take
+  another runner (its spec names none and its lane's default, as the API reads the lane file,
+  differs) is refused 409 `runner` before anything is written (sy-runner-defaults-from-lane).
 - `agent_role` (`issueServiceAccountToken`): the §7 agent role (`conductor`, `build-worker`,
   `sensor`, `grooming-agent`) the issued service-account token carries. It is a property of the
   token, not of a §3 object: the RoleBinding's `role` names human roles only, and agent roles

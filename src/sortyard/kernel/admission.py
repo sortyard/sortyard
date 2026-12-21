@@ -1,11 +1,13 @@
 """Admission: the one way an item enters the kernel (HARNESS-V3 section 3.5, step 4).
 
 A machine check before anything is created: the id can be part of a branch name, the project
-(and the milestone, if one is named) exists, the spec names its runner and at least one
-acceptance test file (I123), the lane is known, names the
-item's project and base branch if it names any (`projects`, `bases`), and declares the item's
-repository and every need, every blocked_by link resolves to an item of the same tenant, and
-the risk tier is one the state table has limits for. The rest are warnings, never refusals
+(and the milestone, if one is named) exists, the spec names at least one acceptance test file
+(I123), the lane is known, names the item's project and base branch if it names any
+(`projects`, `bases`), and declares the item's repository and every need, every blocked_by link
+resolves to an item of the same tenant, and the risk tier is one the state table has limits
+for. A spec naming no runner is admitted on its lane's default runner, written into the spec,
+with a no-runner warning (`with_runner`, sy-runner-defaults-from-lane). The rest are warnings,
+never refusals
 (`warnings`, sy-admission-checks-warn, owner I148): no outcome, an acceptance test without a
 name, an acceptance test's `user-flow` that is not `true`, a `feasibility` reference (`op:` or
 `field:`) that names no operation of the API or property of a packaged schema, and, for a spec
@@ -30,6 +32,7 @@ inside the same transaction, so an item is never stored without one being starte
 from __future__ import annotations
 
 import ast
+import dataclasses
 import functools
 import json
 import re
@@ -287,6 +290,59 @@ def admission_spec_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+def names_runner(spec: Mapping[str, Any]) -> bool:
+    runner = spec.get("runner")
+    return isinstance(runner, str) and bool(runner.strip())
+
+
+def lane_default(lane: Lane | None) -> str:
+    """The runner a spec that names none is admitted on: the first of the lane capability
+    file's `runners`, or platform when the lane lists none (lead decision 2026-12-21)."""
+    runners = lane.runners if lane is not None else ()
+    return runners[0] if runners else PLATFORM_RUNNER
+
+
+def with_runner(spec: Any, lane: Lane | None) -> Any:
+    """`spec` as admitted on `lane` (sy-runner-defaults-from-lane, I148, I156): one that names
+    no runner takes the lane's default (`lane_default`), written into the spec as its `runner`
+    and nothing else, so later stages read one value. That it was defaulted is never a field of
+    the spec: it is an admission warning (`runner_warnings`). A spec naming a runner, one for a
+    lane not known here (refused unknown-lane), and anything that is not a mapping are kept as
+    given, every caller-owned field included. Applying it again changes nothing."""
+    if not isinstance(spec, Mapping) or names_runner(spec) or lane is None:
+        return dict(spec) if isinstance(spec, Mapping) else spec
+    return {**spec, "runner": lane_default(lane)}
+
+
+def names_runner_sql(spec: str) -> str:
+    """`names_runner` as SQL over the jsonb column `spec` (the feeder's candidates)."""
+    return (
+        f"COALESCE(jsonb_typeof({spec} -> 'runner') = 'string'"
+        f" AND ({spec} ->> 'runner') ~ '[^[:space:]]', false)"
+    )
+
+
+def entry_runner(spec: Mapping[str, Any], lane: Lane | None) -> str | None:
+    """The runner a backlog entry's spec is admitted on: the one it names, else its lane's
+    default (`with_runner`); None when it names none and no lane known here takes it."""
+    if names_runner(spec):
+        return str(spec["runner"])
+    return lane_default(lane) if lane is not None else None
+
+
+def runner_warnings(asked: Any, admitted: Any) -> list[str]:
+    """The admission warning of a spec `asked` naming no runner that was admitted as `admitted`
+    on its lane's default (`with_runner`); none for one that named its own."""
+    if (
+        isinstance(asked, Mapping)
+        and not names_runner(asked)
+        and isinstance(admitted, Mapping)
+        and names_runner(admitted)
+    ):
+        return [f"no-runner: took the lane default {admitted['runner']}"]
+    return []
+
+
 def format_warnings(spec: Mapping[str, Any]) -> list[str]:
     """What `spec_reasons` asks of a spec beyond `admission_spec_reasons`: an outcome and a
     name on every acceptance test. A warning at admission, never a refusal."""
@@ -307,6 +363,7 @@ def format_warnings(spec: Mapping[str, Any]) -> list[str]:
 #: sy-admission-checks-warn for these alone no longer stands (the feeder and the backlog's
 #: admittable reasons, `handlers.standing_refusal`).
 WARNING_KINDS = (
+    "no-runner",  # a spec naming none takes its lane's default (sy-runner-defaults-from-lane)
     "no-outcome",
     "unnamed-acceptance",
     "malformed-acceptance",
@@ -354,10 +411,12 @@ WARNINGS_SHOWN = 20
 WARNING_CHARS = 300
 
 
-def shown_warnings(spec: Any, known: Known | None = None) -> list[str]:
+def shown_warnings(spec: Any, known: Known | None = None, admitted: Any = None) -> list[str]:
     """`warnings`, bounded: at most `WARNINGS_SHOWN` of them, each cut to `WARNING_CHARS`, and
-    one line counting the rest. At most about 6 kB, whatever the spec's size."""
-    found = warnings(spec, known)
+    one line counting the rest. At most about 6 kB, whatever the spec's size. `admitted`, when
+    given, is `spec` as admitted (`with_runner`): its no-runner warning comes first."""
+    took = spec if admitted is None else admitted
+    found = [*runner_warnings(spec, admitted), *warnings(took, known)]
     shown = [w if len(w) <= WARNING_CHARS else w[: WARNING_CHARS - 1] + "…" for w in found]
     rest = len(shown) - WARNINGS_SHOWN
     if rest > 0:
@@ -920,6 +979,11 @@ def risk_tier_reasons(risk_tier: str, table: StateTable | None) -> list[str]:
     return []
 
 
+def _on_lane_runner(asked: Admission, lanes: Mapping[str, Lane]) -> Admission:
+    spec = with_runner(asked.spec, lanes.get(asked.lane))
+    return asked if spec == dict(asked.spec) else dataclasses.replace(asked, spec=spec)
+
+
 def check(
     conn: Conn,
     lanes: Mapping[str, Lane],
@@ -928,7 +992,9 @@ def check(
     known: Known | None = None,
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can. What only warns (`warnings`)
-    is not among them."""
+    is not among them. A spec naming no runner is checked as admitted, on its lane's default
+    runner (`with_runner`)."""
+    asked = _on_lane_runner(asked, lanes)
     reasons: list[str] = []
     if not capabilities.branch_name(asked.base):  # a NUL, a space, `..`: no branch git takes
         reasons.append(f"malformed-base: {asked.base!r} is not a branch name git accepts")
@@ -1029,6 +1095,7 @@ def admit(
     `known` is what the spec's `feasibility` references are resolved against: by default
     the shipped catalogs (`shipped_known`).
     """
+    asked = _on_lane_runner(asked, lanes)
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
         asked.project,
