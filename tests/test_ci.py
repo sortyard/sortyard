@@ -702,7 +702,7 @@ def _admit_red(tmp_path: Any, jobs: list[tuple[str, str, bytes]], done: Any, alw
     from tests.runtime_harness import Service, drive, world
 
     async def scenario() -> tuple[list[dict[str, Any]], list[str], str]:
-        async with world(tmp_path, adopted=None) as w:
+        async with world(tmp_path) as w:
             w.fake.granted["walwarden"]["actions"] = "read"
             (w.red_always if always else w.red_once).add("ITEM-1")
             w.red_jobs["ITEM-1"] = jobs
@@ -710,7 +710,10 @@ def _admit_red(tmp_path: Any, jobs: list[tuple[str, str, bytes]], done: Any, alw
             assert admitted.status == 201, admitted.body
             service = Service(w)
             try:
-                await drive(w, service, lambda: done(w), "the fix Job")
+                try:
+                    await drive(w, service, lambda: done(w), "the fix Job")
+                except AssertionError as error:
+                    raise AssertionError(f"{error}; path {w.path('ITEM-1')}") from None
                 if always:  # escalated: a person directs a fix, the head still red
                     sent = {"answer": "direct", "reason": "make the widget count to ten"}
                     reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
@@ -735,7 +738,7 @@ def _first_fix(w: Any) -> bool:
 
 
 def _escalated(w: Any) -> bool:
-    return w.states().get("ITEM-1") == "escalated"
+    return bool(w.states().get("ITEM-1") == "escalated")
 
 
 @requires_postgres
