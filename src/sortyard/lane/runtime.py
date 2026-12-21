@@ -121,6 +121,7 @@ from sortyard.kernel.store import (
     ItemSpec,
     JobLogs,
     PgGapRegistry,
+    StoredFlakes,
     StoredReruns,
     merged_of,
     pins_ready,
@@ -596,6 +597,9 @@ def build(
                 repository, base, head, runs
             ),
             reruns=StoredReruns(connect),
+            # Known flaky tests and their strikes (sy-flake-auto-recheck): a red check failing
+            # only on them is rechecked once, then quarantined with a fix entry filed.
+            flakes=StoredFlakes(connect),
         ),
         MergeAdapter(
             github,

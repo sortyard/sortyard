@@ -77,6 +77,7 @@ from typing import Any, ClassVar, Protocol, TypeVar
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from sortyard.flakes import FlakeRegistry
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
 from sortyard.kernel.item import (
@@ -138,6 +139,15 @@ ASKED, REFUSED = "asked", "refused"
 # evidence (`hiccup`): the failed attempt ran the change's own workflow file, every failed step
 # is one of `INFRA_ACTIONS`, and every other step of the job succeeded with no continue-on-error.
 INFRA = "infrastructure"
+# A red check whose failed tests are all registered flakes (sy-flake-auto-recheck): rechecked once
+# on the re-run ledger at the first strike (the look waits, `flake: re-run requested`), and, once
+# each is quarantined at its second strike, not red on them. The look's detail names the strikes
+# by test (`FLAKES`) and the tests quarantined (`QUARANTINED`).
+FLAKE = "flake"
+FLAKE_ASKED = "flake: re-run requested"
+FLAKE_QUARANTINED = "flake: quarantined"
+FLAKES = "flakes"
+QUARANTINED = "quarantined"
 INFRA_ASKED = "infrastructure: re-run requested"
 INFRA_ACTIONS = re.compile(
     r"actions/(checkout|upload-artifact|cache(/save|/restore)?|setup-[\w.-]+)@\S+"
@@ -1584,10 +1594,12 @@ class CiAdapter(_Adapter):
         count: Count = lambda call, key, head, said: None,
         durations: Durations = lambda repository, base, head, runs: None,
         reruns: Reruns | None = None,
+        flakes: FlakeRegistry | None = None,
     ) -> None:
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
         self._reruns: Reruns = MemoryReruns() if reruns is None else reruns
+        self._flakes = flakes
 
     def head_green(self, tenant: str, item: str, head: str) -> dict[str, Any] | None:
         """The green record of `head` when it is the item's pull request's head and its required
@@ -1675,6 +1687,9 @@ class CiAdapter(_Adapter):
                 # infrastructure steps, on GitHub's evidence: not a result of the change either.
                 runs = [run for run in ran.values() if run.failed]
                 return self._rerun(call, stay, target, pull, runs, seen, named, proven)
+            flaky = self._flaky(call, stay, token, target, pull, names, ran, seen, named)
+            if flaky is not None:
+                return flaky
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
@@ -1889,6 +1904,7 @@ class CiAdapter(_Adapter):
         seen: dict[str, Any],
         named: dict[str, bool],
         infrastructure: Mapping[str, str] | None = None,
+        kind: str | None = None,
     ) -> Observation:
         """A head whose failed checks were all cancelled, or (`infrastructure`, what proves it
         by check) failed only at GitHub infrastructure steps beside any cancelled: each such run
@@ -1963,7 +1979,7 @@ class CiAdapter(_Adapter):
                 with suppress(TypeError, ValueError):
                     count = max(0, int(before.get("count") or 0))
             count += changed
-        kind = f"{INFRA}: " if infrastructure else "cancelled: "
+        kind = kind or (f"{INFRA}: " if infrastructure else "cancelled: ")
         why = kind + "; ".join(dict.fromkeys(said))
         more: dict[str, Any] = {INFRA: dict(infrastructure)} if infrastructure else {}
         return _waiting(
@@ -1975,6 +1991,59 @@ class CiAdapter(_Adapter):
             rerun=sorted(run for run, (_, status) in kept.items() if status != REFUSED),
             **{RERUNS: {"head": head, "count": count, "said": text}},
         )
+
+    def _flaky(
+        self,
+        call: Payload,
+        stay: Mapping[str, Any],
+        token: Token,
+        target: Target,
+        pull: Pull,
+        names: list[str],
+        ran: Mapping[str, Check],
+        seen: dict[str, Any],
+        named: dict[str, bool],
+    ) -> Observation | None:
+        """A red head whose failed tests are all registered flakes (sy-flake-auto-recheck, owner
+        I141: two strikes, then quarantine and a fix entry the same day). Each failed test's
+        failure in its check run is a strike on the registry. While any of them is under its
+        second strike the failed checks are rechecked once (the re-run ledger's, as a cancelled
+        run's) and the look waits (`FLAKE_ASKED`); once every one is quarantined (its fix entry
+        filed with the strike that did it) the head is not red on them: green when the head's
+        other checks passed, else the look waits on them. None (red as before) with no registry,
+        an unread or partial read, a check naming no failed test, or any failed test not
+        registered: that failure is a fix's and, with no progress, a person's."""
+        if self._flakes is None or not names:
+            return None
+        runs = [ran.get(name) for name in names]
+        if not all(run is not None and run.failed and run.id for run in runs):
+            return None
+        red = self._red(call, token, target, pull, names)
+        output = red["output"]
+        if not readable(output) or not every_test(output, names):
+            return None
+        ours = test_ids(output, names)
+        if not all(ours.get(name) for name in names):
+            return None
+        tests = set().union(*(ours[name] for name in names))
+        if not all(self._flakes.known(test) is not None for test in tests):
+            return None
+        struck = {}
+        for name in names:
+            run = ran[name]
+            for test in sorted(ours[name]):
+                struck[test] = self._flakes.strike(test, target.repository, run.id, pull.head)
+        quarantined = sorted(test for test, flake in struck.items() if flake.quarantined)
+        strikes = {test: flake.strikes for test, flake in sorted(struck.items())}
+        about = {FLAKES: strikes, QUARANTINED: quarantined}
+        if len(quarantined) == len(struck):
+            others = [run for name, run in ran.items() if name not in names]
+            if all(run.done and not run.failed for run in others):
+                return Observation("green", {**seen, **named, **about, "checks": names})
+            return _waiting(f"{FLAKE_QUARANTINED}; other checks pending", **seen, **named, **about)
+        failed = [ran[name] for name in names]
+        looked = self._rerun(call, stay, target, pull, failed, seen, named, kind=f"{FLAKE}: ")
+        return Observation(looked.outcome, {**looked.detail, **about})
 
     @staticmethod
     def _claimed(run: Check, status: str) -> str:

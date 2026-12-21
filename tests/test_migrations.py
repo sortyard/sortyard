@@ -51,7 +51,7 @@ FIRST = ["installation", "workspace"]
 # item the kernel's meter has counted (migration 0044), and the notification outbox
 # (migration 0045), and the connector registry's connections (migration 0047), and budgets
 # (migration 0050), and requests for a console view (migration 0051), and the merge queue's
-# state of each item's heads (migration 0053).
+# state of each item's heads (migration 0053), and the flake registry (migration 0056).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -78,6 +78,9 @@ INFRASTRUCTURE = {
     "check_run_read",
     "check_run_duration",
     "check_rerun",
+    "flake",
+    "flake_strike",
+    "flake_fix",
     "principal",
     "workspace_member",
     "acting_identity",

@@ -19,6 +19,8 @@ real; only the owners are scripted, with replies in the shapes the worker gives 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import datetime
 import functools
 import json
 import pathlib
@@ -907,3 +909,156 @@ def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
     )
     passed = plain.author({"tenant": WS, "item": "x", "state": "drafting", "dispatch": 2})
     assert passed is not None and passed["outcome"] == "change"
+
+
+# --- sy-flake-auto-recheck: a red check failing only on known flakes is not a person's stop ------
+#
+# Owner I141 (two strikes, then quarantine and a fix entry the same day; never just rerun),
+# through the CI adapter (the checking stays' owner) against the strict fake GitHub, and the item
+# workflow it answers. CASE 1: a red check failing only on a registered flake is rechecked
+# automatically and a strike is recorded. CASE 2: at the second strike the test is quarantined, a
+# fix entry is filed the same day and the item goes on with no fix and no decision. CASE 3: a
+# failure not in the registry is red as today: a fix, and with no progress, a person's decision.
+
+FLAKY = "tests/test_widget.py::test_counts_to_ten"
+FLAKY_LOG = (
+    b"===================== short test summary info =====================\n"
+    + f"FAILED {FLAKY} - ConnectionResetError: peer reset\n".encode()
+    + b"=============== 1 failed, 12 passed in 1.00s ===============\n"
+)
+OWN_LOG = (
+    b"===================== short test summary info =====================\n"
+    + b"FAILED tests/test_widget.py::test_adds - AssertionError: 3 != 4\n"
+    + b"=============== 1 failed, 12 passed in 1.00s ===============\n"
+)
+FLAKE_TODAY = datetime.date(2026, 12, 21)
+
+
+def _red_check(w: Any, head: str, log: bytes) -> None:
+    w.fake.check(w.repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=log)
+
+
+@contextlib.contextmanager
+def _flaky_pull(
+    log: bytes = FLAKY_LOG, registry: Any = None
+) -> Iterator[tuple[Any, Any, Any, str, Any]]:
+    """A pull request whose base requires `test`, red on its head with `log`; the CI adapter
+    keeps a flake registry (`registry`, else one in memory) where FLAKY is registered with no
+    strike."""
+    from sortyard.flakes import MemoryFlakeRegistry
+    from sortyard.lane.github import CiAdapter, MemoryReruns
+    from tests.test_ci_cancelled_rerun import Saved
+    from tests.test_red_carries_failure import world as github_world
+
+    with github_world() as w:
+        w.fake.granted["walwarden"]["actions"] = "write"
+        w.fake.protect(w.repo, "main", ["test"])
+        head = w.open().head
+        _red_check(w, head, log)
+        if registry is None:
+            registry = MemoryFlakeRegistry([FLAKY], today=lambda: FLAKE_TODAY)
+        registry.register(FLAKY)
+        saved = Saved()
+        ci = CiAdapter(
+            w.port, w.target_of, lambda: False, count=saved.count, reruns=MemoryReruns(),
+            flakes=registry,
+        )  # fmt: skip
+        yield w, ci, saved, head, registry
+
+
+def _look(ci: Any, saved: Any) -> Any:
+    from tests.test_ci_cancelled_rerun import look
+
+    return look(ci, saved)
+
+
+def test_flake_case_1_a_red_check_failing_only_on_a_registered_flake_is_rechecked() -> None:
+    from sortyard.lane.github import FLAKE_ASKED, FLAKES
+
+    with _flaky_pull() as (w, ci, saved, _, registry):
+        seen = _look(ci, saved)
+        assert seen.outcome is None  # not red: no fix and no person
+        assert seen.detail["waiting"] == FLAKE_ASKED
+        assert len(w.repo.reruns) == 1  # rechecked automatically, once
+        assert seen.detail[FLAKES] == {FLAKY: 1}
+        assert registry.known(FLAKY).strikes == 1 and not registry.known(FLAKY).quarantined
+        assert registry.fixes == []
+        # The same red run looked at again is not a second strike, nor a second recheck.
+        _look(ci, saved)
+        assert registry.known(FLAKY).strikes == 1 and len(w.repo.reruns) == 1
+
+
+def test_flake_case_2_the_second_strike_quarantines_files_a_fix_and_the_item_goes_on() -> None:
+    from sortyard.lane.github import QUARANTINED
+    from tests.test_ci_cancelled_rerun import TEN, OnGitHub
+    from tests.test_item_workflow import kernel
+
+    table = shipped()
+    with _flaky_pull() as (w, ci, saved, head, registry):
+        fails_again = functools.partial(_red_check, w, head, FLAKY_LOG)  # the recheck, red
+        fakes = OnGitHub(ci=ci, saved=saved, before=[lambda: None, fails_again])
+
+        async def scenario() -> None:
+            async with kernel(fakes, table) as k:
+                identifier = await k.start(table=table)
+                await k.idle_in(identifier, "checking")
+                await k.clock.advance(TEN)  # the next look: the recheck failed on the flake
+                await until(
+                    lambda: asyncio.sleep(0, fakes.states()),
+                    lambda states: "reviewing" in states,
+                    "reviewing",
+                )
+
+        asyncio.run(scenario())
+        states = fakes.states()
+        assert states[states.index("checking") + 1] == "reviewing"  # the item continues
+        assert "decision" not in states and not fakes.calls_for("fixing-checks")
+        assert fakes.looks[-1].outcome == "green"
+        assert fakes.looks[-1].detail[QUARANTINED] == [FLAKY]
+        assert len(w.repo.reruns) == 1  # rechecked once, never just rerun again
+        flake = registry.known(FLAKY)
+        assert flake.strikes == 2 and flake.quarantined
+        (fix,) = registry.fixes
+        assert fix["test"] == FLAKY and fix["filed"] == FLAKE_TODAY.isoformat()
+        assert fix["strikes"] == 2 and len(fix["runs"]) == 2
+
+
+def test_flake_case_3_an_unregistered_failure_is_red_as_today_and_nothing_is_rechecked() -> None:
+    with _flaky_pull(OWN_LOG) as (w, ci, saved, _, registry):
+        seen = _look(ci, saved)
+        # Red as today (a fix, and with no progress a person's decision), and nothing re-run.
+        assert seen.outcome == "red" and seen.detail["failed"] == ["test"]
+        assert w.repo.reruns == [] and registry.known(FLAKY).strikes == 0
+    # A registered flake beside a failure of the change's own is red as well.
+    with _flaky_pull(FLAKY_LOG + OWN_LOG) as (w, ci, saved, _, registry):
+        seen = _look(ci, saved)
+        assert seen.outcome == "red" and w.repo.reruns == []
+        assert registry.known(FLAKY).strikes == 0
+
+
+@requires_postgres
+def test_flake_strikes_quarantine_and_fix_entries_are_kept_in_the_database() -> None:
+    """The kernel's registry (migration 0056): the same two strikes, kept once per check run
+    across adapters (a restart), the fix entry filed with the quarantine, the same day."""
+    from sortyard.kernel.store import StoredFlakes
+    from sortyard.lane.github import CiAdapter, MemoryReruns
+    from tests.pg import migrated_database
+
+    for db in migrated_database():
+        connect = functools.partial(psycopg.connect, dbname=db.name, autocommit=True)
+        with _flaky_pull(registry=StoredFlakes(connect)) as (w, ci, saved, head, _):
+            assert StoredFlakes(connect).known("tests/test_other.py::test_x") is None
+            assert _look(ci, saved).outcome is None  # the first strike: rechecked
+            assert StoredFlakes(connect).known(FLAKY).strikes == 1
+            _red_check(w, head, FLAKY_LOG)  # the recheck fails on the flake again
+            again = CiAdapter(  # after a restart: the strikes are the database's
+                w.port, w.target_of, lambda: False, count=saved.count, reruns=MemoryReruns(),
+                flakes=StoredFlakes(connect),
+            )  # fmt: skip
+            assert _look(again, saved).outcome == "green"
+            assert _look(again, saved).outcome == "green"  # read again: no third strike
+            flake = StoredFlakes(connect).known(FLAKY)
+            assert flake is not None and flake.strikes == 2 and flake.quarantined
+            (fix,) = StoredFlakes(connect).fixes()
+            assert fix["test"] == FLAKY and fix["strikes"] == 2 and len(fix["runs"]) == 2
+            assert fix["filed"] == datetime.datetime.now(datetime.UTC).date().isoformat()
