@@ -910,3 +910,44 @@ def test_a_result_kept_only_in_the_log_is_read_though_a_sibling_pod_kept_another
         got = reader._whole(REVIEW_STAY, job, message, reply)
         assert got["outcome"] == "findings" and got["detail"][WHOLE] == WHOLE_BY_DIGEST, got
         assert len(got["detail"]["findings"]) == 25
+
+
+@requires_postgres
+@pytest.mark.parametrize("capped", [False, True])
+def test_a_succeeded_jobs_result_is_read_from_its_live_pod_before_the_collector_has_run(
+    api: Api, capped: bool
+) -> None:
+    """A succeeded Job's push termination message, naming its whole result's digest, is
+    readable while another container's status is still missing (its pod is not final), and
+    the background collector has not read it yet: nothing is kept apart and its kept log is
+    empty. The lane's reader brings the kept log up to the live pod first, as before, and is
+    given the matching body, verified, not result-unreadable (R9)."""
+    from sortyard.kernel.item import WHOLE, WHOLE_BY_DIGEST
+    from sortyard.lane.runtime import kept_whole_result
+
+    with FakeCluster() as cluster:
+        job, digest, body, message = _whole_case(api, cluster, capped=capped)
+        with cluster._lock:  # the agent container's status has not been reported yet
+            status = cluster._pod_of(job)["status"]
+            status["containerStatuses"] = [
+                made for made in status["containerStatuses"] if made["name"] != "agent"
+            ]
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        read = plain.results(job)
+        assert read is not None and not read.final and read.pods
+        assert read.pods[0].messages.get("push") == message
+        keeper = LogCollector(  # never run: the background collector has not reached the Job
+            jobs=plain, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (False, None)
+
+        def whole(tenant: str, item: str, dispatch: int, job: str, digest: str) -> Any:
+            return kept_whole_result(connect(api), keeper, tenant, item, dispatch, job, digest)
+
+        reader = _reader(keeper, whole)  # as the lane runtime wires it
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+        got = reader._whole(REVIEW_STAY, job, message, reply)
+        assert got["outcome"] == "findings" and got["detail"][WHOLE] == WHOLE_BY_DIGEST, got
+        assert len(got["detail"]["findings"]) == 25
+        # Kept apart, verified, by the digest the pod named: no later read can lose it.
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)

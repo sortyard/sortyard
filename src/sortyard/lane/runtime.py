@@ -1176,8 +1176,9 @@ def kept_whole_result(
     the one kept apart from its log (`LogCollector.whole_result`, read from the Job's pods when
     none is kept yet); when no kept record matches that digest, whatever other pods of the Job
     kept (the pod that named it may be gone from the listing, or the Job was collected before
-    0056), the full-result line the dispatch's kept log holds whose digest it is. None: none
-    matches (a person decides, R9); a failure to read the pods stands only when none does."""
+    0056), the full-result line whose digest it is that the dispatch's kept log holds, once
+    brought up to what the Job's live pods print now (as `full_log` does). None: none matches
+    (a person decides, R9); a failure to read the pods stands only when none does."""
     failed: Exception | None = None
     try:  # the kept one first, then read from the Job's pods when none is kept yet
         kept = collector.whole_result(tenant, item, dispatch, job, digest)
@@ -1187,6 +1188,18 @@ def kept_whole_result(
         return kept
     # Read the store again: a pod's verified result may have been kept before a sibling
     # pod's read failed; that one is the result, whatever the failure.
+    body = JobLogs(connect).result(tenant, item, dispatch, job, digest)[1]
+    if body is not None:
+        return body
+    # None kept: the kept log is brought up to what the Job's live pods print now, as before
+    # (a pod not yet final, a container's status still missing, is read too, and a whole
+    # result that read sees is kept apart by the digest its pod names), before anything is
+    # found missing: the background collector may not have read the Job yet (R9).
+    try:
+        JobLogs(connect).open(tenant, item, dispatch)  # as a collector pass opens it
+        collector.collect(tenant, item, dispatch, stay_open=True)
+    except Exception as error:  # its pods could not be read now
+        failed = failed or error
     body = JobLogs(connect).result(tenant, item, dispatch, job, digest)[1]
     if body is not None:
         return body
