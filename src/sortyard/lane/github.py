@@ -143,6 +143,9 @@ INFRA = "infrastructure"
 # The checking stay's detail key naming the registered flaky tests a red head failed on, each
 # with its strikes, quarantine and fix ticket (sy-flake-two-strikes-v2, `CiAdapter._flaky`).
 FLAKY = "flaky"
+# The wait of a look whose head would be green while a quarantined test's fix ticket is still
+# owed (its filing failed): the next look files it (`CiAdapter._file_flake_tickets`).
+OWED = "flaky: a quarantined test's fix ticket is not filed yet; filed on the next look"
 INFRA_ASKED = "infrastructure: re-run requested"
 INFRA_ACTIONS = re.compile(
     r"actions/(checkout|upload-artifact|cache(/save|/restore)?|setup-[\w.-]+)@\S+"
@@ -1851,7 +1854,7 @@ class CiAdapter(_Adapter):
         ran: dict[str, Check] = {}
         every: list[Check] = []
         wanted_all: list[str] = []
-        self._file_flake_tickets(call, target)
+        _, owed = self._file_flake_tickets(call, target)
         state, names, named = self._checks(
             token, target, pull, ran, cancelled=True, every=every, wanted_out=wanted_all
         )
@@ -1973,6 +1976,8 @@ class CiAdapter(_Adapter):
                     return self._runless(call, pull, seen)
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
+        if owed:
+            return _waiting(OWED, **seen)
         return Observation("green", {**seen, **named, "checks": names})
 
     def _merged_from(self, token: Token, target: Target, pull: Pull) -> dict[str, Any]:
@@ -2189,17 +2194,22 @@ class CiAdapter(_Adapter):
             proven[run.name] = why
         return proven
 
-    def _file_flake_tickets(self, call: Payload, target: Target) -> dict[str, str]:
+    def _file_flake_tickets(self, call: Payload, target: Target) -> tuple[dict[str, str], bool]:
         """Every look files the fix ticket of each quarantined test with none (a filing that
-        failed before is retried here, on the next pass, whatever the head's checks say)."""
+        failed before is retried here, on the next pass, whatever the head's checks say). The
+        tickets filed now, and whether one is still owed (a filing failed): a look owing one
+        never reads green, so the item stays in checking, and its observer's ordinary pass
+        retries the filing, until the ticket is filed (or the stay's limit puts it to a
+        person); finding flake-ticket-retry-missing."""
         if self._flakes is None:
-            return {}
+            return {}, False
         try:
-            return self._flakes.file_tickets(
+            filed = self._flakes.file_tickets(
                 str(call["tenant"]), str(call["item"]), target.repository
             )
         except Exception:
-            return {}  # retried on the next look
+            return {}, True  # retried on the next look
+        return filed, False
 
     def _flaky(
         self,
@@ -2286,7 +2296,7 @@ class CiAdapter(_Adapter):
                 return None, red
         except Exception:
             return None, red
-        filed = self._file_flake_tickets(call, target)  # after the strike's commit
+        filed, owed = self._file_flake_tickets(call, target)  # after the strike's commit
         try:
             now = self._flakes.quarantined(tenant, item, repository, tests)
         except Exception:
@@ -2306,6 +2316,8 @@ class CiAdapter(_Adapter):
             if any(name not in ran or not ran[name].done or ran[name].failed for name in others):
                 why = "flaky: quarantined tests only (" + ", ".join(sorted(tests)) + ")"
                 return _waiting(why + "; checks pending", **seen, **{FLAKY: flaky}), red
+            if owed:
+                return _waiting(OWED, **seen, **{FLAKY: flaky}), red
             return Observation("green", {**seen, **named, "checks": wanted, FLAKY: flaky}), red
         waited = self._rerun(call, stay, target, pull, targets, seen, named)
         why = "flaky: registered flaky tests only (" + ", ".join(sorted(tests)) + "); "

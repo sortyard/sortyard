@@ -172,11 +172,18 @@ class StoredFlakes:
                 ).fetchall()
             ]
         filed: dict[str, str] = {}
+        failed: Exception | None = None
         for test in todo:
-            with self._connect() as conn, conn.transaction():
-                oid = self._file(conn, tenant, item, project, repository, test)
+            try:
+                with self._connect() as conn, conn.transaction():
+                    oid = self._file(conn, tenant, item, project, repository, test)
+            except Exception as error:  # this one is owed still; the others are tried
+                failed = failed or error
+                continue
             if oid is not None:
                 filed[test] = oid
+        if failed is not None:
+            raise failed  # a ticket is owed: the caller's look does not read green
         return filed
 
     def _file(

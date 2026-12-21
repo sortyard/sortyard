@@ -1180,12 +1180,14 @@ def test_flake_case_3_the_second_strike_seen_twice_or_filing_retried_files_one_t
             raise psycopg.OperationalError("the backlog is unreachable")
 
         monkeypatch.setattr(handlers, "create_backlog_entry", fail)
-        flaky_look(fw)
-        flaky_look(fw, fail=False)
+        owed = flaky_look(fw)  # quarantined, its ticket owed: the item stays in checking
+        assert owed.outcome is None and owed.detail["waiting"].startswith("flaky: ")
+        fw.w.fake.check(fw.w.repo, fw.head, "test", "success")  # the next check passes
+        still = flaky_look(fw, fail=False)
+        assert still.outcome is None and "fix ticket" in still.detail["waiting"]
         monkeypatch.undo()
         assert registry_row(fw)[:2] == (2, True) and registry_row(fw)[2] is None
         assert flake_tickets(fw) == []
-        fw.w.fake.check(fw.w.repo, fw.head, "test", "success")
         green = flaky_look(fw, fail=False)
         assert green.outcome == "green"
         ticket = registry_row(fw)[2]
@@ -1225,6 +1227,123 @@ def test_flake_case_4_an_unregistered_failure_is_red_as_today() -> None:
             assert flake_registry.register(conn, WS, "proj-a", REPO, long[:300])
         log = FLAKE_LOG.replace(FLAKE.encode(), long.encode())
         red_as_today(fw, flaky_look(fw, log))
+
+
+@requires_postgres
+def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_filed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sy-flake-two-strikes-v2, through the running kernel service and the shipped workflow
+    (findings flake-ticket-retry-missing and acceptance-not-user-flow): the item's check fails
+    on a registered flaky test, is re-run once by itself, fails on it again and the test is
+    quarantined. The backlog filing of its fix ticket fails, and the re-run after that passes:
+    the item stays in checking (no fix, no person) until the observer's ordinary pass files the
+    ticket, and only then goes on to its review."""
+    from sortyard.services import flake_registry
+
+    item = "FLAKE-1"
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            w.fake.granted["walwarden"]["actions"] = "write"
+            w.ci_held = True  # CI's reports on the head are this test's
+            with w.connect() as conn:
+                assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
+            assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+
+            def head() -> str | None:
+                pulls = [p for p in w.repo.pulls if p.open]
+                return str(pulls[0].head) if pulls else None
+
+            def fail() -> None:
+                said = {"title": "test", "summary": "1 failed"}
+                w.fake.check(w.repo, str(head()), "test", "failure", output=said, log=FLAKE_LOG)
+
+            try:
+                await drive(w, service, lambda: w.states()[item] == "checking", "checking")
+                fail()
+                await drive(w, service, lambda: len(w.repo.reruns) == 1, "the automatic recheck")
+                assert w.states()[item] == "checking"
+
+                def unreachable(*_: Any) -> None:
+                    raise psycopg.OperationalError("the backlog is unreachable")
+
+                monkeypatch.setattr(handlers, "create_backlog_entry", unreachable)
+                fail()  # the recheck failed on the flake again: the second strike
+                await drive(w, service, lambda: registry_row_w(w)[1], "quarantined")
+                w.fake.check(w.repo, str(head()), "test", "success")  # the next check passes
+                for _ in range(4):
+                    await service.run_pass()
+                    await w.turn()
+                # A ticket is owed: the item does not leave checking without it.
+                assert w.states()[item] == "checking", w.path(item)
+                assert registry_row_w(w)[2] is None
+                monkeypatch.undo()
+                await drive(w, service, lambda: "reviewing" in w.path(item), "the review")
+            finally:
+                await service.kill()
+            path = w.path(item)
+            assert "fixing-checks" not in path and "decision" not in path, path
+            assert len(w.repo.reruns) == 1  # one automatic recheck, no third run
+            strikes, quarantined, ticket = registry_row_w(w)
+            assert (strikes, quarantined) == (2, True) and ticket
+            entry = w.api.ws("GET", f"/backlog/{ticket}", "admin")
+            assert entry.status == 200 and FLAKE in entry.body["title"]
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_person(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An unregistered test failing on every head, through the running service: no automatic
+    recheck, a fix is sent, and the fix that cannot make it pass stops the item for a person
+    (a decision the queue shows as a person's), with no strike and no ticket."""
+    from sortyard.services import flake_registry
+
+    item = "FLAKE-2"
+    own = OWN_LOG
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None) as w:
+            w.fake.granted["walwarden"]["actions"] = "write"
+            with w.connect() as conn:
+                assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
+            w.red_always.add(item)
+            w.red_jobs[item] = [("pytest (1/1)", "failure", own)]
+            assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w, service, lambda: w.states()[item] in ("decision", "escalated"), "a person"
+                )
+            finally:
+                await service.kill()
+            path = w.path(item)
+            assert "fixing-checks" in path, path
+            assert w.repo.reruns == []  # never re-run automatically
+            assert registry_row_w(w) == (0, False, None)
+            queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer").body["items"]
+            (row,) = [row for row in queue if row["id"] == item]
+            assert row["owner"] == "person", row
+
+    asyncio.run(scenario())
+
+
+def registry_row_w(w: Any) -> tuple[int, bool, str | None]:
+    with w.connect() as conn:
+        row = conn.execute(
+            "SELECT strikes, quarantined_at IS NOT NULL, ticket FROM sortyard.flake_registry"
+            " WHERE test_id = %s",
+            (FLAKE,),
+        ).fetchone()
+    assert row is not None
+    return int(row[0]), bool(row[1]), row[2]
+
+
+REPO_F = "walwarden/app"
 
 
 # --- every path a closing answer takes is the policy's alone (I156) -----------------------------
