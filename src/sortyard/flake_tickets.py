@@ -3,16 +3,19 @@ of an item's scope, and the fix ticket filed for a test quarantined at its secon
 
 A test is a known flake of a scope only where the flake-signatures definition that applies to
 the scope's project (the project's latest, else the workspace's: `definitions.resolve`, the
-operator API's own registry) names it with an output pattern found in what it failed with
-(`sortyard.flakes.match`: never on a test id alone). The fix entry is filed as an open backlog
-entry of that project, in the strike's own transaction, under an id of the scope and test: a
-retried strike finds it filed and files no second one.
+operator API's own registry) names it, for the scope's repository, with an output pattern found
+in what it failed with (`sortyard.flakes.match_bounded`: never on a test id alone, and with an
+execution bound). The fix entry is filed as an open backlog entry of that project, in the
+strike's own transaction: a retried strike finds the entry this filer made for the scope and
+test (by its create Event's actor, project and repository, never by an id another writer can
+hold) and files no second one.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -31,22 +34,47 @@ RANK_STEP = 1024.0
 
 def registered(connect: Connect) -> Callable[[FlakeScope, str, str], bool]:
     """Whether `test`, failing with `output`, is a known flake of `scope`: its project's
-    flake-signatures definition has a signature of it whose pattern the output matches."""
+    flake-signatures definition has a signature of it, naming the scope's repository, whose
+    pattern the output matches. A signature of another repository of the project, or of none,
+    registers nothing here. The operator's pattern runs with an execution bound
+    (`flakes.match_bounded`): one that does not finish in time is no match, and the failure
+    goes to a person as before."""
 
     def known(scope: FlakeScope, test: str, output: str) -> bool:
+        if not scope.repository:
+            return False
         with connect() as conn:
             found = definitions.resolve(
                 conn, scope.workspace, definitions.FLAKE_SIGNATURES, scope.project or None
             )
-        return flakes.match(found.record or {}, test, output) is not None
+        matched = flakes.match_bounded(
+            found.record or {}, test, output, repository=scope.repository
+        )
+        return matched is not None
 
     return known
 
 
 def entry_id(scope: FlakeScope, test: str) -> str:
-    """The fix entry's backlog id: one per scope and test, so a retry files none again."""
+    """The fix entry's preferred backlog id, of the scope and test. Where another row holds it
+    (`file_fix`), the entry is filed under a fresh id instead."""
     digest = hashlib.sha256(json.dumps([*scope.key, test]).encode()).hexdigest()[:16]
     return f"flake-fix-{digest}"
+
+
+# The scope's own fix entry of a test: a backlog entry of the scope's project and repository,
+# for that test, that this filer created (its create Event's actor is ACTOR). An entry any other
+# writer made, or one of another project or repository, is never taken for it.
+_FILED = (
+    "SELECT b.id FROM sortyard.backlog_entry AS b"
+    " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
+    "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
+    "   AND e.doc->'actor' = %s"
+    " WHERE b.workspace_id = %s AND b.project_id = %s AND b.repository = %s"
+    "   AND b.spec->'flake'->>'test' = %s AND b.spec->'flake'->>'project' = %s"
+    "   AND b.spec->'flake'->>'repository' = %s"
+    " ORDER BY b.created_at LIMIT 1"
+)
 
 
 def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | None:
@@ -55,20 +83,39 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
     it in (the entry is kept in the registry's flake_fix either way)."""
     if not scope.project:
         return None
-    oid = entry_id(scope, str(entry["test"]))
+    test = str(entry["test"])
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        ("flake-fix:" + json.dumps([*scope.key, test]),),
+    )
+    filed = conn.execute(
+        _FILED,
+        (
+            Jsonb(ACTOR),
+            scope.workspace,
+            scope.project,
+            scope.repository,
+            test,
+            scope.project,
+            scope.repository,
+        ),
+    ).fetchone()
+    if filed is not None:
+        return str(filed[0])  # filed before (a retried strike): one ticket per test
+    oid = entry_id(scope, test)
     handlers.claim_id(conn, scope.workspace, oid)
-    if conn.execute(
-        "SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = %s"
-        " UNION ALL SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s",
-        (scope.workspace, oid, scope.workspace, oid),
-    ).fetchone():
-        return oid  # filed before (a retried strike): one ticket per test
+    if _taken(conn, scope.workspace, oid):
+        # Another row (any item or entry, of any project) holds the id: it is not this
+        # ticket, so the ticket takes a fresh id of its own.
+        oid = f"{oid}-{secrets.token_hex(4)}"
+        handlers.claim_id(conn, scope.workspace, oid)
+        if _taken(conn, scope.workspace, oid):
+            raise RuntimeError(f"flake fix entry id {oid} is taken")
     where = conn.execute(
         "SELECT lane, base FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
         (scope.workspace, scope.item),
     ).fetchone()
     lane, base = where if where is not None else (None, None)
-    test = str(entry["test"])
     path = test.split("::", 1)[0]
     title = str(entry["title"])
     spec = {
@@ -122,7 +169,7 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
         ),
     ).fetchone()
     if row is None:
-        return oid
+        raise RuntimeError(f"flake fix entry id {oid} is taken")
     after = {
         "id": oid,
         **asked,
@@ -146,3 +193,15 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
         channel="system",
     )
     return oid
+
+
+def _taken(conn: Conn, workspace: str, oid: str) -> bool:
+    """Whether any backlog entry or item of the workspace holds the id `oid`."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = %s"
+            " UNION ALL SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            (workspace, oid, workspace, oid),
+        ).fetchone()
+        is not None
+    )

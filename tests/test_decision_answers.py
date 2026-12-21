@@ -933,21 +933,36 @@ OWN_LOG = (
     + b"FAILED tests/test_widget.py::test_adds - AssertionError: 3 != 4\n"
     + b"=============== 1 failed, 12 passed in 1.00s ===============\n"
 )
-FLAKY_SIGNATURE = (
-    f"[[signature]]\ntest = {FLAKY!r}\npattern = 'ConnectionResetError'\n"
-    "evidence = 'Fails about one run in forty on the shared runner (SORTYARD-302).'\n"
-)
+FLAKY_REPO = "walwarden/app"
+
+
+def _signature(pattern: str = "ConnectionResetError", repository: str | None = FLAKY_REPO) -> str:
+    """A flake-signatures text registering FLAKY failing with `pattern`, for `repository`."""
+    return (
+        f"[[signature]]\ntest = {FLAKY!r}\npattern = {pattern!r}\n"
+        "evidence = 'Fails about one run in forty on the shared runner (SORTYARD-302).'\n"
+        + (f"repository = {repository!r}\n" if repository is not None else "")
+    )
+
+
+FLAKY_SIGNATURE = _signature()
 FLAKE_TODAY = datetime.date(2026, 12, 21)
 
 
 def _signatures(text: str = FLAKY_SIGNATURE) -> Any:
     """Registration as the operator API checks a flake-signatures text, matched as the runtime
-    matches it (`sortyard.flakes.match`, never on a test id alone)."""
+    matches it (`sortyard.flake_tickets.registered`: for the scope's repository only, by a
+    bounded match, never on a test id alone)."""
     from sortyard import definitions, flakes
 
     errors, record = definitions.check(definitions.FLAKE_SIGNATURES, text)
     assert errors == [] and record is not None
-    return lambda scope, test, output: flakes.match(record, test, output) is not None
+
+    def registered(scope: Any, test: str, output: str) -> bool:
+        found = flakes.match_bounded(record, test, output, repository=scope.repository)
+        return found is not None
+
+    return registered
 
 
 #: The job's steps: only the step that ran the tests failed.
@@ -1102,6 +1117,42 @@ def test_flake_case_3_an_unregistered_failure_is_red_as_today_and_nothing_is_rec
         assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
 
 
+@pytest.mark.parametrize(
+    "text",
+    [_signature(repository="walwarden/other"), _signature(repository=None)],
+    ids=["another-repository", "no-repository"],
+)
+def test_flake_case_3_a_signature_of_another_repository_registers_nothing(text: str) -> None:
+    """A signature registers its test only for the repository it names: in a project of more
+    than one repository, another repository's (or no repository's) signature of the same test
+    id and output is not this repository's flake, and its failure is red as today."""
+    from sortyard.kernel.flake_registry import MemoryFlakeRegistry
+
+    registry = MemoryFlakeRegistry(registered=_signatures(text), today=lambda: FLAKE_TODAY)
+    with _flaky_pull(registry=registry) as (w, ci, saved, _, registry):
+        assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
+        assert _state(registry, ci, w) is None
+
+
+def test_flake_case_3_a_costly_signature_pattern_is_bounded_and_red_as_today() -> None:
+    """An operator's pattern that backtracks without end on the failure's output is cut off at
+    its bound (`sortyard.flakes.MATCH_SECONDS`): the look comes back, the failure is red as
+    today and nothing is re-run."""
+    import time
+
+    from sortyard import flakes
+    from sortyard.kernel.flake_registry import MemoryFlakeRegistry
+
+    costly = _signature(pattern="(a+)+$")
+    log = FLAKY_LOG.replace(b"ConnectionResetError: peer reset", b"a" * 64 + b"!")
+    registry = MemoryFlakeRegistry(registered=_signatures(costly), today=lambda: FLAKE_TODAY)
+    with _flaky_pull(log, registry=registry) as (w, ci, saved, _, registry):
+        started = time.monotonic()
+        assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
+        assert time.monotonic() - started < flakes.MATCH_SECONDS + 20
+        assert _state(registry, ci, w) is None
+
+
 def test_flake_case_3_a_failed_build_step_beside_the_flake_is_red_as_today() -> None:
     """A registered flake's summary does not explain another failed step of the same job."""
     with _flaky_pull() as (w, ci, saved, head, registry):
@@ -1143,6 +1194,16 @@ def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticke
         adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", asked)
         assert adopted.status == 201, adopted.body
         admit(api, "ITEM-1", "proj-a")
+        # A writer of another project occupies the ticket's preferred id: never taken for it.
+        from sortyard.kernel.flake_registry import FlakeScope
+
+        taken = flake_tickets.entry_id(FlakeScope(WS, "proj-a", FLAKY_REPO), FLAKY)
+        squat = {
+            "id": taken, "project_id": "proj-b", "title": "Not a flake fix", "lane": LANE.name,
+            "spec": SPEC,
+        }  # fmt: skip
+        occupied = api.ws("POST", "/backlog", "operator", squat)
+        assert occupied.status == 201, occupied.body
 
         def stored(conninfo: str = api.conninfo) -> StoredFlakes:
             connect = functools.partial(psycopg.connect, conninfo, autocommit=True)
@@ -1167,7 +1228,8 @@ def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticke
             ticket = api.ws("GET", f"/backlog/{fix['backlog_id']}", "viewer")
             assert ticket.status == 200, ticket.body
             assert ticket.body["project_id"] == "proj-a" and ticket.body["state"] == "open"
-            assert FLAKY in ticket.body["title"]
+            assert FLAKY in ticket.body["title"] and fix["backlog_id"] != taken
+            assert ticket.body["repository"] == FLAKY_REPO
             with api.db() as conn:
                 counted = conn.execute(
                     "SELECT count(*) FROM sortyard.backlog_entry WHERE source LIKE 'flake:%'"
@@ -1178,5 +1240,14 @@ def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticke
         with _flaky_pull(registry=stored()) as (w, ci, saved, _, _):
             stay = {"outcomes": ["green", "red"]}
             call = {"tenant": WS, "item": "ITEM-2", "state": "checking", "dispatch": 4}
+            seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
+            assert seen.outcome == "red" and w.repo.reruns == []
+        # The same test in a project whose signature names another of its repositories: red.
+        other = {"text": _signature(repository="walwarden/other"), "project_id": "proj-b"}
+        adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", other)
+        assert adopted.status == 201, adopted.body
+        admit(api, "ITEM-3", "proj-b")
+        with _flaky_pull(registry=stored()) as (w, ci, saved, _, _):
+            call = {"tenant": WS, "item": "ITEM-3", "state": "checking", "dispatch": 4}
             seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
             assert seen.outcome == "red" and w.repo.reruns == []

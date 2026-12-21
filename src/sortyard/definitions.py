@@ -92,7 +92,8 @@ ALL_KINDS = (*KINDS, DEPENDENCY_SET)
 #: The image's flake signatures: none.
 FLAKE_SIGNATURES_TEXT = (
     "# Known-flake signatures: [[signature]] entries, each with test (the test id), pattern (a\n"
-    "# regular expression found in the check's output) and evidence (what made it known-flaky).\n"
+    "# regular expression found in the check's output), evidence (what made it known-flaky)\n"
+    "# and repository (owner/name: the repository whose checks it is a known flake of).\n"
     "# The image's default has none.\n"
 )
 #: The longest pattern and evidence a signature holds, in characters.
@@ -602,7 +603,8 @@ def _route_text(route: list[str]) -> str:
 
 def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of a flake-signatures text, each signature named by its index (from 1),
-    and its record ({"signatures": [{test, pattern, evidence}, ...]}) when it breaks none."""
+    and its record ({"signatures": [{test, pattern, evidence[, repository]}, ...]}) when it
+    breaks none."""
     try:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
@@ -616,17 +618,20 @@ def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
     if not isinstance(entries, list):
         return [*errors, "signature is a list of [[signature]] tables"], None
     signatures: list[dict[str, str]] = []
-    seen: dict[tuple[str, str], int] = {}
+    seen: dict[tuple[str, str, str], int] = {}
     for index, entry in enumerate(entries, start=1):
         where = f"signature {index}"
         if not isinstance(entry, dict):
             errors.append(f"{where}: is not a table")
             continue
         errors += [
-            f"{where}: unknown key {key!r} (test, pattern, evidence)"
+            f"{where}: unknown key {key!r} (test, pattern, evidence, repository)"
             for key in entry
-            if key not in ("test", "pattern", "evidence")
+            if key not in ("test", "pattern", "evidence", "repository")
         ]
+        repository = entry.get("repository")
+        if repository is not None and (not isinstance(repository, str) or not repository.strip()):
+            errors.append(f"{where}: repository is the test's repository (owner/name), a string")
         test, pattern, evidence = (entry.get(k) for k in ("test", "pattern", "evidence"))
         if not isinstance(test, str) or not test.strip():
             errors.append(f"{where}: test is the failed test's id, a non-empty string")
@@ -647,11 +652,16 @@ def _signature_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         elif len(evidence) > EVIDENCE_LIMIT:
             errors.append(f"{where}: evidence is longer than {EVIDENCE_LIMIT} characters")
         if isinstance(test, str) and isinstance(pattern, str):
-            first = seen.setdefault((test, pattern), index)
+            first = seen.setdefault((test, pattern, str(repository or "")), index)
             if first != index:
                 errors.append(f"{where}: the same test and pattern as signature {first}")
         if isinstance(test, str) and isinstance(pattern, str) and isinstance(evidence, str):
-            signatures.append({"test": test, "pattern": pattern, "evidence": evidence})
+            signature = {"test": test, "pattern": pattern, "evidence": evidence}
+            if isinstance(repository, str):
+                # The repository the test is a flake of: the flake registry registers a test
+                # only for the repository its signature names (sy-flake-auto-recheck).
+                signature["repository"] = repository
+            signatures.append(signature)
     return errors, (None if errors else {"signatures": signatures})
 
 

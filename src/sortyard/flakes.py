@@ -11,9 +11,19 @@ output, never where the pattern would match any output (empty output included).
 from __future__ import annotations
 
 import itertools
+import json
 import re
+import subprocess
+import sys
 from collections.abc import Mapping
 from typing import Any
+
+#: The longest a bounded match (`match_bounded`) may run, in seconds, all of its signatures
+#: together: an operator's pattern can cost unbounded time on a crafted output, and a match runs
+#: in the shared kernel's sequential observer pass.
+MATCH_SECONDS = 2.0
+#: The most output a bounded match reads, in characters (its tail: where a failure is said).
+OUTPUT_LIMIT = 256 * 1024
 
 
 def match(record: Mapping[str, Any], test: str, output: str) -> Mapping[str, Any] | None:
@@ -42,6 +52,66 @@ def match(record: Mapping[str, Any], test: str, output: str) -> Mapping[str, Any
                 matched: Mapping[str, Any] = signature
                 return matched
     return None
+
+
+def match_bounded(
+    record: Mapping[str, Any],
+    test: str,
+    output: str,
+    *,
+    repository: str | None = None,
+    seconds: float = MATCH_SECONDS,
+) -> Mapping[str, Any] | None:
+    """`match`, run with an execution bound: in a child process that is killed after `seconds`.
+    Only the signatures of `test` (and, where `repository` is given, of that repository: a
+    signature that names none, or another, is not this repository's) go to the child, and only
+    the tail of `output` (`OUTPUT_LIMIT`). A match that does not finish in time, or a child that
+    fails, is no match: the failure is not a known flake, and it goes to a person as before."""
+    signatures = [
+        dict(signature)
+        for signature in record.get("signatures", ())
+        if isinstance(signature, Mapping)
+        and signature.get("test") == test
+        and (repository is None or signature.get("repository") == repository)
+    ]
+    if not signatures:
+        return None
+    asked = json.dumps({"signatures": signatures, "test": test, "output": output[-OUTPUT_LIMIT:]})
+    try:
+        done = subprocess.run(
+            # This very file, run as a script (it imports only the standard library), so the
+            # child runs the caller's matcher whatever sortyard is installed.
+            [sys.executable, "-I", "-c", _RUN_SELF, __file__],
+            input=asked,
+            capture_output=True,
+            text=True,
+            timeout=seconds,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        index = json.loads(done.stdout)
+    except ValueError:
+        return None
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(signatures):
+        return None
+    matched: Mapping[str, Any] = signatures[index]
+    return matched
+
+
+_RUN_SELF = "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')"
+
+
+def _child() -> None:
+    """The child of `match_bounded`: the index of the matching signature, or null, on stdout."""
+    asked = json.loads(sys.stdin.read())
+    signatures = asked["signatures"]
+    found = match({"signatures": signatures}, asked["test"], asked["output"])
+    index = next((n for n, s in enumerate(signatures) if s is found), None)
+    sys.stdout.write(json.dumps(index))
 
 
 def _alternatives(pattern: str) -> list[re.Pattern[str]]:
@@ -111,3 +181,7 @@ def _top_level_bars(text: str) -> list[int] | None:
             bars.append(position)
         position += 1
     return bars if depth == 0 else None
+
+
+if __name__ == "__main__":
+    _child()
