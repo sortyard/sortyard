@@ -567,6 +567,9 @@ def entry(
     return {
         "index": at,  # the check's place in `failed`, which has every name whole
         **whole,
+        # The check run this entry was read from: what it says is that execution's, never a
+        # later run's of the same name (sy-flake-auto-recheck binds a strike to it).
+        **({"run": run["id"]} if type(run.get("id")) is int else {}),
         "conclusion": clip(run.get("conclusion"), CONCLUSION),
         "title": clip(note + str(_said(said, "title")), room(TITLE)),
         "summary": clip(_said(said, "summary"), room(SUMMARY)),

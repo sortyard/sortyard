@@ -80,6 +80,7 @@ from typing import Any
 
 import psycopg
 
+from sortyard import flake_tickets
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
@@ -599,7 +600,9 @@ def build(
             reruns=StoredReruns(connect),
             # Known flaky tests and their strikes (sy-flake-auto-recheck): a red check failing
             # only on them is rechecked once, then quarantined with a fix entry filed.
-            flakes=StoredFlakes(connect),
+            # Registered by the scope's flake-signatures definition (the operator API's), matched
+            # on the failure's output; the second strike files the project's fix ticket.
+            flakes=StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix),
         ),
         MergeAdapter(
             github,

@@ -14,9 +14,11 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -25,7 +27,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
-from sortyard.kernel.flake_registry import STRIKES, Flake
+from sortyard.kernel.flake_registry import STRIKES, Flake, FlakeScope, fix_entry
 from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
@@ -352,48 +354,72 @@ def flakes_ready(conn: Conn) -> bool:
 
 
 class StoredFlakes:
-    """The flake registry (`sortyard.flakes.FlakeRegistry`) in sortyard.flake, flake_strike and
-    flake_fix (migration 0056): a strike is one transaction under the test's advisory lock, kept
-    once per (repository, check run), and the second strike quarantines the test and files its
-    fix entry in that same transaction. Before 0056 no test is registered: red is red."""
+    """The flake registry (`sortyard.kernel.flake_registry.FlakeRegistry`) in sortyard.flake,
+    flake_strike and flake_fix (migration 0056), each row the scope's (workspace, project,
+    repository): a test id of another scope is another test. Which tests are registered is the
+    scope's project's flake-signatures definition (`registered`, the caller's: the kernel reads
+    no definition). A strike is one transaction under the scope's test's advisory lock, kept once
+    per check run, and the second strike quarantines the test and files its fix entry in that
+    same transaction: `file_fix(conn, scope, entry)` files it as the project's ticket (its id)
+    in it too. Before 0056 no test is registered: red is red."""
 
-    def __init__(self, connect: Connect) -> None:
-        self._connect = connect
+    def __init__(
+        self,
+        connect: Connect,
+        registered: Callable[[FlakeScope, str, str], bool],
+        file_fix: Callable[[Conn, FlakeScope, Mapping[str, Any]], str | None] | None = None,
+    ) -> None:
+        self._connect, self._registered, self._file_fix = connect, registered, file_fix
 
-    def register(self, test: str) -> Flake:
+    def scope(self, workspace: str, item: str, repository: str) -> FlakeScope | None:
         with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO sortyard.flake (test) VALUES (%s) ON CONFLICT DO NOTHING", (test,)
-            )
-        flake = self.known(test)
-        assert flake is not None
-        return flake
+            row = conn.execute(
+                "SELECT COALESCE(project_id, '') FROM sortyard.item"
+                " WHERE workspace_id = %s AND id = %s",
+                (workspace, item),
+            ).fetchone()
+        return None if row is None else FlakeScope(workspace, str(row[0]), repository, item)
 
-    def known(self, test: str) -> Flake | None:
+    def known(self, scope: FlakeScope, test: str, output: str) -> Flake | None:
+        if not self._registered(scope, test, output):
+            return None
+        return self.state(scope, test) or Flake(test)
+
+    def state(self, scope: FlakeScope, test: str) -> Flake | None:
+        """The scope's kept state of `test` (None before its first strike)."""
         with self._connect() as conn:
             if not flakes_ready(conn):
                 return None
             row = conn.execute(
-                "SELECT strikes, quarantined_at IS NOT NULL FROM sortyard.flake WHERE test = %s",
-                (test,),
+                "SELECT strikes, quarantined_at IS NOT NULL FROM sortyard.flake"
+                " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)",
+                (*scope.key, test),
             ).fetchone()
         return None if row is None else Flake(test, int(row[0]), bool(row[1]))
 
-    def strike(self, test: str, repository: str, run: int, head: str) -> Flake:
+    def strike(self, scope: FlakeScope, test: str, run: int, head: str) -> Flake:
+        key = (*scope.key, test)
         with self._connect() as conn, conn.transaction():
             conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"sortyard.flake:{test}",)
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                ("sortyard.flake:" + json.dumps(key),),
+            )
+            conn.execute(
+                "INSERT INTO sortyard.flake (workspace_id, project_id, repository, test)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                key,
             )
             row = conn.execute(
-                "SELECT strikes, quarantined_at IS NOT NULL FROM sortyard.flake WHERE test = %s",
-                (test,),
+                "SELECT strikes, quarantined_at IS NOT NULL FROM sortyard.flake"
+                " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)",
+                key,
             ).fetchone()
-            if row is None:
-                raise KeyError(test)
+            assert row is not None
             struck = conn.execute(
-                "INSERT INTO sortyard.flake_strike (test, repository, run_id, head)"
-                " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING run_id",
-                (test, repository, run, head),
+                "INSERT INTO sortyard.flake_strike (workspace_id, project_id, repository, test,"
+                " run_id, item_id, head) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT DO NOTHING RETURNING run_id",
+                (*key, run, scope.item, head),
             ).fetchone()
             if struck is None:
                 return Flake(test, int(row[0]), bool(row[1]))
@@ -401,41 +427,49 @@ class StoredFlakes:
             if strikes >= STRIKES and not quarantined:
                 quarantined = True
                 runs = conn.execute(
-                    "SELECT repository, run_id, head FROM sortyard.flake_strike WHERE test = %s"
+                    "SELECT repository, run_id, head FROM sortyard.flake_strike"
+                    " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)"
                     " ORDER BY struck_at, run_id",
-                    (test,),
+                    key,
                 ).fetchall()
-                filed_on = conn.execute("SELECT (now() AT TIME ZONE 'UTC')::date").fetchone()
-                entry = {
-                    "kind": "flake-fix",
-                    "test": test,
-                    "strikes": strikes,
-                    "runs": [{"repository": r, "run": int(n), "head": h} for r, n, h in runs],
-                    "filed": str(filed_on[0]) if filed_on else "",
-                    "title": f"Fix the flaky test {test} (quarantined after {STRIKES} strikes)",
-                }
-                conn.execute(
-                    "INSERT INTO sortyard.flake_fix (test, entry) VALUES (%s, %s)"
-                    " ON CONFLICT DO NOTHING",
-                    (test, Jsonb(entry)),
+                (filed_on,) = conn.execute(
+                    "SELECT (now() AT TIME ZONE 'UTC')::date"
+                ).fetchone() or (None,)
+                listed = [{"repository": r, "run": int(n), "head": h} for r, n, h in runs]
+                entry = fix_entry(
+                    scope, test, strikes, listed, filed_on or datetime.now(UTC).date()
                 )
+                filed = conn.execute(
+                    "INSERT INTO sortyard.flake_fix (workspace_id, project_id, repository, test,"
+                    " entry) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING test",
+                    (*key, Jsonb(entry)),
+                ).fetchone()
+                if filed is not None and self._file_fix is not None:
+                    ticket = self._file_fix(conn, scope, entry)
+                    conn.execute(
+                        "UPDATE sortyard.flake_fix SET backlog_id = %s"
+                        " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)",
+                        (ticket, *key),
+                    )
             conn.execute(
                 "UPDATE sortyard.flake SET strikes = %s,"
                 " quarantined_at = CASE WHEN %s THEN COALESCE(quarantined_at, now()) END"
-                " WHERE test = %s",
-                (strikes, quarantined, test),
+                " WHERE (workspace_id, project_id, repository, test) = (%s, %s, %s, %s)",
+                (strikes, quarantined, *key),
             )
         return Flake(test, strikes, quarantined)
 
-    def fixes(self) -> list[dict[str, Any]]:
-        """The fix entries filed, oldest first."""
+    def fixes(self, workspace: str) -> list[dict[str, Any]]:
+        """The workspace's fix entries filed, oldest first, each with its ticket (`backlog_id`)."""
         with self._connect() as conn:
             if not flakes_ready(conn):
                 return []
             rows = conn.execute(
-                "SELECT entry FROM sortyard.flake_fix ORDER BY filed_at, test"
+                "SELECT entry, backlog_id FROM sortyard.flake_fix WHERE workspace_id = %s"
+                " ORDER BY filed_at, project_id, repository, test",
+                (workspace,),
             ).fetchall()
-        return [dict(entry) for (entry,) in rows]
+        return [{**dict(entry), "backlog_id": ticket} for entry, ticket in rows]
 
 
 # The branch the item's own latest push record (the audit entry `record_worker_acts` writes of

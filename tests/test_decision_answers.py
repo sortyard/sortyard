@@ -915,10 +915,12 @@ def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
 #
 # Owner I141 (two strikes, then quarantine and a fix entry the same day; never just rerun),
 # through the CI adapter (the checking stays' owner) against the strict fake GitHub, and the item
-# workflow it answers. CASE 1: a red check failing only on a registered flake is rechecked
-# automatically and a strike is recorded. CASE 2: at the second strike the test is quarantined, a
-# fix entry is filed the same day and the item goes on with no fix and no decision. CASE 3: a
-# failure not in the registry is red as today: a fix, and with no progress, a person's decision.
+# workflow it answers. A test is a known flake where the flake-signatures definition of the item's
+# scope names it with a pattern its failure output matches. CASE 1: a red check failing only on a
+# registered flake is rechecked automatically and a strike is recorded. CASE 2: at the second
+# strike the test is quarantined, a fix entry is filed the same day and the item goes on with no
+# fix and no decision. CASE 3: a failure not in the registry is red as today: a fix, and with no
+# progress, a person's decision.
 
 FLAKY = "tests/test_widget.py::test_counts_to_ten"
 FLAKY_LOG = (
@@ -931,20 +933,43 @@ OWN_LOG = (
     + b"FAILED tests/test_widget.py::test_adds - AssertionError: 3 != 4\n"
     + b"=============== 1 failed, 12 passed in 1.00s ===============\n"
 )
+FLAKY_SIGNATURE = (
+    f"[[signature]]\ntest = {FLAKY!r}\npattern = 'ConnectionResetError'\n"
+    "evidence = 'Fails about one run in forty on the shared runner (SORTYARD-302).'\n"
+)
 FLAKE_TODAY = datetime.date(2026, 12, 21)
 
 
-def _red_check(w: Any, head: str, log: bytes) -> None:
-    w.fake.check(w.repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=log)
+def _signatures(text: str = FLAKY_SIGNATURE) -> Any:
+    """Registration as the operator API checks a flake-signatures text, matched as the runtime
+    matches it (`sortyard.flakes.match`, never on a test id alone)."""
+    from sortyard import definitions, flakes
+
+    errors, record = definitions.check(definitions.FLAKE_SIGNATURES, text)
+    assert errors == [] and record is not None
+    return lambda scope, test, output: flakes.match(record, test, output) is not None
+
+
+#: The job's steps: only the step that ran the tests failed.
+TEST_STEPS = (("Set up job", "success"), ("Install", "success"), ("Test", "failure"))
+#: The tests failed, and so did an independent build step of the same job.
+BUILD_FAILED_TOO = (("Set up job", "success"), ("Build", "failure"), ("Test", "failure"))
+
+
+def _red_check(w: Any, head: str, log: bytes, name: str = "test", steps: Any = TEST_STEPS) -> None:
+    w.fake.check(
+        w.repo, head, name, "failure", output={"title": "T", "summary": "S"}, log=log,
+        steps=steps,
+    )  # fmt: skip
 
 
 @contextlib.contextmanager
 def _flaky_pull(
-    log: bytes = FLAKY_LOG, registry: Any = None
+    log: bytes = FLAKY_LOG, registry: Any = None, required: tuple[str, ...] = ("test",)
 ) -> Iterator[tuple[Any, Any, Any, str, Any]]:
-    """A pull request whose base requires `test`, red on its head with `log`; the CI adapter
-    keeps a flake registry (`registry`, else one in memory) where FLAKY is registered with no
-    strike."""
+    """A pull request whose base requires `required`, `test` red on its head with `log`; the CI
+    adapter keeps a flake registry (`registry`, else one in memory) where FLAKY is registered by
+    its signature, with no strike."""
     from sortyard.kernel.flake_registry import MemoryFlakeRegistry
     from sortyard.lane.github import CiAdapter, MemoryReruns
     from tests.test_ci_cancelled_rerun import Saved
@@ -952,24 +977,47 @@ def _flaky_pull(
 
     with github_world() as w:
         w.fake.granted["walwarden"]["actions"] = "write"
-        w.fake.protect(w.repo, "main", ["test"])
+        w.fake.protect(w.repo, "main", list(required))
         head = w.open().head
         _red_check(w, head, log)
         if registry is None:
-            registry = MemoryFlakeRegistry([FLAKY], today=lambda: FLAKE_TODAY)
-        registry.register(FLAKY)
+            registry = MemoryFlakeRegistry(registered=_signatures(), today=lambda: FLAKE_TODAY)
         saved = Saved()
         ci = CiAdapter(
-            w.port, w.target_of, lambda: False, count=saved.count, reruns=MemoryReruns(),
+            w.port, _any_tenant(w), lambda: False, count=saved.count, reruns=MemoryReruns(),
             flakes=registry,
         )  # fmt: skip
         yield w, ci, saved, head, registry
 
 
-def _look(ci: Any, saved: Any) -> Any:
-    from tests.test_ci_cancelled_rerun import look
+def _any_tenant(w: Any) -> Any:
+    """The world's one pull request (ITEM-1's), for an item of any workspace."""
+    import dataclasses
 
-    return look(ci, saved)
+    from tests.test_lane_github import TENANT
+
+    def target(tenant: str, item: str) -> Any:
+        found = w.target_of(TENANT, "ITEM-1")
+        return dataclasses.replace(found, branch=found.branch_of("ITEM-1"))
+
+    return target
+
+
+def _look(ci: Any, saved: Any, tenant: str | None = None) -> Any:
+    from tests.test_ci_cancelled_rerun import TABLE, look
+
+    if tenant is None:
+        return look(ci, saved)
+    stay = {"outcomes": sorted(TABLE.states["checking"].next)}
+    call = {"tenant": tenant, "item": "ITEM-1", "state": "checking", "dispatch": 4}
+    return ci.observe({**call, "cause": "outcome", "detail": saved.read({**call, "detail": stay})})
+
+
+def _state(registry: Any, ci: Any, w: Any) -> Any:
+    from tests.test_lane_github import TENANT
+
+    scope = registry.scope(TENANT, "ITEM-1", w.target_of(TENANT, "ITEM-1").repository)
+    return registry.state(scope, FLAKY)
 
 
 def test_flake_case_1_a_red_check_failing_only_on_a_registered_flake_is_rechecked() -> None:
@@ -981,11 +1029,12 @@ def test_flake_case_1_a_red_check_failing_only_on_a_registered_flake_is_rechecke
         assert seen.detail["waiting"] == FLAKE_ASKED
         assert len(w.repo.reruns) == 1  # rechecked automatically, once
         assert seen.detail[FLAKES] == {FLAKY: 1}
-        assert registry.known(FLAKY).strikes == 1 and not registry.known(FLAKY).quarantined
+        flake = _state(registry, ci, w)
+        assert flake.strikes == 1 and not flake.quarantined
         assert registry.fixes == []
         # The same red run looked at again is not a second strike, nor a second recheck.
         _look(ci, saved)
-        assert registry.known(FLAKY).strikes == 1 and len(w.repo.reruns) == 1
+        assert _state(registry, ci, w).strikes == 1 and len(w.repo.reruns) == 1
 
 
 def test_flake_case_2_the_second_strike_quarantines_files_a_fix_and_the_item_goes_on() -> None:
@@ -1015,12 +1064,25 @@ def test_flake_case_2_the_second_strike_quarantines_files_a_fix_and_the_item_goe
         assert "decision" not in states and not fakes.calls_for("fixing-checks")
         assert fakes.looks[-1].outcome == "green"
         assert fakes.looks[-1].detail[QUARANTINED] == [FLAKY]
+        assert fakes.looks[-1].detail["checks"] == ["test"]
         assert len(w.repo.reruns) == 1  # rechecked once, never just rerun again
-        flake = registry.known(FLAKY)
+        flake = _state(registry, ci, w)
         assert flake.strikes == 2 and flake.quarantined
         (fix,) = registry.fixes
         assert fix["test"] == FLAKY and fix["filed"] == FLAKE_TODAY.isoformat()
         assert fix["strikes"] == 2 and len(fix["runs"]) == 2
+
+
+def test_flake_case_2_a_quarantine_waits_on_a_required_check_that_has_not_reported() -> None:
+    from sortyard.lane.github import FLAKE_QUARANTINED
+
+    with _flaky_pull(required=("test", "lint")) as (w, ci, saved, head, registry):
+        _look(ci, saved)
+        _red_check(w, head, FLAKY_LOG)  # the recheck, red again: quarantined
+        seen = _look(ci, saved)
+        assert _state(registry, ci, w).quarantined
+        # `lint` has not reported: not green, whatever the quarantine.
+        assert seen.outcome is None and seen.detail["waiting"].startswith(FLAKE_QUARANTINED)
 
 
 def test_flake_case_3_an_unregistered_failure_is_red_as_today_and_nothing_is_rechecked() -> None:
@@ -1028,37 +1090,93 @@ def test_flake_case_3_an_unregistered_failure_is_red_as_today_and_nothing_is_rec
         seen = _look(ci, saved)
         # Red as today (a fix, and with no progress a person's decision), and nothing re-run.
         assert seen.outcome == "red" and seen.detail["failed"] == ["test"]
-        assert w.repo.reruns == [] and registry.known(FLAKY).strikes == 0
+        assert w.repo.reruns == [] and _state(registry, ci, w) is None
     # A registered flake beside a failure of the change's own is red as well.
     with _flaky_pull(FLAKY_LOG + OWN_LOG) as (w, ci, saved, _, registry):
         seen = _look(ci, saved)
         assert seen.outcome == "red" and w.repo.reruns == []
-        assert registry.known(FLAKY).strikes == 0
+        assert _state(registry, ci, w) is None
+    # The registered test failing otherwise than its signature says is not the flake.
+    other = FLAKY_LOG.replace(b"ConnectionResetError: peer reset", b"AssertionError: 9 != 10")
+    with _flaky_pull(other) as (w, ci, saved, _, registry):
+        assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
+
+
+def test_flake_case_3_a_failed_build_step_beside_the_flake_is_red_as_today() -> None:
+    """A registered flake's summary does not explain another failed step of the same job."""
+    with _flaky_pull() as (w, ci, saved, head, registry):
+        _red_check(w, head, FLAKY_LOG, steps=BUILD_FAILED_TOO)
+        assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
+        assert _state(registry, ci, w) is None
+
+
+def test_flake_state_is_the_scopes_own_never_another_workspaces() -> None:
+    """The same test id registered in two workspaces: one workspace's strikes are never the
+    other's, so a run in one cannot spend the other's strikes and have its failure waived."""
+    from sortyard.kernel.flake_registry import FlakeScope, MemoryFlakeRegistry
+
+    mine = FlakeScope("ws-mine", "proj", "walwarden/app", "ITEM-1")
+    theirs = FlakeScope("ws-theirs", "proj", "walwarden/app", "ITEM-1")
+    registry = MemoryFlakeRegistry(registered=lambda scope, test, out: scope == theirs or True)
+    registry.strike(theirs, FLAKY, 11, "h1")
+    assert registry.strike(theirs, FLAKY, 12, "h2").quarantined
+    assert registry.state(mine, FLAKY) is None
+    assert not registry.strike(mine, FLAKY, 13, "h3").quarantined  # its own first strike
 
 
 @requires_postgres
-def test_flake_strikes_quarantine_and_fix_entries_are_kept_in_the_database() -> None:
-    """The kernel's registry (migration 0056): the same two strikes, kept once per check run
-    across adapters (a restart), the fix entry filed with the quarantine, the same day."""
+def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticket() -> None:
+    """Through the operator API (a flake-signatures definition adopted for the project) and the
+    registry the runtime builds (migration 0056): the same two strikes, kept once per check run
+    across adapters (a restart), the quarantine and a fix ticket filed in the project's backlog
+    the same day, once. A workspace that registered nothing keeps the failure red."""
+    from sortyard import flake_tickets
+    from sortyard.api import handlers
     from sortyard.kernel.store import StoredFlakes
     from sortyard.lane.github import CiAdapter, MemoryReruns
-    from tests.pg import migrated_database
+    from tests.api_harness import WS, FakeStarts, running_api
+    from tests.test_definitions_follow_default import admit
+    from tests.worker_harness import LANE
 
-    for db in migrated_database():
-        connect = functools.partial(psycopg.connect, dbname=db.name, autocommit=True)
-        with _flaky_pull(registry=StoredFlakes(connect)) as (w, ci, saved, head, _):
-            assert StoredFlakes(connect).known("tests/test_other.py::test_x") is None
-            assert _look(ci, saved).outcome is None  # the first strike: rechecked
-            assert getattr(StoredFlakes(connect).known(FLAKY), "strikes", None) == 1
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
+        asked = {"text": FLAKY_SIGNATURE, "project_id": "proj-a"}
+        adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", asked)
+        assert adopted.status == 201, adopted.body
+        admit(api, "ITEM-1", "proj-a")
+
+        def stored(conninfo: str = api.conninfo) -> StoredFlakes:
+            connect = functools.partial(psycopg.connect, conninfo, autocommit=True)
+            return StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix)
+
+        with _flaky_pull(registry=stored()) as (w, ci, saved, head, _):
+            assert _look(ci, saved, WS).outcome is None  # the first strike: rechecked
+            assert len(w.repo.reruns) == 1
             _red_check(w, head, FLAKY_LOG)  # the recheck fails on the flake again
             again = CiAdapter(  # after a restart: the strikes are the database's
-                w.port, w.target_of, lambda: False, count=saved.count, reruns=MemoryReruns(),
-                flakes=StoredFlakes(connect),
+                w.port, _any_tenant(w), lambda: False, count=saved.count, reruns=MemoryReruns(),
+                flakes=stored(),
             )  # fmt: skip
-            assert _look(again, saved).outcome == "green"
-            assert _look(again, saved).outcome == "green"  # read again: no third strike
-            flake = StoredFlakes(connect).known(FLAKY)
-            assert flake is not None and flake.strikes == 2 and flake.quarantined
-            (fix,) = StoredFlakes(connect).fixes()
+            assert _look(again, saved, WS).outcome == "green"
+            assert _look(again, saved, WS).outcome == "green"  # read again: no third strike
+            fixes = stored().fixes(WS)
+            assert len(fixes) == 1
+            (fix,) = fixes
             assert fix["test"] == FLAKY and fix["strikes"] == 2 and len(fix["runs"]) == 2
             assert fix["filed"] == datetime.datetime.now(datetime.UTC).date().isoformat()
+            # The ticket: an open entry of the project's backlog, served by the backlog API.
+            ticket = api.ws("GET", f"/backlog/{fix['backlog_id']}", "viewer")
+            assert ticket.status == 200, ticket.body
+            assert ticket.body["project_id"] == "proj-a" and ticket.body["state"] == "open"
+            assert FLAKY in ticket.body["title"]
+            with api.db() as conn:
+                counted = conn.execute(
+                    "SELECT count(*) FROM sortyard.backlog_entry WHERE source LIKE 'flake:%'"
+                ).fetchone()
+            assert counted is not None and counted[0] == 1
+        # The same test in an item of a project with no signature: red, nothing re-run.
+        admit(api, "ITEM-2", "proj-b")
+        with _flaky_pull(registry=stored()) as (w, ci, saved, _, _):
+            stay = {"outcomes": ["green", "red"]}
+            call = {"tenant": WS, "item": "ITEM-2", "state": "checking", "dispatch": 4}
+            seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
+            assert seen.outcome == "red" and w.repo.reruns == []

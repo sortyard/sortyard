@@ -1476,6 +1476,51 @@ def test_ids(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:
     return found
 
 
+def _flake_evidence(
+    output: Any, names: Sequence[str], ran: Mapping[str, Check]
+) -> dict[str, dict[str, str]] | None:
+    """The failed tests of each failed check `names` with the text each failed with, for the
+    flake registry (sy-flake-auto-recheck), or None where the read does not prove that those
+    tests are the whole of the check's failure:
+
+    - each check's entry was read from the very check run the look lists for it (its `run`),
+      so a strike, a recheck and the evidence are one execution's;
+    - the read names every failed test (`EVERY_TEST`) and at least one;
+    - it is the check's own job's log (no test read from another job behind an aggregate check:
+      a recheck of the aggregate would not run that job again), and that job failed at one step
+      only, the one that ran the tests: a failed build or lint step beside it is unexplained."""
+    checks = output.get("checks") if isinstance(output, Mapping) else None
+    if not readable(output) or not every_test(output, names) or not isinstance(checks, list):
+        return None
+    found: dict[str, dict[str, str]] = {}
+    for entry in checks:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("failure"), Mapping):
+            return None
+        name = entry.get("check")
+        if not isinstance(name, str):
+            at = entry.get("index")
+            known = type(at) is int and 0 <= at < len(names)
+            name = names[at] if known and isinstance(at, int) else ""
+        if name not in names or name not in ran or entry.get("run") != ran[name].id:
+            return None
+        failure = entry["failure"]
+        steps, tests = failure.get("failed_steps"), failure.get("failed_tests")
+        if not isinstance(steps, list) or len(steps) != 1 or not isinstance(tests, list):
+            return None
+        log = str(entry.get("log") or "")
+        said: dict[str, str] = {}
+        for test in tests:
+            if not isinstance(test, Mapping) or not test.get("test") or test.get("job"):
+                return None
+            said[str(test["test"])] = "\n".join(
+                [json.dumps(dict(test), sort_keys=True, default=str), log]
+            )
+        if not said:
+            return None
+        found[name] = said
+    return found if set(found) == set(names) else None
+
+
 def every_test(output: Any, names: Sequence[str]) -> bool:
     """Whether a read `output` names every failed test of each of the failed checks `names`
     (`EVERY_TEST`, sy-ci-adapter-sharded-jobs): a check not read, read in part (a log GitHub gave
@@ -1905,6 +1950,7 @@ class CiAdapter(_Adapter):
         named: dict[str, bool],
         infrastructure: Mapping[str, str] | None = None,
         kind: str | None = None,
+        most: int = 0,
     ) -> Observation:
         """A head whose failed checks were all cancelled, or (`infrastructure`, what proves it
         by check) failed only at GitHub infrastructure steps beside any cancelled: each such run
@@ -1915,6 +1961,9 @@ class CiAdapter(_Adapter):
         limit and default do what they do. Nothing here raises on GitHub's refusal."""
         repository, head = target.repository, pull.head
         kept = self._reruns.kept(repository, head)
+        # The head's claims: `RERUNS_PER_HEAD`, and on top (`most`, a flake's recheck) one for
+        # each run asked for, so every first strike is rechecked once, whatever else was re-run.
+        budget = RERUNS_PER_HEAD + most
         todo: list[Check] = []
         said: list[str] = []
         for run in runs:
@@ -1922,7 +1971,7 @@ class CiAdapter(_Adapter):
                 said.append(self._claimed(run, kept[run.id][1]))
             elif not run.id:
                 said.append(f"{run.name}'s run has no id to re-run it by")
-            elif len(kept) >= RERUNS_PER_HEAD:
+            elif len(kept) >= budget:
                 said.append(self._spent(run))
             else:
                 todo.append(run)
@@ -1939,7 +1988,7 @@ class CiAdapter(_Adapter):
                 # Claimed before it is asked: the claim, not the answer, is what keeps another
                 # look (at once, after a lost answer, in a retried stay or after a restart)
                 # from asking again.
-                claim = self._reruns.claim(repository, head, run.id, run.name, RERUNS_PER_HEAD)
+                claim = self._reruns.claim(repository, head, run.id, run.name, budget)
                 if claim == TAKEN:
                     said.append(RERUN_ASKED.removeprefix("cancelled: "))
                     continue
@@ -2004,45 +2053,58 @@ class CiAdapter(_Adapter):
         seen: dict[str, Any],
         named: dict[str, bool],
     ) -> Observation | None:
-        """A red head whose failed tests are all registered flakes (sy-flake-auto-recheck, owner
-        I141: two strikes, then quarantine and a fix entry the same day). Each failed test's
-        failure in its check run is a strike on the registry. While any of them is under its
-        second strike the failed checks are rechecked once (the re-run ledger's, as a cancelled
-        run's) and the look waits (`FLAKE_ASKED`); once every one is quarantined (its fix entry
-        filed with the strike that did it) the head is not red on them: green when the head's
-        other checks passed, else the look waits on them. None (red as before) with no registry,
-        an unread or partial read, a check naming no failed test, or any failed test not
-        registered: that failure is a fix's and, with no progress, a person's."""
+        """A red head whose failures are all registered flakes of the item's scope
+        (sy-flake-auto-recheck, owner I141: two strikes, then quarantine and a fix entry the
+        same day). Each failed test's failure in its check run is a strike on the registry.
+        While any of them is under its second strike the failed checks are rechecked once each
+        (on the re-run ledger, apart from the head's budget for cancelled and infrastructure
+        re-runs) and the look waits (`FLAKE_ASKED`); once every one is quarantined (its fix entry
+        filed with the strike that did it) the head is not red on them: green when every other
+        check the head needs passed, else the look waits on them.
+
+        Only whole, direct evidence counts (`_flake_evidence`), else None (red as before):
+        that failure is a fix's and, with no progress, a person's."""
         if self._flakes is None or not names:
+            return None
+        scope = self._flakes.scope(
+            str(call.get("tenant")), str(call.get("item")), target.repository
+        )
+        if scope is None:
             return None
         runs = [ran.get(name) for name in names]
         if not all(run is not None and run.failed and run.id for run in runs):
             return None
         red = self._red(call, token, target, pull, names)
-        output = red["output"]
-        if not readable(output) or not every_test(output, names):
+        evidence = _flake_evidence(red["output"], names, ran)
+        if evidence is None:
             return None
-        ours = test_ids(output, names)
-        if not all(ours.get(name) for name in names):
-            return None
-        tests = set().union(*(ours[name] for name in names))
-        if not all(self._flakes.known(test) is not None for test in tests):
-            return None
+        for tests in evidence.values():
+            for test, said in tests.items():
+                if self._flakes.known(scope, test, said) is None:
+                    return None
         struck = {}
         for name in names:
             run = ran[name]
-            for test in sorted(ours[name]):
-                struck[test] = self._flakes.strike(test, target.repository, run.id, pull.head)
+            for test in sorted(evidence[name]):
+                struck[test] = self._flakes.strike(scope, test, run.id, pull.head)
         quarantined = sorted(test for test, flake in struck.items() if flake.quarantined)
         strikes = {test: flake.strikes for test, flake in sorted(struck.items())}
         about = {FLAKES: strikes, QUARANTINED: quarantined}
         if len(quarantined) == len(struck):
-            others = [run for name, run in ran.items() if name not in names]
-            if all(run.done and not run.failed for run in others):
-                return Observation("green", {**seen, **named, **about, "checks": names})
+            # Every check the head needs, not only those that already ran: a required check
+            # with no run yet has not passed.
+            wanted = target.checks
+            if wanted is None:
+                wanted = self._port.required_checks(token, target.repository, pull.base) or None
+            every = sorted(set(ran) if wanted is None else set(wanted) | set(names))
+            others = [name for name in every if name not in names]
+            if all(name in ran and ran[name].done and not ran[name].failed for name in others):
+                return Observation("green", {**seen, **named, **about, "checks": every})
             return _waiting(f"{FLAKE_QUARANTINED}; other checks pending", **seen, **named, **about)
         failed = [ran[name] for name in names]
-        looked = self._rerun(call, stay, target, pull, failed, seen, named, kind=f"{FLAKE}: ")
+        looked = self._rerun(
+            call, stay, target, pull, failed, seen, named, kind=f"{FLAKE}: ", most=len(failed)
+        )
         return Observation(looked.outcome, {**looked.detail, **about})
 
     @staticmethod

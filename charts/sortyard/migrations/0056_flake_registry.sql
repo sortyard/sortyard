@@ -1,27 +1,47 @@
--- 0056 — the flake registry: known flaky tests, their strikes and their fix entries
+-- 0056 — the flake registry: strikes, quarantines and fix entries of known flaky tests
 -- (sy-flake-auto-recheck, owner I141: a flaky test gets two strikes, then a fix or quarantine with
 -- a ticket the same day; never just rerun).
 --
--- A red check whose failed tests are all registered here is rechecked once by the CI adapter, and
--- each failure is a strike, kept once per (repository, check run): a look read again is not a new
--- strike. At the second strike the test is quarantined (it no longer holds a check red) and its
--- fix entry is filed in the same transaction. A test not registered is red as before.
+-- A test is a known flake only where the flake-signatures definition that applies to the item's
+-- project (`sortyard.definitions`, adopted per workspace or project) names it with an output
+-- pattern its failure matches. Its state here is kept per (workspace, project, repository, test):
+-- a test id in another workspace, project or repository is another test, whose strikes are never
+-- these. A strike is kept once per check run; at the second strike the test is quarantined and its
+-- fix entry is filed in the same transaction, as an open backlog entry of the project
+-- (`backlog_id`). A test not registered is red as before.
 CREATE TABLE sortyard.flake (
-    test text PRIMARY KEY CHECK (test <> ''),
+    workspace_id text NOT NULL REFERENCES sortyard.workspace (id),
+    project_id text NOT NULL,
+    repository text NOT NULL CHECK (repository <> ''),
+    test text NOT NULL CHECK (test <> ''),
     strikes integer NOT NULL DEFAULT 0 CHECK (strikes >= 0),
     quarantined_at timestamptz,
-    registered_at timestamptz NOT NULL DEFAULT now()
+    registered_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, project_id, repository, test)
 );
 CREATE TABLE sortyard.flake_strike (
-    test text NOT NULL REFERENCES sortyard.flake (test),
+    workspace_id text NOT NULL,
+    project_id text NOT NULL,
     repository text NOT NULL,
+    test text NOT NULL,
     run_id bigint NOT NULL CHECK (run_id > 0),
+    item_id text NOT NULL,
     head text NOT NULL,
     struck_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (test, repository, run_id)
+    PRIMARY KEY (workspace_id, project_id, repository, test, run_id),
+    FOREIGN KEY (workspace_id, project_id, repository, test)
+        REFERENCES sortyard.flake (workspace_id, project_id, repository, test)
 );
 CREATE TABLE sortyard.flake_fix (
-    test text PRIMARY KEY REFERENCES sortyard.flake (test),
+    workspace_id text NOT NULL,
+    project_id text NOT NULL,
+    repository text NOT NULL,
+    test text NOT NULL,
     entry jsonb NOT NULL,
-    filed_at timestamptz NOT NULL DEFAULT now()
+    -- The project's backlog entry filed for it (the discoverable ticket), when one was filed.
+    backlog_id text,
+    filed_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, project_id, repository, test),
+    FOREIGN KEY (workspace_id, project_id, repository, test)
+        REFERENCES sortyard.flake (workspace_id, project_id, repository, test)
 );
