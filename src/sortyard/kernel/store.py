@@ -955,9 +955,9 @@ LOG_PAGE = 1000
 #: The owners whose stays run worker Jobs (sortyard.lane.worker: the executor and reviewer).
 WORKER_OWNERS = ("executor", "reviewer")
 
-#: The most whole results one dispatch keeps apart from its log (`JobLogs.keep_result`): one per
-#: Job of its chain with room to spare; past it a further one is not kept, and a reader whose
-#: digest is not among them finds the result unavailable (a person decides, R9).
+#: The most pods one dispatch keeps whole results apart from its log for (`JobLogs.keep_result`):
+#: one per pod of its chain with room to spare; past it a further one is refused, so that Job is
+#: not collected and is kept (R4), never released with its result unkept.
 RESULTS_KEPT = 16
 
 _LOGS_READY = False
@@ -1170,12 +1170,18 @@ class JobLogs:
             )
             return len(kept)
 
-    def keep_result(self, tenant: str, item: str, dispatch: int, body: str) -> bool:
-        """Keep `body`, the whole result (canonical JSON) a Job of the dispatch printed on its
-        full-result line, in the dispatch's own row by its sha256, apart from the log and its
-        cap (sy-whole-result-kept-apart): stored whatever the log kept, so a result printed
-        after the cap is still read whole. Whether it is kept (now or before)."""
-        digest = hashlib.sha256(body.encode()).hexdigest()
+    def keep_result(
+        self, tenant: str, item: str, dispatch: int, source: str, named: str, body: str | None
+    ) -> bool:
+        """Keep, in the dispatch's own row apart from the log and its cap
+        (sy-whole-result-kept-apart), what the pod `source` (`job/pod`) said of its whole
+        result: the sha256 `named` its own termination message names, and `body`, the
+        full-result line it printed whose digest that is (verified here), or None when it
+        printed none that matches (the result is unavailable: a person decides, R9). Whether it
+        is kept, now or before: False (the row cannot take it) means it is not collected, and
+        the Job is kept (R4)."""
+        if body is not None and hashlib.sha256(body.encode()).hexdigest() != named:
+            body = None  # never a result that is not the one named
         key = (tenant, item, dispatch)
         with self._connect() as conn:
             if not logs_ready(conn) or not results_ready(conn):
@@ -1185,31 +1191,54 @@ class JobLogs:
                 f"SELECT results FROM sortyard.job_log WHERE {_KEY} FOR UPDATE", key
             ).fetchone()
             held = dict(row[0] or {}) if row is not None else {}
-            if digest in held:
-                return True
-            if len(held) >= RESULTS_KEPT:
+            was = held.get(source)
+            if isinstance(was, Mapping) and was.get("sha256") == named:
+                if was.get("body") is not None or body is None:
+                    return True
+            elif source not in held and len(held) >= RESULTS_KEPT:
                 return False
             conn.execute(
                 "UPDATE sortyard.job_log SET results = results || jsonb_build_object(%s::text,"
-                f" %s::text) WHERE {_KEY}",
-                (digest, body, *key),
+                f" jsonb_build_object('sha256', %s::text, 'body', %s::text)) WHERE {_KEY}",
+                (source, named, body, *key),
             )
             return True
 
-    def result(self, tenant: str, item: str, dispatch: int, digest: str) -> str | None:
-        """The whole result kept apart for the dispatch (`keep_result`) whose sha256 is
-        `digest`, verified again as it is read; None when none is (never part of one)."""
+    def kept_result(self, tenant: str, item: str, dispatch: int, source: str) -> str | None:
+        """The sha256 the pod `source` (`job/pod`) named, as kept (`keep_result`); None: not
+        kept yet."""
         with self._connect() as conn:
             if not logs_ready(conn) or not results_ready(conn):
                 return None
             row = conn.execute(
                 f"SELECT results -> %s FROM sortyard.job_log WHERE {_KEY}",
-                (digest, tenant, item, dispatch),
+                (source, tenant, item, dispatch),
             ).fetchone()
-        body = row[0] if row is not None else None
-        if not isinstance(body, str) or hashlib.sha256(body.encode()).hexdigest() != digest:
-            return None
-        return body
+        said = row[0] if row is not None else None
+        return str(said["sha256"]) if isinstance(said, Mapping) and "sha256" in said else None
+
+    def result(
+        self, tenant: str, item: str, dispatch: int, job: str, digest: str
+    ) -> tuple[bool, str | None]:
+        """The whole result kept apart for the Job `job` of the dispatch (`keep_result`) whose
+        sha256 is `digest`, from a pod of that Job whose own termination message named it,
+        verified again as it is read; None when none is (never part of one). First: whether
+        anything was kept for the Job at all (a Job collected before 0056 has nothing)."""
+        with self._connect() as conn:
+            if not logs_ready(conn) or not results_ready(conn):
+                return False, None
+            row = conn.execute(
+                f"SELECT results FROM sortyard.job_log WHERE {_KEY}", (tenant, item, dispatch)
+            ).fetchone()
+        held = row[0] if row is not None and isinstance(row[0], Mapping) else {}
+        mine = [said for source, said in held.items() if source.startswith(f"{job}/")]
+        for said in mine:
+            if not isinstance(said, Mapping) or said.get("sha256") != digest:
+                continue
+            body = said.get("body")
+            if isinstance(body, str) and hashlib.sha256(body.encode()).hexdigest() == digest:
+                return True, body
+        return bool(mine), None
 
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)

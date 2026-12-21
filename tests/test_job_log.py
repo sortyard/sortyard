@@ -416,6 +416,129 @@ def test_logs_refuses_usage_and_names_what_is_missing(monkeypatch: pytest.Monkey
 # -- a whole result kept apart from the log (sy-whole-result-kept-apart) -----------------------
 
 
+ENDED = {"merged", "escalated", "withdrawn"}
+
+
+async def _reviewed(tmp_path: pathlib.Path, review: str, check: Any, printed: Any = None) -> None:
+    """An item admitted and driven through the real kernel service, worker entry point and log
+    collector until it ends (Kubernetes and GitHub the strict fakes), its review Job answering
+    as the scripted action `review` does, then `check(w, path)`; `printed(w, job, step, line,
+    write)`, when given, stands in for the kubelet keeping each printed line (`write`)."""
+    actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
+    async with world(tmp_path, adopted=None, actions=actions) as w:
+        if printed is not None:
+            write = w._printed
+            w._printed = lambda job, step, line: printed(w, job, step, line, write)  # type: ignore[method-assign]
+        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+        assert admitted.status == 201, admitted.body
+        service = Service(w)
+        try:
+            await drive(w, service, lambda: w.states().get("ITEM-1") in ENDED, "ITEM-1 ended")
+        finally:
+            await service.kill()
+        check(w, w.path("ITEM-1"))
+
+
+def _after_three_megabytes(w: World, job: str, step: str, line: str, write: Any) -> None:
+    """The review's push prints its full-result line after 3 MB of agent log: past the cap."""
+    from sortyard.services import worker as entry
+
+    if line.startswith(entry.FULL_MARKER):
+        for n in range(6000):
+            write(job, "agent", f"{n:05d} {'x' * 500}")
+    write(job, step, line)
+
+
+def _results_kept(w: World) -> list[dict[str, Any]]:
+    with w.connect() as conn:
+        rows = conn.execute("SELECT results FROM sortyard.job_log").fetchall()
+    return [row[0] for row in rows]
+
+
+@requires_postgres
+def test_case_1_a_whole_result_after_three_megabytes_of_log_reaches_the_fix_whole(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1. A review whose whole result (60 findings, larger than the termination message)
+    is printed after 3 MB of log, past the kept log's cap: the result is stored whole apart from
+    the log and verified, its Job collected and released, and the fix is handed every finding
+    whole; the item merges."""
+    asyncio.run(_reviewed(tmp_path, "review-many", _case_1, _after_three_megabytes))
+
+
+def _case_1(w: World, path: list[str]) -> None:
+    from sortyard.services import worker as entry
+
+    assert path[-1] == "merged", path
+    reviewing = path.index("reviewing")
+    assert path[reviewing + 1] == "fixing", path
+    with w.connect() as conn:
+        kept = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT text FROM sortyard.job_log_line ORDER BY dispatch, seq"
+            ).fetchall()
+        ]
+    assert LOG_TRUNCATED in kept  # the kept log was cut at its cap before the line
+    assert not any(text.startswith(entry.FULL_MARKER) for text in kept)
+    stored = [said for row in _results_kept(w) for said in row.values() if said.get("body")]
+    assert stored, _results_kept(w)
+    fixes = [b for b in w.ran if b["mode"] == "fix"]
+    text = json.dumps(fixes[0])
+    for n in range(60):
+        assert f"many-{n:02d}" in text, n  # every finding reached the fix's brief
+    assert text.count(("this needs a change. " * 15).strip()) >= 60  # whole texts
+
+
+def _another_result(w: World, job: str, step: str, line: str, write: Any) -> None:
+    """The review's full-result line is replaced by another result's: the digest the
+    termination message names matches no line its pod printed."""
+    from sortyard.services import worker as entry
+
+    if line.startswith(entry.FULL_MARKER):
+        found = [{"key": "other", "text": "x", "kind": "other"}]
+        other = {"verdict": "findings", "findings": found}
+        line = entry.FULL_MARKER + entry.full_line(other)
+    write(job, step, line)
+
+
+@requires_postgres
+def test_case_2_a_digest_no_line_matches_goes_to_a_person(tmp_path: pathlib.Path) -> None:
+    """CASE 2. The termination message names a digest no full-result line matches: the result
+    is unavailable (kept as such, never partial), the review gives result-unreadable, the item
+    goes to a person, and no fix round runs on part of it."""
+    asyncio.run(_reviewed(tmp_path, "review-many", _case_2, _another_result))
+
+
+def _case_2(w: World, path: list[str]) -> None:
+    assert path[-1] == "escalated", path
+    assert "fixing" not in path and "merged" not in path, path
+    body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+    assert body["stop"]["fired"]["outcome"] == "result-unreadable", body["stop"]
+    with w.connect() as conn:
+        row = conn.execute(
+            "SELECT detail FROM sortyard.item_run WHERE item_id = 'ITEM-1' AND state = 'reviewing'"
+        ).fetchone()
+    assert row is not None
+    assert "has no full-result line matching the digest" in json.dumps(row[0]), row[0]
+    said = [said for kept in _results_kept(w) for said in kept.values()]
+    assert said and all(s.get("body") is None for s in said), said  # unavailable, not partial
+
+
+@requires_postgres
+def test_case_3_a_small_result_in_the_termination_message_is_read_as_before(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3. A review whose result fits the termination message: nothing is stored apart,
+    and the item goes on from the message's result as before (its finding fixed, merged)."""
+    asyncio.run(_reviewed(tmp_path, "review", _case_3))
+
+
+def _case_3(w: World, path: list[str]) -> None:
+    assert path[-1] == "merged" and "fixing" in path, path
+    assert all(kept == {} for kept in _results_kept(w)), _results_kept(w)
+
+
 def _review_result(findings: int, size: int) -> tuple[Any, str]:
     """A review result of `findings` findings of `size` characters each, as the worker entry
     point packs it: the result (its whole one beside it when cut) and its termination message."""
@@ -440,7 +563,7 @@ def _reader(keeper: LogCollector) -> Any:
         tokens=lambda repository, permissions: "token",
         config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
         choose=lambda tenant, mode: ("codex", "", None),
-        whole_result=lambda t, i, d, job, digest: keeper.whole_result(t, i, d, digest),
+        whole_result=keeper.whole_result,
     )
 
 
@@ -454,96 +577,67 @@ REVIEW_STAY = {
 }
 
 
-def _printed_after_three_megabytes(
-    api: Api, cluster: FakeCluster, full: str, message: str
-) -> tuple[str, LogCollector]:
-    """A review Job prints 3 MB of log, then its push container prints the full-result line
-    `full` and ends with `message`; the collector keeps the log on (cut at its cap)."""
-    job = launched(cluster)
-    keeper = collector(api, cluster, [{**REVIEW_STAY}])
-    for chunk in range(6):  # 3 MB, half a megabyte a read
-        cluster.write(job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000)))
-        keeper.run_pass()
-    cluster.write(job, "push", f"{full}\n")
-    cluster.finish(job, message)
-    keeper.run_pass()
-    return job, keeper
+class _Refusing(JobLogs):
+    """The dispatch's row refuses every whole result (full, or before migration 0056)."""
+
+    def keep_result(self, *args: Any, **kwargs: Any) -> bool:
+        return False
+
+
+class _Unreachable:
+    """A Kubernetes API that cannot be read now (a transient listing or log failure)."""
+
+    def __getattr__(self, name: str) -> Any:
+        def failed(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("the cluster could not be read")
+
+        return failed
 
 
 @requires_postgres
-def test_case_1_a_whole_result_after_three_megabytes_of_log_is_stored_whole_and_read(
+def test_a_job_whose_whole_result_was_not_kept_is_not_released_and_a_kept_one_needs_no_pod(
     api: Api,
 ) -> None:
-    """CASE 1. A 50 KB whole result printed after 3 MB of log output: the log is cut at its cap,
-    before the result's line, yet the result is stored whole, verified, and the lane's reader
-    gets every finding of it, also once the Job and its pod are gone."""
+    """A Job whose whole result the dispatch's row refuses is not collected: `final_read` keeps
+    it (and the collector does not mark it read to its end), so it is never released with its
+    result unkept (R4). Once kept, the result is read from the store first, even when the
+    cluster cannot be read at all (R9), and only by the Job whose own pod named its digest."""
     from sortyard.kernel.item import WHOLE, WHOLE_BY_DIGEST
     from sortyard.services import worker as entry
 
     result, message = _review_result(25, 2000)
     assert isinstance(result, entry.Whole)
     full = entry.FULL_MARKER + entry.full_line(result.whole)
-    assert len(full) > 50_000 and len(message.encode()) <= entry.RESULT_BUDGET
+    digest = json.loads(message)["full"]["sha256"]
     with FakeCluster() as cluster:
-        job, keeper = _printed_after_three_megabytes(api, cluster, full, message)
-        kept = lines(api)
-        assert LOG_TRUNCATED in kept  # the log hit its cap before the line
-        assert not any(text.startswith(entry.FULL_MARKER) for text in kept)
-        digest = json.loads(message)["full"]["sha256"]
-        stored = JobLogs(connect(api)).result(WS, SEEDED, 1, digest)
-        assert stored == entry.canonical(result.whole)
-        collect_delete(KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token), job)
-        assert cluster.names("pod") == []
+        jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        job = launched(cluster)
+        refusing = LogCollector(
+            jobs=jobs, logs=_Refusing(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        for chunk in range(6):  # 3 MB: the log is cut at its cap before the line
+            cluster.write(
+                job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000))
+            )
+            refusing.run_pass()
+        cluster.write(job, "push", f"{full}\n")
+        cluster.finish(job, message)
+        refusing.run_pass()
+        status = jobs.results(job)
+        assert status is not None
+        assert refusing.final_read(WS, SEEDED, 1, job, status) is False
+        assert job not in JobLogs(connect(api)).state(WS, SEEDED, 1).drained
+        keeper = collector(api, cluster, [{**REVIEW_STAY}])
+        assert keeper.final_read(WS, SEEDED, 1, job, status) is True
+        kept, body = JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest)
+        assert kept and body == entry.canonical(result.whole)
+        # Another Job of the dispatch asking by the same digest finds none: kept by its pod.
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, f"{job}-other", digest)[1] is None
+        offline = LogCollector(
+            jobs=_Unreachable(), logs=JobLogs(connect(api)), stays=lambda: [], mask=masked
+        )
         reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
-        got = _reader(keeper)._whole(REVIEW_STAY, job, message, reply)
+        got = _reader(offline)._whole(REVIEW_STAY, job, message, reply)
         assert got["outcome"] == "findings", got
         assert got["detail"][WHOLE] == WHOLE_BY_DIGEST
-        found = got["detail"]["findings"]
-        assert [f["key"] for f in found] == [f"whole-{n:02d}" for n in range(25)]
-        assert all(len(f["text"]) > 2000 for f in found)  # whole texts, not packed ones
-
-
-@requires_postgres
-def test_case_2_a_digest_no_line_matches_leaves_the_result_unavailable_for_a_person(
-    api: Api,
-) -> None:
-    """CASE 2. The termination message names a digest no full-result line of the log has (the
-    line printed is another result's): nothing partial is read; the result is unavailable and
-    goes to a person as result-unreadable."""
-    from sortyard.services import worker as entry
-
-    result, message = _review_result(25, 2000)
-    other, _ = _review_result(24, 2000)
-    assert isinstance(result, entry.Whole) and isinstance(other, entry.Whole)
-    full = entry.FULL_MARKER + entry.full_line(other.whole)
-    with FakeCluster() as cluster:
-        job, keeper = _printed_after_three_megabytes(api, cluster, full, message)
-        digest = json.loads(message)["full"]["sha256"]
-        assert JobLogs(connect(api)).result(WS, SEEDED, 1, digest) is None
-        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
-        got = _reader(keeper)._whole(REVIEW_STAY, job, message, reply)
-        assert got["outcome"] == "result-unreadable", got
-        assert got["detail"]["person_only"] is True
-        assert "findings" not in got["detail"]
-        assert "has no full-result line matching the digest" in got["detail"]["reason"]
-
-
-@requires_postgres
-def test_case_3_a_small_result_in_the_termination_message_is_read_as_before(api: Api) -> None:
-    """CASE 3. A small result fits the termination message: no full-result line, nothing stored
-    apart, and the lane reads the message's result unchanged."""
-    from sortyard.services import worker as entry
-
-    result, message = _review_result(2, 50)
-    assert not isinstance(result, entry.Whole) and "full" not in json.loads(message)
-    with FakeCluster() as cluster:
-        job = launched(cluster)
-        keeper = collector(api, cluster, [{**REVIEW_STAY}])
-        cluster.write(job, "agent", "reviewed\n")
-        cluster.finish(job, message)
-        keeper.run_pass()
-        with api.db() as conn:
-            row = conn.execute("SELECT results FROM sortyard.job_log").fetchone()
-        assert row is not None and row[0] == {}
-        reply = {"outcome": "findings", "detail": {"head": "a" * 40, "findings": ["kept"]}}
-        assert _reader(keeper)._whole(REVIEW_STAY, job, message, reply) is reply
+        assert len(got["detail"]["findings"]) == 25
