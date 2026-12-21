@@ -479,6 +479,26 @@ elif action == "review-introduce-security-then-approve":
                  if "fix-diff-review" in text else
                  {"key": "keep-me", "text": "Something to change.", "kind": "other"})
         print(json.dumps({"verdict": "findings", "findings": [found]}))
+elif action == "review-base-rule":
+    # sy-fix-diff-judges-against-base, CASE 1: the first review finds one ordinary thing; the
+    # review of the fix's diff holds a data-loss finding (the fix removed a command); the review
+    # of the next fix's diff answers it when its brief says the base branch never had it: told
+    # the base branch, the merge base (checked against git here) and the rule, it approves.
+    handed = brief()
+    text, told = handed.get("text", ""), json.loads(seen.read_text())["stdin"]
+    fork = git("merge-base", "origin/" + handed.get("base", "main"), "HEAD").strip()
+    gate = {"key": "gate-drops", "kind": "data-loss", "file": "feature.txt",
+            "text": "The fix removes the gate command, a supported command."}
+    if "fix-diff-review" not in text:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+    elif '"key": "gate-drops"' not in text:
+        print(json.dumps({"verdict": "findings", "findings": [gate]}))
+    elif fork in told and "never had" in told and '"merge_base"' in told:
+        print(json.dumps({"verdict": "approve", "checked": ["gate-drops: main never had it"],
+                          "evidence": ["git merge-base: " + fork]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [gate]}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).
