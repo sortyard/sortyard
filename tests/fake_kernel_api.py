@@ -70,6 +70,11 @@ SERVED = (
     "claimDeliveries",
     "recordDeliveryOutcome",
     "submitNotificationAnswer",
+    "createBacklogEntry",
+    "listBacklog",
+    "updateBacklogEntry",
+    "rankBacklogEntry",
+    "dropBacklogEntry",
 )
 EPOCH = dt.datetime(2026, 11, 24, 20, tzinfo=dt.UTC)
 BIND_TTL = dt.timedelta(minutes=15)
@@ -239,6 +244,7 @@ class FakeKernelApi:
         self.lanes = {name: set(repos) for name, repos in lanes.items()}  # lane -> repositories
         self.tokens: dict[str, tuple[str, str | None]] = {}  # token -> (role, project)
         self.items: dict[str, FakeItem] = {}
+        self.backlog: dict[str, dict[str, Any]] = {}  # entry id -> entry, as the API answers
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
@@ -270,6 +276,12 @@ class FakeKernelApi:
 
     def merge(self, item: str) -> None:
         self.move(item, "merged", "terminal")
+
+    def admit_entry(self, entry: str, state: str = "admitted", kind: str = "queue") -> None:
+        """The entry was admitted as an item (by the feeder or a person), now in `state`."""
+        self.backlog[entry].update(
+            state="admitted", item_id=entry, item_state=state, item_state_kind=kind
+        )
 
     def verify(self) -> None:
         assert not self.violations, self.violations
@@ -437,6 +449,94 @@ class FakeKernelApi:
         item = self.items[body["id"]] = FakeItem(dict(body), len(self.items))
         self._transition(item, "start", "admitted", "queue", {})
         return 201, self._admitted(item)
+
+    # The backlog (createBacklogEntry, listBacklog, updateBacklogEntry, rankBacklogEntry,
+    # dropBacklogEntry): entries kept as the API answers them, ranked by `rank` (lower first).
+
+    def _entry(self, params: Mapping[str, str], project: str | None) -> dict[str, Any]:
+        entry = self.backlog.get(params["backlog_entry_id"])
+        if entry is None:
+            raise Refused(404, "no such backlog entry")
+        if project is not None and entry["project_id"] != project:
+            raise Refused(403, "the project is outside the token's scope")
+        return entry
+
+    def _create_backlog_entry(
+        self, params: Any, body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        if project is not None and body["project_id"] != project:
+            raise Refused(403, "the project is outside the token's scope")
+        known = self.backlog.get(body["id"])
+        if known is not None:
+            if known["spec"] != body["spec"] or known["title"] != body["title"]:
+                raise Refused(409, "filed before with other content", "different_entry")
+            return 200, known
+        ranks = [each["rank"] for each in self.backlog.values()] or [0.0]
+        entry = self.backlog[body["id"]] = {
+            "id": body["id"],
+            "project_id": body["project_id"],
+            "title": body["title"],
+            "spec": body["spec"],
+            "lane": body.get("lane"),
+            "repository": body.get("repository"),
+            "base": body.get("base"),
+            "risk_tier": body.get("risk_tier"),
+            "blocked_by": sorted(set(body.get("blocked_by", []))),
+            "needs": list(dict.fromkeys(body.get("needs", []))),
+            "milestone": body.get("milestone"),
+            "rank": max(ranks) + 1.0,
+            "state": "open",
+            "drop_reason": None,
+            "source": body.get("source", "native"),
+            "created_at": WHEN,
+            "updated_at": WHEN,
+            "item_id": None,
+            "item_state": None,
+            "item_state_kind": None,
+        }
+        return 201, entry
+
+    def _list_backlog(
+        self, params: Mapping[str, str], body: Any, role: str, project: str | None
+    ) -> tuple[int, Any]:
+        if project is not None and params["project_id"] != project:
+            raise Refused(403, "the project is outside the token's scope")
+        listed = sorted(
+            (e for e in self.backlog.values() if e["project_id"] == params["project_id"]),
+            key=lambda e: e["rank"],
+        )
+        return 200, {"items": listed}
+
+    def _update_backlog_entry(
+        self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        entry = self._entry(params, project)
+        if entry["state"] != "open":
+            raise Refused(409, f"the entry is {entry['state']}")
+        entry.update(body)
+        return 200, entry
+
+    def _rank_backlog_entry(
+        self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        entry = self._entry(params, project)
+        ranks = [e["rank"] for e in self.backlog.values() if e is not entry] or [0.0]
+        if body.get("to") == "top":
+            entry["rank"] = min(ranks) - 1.0
+        elif body.get("to") == "bottom":
+            entry["rank"] = max(ranks) + 1.0
+        else:
+            raise Refused(400, "this fake ranks to top or bottom only")
+        return 200, entry
+
+    def _drop_backlog_entry(
+        self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        entry = self._entry(params, project)
+        if entry["state"] != "open":
+            raise Refused(409, f"the entry is {entry['state']}")
+        entry.update(state="dropped", drop_reason=body["reason"])
+        return 200, entry
 
     def _get_project_queue(
         self, params: Mapping[str, str], body: Any, role: str, project: str | None

@@ -1215,7 +1215,10 @@ class FakeGitHub:
             "ahead_by": len(ahead),
             "behind_by": len(behind),
             "total_commits": len(ahead),
-            "commits": [self._commit(repo, sha) for sha in ahead[: int(query.get("per_page", 30))]],
+            # Oldest first, as GitHub lists them.
+            "commits": [
+                self._commit(repo, sha) for sha in ahead[::-1][: int(query.get("per_page", 30))]
+            ],
         }
 
     def _ancestry(self, repo: FakeRepo, sha: str) -> dict[str, None]:

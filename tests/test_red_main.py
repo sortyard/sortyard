@@ -103,8 +103,34 @@ def world(since: datetime = SINCE, routed: bool = False) -> Iterator[World]:
 
 
 def triage(api: FakeKernelApi) -> list[str]:
-    """Every triage item ever admitted."""
-    return [i for i in api.items if i.startswith(red_main.PREFIX)]
+    """Every red-main fix entry ever filed."""
+    return [i for i in api.backlog if i.startswith(red_main.PREFIX)]
+
+
+def open_entries(api: FakeKernelApi) -> list[str]:
+    return [i for i in triage(api) if api.backlog[i]["state"] == "open"]
+
+
+SUMMARY = (
+    b"============ short test summary info ============\n"
+    b"FAILED tests/test_github_contract.py::test_the_contract_holds - AssertionError: no\n"
+    b"============ 1 failed, 10 passed in 3.00s ============\n"
+)
+
+
+def red(w: World, head: str, **kw: Any) -> int:
+    """A red run of the workflow at `head`, whose job's log names one failing test."""
+    run = w.github.workflow_run(w.repo, w.workflow, "failure", head=head, **kw)
+    w.github.check(
+        w.repo,
+        head,
+        "test",
+        "failure",
+        log=SUMMARY,
+        steps=[("Tests", "failure")],
+        workflow_run=run,
+    )
+    return run
 
 
 def test_a_repository_served_by_its_own_app_is_read_as_that_app() -> None:
@@ -112,131 +138,134 @@ def test_a_repository_served_by_its_own_app_is_read_as_that_app() -> None:
     with world(routed=True) as w:
         w.github.push(w.repo, "main")
         run = w.github.workflow_run(w.repo, w.workflow, "failure")
-        assert [(a.what, a.run) for a in w.observe()] == [("admitted", run)]
+        assert [(a.what, a.run) for a in w.observe()] == [("filed", run)]
         assert set(w.github.minted_by.values()) == {OTHER_APP_ID}
         w.verify()
 
 
-def test_a_red_push_run_on_a_lane_repository_admits_one_triage_item_on_that_lane() -> None:
-    """a red push run on a lane repository's default branch admits one triage item on that
-    lane"""
+def test_red_main_on_the_sortyard_lane_files_one_urgent_fix_entry() -> None:
+    """CASE 1-3: a red main run files one urgent fix entry (runner platform, ranked top,
+    naming the failing test and the merges since the last green run); a second red run on a
+    later head with the same failing test updates it; main green again closes it."""
     with world() as w:
-        assert w.observe() == []  # nothing has run yet
-        w.github.workflow_run(w.repo, w.workflow, "success")
-        assert w.observe() == []  # green: nothing to answer
+        # Something else is already on the backlog: the fix entry goes above it.
+        w.api.backlog["other-work"] = {
+            **_entry_like("other-work"),
+        }
+        green_head = w.github.push(w.repo, "main")
+        green = w.github.workflow_run(w.repo, w.workflow, "success")
+        assert w.observe() == []
+        first = w.github.push(w.repo, "main")  # two merges land; main goes red
         head = w.github.push(w.repo, "main")
-        run = w.github.workflow_run(w.repo, w.workflow, "failure")
+        run = red(w, head)
         acts = w.observe()
-        # One observation cycle: the red run is answered by a kernel item.
         assert [(a.what, a.repository, a.workflow, a.run) for a in acts] == [
-            ("admitted", REPO, CI, run)
+            ("filed", REPO, CI, run)
         ]
-        (item,) = triage(w.api)
-        admitted = w.api.items[item].admitted
-        assert (admitted["lane"], admitted["project_id"], admitted["repository"]) == (
-            LANE,
-            PROJECT,
-            REPO,
-        )
-        assert admitted["base"] == "main"
-        incident = admitted["spec"]["incident"]
-        assert (incident["repository"], incident["workflow"]) == (REPO, CI)
-        assert (incident["run"], incident["head"], incident["branch"]) == (run, head, "main")
-        outcome = admitted["spec"]["outcome"]
-        assert REPO in outcome and CI in outcome and str(run) in outcome and head in outcome
-        assert "passes" in outcome
-        assert admitted["spec"]["acceptance"][0]["test"] == CI
-        # Later passes, by this process or a new one, admit nothing more: the item is open.
+        (entry_id,) = triage(w.api)
+        entry = w.api.backlog[entry_id]
+        assert (entry["lane"], entry["project_id"], entry["repository"]) == (LANE, PROJECT, REPO)
+        assert entry["base"] == "main" and entry["state"] == "open"
+        # Urgent: ranked above everything else on the project's backlog.
+        listed = w.api.replies[-1][2]
+        assert listed["id"] == entry_id and listed["rank"] < w.api.backlog["other-work"]["rank"]
+        spec = entry["spec"]
+        assert spec["runner"] == "platform" and spec["urgent"] is True
+        failing = "tests/test_github_contract.py::test_the_contract_holds"
+        assert failing in entry["title"] and failing in spec["outcome"]
+        assert spec["acceptance"][0]["test"] == "tests/test_github_contract.py"
+        incident = spec["incident"]
+        assert incident["failing_tests"] == [failing]
+        assert (incident["run"], incident["head"]) == (run, head)
+        assert incident["last_green"] == {"run": green, "head": green_head}
+        assert [m["sha"] for m in incident["merges"]] == [first, head]
+        assert first[:12] in spec["outcome"] and head[:12] in spec["outcome"]
+        # Later passes, by this process or a new one, file nothing more.
         assert w.observe() == []
         assert w.again().run_once() == []
-        assert triage(w.api) == [item]
-        # A run that failed to start, or timed out, is red as well; a scheduled run and one
-        # started by hand count as runs on the branch.
-        w.api.merge(item)
-        for conclusion, event in (
-            ("startup_failure", "schedule"),
-            ("timed_out", "workflow_dispatch"),
-        ):
-            w.github.workflow_run(w.repo, w.workflow, conclusion, event=event)
-            assert [a.what for a in w.observe()] == ["admitted"]
-            w.api.merge(triage(w.api)[-1])
-        assert len(triage(w.api)) == 3
+        assert triage(w.api) == [entry_id]
+
+        # CASE 2: a later head, red with the same failing test: the entry is updated.
+        later = w.github.push(w.repo, "main")
+        again = red(w, later)
+        acts = w.observe()
+        assert [(a.what, a.item, a.run) for a in acts] == [("updated", entry_id, again)]
+        assert triage(w.api) == [entry_id]
+        incident = w.api.backlog[entry_id]["spec"]["incident"]
+        assert (incident["run"], incident["head"], incident["first_run"]) == (again, later, run)
+        assert [m["sha"] for m in incident["merges"]] == [first, head, later]
+        assert w.observe() == [] and w.again().run_once() == []  # once per failing head
+        assert len(w.api.seen("updateBacklogEntry")) == 1
+
+        # CASE 3: main green again: the entry is closed.
+        w.github.push(w.repo, "main")
+        passed = w.github.workflow_run(w.repo, w.workflow, "success")
+        assert [(a.what, a.item, a.run) for a in w.observe()] == [("closed", entry_id, passed)]
+        assert w.api.backlog[entry_id]["state"] == "dropped"
+        assert "green" in w.api.backlog[entry_id]["drop_reason"]
+        assert w.observe() == []
         # The repository that is in no lane was never read.
         assert all(OTHER not in seen.path for seen in w.github.requests)
         w.verify()
 
 
-def test_a_second_red_run_of_the_same_workflow_is_evidence_on_the_open_triage_item() -> None:
-    """a second red run of the same workflow is evidence on the open triage item, not a new
-    item"""
-    with world() as w:
-        first = w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        (item,) = triage(w.api)
-        w.api.move(item, "building")
-        second = w.github.workflow_run(w.repo, w.workflow, "failure", event="workflow_dispatch")
-        acts = w.observe()
-        assert [(a.what, a.item, a.run) for a in acts] == [("evidence", item, second)]
-        assert triage(w.api) == [item]
-        (sent,) = w.api.seen("requestItemChange")
-        assert sent.body["answer"] == "resume"
-        assert f"run {second}" in sent.body["reason"] and str(first) not in sent.body["reason"]
-        # It is on the item's timeline, and the item carries on where it was.
-        recorded = [
-            e["facts"]["request"] for e in w.api.items[item].events if "request" in e["facts"]
-        ]
-        assert [r["reason"] for r in recorded] == [sent.body["reason"]]
-        assert w.api.items[item].state == "building"
-        # Recorded once: later passes, and a new observer that remembers nothing, read it back.
-        assert w.observe() == []
-        assert w.again().run_once() == []
-        assert len(w.api.seen("requestItemChange")) == 1
-        # A third red run is evidence too; still one item.
-        third = w.github.workflow_run(w.repo, w.workflow, "failure", event="schedule")
-        assert [(a.what, a.run) for a in w.observe()] == [("evidence", third)]
-        assert triage(w.api) == [item]
-        # Two observers at once (two replicas, or a restart mid-pass) still admit one item
-        # for one red run: the item's id is fixed by the run.
-        w.api.merge(item)
-        fourth = w.github.workflow_run(w.repo, w.workflow, "failure")
-        api, watch = w.observer.apis[LANE], w.observer.watches[0]
-        stale = w.observer.open_items(api, watch)  # both read the queue before either admits
-        both = w.observer.repository(api, watch, REPO, stale)
-        both += w.again().repository(api, watch, REPO, stale)
-        assert sorted(a.what for a in both) == ["admitted", "known"]
-        assert len(w.api.open_ids()) == 1 and w.api.open_ids()[0].endswith(f"-{fourth}")
-        w.verify()
+def _entry_like(entry: str) -> dict[str, Any]:
+    return {
+        "id": entry,
+        "project_id": PROJECT,
+        "title": "other work",
+        "spec": {},
+        "lane": LANE,
+        "repository": REPO,
+        "base": None,
+        "risk_tier": None,
+        "blocked_by": [],
+        "needs": [],
+        "milestone": None,
+        "rank": 1.0,
+        "state": "open",
+        "drop_reason": None,
+        "source": "native",
+        "created_at": "2026-11-24T20:00:00Z",
+        "updated_at": "2026-11-24T20:00:00Z",
+        "item_id": None,
+        "item_state": None,
+        "item_state_kind": None,
+    }
 
 
-def test_a_green_run_newer_than_the_failure_withdraws_an_unmerged_triage_item_as_moot() -> None:
-    """a green run newer than the failure withdraws an unmerged triage item as moot"""
+def test_red_runs_of_any_kind_file_one_entry_and_an_admitted_one_is_left_to_the_kernel() -> None:
+    """A run that failed to start or timed out is red too, and a scheduled run and one started
+    by hand count; while the entry's item is in work nothing else is filed or dropped, and
+    once it has ended a new red run files a new entry."""
     with world() as w:
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        (item,) = triage(w.api)
-        w.api.move(item, "checking")
-        # A cancelled run says nothing either way; an in-progress run has no verdict yet.
-        w.github.workflow_run(w.repo, w.workflow, "cancelled")
-        w.github.workflow_run(w.repo, w.workflow, None)
+        assert w.observe() == []  # nothing has run yet
+        w.github.workflow_run(w.repo, w.workflow, "startup_failure", event="schedule")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "building", "work")
+        w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "timed_out", event="workflow_dispatch")
         assert w.observe() == []
-        green = w.github.workflow_run(w.repo, w.workflow, "success")
-        acts = w.observe()
-        assert [(a.what, a.item, a.run) for a in acts] == [("withdrawn", item, green)]
-        (sent,) = w.api.seen("requestItemChange")
-        assert sent.body["answer"] == "withdraw" and "moot" in sent.body["reason"]
-        assert w.api.items[item].state == "withdrawn"
-        assert w.observe() == []
-        # A merged item is not withdrawn: the incident ends with it. The run it answered is
-        # still the newest red one until main runs again: it is the same item, not a new one.
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        merged = triage(w.api)[-1]
-        w.api.merge(merged)
-        assert [a.what for a in w.observe()] == ["known"]
         w.github.workflow_run(w.repo, w.workflow, "success")
         assert w.observe() == []
-        assert w.api.items[merged].state == "merged"
-        assert len(w.api.seen("requestItemChange")) == 1
+        assert w.api.backlog[entry]["state"] == "admitted"
+        w.api.admit_entry(entry, "merged", "terminal")
+        w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        assert len(triage(w.api)) == 2
+        # Two observers at once still file one entry for one red run: its id is fixed by it.
+        w.api.backlog[triage(w.api)[-1]].update(state="dropped")
+        w.github.push(w.repo, "main")
+        fourth = w.github.workflow_run(w.repo, w.workflow, "failure")
+        api, watch = w.observer.apis[LANE], w.observer.watches[0]
+        stale = w.observer.open_entries(api, watch)  # both read the backlog before either files
+        both = w.observer.repository(api, watch, REPO, stale)
+        both += w.again().repository(api, watch, REPO, stale)
+        assert sorted(a.what for a in both) == ["filed", "known"]
+        assert open_entries(w.api) == [triage(w.api)[-1]]
+        assert triage(w.api)[-1].endswith(f"-{fourth}")
         w.verify()
 
 
@@ -262,7 +291,7 @@ def test_a_deleted_workflow_or_a_run_older_than_the_lane_files_nothing() -> None
         assert triage(w.api) == []
         # The same red run once the lane holds the repository is answered.
         w.github.workflow_run(w.repo, w.workflow, "failure", at="2026-01-01T00:07:00Z")
-        assert [a.what for a in w.observe()] == ["admitted"]
+        assert [a.what for a in w.observe()] == ["filed"]
         w.verify()
 
 
@@ -346,6 +375,50 @@ def test_the_watch_file_is_read_in_full_or_refused() -> None:
             red_main.load_watches(bad, lanes)
 
 
+def test_every_lane_with_required_ci_is_watched_from_configuration() -> None:
+    """`[every-lane]` watches every lane of the lane files whose repositories run required CI
+    (sortyard included), not a list of names: a repository that runs no pull-request checks
+    (`checks = []`) is not watched, a lane named in `[[lanes]]` keeps its own entry, and the
+    project is the lane's one project."""
+    images = (
+        '[images]\nworker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
+    )
+    head = 'version = 1\nresolver = "p"\nrunner-pool = "aks"\n'
+    lanes = {
+        "canary": load_lane(f'{head}lane = "canary"\n{images}[[repositories]]\nname = "{REPO}"\n'),
+        "sortyard": load_lane(
+            f'{head}lane = "sortyard"\nprojects = ["sortyard"]\n{images}'
+            '[[repositories]]\nname = "sortyard/sortyard"\nchecks = ["ci"]\n'
+            '[[repositories]]\nname = "sortyard/docs"\nchecks = []\n'
+        ),
+        "quiet": load_lane(
+            f'{head}lane = "quiet"\n{images}[[repositories]]\nname = "o/quiet"\nchecks = []\n'
+        ),
+    }
+    text = (
+        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
+        'role-binding = "rb-canary"\non-behalf-of = "op"\nsince = 2026-11-24T22:00:00Z\n'
+        '[every-lane]\nrole-binding = "rb-red-main"\non-behalf-of = "op"\n'
+        "since = 2026-12-19T00:00:00Z\n"
+    )
+    watches = red_main.load_watches(text, lanes)
+    assert [(w.lane, w.project, w.role_binding, w.repositories) for w in watches] == [
+        ("canary", "canary", "rb-canary", (REPO,)),
+        ("sortyard", "sortyard", "rb-red-main", ("sortyard/sortyard",)),
+    ]
+    only = 'version = 1\n[every-lane]\nrole-binding = "rb"\non-behalf-of = "op"\n'
+    with pytest.raises(ValueError):
+        red_main.load_watches(only, lanes)  # no since
+    with pytest.raises(ValueError):
+        red_main.load_watches(only + 'since = 2026-12-19T00:00:00Z\nlane = "x"\n', lanes)
+    assert [
+        w.lane for w in red_main.load_watches(only + "since = 2026-12-19T00:00:00Z\n", lanes)
+    ] == [
+        "canary",
+        "sortyard",
+    ]
+
+
 def test_the_service_refuses_to_start_without_a_required_setting(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -411,7 +484,7 @@ def test_the_fake_kernel_api_refuses_what_the_contract_does_not_allow() -> None:
             ), operation
         w.api.mutate = lambda operation, payload: {"items": [{"id": 1}]}
         w.observe()
-        assert any("getProjectQueue 200 reply" in each for each in w.api.violations)
+        assert any("listBacklog 200 reply" in each for each in w.api.violations)
         with pytest.raises(AssertionError):
             w.api.verify()
 
@@ -441,58 +514,29 @@ def test_the_observer_gets_its_operator_token_from_the_database_and_the_api_take
         )()
 
 
-def test_a_failing_run_re_run_green_withdraws_its_item_and_two_workflows_have_an_item_each() -> (
-    None
-):
+def test_a_failing_run_re_run_green_closes_its_entry_and_two_workflows_have_an_entry_each() -> None:
     """A re-run keeps the run's id and its created_at: the failing run itself turned green
-    ends the incident. Two red workflows of one repository are two incidents, and a green run
-    of one withdraws only its own item."""
+    ends the incident. Two red workflows of one repository are two entries, and a green run of
+    one closes only its own; an entry dropped by hand is not filed again for the same run."""
     with world() as w:
         other = w.github.workflow(w.repo, ".github/workflows/health.yml", "health")
         flaky = w.github.workflow_run(w.repo, w.workflow, "failure")
         w.github.workflow_run(w.repo, other, "failure")
-        assert sorted(str(a.workflow) for a in w.observe() if a.what == "admitted") == [
+        assert sorted(str(a.workflow) for a in w.observe() if a.what == "filed") == [
             CI,
             other["path"],
         ]
-        assert len(w.api.open_ids()) == 2
+        assert len(open_entries(w.api)) == 2
         (run,) = [r for r in w.repo.actions if r["id"] == flaky]
         run["conclusion"] = "success"  # re-run, green
         acts = w.observe()
-        assert [(a.what, a.workflow, a.run) for a in acts] == [("withdrawn", CI, flaky)]
-        (still,) = w.api.open_ids()
-        assert w.api.items[still].admitted["spec"]["incident"]["workflow"] == other["path"]
-        w.verify()
-
-
-def test_a_withdraw_the_policy_does_not_grant_is_reported_and_a_withdrawn_run_is_not_refiled() -> (
-    None
-):
-    """A binding whose role is not operator asks for the withdrawal once, and each pass says
-    the item is still open; an item withdrawn by hand while its run is the newest red one is
-    not admitted again (the API refuses its id) and nothing else is filed."""
-    with world() as w:
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        (item,) = triage(w.api)
-        admin = w.api.token("admin", PROJECT)
-        w.observer.apis = {LANE: KernelApi(w.api.url, WS, lambda: admin)}
-        w.github.workflow_run(w.repo, w.workflow, "success")
-        assert [a.what for a in w.observe()] == ["withdrawn"]
-        assert w.api.items[item].state == "admitted"  # decided as resume: not granted
-        assert [a.what for a in w.observe()] == ["not-withdrawn"]
-        assert [a.what for a in w.again().run_once()] == ["not-withdrawn"]
-        assert len(w.api.seen("requestItemChange")) == 1
-        w.verify()
-    with world() as w:
-        w.github.workflow_run(w.repo, w.workflow, "failure")
-        w.observe()
-        (item,) = triage(w.api)
+        assert [(a.what, a.workflow, a.run) for a in acts] == [("closed", CI, flaky)]
+        (still,) = open_entries(w.api)
+        assert w.api.backlog[still]["spec"]["incident"]["workflow"] == other["path"]
         operator = w.api.token("operator", PROJECT)
-        KernelApi(w.api.url, WS, lambda: operator).request(item, "withdraw", "by hand")
-        (act,) = w.observe()
-        assert act.what == "refused" and "ended-item" in act.detail
-        assert triage(w.api) == [item] and w.api.open_ids() == []
+        KernelApi(w.api.url, WS, lambda: operator).drop(still, "by hand")
+        assert w.observe() == [] and w.again().run_once() == []
+        assert open_entries(w.api) == []
         w.verify()
 
 
@@ -505,9 +549,10 @@ def test_a_red_run_before_the_fix_merged_is_not_answered_while_the_merge_runs() 
         w.github.workflow_run(w.repo, w.workflow, "failure")
         w.observe()
         (item,) = triage(w.api)
+        # A red run of the same head again: the entry already names it.
         w.github.workflow_run(w.repo, w.workflow, "failure", event="workflow_dispatch")
-        assert [a.what for a in w.observe()] == ["evidence"]
-        w.api.merge(item)
+        assert w.observe() == []
+        w.api.admit_entry(item, "merged", "terminal")
         w.github.push(w.repo, "main")  # the fix lands; its run starts
         merge_run = w.github.workflow_run(w.repo, w.workflow, None)
         assert w.observe() == []
@@ -519,8 +564,8 @@ def test_a_red_run_before_the_fix_merged_is_not_answered_while_the_merge_runs() 
         # A newest run that finished neither red nor green leaves the branch without a verdict;
         # the red run of an older commit is not taken in its place.
         w.github.workflow_run(w.repo, w.workflow, "failure")  # the same commit, red again
-        assert [a.what for a in w.observe()] == ["admitted"]
-        w.api.merge(triage(w.api)[-1])
+        assert [a.what for a in w.observe()] == ["filed"]
+        w.api.admit_entry(triage(w.api)[-1], "merged", "terminal")
         w.github.push(w.repo, "main")
         w.github.workflow_run(w.repo, w.workflow, "cancelled")
         now = [0.0]
@@ -544,7 +589,7 @@ def test_a_red_run_of_a_commit_the_branch_moved_past_waits_for_the_new_head_to_r
         w.github.workflow_run(w.repo, w.workflow, "failure")
         w.observe()
         (item,) = triage(w.api)
-        w.api.merge(item)
+        w.api.admit_entry(item, "merged", "terminal")
         w.github.push(w.repo, "main")  # the fix is on main; its run is not listed yet
         w.github.workflow_run(w.repo, w.workflow, "failure", event="workflow_dispatch", at=None)
         w.repo.actions[-1]["head"] = w.repo.actions[-2]["head"]  # a red run of the old commit
@@ -553,7 +598,7 @@ def test_a_red_run_of_a_commit_the_branch_moved_past_waits_for_the_new_head_to_r
         assert w.observe() == []
         # The new head never got a run (a workflow that skips the push): the red stands.
         now[0] += 1
-        assert [a.what for a in w.observe()] == ["admitted"]
+        assert [a.what for a in w.observe()] == ["filed"]
         w.verify()
 
 
