@@ -8,7 +8,9 @@ the public API (admitBacklogEntry) with the feeder's own break-glass operator to
 - a slot freed by a merge is filled on the next pass, and a blocker's merge readies its entry;
 - a refused entry is recorded with the API's reasons and not tried again until it changes;
 - a lane that is not fed is never fed;
-- only an entry whose spec says runner = "platform" is admitted: none, or "local-agent", never;
+- only an entry whose spec runs on platform is admitted: one saying so, or naming no runner on a
+  lane whose default (its first runner) is platform (sy-runner-defaults-from-lane); "local-agent",
+  never;
 - an entry a filer created is taken only by a lane that says take-filed;
 - a withdrawn blocker never readies its entry; a refusal stands six hours for an unchanged one;
 - an answer about the feeder's own binding (403) is not kept as the entry's refusal;
@@ -259,15 +261,15 @@ def test_only_an_entry_for_the_platform_runner_is_admitted(api: Api) -> None:
     entry(api, "fd-local", 1.0, spec=local)
     entry(api, "fd-unflagged", 2.0, spec=unflagged)
     fed = make(api)
-    assert fed.run_once() == [], "no runner, or local-agent: never fed"
+    # No runner: the lane's default, platform (sy-runner-defaults-from-lane); local-agent never.
+    assert [a.entry for a in fed.run_once()] == ["fd-unflagged"]
     assert states(api, "fd-local", "fd-unflagged") == {
         "fd-local": "open",
-        "fd-unflagged": "open",
+        "fd-unflagged": "admitted",
     }
-    # Tagged through the API (updateBacklogEntry), it is taken on the next pass.
-    tagged = api.ws("PATCH", "/backlog/fd-unflagged", "operator", {"spec": SPEC})
-    assert tagged.status == 200, tagged.body
-    assert [a.entry for a in fed.run_once()] == ["fd-unflagged"]
+    assert fed.run_once() == [], "local-agent: never fed"
+    read = api.ws("GET", "/items/fd-unflagged", "viewer")
+    assert read.status == 200 and read.body["spec"]["runner"] == "platform", read.body
 
 
 def needs_of(api: Api, item: str) -> list[str]:
@@ -670,28 +672,29 @@ def entry_body(eid: str, spec: dict[str, Any], **fields: Any) -> dict[str, Any]:
 
 
 @requires_postgres
-def test_case_1_an_entry_without_a_runner_is_refused_naming_the_field(two_runners: Api) -> None:
+def test_case_1_an_entry_without_a_runner_takes_the_lanes_default(two_runners: Api) -> None:
     unflagged = {k: v for k, v in SPEC.items() if k != "runner"}
-    refused = two_runners.ws("POST", "/backlog", "operator", entry_body("un-none", unflagged))
-    assert refused.status == 422, refused.body
-    assert refused.body["detail"] == "spec.runner missing; this lane runs platform, local-agent"
-    assert two_runners.ws("GET", "/backlog/un-none", "operator").status == 404
+    # sy-runner-defaults-from-lane: no runner is the lane's default (platform here), a warning.
+    taken = two_runners.ws("POST", "/backlog", "operator", entry_body("un-none", unflagged))
+    assert taken.status == 201, taken.body
+    assert taken.body["admittable"] is True, taken.body
+    assert "no-runner: took the lane default platform" in taken.body["warnings"], taken.body
+    asked_spec = {**SPEC, "runner": "ask"}
     # A runner the lane does not run is refused too, by POST and by PATCH.
-    asked = two_runners.ws(
-        "POST", "/backlog", "operator", entry_body("un-ask", {**SPEC, "runner": "ask"})
-    )
+    asked = two_runners.ws("POST", "/backlog", "operator", entry_body("un-ask", asked_spec))
     assert asked.status == 422 and "spec.runner" in asked.body["detail"], asked.body
     made = two_runners.ws("POST", "/backlog", "operator", entry_body("un-patch", SPEC))
     assert made.status == 201, made.body
     patched = two_runners.ws("PATCH", "/backlog/un-patch", "operator", {"spec": unflagged})
-    assert patched.status == 422, patched.body
-    assert patched.body["detail"] == "spec.runner missing; this lane runs platform, local-agent"
+    assert patched.status == 200, patched.body
+    unrun = two_runners.ws("PATCH", "/backlog/un-patch", "operator", {"spec": asked_spec})
+    assert unrun.status == 422 and "spec.runner 'ask'" in unrun.body["detail"], unrun.body
     # An entry explicitly parked is accepted, and reads as not admittable.
     parked = {**unflagged, "parked": "waiting for the lead's design"}
     kept = two_runners.ws("POST", "/backlog", "operator", entry_body("un-parked", parked))
     assert kept.status == 201, kept.body
     assert kept.body["admittable"] is False
-    assert {r["reason"] for r in kept.body["admittable_reasons"]} == {"parked", "runner"}
+    assert {r["reason"] for r in kept.body["admittable_reasons"]} == {"parked"}
 
 
 @requires_postgres

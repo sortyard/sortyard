@@ -31,7 +31,7 @@ specs before the gate, and the planning state that probes needs.
 
 | Check | Reasons | Where |
 |---|---|---|
-| Spec shape (refused): a `runner`, and an acceptance entry naming a test file | `no-runner`, `no-acceptance-test` (I123) | [`admission_spec_reasons`](../../../src/sortyard/kernel/admission.py) |
+| Spec shape (refused): an acceptance entry naming a test file; a spec naming no runner is admitted on its lane's default runner (the lane file's first `runners` entry), written into the spec, with the warning `no-runner: took the lane default <runner>` (sy-runner-defaults-from-lane) | `no-acceptance-test` (I123) | [`admission_spec_reasons`](../../../src/sortyard/kernel/admission.py) |
 | Warnings, never refusals (sy-admission-checks-warn, I148): no `outcome`; an acceptance entry without a name; an acceptance `user-flow` that is not `true`; feasibility (#321: `op:<operationId>` must be a served operation, `field:<Schema>.<prop>` must exist, `adds:<x>` is taken as added); for `runner: platform`, a `CASE` entry, an `OUT OF SCOPE` entry and no case quoting an excluded term. Shown as `warnings` on the backlog entry and in the build and fix briefs (at most 20, each cut to 300 characters); a feeder refusal recorded for these kinds alone no longer stands | `no-outcome`, `unnamed-acceptance`, `malformed-acceptance`, `bad-feasibility`, `infeasible-ref`, `no-named-cases`, `no-out-of-scope`, `case-contradicts-scope` | [`warnings`](../../../src/sortyard/kernel/admission.py) |
 | Everything else: id and base are branch-safe; project, milestone, risk tier, lane, lane base, scope and projects fit; needs are declared; `blocked_by` resolves; `replaces` names an ended, unmerged item | various | [`check`](../../../src/sortyard/kernel/admission.py#L315) |
 

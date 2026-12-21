@@ -171,8 +171,8 @@ provenance; where they conflict, the amendment wins.
 
 ## SY-DEC-010 — What the kernel is and what it may import (2026-11-24)
 
-*Amended by SY-DEC-048 (2026-12-20), which restates this boundary; the size rule this record
-first also set is removed, and its text is in this file's git history.*
+*Amended by SY-DEC-048 (2026-12-20), which restates this boundary as the record's whole rule;
+the record's earlier text is in this file's git history.*
 
 - **Context:** win criterion 10 of HARNESS-V3 section 5 asks that a new failure class add a
   table row, not a module. Nothing said which packages are the hand-written kernel or what
@@ -301,7 +301,7 @@ first also set is removed, and its text is in this file's git history.*
   repository's tests), runs as the same user and can write both. An independent review of the
   estate worker image showed a review whose command answered findings reported as `approved`
   (SY-V3-REVIEW-ANSWER-SEALED). The containers share only volumes; `push` holds the GitHub
-  token; the kernel packages are at their size limit.
+  token.
 - **Options:**
   1. The entry point reports through the `agent` container's termination message and the
      launcher's observer combines it with `push`'s. The channel is the kubelet's, which is
@@ -694,10 +694,9 @@ first also set is removed, and its text is in this file's git history.*
     stage refuses a release with a destructive migration. A failed canary leaves expand
     migrations applied; nothing is migrated down.
   - The release code is `src/sortyard/release`, its own Temporal workflow on the same engine with
-    its own task queue and Deployment. The kernel does not import it, so it is not counted
-    (criterion 10, SY-DEC-010). It shares the engine module and reaches items through the API, as
-    the red-main observer does (SY-DEC-014). Section 4 of the plan calls the release workflow
-    kernel, so the day-28 verdict reports both sizes: counted kernel, and kernel plus release.
+    its own task queue and Deployment. The kernel does not import it, so it is not kernel
+    (SY-DEC-010). It shares the engine module and reaches items through the API, as the
+    red-main observer does (SY-DEC-014).
   - The release worker runs in aks-obs-01, namespace `sortyard`, under a user-assigned managed
     identity federated to its service account, with a custom role scoped to the two container
     apps (read, write, revisions read, activate and deactivate). ARM has no traffic-only action,
@@ -899,7 +898,7 @@ first also set is removed, and its text is in this file's git history.*
      (names compare without case, as GitHub's do), else to the default App. Two Apps naming
      the same entry is refused at render and at start; so is an App without its id or key.
   2. The router (`sortyard.services.github_apps.Apps`) implements the lane's `GitHub` port and
-     holds one client per App. It lives in `sortyard.services`, not in a counted package
+     holds one client per App. It lives in `sortyard.services`, not in a kernel package
      (SY-DEC-010): it is deployment wiring, and the lane adapters see only the port.
   3. The default App's settings and values are unchanged: with no `apps` the chart renders
      the same manifests and the services behave as before.
@@ -1030,7 +1029,7 @@ first also set is removed, and its text is in this file's git history.*
 
 ## SY-DEC-026 — Withdrawn by SY-DEC-048 (2026-12-03)
 
-*Withdrawn by SY-DEC-048 (2026-12-20). It amended a size rule for the kernel that SY-DEC-048
+*Withdrawn by SY-DEC-048 (2026-12-20). It amended a rule of SY-DEC-010 that SY-DEC-048
 removes; its text is in this file's git history.*
 
 ## SY-DEC-027 — The shadow conductor and the release side are removed (2026-12-03)
@@ -1875,7 +1874,7 @@ this record does not settle it.
      the product file (point (2)), as credential stores (`sortyard.credential_stores`), auth
      providers (SY-DEC-028 (1)) and usage parsers (SY-DEC-029 (6)) are. An unknown adapter name
      refuses the product file at load. The package `src/sortyard/errors/` is imported by the
-     release workflow and its watch (points (3), (4)) and by nothing in the counted kernel
+     release workflow and its watch (points (3), (4)) and by nothing in the kernel
      (`engine`, `kernel`, `lane`); core imports no provider SDK (an architecture-boundary test
      holds it). Adapters talk HTTP on the standard library, as the GitHub and Kubernetes
      clients do.
@@ -1987,7 +1986,7 @@ this record does not settle it.
   2. **What becomes an item:** a group returned by `new_groups` whose `count` is at least
      `[errors] item-min-events` (default 3: one stray event from a single client is not an
      item) becomes one **triage item admitted through the API** (`admitItem`), as the red-main
-     observer admits (SY-DEC-014): an API client outside the counted kernel. It authenticates
+     observer admits (SY-DEC-014): an API client outside the kernel. It authenticates
      with the release worker's **service-account token** holding only the admission role on
      the `[errors] lane`, and the admission records `admitted_by` = the workspace's system
      principal (SY-DEC-028 (4).2), never an operator token. The admitted item is dispatched
@@ -2144,7 +2143,7 @@ this record does not settle it.
   the independent prober's); SY-DEC-020 (the product file and the release record are where the
   source and the commits come from; the watch is a child of the release workflow on the same
   engine); SY-DEC-014 (items are admitted through the API with a fixed id, evidence is a
-  `resume` request, the code sits outside the counted kernel); SY-DEC-015 (bounded items per
+  `resume` request, the code sits outside the kernel); SY-DEC-015 (bounded items per
   release, no flood); SY-DEC-028 (credentials in the store, workspace-shared kinds, extension by
   entry point; the watch and probe are pre-run machine actions attributed to the system
   principal, credential uses included; admission by service-account token with `admitted_by` =
@@ -2778,7 +2777,7 @@ the entry's existing spec that this record requires before it is admitted.
      wins (the operator's file over the console), so SY-DEC-022's refusal of two Apps for one
      entry stays as it is. **The extension boundary** stays the lane's `GitHub` port
      (`sortyard.lane.github.GitHub`); the router remains an implementation of it in
-     `sortyard.services` (SY-DEC-010), so no counted package learns where an App came from.
+     `sortyard.services` (SY-DEC-010), so no kernel package learns where an App came from.
      **Who may connect.** The conversion and the binding create or extend a workspace-shared
      credential, so they are an owner's or admin's (SY-DEC-028 (2) table) and, being a
      person's authority, are taken only from a signed-in session (#183's `sortyard_session`
@@ -5518,7 +5517,7 @@ together, as definition keys with these defaults, before the other preventions.
      a rolled-back transaction sends nothing, a committed one is delivered at least once, and
      the workflow's existing once-per-request-id rule (`_Inputs` in the item workflow) makes
      a repeated signal a no-op. The request carries three fields an operator's request does
-     not, and the item workflow honours them (a small change to the counted `kernel`
+     not, and the item workflow honours them (a small change to the `kernel`
      package, made by `sy-notify-answer-api`):
      - **`stay`:** the stay it answers. The workflow puts the request to a decision only
        while the item is in that stay; a request that arrives, or is still queued, after the
@@ -5623,7 +5622,7 @@ together, as definition keys with these defaults, before the other preventions.
        statement, not the commit that follows it, so the bound could not be relied on or
        tested);
        deciding expiry in the workflow from its own timer (it would put the notification's
-       deadline into the counted `kernel` and race the record the same way); claiming
+       deadline into the `kernel` and race the record the same way); claiming
        commit-time exactness (PostgreSQL offers no commit-time predicate, so the claim
        could not be tested).
        **A cancellation settles an undispatched tap itself.** The transaction that cancels a
@@ -5896,7 +5895,7 @@ together, as definition keys with these defaults, before the other preventions.
   API** (SY-DEC-014 pattern).
   1. `sortyard-notify`, its own Deployment (`notify.enabled`), in the package
      `sortyard.notify` (port, types, dispatcher loop, inbound HTTP endpoint, adapters): not in
-     the counted packages and not in `src/sortyard/services`, which keeps only its entry
+     the kernel packages and not in `src/sortyard/services`, which keeps only its entry
      point, so SY-DEC-014's recorded exception stays the only one.
   2. It reads `streamEvents` (SSE, the ledger `seq` as the event id) filtered to the
      escalation and person-state transitions, resuming after the highest `seq` among the
@@ -6229,7 +6228,7 @@ together, as definition keys with these defaults, before the other preventions.
     expiry decided at the consume statement's clock reading against `expires` less a
     margin.
   - *(4) Having the workflow recompute the principal's rights and channel settings itself:*
-    it would put membership, roles and configuration into the counted `kernel`; the API
+    it would put membership, roles and configuration into the `kernel`; the API
     cancels the record when they change and the workflow only consumes it.
   - *(4) Deduplicating vendor retries by the group's state:* a reopened group would take a
     retry of the refused press as a new tap; presses are recorded by their interaction.
@@ -6270,7 +6269,7 @@ together, as definition keys with these defaults, before the other preventions.
     install the default (as SY-DEC-028 rejected a second-factor waiver).
   - *(5) The dispatcher inside the kernel service, or the vendor webhooks in the API:* the
     kernel's rule of no vendor code (SY-DEC-010); the API would hold vendor
-    secrets and SDKs. The SY-DEC-014 pattern (an API client outside the counted packages)
+    secrets and SDKs. The SY-DEC-014 pattern (an API client outside the kernel packages)
     keeps both out.
   - *(5) Resuming after the highest prepared `seq` alone, or re-reading a fixed window below
     it:* `seq` is assigned at insert and may become visible out of order, and a slow
@@ -7292,19 +7291,19 @@ a build entry settles is listed as its open points; this record does not settle 
 - **To reverse:** a further relicensing needs a new owner decision and its own record; versions
   published under Apache-2.0 stay available under it.
 
-## SY-DEC-048 — The kernel has no size cap; its import boundary stays (2026-12-20)
+## SY-DEC-048 — The kernel is its import boundary (2026-12-20)
 
-- **Context:** SY-DEC-010 also set a size cap for the hand-written kernel, from win
-  criterion 10 of HARNESS-V3, and SY-DEC-026 turned the cap from a gate into a measure.
+- **Context:** SY-DEC-010 also set a second rule for the hand-written kernel, from win
+  criterion 10 of HARNESS-V3, and SY-DEC-026 turned that rule from a gate into a measure.
   `tests/test_kernel_size.py` still measured it, and the review brief still told reviewers
   about it. Over the last seven days
   of Pegasus data it cost no hours directly, but it drove trimming work and was cited in design
-  reviews, and it caught nothing. The owner on caps of this kind (I71): "That rule sucks"; under
+  reviews, and it caught nothing. The owner on rules of this kind (I71): "That rule sucks"; under
   I148 (2026-12-19, "question every rule") a rule stays only if its payoff beats the delivery
   risk it creates.
 - **Choice:** decided by the lead under I148 (sy-kernel-size-budget-remove).
-  - No size of the kernel is kept, printed or asserted. `tests/test_kernel_size.py` measures
-    nothing and holds no cap; no brief, review or design prompt, decision record or doc sets or
+  - That second rule is removed: nothing about it is kept, printed or asserted.
+    `tests/test_kernel_size.py` measures nothing and holds no such rule; no brief, review or design prompt, decision record or doc sets or
     cites one, and that test holds it for the briefs the launcher writes for each stage and for
     every Markdown file in the repository.
   - The import boundary stays, as SY-DEC-010 defined it: the kernel is the packages marked
@@ -7321,6 +7320,7 @@ a build entry settles is listed as its open points; this record does not settle 
   | `src/sortyard/kernel` | kernel |
   | `src/sortyard/lane` | kernel |
 
-- **Supersedes:** SY-DEC-010's size rule (and amends that record to the boundary alone) and
-  SY-DEC-026, which is withdrawn. Other size limits (results, logs, briefs) are not touched.
-- **To reverse:** a new record, owner-approved, that states the payoff of a size cap.
+- **Supersedes:** SY-DEC-010's second rule (and amends that record to the boundary alone) and
+  SY-DEC-026, which is withdrawn. Other limits (results, logs, briefs) are not touched.
+- **To reverse:** a new record, owner-approved, that states the payoff of the rule it brings
+  back.

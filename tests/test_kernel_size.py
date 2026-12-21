@@ -240,17 +240,22 @@ def test_the_import_scan_catches_every_import_form() -> None:
 
 
 # What sets or cites a size rule for the kernel's lines: a line budget, count or cap, net-zero
-# lines, the kernel's size, or a figure of lines said of the kernel in the same sentence. It is
-# about the kernel's lines only, so other limits (a result's byte budget, a log's read cap, a
-# spend budget) may be documented freely.
-_LINES = r"\d[\d,]*\s+(?:raw\s+|code\s+|counted\s+|hand-written\s+)?lines\b"
+# lines, the "counted" kernel or packages, a size rule (cap, budget, limit) or the size of the
+# kernel, or a figure of lines said of the kernel in the same sentence, however the lines are
+# qualified ("physical", "hand-written code"). Every alternative is about the kernel's size, so
+# other limits (a result's byte budget, a log's read cap, a spend budget, a message's sizes) may
+# be documented freely.
+_LINES = r"\d[\d,.]*k?\s+(?:[\w-]+\s+){0,2}?lines\b"
+_SIZE_RULE = r"\bsize\s+(?:rules?|caps?|budgets?|limits?)\b"
+_SAME_SENTENCE = r"[^.]{0,120}?"
 KERNEL_LINE_POLICY = re.compile(
     r"\bline[- ]?(?:budgets?|counts?|caps?)\b"
     r"|\bnet[- ]zero\b"
-    r"|\bcounted\s+lines\b"
+    r"|\bcounted\s+(?:lines|packages?|`?kernel\b)"
     r"|\bkernel(?:'s|`)?\s+(?:size|lines?|budget)\b"
-    rf"|\bkernel\b[^.]{{0,120}}?\b{_LINES}"
-    rf"|\b{_LINES}[^.]{{0,120}}?\bkernel\b",
+    r"|\bsize\s+of\s+the\s+(?:hand-written\s+)?kernel\b"
+    rf"|\bkernel\b{_SAME_SENTENCE}(?:{_SIZE_RULE}|{_LINES})"
+    rf"|(?:{_SIZE_RULE}|{_LINES}){_SAME_SENTENCE}\bkernel\b",
     re.IGNORECASE,
 )
 # Directories that hold no doc of the project's own.
@@ -320,6 +325,16 @@ def test_no_brief_or_doc_sets_a_kernel_line_budget() -> None:
     assert found == {}, "a brief or doc still sets or cites the kernel line budget"
     # The import boundary stays, in its record.
     assert set(COUNTED) == recorded_packages()
+    # The record and its index row are named for the boundary, not for a size.
+    titles = [
+        line
+        for path in ("DECISIONS.md", "docs/system/decisions.md")
+        for line in (ROOT / path).read_text().splitlines()
+        if (line.startswith(f"## {RECORD} ") or line.startswith(f"| [{RECORD}]"))
+    ]
+    assert len(titles) == 2, titles
+    for line in titles:
+        assert "import boundary" in line and not re.search(r"size|cap\b|budget", line), line
 
 
 def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
@@ -338,6 +353,17 @@ def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
         "No item spec asks for net-zero lines.",
         "a line cap on the kernel",
         "the item workflow (counted `kernel` lines, SY-DEC-026)",
+        "an API client outside the counted kernel",
+        "a small change to the counted `kernel` package",
+        "the day-28 verdict reports both sizes: counted kernel, and kernel plus release.",
+        "The kernel must stay under 5,000 physical lines.",
+        "the kernel stays within 5k hand-written code lines",
+        "SY-DEC-010 also set a size cap for the hand-written kernel",
+        "No size of the kernel is kept.",
+        "the kernel packages are at their size limit.",
+        "It amended a size rule for the kernel.",
+        "It lives in `sortyard.services`, not in a counted package (SY-DEC-010).",
+        "outside the counted packages",
     ):
         assert KERNEL_LINE_POLICY.search(removed), removed
     for other in (
@@ -348,5 +374,10 @@ def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
         "the gzip size budget of the console bundle",
         "The kernel imports nothing of it; the import boundary holds both.",
         "a kernel package may import only the standard library",
+        "The worker documents both sizes of its termination message, before and after truncation.",
+        "the termination message's size limit is 4096 bytes",
+        "an epoch of any size passed on for the kernel to bound",
+        "One process for the four services is the size this kernel needs today.",
+        "about 300 template lines and a 100-line script",
     ):
         assert not KERNEL_LINE_POLICY.search(other), other
