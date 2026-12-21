@@ -1097,7 +1097,12 @@ def build(
             kept, failed = None, error
         if kept is not None:
             return kept
-        if JobLogs(connect).result(tenant, item, dispatch, job, digest)[0]:
+        # Read the store again: a pod's verified result may have been kept before a sibling
+        # pod's read failed; that one is the result, whatever the failure.
+        present, body = JobLogs(connect).result(tenant, item, dispatch, job, digest)
+        if body is not None:
+            return body
+        if present and failed is None:
             return None  # its pods' results were kept apart: none of them is this one
         # A Job collected before 0056 has nothing kept apart: its full-result line was kept in
         # the dispatch's log as before, and is read from there, verified by the same digest.

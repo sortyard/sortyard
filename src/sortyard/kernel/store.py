@@ -1204,6 +1204,21 @@ class JobLogs:
             )
             return True
 
+    def printed(
+        self, tenant: str, item: str, dispatch: int, container: str, prefix: str
+    ) -> list[str]:
+        """The texts of the dispatch's kept lines of `container` that start with `prefix`, in
+        the order kept (a dispatch kept before 0056 keeps its full-result lines only there)."""
+        with self._connect() as conn:
+            if not logs_ready(conn):
+                return []
+            rows = conn.execute(
+                "SELECT text FROM sortyard.job_log_line"
+                f" WHERE {_KEY} AND container = %s AND starts_with(text, %s) ORDER BY seq",
+                (tenant, item, dispatch, container, prefix),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
     def kept_result(self, tenant: str, item: str, dispatch: int, source: str) -> str | None:
         """The sha256 the pod `source` (`job/pod`) named, as kept (`keep_result`); None: not
         kept yet."""

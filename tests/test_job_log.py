@@ -21,6 +21,7 @@ that says so), and the command line and API reads.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
 import json
 import pathlib
@@ -641,3 +642,140 @@ def test_a_job_whose_whole_result_was_not_kept_is_not_released_and_a_kept_one_ne
         assert got["outcome"] == "findings", got
         assert got["detail"][WHOLE] == WHOLE_BY_DIGEST
         assert len(got["detail"]["findings"]) == 25
+
+
+class _Blanking:
+    """A Kubernetes API whose pod logs, once `armed`, give the first read whole and every later
+    one with the push container's log replaced by `push` (an empty or truncated reply from the
+    kubelet); `ghost`, when set, is a sibling pod of the Job naming the same digest whose log
+    cannot be read at all."""
+
+    def __init__(self, jobs: KubeJobs, push: str = "") -> None:
+        self._jobs, self.push = jobs, push
+        self.armed, self.reads = False, 0
+        self.ghost: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._jobs, name)
+
+    def results(self, name: str) -> Any:
+        status = self._jobs.results(name)
+        if self.ghost is not None and status is not None:
+            return dataclasses.replace(status, pods=(self.ghost, *status.pods))
+        return status
+
+    def logs(self, name: str, since: Any, limit: int, pod: str | None = None) -> Any:
+        if self.ghost is not None and pod == self.ghost.name:
+            raise OSError("the sibling pod's log could not be read")
+        read = self._jobs.logs(name, since, limit, pod=pod)
+        if not self.armed or read is None:
+            return read
+        self.reads += 1
+        if self.reads > 1 and "push" in read:
+            read = {**read, "push": self.push}
+        return read
+
+
+def _whole_case(api: Api, cluster: FakeCluster, *, capped: bool) -> tuple[str, str, str, Any]:
+    """The seeded review's Job printing a whole result larger than its termination message
+    after (`capped`) 3 MB of agent log, ended: its name, the digest named, the body, the result."""
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    assert isinstance(result, entry.Whole)
+    full = entry.FULL_MARKER + entry.full_line(result.whole)
+    job = launched(cluster)
+    if capped:
+        for chunk in range(6):
+            cluster.write(
+                job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000))
+            )
+    cluster.write(job, "push", f"{full}\n")
+    cluster.finish(job, message)
+    return job, json.loads(message)["full"]["sha256"], entry.canonical(result.whole), message
+
+
+@requires_postgres
+def test_a_whole_result_the_final_read_saw_is_kept_though_a_later_read_comes_back_empty(
+    api: Api,
+) -> None:
+    """The final read before release receives the matching full-result line past the log's
+    cap; the read again from the pod's start comes back with an empty push log. The line the
+    final read saw is kept whole, not recorded unavailable, before the Job is let go (R4)."""
+    with FakeCluster() as cluster:
+        jobs = _Blanking(KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token))
+        keeper = LogCollector(
+            jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        job = launched(cluster)
+        for chunk in range(6):  # read while running: the kept log reaches its cap
+            cluster.write(
+                job, "agent", "".join(f"{chunk}-{n:05d} {'x' * 500}\n" for n in range(1000))
+            )
+            keeper.run_pass()
+        _, digest, body, _ = _finish(cluster, job)
+        assert JobLogs(connect(api)).state(WS, SEEDED, 1).truncated
+        status = jobs.results(job)
+        assert status is not None
+        jobs.armed = True
+        assert keeper.final_read(WS, SEEDED, 1, job, status) is True
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
+        # And an empty push log alone is never taken as a pod that printed no matching line.
+        jobs.reads, jobs.push = 1, ""
+        blank = LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [], mask=masked)
+        assert blank._keep_pod_result(WS, SEEDED, 2, job, status.pods[0]) is False
+        assert JobLogs(connect(api)).result(WS, SEEDED, 2, job, digest) == (False, None)
+
+
+def _finish(cluster: FakeCluster, job: str) -> tuple[str, str, str, str]:
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    assert isinstance(result, entry.Whole)
+    cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
+    cluster.finish(job, message)
+    return job, json.loads(message)["full"]["sha256"], entry.canonical(result.whole), message
+
+
+@requires_postgres
+def test_a_result_kept_in_the_log_before_the_upgrade_is_kept_not_recorded_unavailable(
+    api: Api,
+) -> None:
+    """A dispatch collected before 0056 kept its full-result line in its log only. Its pod's
+    log now reads back without that line: the reader is given the result from the kept log,
+    verified, and it is kept apart as such, never recorded unavailable (R9)."""
+    with FakeCluster() as cluster:
+        job, digest, body, _ = _whole_case(api, cluster, capped=False)
+        before = LogCollector(  # collected as before 0056: nothing kept apart
+            jobs=KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token),
+            logs=_Refusing(connect(api)),
+            stays=lambda: [REVIEW_STAY],
+            mask=masked,
+        )
+        before.run_pass()
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (False, None)
+        jobs = _Blanking(
+            KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token),
+            push="2026-12-21T00:00:00Z sortyard-worker: pushed\n",
+        )
+        jobs.armed, jobs.reads = True, 1  # every read of the push log lacks the line now
+        after = LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [], mask=masked)
+        assert after.whole_result(WS, SEEDED, 1, job, digest) == body
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
+
+
+@requires_postgres
+def test_a_kept_result_is_returned_though_a_sibling_pods_log_cannot_be_read(api: Api) -> None:
+    """The Job has two pods naming the same digest; one's log cannot be read now. The result
+    the other's line gives is kept and returned, verified, not dropped for the failure (R9)."""
+    from sortyard.lane.jobs import PodResult
+
+    with FakeCluster() as cluster:
+        job, digest, body, message = _whole_case(api, cluster, capped=True)
+        jobs = _Blanking(KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token))
+        jobs.ghost = PodResult(
+            name=f"{job}-ghost", uid=None, version=None, messages={"push": message}, final=True
+        )
+        keeper = LogCollector(jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [], mask=masked)
+        assert keeper.whole_result(WS, SEEDED, 1, job, digest) == body
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, body)
