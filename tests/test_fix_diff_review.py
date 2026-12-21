@@ -38,7 +38,7 @@ from sortyard.kernel.states import (
 from sortyard.report import exit_report
 from tests.api_harness import WS
 from tests.pg import requires_postgres
-from tests.runtime_harness import CHECK, Service, World, drive, spec, world
+from tests.runtime_harness import CHECK, REPO, Service, World, drive, spec, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
@@ -537,38 +537,49 @@ def test_a_fix_that_grows_the_scope_is_reported_to_the_diff_reviewer_who_accepts
 # --- sy-scope-growth-no-hold-v2: scope growth is shown, never held on ---------------------------
 
 
+# The item's scope as admitted: its repository, and only the paths the spec's work is in. The
+# files the fix adds (migrations/0002_fix_attempts.sql, fix_write.py) are outside it.
+NARROW = {"repositories": [REPO], "paths": ["src/"]}
+
+
 async def _grown(tmp_path: pathlib.Path, review: str) -> dict[str, Any]:
-    """An item whose one fix adds a migration, a new table and a retry the spec does not name,
-    driven to its end. What a caller sees of it: its path, the item as the API serves it, the
-    scope_growth of its fixing runs, its last reviewing run's detail, and the review briefs."""
+    """An item admitted with a path scope (NARROW) whose one fix adds, outside it, a migration, a
+    new table and a retry the spec does not name, driven to its end. What a caller sees of it,
+    through the item's API reads alone: its path, the item, its runs and its findings."""
     actions = {
         "build": "commit:feature.txt",
         "fix": "commit-growth:migrations/0002_fix_attempts.sql",
         "review": review,
     }
     async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-        assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+        admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], scope=NARROW)
+        assert admitted.status == 201, admitted.body
         service = Service(w)
         try:
             await drive(w, service, lambda: _stopped(w), "ITEM-1 ended")
         finally:
             await service.kill()
-        with w.connect() as conn:
-            rows = conn.execute(
-                "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
-                " AND from_state = 'fixing' AND detail ? 'scope_growth'"
-            ).fetchall()
-            last = conn.execute(
-                "SELECT detail FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
-                " AND from_state = 'reviewing' ORDER BY sequence DESC LIMIT 1"
-            ).fetchone()
+        item = w.api.ws("GET", "/items/ITEM-1", "viewer")
+        runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer")
+        findings = w.api.ws("GET", "/items/ITEM-1/findings", "viewer")
+        for reply in (item, runs, findings):
+            assert reply.status == 200, reply.body
         return {
             "path": w.path("ITEM-1"),
-            "item": w.api.ws("GET", "/items/ITEM-1", "viewer").body,
-            "fix_growth": [row[0] for row in rows],
-            "reviewed": last[0] if last else None,
+            "item": item.body,
+            "runs": runs.body["items"],
+            "findings": findings.body,
             "reviews": [b for b in w.ran if b["mode"] == "review"],
         }
+
+
+def _shown_growth(runs: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """The scope_growth lists GET /items/{id}/runs shows on the stays out of a fix."""
+    return [
+        run["detail"]["scope_growth"]
+        for run in runs
+        if run.get("from_state") == "fixing" and "scope_growth" in (run.get("detail") or {})
+    ]
 
 
 @requires_postgres
@@ -576,18 +587,20 @@ async def _grown(tmp_path: pathlib.Path, review: str) -> dict[str, Any]:
 def test_a_fix_touching_unlisted_files_goes_on_to_review_and_merges_with_its_growth_recorded(
     tmp_path: pathlib.Path, review: str
 ) -> None:
-    """CASE 1: a fix touching files the spec does not list goes on to the review of its diff,
-    no person stop, and the fixing run's scope_growth lists the files. CASE 2: an approving
-    review that does not mention the growth (-silent), as one that accepts it, merges."""
+    """CASE 1: a fix touching files outside the item's admitted scope goes on to the review of its
+    diff, no person stop, and the fixing run's scope_growth, as GET /items/{id}/runs shows it,
+    lists the files. CASE 2: an approving review that does not mention the growth (-silent), as
+    one that accepts it, merges."""
     seen = asyncio.run(_grown(tmp_path, review))
     path = seen["path"]
     assert path[-1] == "merged", path
     assert "escalated" not in path and "decision" not in path, path
     assert "reviewing" in path[path.index("fixing") + 1 :], path
-    assert not seen["item"].get("stop"), seen["item"].get("stop")
-    (grown,) = seen["fix_growth"]
+    assert seen["item"]["state"] == "merged" and not seen["item"].get("stop"), seen["item"]
+    (grown,) = _shown_growth(seen["runs"])
     files = {g["path"] for g in grown}
     assert files == {"migrations/0002_fix_attempts.sql", "fix_write.py"}, grown
+    assert not any(f.startswith(tuple(NARROW["paths"])) for f in files), files  # out of scope
     assert sorted(seen["reviews"][1]["scope_growth"]) == sorted(g["id"] for g in grown)
 
 
@@ -596,15 +609,24 @@ def test_a_security_finding_on_an_out_of_scope_file_is_held_under_the_finding_ru
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 3: the review of a fix's diff raises a security finding on a file the fix added
-    outside the spec: the item is held for a person under the finding rules, as before."""
+    outside the item's admitted scope: the item is held for a person under the finding rules,
+    as before, and the item's reads show the hold and the finding as blocking."""
     seen = asyncio.run(_grown(tmp_path, "review-growth-security"))
     path = seen["path"]
     assert path[-1] == "escalated" and path.count("fixing") == 1, path
-    stop = seen["item"]["stop"]
+    item = seen["item"]
+    assert item["state"] == "escalated", item
+    stop = item["stop"]
     assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-    held = seen["reviewed"]
-    assert held.get("rule") != "scope-growth", held
-    assert [f.get("kind") for f in held["findings"]] == ["security"], held
+    assert "scope-growth" not in json.dumps(stop), stop
+    (growth,) = _shown_growth(seen["runs"])  # the growth is shown as in CASE 1
+    assert "fix_write.py" in {g["path"] for g in growth}, growth
+    held = [r for r in seen["runs"] if r.get("from_state") == "reviewing"][-1]
+    assert held["state"] == "decision" and held["detail"]["rule"] == "fix-diff-review", held
+    assert [f.get("kind") for f in held["detail"]["findings"]] == ["security"], held
+    last = seen["findings"]["rounds"][-1]  # GET /items/{id}/findings: still open, a security one
+    assert last["kind"] == "review" and last["verdict"] == "findings", last
+    assert [f["kind"] for f in last["findings"]] == ["security"] and last["open"] == 1, last
 
 
 @requires_postgres
