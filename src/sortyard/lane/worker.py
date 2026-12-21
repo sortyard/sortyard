@@ -4037,15 +4037,23 @@ class Launcher:
         kept = _kept(held) if held else {}
         launched = kept.get(INPUT_VERSION)
 
-        def write(value: Mapping[str, Any], evidence: Mapping[str, Any] | None = None) -> bool:
+        def write(
+            value: Mapping[str, Any],
+            evidence: Mapping[str, Any] | None = None,
+            again: bool = False,
+        ) -> bool:
             # Every write, and every write looked at again, is the one held writer's, checked
             # against the launch input version under the stay's hold: a stay closed, inputs
-            # moved on since launch (an identical-JSON version too), or a Job bound to no input
-            # version, is nothing written and no outcome (stale).
-            if not isinstance(launched, int) or isinstance(launched, bool):
+            # moved on since launch (an identical-JSON version too), or a new write by a Job
+            # bound to no input version, is nothing written and no outcome (stale). A write
+            # looked at `again` by a Job of an earlier release (no input version) is checked
+            # against the input version its own dispatch wrote, so its evidence is kept (R9).
+            bound = isinstance(launched, int) and not isinstance(launched, bool)
+            version = launched if bound else None
+            if version is None and not (again and launched is None):
                 return False
             assert self._write_deliverable is not None
-            done = self._write_deliverable(tenant, item, dispatch, value, spec, launched, evidence)
+            done = self._write_deliverable(tenant, item, dispatch, value, spec, version, evidence)
             return done is not None
 
         if outcome != "drafted":
@@ -4056,7 +4064,7 @@ class Launcher:
             review = earlier.get("review")
             if isinstance(review, Mapping) and review.get("dispatch") == dispatch:
                 # Committed already: looked at again, and still bound to its launch version.
-                if not write(earlier, _evidence(review, detail)):
+                if not write(earlier, _evidence(review, detail), again=True):
                     return None
                 return _disposed(review, detail)
             if kept.get(SPEC_DIGEST) != spec_digest(spec):
@@ -4094,7 +4102,7 @@ class Launcher:
             return refused(f"the deliverable is over its bound ({DELIVERABLE_LIMIT} bytes)")
         if isinstance(earlier, Mapping) and earlier.get("dispatch") == dispatch:
             # Written already: looked at again, and still bound to its launch version.
-            return {"outcome": outcome, "detail": detail} if write(earlier) else None
+            return {"outcome": outcome, "detail": detail} if write(earlier, again=True) else None
         if kept.get(SPEC_DIGEST) != spec_digest(spec):
             return None  # the spec moved on since launch: stale, nothing written
         rounds = int(earlier.get("round") or 1) + 1 if isinstance(earlier, Mapping) else 1
