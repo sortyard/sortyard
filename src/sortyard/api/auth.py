@@ -692,6 +692,36 @@ def on_behalf_of(conn: Conn, principal: Principal) -> dict[str, str]:
     return dict(store.SYSTEM_PRINCIPAL)
 
 
+def identity_role(
+    member: principals.Member, identity: principals.ActingIdentity, ceiling: str
+) -> str:
+    """The kernel role ``identity`` acts with for ``member`` (its principal, as stored now), no
+    higher than ``ceiling``: the highest session role every right of which both hold
+    (``principal_rights ∩ identity_rights``). Refused (403 ``narrowed``) when none is left.
+    The one computation behind `act_as` and an identity token (`authenticate_identity`)."""
+    rights = principals.effective_rights(member, identity)
+    # The identity acts with the highest session role every right of which it holds: a role's
+    # operations exercise all of that role's rights, so no operation it reaches needs a right
+    # the identity lacks (an identity with only stage.start, missing view, reaches none).
+    # item.answer_one_tap is a channel identity's right, added after identities were stored:
+    # a role's HTTP reach does not need it, so an identity granted before it keeps its role
+    # (and gains no one-tap right: its rights are still only what it was granted).
+    role = next(
+        (
+            kernel_role
+            for kernel_role, member_role in IDENTITY_ROLES
+            if _ranks(ceiling) >= _ranks(kernel_role)
+            and principals.ROLE_RIGHTS[member_role] - {principals.ANSWER_ONE_TAP} <= rights
+        ),
+        None,
+    )
+    if role is None:
+        raise store.forbidden(
+            f"acting identity {identity.id!r} holds no role's full rights", "narrowed"
+        )
+    return role
+
+
 def act_as(conn: Conn, principal: Principal, identity_id: str) -> Principal:
     """``principal`` (a signed-in person) acting through its acting identity ``identity_id``:
     the actor is the identity, and its role on the §7 matrix narrows to what the person's
@@ -707,26 +737,7 @@ def act_as(conn: Conn, principal: Principal, identity_id: str) -> Principal:
         raise store.forbidden(f"no acting identity {identity_id!r} of this principal", "identity")
     if identity.revoked_at is not None:
         raise store.forbidden(f"acting identity {identity_id!r} is revoked", "identity_revoked")
-    rights = principals.effective_rights(member, identity)
-    # The identity acts with the highest session role every right of which it holds: a role's
-    # operations exercise all of that role's rights, so no operation it reaches needs a right
-    # the identity lacks (an identity with only stage.start, missing view, reaches none).
-    # item.answer_one_tap is a channel identity's right, added after identities were stored:
-    # a role's HTTP reach does not need it, so an identity granted before it keeps its role
-    # (and gains no one-tap right: its rights are still only what it was granted).
-    role = next(
-        (
-            kernel_role
-            for kernel_role, member_role in IDENTITY_ROLES
-            if _ranks(principal.role) >= _ranks(kernel_role)
-            and principals.ROLE_RIGHTS[member_role] - {principals.ANSWER_ONE_TAP} <= rights
-        ),
-        None,
-    )
-    if role is None:
-        raise store.forbidden(
-            f"acting identity {identity_id!r} holds no role's full rights", "narrowed"
-        )
+    role = identity_role(member, identity, principal.role)
     return Principal(
         actor={"kind": "identity", "id": identity.id},
         role=role,
@@ -737,11 +748,105 @@ def act_as(conn: Conn, principal: Principal, identity_id: str) -> Principal:
     )
 
 
+#: The prefix of a token bound to one acting identity (`issue_identity_token`).
+IDENTITY_TOKEN_PREFIX = "sya_"
+#: Who an identity token's issue is recorded by: the CLI, run by whoever holds the database.
+IDENTITY_TOKEN_ISSUER = {"kind": "system", "id": "sortyard-api-issue-identity-token"}
+
+
+def issue_identity_token(conn: Conn, identity_id: str, ttl_seconds: int) -> Issued:
+    """A bearer token bound to the acting identity ``identity_id``
+    (``sortyard-api --issue-identity-token <identity-id> --ttl <seconds>``; lead decision
+    2026-12-21): an agent holding it acts as that identity, on behalf of its principal, with the
+    rights `identity_role` computes at each request. Refused (ValueError, nothing written) for an
+    unknown or revoked identity, or one whose principal is no longer a member of its workspace.
+    Only the token's SHA-256 is stored (``sortyard.identity_token``, 0058); the issue is recorded
+    (AuditLog and ledger) with the token's id and expiry, never its value."""
+    if ttl_seconds <= 0:
+        raise ValueError(f"token lifetime must be positive (got {ttl_seconds} seconds)")
+    row = conn.execute(
+        "SELECT workspace_id FROM sortyard.acting_identity WHERE id = %s FOR SHARE", [identity_id]
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"no acting identity {identity_id!r}")
+    identity = principals.get_identity(conn, row[0], identity_id)
+    assert identity is not None
+    if identity.revoked_at is not None:
+        raise ValueError(f"acting identity {identity_id!r} is revoked")
+    if principals.member(conn, identity.workspace_id, identity.principal_id) is None:
+        raise ValueError(
+            f"acting identity {identity_id!r}: its principal is no longer a member of "
+            f"workspace {identity.workspace_id!r}"
+        )
+    token = IDENTITY_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    token_id = store.new_id("idtok")
+    expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
+    conn.execute(
+        "INSERT INTO sortyard.identity_token"
+        " (id, token_sha256, workspace_id, acting_identity_id, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s)",
+        [token_id, hash_token(token), identity.workspace_id, identity.id, expires_at],
+    )
+    store.record(
+        conn,
+        identity.workspace_id,
+        dict(IDENTITY_TOKEN_ISSUER),
+        "acting_identity",
+        identity.id,
+        action="update",
+        transition="identity.token_issued",
+        before=None,
+        after={
+            "token_id": token_id,
+            "acting_identity_id": identity.id,
+            "expires_at": expires_at.isoformat().replace("+00:00", "Z"),
+        },
+        channel="system",
+        on_behalf_of={"kind": "principal", "id": identity.principal_id},
+        acting_identity_id=identity.id,
+    )
+    return Issued(token, token_id, "", expires_at)
+
+
+def authenticate_identity(conn: Conn, token: str) -> Principal | None:
+    """The acting identity behind an identity token: actor kind identity, on behalf of its
+    principal (`on_behalf_of`), with the role `identity_role` gives its rights intersected with
+    its principal's membership as stored now, confined to the member's project scope. None
+    (401) when the token is unknown, expired or revoked, its identity is revoked, or its
+    principal is no longer a member; refused 403 ``narrowed`` as `act_as` refuses one left with
+    no role."""
+    row = conn.execute(
+        "SELECT id, workspace_id, acting_identity_id, expires_at FROM sortyard.identity_token"
+        " WHERE token_sha256 = %s AND revoked_at IS NULL AND expires_at > now()",
+        [hash_token(token)],
+    ).fetchone()
+    if row is None:
+        return None
+    token_id, workspace_id, identity_id, expires_at = row
+    identity = principals.get_identity(conn, workspace_id, identity_id)
+    if identity is None or identity.revoked_at is not None:
+        return None
+    member = principals.member(conn, workspace_id, identity.principal_id)
+    if member is None or member.role not in SESSION_ROLES:
+        return None
+    role = identity_role(member, identity, SESSION_ROLES[member.role])
+    return Principal(
+        actor={"kind": "identity", "id": identity.id},
+        role=role,
+        workspace_id=workspace_id,
+        project_id=member.project_scope,
+        token_id=token_id,
+        expires_at=expires_at,
+    )
+
+
 def authenticate(conn: Conn, token: str) -> Principal | None:
     """The principal behind a bearer token or a session token; None when unknown, expired,
     revoked, or its binding (membership) no longer grants it."""
     if token.startswith(principals.SESSION_PREFIX):
         return authenticate_session(conn, token)
+    if token.startswith(IDENTITY_TOKEN_PREFIX):
+        return authenticate_identity(conn, token)
     row: Any = conn.execute(
         "SELECT t.id, t.workspace_id, t.principal, t.role, t.project_id, t.stage_run_id,"
         " rb.doc, t.expires_at, t.break_glass, t.on_behalf_of FROM sortyard.api_token AS t"
