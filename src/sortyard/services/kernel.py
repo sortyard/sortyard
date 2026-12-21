@@ -577,7 +577,7 @@ def assemble(
         compose=compose_layers,
         # sy-flake-two-strikes-v2: the flake registry on this deployment's database (its ticket
         # filing is the backlog's, which the kernel does not import).
-        flakes=StoredFlakes(connect),
+        flakes=StoredFlakes(connect, settings.lanes),
     )
 
 

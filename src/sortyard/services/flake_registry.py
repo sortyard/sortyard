@@ -7,10 +7,13 @@ is flaky only when its id is a row's id, character for character.
 
 - `registered`: which of a red check's failed test ids are registered for the item's project
   and repository.
-- `strike`: one strike on each, at most once per failed run (`run_key`, the failed runs' ids),
+- `quarantined`: which of them are quarantined (their failures no longer count).
+- `strike`: one strike on each, at most once per failed job (`run_key`, the ids of the jobs
+  the test failed in),
   in one transaction on the rows; at the second strike the row is quarantined.
 - `file_tickets`: after that commit, each quarantined row with no ticket gets one fix ticket,
-  filed as an ordinary backlog entry with an ordinary generated id. The entry and the row's
+  filed through the ordinary backlog filing (the createBacklogEntry handler, its checks,
+  ranking and audit) with an ordinary generated id. The entry and the row's
   `ticket` are written in one transaction under the row's lock, so a row with a ticket files
   nothing more, a strike seen twice files once, and a filing that failed is retried on the next
   pass (nothing was written).
@@ -21,19 +24,17 @@ Before 0057 nothing is registered, so every red is as it was.
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from psycopg.types.json import Jsonb
-
-from sortyard.api import store as api_store
+from sortyard.api import handlers
+from sortyard.api.auth import Principal
 
 Connect = Callable[[], Any]
 
 #: Who files a quarantined flaky test's fix ticket, on its AuditLog entry and ledger Event.
 FLAKE_FILER = {"kind": "system", "id": "flake-registry"}
 STRIKES_TO_QUARANTINE = 2
-RANK_STEP = 1024.0
 
 _READY = False
 
@@ -70,8 +71,11 @@ def _project(conn: Any, tenant: str, item: str) -> str | None:
 class StoredFlakes:
     """The CI adapter's flake registry (`sortyard.lane.github.Flakes`) in Postgres."""
 
-    def __init__(self, connect: Connect) -> None:
+    def __init__(self, connect: Connect, lanes: Mapping[str, Any] | None = None) -> None:
+        """`lanes`: the lanes this service admits on, which the backlog's filing checks an
+        entry's lane against (as POST /backlog does)."""
         self._connect = connect
+        self._lanes: Mapping[str, Any] = {} if lanes is None else lanes
 
     def registered(self, tenant: str, item: str, repository: str, tests: Iterable[str]) -> set[str]:
         wanted = sorted({str(t) for t in tests})
@@ -86,6 +90,26 @@ class StoredFlakes:
             rows = conn.execute(
                 "SELECT test_id FROM sortyard.flake_registry WHERE workspace_id = %s"
                 " AND project_id = %s AND repository = %s AND test_id = ANY(%s)",
+                (tenant, project, repository, wanted),
+            ).fetchall()
+        return {str(row[0]) for row in rows} & set(wanted)
+
+    def quarantined(
+        self, tenant: str, item: str, repository: str, tests: Iterable[str]
+    ) -> set[str]:
+        wanted = sorted({str(t) for t in tests})
+        if not wanted:
+            return set()
+        with self._connect() as conn:
+            if not ready(conn):
+                return set()
+            project = _project(conn, tenant, item)
+            if project is None:
+                return set()
+            rows = conn.execute(
+                "SELECT test_id FROM sortyard.flake_registry WHERE workspace_id = %s"
+                " AND project_id = %s AND repository = %s AND test_id = ANY(%s)"
+                " AND quarantined_at IS NOT NULL",
                 (tenant, project, repository, wanted),
             ).fetchall()
         return {str(row[0]) for row in rows} & set(wanted)
@@ -155,10 +179,10 @@ class StoredFlakes:
                 filed[test] = oid
         return filed
 
-    @staticmethod
     def _file(
-        conn: Any, tenant: str, item: str, project: str, repository: str, test: str
+        self, conn: Any, tenant: str, item: str, project: str, repository: str, test: str
     ) -> str | None:
+        lanes = self._lanes
         row = conn.execute(
             "SELECT ticket, strikes FROM sortyard.flake_registry WHERE workspace_id = %s"
             " AND project_id = %s AND repository = %s AND test_id = %s"
@@ -173,88 +197,55 @@ class StoredFlakes:
             (tenant, item),
         ).fetchone()
         lane, base = (where[0], where[1]) if where is not None else (None, None)
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"backlog:{tenant}:{project}",))
-        (bottom,) = conn.execute(
-            "SELECT max(rank) FROM sortyard.backlog_entry"
-            " WHERE workspace_id = %s AND project_id = %s AND state = 'open'",
-            (tenant, project),
-        ).fetchone()
-        rank = (bottom or 0.0) + RANK_STEP
         # An ordinary generated id: random, so nothing about it is reserved or predictable.
         oid = f"flake-{secrets.token_hex(8)}"
-        title = f"Fix or remove flaky test {test}"[:200]
-        spec = {
-            "outcome": (
-                f"The flaky test {test} in {repository} is fixed (or removed with a reason), so "
-                "it passes reliably and can leave quarantine."
-            ),
-            "cases": [
-                f"CASE 1. {test} passes on repeated runs in {repository}.",
-            ],
-            "source": (
-                f"Quarantined by the flake registry after {strikes} strikes, last on item {item}."
-            ),
-        }
-        source = f"flake:{repository}:{test}"[:500]
-        asked: dict[str, Any] = {
+        body: dict[str, Any] = {
+            "id": oid,
             "project_id": project,
-            "source": source,
-            "blocked_by": [],
-            "title": title,
-            "spec": spec,
+            "source": f"flake:{repository}:{test}"[:500],
+            "title": f"Fix or remove flaky test {test}"[:200],
+            "spec": {
+                "outcome": (
+                    f"The flaky test {test} in {repository} is fixed (or removed with a reason),"
+                    " so it passes reliably and can leave quarantine."
+                ),
+                "cases": [f"CASE 1. {test} passes on repeated runs in {repository}."],
+                "source": (
+                    f"Quarantined by the flake registry after {strikes} strikes, last on item"
+                    f" {item}."
+                ),
+            },
             "lane": lane,
             "repository": repository,
             "base": base,
             "risk_tier": "medium",
         }
-        made = conn.execute(
-            "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
-            " repository, base, risk_tier, rank, source, created_hash)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
-            " RETURNING created_at, updated_at",
-            (
-                tenant,
-                oid,
-                project,
-                title,
-                Jsonb(spec),
-                lane,
-                repository,
-                base,
-                "medium",
-                rank,
-                source,
-                api_store.content_hash({"id": oid, **asked}),
+        # The ordinary backlog filing (POST /backlog's handler, its checks, ranking and audit),
+        # on this transaction: the entry and the row's link commit together or not at all.
+        req = handlers.Request(
+            conn=conn,
+            principal=Principal(
+                actor=FLAKE_FILER, role="admin", workspace_id=tenant, project_id=project
             ),
-        ).fetchone()
+            workspace_id=tenant,
+            params={},
+            query={},
+            body=body,
+            kernel=handlers.Kernel(lanes=lanes, start_item=_no_start),
+        )
+        made = handlers.create_backlog_entry(req)
+        if made.status != 201:  # an id taken already (never by a random one): not linked
+            raise RuntimeError(f"the fix ticket was not filed ({made.status})")
         conn.execute(
             "UPDATE sortyard.flake_registry SET ticket = %s WHERE workspace_id = %s"
             " AND project_id = %s AND repository = %s AND test_id = %s",
             (oid, tenant, project, repository, test),
         )
-        after = {
-            "id": oid,
-            **asked,
-            "rank": rank,
-            "state": "open",
-            "drop_reason": None,
-            "created_at": made[0].isoformat(),
-            "updated_at": made[1].isoformat(),
-        }
-        api_store.record(
-            conn,
-            tenant,
-            FLAKE_FILER,
-            "backlog_entry",
-            oid,
-            action="create",
-            transition="create",
-            before=None,
-            after=after,
-            facts={"flake": {"repository": repository, "test_id": test, "item": item}},
-            channel="system",
-        )
         return oid
+
+
+def _no_start(*_: Any) -> None:
+    raise RuntimeError("filing a fix ticket starts no item")
 
 
 class MemoryFlakes:
@@ -269,6 +260,11 @@ class MemoryFlakes:
 
     def registered(self, tenant: str, item: str, repository: str, tests: Iterable[str]) -> set[str]:
         return {str(t) for t in tests} & set(self.rows)
+
+    def quarantined(
+        self, tenant: str, item: str, repository: str, tests: Iterable[str]
+    ) -> set[str]:
+        return {str(t) for t in tests if str(t) in self.rows and self.rows[str(t)]["quarantined"]}
 
     def strike(
         self, tenant: str, item: str, repository: str, tests: Iterable[str], run_key: str
