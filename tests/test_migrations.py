@@ -78,6 +78,7 @@ INFRASTRUCTURE = {
     "check_run_read",
     "check_run_duration",
     "check_rerun",
+    "flake_registry",
     "principal",
     "workspace_member",
     "acting_identity",

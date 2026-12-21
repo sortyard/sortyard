@@ -1688,6 +1688,12 @@ class CiAdapter(_Adapter):
     GitHub infrastructure steps (sy-hiccups-infra-steps): the look waits (`infrastructure:
     re-run requested`) and no fix is sent. Any other failed run is never re-run, and a head with
     a check that failed otherwise, or whose evidence cannot be read, is red on it.
+
+    A failed run is re-run the same way, too, when every failed test of every failed check is
+    registered in the flake registry (`flakes`, by exact test id for the item's project and
+    repository; sy-flake-two-strikes-v2): each such test takes a strike, at its second strike it
+    is quarantined and one fix ticket is filed and linked on its registry row, and the look waits
+    (`flaky: ...`). A failure of any unregistered test is red as before.
     """
 
     def __init__(
@@ -1811,14 +1817,14 @@ class CiAdapter(_Adapter):
                 # infrastructure steps, on GitHub's evidence: not a result of the change either.
                 runs = [run for run in ran.values() if run.failed]
                 return self._rerun(call, stay, target, pull, runs, seen, named, proven)
-            flaky = self._flaky(call, stay, token, target, pull, names, ran, seen, named)
+            flaky, red = self._flaky(call, stay, token, target, pull, names, ran, seen, named)
             if flaky is not None:
                 return flaky
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
             # the item waits on the base going green and is brought up to date after.
-            red = self._red(call, token, target, pull, names)
+            red = red or self._red(call, token, target, pull, names)
             wanted = set(ran) | set(names) if named[CHECKS_CONFIGURED] else None
             if wanted is None:
                 # No checks configured, on a port that cannot tell workflows apart (none has
@@ -2119,39 +2125,41 @@ class CiAdapter(_Adapter):
         ran: dict[str, Check],
         seen: dict[str, Any],
         named: dict[str, bool],
-    ) -> Observation | None:
+    ) -> tuple[Observation | None, dict[str, Any] | None]:
         """A red head whose failed checks fail only on registered flaky tests
         (sy-flake-two-strikes-v2): each such test takes a strike (once per failed run), a test
         at its second strike is quarantined and gets one fix ticket, and the failed runs are
         re-run automatically on the re-run ledger, so the item goes on. None (red as before,
         a person's when it is no progress) when any failed test is unregistered, when the
         output does not name every failed test of every failed check, or when the head's
-        re-runs are spent. The registry matches exact test ids only, never a pattern."""
+        re-runs are spent. The registry matches exact test ids only, never a pattern. Second:
+        the red read made here (None when none was), for the red path to use, not read again."""
+        red: dict[str, Any] | None = None
         if self._flakes is None or call.get("runless"):
-            return None
+            return None, red
         runs = [ran[n] for n in names if n in ran]
         if not runs or len(runs) != len(names) or any(not run.id for run in runs):
-            return None
+            return None, red
         try:
             if len(self._reruns.kept(target.repository, pull.head)) >= RERUNS_PER_HEAD:
-                return None
+                return None, red
             red = self._red(call, token, target, pull, names)
             output = red["output"]
             if not every_test(output, names):
-                return None
+                return None, red
             by_check = test_ids(output, names)
             if set(by_check) != set(names) or any(not tests for tests in by_check.values()):
-                return None
+                return None, red
             tests = set().union(*by_check.values())
             tenant, item = str(call["tenant"]), str(call["item"])
             if tests - self._flakes.registered(tenant, item, target.repository, tests):
-                return None  # an unregistered failure: red as before
+                return None, red  # an unregistered failure: red as before
             run_key = ",".join(sorted(str(run.id) for run in runs))
             rows = self._flakes.strike(tenant, item, target.repository, tests, run_key)
         except Exception:
-            return None
+            return None, red
         if set(rows) != tests:
-            return None
+            return None, red
         try:
             # After the strike's commit; a filing that fails is retried on the next pass.
             filed = self._flakes.file_tickets(tenant, item, target.repository)
@@ -2164,7 +2172,7 @@ class CiAdapter(_Adapter):
         waited = self._rerun(call, stay, target, pull, runs, seen, named)
         why = "flaky: registered flaky tests only (" + ", ".join(sorted(tests)) + "); "
         why += str(waited.detail.get("waiting", "")).removeprefix("cancelled: ")
-        return Observation(None, {**waited.detail, "waiting": why, FLAKY: flaky})
+        return Observation(None, {**waited.detail, "waiting": why, FLAKY: flaky}), red
 
     def _rerun(
         self,
