@@ -1073,18 +1073,16 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_the_item(
                 sent = {"answer": "waive", "reason": "the re-raised finding is accepted as is"}
                 reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
                 assert reply.status == 202, reply.body
-                await drive(
-                    w,
-                    service,
-                    lambda: (
-                        len(w.path("ITEM-1")) > len(held_path) and w.states().get("ITEM-1") in ended
-                    ),
-                    "merged",
-                )
+
+                def after() -> list[str]:
+                    return w.path("ITEM-1")[len(held_path) :]
+
+                # Ended again after the answer: merged, withdrawn, or escalated once more.
+                await drive(w, service, lambda: bool(set(after()) & ended), "merged")
             finally:
                 await service.kill()
             path = w.path("ITEM-1")
-            assert path[-1] == "merged", path
+            assert path[-1] == "merged", " ".join(path)
             assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
 
     asyncio.run(scenario())
