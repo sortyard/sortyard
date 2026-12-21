@@ -4436,11 +4436,19 @@ def kept_runner(req: Request, asking: Callable[[str | None], admission.Admission
 
 
 def admit(
-    req: Request, text: Mapping[str, Any], lists: Mapping[str, list[str]], spec: Doc
+    req: Request,
+    text: Mapping[str, Any],
+    lists: Mapping[str, list[str]],
+    spec: Doc,
+    runner: str | None = None,
 ) -> tuple[bool, Doc]:
     """Admit one item (admitItem, admitBacklogEntry): the kernel's check, the item's workflow
     started in the same transaction, and the audit entry. Returns (created, the item as admitted).
-    The caller has checked the fields' types and the caller's project scope."""
+    The caller has checked the fields' types and the caller's project scope. `runner`, when
+    given, is the runner the caller admits on: an item this admission would put on another (its
+    lane's default differing from the caller's view of it) is refused before anything is
+    written, so a caller that chose the entry by its runner never starts work it did not
+    choose (the feeder, sy-runner-defaults-from-lane)."""
     if text["replaces"] is not None and req.principal.project_id is not None:
         # The items whose links the replacement moves must be in this token's project too.
         req.conn.execute(
@@ -4488,6 +4496,13 @@ def admit(
         )
 
     asked = asking(kept_runner(req, asking))
+    if runner is not None:
+        took = asked.spec.get("runner") if isinstance(asked.spec, Mapping) else None
+        if took != runner:
+            raise conflict(
+                f"admitted here on runner {took!r}, not the {runner!r} asked for",
+                "runner",
+            )
     table, pinned, fresh, pending = pin_for(req, asked)
     # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
     # started already by an attempt that pinned nothing (before migration 0021, its answer
@@ -5187,11 +5202,12 @@ def admit_backlog_entry(req: Request) -> Reply:
     """Admit an open entry as the item of the same id (or, when that id names an item that
     ended without merging, of a fresh id: `admission.fresh_id`), through admitItem's admission: the
     entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
-    The body may give the item's `scope` too (plan item X1). A refusal leaves the entry open.
+    The body may give the item's `scope` too (plan item X1), and the `runner` it is admitted on:
+    refused 409 when the item would take another (`admit`). A refusal leaves the entry open.
     The item as admitted is kept on the entry's `admit` ledger Event, and an admitted entry
     answers it again, unchanged."""
     body = {} if req.body is None else object_body(req)
-    closed(body, set(_ADMIT_OVERRIDES))
+    closed(body, {*_ADMIT_OVERRIDES, "runner"})
     for key, value in body.items():
         valid = isinstance(value, list) and all(isinstance(each, str) for each in value)
         if key == "scope":  # the item's scope (plan item X1), checked as admitItem's
@@ -5227,6 +5243,8 @@ def admit_backlog_entry(req: Request) -> Reply:
     # The entry's declared needs, unless the body names others: an admission with no body (the
     # feeder's, a person's plain admit) starts the item the entry describes, needs included.
     kept = {"blocked_by": blockers, "needs": entry["needs"]}
+    # The runner the caller admits on is a condition, never an override of the entry's spec.
+    runner = body.pop("runner", None)
     asked = {"id": item_id, **{key: entry[key] for key in fields}, **kept, **body}
     # The entry's milestone is its item's (sy-backlog-milestones): a label, not a record of the
     # legacy milestone table, so admission does not look it up there.
@@ -5235,7 +5253,7 @@ def admit_backlog_entry(req: Request) -> Reply:
     text["milestone_label"] = True
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
-    _, item = admit(req, text, lists, spec)
+    _, item = admit(req, text, lists, spec, runner)
     # The warnings of the item as admitted: its spec as stored (the lane and runner it took).
     stored = req.conn.execute(
         "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",

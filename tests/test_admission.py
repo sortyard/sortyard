@@ -1456,3 +1456,72 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
             assert "spec.runner 'local-agent' is not run here" in refused.body["detail"]
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_feeder_whose_lane_file_is_stale_never_admits_on_a_runner_it_did_not_choose() -> None:
+    """The feeder takes an entry naming no runner when its view of the lane's default is one it
+    feeds (platform). While the lane file changes (rolled out to the API first, its default now
+    local-agent: work a person takes), the feeder's stale view must not admit the entry on the
+    runner the API resolves: the admission names the runner the feeder chose it by, and the API
+    refuses (409 runner) one it would admit on another, before anything is created. The same
+    holds for a person's admit that names the runner (POST /backlog/{id}/admit with `runner`).
+
+    What a caller does: the feeder passes over its lane; a person admits with a runner. What
+    they get: no item started on local-agent by the feeder, the entry still open; the person's
+    admission on the runner the lane now resolves is taken."""
+    from sortyard.services import feeder
+    from sortyard.services.red_main import OperatorTokens
+
+    lanes = {"skew": runner_lane("skew", ["platform", "local-agent"])}
+    stale = lanes["skew"]  # the feeder's view: platform first
+    bare = {key: value for key, value in {**SPEC, "cases": BOUNDED}.items() if key != "runner"}
+    fed_file = (
+        'version = 1\n[[lanes]]\nlane = "skew"\nproject = "proj-a"\n'
+        'role-binding = "rb-operator"\non-behalf-of = "feeder-human"\n'
+    )
+
+    async def scenario() -> None:
+        async with admitting_on(lanes) as (api, _engine):
+            filed = api.ws(
+                "POST",
+                "/backlog",
+                "operator",
+                {
+                    "id": "skewed",
+                    "project_id": "proj-a",
+                    "title": "Count to ten",
+                    "spec": bare,
+                    "lane": "skew",
+                    "repository": "walwarden/app",
+                },
+            )
+            assert filed.status == 201, filed.body
+            # The API's lane file changes first: its default is now local-agent.
+            lanes["skew"] = runner_lane("skew", ["local-agent", "platform"])
+            (fed,) = feeder.load_fed(fed_file, {"skew": stale})
+
+            def connect() -> psycopg.Connection[Any]:
+                return psycopg.connect(api.conninfo, autocommit=True)
+
+            tokens = OperatorTokens(connect, fed.role_binding, fed.on_behalf_of)
+            feeding = feeder.Feeder(
+                connect, WS, {"skew": feeder.BacklogApi(api.base, WS, tokens)}, [fed]
+            )
+            done = await asyncio.to_thread(feeding.run_once)
+            assert [(a.entry, a.status) for a in done] == [("skewed", 409)], done
+            assert "runner" in (done[0].reason or ""), done
+            read = api.ws("GET", "/backlog/skewed", "viewer")
+            assert read.body["state"] == "open", read.body
+            assert api.ws("GET", "/items/skewed", "viewer").status == 404
+            # A person's admit naming the runner the lane does not resolve: refused the same.
+            wrong = api.ws("POST", "/backlog/skewed/admit", "operator", {"runner": "platform"})
+            assert wrong.status == 409 and wrong.body["reason_code"] == "runner", wrong.body
+            assert api.ws("GET", "/items/skewed", "viewer").status == 404
+            # Naming the runner it resolves to: admitted, on that runner.
+            right = api.ws("POST", "/backlog/skewed/admit", "operator", {"runner": "local-agent"})
+            assert right.status == 201, right.body
+            item = api.ws("GET", "/items/skewed", "viewer")
+            assert item.body["spec"]["runner"] == "local-agent", item.body
+
+    asyncio.run(scenario())

@@ -17,7 +17,9 @@ An entry is ready when:
   whose specs admission holds to named cases and an out-of-scope list): work specified well
   enough for the queue to build unattended. An entry with no runner takes its lane's default,
   the first of the lane file's `runners` (sy-runner-defaults-from-lane), and is fed when that
-  is one the feeder takes. One with `runner = "local-agent"` (design, security, credentials,
+  is one the feeder takes. It admits naming the runner it chose the entry by, and the API
+  refuses (409) to admit it on another, so a lane file the API reads newer than this feeder
+  (its default changed to local-agent) never starts work a person takes. One with `runner = "local-agent"` (design, security, credentials,
   installs: work a person or a local agent does) is never admitted by the feeder.
   The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`).
   The backlog refuses an entry whose lane runs no runner matching its spec.runner, unless it
@@ -149,7 +151,7 @@ def _ready(pinned: bool, take_filed: bool) -> str:
         else ""
     )
     return (
-        "SELECT e.id, e.updated_at FROM sortyard.backlog_entry AS e"
+        "SELECT e.id, e.updated_at, e.spec FROM sortyard.backlog_entry AS e"
         " LEFT JOIN sortyard.backlog_admit_refusal AS r"
         "   ON (r.workspace_id, r.entry_id) = (e.workspace_id, e.id)"
         " WHERE e.workspace_id = %(ws)s AND e.project_id = %(project)s AND e.lane = %(lane)s"
@@ -276,12 +278,13 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 class BacklogApi(KernelApi):
     """The backlog operation the feeder calls (spec/openapi.json, admitBacklogEntry)."""
 
-    def admit_entry(self, entry: str) -> tuple[int, Any]:
+    def admit_entry(self, entry: str, runner: str) -> tuple[int, Any]:
         """201 admitted (200: it was already); anything else as answered, with the API's whole
-        problem body (its `reasons` included). A redirect is not followed."""
+        problem body (its `reasons` included). A redirect is not followed. `runner` is the one
+        the feeder chose the entry by: the API refuses (409) an admission on any other."""
         request = urllib.request.Request(
             f"{self._base}/backlog/{urllib.parse.quote(entry, safe='')}/admit",
-            data=b"{}",
+            data=json.dumps({"runner": runner}).encode(),
             method="POST",
             headers={
                 "Authorization": f"Bearer {self._token()}",
@@ -372,11 +375,18 @@ class Feeder:
         candidates = conn.execute(query, params).fetchall()
         done: list[Admitted] = []
         api = self.apis[fed.lane.name]
-        for entry, updated in candidates:
+        for entry, updated, spec in candidates:
             if free <= 0:
                 break
+            # The runner it was chosen by: the one it names, else this feeder's view of the
+            # lane's default. The API admits it on that runner only, so a lane file that changed
+            # under this feeder (its default now local-agent, say) never starts work a person
+            # takes: the API's view refuses it (sy-runner-defaults-from-lane).
+            runner = admission.entry_runner(spec if isinstance(spec, dict) else {}, fed.lane)
+            if runner is None or runner not in fed_runners(fed):
+                continue
             try:
-                status, reply = api.admit_entry(entry)
+                status, reply = api.admit_entry(entry, runner)
             except ApiError as error:
                 log.warning("lane %s: %s; trying again next pass", fed.lane.name, error)
                 break

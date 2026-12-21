@@ -19524,6 +19524,12 @@
                       "object",
                       "null"
                     ]
+                  },
+                  "runner": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The runner the caller admits the entry on (the feeder sends the one it chose it by): refused 409 `runner` when the item would be admitted on another, as when the entry names no runner and its lane's default differs. A condition, never an override of the entry's spec.runner.",
+                    "type": "string",
+                    "minLength": 1
                   }
                 }
               }
