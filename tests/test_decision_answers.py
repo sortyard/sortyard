@@ -967,3 +967,124 @@ def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
     )
     passed = plain.author({"tenant": WS, "item": "x", "state": "drafting", "dispatch": 2})
     assert passed is not None and passed["outcome"] == "change"
+
+
+# --- every path a closing answer takes is the policy's alone (I156) -----------------------------
+
+
+def without_answers(api: Api) -> None:
+    """Adopt the shipped table with no answers listed, as a table from before them: an item
+    admitted under it is one whose table lists none."""
+    text = shipped_text()
+    cut = text.index("[states.decision.answers]")
+    text = text[:cut] + text[text.index("[states.escalated]") :]
+    body = {"text": text, "reason": "a table from before answers were listed"}
+    reply = api.ws("POST", "/definitions/state-table/versions", "operator", body)
+    assert reply.status == 201, reply.body
+
+
+GRAVE_OPEN = {
+    "need": "a-different-answer",
+    "question": {
+        "state": "fixing",
+        "cause": "outcome",
+        "outcome": "unresolved",
+        "detail": {"unresolved": [0]},
+    },
+}
+
+
+@requires_postgres
+@pytest.mark.parametrize("closing", ["waive", "defer", "accept-out-of-scope"])
+def test_case1_a_closing_answer_on_a_table_listing_no_answers_is_the_default_policys_too(
+    api: Api, closing: str
+) -> None:
+    """CASE 1 on an item whose pinned table lists no answers (admitted before them): the shipped
+    default policy still refuses an operator's closing answer on a security finding, 403
+    decision_policy with the body the refusal always had, and grants an admin's; nothing is sent
+    for the refused one."""
+    item = f"legacy-{closing}"
+    without_answers(api)
+    held(api, item, "fixing", {"findings": [found("leak", "security")]})
+    assert api.ws("GET", f"/items/{item}", "viewer").status == 200
+    with psycopg.connect(api.conninfo) as conn:
+        (record,) = conn.execute(
+            "SELECT table_record FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+            (WS, item),
+        ).fetchone() or (None,)
+    assert handlers.item_answers(record) == {}, "the item's pinned table lists answers"
+    enter(functools.partial(psycopg.connect, api.conninfo), item, "escalated", detail=GRAVE_OPEN)
+    body = {"answer": closing, "reason": "accepted as is"}
+    refused = api.ws("POST", f"/items/{item}/requests", "operator", body)
+    assert refused.status == 403, refused.body
+    assert refused.body["reason_code"] == "decision_policy"
+    assert refused.body["detail"] == (
+        f"the answer {closing} would close a security finding: it takes the role admin"
+        " (the role operator may not close one)"
+    )
+    assert refused.body["roles"] == ["admin"] and refused.body["role"] == "operator"
+    assert api.signals is not None and api.signals.sent == []
+    granted = api.ws("POST", f"/items/{item}/requests", "admin", body)
+    assert granted.status == 202, granted.body
+
+
+@requires_postgres
+def test_case1_the_default_policys_refusal_keeps_the_body_it_always_had() -> None:
+    """CASE 1: the refusal's body is the one the grave-closing refusal always gave (status,
+    reason_code, detail, answer, role, roles), now from the shipped policy alone."""
+    ran = answered("body-a", ESCALATES, send("body-a", "waive"), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["reason_code"] == "decision_policy"
+    assert reply.body["detail"] == (
+        "the answer waive would close a security finding: it takes the role admin"
+        " (the role operator may not close one)"
+    )
+    assert (reply.body["answer"], reply.body["role"], reply.body["roles"]) == (
+        "waive", "operator", ["admin"],
+    )  # fmt: skip
+
+
+@requires_postgres
+def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_the_item(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2 through the production lane: the review of a fix's diff holds a security finding
+    (rule fix-diff-review). Under an adopted policy granting closing answers on grave kinds to
+    an operator, the operator's waiver is accepted and counts as approval of the held head, as
+    an admin's does: green checks merge it, with no further review."""
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-introduce-security",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            adopt(looser_policy())(w.api)
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                ended = {"merged", "escalated", "withdrawn"}
+                await drive(w, service, lambda: w.states().get("ITEM-1") in ended, "the hold")
+                held_path = w.path("ITEM-1")
+                assert held_path[-1] == "escalated" and held_path.count("reviewing") == 2
+                sent = {"answer": "waive", "reason": "the re-raised finding is accepted as is"}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status == 202, reply.body
+                await drive(
+                    w,
+                    service,
+                    lambda: (
+                        len(w.path("ITEM-1")) > len(held_path) and w.states().get("ITEM-1") in ended
+                    ),
+                    "merged",
+                )
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
+
+    asyncio.run(scenario())

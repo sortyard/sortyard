@@ -195,7 +195,7 @@ sequenceDiagram
     participant R as record step
     P->>API: POST items/ID/requests answer and reason
     API->>DB: read stay, pinned table and policy
-    API->>API: answer fits cause, policy grants role, grave floor
+    API->>API: answer fits cause, pinned policy grants role
     alt the answer brings an input version
         API->>DB: write input version, audit create item_request
         API->>DB: commit
@@ -295,10 +295,10 @@ The request never reaches a running agent; it is a signal to the workflow betwee
 |---|---|---|---|
 | Answer not listed for the question's cause | 422, code `answer`, body names `cause` and `answers` ([handlers.py:3156](../../../src/sortyard/api/handlers.py#L3156)) | none | none |
 | Pinned policy does not grant the role the answer | 403, code `decision_policy`, `roles` that would be granted ([handlers.py:3230](../../../src/sortyard/api/handlers.py#L3230)) | none | none |
-| Operator tries to close a security or data-loss finding | 403, code `decision_policy`, `roles: ["admin"]` ([handlers.py:3114](../../../src/sortyard/api/handlers.py#L3114)) | none | none |
+| Role the pinned policy does not grant closing a security or data-loss finding (an operator, under the shipped default) | 403, code `decision_policy`, `roles` that would be granted (`["admin"]` under the default), detail `the answer A would close a K finding: it takes the role admin (the role R may not close one)`; on a table with or without `answers` ([`policy_granted`](../../../src/sortyard/api/handlers.py)) | none | none |
 | Item has no running workflow | 409, code `no_workflow` ([handlers.py:3085](../../../src/sortyard/api/handlers.py#L3085)) | none | none |
 | Engine not reachable | 503, code `engine` ([handlers.py:3088](../../../src/sortyard/api/handlers.py#L3088)) | none | none |
-| Item on a table with no `answers` | No pre-check: 202; the decision step answers from the policy's first three rules or falls to the defaults; the answer and its `source` are on the timeline | none | none |
+| Item on a table with no `answers` | No pre-check but a closing answer's, which the pinned policy's rules for a person's answers decide as above: 202; the decision step answers from the policy's first three rules or falls to the defaults; the answer and its `source` are on the timeline | none | none |
 | Owner replies with an outcome the state does not know | Waits out the limit, then the default; the event's `cause` is `unknown-outcome` and `outcome` names it ([item.py:967](../../../src/sortyard/kernel/item.py#L967)) | Timeline, if a view shows it | none |
 | Owner step fails | Default applies with cause `owner-failed` | Timeline | none |
 | Decide step fails | One attempt; treated as no reply, so the item's or the table's default answers | Timeline (`source`) | none |
@@ -311,7 +311,8 @@ The request never reaches a running agent; it is a signal to the workflow betwee
 
 **Built:** the table format with rules level 9 keys, the loader and its zero-stall checks, the
 interpreter with replay of levels 1–9, the decision policy and its matcher, D3 person answers
-with role grants and the grave floor, pinning per item, the recheck no-progress guard
+with role grants by the pinned policy alone (closing a grave finding takes admin by the shipped
+default, I156), pinning per item, the recheck no-progress guard
 (SORTYARD-281 **Done**), one full review per item and diff reviews after it (SY-DEC-024, SY-DEC-043).
 State table and ledger from SORTYARD-159 **Done** and SORTYARD-160 **Done**.
 
