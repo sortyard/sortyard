@@ -1274,3 +1274,111 @@ def test_a_found_lane_resolves_a_project_and_a_binding_it_can_file_with(
     with pytest.raises(ValueError, match="cannot file in project 'sortyard'"):
         listed()
     assert issued == ["rb-red-sortyard"]
+
+
+def test_a_red_merge_of_a_landing_fix_is_filed_once_it_ends_and_a_lost_rank_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f-finding-74dc1fa78302283b, through
+    the observer. A red run of the fix's own merge, read while the kernel still reports the fix
+    merging, is recorded as nothing: once the item has merged, a fresh observer files one urgent
+    fix entry for that head (an admitted entry's item and a triage item the release before
+    admitted alike). A red-main entry left below another after its rank failed is ranked top by
+    a fresh observer even after a title-only edit of the other one, whether the lost rank was
+    its filing's or its update's."""
+    from tests.fake_kernel_api import FakeItem
+
+    # An admitted fix landing: its merge commit fails.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "merging", "work")
+        merge = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=merge)
+        assert w.observe() == [] and w.again().run_once() == []
+        assert records(w.api) == [] and triage(w.api) == [entry]
+        w.api.admit_entry(entry, "merged", "terminal")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=merge)
+        assert [a.what for a in w.again().run_once()] == ["filed"]
+        (fix,) = open_entries(w.api)
+        assert w.api.backlog[fix]["spec"]["incident"]["head"] == merge
+        assert w.api.seen("requestItemChange") == []
+        w.verify()
+
+    # The same for a triage item the release before admitted directly.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        head = w.github.push(w.repo, "main")
+        first = w.github.workflow_run(w.repo, w.workflow, "failure", head=head)
+        legacy = red_main.item_id(REPO, CI, first)
+        w.api.items[legacy] = FakeItem(
+            {
+                "id": legacy,
+                "project_id": PROJECT,
+                "lane": LANE,
+                "repository": REPO,
+                "title": "Red main",
+                "spec": {
+                    "incident": {
+                        "kind": "red-main",
+                        "repository": REPO,
+                        "workflow": CI,
+                        "run": first,
+                        "head": head,
+                        "failed_at": "2026-01-01T00:00:00Z",
+                    }
+                },
+            },
+            0,
+            "merging",
+            "work",
+        )
+        merge = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=merge)
+        assert w.observe() == [] and records(w.api) == []
+        w.api.items[legacy].state, w.api.items[legacy].state_kind = "merged", "terminal"
+        assert [a.what for a in w.again().run_once()] == ["filed"]
+        (fix,) = open_entries(w.api)
+        assert w.api.backlog[fix]["spec"]["incident"]["head"] == merge
+        w.verify()
+
+    def lost(self: red_main.KernelApi, entry: str) -> None:
+        raise red_main.ApiError(0, "POST", "rank", "no answer")
+
+    real_top = red_main.KernelApi.top
+
+    # A second incident appended under the first, its rank lost; then the first's title edited.
+    with world() as w:
+        api = w.observer.apis[LANE]
+        health = w.github.workflow(w.repo, ".github/workflows/health.yml", "health")
+        w.github.workflow_run(w.repo, w.workflow, "failure", at="2026-01-01T00:20:00Z")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (first_entry,) = open_entries(w.api)
+        monkeypatch.setattr(red_main.KernelApi, "top", lost)
+        w.github.workflow_run(w.repo, health, "failure", at="2026-01-01T00:05:00Z")
+        assert [a.what for a in w.observe()] == ["unread"]
+        monkeypatch.setattr(red_main.KernelApi, "top", real_top)
+        (second,) = [e for e in open_entries(w.api) if e != first_entry]
+        api.update(first_entry, {"title": "Red main, retitled by a person"})
+        assert w.api.backlog[second]["rank"] > w.api.backlog[first_entry]["rank"]
+        fresh = w.again()
+        assert [(a.what, a.item) for a in fresh.run_once()] == [("ranked", second)]
+        assert w.api.backlog[second]["rank"] < w.api.backlog[first_entry]["rank"]
+        assert fresh.run_once() == [] and w.again().run_once() == []
+
+        # The first incident fails again on a later head: updated, its rank lost, and the
+        # second (above it) retitled. A fresh observer ranks the first top.
+        monkeypatch.setattr(red_main.KernelApi, "top", lost)
+        later = w.github.push(w.repo, "main")
+        red(w, later, at="2026-01-01T00:30:00Z")
+        assert "unread" in [a.what for a in w.observe()]
+        monkeypatch.setattr(red_main.KernelApi, "top", real_top)
+        assert w.api.backlog[first_entry]["spec"]["incident"]["head"] == later
+        api.update(second, {"title": "Red main, retitled again"})
+        fresh = w.again()
+        assert [(a.what, a.item) for a in fresh.run_once()] == [("ranked", first_entry)]
+        assert w.api.backlog[first_entry]["rank"] < w.api.backlog[second]["rank"]
+        assert fresh.run_once() == [] and w.again().run_once() == []
+        w.verify()

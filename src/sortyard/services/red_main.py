@@ -26,8 +26,11 @@ for the workflow and the entry is not changed. A red run on a later head is reco
 evidence, once, on the backlog: an evidence record (`createBacklogEntry`, parked, so the feeder
 never admits it, then dropped at once) whose incident names the head and the item that answers
 it (`answered_by`). It is never a fix of its own; it is read back each pass, so the head is
-never filed again, after the item ended and after a restart too. (The shipped state table takes
-no `resume` for an item in work: requestItemChange answers 422, so a request is no record.)
+never filed again, after the item ended and after a restart too. Nothing is recorded while the
+item is landing (its state is the merge adapter's, read fresh after the run) or has ended: the
+failing head may be the fix's own merge, which is filed as a fix of its own once the item ends.
+(The shipped state table takes no `resume` for an item in work: requestItemChange answers 422,
+so a request is no record.)
 Main green again withdraws the item as moot (`requestItemChange`, answer `withdraw`). A triage
 item the release before admitted directly (read from the project's items) is reconciled the
 same way.
@@ -36,8 +39,9 @@ Only a workflow that supplies a required check blocks merges: the checks the lan
 for the repository (`checks`), else those the default branch's protection requires. A red run
 none of whose jobs is a required check files nothing. An ended entry's failing heads (`heads`)
 are never filed again. An open entry ranked below other work, or below another red-main entry
-the API last changed before it (`updated_at`: filing and ranking it both change it), is ranked
-top again: the entry filed or updated last is the one a failed rank left out of place.
+raised before it (its `created_at`, or the `raised_at` the observer stamps in its incident when
+it updates it: no other edit moves either), is ranked top again: the entry raised last is the one a
+failed rank left out of place.
 
 What GitHub showed (workflow names, failing tests, commit subjects) is in the entry's
 `incident` data only, never in its title, outcome, cases or acceptance.
@@ -122,6 +126,7 @@ from typing import Any
 import psycopg
 
 from sortyard.api import auth
+from sortyard.kernel import states as kernel_states
 from sortyard.kernel.capabilities import Lane
 from sortyard.lane.github import GitHubError, Token
 from sortyard.services import api as api_service
@@ -152,6 +157,12 @@ RECORD = "red-main evidence of item {item}: answered by it, never a fix of its o
 # The failing head an evidence request names, read back from the item's timeline.
 _EVIDENCE_HEAD = re.compile(r"red-main evidence: run \d+: .*? at ([0-9a-f]{40})")
 RUNS_PAGE = 50
+# The states in which an item's fix may land on the branch (the merge adapter's): a red run of a
+# head read while its item is in one may be the fix's own merge, which the item does not answer.
+LANDING = frozenset(
+    {"merging"}
+    | {n for n, s in kernel_states.shipped().states.items() if s.owner == "merge-adapter"}
+)
 # How long a new head of the branch may go without a run of its own before a red run of an
 # older commit is answered: a run GitHub starts for a push is listed a few seconds after it.
 HEAD_GRACE_SECONDS = 300.0
@@ -832,6 +843,8 @@ class Observer:
     apis: Mapping[str, KernelApi]  # by lane
     watches: Sequence[Watch]
     clock: Callable[[], float] = time.monotonic
+    # The wall clock an entry's `raised_at` is stamped with when it is filed or updated.
+    wall: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     # By repository: the branch head last read and when it was first seen (process memory; a
     # restart only waits the grace again).
     heads: dict[str, tuple[str, float]] = field(default_factory=dict)
@@ -909,10 +922,13 @@ class Observer:
             and not str(entry["id"]).startswith(PREFIX)
             and isinstance(entry.get("rank"), int | float)
         ]
-        # Open red-main fix entries of the project (any lane): (rank, last changed, id). The
-        # urgent entries are above all other work, the one filed or updated last first: filing
-        # and ranking both change an entry (`updated_at`, the API's clock), so one ranked below
-        # an entry changed before it was appended and its rank failed.
+        # Open red-main fix entries of the project (any lane): (rank, raised, id). The urgent
+        # entries are above all other work, the one filed or updated last first. Raised is when
+        # the API created the entry (`created_at`, never moved by an edit) or, later, when this
+        # observer last updated it (`raised_at` in its incident, written only by an update here,
+        # so a title-only edit by anyone moves neither). Each is set before the top is asked
+        # for, so one ranked below an entry raised before it was appended or updated and its
+        # rank failed.
         reds: list[tuple[float, datetime, str]] = []
         for entry in entries:
             spec = entry.get("spec") or {}
@@ -923,11 +939,11 @@ class Observer:
                 and isinstance(entry.get("rank"), int | float)
                 and isinstance(incident, dict)
                 and not incident.get("answered_by")
-                and entry.get("updated_at")
+                and (entry.get("created_at") or incident.get("failed_at"))
             ):
-                reds.append(
-                    (float(entry["rank"]), _when(str(entry["updated_at"])), str(entry["id"]))
-                )
+                raised = [str(entry.get("created_at") or incident["failed_at"])]
+                raised += [str(incident["raised_at"])] if incident.get("raised_at") else []
+                reds.append((float(entry["rank"]), max(map(_when, raised)), str(entry["id"])))
         changed = {i: c for _r, c, i in reds}
 
         def top(rank: Any, entry: str) -> bool:
@@ -1138,7 +1154,14 @@ class Observer:
         admitted): recorded once, on the backlog, as an evidence record. It is parked (the
         feeder never admits it) and dropped at once; its incident names the head and the item
         that answers it, so the head is read back as answered by every later pass and process.
-        Fixed by the run: filing it twice files it once."""
+        Fixed by the run: filing it twice files it once.
+
+        Read fresh after the run: an item that is landing (its merge may be the failing head)
+        or has ended answers nothing more, so nothing is recorded and the head is not answered;
+        once the item has ended, a red run of that head is filed as a fix of its own."""
+        doc = api.item(here.item)
+        if doc.get("state") in LANDING or doc.get("state_kind") == "terminal":
+            return []
         body = admission(watch, repository, run)
         path = _safe(_PATH, run.workflow.path, "the workflow")
         head = _safe(_SHA, run.head, "a later head")
@@ -1232,6 +1255,9 @@ class Observer:
         detail = "" if status in (200, 201) else f"{status} {(reply or {}).get('detail', '')}"
         return Act(what, repository, run.workflow.path, body["id"], run.id, detail)
 
+    def _stamp(self) -> str:
+        return self.wall().astimezone(UTC).isoformat().replace("+00:00", "Z")
+
     def rank(self, api: KernelApi, here: Open, repository: str, run: Run) -> Act:
         """An open entry below other work (its rank after filing failed) goes to the top."""
         api.top(here.entry)
@@ -1246,6 +1272,7 @@ class Observer:
         spec = body["spec"]
         spec["incident"]["first_run"] = here.run
         spec["incident"]["heads"] = list(dict.fromkeys([*here.heads, here.head, run.head]))
+        spec["incident"]["raised_at"] = self._stamp()
         api.update(here.entry, {"title": body["title"], "spec": spec})
         api.top(here.entry)
         return Act("updated", repository, run.workflow.path, here.entry, run.id)
