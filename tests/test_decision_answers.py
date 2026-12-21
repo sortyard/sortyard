@@ -1133,6 +1133,30 @@ def test_flake_case_1_behind_an_aggregate_check_the_failing_shard_is_rechecked()
 
 
 @requires_postgres
+def test_flake_case_1_another_check_failing_later_is_no_second_strike_on_the_first() -> None:
+    """Check `a` failed on FLAKE and was re-run (not listed yet); check `b` then fails on
+    another registered test: `a`'s unchanged failure is still the one strike it was."""
+    from sortyard.services import flake_registry
+    from tests.test_lane_github import REPO
+
+    other = "tests/test_widget.py::test_counts_to_eleven"
+    for fw in flaky_world():
+        with fw.connect() as conn:
+            assert flake_registry.register(conn, WS, "proj-a", REPO, other)
+        fw.w.fake.protect(fw.w.repo, "main", ["a", "b"])
+        fw.w.fake.slow_reruns = True
+        first = flaky_look(fw, name="a")
+        assert first.outcome is None and first.detail["flaky"][FLAKE]["strikes"] == 1
+        later = flaky_look(fw, FLAKE_LOG.replace(FLAKE.encode(), other.encode()), name="b")
+        assert later.outcome is None
+        assert later.detail["flaky"] == {
+            FLAKE: {"strikes": 1, "quarantined": False, "ticket": None},
+            other: {"strikes": 1, "quarantined": False, "ticket": None},
+        }
+        assert registry_row(fw) == (1, False, None) and len(fw.w.repo.reruns) == 2
+
+
+@requires_postgres
 def test_flake_case_3_the_second_strike_seen_twice_or_filing_retried_files_one_ticket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
