@@ -129,6 +129,8 @@ def _hand_of(entry: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         "id": obj.get("id"),
         "audit_id": entry.get("id"),
     }
+    if obj.get("kind") == "item_request":
+        shown["answer"] = after.get("answer")
     return str(item), shown
 
 
@@ -151,9 +153,27 @@ def hands_of(
     is keyed on its request id where one exists (the transition that carries the request, the
     request's audit entry, the input amendment a change-spec, re-scope or relink writes as its
     `answer`), and otherwise on its own Event or audit entry id (a pipeline-recovery act
-    recorded only as an item Event counts once)."""
+    recorded only as an item Event counts once, whatever its transition is named). An
+    amendment written before it named its request is that request's only when it is
+    identifiably its input write (`_legacy_request`); any other `answer` Event is a hand."""
     found: dict[tuple[str, str], dict[str, Any]] = {}
     recorded: set[str] = set()
+    # A request whose answer brings an input, by its audit entry: the request an amendment
+    # recorded before it named one (no `request_id`) may be. One amendment that names its
+    # request, or was matched to it, claims it.
+    unclaimed = [
+        act
+        for act in operator_acts
+        if act.get("action") == "create item_request"
+        and act.get("id")
+        and act.get("answer") in INPUT_ANSWERS
+    ]
+    claimed = {
+        str((move.get("_facts") or {}).get("request_id"))
+        for move in transitions
+        if move.get("transition") == "answer" and (move.get("_facts") or {}).get("request_id")
+    }
+    unclaimed = [act for act in unclaimed if str(act["id"]) not in claimed]
     for move in transitions:
         for ref in move.get("_refs") or ():
             if isinstance(ref, str) and ref.startswith("audit-log:"):
@@ -174,11 +194,18 @@ def hands_of(
         elif move.get("transition") == "answer" and move["operator"]:
             # The input a request brought (requestItemChange writes it in the request's own
             # transaction, with the request's audit entry): that request's record, never a
-            # hand of its own. One written before it named its request is counted by that
-            # request's audit entry alone.
+            # hand of its own. One written before it named its request is that request only
+            # when it is identifiably its amendment (`_legacy_request`): the request's audit
+            # entry counts it. Any other `answer` Event is a hand by its own Event id.
             rid = facts.get("request_id")
             if rid:
                 put(("request", str(rid)), {"ts": move["ts"], "kind": "request", "id": rid})
+            else:
+                matched = _legacy_request(move, facts, unclaimed)
+                if matched is not None:
+                    unclaimed.remove(matched)
+                else:
+                    put(("event", own), {"ts": move["ts"], "kind": "operator", "id": None})
         elif move["operator"] and not move["requested"]:
             put(("event", own), {"ts": move["ts"], "kind": "operator", "id": None})
     for act in operator_acts:
@@ -193,6 +220,35 @@ def hands_of(
             own = str(act.get("audit_id") or f"act:{len(found)}")
             put(("audit", own), {"ts": act["ts"], "kind": "operator", "id": act.get("id")})
     return sorted(found.values(), key=lambda hand: _moment(str(hand["ts"])))
+
+
+#: The answers whose request brings an input amendment (requestItemChange's ANSWER_INPUTS):
+#: the requests an `answer` Event written before it named its request can belong to.
+INPUT_ANSWERS = frozenset({"change-spec", "re-scope", "relink"})
+
+#: How far apart the amendment and its request's audit entry can be recorded: the two are
+#: written in one transaction, a moment apart.
+_SAME_ACT = timedelta(minutes=1)
+
+
+def _legacy_request(
+    move: Mapping[str, Any], facts: Mapping[str, Any], requests: Sequence[Mapping[str, Any]]
+) -> Mapping[str, Any] | None:
+    """The request an `answer` Event that names none was written for, when it identifiably is
+    one's input amendment: it records an input version (`changed`, `version`), and a request
+    on the same item that brings an input, not yet claimed, carries the same reason and was
+    audited within a moment of it (the nearest such). None otherwise: then it is no request's
+    record and counts as a hand of its own."""
+    if "version" not in facts or "changed" not in facts:
+        return None
+    at = _moment(str(move["ts"]))
+    near = [
+        act
+        for act in requests
+        if act.get("reason") == facts.get("reason")
+        and abs(_moment(str(act["ts"])) - at) <= _SAME_ACT
+    ]
+    return min(near, key=lambda act: abs(_moment(str(act["ts"])) - at), default=None)
 
 
 def _moment(value: str) -> datetime:

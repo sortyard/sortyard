@@ -457,17 +457,80 @@ def test_count_once_case_3_a_recovery_act_with_no_request_counts_once(api: Api) 
     assert body["totals"]["hands"] == 1
 
 
+@requires_postgres
+def test_count_once_case_3_a_standalone_answer_event_with_no_request_counts_once(
+    asking: Api,
+) -> None:
+    # A recovery act recorded only as an item Event named `answer`: no request, no audit entry.
+    seed = Seed(asking)
+    seed.item("answered-alone", STRAIGHT)
+    with seed.connect() as conn:
+        store.append_event(conn, WS, OPERATOR, "item", "answered-alone", "answer",
+                           facts={"reason": "recover the pipeline"})  # fmt: skip
+    # And one beside a change-spec whose amendment names its request: the request is one hand,
+    # the standalone `answer` Event (even one shaped as an input write) another.
+    _held(asking, "spec-c")
+    _ask(asking, "spec-c", "change-spec", spec=NEW_SPEC)
+    with seed.connect() as conn:
+        store.append_event(conn, WS, OPERATOR, "item", "spec-c", "answer",
+                           facts={"version": 9, "changed": ["spec"],
+                                  "reason": "a person answers change-spec"})  # fmt: skip
+    _merge(asking, "spec-c")
+    body = _counted(asking)
+    items = by_id(body)
+    assert items["answered-alone"]["hand_count"] == 1
+    assert [hand["kind"] for hand in items["answered-alone"]["hands"]] == ["operator"]
+    assert sorted(hand["kind"] for hand in items["spec-c"]["hands"]) == ["operator", "request"]
+    assert body["totals"]["hands"] == 3
+
+
+_LEGACY: dict[str, Any] = {"ts": "2026-12-07T09:01:00Z", "operator": True, "requested": False,
+           "transition": "answer", "_refs": ["audit-log:a-1"], "_id": "evt-1",
+           "_facts": {"version": 2, "previous_version": 1, "changed": ["spec"],
+                      "reason": "change it"}}  # fmt: skip
+_AMEND_AUDIT = {"ts": "2026-12-07T09:01:00Z", "action": "update item", "audit_id": "a-1",
+                "id": "x"}  # fmt: skip
+_CHANGE_SPEC = {"ts": "2026-12-07T09:01:00Z", "action": "create item_request", "audit_id": "a-2",
+                "id": "req-9", "answer": "change-spec", "reason": "change it"}  # fmt: skip
+
+
 def test_count_once_an_amendment_recorded_before_it_named_its_request_is_that_request() -> None:
     # A change-spec answered before its amendment Event carried `request_id`: the request's
     # audit entry counts it; the amendment (and its own referenced audit entry) adds nothing.
     from sortyard.report.exit_report import hands_of
 
-    answer = {"ts": "2026-12-07T09:01:00Z", "operator": True, "requested": False,
-              "transition": "answer", "_facts": {"version": 2}, "_refs": ["audit-log:a-1"],
-              "_id": "evt-1"}  # fmt: skip
-    acts = [
-        {"ts": "2026-12-07T09:01:00Z", "action": "update item", "audit_id": "a-1", "id": "x"},
-        {"ts": "2026-12-07T09:01:00Z", "action": "create item_request", "audit_id": "a-2",
-         "id": "req-9"},
-    ]  # fmt: skip
-    assert [hand["kind"] for hand in hands_of([answer], acts)] == ["request"]
+    hands = hands_of([_LEGACY], [_AMEND_AUDIT, _CHANGE_SPEC])
+    assert [hand["kind"] for hand in hands] == ["request"]
+
+
+@pytest.mark.parametrize(
+    "facts, requests",
+    [
+        ({"reason": "recover"}, []),  # no request, no input written
+        (_LEGACY["_facts"], []),  # an input write with no request beside it
+        ({"reason": "change it"}, [_CHANGE_SPEC]),  # not an input write
+        (_LEGACY["_facts"], [{**_CHANGE_SPEC, "answer": "direct"}]),  # brings no input
+        (_LEGACY["_facts"], [{**_CHANGE_SPEC, "reason": "another"}]),  # another request's
+        (_LEGACY["_facts"], [{**_CHANGE_SPEC, "ts": "2026-12-07T10:00:00Z"}]),  # long after
+    ],
+    ids=["bare", "no-request", "no-input", "no-input-answer", "other-reason", "far-apart"],
+)
+def test_count_once_an_answer_event_no_request_claims_is_a_hand_by_its_own_event(
+    facts: dict[str, Any], requests: list[dict[str, Any]]
+) -> None:
+    from sortyard.report.exit_report import hands_of
+
+    hands = hands_of([{**_LEGACY, "_facts": facts}], [_AMEND_AUDIT, *requests])
+    assert sorted(hand["kind"] for hand in hands) == ["operator"] + ["request"] * len(requests)
+
+
+def test_count_once_one_request_claims_one_amendment() -> None:
+    # Two legacy amendments with one request beside them: the request and one hand more; and a
+    # request already named by an amendment is claimed by it, not by a legacy one.
+    from sortyard.report.exit_report import hands_of
+
+    second = {**_LEGACY, "_id": "evt-2", "_refs": []}
+    assert len(hands_of([_LEGACY, second], [_AMEND_AUDIT, _CHANGE_SPEC])) == 2
+    named = {**_LEGACY, "_id": "evt-3", "_refs": [],
+             "_facts": {**_LEGACY["_facts"], "request_id": "req-9"}}  # fmt: skip
+    assert len(hands_of([named, _LEGACY], [_AMEND_AUDIT, _CHANGE_SPEC])) == 2
