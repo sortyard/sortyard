@@ -1192,3 +1192,37 @@ def test_a_draft_whose_whole_deliverable_is_lost_goes_to_a_person(tmp_path: path
             assert got["state"] == "escalated" and got["stop"]["phase"] == "drafting", got
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_draft_whose_message_cannot_be_read_goes_to_a_person(tmp_path: pathlib.Path) -> None:
+    """CASE 10, R9, end to end: a draft Job that succeeded with a termination message no one can
+    read is not retried as a generic ended Job: the item stops for a person, needs-direction in
+    the phase drafting, and nothing is written."""
+
+    async def scenario() -> None:
+        async with world(
+            tmp_path, adopted=None, actions={"draft": said({"deliverable": MEMO})}
+        ) as w:
+
+            def cut(brief: dict[str, Any], text: str, status: int, agent: Any) -> Any:
+                if brief["mode"] == "draft":
+                    return '{"outcome": "drafted", "head": "', status, agent  # cut short
+                return text, status, agent
+
+            w.ends = cut
+            follow_noncode(w)
+            assert w.admit("MEMO-11", spec=NONCODE).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("MEMO-11") == "escalated", "asked")
+                await settle(w, service)
+            finally:
+                await service.kill()
+            assert [b["mode"] for b in w.ran] == ["draft"]  # no retry before the person
+            assert "deliverable" not in latest_spec(w, "MEMO-11")
+            assert "needs-direction" in outcomes(w, "MEMO-11")
+            got = w.api.ws("GET", "/items/MEMO-11", "viewer").body
+            assert got["state"] == "escalated" and got["stop"]["phase"] == "drafting", got
+
+    asyncio.run(scenario())
