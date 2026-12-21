@@ -1433,13 +1433,14 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
                 assert reply.status == 201, reply.body
                 assert spec_of(api, f"named-i{n}") == plain
 
-            # A retry of a no-runner admission after the lane's first runner changed is the same
-            # request: answered 200 on the runner it took first, not 409.
+            # A no-runner admission after the lane's first runner changed resolves the runner
+            # from the lane of now: for an item admitted on another, that is other content,
+            # refused (409) and the item left as it was.
             lanes["listing"] = runner_lane("listing", ["local-agent", "platform"])
             again = api.ws(
                 "POST", "/items", "operator", body("listing-i", lane="listing", spec=bare)
             )
-            assert again.status == 200, again.body
+            assert again.status == 409, again.body
             assert spec_of(api, "listing-i")["runner"] == "platform"
             # A new one takes the default of now.
             fresh = api.ws(
@@ -1525,3 +1526,106 @@ def test_a_feeder_whose_lane_file_is_stale_never_admits_on_a_runner_it_did_not_c
             assert item.body["spec"]["runner"] == "local-agent", item.body
 
     asyncio.run(scenario())
+
+
+class PinningStarts(FakeStarts):
+    """`FakeStarts`, whose next start may be `refused` (not taken: the engine never started it,
+    and the API sees a timeout) or `lost` (taken, its answer lost)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refused = False
+        self.lost = False
+
+    def __call__(self, tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+        if self.refused:
+            self.refused = False
+            self.sent.append(item)
+            raise TimeoutError("the engine did not take the start")
+        super().__call__(tenant, item, risk_tier, table)
+        if self.lost:
+            self.lost = False
+            raise TimeoutError("the answer was lost")
+
+
+@requires_postgres
+def test_a_pin_from_a_start_never_taken_never_starts_on_a_runner_the_lane_dropped() -> None:
+    """A no-runner admission on platform (the lane's default then) leaves a pin and its start is
+    never taken. The lane then drops platform (its runners now [local-agent]). No later
+    admission of that entry starts it on platform: the feeder's (it chose the entry by
+    platform) is refused 409 runner, and a plain retry resolves the lane's runner of now and is
+    refused against the pin (409), nothing started. The pinned runner is used only to recover a
+    start the engine confirms it took: a platform start taken with its answer lost is admitted
+    as that start, once, after the lane's default moved to local-agent.
+
+    What a caller does: POST /backlog/{id}/admit (the feeder's, naming its runner; a person's
+    plain admit) and POST /items. What they get: a refusal, and no workflow started on platform
+    for the entry the engine never started; the recovered item on the runner it started on."""
+    lanes = {
+        "drop": runner_lane("drop", ["platform", "local-agent"]),
+        "moves": runner_lane("moves", ["platform", "local-agent"]),
+    }
+    bare = {key: value for key, value in {**SPEC, "cases": BOUNDED}.items() if key != "runner"}
+    starts = PinningStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel(
+        lanes, starts, connect, lambda: dict(starts.markers), starts.started_with
+    )
+    apis = running_api(kernel=kernel)
+    api = next(apis)
+    where["dsn"] = api.conninfo
+    try:
+        filed = api.ws(
+            "POST",
+            "/backlog",
+            "operator",
+            {
+                "id": "dropped",
+                "project_id": "proj-a",
+                "title": "Count to ten",
+                "spec": bare,
+                "lane": "drop",
+                "repository": "walwarden/app",
+            },
+        )
+        assert filed.status == 201, filed.body
+        # The feeder admits on platform; the engine never takes the start; a pin is left.
+        starts.refused = True
+        first = api.ws("POST", "/backlog/dropped/admit", "operator", {"runner": "platform"})
+        assert first.status == 503, first.body
+        with api.db() as conn:
+            pin = conn.execute(
+                "SELECT request FROM sortyard.item_pin WHERE item_id = 'dropped'"
+            ).fetchone()
+        assert pin is not None and pin[0] is not None
+        assert starts.started == []
+
+        lanes["drop"] = runner_lane("drop", ["local-agent"])  # platform dropped
+        # The stale feeder, still choosing it by platform: refused, nothing started.
+        fed = api.ws("POST", "/backlog/dropped/admit", "operator", {"runner": "platform"})
+        assert fed.status == 409 and fed.body["reason_code"] == "runner", fed.body
+        # A plain admit, and POST /items: the lane's runner of now, refused against the pin.
+        plain = api.ws("POST", "/backlog/dropped/admit", "operator")
+        assert plain.status == 409, plain.body
+        item = api.ws("POST", "/items", "operator", body("dropped", lane="drop", spec=bare))
+        assert item.status == 409, item.body
+        assert starts.started == []  # never started, on platform or otherwise
+        assert api.ws("GET", "/items/dropped", "viewer").status == 404
+        assert api.ws("GET", "/backlog/dropped", "viewer").body["state"] == "open"
+
+        # A platform start the engine took, its answer lost: recovered as that start.
+        starts.lost = True
+        lost = api.ws("POST", "/items", "operator", body("moved", lane="moves", spec=bare))
+        assert lost.status == 503, lost.body
+        lanes["moves"] = runner_lane("moves", ["local-agent", "platform"])
+        again = api.ws("POST", "/items", "operator", body("moved", lane="moves", spec=bare))
+        assert again.status == 201, again.body
+        read = api.ws("GET", "/items/moved", "viewer")
+        assert read.body["spec"]["runner"] == "platform", read.body
+        assert starts.sent == ["dropped", "moved"]  # the recovery sent no start
+    finally:
+        next(apis, None)

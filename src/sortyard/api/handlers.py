@@ -4398,41 +4398,41 @@ def reconcile(
     return created
 
 
-def kept_runner(req: Request, asking: Callable[[str | None], admission.Admission]) -> str | None:
-    """The runner an earlier admission of the same id gave a spec naming none, so a retry of
-    that request is the same request whatever the lane's default is now (a lane file's first
-    runner changed meanwhile): the stored item's, else the one whose request the pin an
-    unfinished admission left records. None for a spec naming its runner, or a first admission:
-    it takes the lane's default of now."""
+def recovered_start(
+    req: Request,
+    asking: Callable[[str | None], admission.Admission],
+    asked: admission.Admission,
+) -> admission.Admission:
+    """The admission to go on with: `asked`, the spec on its lane's default of now, for every
+    new start (sy-runner-defaults-from-lane). The one exception is recovery: a spec naming no
+    runner whose unfinished admission left a pin for the same request on another runner (the
+    lane's default changed since), and whose start the engine confirms it took, is admitted as
+    that start (it is not a new one). A pin whose start the engine does not have is not
+    followed: the request of now is checked against it (`conflicting`) and refused."""
     assert req.kernel is not None
-    asked = asking(None)
     if asked.spec == admission.as_asked(asked.spec):  # names its runner, or no lane here
-        return None
+        return asked
+    if req.kernel.started is None:  # the engine cannot confirm a start: nothing to recover
+        return asked
     req.conn.execute(  # the lock admission takes (`pin_for`): one admission of an id at a time
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
     )
-    stored = req.conn.execute(
-        "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
-        (asked.tenant, asked.item),
-    ).fetchone()
-    if stored is not None:
-        spec = stored[0]
-        if isinstance(spec, Mapping) and spec.get(admission.RUNNER_DEFAULTED) is True:
-            runner = spec.get("runner")
-            return runner if isinstance(runner, str) and runner else None
-        return None
+    known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
+    if req.conn.execute(known, (asked.tenant, asked.item)).fetchone() is not None:
+        return asked
     if not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
-        return None
+        return asked
     pin = req.conn.execute(
         "SELECT request FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
         (asked.tenant, asked.item),
     ).fetchone()
-    if pin is None or pin[0] is None:
-        return None
+    if pin is None or pin[0] is None or pin[0] == request_digest(asked):
+        return asked
     for runner in capabilities.KNOWN_RUNNERS:  # the request digest names the runner it took
-        if request_digest(asking(runner)) == pin[0]:
-            return runner
-    return None
+        other = asking(runner)
+        if request_digest(other) == pin[0]:
+            return other if engine_run(req, other) is not None else asked
+    return asked
 
 
 def admit(
@@ -4495,7 +4495,9 @@ def admit(
             scope=text.get("scope"),
         )
 
-    asked = asking(kept_runner(req, asking))
+    # Every new start takes the runner the lane's policy of now gives (its default for a spec
+    # naming none), and a caller's runner is checked against that before anything else.
+    asked = asking(None)
     if runner is not None:
         took = asked.spec.get("runner") if isinstance(asked.spec, Mapping) else None
         if took != runner:
@@ -4503,6 +4505,7 @@ def admit(
                 f"admitted here on runner {took!r}, not the {runner!r} asked for",
                 "runner",
             )
+    asked = recovered_start(req, asking, asked)
     table, pinned, fresh, pending = pin_for(req, asked)
     # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
     # started already by an attempt that pinned nothing (before migration 0021, its answer
