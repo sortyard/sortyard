@@ -868,3 +868,53 @@ def test_ci_error_lines_are_read_for_the_brief_only_never_for_check_routing() ->
     brief = Summaries(brief=True)
     brief.feed(log.encode())
     assert [t["test"] for t in brief.close()] == [BRIEF_Y]
+
+
+@requires_postgres
+def test_ci_a_person_s_direction_through_the_lane_carries_the_red_run_on_the_head(
+    tmp_path: Any,
+) -> None:
+    """CASE 2: red checks send the item to a fix that answers stuck; a person's direction sends
+    it to a fix again, and the brief that directed fix Job is given carries the failures of the
+    red run on its head."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+
+    jobs = [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))]
+    actions = {"build": "commit:feature.txt", "fix": "stuck-until-answered:fix.txt"}
+
+    def fixes(w: Any) -> list[dict[str, Any]]:
+        return [brief for brief in w.ran if brief["mode"] == "fix"]
+
+    async def scenario() -> tuple[dict[str, Any], str]:
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.fake.granted["walwarden"]["actions"] = "read"
+            w.red_once.add("ITEM-1")
+            w.red_jobs["ITEM-1"] = jobs
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                escalated = lambda: w.states().get("ITEM-1") == "escalated"  # noqa: E731
+                await drive(w, service, escalated, "the stuck fix")
+                (pull,) = w.repo.pulls
+                head = str(pull.head)
+                sent = {"answer": "direct", "reason": "make the widget count to ten"}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                try:
+                    await drive(w, service, lambda: len(fixes(w)) == 2, "the directed fix")
+                except AssertionError as error:
+                    raise AssertionError(f"{error}; path {w.path('ITEM-1')}") from None
+            finally:
+                await service.kill()
+            return fixes(w)[-1], head
+
+    directed, head = asyncio.run(scenario())
+    assert "make the widget count to ten" in directed["text"], directed["text"]
+    # The head the directed fix was sent on (the branch may have been brought up to its base
+    # since the stuck fix: still red, as the item's own code is what fails).
+    assert len(directed["ci"]["head"]) == 40 and head
+    assert {"test": BRIEF_X, "job": "pytest (1/4)"} in directed["ci"]["failed_tests"]
+    assert BRIEF_X in directed["text"]
