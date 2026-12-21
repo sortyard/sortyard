@@ -378,8 +378,9 @@ def _entry_like(entry: str) -> dict[str, Any]:
 
 def test_red_runs_of_any_kind_file_one_entry_and_an_admitted_one_is_left_to_the_kernel() -> None:
     """A run that failed to start or timed out is red too, and a scheduled run and one started
-    by hand count; while the entry's item is in work nothing else is filed or dropped, and
-    once it has ended a new red run files a new entry."""
+    by hand count; while the entry's item is in work nothing else is filed or dropped: a red
+    run on a later head is recorded on the item as evidence (once), and main green again
+    withdraws the item as moot; once it has ended a new red run files a new entry."""
     with world() as w:
         assert w.observe() == []  # nothing has run yet
         w.github.workflow_run(w.repo, w.workflow, "startup_failure", event="schedule")
@@ -387,11 +388,15 @@ def test_red_runs_of_any_kind_file_one_entry_and_an_admitted_one_is_left_to_the_
         (entry,) = triage(w.api)
         w.api.admit_entry(entry, "building", "work")
         w.github.push(w.repo, "main")
-        w.github.workflow_run(w.repo, w.workflow, "timed_out", event="workflow_dispatch")
-        assert w.observe() == []
-        w.github.workflow_run(w.repo, w.workflow, "success")
-        assert w.observe() == []
+        later = w.github.workflow_run(w.repo, w.workflow, "timed_out", event="workflow_dispatch")
+        assert [(a.what, a.item, a.run) for a in w.observe()] == [("evidence", entry, later)]
+        assert w.observe() == [] and w.again().run_once() == []  # once: it is on the timeline
+        assert len(triage(w.api)) == 1
+        passed = w.github.workflow_run(w.repo, w.workflow, "success")
+        assert [(a.what, a.item, a.run) for a in w.observe()] == [("withdrawn", entry, passed)]
+        assert w.api.items[entry].state == "withdrawn"
         assert w.api.backlog[entry]["state"] == "admitted"
+        assert w.observe() == []
         w.api.admit_entry(entry, "merged", "terminal")
         w.github.push(w.repo, "main")
         w.github.workflow_run(w.repo, w.workflow, "failure")
@@ -833,4 +838,48 @@ def test_an_entry_left_below_other_work_is_ranked_top_and_a_long_history_is_page
         assert [(a.what, a.item) for a in w.observe()] == [("ranked", entry_id)]
         assert w.api.backlog[entry_id]["rank"] < w.api.backlog["other-work"]["rank"]
         assert w.observe() == []
+        w.verify()
+
+
+def test_a_triage_item_the_release_before_admitted_is_reconciled_not_filed_again() -> None:
+    """The release before this one admitted triage items directly (no backlog entry). Such an
+    item still in work is the incident's: a red run files no second fix, a later failing head
+    is recorded on it, and main green again withdraws it."""
+    from tests.fake_kernel_api import FakeItem
+
+    with world() as w:
+        old_head = w.github.push(w.repo, "main")
+        first = w.github.workflow_run(w.repo, w.workflow, "failure", head=old_head)
+        legacy = red_main.item_id(REPO, CI, first)
+        w.api.items[legacy] = FakeItem(
+            {
+                "id": legacy,
+                "project_id": PROJECT,
+                "lane": LANE,
+                "repository": REPO,
+                "title": "Red main",
+                "spec": {
+                    "incident": {
+                        "kind": "red-main",
+                        "repository": REPO,
+                        "workflow": CI,
+                        "run": first,
+                        "head": old_head,
+                        "failed_at": "2026-01-01T00:00:00Z",
+                    }
+                },
+            },
+            0,
+            "building",
+            "work",
+        )
+        assert w.observe() == [] and triage(w.api) == []
+        later = w.github.workflow_run(
+            w.repo, w.workflow, "failure", head=w.github.push(w.repo, "main")
+        )
+        assert [(a.what, a.item, a.run) for a in w.observe()] == [("evidence", legacy, later)]
+        assert triage(w.api) == []
+        passed = w.github.workflow_run(w.repo, w.workflow, "success")
+        assert [(a.what, a.item, a.run) for a in w.observe()] == [("withdrawn", legacy, passed)]
+        assert w.api.items[legacy].state == "withdrawn" and triage(w.api) == []
         w.verify()

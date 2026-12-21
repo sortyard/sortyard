@@ -22,7 +22,18 @@ workflow:
   the entry is open: it is closed (`dropBacklogEntry`, the reason naming the green run).
 
 An entry already admitted is the kernel's: while its item is not ended, nothing else is filed
-for the workflow and the entry is neither changed nor closed.
+for the workflow and the entry is not changed. A red run on a later head is recorded on the
+item as evidence (`requestItemChange`, answer `resume`, once), and main green again withdraws
+the item as moot (answer `withdraw`). A triage item the release before admitted directly (read
+from the project's queue) is reconciled the same way.
+
+Only a workflow that supplies a required check blocks merges: the checks the lane file names
+for the repository (`checks`), else those the default branch's protection requires. A red run
+none of whose jobs is a required check files nothing. An ended entry's failing heads (`heads`)
+are never filed again. An open entry ranked below other work is ranked top again.
+
+What GitHub showed (workflow names, failing tests, commit subjects) is in the entry's
+`incident` data only, never in its title, outcome, cases or acceptance.
 
 Each pass looks at the newest finished run only. Other conclusions (cancelled, skipped,
 neutral) are passed over for the next older run of the same commit.
@@ -718,17 +729,20 @@ class Open:
     # Ranked above every other open entry of the project (urgent); an open entry that is not
     # is ranked top again on the next pass (a rank that failed after the filing).
     top: bool = True
+    # The item admitted from it (its own id, or a fresh one), or a triage item the release
+    # before admitted directly; the entry's id while it is open.
+    admitted: str | None = None
 
     @property
     def item(self) -> str:
-        return self.entry
+        return self.admitted or self.entry
 
 
 @dataclass(frozen=True)
 class Act:
     """What a pass did about one workflow (for the log and the tests)."""
 
-    what: str  # filed, known, refused, updated, ranked, closed, unread
+    what: str  # filed, known, refused, updated, ranked, closed, evidence, withdrawn, unread
     repository: str
     workflow: str | None = None
     item: str | None = None
@@ -752,6 +766,9 @@ class Observer:
     # workflow): read back from the entries' specs each pass, so another red run of the same
     # head files nothing, after the entry ended and after a restart too.
     answered: set[tuple[str, str, str]] = field(default_factory=set)
+    # Requests sent to an admitted item and not yet seen on its timeline: (item, mark). Only
+    # saves a repeat.
+    sent: set[tuple[str, str]] = field(default_factory=set)
 
     def settled(self, repository: str, head: str) -> bool:
         """Whether the branch has been at `head` for the grace period."""
@@ -823,6 +840,34 @@ class Observer:
                     tests=tuple(str(t) for t in incident.get("failing_tests") or ()),
                     heads=tuple(dict.fromkeys(heads)),
                     top=not isinstance(rank, int | float) or all(rank < o for o in others),
+                    admitted=None if state == "open" else str(entry.get("item_id") or entry["id"]),
+                ),
+            )
+        # A triage item the release before this one admitted directly (no backlog entry): the
+        # kernel's, as an admitted entry's item is, so it is reconciled the same way.
+        for queued in api.queue(watch.project):
+            if not str(queued["id"]).startswith(PREFIX) or str(queued["id"]) in self.listed:
+                continue
+            item = api.item(str(queued["id"]))
+            spec = item.get("spec") or {}
+            incident = spec.get("incident") if isinstance(spec, dict) else None
+            if item.get("lane") != watch.lane or not isinstance(incident, dict):
+                continue
+            if incident.get("kind") != "red-main" or item.get("state_kind") == "terminal":
+                continue
+            key = (str(incident["repository"]), str(incident["workflow"]))
+            head = str(incident.get("head", ""))
+            if head:
+                self.answered.add((*key, head))
+            found.setdefault(
+                key,
+                Open(
+                    entry=str(item["id"]),
+                    run=int(incident["run"]),
+                    head=head,
+                    failed_at=_when(str(incident["failed_at"])),
+                    open=False,
+                    admitted=str(item["id"]),
                 ),
             )
         return found
@@ -901,16 +946,59 @@ class Observer:
                 return []  # an entry answered this failing head and has ended
             return [self.file(api, watch, repository, token, run)]
         if run.red and here is not None:
-            # One entry per failing workflow: a later failing head updates it (once per head).
-            if not here.open or run.head in (here.head, *here.heads) or run.id == here.run:
+            # One entry per failing workflow: a later failing head updates it (once per head);
+            # an admitted one's item gets it as evidence (the kernel owns its spec).
+            if run.head in (here.head, *here.heads) or run.id == here.run:
                 return [self.rank(api, here, repository, run)] if here.open and not here.top else []
+            if not here.open:
+                return self.evidence(api, here, repository, run)
             return [self.update(api, watch, repository, token, here, run)]
         # Green after the failure: a newer run, or the failing run itself re-run green (a re-run
         # keeps the run's id and its created_at).
         newer = here is not None and (run.created_at > here.failed_at or run.id == here.run)
-        if not run.red and here is not None and here.open and newer:
+        if not run.red and here is not None and newer:
+            if not here.open:  # the admitted fix is moot: its item is withdrawn
+                return self.withdraw(api, here, repository, run)
             return [self.close(api, here, repository, run)]
         return []
+
+    def _requested(self, api: KernelApi, item: str, mark: str) -> bool:
+        """Whether a request whose reason holds `mark` is on the item's timeline."""
+        for event in api.timeline(item):
+            request = (event.get("facts") or {}).get("request")
+            if isinstance(request, dict) and mark in str(request.get("reason", "")):
+                self.sent.discard((item, mark))
+                return True
+        return (item, mark) in self.sent
+
+    def evidence(self, api: KernelApi, here: Open, repository: str, run: Run) -> list[Act]:
+        """A later failing head of an admitted fix: recorded on its item (`resume`), once."""
+        mark = EVIDENCE.format(run=run.id)
+        if self._requested(api, here.item, mark):
+            return []
+        reason = (
+            f"{mark}: {_safe(_PATH, run.workflow.path, 'the workflow')} failed again on the "
+            f"default branch at {_safe(_SHA, run.head, 'a later head')}. Recorded as evidence "
+            "on this item; no other entry is filed for it."
+        )
+        api.request(here.item, "resume", reason)
+        self.sent.add((here.item, mark))
+        return [Act("evidence", repository, run.workflow.path, here.item, run.id)]
+
+    def withdraw(self, api: KernelApi, here: Open, repository: str, run: Run) -> list[Act]:
+        """Main green again while the admitted fix is in work: its item is withdrawn as moot."""
+        mark = f"red-main moot: run {run.id}"
+        if self._requested(api, here.item, mark):
+            # Asked before and still open: not granted. Said every pass, asked once.
+            return [Act("not-withdrawn", repository, run.workflow.path, here.item, run.id)]
+        reason = (
+            f"{mark}: {_safe(_PATH, run.workflow.path, 'the workflow')} passed on the default "
+            f"branch at {_safe(_SHA, run.head, 'its head')} (run {run.id}), after the failure "
+            f"this item answers (run {here.run}). Main is green again; the item is moot."
+        )
+        api.request(here.item, "withdraw", reason)
+        self.sent.add((here.item, mark))
+        return [Act("withdrawn", repository, run.workflow.path, here.item, run.id)]
 
     def _read(
         self, repository: str, token: Token, run: Run

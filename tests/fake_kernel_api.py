@@ -282,6 +282,15 @@ class FakeKernelApi:
         self.backlog[entry].update(
             state="admitted", item_id=entry, item_state=state, item_state_kind=kind
         )
+        made = self.backlog[entry]
+        item = self.items.setdefault(
+            entry,
+            FakeItem(
+                {k: made[k] for k in ("id", "project_id", "lane", "repository", "spec", "title")},
+                len(self.items),
+            ),
+        )
+        item.state, item.state_kind = state, kind
 
     def verify(self) -> None:
         assert not self.violations, self.violations
@@ -501,6 +510,10 @@ class FakeKernelApi:
     ) -> tuple[int, Any]:
         if project is not None and params["project_id"] != project:
             raise Refused(403, "the project is outside the token's scope")
+        for entry in self.backlog.values():  # an admitted entry shows its item's state
+            item = self.items.get(str(entry.get("item_id")))
+            if entry["state"] == "admitted" and item is not None:
+                entry.update(item_state=item.state, item_state_kind=item.state_kind)
         listed = sorted(
             (e for e in self.backlog.values() if e["project_id"] == params["project_id"]),
             key=lambda e: e["rank"],
