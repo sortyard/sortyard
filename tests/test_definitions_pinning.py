@@ -318,10 +318,96 @@ def pinning_api() -> Iterator[tuple[Api, LosingStarts]]:
     def connect() -> psycopg.Connection[Any]:
         return psycopg.connect(where["dsn"], autocommit=True)
 
-    kernel = handlers.Kernel({LANE.name: LANE}, starts, connect)
+    kernel = handlers.Kernel(
+        {LANE.name: LANE}, starts, connect, lambda: dict(starts.markers), starts.started_with
+    )
     for api in running_api(kernel=kernel):
         where["dsn"] = api.conninfo
         yield api, starts
+
+
+@pytest.fixture
+def unreadable() -> Iterator[tuple[Api, LosingStarts, handlers.Kernel]]:
+    """The API keeping pins, on an engine whose starts it cannot read back (`Kernel.started`
+    None)."""
+    starts = LosingStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel({LANE.name: LANE}, starts, connect, lambda: dict(starts.markers))
+    for api in running_api(kernel=kernel):
+        where["dsn"] = api.conninfo
+        yield api, starts, kernel
+
+
+@requires_postgres
+def test_a_legacy_winner_an_unreadable_engine_refuses_twice_is_never_admitted_on_a_guess(
+    unreadable: tuple[Api, LosingStarts, handlers.Kernel],
+) -> None:
+    """A legacy start (shipped table, merge gate off) lands first; this installation starts
+    with the merge gate on and cannot read the engine's starts back. Its own start is refused as
+    a duplicate and that reply is lost; the identical retry's start is refused as a duplicate
+    too. Neither is taken as recovery: nothing is admitted on the tentative table or the
+    installation's markers, and the pin is not corrected to a guess. Once the engine can be read
+    back, the same request admits as the winning run has it."""
+    api, starts, kernel = unreadable
+    adopt(api, THIRTY, project="proj-a")  # a new start would run on a table of its own
+    legacy = states.shipped()
+    starts.started.append((WS, "ITEM-1", "medium"))
+    starts.tables["ITEM-1"] = legacy
+    starts.marked["ITEM-1"] = {"merge_gate": False}
+    starts.markers["merge_gate"] = True
+    starts.lost = False
+    real = starts.__call__
+
+    def duplicate_reply_lost(tenant: str, item: str, risk: str, table: states.StateTable) -> None:
+        try:
+            real(tenant, item, risk, table)
+        except ValueError:
+            raise TimeoutError("the duplicate's reply was lost") from None
+
+    object.__setattr__(kernel, "start_item", duplicate_reply_lost)
+    assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    object.__setattr__(kernel, "start_item", starts)
+    tentative = kept_pin(api, "ITEM-1")
+    again = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert again.status == 409, again.body
+    assert again.body["reason_code"] == "unreadable_start"
+    assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404  # nothing committed
+    assert kept_pin(api, "ITEM-1") == tentative  # no correction to a guess
+    assert [s[1] for s in starts.started] == ["ITEM-1"]
+    assert states.to_record(starts.tables["ITEM-1"]) == states.to_record(legacy)
+    # The engine read back: the identical retry admits the winner's table and markers.
+    object.__setattr__(kernel, "started", starts.started_with)
+    admitted = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert admitted.status == 201, admitted.body
+    record, refs = kept_pin(api, "ITEM-1")
+    assert record == states.to_record(legacy)
+    assert refs["state-table"]["scope"] == "default"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT markers FROM sortyard.item_pin WHERE item_id = 'ITEM-1'"
+        ).fetchone()
+    assert row is not None and row[0] == {"merge_gate": False}
+
+
+@requires_postgres
+def test_a_duplicate_an_unreadable_engine_refuses_on_a_first_attempt_writes_nothing(
+    unreadable: tuple[Api, LosingStarts, handlers.Kernel],
+) -> None:
+    """The first attempt's start refused as a duplicate (a legacy start landed first), the
+    engine unreadable: no item is built from the image's defaults and today's markers."""
+    api, starts, _ = unreadable
+    starts.started.append((WS, "ITEM-1", "medium"))
+    starts.tables["ITEM-1"] = states.shipped()
+    starts.marked["ITEM-1"] = {"merge_gate": False}
+    starts.markers["merge_gate"] = True
+    refused = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert refused.status == 409, refused.body
+    assert refused.body["reason_code"] == "unreadable_start"
+    assert api.ws("GET", "/items/ITEM-1", "viewer").status == 404
 
 
 @requires_postgres
@@ -777,6 +863,7 @@ def test_a_retry_after_migration_0021_of_a_start_taken_before_it_admits_as_that_
         store._PINS_READY = False
     starts.started.append((WS, "ITEM-1", "medium"))  # the release before 0021's start, taken
     starts.tables["ITEM-1"] = states.shipped()
+    starts.marked["ITEM-1"] = {"merge_gate": False}  # what it was started with
     first = states.to_record(starts.tables["ITEM-1"])
     assert first == states.to_record(states.shipped())
     adopt(api, THIRTY, project="proj-a")

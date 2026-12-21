@@ -549,6 +549,57 @@ def test_case_1_a_retry_after_a_lost_start_admits_the_id_it_reserved(
     assert not any(s[1] == "fd-lost-v3" for s in starts.started)
 
 
+@pytest.fixture
+def unreadable() -> Iterator[tuple[Api, LosingStarts, handlers.Kernel]]:
+    """`losing`, on an engine whose starts this installation cannot read back (no
+    `Kernel.started`); a test may give it one."""
+    starts = LosingStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel({LANE.name: LANE}, starts, connect, lambda: dict(starts.markers))
+    for api in running_api(kernel=kernel):
+        where["dsn"] = api.conninfo
+        yield api, starts, kernel
+
+
+@requires_postgres
+def test_a_retry_whose_duplicate_start_cannot_be_read_back_keeps_the_original_id(
+    unreadable: tuple[Api, LosingStarts, handlers.Kernel],
+) -> None:
+    """A start that pinned nothing (merge gate off) holds the entry's fresh id; this
+    installation starts with the merge gate on and cannot read the engine back. The engine
+    refuses its start as a duplicate: that is not taken as recovery, so nothing is admitted on
+    today's markers and the entry stays open. Once the engine reads back, the retry admits the
+    same id, as the run the engine kept has it, and sends no further start."""
+    api, starts, kernel = unreadable
+    withdrawn_item(api, "fd-guess")
+    entry(api, "fd-guess", 1.0)
+    starts.started.append((WS, "fd-guess-v2", "medium"))
+    starts.tables["fd-guess-v2"] = starts.tables["fd-guess"]
+    starts.marked["fd-guess-v2"] = {"merge_gate": False}
+    starts.markers["merge_gate"] = True
+    refused = admit_entry(api, "fd-guess")
+    assert refused.status == 409, refused.body
+    assert refused.body["reason_code"] == "unreadable_start"
+    assert states(api, "fd-guess") == {"fd-guess": "open"}
+    assert "fd-guess-v2" not in item_ids(api)
+    object.__setattr__(kernel, "started", starts.started_with)
+    reply = admit_entry(api, "fd-guess")
+    assert reply.status == 201, reply.body
+    assert reply.body["item"]["id"] == "fd-guess-v2"
+    assert reply.body["entry"]["item_id"] == "fd-guess-v2"
+    assert [s[1] for s in starts.started].count("fd-guess-v2") == 1
+    assert not any(s[1] == "fd-guess-v3" for s in starts.started)
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT markers FROM sortyard.item_pin WHERE item_id = 'fd-guess-v2'"
+        ).fetchone()
+    assert row is not None and row[0] == {"merge_gate": False}
+
+
 @requires_postgres
 def test_case_3_a_retry_recovers_the_busy_skipped_id_it_started_not_the_freed_one(
     losing: tuple[Api, LosingStarts],

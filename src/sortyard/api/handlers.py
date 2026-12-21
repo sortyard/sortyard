@@ -99,7 +99,8 @@ class Kernel:
     #: The start the engine kept for an item (tenant, item): `{"table": <record>, "markers":
     #: {...}}`, or None when none was taken (`sortyard.kernel.item.started_run`). A retry of an
     #: ambiguous start reads it and reconciles with it instead of starting again; None here:
-    #: the engine cannot be read back, and a retry starts again as before.
+    #: the engine cannot be read back, a retry sends its start again, and one the engine
+    #: refuses as started already is refused (409 unreadable_start), nothing committed.
     started: Callable[[str, str], Mapping[str, Any] | None] | None = None
 
 
@@ -4358,6 +4359,21 @@ def engine_run(req: Request, asked: admission.Admission) -> Mapping[str, Any] | 
         raise conflict(f"{asked.item!r}: {unreadable}", "unreadable_start") from None
 
 
+def unreadable_start(asked: admission.Admission) -> ApiError:
+    """The answer to an admission whose start the engine refused as one it has already, when
+    this installation cannot read that start back (`Kernel.started` None): the run may be a
+    start that pinned nothing or another attempt's, on another table or with other markers, and
+    only what the engine kept shows which. Nothing is written: no item on a table and markers
+    the run may not have, and no pin corrected to a guess (an item committed on a guess is
+    never corrected by a later retry). Admitted once the engine can be read back."""
+    return conflict(
+        f"{asked.item!r} has a workflow the engine started already, and this installation"
+        " cannot read back what it was started with: it is not admitted on a guess; retry"
+        " once the engine's starts can be read, or admit under another id",
+        "unreadable_start",
+    )
+
+
 def reconcile(
     req: Request,
     asked: admission.Admission,
@@ -4485,12 +4501,8 @@ def admit(
                     503, "Service Unavailable", "the workflow engine did not answer", "engine"
                 ) from None
             created = reconcile(req, asked, run, table, pinned, pending)
-        elif created and fresh:  # one that pinned nothing: it runs on what the release before
-            req.conn.execute("ROLLBACK TO SAVEPOINT admission")  # gave (engine not readable)
-            legacy = legacy_pinned()
-            kept = legacy_table(req, asked)
-            created = admit_under(req, asked, kept, legacy)
-            keep_engine_pin(req, asked, kept, legacy, req.kernel.markers())
+        elif created:  # a run this installation cannot read back: nothing is committed
+            raise unreadable_start(asked) from None
     except (EngineUnavailable, TimeoutError):
         raise ApiError(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"
