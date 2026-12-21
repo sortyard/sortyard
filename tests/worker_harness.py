@@ -561,6 +561,15 @@ elif action in ("review-growth-accept", "review-growth-silent"):
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+elif action == "review-growth-security":
+    # sy-scope-growth-no-hold-v2 CASE 3: the first review finds one ordinary thing; the review
+    # of the fix's diff raises a security problem in a file the fix added outside the spec.
+    handed = brief()
+    found = ({"key": "leak", "text": "The retry logs a token.", "kind": "security",
+              "file": "fix_write.py"}
+             if "fix-diff-review" in handed.get("text", "") else
+             {"key": "keep-me", "text": "Something to change.", "kind": "other"})
+    print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action == "review-growth-accept-but-retry":
     # sy-scope-waive-carries-to-merge: as review-growth-accept, but a retry entry is never
     # accepted (the reviewer leaves it for a person); every finding it is told of, it checks.
@@ -609,13 +618,13 @@ elif action == "review-growth-accept-then-refuse-plain":
 elif action == "review-growth-first-only":
     # The first review finds one ordinary thing; the review of the first fix's diff raises a
     # security problem (held: a person directs a second fix); the review of the second fix's
-    # diff approves and accepts only the first scope growth entry its brief names.
+    # diff approves and accepts only the first scope growth entry its brief names (it merges).
     handed = brief()
     grown = handed.get("scope_growth") or []
     if "fix-diff-review" not in handed.get("text", ""):
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
-    elif len(grown) < 2:
+    elif '"key": "leak"' not in handed.get("text", ""):
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "leak", "text": "The fix logs a token.", "kind": "security"}]}))
     else:
