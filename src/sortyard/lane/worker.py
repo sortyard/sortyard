@@ -170,6 +170,9 @@ DESIGNER_OWNER, DESIGN_REVIEWER_OWNER = admissions.DESIGNER_OWNER, admissions.DE
 #: The owner each design mode's state has, by mode.
 DESIGN_OWNERS: Mapping[str, str] = {DESIGN: DESIGNER_OWNER, DESIGN_REVIEW: DESIGN_REVIEWER_OWNER}
 DESIGNED, NOT_RISKY, NEEDS_DIRECTION = "designed", "not-risky", "needs-direction"
+#: Why a second unagreed design review stops for a person (sy-design-routing-narrow): a
+#: disagreement of read reviews, never a fault of the pipeline.
+DESIGN_DISAGREEMENT = "design-disagreement"
 APPROVED, REVISE, TO_DOCTRINE, UNAGREED = "approved", "revise", "to-doctrine", "unagreed"
 #: The design rounds a design review may ask for: the first design and one revision (like the
 #: change workflow's one fix round); a revise of the last is a person's (`unagreed`).
@@ -2972,6 +2975,7 @@ class Launcher:
         scope_growth: Callable[[str, str], list[dict[str, Any]]] | None = None,
         scope_accepted: Callable[[str, str], bool] | None = None,
         redesign: Callable[[str, str], dict[str, Any] | None] | None = None,
+        design_revisions: Callable[[str, str], list[int]] | None = None,
         mask: Callable[[Any], Any] | None = None,
         resolved: ResolvedRun | None = None,
         used: CredentialUse | None = None,
@@ -3081,6 +3085,10 @@ class Launcher:
         # growth is still told to the review of its diff and judged.
         self._scope_accepted = scope_accepted
         self._redesign = redesign
+        # The dispatches of the item's design reviews that asked for a revision since its rounds
+        # last started again, from its history (sy-design-routing-narrow): what counts the rounds
+        # a second disagreement stops at. None: the design's own round.
+        self._design_revisions = design_revisions
         self._mask = mask  # the one redaction (sortyard.redaction.masked): findings as data
         self._config, self._clock, self._choose = config, clock, choose
         self._credentials = credentials
@@ -3119,8 +3127,9 @@ class Launcher:
 
     def design(self, call: Payload) -> Payload | None:
         """The design workflow's designer (SY-DEC-046), routing by one rule: an item whose spec
-        declares no doctrine hold (`admission.declared_holds`) is not risky and goes on to its
-        build at once, with no Job; a risky one gets the design Job, whose design `observe`
+        declares no credential or sandbox hold (`admission.design_holds`: R1, R2, R3 or R10,
+        sy-design-routing-narrow) is not risky and goes on to its build at once, with no Job,
+        the rules it holds in its brief; a risky one gets the design Job, whose design `observe`
         checks and writes for the design review."""
         work = self._lookup(str(call["tenant"]), str(call["item"]))
         holds = admissions.declared_holds(work.spec)
@@ -3133,8 +3142,19 @@ class Launcher:
                 kept = {k: pending[k] for k in ("rule", "findings", "history") if k in pending}
                 call = {**call, "detail": {**detail, **kept}}
         repeat = (call.get("detail") or {}).get("rule") == REPEAT_FINDING
-        if not holds and not repeat:  # a finding that survived its fix rounds is designed for
-            return {"outcome": NOT_RISKY, "detail": {"phase": "designing", "holds": []}}
+        risky = admissions.design_holds(work.spec)
+        if not risky and not repeat:
+            return {"outcome": NOT_RISKY, "detail": {"phase": "designing", "holds": holds}}
+        if not risky:
+            # A finding that survived its fix rounds on an item holding no credential or sandbox
+            # rule is never designed (sy-design-routing-narrow): it stops for a person, once,
+            # with the repeated finding kept as it came, never a design Job, never built over.
+            came = call.get("detail") or {}
+            said: dict[str, Any] = {"phase": "designing", "holds": holds}
+            said.update((k, came[k]) for k in ("rule", "findings", "history") if k in came)
+            said["person_stop"] = REPEAT_FINDING
+            said["reason"] = "a repeated finding on an item no design is for: a person answers"
+            return {"outcome": NEEDS_DIRECTION, "detail": {**said, policies.PERSON_ONLY_MARK: True}}
         launched = self.launch(call)
         if launched is not None and isinstance(launched.get("detail"), Mapping):
             launched = {**launched, "detail": {**launched["detail"], "holds": holds}}
@@ -3763,13 +3783,26 @@ class Launcher:
         design = spec.get("design")
         held = design.get("round") if isinstance(design, Mapping) else None
         rounds = held if isinstance(held, int) else 1
+        earlier = self._revisions(tenant, item)
+        if earlier is not None:  # the item's history counts its rounds, not the design's own
+            rounds = len(earlier) + 1
         if reply["outcome"] == APPROVED:
             return self._approved(stay, reply, spec)
         if reply["outcome"] == REVISE:
             self._objected(stay, reply["detail"].get("reason"))
         if reply["outcome"] == REVISE and rounds >= DESIGN_ROUNDS:
-            return {"outcome": UNAGREED, "detail": {**reply["detail"], "rounds": rounds}}
+            # The loop ends (sy-design-routing-narrow): the ordinary unagreed question goes to a
+            # person, once; no policy, default or table sends it round a third time by itself.
+            said = {**reply["detail"], "rounds": rounds, "person_stop": DESIGN_DISAGREEMENT}
+            return {"outcome": UNAGREED, "detail": {**said, policies.PERSON_ONLY_MARK: True}}
         return reply
+
+    def _revisions(self, tenant: str, item: str) -> list[int] | None:
+        """The item's design reviews that asked for a revision since its rounds last started
+        again, from its history (`design_revisions`); None when no history is read here."""
+        if self._design_revisions is None:
+            return None
+        return [d for d in self._design_revisions(tenant, item) if isinstance(d, int)]
 
     def _objected(self, stay: Payload, reason: Any) -> None:
         """A design review's objection (its revise reason) on the review dispatch's log, so a
@@ -3839,6 +3872,9 @@ class Launcher:
         if spent or _directed(stay.get("detail")):
             held = 0
         design.update(round=(held if isinstance(held, int) else 0) + 1, dispatch=dispatch)
+        revised = self._revisions(tenant, item)
+        if revised is not None:  # the item's history, which a capacity wait does not reset
+            design["round"] = len(revised) + 1
         if self._write_design is None:
             return refused("no design writer here: a person writes the design")
         version = self._write_design(tenant, item, design, spec)

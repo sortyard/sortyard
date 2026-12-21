@@ -438,17 +438,22 @@ def test_a_finding_raised_again_after_two_fix_rounds_goes_to_designing_with_its_
             "build": "commit:feature.txt",
             "fix": "commit:fix.txt",
             "review": "review-reraise-security",
-            "design": "say:" + json.dumps({"design": DESIGNED}),
+            "design": "say:" + json.dumps({"design": {**DESIGNED, "doctrine": ["R1"]}}),
             "design-review": "say:" + json.dumps(DESIGN_APPROVED),
         }
         async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
             _follow_design(w, design_stage_text(BEFORE_AUTO))
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            # Holding R1: only a credential or sandbox item is redesigned on a repeat finding
+            # (sy-design-routing-narrow); it is designed before its first build as well.
+            risky = {**spec(), "holds": ["R1"]}
+            needs = ["secret:MODEL_API_KEY"]
+            admitted = w.admit("ITEM-1", needs=needs, title="Add feature", spec=risky)
             assert admitted.status == 201, admitted.body
             service = Service(w)
 
             def designed() -> bool:
-                return any(b["mode"] == "design" for b in w.ran) and _state(w) in ENDED
+                designs = [b for b in w.ran if b["mode"] == "design"]
+                return len(designs) == 2 and _state(w) in ENDED
 
             try:
                 await drive(w, service, lambda: _state(w) in ENDED, "the held review")
@@ -470,7 +475,8 @@ def test_a_finding_raised_again_after_two_fix_rounds_goes_to_designing_with_its_
                 e for e in w.timeline("ITEM-1") if e["facts"].get("outcome") == "repeat-finding"
             ]
             assert moved["transition"]["to"] == "designing", moved
-            (design,) = [b for b in w.ran if b["mode"] == "design"]
+            first, design = [b for b in w.ran if b["mode"] == "design"]
+            assert "survived 2 fix rounds" not in first["text"]
             text = design["text"]
             assert "survived 2 fix rounds" in text
             assert "smallest change that closes the whole class" in text
