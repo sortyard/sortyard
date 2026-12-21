@@ -140,6 +140,9 @@ ASKED, REFUSED = "asked", "refused"
 # evidence (`hiccup`): the failed attempt ran the change's own workflow file, every failed step
 # is one of `INFRA_ACTIONS`, and every other step of the job succeeded with no continue-on-error.
 INFRA = "infrastructure"
+# The checking stay's detail key naming the registered flaky tests a red head failed on, each
+# with its strikes, quarantine and fix ticket (sy-flake-two-strikes-v2, `CiAdapter._flaky`).
+FLAKY = "flaky"
 INFRA_ASKED = "infrastructure: re-run requested"
 INFRA_ACTIONS = re.compile(
     r"actions/(checkout|upload-artifact|cache(/save|/restore)?|setup-[\w.-]+)@\S+"
@@ -1057,6 +1060,26 @@ class Reruns(Protocol):
         ...
 
 
+class Flakes(Protocol):
+    """The flake registry (`sortyard.kernel.flake_registry`): tests registered by exact test
+    id per project and repository, with strikes, quarantine and fix ticket
+    (sy-flake-two-strikes-v2)."""
+
+    def registered(self, tenant: str, item: str, repository: str, tests: Iterable[str]) -> set[str]:
+        """Which of `tests` are registered for the item's project and `repository`."""
+        ...
+
+    def strike(
+        self, tenant: str, item: str, repository: str, tests: Iterable[str], run_key: str
+    ) -> dict[str, dict[str, Any]]:
+        """One strike on each of `tests`, once per `run_key`; each row as it is after."""
+        ...
+
+    def file_tickets(self, tenant: str, item: str, repository: str) -> dict[str, str]:
+        """A fix ticket for each quarantined test with none (after the strike's commit)."""
+        ...
+
+
 class MemoryReruns:
     """A re-run ledger in memory, for a CI adapter with no store: it holds across looks and
     stays of one process only. One lock, so looks at once claim in turn."""
@@ -1676,10 +1699,12 @@ class CiAdapter(_Adapter):
         count: Count = lambda call, key, head, said: None,
         durations: Durations = lambda repository, base, head, runs: None,
         reruns: Reruns | None = None,
+        flakes: Flakes | None = None,
     ) -> None:
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
         self._reruns: Reruns = MemoryReruns() if reruns is None else reruns
+        self._flakes = flakes
         # The workflow each check suite ran (`_workflows`), by repository and suite: a suite is
         # one workflow run, whose workflow never changes (the last `SUITES` read).
         self._suites: dict[tuple[str, int], str] = {}
@@ -1786,6 +1811,9 @@ class CiAdapter(_Adapter):
                 # infrastructure steps, on GitHub's evidence: not a result of the change either.
                 runs = [run for run in ran.values() if run.failed]
                 return self._rerun(call, stay, target, pull, runs, seen, named, proven)
+            flaky = self._flaky(call, stay, token, target, pull, names, ran, seen, named)
+            if flaky is not None:
+                return flaky
         if state == "red" and isinstance(offered, list) and RED_ON_BASE in offered:
             # Compared with the base before the branch is brought up to date (sy-red-on-base,
             # C3): red on the base too, no update starts a new check while the base is red;
@@ -2079,6 +2107,64 @@ class CiAdapter(_Adapter):
                 return None
             proven[run.name] = why
         return proven
+
+    def _flaky(
+        self,
+        call: Payload,
+        stay: Mapping[str, Any],
+        token: Token,
+        target: Target,
+        pull: Pull,
+        names: list[str],
+        ran: dict[str, Check],
+        seen: dict[str, Any],
+        named: dict[str, bool],
+    ) -> Observation | None:
+        """A red head whose failed checks fail only on registered flaky tests
+        (sy-flake-two-strikes-v2): each such test takes a strike (once per failed run), a test
+        at its second strike is quarantined and gets one fix ticket, and the failed runs are
+        re-run automatically on the re-run ledger, so the item goes on. None (red as before,
+        a person's when it is no progress) when any failed test is unregistered, when the
+        output does not name every failed test of every failed check, or when the head's
+        re-runs are spent. The registry matches exact test ids only, never a pattern."""
+        if self._flakes is None or call.get("runless"):
+            return None
+        runs = [ran[n] for n in names if n in ran]
+        if not runs or len(runs) != len(names) or any(not run.id for run in runs):
+            return None
+        try:
+            if len(self._reruns.kept(target.repository, pull.head)) >= RERUNS_PER_HEAD:
+                return None
+            red = self._red(call, token, target, pull, names)
+            output = red["output"]
+            if not every_test(output, names):
+                return None
+            by_check = test_ids(output, names)
+            if set(by_check) != set(names) or any(not tests for tests in by_check.values()):
+                return None
+            tests = set().union(*by_check.values())
+            tenant, item = str(call["tenant"]), str(call["item"])
+            if tests - self._flakes.registered(tenant, item, target.repository, tests):
+                return None  # an unregistered failure: red as before
+            run_key = ",".join(sorted(str(run.id) for run in runs))
+            rows = self._flakes.strike(tenant, item, target.repository, tests, run_key)
+        except Exception:
+            return None
+        if set(rows) != tests:
+            return None
+        try:
+            # After the strike's commit; a filing that fails is retried on the next pass.
+            filed = self._flakes.file_tickets(tenant, item, target.repository)
+        except Exception:
+            filed = {}
+        flaky = {
+            test: {**row, "ticket": row.get("ticket") or filed.get(test)}
+            for test, row in sorted(rows.items())
+        }
+        waited = self._rerun(call, stay, target, pull, runs, seen, named)
+        why = "flaky: registered flaky tests only (" + ", ".join(sorted(tests)) + "); "
+        why += str(waited.detail.get("waiting", "")).removeprefix("cancelled: ")
+        return Observation(None, {**waited.detail, "waiting": why, FLAKY: flaky})
 
     def _rerun(
         self,

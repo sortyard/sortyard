@@ -85,6 +85,7 @@ from sortyard.engine import Engine, Registry
 from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
+from sortyard.kernel.flake_registry import StoredFlakes
 from sortyard.kernel.item import (
     ENDED,
     JOB_ENDED,
@@ -605,6 +606,7 @@ def build(
                 repository, base, head, runs
             ),
             reruns=StoredReruns(connect),
+            flakes=StoredFlakes(connect),
         ),
         MergeAdapter(
             github,
