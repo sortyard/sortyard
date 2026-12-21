@@ -126,6 +126,7 @@ from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
 from sortyard.services.findings_filed import FindingFiler, source_finding, web_of
+from sortyard.services.flake_registry import StoredFlakes
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -574,6 +575,9 @@ def assemble(
         # sy-project-agent-layer: each item's pinned layer stack, composed per Job mode.
         layer_stack=pinned_layer_stack(connect),
         compose=compose_layers,
+        # sy-flake-two-strikes-v2: the flake registry on this deployment's database (its ticket
+        # filing is the backlog's, which the kernel does not import).
+        flakes=StoredFlakes(connect, settings.lanes),
     )
 
 

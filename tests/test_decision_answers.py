@@ -969,6 +969,264 @@ def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
     assert passed is not None and passed["outcome"] == "change"
 
 
+# ---------------------------------------------------------------------------------------------
+# sy-flake-two-strikes-v2 (lead, 2026-12-21; owner I141): a red check failing only on registered
+# flaky tests is re-run once automatically, with a strike; at the second strike the test is
+# quarantined and exactly one fix ticket is filed (an ordinary backlog entry with an ordinary
+# generated id) and linked on the registry row, and the item goes on. Any unregistered failure
+# is red as today, which stops for a person as no-progress. Through the checking owner (the CI
+# adapter, as the lane runtime builds it, on the stored re-run ledger and flake registry)
+# against the strict fake GitHub, on a migrated database; the ticket is read through the API.
+
+FLAKE = "tests/test_widget.py::test_counts_to_ten"
+FLAKE_LOG = (
+    b"===================== short test summary info =====================\n"
+    + f"FAILED {FLAKE} - AssertionError: 9 != 10\n".encode()
+    + b"=============== 1 failed, 12 passed in 1.00s ===============\n"
+)
+OWN_LOG = (
+    b"===================== short test summary info =====================\n"
+    + f"FAILED {FLAKE} - AssertionError: 9 != 10\n".encode()
+    + b"FAILED tests/test_widget.py::test_own - AssertionError: no\n"
+    + b"=============== 2 failed, 11 passed in 1.00s ===============\n"
+)
+
+
+def flaky_world(register_flake: bool = True) -> Iterator[Any]:
+    """The API on a migrated database (its seeded item in project proj-a), the strict fake
+    GitHub with the item's pull request open on walwarden/app, and the CI adapter with the
+    stored re-run ledger and flake registry (on the example lane, as the service gives it);
+    `register_flake`: FLAKE is registered."""
+    from types import SimpleNamespace
+
+    from sortyard.kernel.store import StoredReruns
+    from sortyard.lane.github import CiAdapter, Target
+    from sortyard.services import flake_registry
+    from tests.api_harness import ITEM, example_kernel
+    from tests.test_lane_github import REPO
+    from tests.test_red_carries_failure import world as github_world
+
+    for api in running_api():
+        connect = functools.partial(psycopg.connect, api.conninfo, autocommit=True)
+        if register_flake:
+            with connect() as conn:
+                assert flake_registry.register(conn, WS, "proj-a", REPO, FLAKE)
+        with github_world() as w:
+            w.fake.granted["walwarden"]["actions"] = "write"
+            w.fake.protect(w.repo, "main", ["test"])
+            head = w.open(ITEM).head
+            flakes = flake_registry.StoredFlakes(connect, example_kernel().lanes)
+            ci = CiAdapter(
+                w.port,
+                lambda tenant, item: Target(REPO, "main"),
+                lambda: False,
+                reruns=StoredReruns(connect),
+                flakes=flakes,
+            )
+            yield SimpleNamespace(api=api, w=w, ci=ci, head=head, connect=connect, item=ITEM)
+
+
+def flaky_look(
+    fw: Any, log: bytes = FLAKE_LOG, *, fail: bool = True, steps: Any = (), name: str = "test"
+) -> Any:
+    """The head's check `name` fails (again) with `log`, and the checking owner looks."""
+    if fail:
+        said = {"title": name, "summary": "1 failed"}
+        fw.w.fake.check(fw.w.repo, fw.head, name, "failure", output=said, log=log, steps=steps)
+    call = {"tenant": WS, "item": fw.item, "state": "checking", "dispatch": 4}
+    stay = {"outcomes": sorted(load(shipped_text()).states["checking"].next)}
+    return fw.ci.observe({**call, "cause": "outcome", "detail": stay})
+
+
+def next_state(state: str, outcome: str | None) -> str:
+    """Where the shipped workflow takes the item on `outcome` (None: it stays)."""
+    return state if outcome is None else load(shipped_text()).states[state].next[outcome]
+
+
+def registry_row(fw: Any) -> tuple[int, bool, str | None]:
+    with fw.connect() as conn:
+        row = conn.execute(
+            "SELECT strikes, quarantined_at IS NOT NULL, ticket FROM sortyard.flake_registry"
+            " WHERE test_id = %s",
+            (FLAKE,),
+        ).fetchone()
+    assert row is not None
+    return int(row[0]), bool(row[1]), row[2]
+
+
+def flake_tickets(fw: Any) -> list[dict[str, Any]]:
+    listed = fw.api.ws("GET", "/projects/proj-a/backlog", "admin")
+    assert listed.status == 200, listed.body
+    body = listed.body
+    entries = body if isinstance(body, list) else body.get("items") or body.get("data") or []
+    return [e for e in entries if str(e.get("source", "")).startswith("flake:")]
+
+
+@requires_postgres
+def test_flake_case_1_a_red_check_failing_only_on_a_registered_test_is_rechecked_once() -> None:
+    for fw in flaky_world():
+        fw.w.fake.slow_reruns = True  # the re-run is not listed yet: the same failed run
+        seen = flaky_look(fw)
+        assert seen.outcome is None and next_state("checking", seen.outcome) == "checking"
+        assert seen.detail["waiting"].startswith("flaky: ")
+        assert len(fw.w.repo.reruns) == 1  # one automatic recheck
+        assert seen.detail["flaky"][FLAKE]["strikes"] == 1
+        assert registry_row(fw) == (1, False, None)
+        # The same failed run seen again is the same strike, and no second recheck of it.
+        again = flaky_look(fw, fail=False)
+        assert again.outcome is None and len(fw.w.repo.reruns) == 1
+        assert registry_row(fw) == (1, False, None)
+        assert flake_tickets(fw) == []
+
+
+@requires_postgres
+def test_flake_case_2_the_second_strike_quarantines_and_files_one_linked_ticket() -> None:
+    for fw in flaky_world():
+        flaky_look(fw)
+        second = flaky_look(fw)  # the recheck failed on the flake again
+        # The item continues: the quarantined test's failure no longer counts, so the head is
+        # green and the workflow goes on to its review (no fix, no stop for a person).
+        assert second.outcome == "green"
+        assert next_state("checking", second.outcome) == "reviewing"
+        assert len(fw.w.repo.reruns) == 1  # no third run of a quarantined test
+        strikes, quarantined, ticket = registry_row(fw)
+        assert (strikes, quarantined) == (2, True) and ticket
+        assert second.detail["flaky"][FLAKE] == {
+            "strikes": 2, "quarantined": True, "ticket": ticket,
+        }  # fmt: skip
+        tickets = flake_tickets(fw)
+        assert [t["id"] for t in tickets] == [ticket]
+        assert ticket.startswith("flake-") and len(ticket) == len("flake-") + 16
+        entry = fw.api.ws("GET", f"/backlog/{ticket}", "admin")
+        assert entry.status == 200 and entry.body["state"] == "open"
+        assert FLAKE in entry.body["title"]
+        # Still failing on the quarantined test later: it does not stop the item either.
+        third = flaky_look(fw)
+        assert third.outcome == "green" and len(fw.w.repo.reruns) == 1
+        assert registry_row(fw) == (2, True, ticket)
+
+
+@requires_postgres
+def test_flake_case_1_behind_an_aggregate_check_the_failing_shard_is_rechecked() -> None:
+    """CI's required `test` gates the `pytest (k/n)` shards of its workflow run: the shard the
+    registered test failed in is the job re-run (GitHub re-runs the gate after it), one strike
+    for that shard's failure however often it is seen."""
+    gate = b"Error: a shard failed\n"
+    for fw in flaky_world():
+        fw.w.fake.slow_reruns = True
+        said = {"title": "", "summary": ""}
+        for name, conclusion, log in (
+            ("pytest (1/2)", "success", b"ok\n"),
+            ("pytest (2/2)", "failure", FLAKE_LOG),
+            ("test", "failure", gate),
+        ):
+            fw.w.fake.check(
+                fw.w.repo, fw.head, name, conclusion, output=said, log=log, workflow_run=91
+            )
+        shard = next(r["id"] for r in fw.w.repo.runs[fw.head] if r["name"] == "pytest (2/2)")
+        seen = flaky_look(fw, fail=False)
+        assert seen.outcome is None and seen.detail["flaky"][FLAKE]["strikes"] == 1
+        assert fw.w.repo.reruns == [shard]
+        again = flaky_look(fw, fail=False)
+        assert again.outcome is None and fw.w.repo.reruns == [shard]
+        assert registry_row(fw) == (1, False, None)
+
+
+@requires_postgres
+def test_flake_case_1_another_check_failing_later_is_no_second_strike_on_the_first() -> None:
+    """Check `a` failed on FLAKE and was re-run (not listed yet); check `b` then fails on
+    another registered test: `a`'s unchanged failure is still the one strike it was."""
+    from sortyard.services import flake_registry
+    from tests.test_lane_github import REPO
+
+    other = "tests/test_widget.py::test_counts_to_eleven"
+    for fw in flaky_world():
+        with fw.connect() as conn:
+            assert flake_registry.register(conn, WS, "proj-a", REPO, other)
+        fw.w.fake.protect(fw.w.repo, "main", ["a", "b"])
+        fw.w.fake.slow_reruns = True
+        first = flaky_look(fw, name="a")
+        assert first.outcome is None and first.detail["flaky"][FLAKE]["strikes"] == 1
+        later = flaky_look(fw, FLAKE_LOG.replace(FLAKE.encode(), other.encode()), name="b")
+        assert later.outcome is None
+        assert later.detail["flaky"] == {
+            FLAKE: {"strikes": 1, "quarantined": False, "ticket": None},
+            other: {"strikes": 1, "quarantined": False, "ticket": None},
+        }
+        assert registry_row(fw) == (1, False, None) and len(fw.w.repo.reruns) == 2
+
+
+@requires_postgres
+def test_flake_case_3_the_second_strike_seen_twice_or_filing_retried_files_one_ticket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sortyard.api import handlers
+
+    for fw in flaky_world():
+        flaky_look(fw)
+        flaky_look(fw)
+        again = flaky_look(fw, fail=False)  # the second strike's failed run seen twice
+        assert again.outcome == "green"
+        assert registry_row(fw)[0] == 2
+        assert len(flake_tickets(fw)) == 1
+        flaky_look(fw, fail=False)  # another pass: the row has its ticket, nothing more
+        assert len(flake_tickets(fw)) == 1
+    for fw in flaky_world():
+        # The backlog filing fails after the strike's commit, and the head goes green next:
+        # the next look (the observer's ordinary pass) files it, once.
+        flaky_look(fw)
+
+        def fail(*_: Any) -> None:
+            raise psycopg.OperationalError("the backlog is unreachable")
+
+        monkeypatch.setattr(handlers, "create_backlog_entry", fail)
+        flaky_look(fw)
+        flaky_look(fw, fail=False)
+        monkeypatch.undo()
+        assert registry_row(fw)[:2] == (2, True) and registry_row(fw)[2] is None
+        assert flake_tickets(fw) == []
+        fw.w.fake.check(fw.w.repo, fw.head, "test", "success")
+        green = flaky_look(fw, fail=False)
+        assert green.outcome == "green"
+        ticket = registry_row(fw)[2]
+        assert ticket and [t["id"] for t in flake_tickets(fw)] == [ticket]
+        flaky_look(fw, fail=False)
+        assert [t["id"] for t in flake_tickets(fw)] == [ticket]
+
+
+@requires_postgres
+def test_flake_case_4_an_unregistered_failure_is_red_as_today() -> None:
+    def red_as_today(fw: Any, seen: Any) -> None:
+        # Red: the workflow sends a fix, and a fix that makes no progress stops for a person.
+        assert seen.outcome == "red"
+        assert next_state("checking", "red") == "fixing-checks"
+        assert next_state("fixing-checks", "no-change") == "decision"
+        assert fw.w.repo.reruns == []  # no automatic recheck
+        assert "flaky" not in seen.detail
+        assert flake_tickets(fw) == []
+
+    for fw in flaky_world():
+        red_as_today(fw, flaky_look(fw, OWN_LOG))  # the flake and a test of the change's own
+        assert registry_row(fw) == (0, False, None)  # no strike
+    for fw in flaky_world(register_flake=False):
+        red_as_today(fw, flaky_look(fw))
+    for fw in flaky_world():
+        # The flake fails beside another failed step of the job (lint): not only the flake.
+        steps = [("pytest", "failure"), ("ruff", "failure")]
+        red_as_today(fw, flaky_look(fw, steps=steps))
+        assert registry_row(fw) == (0, False, None)
+    for fw in flaky_world():
+        # A test id at the parser's cut may be longer than what was read: never exact.
+        long = "tests/test_widget.py::test_" + "x" * 400
+        with fw.connect() as conn:
+            from sortyard.services import flake_registry
+            from tests.test_lane_github import REPO
+
+            assert flake_registry.register(conn, WS, "proj-a", REPO, long[:300])
+        log = FLAKE_LOG.replace(FLAKE.encode(), long.encode())
+        red_as_today(fw, flaky_look(fw, log))
+
+
 # --- every path a closing answer takes is the policy's alone (I156) -----------------------------
 
 
