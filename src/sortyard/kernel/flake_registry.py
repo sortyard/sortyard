@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
-import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -23,21 +23,17 @@ from typing import Any, Protocol
 
 #: The strikes after which a registered flake is quarantined and its fix entry filed.
 STRIKES = 2
-#: The most time, in seconds, one observation spends matching failures against the registry, all
-#: of its checks and tests together (one shared deadline): an operator's signature pattern can
-#: cost unbounded time on a crafted output, and the match runs in the shared kernel's sequential
-#: observer pass. A test not matched by the deadline is red, not a flake.
-MATCH_SECONDS = 5.0
+#: The id prefix of every flake fix ticket (`ticket_id`). Only the flake filer names a backlog
+#: entry or item under it: admission refuses it to anyone else (`sortyard.api.handlers`), so no
+#: other project can reserve or exhaust a flake's ticket id.
+TICKET_PREFIX = "flake-fix-"
 
 
-def deadline() -> float:
-    """One observation's shared match deadline (a `time.monotonic` instant)."""
-    return time.monotonic() + MATCH_SECONDS
-
-
-def left(until: float) -> float:
-    """The seconds left before the deadline `until` (0 once it has passed)."""
-    return max(0.0, until - time.monotonic())
+def ticket_id(repository: str, test: str) -> str:
+    """The fix ticket id of `test` in `repository`: `TICKET_PREFIX` and the first 12 hex
+    characters of sha256(repository + test id) (the workspace is the id's own namespace).
+    Filing is idempotent on it: one ticket per repository and test."""
+    return TICKET_PREFIX + hashlib.sha256((repository + test).encode()).hexdigest()[:12]
 
 
 @dataclass(frozen=True)
@@ -64,10 +60,22 @@ class Flake:
     quarantined: bool = False
 
 
-#: Whether `test`, failing with `output`, is a registered flake of the scope: its project's
-#: flake-signatures definition names it with a pattern found in that output, matched before the
-#: deadline (the observation's shared one, `deadline`): a match not done by then is no match.
-Registered = Callable[[FlakeScope, str, str, float], bool]
+#: Whether `test` is a registered flake of the scope: its project's flake-signatures definition
+#: names that exact test id for the scope's repository (set membership: never a pattern over the
+#: check's output).
+Registered = Callable[[FlakeScope, str], bool]
+
+
+def named(record: Mapping[str, Any], repository: str, test: str) -> bool:
+    """Whether a flake-signatures definition's checked `record` names `test` (its exact id) for
+    `repository`: set membership over (repository, test). A signature of another repository, or
+    of none, names nothing here."""
+    names = {
+        (signature.get("repository"), signature.get("test"))
+        for signature in record.get("signatures", ())
+        if isinstance(signature, Mapping)
+    }
+    return bool(repository and test) and (repository, test) in names
 
 
 class FlakeRegistry(Protocol):
@@ -78,10 +86,9 @@ class FlakeRegistry(Protocol):
         """The scope of `item`'s check in `repository`, else None (no item: nothing is known)."""
         ...
 
-    def known(self, scope: FlakeScope, test: str, output: str, until: float) -> Flake | None:
-        """The scope's registered flake `test`, failing with `output`, else None (an
-        unregistered failure, one whose output its signature does not match, or one not
-        matched before `until`, the observation's shared match deadline)."""
+    def known(self, scope: FlakeScope, test: str) -> Flake | None:
+        """The scope's registered flake `test` (by its exact id), else None (an unregistered
+        failure)."""
         ...
 
     def strike(self, scope: FlakeScope, test: str, run: int, head: str) -> Flake:
@@ -97,6 +104,7 @@ def fix_entry(
     """The fix entry of a test quarantined at its `strikes`th strike."""
     return {
         "kind": "flake-fix",
+        "id": ticket_id(scope.repository, test),
         "workspace": scope.workspace,
         "project": scope.project,
         "repository": scope.repository,
@@ -138,13 +146,11 @@ class MemoryFlakeRegistry:
     def scope(self, workspace: str, item: str, repository: str) -> FlakeScope | None:
         return FlakeScope(workspace, self._project, repository, item)
 
-    def known(self, scope: FlakeScope, test: str, output: str, until: float) -> Flake | None:
+    def known(self, scope: FlakeScope, test: str) -> Flake | None:
         if self._registered is not None:
-            if not self._registered(scope, test, output, until):
+            if not self._registered(scope, test):
                 return None
         elif (scope.key, test) not in self._names:
-            return None
-        if not left(until):
             return None
         with self._lock:
             return self._flakes.get((scope.key, test), Flake(test))

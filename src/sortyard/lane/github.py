@@ -77,7 +77,6 @@ from typing import Any, ClassVar, Protocol, TypeVar
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from sortyard.kernel import flake_registry
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.flake_registry import FlakeRegistry
 from sortyard.kernel.item import APPROVED as APPROVED_HEAD
@@ -1479,10 +1478,10 @@ def test_ids(output: Any, names: Sequence[str] = ()) -> dict[str, set[str]]:
 
 def _flake_evidence(
     output: Any, names: Sequence[str], ran: Mapping[str, Check]
-) -> dict[str, dict[str, str]] | None:
-    """The failed tests of each failed check `names` with the text each failed with, for the
-    flake registry (sy-flake-auto-recheck), or None where the read does not prove that those
-    tests are the whole of the check's failure:
+) -> dict[str, set[str]] | None:
+    """The failed test ids of each failed check `names`, for the flake registry
+    (sy-flake-auto-recheck), or None where the read does not prove that those tests are the
+    whole of the check's failure:
 
     - each check's entry was read from the very check run the look lists for it (its `run`),
       so a strike, a recheck and the evidence are one execution's;
@@ -1493,7 +1492,7 @@ def _flake_evidence(
     checks = output.get("checks") if isinstance(output, Mapping) else None
     if not readable(output) or not every_test(output, names) or not isinstance(checks, list):
         return None
-    found: dict[str, dict[str, str]] = {}
+    found: dict[str, set[str]] = {}
     for entry in checks:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("failure"), Mapping):
             return None
@@ -1508,14 +1507,11 @@ def _flake_evidence(
         steps, tests = failure.get("failed_steps"), failure.get("failed_tests")
         if not isinstance(steps, list) or len(steps) != 1 or not isinstance(tests, list):
             return None
-        log = str(entry.get("log") or "")
-        said: dict[str, str] = {}
+        said: set[str] = set()
         for test in tests:
             if not isinstance(test, Mapping) or not test.get("test") or test.get("job"):
                 return None
-            said[str(test["test"])] = "\n".join(
-                [json.dumps(dict(test), sort_keys=True, default=str), log]
-            )
+            said.add(str(test["test"]))
         if not said:
             return None
         found[name] = said
@@ -2075,17 +2071,12 @@ class CiAdapter(_Adapter):
         evidence = _flake_evidence(red["output"], names, ran)
         if evidence is None:
             return None
-        # One shared match deadline for the whole observation, every check and test together
-        # (`flake_registry.MATCH_SECONDS`): a test not matched by then is red, not a flake.
-        until = flake_registry.deadline()
+        # Each failed test is matched by its exact id in the scope's repository (set
+        # membership, never a pattern over the output): any one not registered is red.
         for tests in evidence.values():
-            for test, said in tests.items():
-                if not flake_registry.left(until):
+            for test in tests:
+                if self._flakes.known(scope, test) is None:
                     return None
-                if self._flakes.known(scope, test, said, until) is None:
-                    return None
-        if not flake_registry.left(until):
-            return None  # matched, but after the deadline: discarded, red
         struck = {}
         for name in names:
             run = ran[name]

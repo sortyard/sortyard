@@ -3,12 +3,14 @@
 -- a ticket the same day; never just rerun).
 --
 -- A test is a known flake only where the flake-signatures definition that applies to the item's
--- project (`sortyard.definitions`, adopted per workspace or project) names it with an output
--- pattern its failure matches. Its state here is kept per (workspace, project, repository, test):
--- a test id in another workspace, project or repository is another test, whose strikes are never
--- these. A strike is kept once per check run; at the second strike the test is quarantined and its
--- fix entry is filed in the same transaction, as an open backlog entry of the project
--- (`backlog_id`). A test not registered is red as before.
+-- project (`sortyard.definitions`, adopted per workspace or project) names that exact test id for
+-- the item's repository (set membership: no pattern over the check's output). Its state here is
+-- kept per (workspace, project, repository, test): a test id in another workspace, project or
+-- repository is another test, whose strikes are never these. A strike is kept once per check run;
+-- at the second strike the test is quarantined and its fix entry is filed in the same
+-- transaction, as an open backlog entry of the project (`backlog_id`: 'flake-fix-' and 12 hex
+-- characters of sha256(repository + test id), a prefix only the flake filer names; filed once, a
+-- later quarantine records its strike on that ticket). A test not registered is red as before.
 CREATE TABLE sortyard.flake (
     workspace_id text NOT NULL REFERENCES sortyard.workspace (id),
     project_id text NOT NULL,

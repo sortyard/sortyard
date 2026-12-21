@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import datetime
 import functools
+import hashlib
 import json
 import pathlib
 from collections.abc import Callable, Iterator, Mapping
@@ -916,11 +917,11 @@ def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
 # Owner I141 (two strikes, then quarantine and a fix entry the same day; never just rerun),
 # through the CI adapter (the checking stays' owner) against the strict fake GitHub, and the item
 # workflow it answers. A test is a known flake where the flake-signatures definition of the item's
-# scope names it with a pattern its failure output matches. CASE 1: a red check failing only on a
-# registered flake is rechecked automatically and a strike is recorded. CASE 2: at the second
-# strike the test is quarantined, a fix entry is filed the same day and the item goes on with no
-# fix and no decision. CASE 3: a failure not in the registry is red as today: a fix, and with no
-# progress, a person's decision.
+# scope names its exact test id for the item's repository (set membership, no pattern). CASE 1:
+# a red check failing only on a registered flake is rechecked automatically and a strike is
+# recorded. CASE 2: at the second strike the test is quarantined, a fix entry is filed the same
+# day and the item goes on with no fix and no decision. CASE 3: a failure not in the registry is
+# red as today: a fix, and with no progress, a person's decision.
 
 FLAKY = "tests/test_widget.py::test_counts_to_ten"
 FLAKY_LOG = (
@@ -951,23 +952,16 @@ FLAKE_TODAY = datetime.date(2026, 12, 21)
 
 def _signatures(text: str = FLAKY_SIGNATURE) -> Any:
     """Registration as the operator API checks a flake-signatures text, matched as the runtime
-    matches it (`sortyard.flake_tickets.registered`: for the scope's repository only, by a
-    bounded match, never on a test id alone)."""
-    from sortyard import definitions, flakes
+    matches it (`sortyard.flake_tickets.registered`: the exact test id, for the scope's
+    repository only)."""
+    from sortyard import definitions
+    from sortyard.kernel.flake_registry import named
 
     errors, record = definitions.check(definitions.FLAKE_SIGNATURES, text)
     assert errors == [] and record is not None
 
-    def registered(scope: Any, test: str, output: str, until: float) -> bool:
-        from sortyard.kernel.flake_registry import left
-
-        seconds = left(until)
-        if not seconds:
-            return False
-        found = flakes.match_bounded(
-            record, test, output, repository=scope.repository, seconds=seconds
-        )
-        return found is not None
+    def registered(scope: Any, test: str) -> bool:
+        return named(record, scope.repository, test)
 
     return registered
 
@@ -1118,8 +1112,9 @@ def test_flake_case_3_an_unregistered_failure_is_red_as_today_and_nothing_is_rec
         seen = _look(ci, saved)
         assert seen.outcome == "red" and w.repo.reruns == []
         assert _state(registry, ci, w) is None
-    # The registered test failing otherwise than its signature says is not the flake.
-    other = FLAKY_LOG.replace(b"ConnectionResetError: peer reset", b"AssertionError: 9 != 10")
+    # A test id that only resembles the registered one (a parameter of it) is not the flake:
+    # the match is the exact id, never a pattern.
+    other = FLAKY_LOG.replace(FLAKY.encode(), f"{FLAKY}[2]".encode())
     with _flaky_pull(other) as (w, ci, saved, _, registry):
         assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
 
@@ -1141,25 +1136,6 @@ def test_flake_case_3_a_signature_of_another_repository_registers_nothing(text: 
         assert _state(registry, ci, w) is None
 
 
-def test_flake_case_3_a_costly_signature_pattern_is_bounded_and_red_as_today() -> None:
-    """An operator's pattern that backtracks without end on the failure's output is cut off at
-    its bound (`sortyard.kernel.flake_registry.MATCH_SECONDS`): the look comes back, the failure
-    is red as today and nothing is re-run."""
-    import time
-
-    from sortyard.kernel import flake_registry as flakes
-    from sortyard.kernel.flake_registry import MemoryFlakeRegistry
-
-    costly = _signature(pattern="(a+)+$")
-    log = FLAKY_LOG.replace(b"ConnectionResetError: peer reset", b"a" * 64 + b"!")
-    registry = MemoryFlakeRegistry(registered=_signatures(costly), today=lambda: FLAKE_TODAY)
-    with _flaky_pull(log, registry=registry) as (w, ci, saved, _, registry):
-        started = time.monotonic()
-        assert _look(ci, saved).outcome == "red" and w.repo.reruns == []
-        assert time.monotonic() - started < flakes.MATCH_SECONDS + 20
-        assert _state(registry, ci, w) is None
-
-
 def test_flake_case_3_a_failed_build_step_beside_the_flake_is_red_as_today() -> None:
     """A registered flake's summary does not explain another failed step of the same job."""
     with _flaky_pull() as (w, ci, saved, head, registry):
@@ -1175,7 +1151,7 @@ def test_flake_state_is_the_scopes_own_never_another_workspaces() -> None:
 
     mine = FlakeScope("ws-mine", "proj", "walwarden/app", "ITEM-1")
     theirs = FlakeScope("ws-theirs", "proj", "walwarden/app", "ITEM-1")
-    registry = MemoryFlakeRegistry(registered=lambda scope, test, out, until: True)
+    registry = MemoryFlakeRegistry(registered=lambda scope, test: True)
     registry.strike(theirs, FLAKY, 11, "h1")
     assert registry.strike(theirs, FLAKY, 12, "h2").quarantined
     assert registry.state(mine, FLAKY) is None
@@ -1201,16 +1177,15 @@ def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticke
         adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", asked)
         assert adopted.status == 201, adopted.body
         admit(api, "ITEM-1", "proj-a")
-        # A writer of another project occupies the ticket's preferred id: never taken for it.
-        from sortyard.kernel.flake_registry import FlakeScope
-
-        taken = flake_tickets.entry_id(FlakeScope(WS, "proj-a", FLAKY_REPO), FLAKY)
+        # The ticket's id: 'flake-fix-' and 12 hex characters of sha256(repository + test id).
+        ticket_id = "flake-fix-" + hashlib.sha256((FLAKY_REPO + FLAKY).encode()).hexdigest()[:12]
+        # A writer of another project cannot occupy it beforehand: the prefix is the filer's.
         squat = {
-            "id": taken, "project_id": "proj-b", "title": "Not a flake fix", "lane": LANE.name,
-            "spec": SPEC,
+            "id": ticket_id, "project_id": "proj-b", "title": "Not a flake fix",
+            "lane": LANE.name, "spec": SPEC,
         }  # fmt: skip
-        occupied = api.ws("POST", "/backlog", "operator", squat)
-        assert occupied.status == 201, occupied.body
+        refused = api.ws("POST", "/backlog", "operator", squat)
+        assert refused.status == 422, refused.body
 
         def stored(conninfo: str = api.conninfo) -> StoredFlakes:
             connect = functools.partial(psycopg.connect, conninfo, autocommit=True)
@@ -1235,7 +1210,7 @@ def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticke
             ticket = api.ws("GET", f"/backlog/{fix['backlog_id']}", "viewer")
             assert ticket.status == 200, ticket.body
             assert ticket.body["project_id"] == "proj-a" and ticket.body["state"] == "open"
-            assert FLAKY in ticket.body["title"] and fix["backlog_id"] != taken
+            assert FLAKY in ticket.body["title"] and fix["backlog_id"] == ticket_id
             assert ticket.body["repository"] == FLAKY_REPO
             with api.db() as conn:
                 counted = conn.execute(
@@ -1260,217 +1235,62 @@ def test_flake_registration_through_the_api_strikes_quarantine_and_files_a_ticke
             assert seen.outcome == "red" and w.repo.reruns == []
 
 
-def _failed_log(*tests: str) -> bytes:
-    """A pytest summary in which each of `tests` failed with ConnectionResetError."""
-    lines = b"".join(f"FAILED {t} - ConnectionResetError: peer reset\n".encode() for t in tests)
-    return (
-        b"===================== short test summary info =====================\n"
-        + lines
-        + f"=============== {len(tests)} failed, 12 passed in 1.00s ===============\n".encode()
-    )
-
-
-def test_flake_matching_shares_one_deadline_per_observation_and_the_rest_are_red(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """flake-signature-unbounded-regex: one observation's matches, across every check and test,
-    share one deadline (`flake_registry.MATCH_SECONDS` in all), never a fresh bound per test.
-    Once it passes, the tests not yet matched count as red, not flaky: the look is red and
-    nothing is struck or re-run. Matches done well within it are still a flake's recheck."""
-    import time
-
-    from sortyard.kernel import flake_registry
-    from sortyard.kernel.flake_registry import MemoryFlakeRegistry
-
-    first = [f"tests/test_widget.py::test_flaky_{n}" for n in range(3)]
-    second = [f"tests/test_gadget.py::test_flaky_{n}" for n in range(3)]
-    deadlines: list[float] = []
-
-    def slow(scope: Any, test: str, output: str, until: float) -> bool:
-        deadlines.append(until)
-        time.sleep(0.3)  # each match costs time; every one of them matches
-        return "ConnectionResetError" in output
-
-    monkeypatch.setattr(flake_registry, "MATCH_SECONDS", 1.0)
-    registry = MemoryFlakeRegistry(registered=slow, today=lambda: FLAKE_TODAY)
-    with _flaky_pull(_failed_log(*first), registry, ("test", "test2")) as (w, ci, saved, head, _):
-        _red_check(w, head, _failed_log(*second), name="test2")
-        started = time.monotonic()
-        seen = _look(ci, saved)
-        assert time.monotonic() - started < 1.0 + 0.3 + 2  # one deadline, not one per test
-        assert seen.outcome == "red" and w.repo.reruns == []
-        assert len(deadlines) < len(first) + len(second)  # the rest were never matched
-        assert len(set(deadlines)) == 1  # one shared deadline for the whole observation
-        from tests.test_lane_github import TENANT
-
-        scope = registry.scope(TENANT, "ITEM-1", w.target_of(TENANT, "ITEM-1").repository)
-        assert scope is not None
-        assert all(registry.state(scope, t) is None for t in first + second)
-    # Within the deadline, the same failures are flakes: rechecked, one strike each.
-    monkeypatch.setattr(flake_registry, "MATCH_SECONDS", 30.0)
-    deadlines.clear()
-    registry = MemoryFlakeRegistry(registered=slow, today=lambda: FLAKE_TODAY)
-    with _flaky_pull(_failed_log(*first), registry, ("test", "test2")) as (w, ci, saved, head, _):
-        _red_check(w, head, _failed_log(*second), name="test2")
-        seen = _look(ci, saved)
-        assert seen.outcome is None and len(w.repo.reruns) == 2
-        assert len(deadlines) == len(first) + len(second) and len(set(deadlines)) == 1
-
-
 @requires_postgres
-def test_a_flake_ticket_is_found_by_its_id_of_immutable_facts_and_its_id_is_reserved() -> None:
-    """flake-ticket-id-scope: a fix ticket's id is a hash of the filer, the scope and the test,
-    and it is found again by that id alone. An entry edited to name another test never stands
-    for that test: the other test's quarantine files its own ticket. A retried filing of the
-    same test finds its own ticket, whatever its fields now say.
-    flake-ticket-id-unreserved-after-filing: admitItem, in any project, never takes a filed
-    flake ticket's id (as it never takes a filed review finding's)."""
+def test_flake_fix_ids_are_the_filers_alone_and_filing_twice_makes_one_ticket() -> None:
+    """Decided (b): a flake fix ticket's id is 'flake-fix-' and the first 12 hex characters of
+    sha256(repository + test id). Admission refuses that prefix to anyone but the flake filer:
+    another project's admitItem, backlog entry or entry admission under it is refused, so no
+    project can reserve or exhaust it. Filing is idempotent on the id: filing twice for the same
+    test (a retry, or the same test quarantined in another project) makes one ticket, records
+    the strike against it and never raises."""
     from sortyard import flake_tickets
-    from sortyard.kernel.flake_registry import FlakeScope, fix_entry
+    from sortyard.kernel.flake_registry import FlakeScope, fix_entry, ticket_id
     from tests.test_definitions_follow_default import admit
 
-    other = "tests/test_widget.py::test_adds"
+    expected = "flake-fix-" + hashlib.sha256((FLAKY_REPO + FLAKY).encode()).hexdigest()[:12]
+    assert ticket_id(FLAKY_REPO, FLAKY) == expected
     for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
         admit(api, "ITEM-1", "proj-a")
-        scope = FlakeScope(WS, "proj-a", FLAKY_REPO, "ITEM-1")
-
-        def file(test: str, api: Api = api, scope: FlakeScope = scope) -> str | None:
-            entry = fix_entry(scope, test, 2, [], FLAKE_TODAY)
-            with api.db() as conn, conn.transaction():
-                return flake_tickets.file_fix(conn, scope, entry)
-
-        mine = file(FLAKY)
-        assert mine == flake_tickets.entry_id(scope, FLAKY)
-        # The ids differ by every immutable fact: the test, the project and the repository.
-        assert flake_tickets.entry_id(scope, other) != mine
-        assert flake_tickets.entry_id(FlakeScope(WS, "proj-b", FLAKY_REPO), FLAKY) != mine
-        assert flake_tickets.entry_id(FlakeScope(WS, "proj-a", "walwarden/x"), FLAKY) != mine
-        # Its editable fields retargeted at another test of the same scope.
-        retarget = {
-            "title": f"Fix the flaky test {other}",
-            "spec": {**SPEC, "flake": {"test": other, "project": "proj-a",
-                                       "repository": FLAKY_REPO}},
-        }  # fmt: skip
-        edited = api.ws("PATCH", f"/backlog/{mine}", "operator", retarget)
-        assert edited.status == 200, edited.body
-        theirs = file(other)  # the other test's quarantine: its own ticket
-        assert theirs == flake_tickets.entry_id(scope, other) and theirs != mine
-        assert api.ws("GET", f"/backlog/{theirs}", "viewer").status == 200
-        assert file(FLAKY) == mine  # filed again: its own, by its id
-        with api.db() as conn:
-            counted = conn.execute(
-                "SELECT count(*) FROM sortyard.backlog_entry WHERE source LIKE 'flake:%'"
-            ).fetchone()
-        assert counted is not None and counted[0] == 2
-        # No item is admitted under a filed flake ticket's id, in another project or its own.
-        for project in ("proj-b", "proj-a"):
-            asked = {
-                "id": mine, "project_id": project, "title": "squat", "lane": LANE.name,
+        admit(api, "ITEM-2", "proj-b")
+        # Another project's attempts to take a flake-fix- id, before and after filing: refused.
+        for oid in (expected, "flake-fix-000000000000"):
+            item = {
+                "id": oid, "project_id": "proj-b", "title": "squat", "lane": LANE.name,
                 "repository": FLAKY_REPO, "spec": SPEC,
             }  # fmt: skip
-            refused = api.ws("POST", "/items", "operator", asked)
+            refused = api.ws("POST", "/items", "operator", item)
             assert refused.status == 422, refused.body
+            entry = {"id": oid, "project_id": "proj-b", "title": "squat", "spec": SPEC}
+            refused = api.ws("POST", "/backlog", "operator", entry)
+            assert refused.status == 422, refused.body
+        # An entry id whose fresh item ids (`<id>-vN`) would fall under the prefix: refused too.
+        entry = {"id": "flake-fix", "project_id": "proj-b", "title": "squat", "spec": SPEC}
+        assert api.ws("POST", "/backlog", "operator", entry).status == 422
 
-
-@requires_postgres
-def test_a_flake_ticket_never_takes_an_id_a_committed_admission_pin_holds() -> None:
-    """flake-ticket-pending-admission: an admission whose start answer was lost leaves its pin
-    committed with no item row. Under the id's claim the filer reads pins as taken (as it reads
-    items, entries and reservations: `admission.id_taken`), so the ticket gets the next derived
-    id, the pinned id stays the admission's, and a retried filing finds the same ticket. The
-    findings filer reads the same rule."""
-    from psycopg.types.json import Jsonb
-
-    from sortyard import flake_tickets
-    from sortyard.kernel.flake_registry import FlakeScope, fix_entry
-    from sortyard.services.findings_filed import FindingFiler
-    from tests.test_definitions_follow_default import admit
-
-    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
-        admit(api, "ITEM-1", "proj-a")
-        scope = FlakeScope(WS, "proj-a", FLAKY_REPO, "ITEM-1")
-        pinned = flake_tickets.entry_id(scope, FLAKY)
-        with api.db() as conn:
-            conn.execute(
-                "INSERT INTO sortyard.item_pin (workspace_id, item_id, definitions,"
-                " table_record, merged_states, decision_policy) VALUES (%s, %s, %s, %s, %s, %s)",
-                (WS, pinned, Jsonb({}), Jsonb({}), ["merged"], Jsonb({})),
-            )
-            assert (
-                conn.execute(
-                    "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s", (WS, pinned)
-                ).fetchone()
-                is None
-            )  # a pin with no item row
-
-        def file(api: Api = api, scope: FlakeScope = scope) -> str | None:
-            entry = fix_entry(scope, FLAKY, 2, [], FLAKE_TODAY)
+        def file(scope: FlakeScope, api: Api = api) -> str | None:
+            entry = fix_entry(scope, FLAKY, 2, [{"run": 7}], FLAKE_TODAY)
             with api.db() as conn, conn.transaction():
                 return flake_tickets.file_fix(conn, scope, entry)
 
-        ticket = file()
-        assert ticket == f"{pinned}-2"  # the next derived id, never the pinned one
-        assert api.ws("GET", f"/backlog/{ticket}", "viewer").status == 200
-        assert api.ws("GET", f"/backlog/{pinned}", "viewer").status == 404
-        assert file() == ticket  # filed again: the same ticket, no second one
+        mine = FlakeScope(WS, "proj-a", FLAKY_REPO, "ITEM-1")
+        assert file(mine) == expected
+        assert file(mine) == expected  # filed twice: the same ticket, nothing raised
+        assert file(FlakeScope(WS, "proj-b", FLAKY_REPO, "ITEM-2")) == expected
         with api.db() as conn:
             counted = conn.execute(
                 "SELECT count(*) FROM sortyard.backlog_entry WHERE source LIKE 'flake:%'"
             ).fetchone()
             assert counted is not None and counted[0] == 1
-            assert FindingFiler._taken(conn, WS, pinned)  # the findings filer's rule too
-
-
-@requires_postgres
-@pytest.mark.parametrize("late", ["after", "cancelled"])
-def test_a_flake_state_read_done_after_the_deadline_records_nothing(
-    monkeypatch: pytest.MonkeyPatch, late: str
-) -> None:
-    """flake-signature-unbounded-regex: every registry read runs within the time left before
-    the observation's shared match deadline (statement_timeout) and is checked against it again
-    once done. A state read that finishes after the deadline (`after`), or one the database
-    cancels at it (`cancelled`), is discarded: no strike, no recheck, no quarantine, and the
-    test counts red."""
-    import time
-
-    from sortyard import flake_tickets
-    from sortyard.kernel import flake_registry
-    from sortyard.kernel import store as kstore
-    from sortyard.kernel.store import StoredFlakes
-    from tests.test_definitions_follow_default import admit
-
-    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, FakeStarts())):
-        asked = {"text": FLAKY_SIGNATURE, "project_id": "proj-a"}
-        adopted = api.ws("POST", "/definitions/flake-signatures/versions", "operator", asked)
-        assert adopted.status == 201, adopted.body
-        admit(api, "ITEM-1", "proj-a")
-        connect = functools.partial(psycopg.connect, api.conninfo, autocommit=True)
-        real = kstore._flake_state
-
-        def slow(conn: Any, scope: Any, test: str, real: Any = real) -> Any:
-            if late == "cancelled":
-                conn.execute("SELECT pg_sleep(30)")  # cut off by statement_timeout
-            else:
-                time.sleep(1.2)  # a read that returns, but after the deadline
-            return real(conn, scope, test)
-
-        monkeypatch.setattr(flake_registry, "MATCH_SECONDS", 1.0)
-        monkeypatch.setattr(kstore, "_flake_state", slow)
-        registry = StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix)
-        with _flaky_pull(registry=registry) as (w, ci, _, _, _):
-            started = time.monotonic()
-            stay = {"outcomes": ["green", "red"]}
-            call = {"tenant": WS, "item": "ITEM-1", "state": "checking", "dispatch": 4}
-            seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
-            assert time.monotonic() - started < 10
-            assert seen.outcome == "red" and w.repo.reruns == []  # counted red, not re-run
-        monkeypatch.setattr(kstore, "_flake_state", real)
-        with api.db() as conn:
-            for table in ("flake", "flake_strike", "flake_fix"):
-                counted = conn.execute(f"SELECT count(*) FROM sortyard.{table}").fetchone()
-                assert counted == (0,), table  # no strike, no quarantine, no fix entry
-        # The same failure read in time is a flake: rechecked, one strike.
-        monkeypatch.setattr(flake_registry, "MATCH_SECONDS", 30.0)
-        with _flaky_pull(registry=registry) as (w, ci, _, _, _):
-            seen = ci.observe({**call, "cause": "outcome", "detail": {**stay}})
-            assert seen.outcome is None and len(w.repo.reruns) == 1
+            struck = conn.execute(
+                "SELECT count(*) FROM sortyard.event WHERE workspace_id = %s"
+                " AND object_kind = 'backlog_entry' AND object_id = %s"
+                " AND transition = 'flake-strike'",
+                (WS, expected),
+            ).fetchone()
+            assert struck is not None and struck[0] == 2  # each later strike, on the ticket
+        ticket = api.ws("GET", f"/backlog/{expected}", "viewer")
+        assert ticket.status == 200 and ticket.body["project_id"] == "proj-a", ticket.body
+        # The filer's own entry is not refused for its id (its admission is judged as any
+        # entry's, by the project's admission table).
+        admitted = api.ws("POST", f"/backlog/{expected}/admit", "operator", {"lane": LANE.name})
+        assert "fix ticket id" not in json.dumps(admitted.body), admitted.body

@@ -36,7 +36,15 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, asks, capabilities, ledger, scheduler, states
+from sortyard.kernel import (
+    admission,
+    asks,
+    capabilities,
+    flake_registry,
+    ledger,
+    scheduler,
+    states,
+)
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
@@ -3958,13 +3966,11 @@ FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
 #: Who files a quarantined flaky test's fix ticket in its project's backlog
 #: (sortyard.flake_tickets, sy-flake-auto-recheck).
 FLAKE_FILER = {"kind": "system", "id": "flake-registry"}
-#: The system filers whose backlog entries' ids admitItem never takes (`not_a_filed_reference`).
-FILERS = (FINDING_FILER, FLAKE_FILER)
 _FILED_ENTRY = (
     "SELECT b.project_id, b.state FROM sortyard.backlog_entry AS b"
     " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
     "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
-    "   AND e.doc->'actor' = ANY(%s::jsonb[])"
+    "   AND e.doc->'actor' = %s"
     " WHERE b.workspace_id = %s AND b.id = %s LIMIT 1"
 )
 
@@ -3977,23 +3983,44 @@ def claim_id(conn: Any, tenant: str, oid: str) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"id:{tenant}:{oid}",))
 
 
+def not_a_flake_ticket(oid: str) -> None:
+    """Refuse (422) an id under the flake fix ticket prefix (`flake_registry.TICKET_PREFIX`):
+    only the flake filer (`FLAKE_FILER`, sortyard.flake_tickets) names an entry or item under
+    it, so no project can reserve or exhaust a flaky test's ticket id (sy-flake-auto-recheck)."""
+    # `<oid>-` too: an entry's fresh item id is `<oid>-vN` (`admission.fresh_id`), so
+    # "flake-fix" itself would name ids under the prefix.
+    if (oid + "-").startswith(flake_registry.TICKET_PREFIX):
+        raise unprocessable(
+            f"id is a flaky test's fix ticket id ({flake_registry.TICKET_PREFIX}...):"
+            " only the flake registry files it"
+        )
+
+
+def filed_by(req: Request, oid: str, filer: Doc) -> bool:
+    """Whether the backlog entry `oid` was created by the system filer `filer`."""
+    return (
+        req.conn.execute(_FILED_ENTRY, (Jsonb(filer), req.workspace_id, oid)).fetchone() is not None
+    )
+
+
 def not_a_filed_reference(req: Request, text: Doc, spec: Doc) -> None:
-    """Refuse (422) an admitItem that takes the id of an entry a system filer made (`FILERS`:
-    the findings filer's, or a flaky test's fix ticket), in any state (open, admitted or
-    dropped) and any project, or whose spec names another project's
+    """Refuse (422) an admitItem that takes the id of an entry the findings filer made, in any
+    state (open, admitted or dropped) and any project, or a flaky test's fix ticket id
+    (`not_a_flake_ticket`), or whose spec names another project's
     item as the finding it came from: an item admitted from a filed finding is admitted from
     its entry, in its own project (POST /backlog/{id}/admit), and reads only its own project's
     findings. The id is claimed first, as the filer claims it, so a filing and this admission
     cannot both take it."""
     project = text["project_id"]
+    not_a_flake_ticket(text["id"])
     claim_id(req.conn, req.workspace_id, text["id"])
     row = req.conn.execute(
-        _FILED_ENTRY, ([Jsonb(filer) for filer in FILERS], req.workspace_id, text["id"])
+        _FILED_ENTRY, (Jsonb(FINDING_FILER), req.workspace_id, text["id"])
     ).fetchone()
     if row is not None:
         raise unprocessable(
-            "id is a filed backlog entry (a review finding's or a flaky test's fix):"
-            " admit it through its entry, in its own project"
+            "id is a filed review finding's backlog entry: admit it through its entry,"
+            " in its own project"
         )
     finding = spec.get("finding")
     source = finding.get("item_id") if isinstance(finding, dict) else None
@@ -4976,6 +5003,7 @@ def create_backlog_entry(req: Request) -> Reply:
     store.check_id(entry_id, "id is not a valid item id")
     if not admission.ref_safe(entry_id):
         raise unprocessable("id is not a valid item id")
+    not_a_flake_ticket(entry_id)
     project_id = non_empty_string(body, "project_id")
     asked: Doc = {
         "project_id": project_id,
@@ -5149,6 +5177,10 @@ def admit_backlog_entry(req: Request) -> Reply:
     if entry["state"] == "admitted":
         return Reply(200, {"item": admitted_item(req, entry["id"]), "entry": entry})
     fields = ("project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
+    if not filed_by(req, entry["id"], FLAKE_FILER):
+        # Under the flake ticket prefix only the flake filer's own entry is admitted (its
+        # fresh id, `<id>-vN`, included); refused before any id is reserved.
+        not_a_flake_ticket(entry["id"])
     # An entry whose id names an item that ended without merging starts a new item under a
     # fresh id; the entry keeps its own, so what lists it in blocked_by waits on the new item.
     item_id = admission.fresh_id(

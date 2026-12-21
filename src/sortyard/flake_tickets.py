@@ -3,95 +3,57 @@ of an item's scope, and the fix ticket filed for a test quarantined at its secon
 
 A test is a known flake of a scope only where the flake-signatures definition that applies to
 the scope's project (the project's latest, else the workspace's: `definitions.resolve`, the
-operator API's own registry) names it, for the scope's repository, with an output pattern found
-in what it failed with (`sortyard.flakes.match_bounded`: never on a test id alone, and with an
-execution bound). The fix entry is filed as an open backlog entry of that project, in the
-strike's own transaction, under an id derived from its immutable facts (`entry_id`: the filer,
-the scope and the test): a retried strike finds the entry this filer made under that id (by its
-create Event's actor, never by an editable backlog field) and files no second one; an id held
-by anything else, a committed admission pin included, is skipped for the next derived one
-(`<id>-2`, ...). admitItem
-never takes that id for an item (`handlers.not_a_filed_reference`).
+operator API's own registry) names that exact test id for the scope's repository: set
+membership, never a regular expression over the check's output, so nothing here needs a match
+deadline or a statement budget (lead, 2026-12-21, decided a).
+
+The fix entry is filed as an open backlog entry of that project, in the strike's own
+transaction, under the id `flake_registry.ticket_id` (`flake-fix-` and 12 hex characters of
+sha256(repository + test id)). Only this filer names anything under that prefix: admission and
+backlog creation refuse it to everyone else (`handlers.not_a_flake_ticket`), so no other project
+can reserve or exhaust it. Filing is idempotent on the id: where it already exists, filing
+records the strike against the existing ticket and never raises (decided b).
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from sortyard import definitions, flakes
+from sortyard import definitions
 from sortyard.api import handlers, store
-from sortyard.kernel import admission
-from sortyard.kernel.flake_registry import FlakeScope, left
-from sortyard.kernel.store import Conn, Connect, Late, read_by
+from sortyard.kernel.flake_registry import FlakeScope, named, ticket_id
+from sortyard.kernel.store import Conn, Connect
 
 #: Who files a flake's fix entry, on its AuditLog entry and ledger Event.
 ACTOR = handlers.FLAKE_FILER
 #: The rank step below the project's bottom open entry (the findings filer's).
 RANK_STEP = 1024.0
-#: The most derived ids (`entry_id`, then `<id>-2`, ...) the filer tries for one ticket.
-_CANDIDATES = 32
 
 
-def registered(connect: Connect) -> Callable[[FlakeScope, str, str, float], bool]:
-    """Whether `test`, failing with `output`, is a known flake of `scope`: its project's
-    flake-signatures definition has a signature of it, naming the scope's repository, whose
-    pattern the output matches. A signature of another repository of the project, or of none,
-    registers nothing here. The operator's pattern runs with an execution bound
-    (`flakes.match_bounded`) of the time left before `until`, the observation's one shared match
-    deadline (`sortyard.kernel.flake_registry.MATCH_SECONDS` for all its checks and tests): one
-    that does not finish in time, or a test reached after the deadline, is no match, and the
-    failure is red and goes to a person as before. The definition read runs within the same
-    budget (`read_by`: statement_timeout of the time left, checked again once done)."""
+def registered(connect: Connect) -> Callable[[FlakeScope, str], bool]:
+    """Whether `test` is a known flake of `scope`: its project's flake-signatures definition
+    has a signature whose test is exactly `test` and whose repository is the scope's. A
+    signature of another repository of the project, or of none, registers nothing here."""
 
-    def known(scope: FlakeScope, test: str, output: str, until: float) -> bool:
-        if not scope.repository or not left(until):
+    def known(scope: FlakeScope, test: str) -> bool:
+        if not scope.repository or not test:
             return False
-        try:
-            found = read_by(
-                connect,
-                until,
-                lambda conn: definitions.resolve(
-                    conn, scope.workspace, definitions.FLAKE_SIGNATURES, scope.project or None
-                ),
+        with connect() as conn:
+            found = definitions.resolve(
+                conn, scope.workspace, definitions.FLAKE_SIGNATURES, scope.project or None
             )
-        except Late:
-            return False
-        seconds = left(until)
-        if not seconds:
-            return False
-        matched = flakes.match_bounded(
-            found.record or {}, test, output, repository=scope.repository, seconds=seconds
-        )
-        return matched is not None and bool(left(until))
+        return named(found.record or {}, scope.repository, test)
 
     return known
 
 
 def entry_id(scope: FlakeScope, test: str) -> str:
-    """The fix ticket's backlog id: a hash of its immutable facts, the filer (`ACTOR`) and the
-    scope's project and repository and the test (the workspace is the id's own namespace). The
-    ticket is found again by this id alone (`file_fix`), never by a backlog field an edit can
-    change, so an entry edited to name another test never stands for that test."""
-    facts = [ACTOR["kind"], ACTOR["id"], scope.project, scope.repository, test]
-    digest = hashlib.sha256(json.dumps(facts).encode()).hexdigest()[:24]
-    return f"flake-fix-{digest}"
-
-
-# Whether the backlog entry `id` is one this filer created (its create Event's actor is ACTOR).
-# Its id is `entry_id` of its scope and test: being this filer's under that id is the whole of
-# what makes it that test's ticket, whatever its editable fields now say.
-_FILED = (
-    "SELECT 1 FROM sortyard.backlog_entry AS b"
-    " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"
-    "   AND e.object_kind = 'backlog_entry' AND e.object_id = b.id AND e.transition = 'create'"
-    "   AND e.doc->'actor' = %s"
-    " WHERE b.workspace_id = %s AND b.id = %s LIMIT 1"
-)
+    """The fix ticket's backlog id (`flake_registry.ticket_id` of the scope's repository and
+    the test)."""
+    return ticket_id(scope.repository, test)
 
 
 def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | None:
@@ -102,22 +64,16 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
         return None
     test = str(entry["test"])
     oid = entry_id(scope, test)
-    # Each candidate is claimed before it is checked, as admitItem claims it
-    # (`handlers.not_a_filed_reference`, which never admits an item under an id this filer
-    # filed). A candidate this filer filed is the ticket (a retried strike: one ticket per
-    # test); one held by anything else (an item, an entry, a committed admission pin with no
-    # item row yet, a reservation: `admission.id_taken`) is not, and the ticket takes the next
-    # derived id, `<id>-2`, `<id>-3`, ...
-    for n in range(1, _CANDIDATES + 1):
-        candidate = oid if n == 1 else f"{oid}-{n}"
-        handlers.claim_id(conn, scope.workspace, candidate)
-        if conn.execute(_FILED, (Jsonb(ACTOR), scope.workspace, candidate)).fetchone():
-            return candidate
-        if not admission.id_taken(conn, scope.workspace, candidate):
-            oid = candidate
-            break
-    else:
-        raise RuntimeError(f"flake fix entry ids {oid}..-{_CANDIDATES} are taken")
+    # The id is claimed (as admitItem claims an id) and then looked up: one that exists is this
+    # test's ticket (only this filer names an entry under the prefix), and the strike is
+    # recorded against it; no second ticket is filed and nothing raises.
+    handlers.claim_id(conn, scope.workspace, oid)
+    if conn.execute(
+        "SELECT 1 FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = %s",
+        (scope.workspace, oid),
+    ).fetchone():
+        _struck_again(conn, scope, oid, entry)
+        return oid
     where = conn.execute(
         "SELECT lane, base FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
         (scope.workspace, scope.item),
@@ -175,8 +131,9 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
             store.content_hash({"id": oid, **asked}),
         ),
     ).fetchone()
-    if row is None:
-        raise RuntimeError(f"flake fix entry id {oid} is taken")
+    if row is None:  # filed meanwhile (the claim makes this unreachable): still the ticket
+        _struck_again(conn, scope, oid, entry)
+        return oid
     after = {
         "id": oid,
         **asked,
@@ -200,3 +157,29 @@ def file_fix(conn: Conn, scope: FlakeScope, entry: Mapping[str, Any]) -> str | N
         channel="system",
     )
     return oid
+
+
+def _struck_again(conn: Conn, scope: FlakeScope, oid: str, entry: Mapping[str, Any]) -> None:
+    """Record, on the existing ticket `oid`'s ledger, the strike that quarantined the test again
+    (another project, or the test quarantined anew): the ticket itself is not changed."""
+    store.record(
+        conn,
+        scope.workspace,
+        ACTOR,
+        "backlog_entry",
+        oid,
+        action="update",
+        transition="flake-strike",
+        before=None,
+        after=None,
+        facts={
+            "flake": {
+                "test": str(entry["test"]),
+                "project_id": scope.project,
+                "item": scope.item,
+                "strikes": entry.get("strikes"),
+                "runs": list(entry.get("runs", ())),
+            }
+        },
+        channel="system",
+    )

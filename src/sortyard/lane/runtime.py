@@ -603,7 +603,7 @@ def build(
             # Known flaky tests and their strikes (sy-flake-auto-recheck): a red check failing
             # only on them is rechecked once, then quarantined with a fix entry filed.
             # `flakes`: registered by the scope's flake-signatures definition (the operator
-            # API's), matched on the failure's output; the second strike files the project's
+            # API's), matched by exact test id and repository; the second strike files the project's
             # fix ticket (`sortyard.flake_tickets`, wired by the kernel service).
             flakes=flakes,
         ),
