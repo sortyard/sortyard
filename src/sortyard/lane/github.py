@@ -670,18 +670,25 @@ class HttpGitHub:
         bearer: str,
         body: Mapping[str, Any] | None = None,
         query: Mapping[str, Any] | None = None,
+        budget: float | None = None,
     ) -> Any:
         """One call to GitHub. A read (GET) or an installation-token mint that got no answer,
         or an answer of 429 or 5xx (or a 403 that says the rate limit is spent or asks for a
         wait), is tried again within `retries` (Retry-After and x-ratelimit-reset honoured);
         every other write is sent once. When no try is left, the last try's `GitHubError`, as
-        a single try raises it."""
-        once = lambda: self._once(method, path, bearer, body, query)  # noqa: E731
+        a single try raises it. `budget`: seconds the call may take in all, its tries, waits
+        and each try's socket timeout alike (none left: an error, no request)."""
+        timeout = self._timeout
+        policy = self._retries
+        if budget is not None:
+            if budget <= 0:
+                raise GitHubError(0, method, _redacted(path, (bearer,)), "no time left")
+            timeout = min(timeout, budget)
+            policy = replace(policy, budget=min(policy.budget, budget))
+        once = lambda: self._once(method, path, bearer, body, query, timeout)  # noqa: E731
         if not (method == "GET" or (method == "POST" and MINT.fullmatch(path))):
             return _plain(once)
-        return retry(
-            once, policy=self._retries, sleep=self._sleep, clock=self._clock, jitter=self._jitter
-        )
+        return retry(once, policy=policy, sleep=self._sleep, clock=self._clock, jitter=self._jitter)
 
     def _jitter(self) -> float:
         return secrets.randbelow(1 << 16) / (1 << 16)
@@ -714,6 +721,7 @@ class HttpGitHub:
         bearer: str,
         body: Mapping[str, Any] | None,
         query: Mapping[str, Any] | None,
+        timeout: float | None = None,
     ) -> Any:
         """One try; an error that may pass is raised as `Retryable` around its `GitHubError`."""
         path = urllib.parse.quote(path, safe="/")
@@ -737,7 +745,7 @@ class HttpGitHub:
         )
         # Every error is raised `from None`: the cause may hold the request or a reply body.
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=timeout or self._timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             try:
@@ -1552,11 +1560,13 @@ def base_green(port: GitHub, target: Target, detail: Mapping[str, Any]) -> bool 
 
 
 def ci_section(said: Mapping[str, Any]) -> dict[str, Any]:
-    """The fix brief's CI section from what `head_ci` read (sy-fix-brief-carries-ci-failures):
-    the failed test ids, each with its job (pytest's FAILED and ERROR lines, every job, shards
-    included), the jobs that failed, timed out or were cancelled, and why any job's log was not
-    read (`unread`). Every list and text is capped (`CI_TESTS`, `CI_JOBS`, `CI_TEXT`); what a
-    list left out is counted in `more`."""
+    """The fix brief's CI section from what `head_ci` read (sy-fix-brief-carries-ci-failures),
+    made after the launcher masked that read whole (`Launcher._ci_read`), so no cap here cuts a
+    credential below what the mask knows: the failed test ids, each with its job (pytest's
+    FAILED and ERROR lines, every job, shards included), the jobs that failed, timed out or were
+    cancelled, and why any job's log was not read in full (`unread`). Every list and text is
+    capped (`CI_TESTS`, `CI_JOBS`, `CI_TEXT`); what a list left out, at this cap or at the
+    read's, is counted in `more`."""
     head = said.get("head")
     if head is None:
         return {"head": None, "said": "the work branch is not on GitHub"}
@@ -1564,10 +1574,12 @@ def ci_section(said: Mapping[str, Any]) -> dict[str, Any]:
     if jobs is None:
         return {"head": str(head), "said": NO_FINISHED_RUN + str(head)}
     tests: list[dict[str, str]] = []
+    omitted = 0
     for job in jobs:
+        omitted += int(job.get("left_out") or 0)
         for test in job.get("failed_tests") or ():
-            entry = {"test": str(test.get("test"))[:CI_TEXT], "job": str(job["name"])[:CI_TEXT]}
-            if test.get("test") and entry not in tests:
+            entry = {"test": str(test)[:CI_TEXT], "job": str(job["name"])[:CI_TEXT]}
+            if test and entry not in tests:
                 tests.append(entry)
 
     def named(conclusions: Sequence[str] | None) -> list[str]:
@@ -1593,8 +1605,9 @@ def ci_section(said: Mapping[str, Any]) -> dict[str, Any]:
     more: dict[str, str] = {}
     for key, value in list(made.items()):
         keep = CI_TESTS if key == "failed_tests" else CI_JOBS
-        if isinstance(value, list) and len(value) > keep:
-            more[key] = f"{len(value) - keep} more, not listed"
+        over = (omitted if key == "failed_tests" else 0) + max(len(value) - keep, 0)
+        if isinstance(value, list) and over:
+            more[key] = f"{over} more, not listed"
             made[key] = value[:keep]
     return {**made, **({"more": more} if more else {})}
 
@@ -1664,16 +1677,20 @@ class CiAdapter(_Adapter):
         return {"pull": pull.number, "head": pull.head, **named, "checks": names}
 
     def head_failures(self, tenant: str, item: str) -> dict[str, Any]:
-        """The fix brief's CI section (`ci_section`) of the item's work branch head, read once
-        from GitHub as the App (`head_ci`), never kept: the fixer has no GitHub access and needs
-        none (sy-fix-brief-carries-ci-failures). Raises when the port reads no CI or the branch
-        or its checks cannot be read."""
+        """What CI said on the item's work branch head, for its fix brief (`ci_section` makes
+        the section of it once masked), read once from GitHub as the App (`head_ci`, within its
+        own time), never kept: the fixer has no GitHub access and needs none
+        (sy-fix-brief-carries-ci-failures). The lane's CI is the suite of its named checks, else
+        of the base's required ones. Raises when the port reads no CI or the branch or its
+        checks cannot be read."""
         target = self._target_of(tenant, item)
         read = getattr(self._port, "head_ci", None)
         if read is None:
             raise GitHubError(0, "GET", "head_ci", "this GitHub port reads no CI")
-        token = self._port.token(target.repository, HEAD_READS)
-        return ci_section(read(token, target.repository, target.branch_of(item)))
+        said: dict[str, Any] = read(
+            target.repository, target.branch_of(item), target.checks, target.base
+        )
+        return said
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:

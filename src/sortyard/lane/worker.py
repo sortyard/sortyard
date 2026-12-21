@@ -85,7 +85,7 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import Any, Protocol
 
-from sortyard import providers
+from sortyard import providers, redaction
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
@@ -128,11 +128,13 @@ from sortyard.kernel.states import StateTable
 from sortyard.lane.github import (
     BRANCH_UNKNOWN,
     CHECKS_FAILED,
+    CI_TEXT,
     CONFLICTED,
     NO_RUN,
     BranchUnknown,
     GitHubError,
     branch_of,
+    ci_section,
     permissions_for,
 )
 from sortyard.lane.jobs import (
@@ -3375,18 +3377,25 @@ class Launcher:
         return None
 
     def _ci_read(self, tenant: str, item: str) -> dict[str, Any]:
-        """The fix brief's CI section (`CiAdapter.head_failures`), through the one redaction as
-        other brief data is. A read that fails says why in the section (`CI_UNREAD`) and never
-        holds the Job."""
+        """The fix brief's CI section: what `CiAdapter.head_failures` read, masked whole by the
+        one redaction other brief data goes through, and only then capped (`ci_section`), so no
+        cap cuts a credential below what the mask knows. A read that fails says why in the
+        section (`CI_UNREAD`) and never holds the Job."""
         try:
             said: dict[str, Any] = (
                 dict(self._ci_failures(tenant, item)) if self._ci_failures else {}
             )
         except Exception as error:  # any failed read is said in the brief, never raised
-            reason = str(error)[:300] if isinstance(error, GitHubError) else type(error).__name__
-            log.warning("CI not read for the fix brief of %s/%s: %s", tenant, item, reason)
+            # Its text whole (masked below, then capped); the log line names its kind only.
+            reason = str(error) if isinstance(error, GitHubError) else type(error).__name__
+            log.warning(
+                "CI not read for the fix brief of %s/%s (%s)", tenant, item, type(error).__name__
+            )
             said = {"unread": [f"CI on the head was not read ({reason})"]}
-        return dict(_redact(said, self._mask)) if self._mask is not None else said
+            masked = dict(_redact(said, self._mask or redaction.masked))
+            return {"unread": [str(why)[:CI_TEXT] for why in masked["unread"]]}
+        # Masked always: by the runtime's one redaction, the same one when it gives none.
+        return ci_section(dict(_redact(said, self._mask or redaction.masked)))
 
     def _creating(self, tenant: str, name: str) -> AbstractContextManager[None]:
         """Held around the create of the Job `name` (`drain.Gate`): raises `drain.Drained` while
@@ -3527,8 +3536,6 @@ class Launcher:
             if "recorded" in (call.get("detail") or {}):  # its head pinned as any review's
                 plain["recorded"] = None
             call = {**call, "detail": {**plain, PLAIN_BRIEF: True}}
-        if MODES[state] == FIX and self._ci_failures is not None:
-            call = {**call, CI_KEY: self._ci_read(tenant, item)}
         layer = chosen[PROJECT_AGENT_KEY]
         made = brief(MODES[state], work, call, self._config, chosen["agent"], layer, False)
         # The approved team lessons (sy-brief-fidemra-lessons), read once for the launch: added
@@ -3566,7 +3573,14 @@ class Launcher:
         def text(held: Mapping[str, Any]) -> str:
             kept = _kept(held)
             held_layer = kept.get(PROJECT_AGENT_KEY)  # the Job that is there: its own layer
-            if held_layer != layer:
+            if MODES[state] == FIX and self._ci_failures is not None:
+                # The head's CI, read here, only when the brief is written (never for a brief
+                # already there: `Jobs.launch`), once per brief (sy-fix-brief-carries-ci-failures).
+                read = {**call, CI_KEY: self._ci_read(tenant, item)}
+                agent = chosen["agent"]
+                again = brief(MODES[state], work, read, self._config, agent, held_layer, False)
+                again["trace"] = made["trace"]
+            elif held_layer != layer:
                 agent = chosen["agent"]
                 again = brief(MODES[state], work, call, self._config, agent, held_layer, False)
                 again["trace"] = made["trace"]

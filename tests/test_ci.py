@@ -24,6 +24,8 @@ from typing import Any
 
 import yaml
 
+from tests.pg import requires_postgres
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "ci.yml"
@@ -549,6 +551,7 @@ def _fix_brief(
     *,
     run: int = 77,
     arrange: Any = None,
+    twice: bool = False,
 ) -> tuple[dict[str, Any], str, Any]:
     """Launch the fix Job of ITEM-1, whose work branch head has `checks` (name, conclusion,
     log) in workflow run `run`, through the launcher wired as the runtime wires it: its CI read
@@ -571,6 +574,8 @@ def _fix_brief(
             arrange(g, head)
         w.ci_failures = CiAdapter(Apps(g.port), g.target_of).head_failures
         w.launcher().launch(call("ITEM-1", state, 5, detail=detail))
+        if twice:  # the owner's call again (a retry after a later step failed, say)
+            w.launcher().launch(call("ITEM-1", state, 5, detail=detail))
         name = job_name(TENANT, "ITEM-1", 5)
         written: dict[str, Any] = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
         return written, head, g.fake
@@ -679,3 +684,214 @@ def test_ci_a_failed_read_of_the_head_never_holds_the_fix() -> None:
         "fixing-checks", RED, [("pytest (1/4)", "failure", b"x\n")], arrange=checks_fail
     )
     assert "CI failures could not be read in full: CI on the head was not read" in made["text"]
+
+
+# --- the same, through the lane's own workflow (the runtime world: the kernel service, the API,
+# the engine and Postgres, over the fake GitHub and cluster): red checks, and a person's
+# direction, each dispatch a fix Job, and the brief that Job is given carries the head's CI.
+
+SECRET_ID = "tests/test_tokens.py::test_reads[" + "x" * 270 + "ghp_" + "A1b2C3d4" * 6 + "]"
+
+
+def _admit_red(tmp_path: Any, jobs: list[tuple[str, str, bytes]], done: Any, always: bool) -> Any:
+    """Admit ITEM-1, whose heads fail `test` beside `jobs` (once, or `always`), and drive the
+    lane until `done(w)`; when `always`, a person then directs a fix and the lane is driven
+    until its Job runs. Given: the brief of every Job run, the item's path and its head."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+
+    async def scenario() -> tuple[list[dict[str, Any]], list[str], str]:
+        async with world(tmp_path, adopted=None) as w:
+            w.fake.granted["walwarden"]["actions"] = "read"
+            (w.red_always if always else w.red_once).add("ITEM-1")
+            w.red_jobs["ITEM-1"] = jobs
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: done(w), "the fix Job")
+                if always:  # escalated: a person directs a fix, the head still red
+                    sent = {"answer": "direct", "reason": "make the widget count to ten"}
+                    reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                    assert reply.status in (200, 201, 202), reply.body
+                    fixes = len([b for b in w.ran if b["mode"] == "fix"])
+                    await drive(
+                        w,
+                        service,
+                        lambda: len([b for b in w.ran if b["mode"] == "fix"]) > fixes,
+                        "the directed fix Job",
+                    )
+            finally:
+                await service.kill()
+            (pull,) = w.repo.pulls
+            return list(w.ran), w.path("ITEM-1"), str(pull.head)
+
+    return asyncio.run(scenario())
+
+
+def _first_fix(w: Any) -> bool:
+    return any(brief["mode"] == "fix" for brief in w.ran)
+
+
+def _escalated(w: Any) -> bool:
+    return w.states().get("ITEM-1") == "escalated"
+
+
+@requires_postgres
+def test_ci_red_checks_through_the_lane_the_fix_job_s_brief_names_tests_jobs_and_timeouts(
+    tmp_path: Any,
+) -> None:
+    """CASE 1, 3 and the mask: red checks send the item to a fix, and the brief its Job is given
+    names the failed tests of every shard with their jobs, the timed-out job, and a test id
+    that carries a credential near the cap masked whole, never a part of it."""
+    jobs = [
+        ("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9")),
+        ("pytest (2/4)", "failure", _actions_log(f"ERROR {BRIEF_Y} - KeyError: 'x'")),
+        ("pytest (3/4)", "timed_out", b"2026-12-20T09:00:00Z running\n"),
+        ("pytest (4/4)", "failure", _actions_log(f"FAILED {SECRET_ID} - leaked")),
+    ]
+    ran, path, _ = _admit_red(tmp_path, jobs, _first_fix, always=False)
+    (fix, *_) = [brief for brief in ran if brief["mode"] == "fix"]
+    assert "fixing" in path, path
+    ci = fix["ci"]
+    assert {"test": BRIEF_X, "job": "pytest (1/4)"} in ci["failed_tests"]
+    assert {"test": BRIEF_Y, "job": "pytest (2/4)"} in ci["failed_tests"]
+    assert ci["timed_out"] == ["pytest (3/4)"]
+    assert BRIEF_X in fix["text"] and "pytest (3/4)" in fix["text"]
+    secret = "A1b2C3d4" * 6
+    for cut in range(8, len(secret) + 1):  # no part of the credential is in the brief
+        assert ("ghp_" + secret[:cut]) not in json.dumps(fix), cut
+    (masked,) = [t for t in ci["failed_tests"] if t["job"] == "pytest (4/4)"]
+    assert "ghp_" not in masked["test"] and len(masked["test"]) <= 300
+
+
+@requires_postgres
+def test_ci_a_person_s_direction_through_the_lane_carries_the_red_run_on_the_head(
+    tmp_path: Any,
+) -> None:
+    """CASE 2: an item whose head stays red escalates; a person's direction sends it to a fix,
+    and the brief that fix Job is given carries the failures of the red run on its head."""
+    jobs = [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))]
+    ran, _, head = _admit_red(tmp_path, jobs, _escalated, always=True)
+    directed = [brief for brief in ran if brief["mode"] == "fix"][-1]
+    assert "make the widget count to ten" in directed["text"], directed["text"]
+    assert directed["ci"]["head"] == head
+    assert {"test": BRIEF_X, "job": "pytest (1/4)"} in directed["ci"]["failed_tests"]
+
+
+def test_ci_a_successful_suite_of_another_app_finishing_later_does_not_hide_the_red_run() -> None:
+    """The lane's CI is the suite of its required check: another suite on the head (another
+    App's check, finishing after the red run) is never the run the brief reads."""
+
+    def other_app_later(g: Any, head: str) -> None:
+        g.fake.protect(g.repo, "main", ["test"])
+        g.fake.check(g.repo, head, "deploy-preview", "success", log=b"ok\n", workflow_run=88)
+
+    made, _, _ = _fix_brief(
+        "fixing-checks",
+        RED,
+        [
+            ("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9")),
+            ("test", "failure", b"pytest: failure\n"),
+        ],
+        arrange=other_app_later,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+
+
+def test_ci_two_jobs_sharing_a_name_in_one_run_are_both_read() -> None:
+    """Two jobs of one run with one display name (running at once) are two jobs: each log is
+    read once, and both jobs' failures are in the brief."""
+
+    def same_name(g: Any, head: str) -> None:
+        log = _actions_log(f"FAILED {BRIEF_Y} - KeyError")
+        g.fake.check(
+            g.repo, head, "pytest", "failure", log=log, again=True, workflow_run=77, took=5
+        )
+
+    made, _, fake = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+        arrange=same_name,
+    )
+    assert made["ci"]["failed_tests"] == [
+        {"test": BRIEF_X, "job": "pytest"},
+        {"test": BRIEF_Y, "job": "pytest"},
+    ]
+    paths = [seen.path for seen in fake.seen(LOG_OP)]
+    assert len(paths) == len(set(paths)) == 2, paths
+
+
+def test_ci_a_log_that_breaks_after_its_failures_keeps_them_and_says_why() -> None:
+    """A download that ends before its length keeps the tests read before the break, and the
+    brief says the log was not read in full."""
+
+    def short(g: Any, head: str) -> None:
+        g.fake.short_logs = True
+
+    made, _, _ = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+        arrange=short,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert "CI failures could not be read in full: pytest (1/4): log not read" in made["text"]
+
+
+def test_ci_failures_past_the_cap_are_counted_in_the_brief() -> None:
+    """A log with more failed tests than the brief lists: the brief says how many more."""
+    from sortyard.lane.github import CI_TESTS
+
+    many = [f"FAILED tests/test_many.py::test_{n} - x" for n in range(CI_TESTS + 12)]
+    made, _, _ = _fix_brief(
+        "fixing-checks", RED, [("pytest (1/4)", "failure", _actions_log(*many))]
+    )
+    assert len(made["ci"]["failed_tests"]) == CI_TESTS
+    assert made["ci"]["more"]["failed_tests"] == "12 more, not listed"
+
+
+def test_ci_a_launch_called_again_once_its_brief_is_written_reads_no_ci_again() -> None:
+    """The owner's call again for a dispatch whose brief is written: no CI request again."""
+    made, _, fake = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+        twice=True,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert len(fake.seen(LOG_OP)) == 1
+    assert len(fake.seen("checks/list-for-ref")) == 1
+
+
+def test_ci_github_answering_502_to_every_read_never_holds_the_launch_past_its_budget() -> None:
+    """A GitHub that answers 502 to the branch read: the brief says CI was not read, and the
+    read, its retries included, took no longer than its own budget."""
+    import time
+
+    from sortyard.services.check_output import CI_SECONDS
+    from tests.fake_github import Fault
+
+    def down(g: Any, head: str) -> None:
+        g.fake.fail_next(*[Fault(502)] * 50, operation="repos/get-branch")
+
+    began = time.monotonic()
+    made, _, _ = _fix_brief(
+        "fixing-checks", RED, [("pytest (1/4)", "failure", b"x\n")], arrange=down
+    )
+    assert time.monotonic() - began < CI_SECONDS + 5
+    assert "CI failures could not be read in full: CI on the head was not read" in made["text"]
+
+
+def test_ci_error_lines_are_read_for_the_brief_only_never_for_check_routing() -> None:
+    """The check-state adapter's evidence reads FAILED lines as before: an ERROR line is the
+    fix brief's alone (check routing is out of scope)."""
+    from sortyard.services.check_output import Summaries, failure
+
+    log = _actions_log(f"ERROR {BRIEF_Y} - KeyError").decode()
+    assert failure(log, [])["failed_tests"] == []
+    brief = Summaries(brief=True)
+    brief.feed(log.encode())
+    assert [t["test"] for t in brief.close()] == [BRIEF_Y]

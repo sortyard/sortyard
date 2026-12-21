@@ -485,12 +485,17 @@ class KubeJobs:
         labels = dict(job["metadata"].get("labels") or {})
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
-        self._call(
-            "POST",
-            f"{self._core}/configmaps",
-            {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
-            absent=409,
-        )
+        # A brief already written (a launch called again after a later step failed) is not
+        # made again: a `brief` that is a function is called only for a brief still to write
+        # (its CI read, sy-fix-brief-carries-ci-failures, goes to GitHub only then).
+        known = f"{self._core}/configmaps/{name}"
+        if self._call("GET", known, absent=404, accept=METADATA_ONLY) is None:
+            self._call(
+                "POST",
+                f"{self._core}/configmaps",
+                {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
+                absent=409,
+            )
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}

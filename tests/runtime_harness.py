@@ -128,6 +128,9 @@ class World:
     # fails (SORTYARD-269).
     red_once: set[str] = field(default_factory=set)
     red_always: set[str] = field(default_factory=set)
+    # The jobs (name, conclusion, log) CI's run reports beside the failed check on a red head of
+    # an item, by item: its shards, say (sy-fix-brief-carries-ci-failures).
+    red_jobs: dict[str, list[tuple[str, str, bytes]]] = field(default_factory=dict)
     ran: list[dict[str, Any]] = field(default_factory=list)  # the brief of every Job run
     # The API's credential store is on the Jobs' cluster (`world(stored=True)`): its credential
     # Secrets are read there, by the API writing them and by the kernel's credential pool,
@@ -253,6 +256,8 @@ class World:
                 item = re.sub(r"@a[0-9]+$", "", pull.branch.removeprefix("sy/"))
                 item = item.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
+                for name, conclusion, log in self.red_jobs.get(item, []) if failing else ():
+                    self.fake.check(self.repo, pull.head, name, conclusion, log=log, again=True)
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
 
     def verify(self) -> None:
