@@ -1279,6 +1279,25 @@ class JobLogs:
                 return True, body
         return bool(mine), None
 
+    def unavailable(self, tenant: str, item: str, dispatch: int, job: str, digest: str) -> bool:
+        """Whether a pod of the Job `job` whose own termination message named `digest` was
+        kept as printing no line that matches it (`keep_result` with no body): that pod's
+        answer, which no line kept in the dispatch's log (whose lines say no pod) overrides."""
+        with self._connect() as conn:
+            if not logs_ready(conn) or not results_ready(conn):
+                return False
+            row = conn.execute(
+                f"SELECT results FROM sortyard.job_log WHERE {_KEY}", (tenant, item, dispatch)
+            ).fetchone()
+        held = row[0] if row is not None and isinstance(row[0], Mapping) else {}
+        return any(
+            source.startswith(f"{job}/")
+            and isinstance(said, Mapping)
+            and said.get("sha256") == digest
+            and said.get("body") is None
+            for source, said in held.items()
+        )
+
     def note(self, tenant: str, item: str, dispatch: int, text: str) -> bool:
         """Keep one line the kernel itself writes (container `LOG_SELF`, text already masked)
         on the dispatch's log, after what its Jobs printed: what a person reading the item's

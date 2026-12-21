@@ -436,7 +436,8 @@ class LogCollector:
         the Job `job` named in its own termination message (`full`: its sha256): the first
         whose digest is the one named of the full-result lines this pod's push container
         printed in the read just made (`seen`), then of those read again from the pod's start,
-        then of those the dispatch's kept log holds (a dispatch kept before 0056). Only when
+        then, only when this pod's own push log shows no full-result line at all, of those the
+        dispatch's kept log holds (a dispatch kept before 0056). Only when
         none of them matches, and the pod's push log was read and printed something, is it kept
         as unavailable (a person decides, R9): an empty or failed read is no evidence, so the
         Job is kept and read again. Kept by the pod, so the record says which pod named it.
@@ -452,11 +453,20 @@ class LogCollector:
                 return True
         body = _matching(seen, named)
         read: Mapping[str, str] | None = None
+        # Whether this pod's own push log shows a full-result line: one that does not match
+        # the digest its own termination message names is that pod's answer (unavailable, a
+        # person decides, R9), never made good by a line another pod printed.
+        own = bool(seen)
         if body is None:
             read = self._jobs.logs(job, {}, READ_CAP, pod=pod.name)
             if read is not None:
-                body = _matching(_printed_bodies(read.get(RESULT_CONTAINER, "")), named)
-        if body is None:
+                text = read.get(RESULT_CONTAINER, "")
+                body = _matching(_printed_bodies(text), named)
+                own = own or _prints_full(text)
+        if body is None and not own:
+            # Only a pod whose own log shows no full-result line now (a dispatch kept before
+            # 0056, its pod's line read back no more) is looked for in the dispatch's kept log,
+            # whose lines say no pod.
             logged = self._logs.printed(tenant, item, dispatch, RESULT_CONTAINER, FULL_MARKER)
             body = _matching(full_bodies((RESULT_CONTAINER, text) for text in logged), named)
         if body is None and (read is None or not read.get(RESULT_CONTAINER, "").strip()):
@@ -564,6 +574,11 @@ class LogCollector:
 def _printed_bodies(text: str) -> list[str]:
     """The whole results on the full-result lines of a push container's log `text`."""
     return full_bodies((RESULT_CONTAINER, stamped(piece)[1]) for piece in text.split("\n") if piece)
+
+
+def _prints_full(text: str) -> bool:
+    """Whether a push container's log `text` has a full-result line, decodable or not."""
+    return any(stamped(piece)[1].startswith(FULL_MARKER) for piece in text.split("\n"))
 
 
 def _matching(bodies: Iterable[str], digest: str) -> str | None:
