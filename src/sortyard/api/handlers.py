@@ -1981,6 +1981,21 @@ def log_path(workspace: str, item: str, dispatch: int) -> str:
     return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
 
 
+#: What getItemLog shows for each line of a delivery review Job's log (R7).
+DELIVERY_LOG_WITHHELD = "(withheld: a delivery review's text is read through the item's findings)"
+
+
+def _reviewed_delivery(conn: Conn, workspace: str, item: str, dispatch: int) -> bool:
+    """Whether `dispatch` of the item was a stay the delivery reviewer owned (its Job's log the
+    reviewer's text, sy-noncode-delivery-jobs)."""
+    row = conn.execute(
+        "SELECT 1 FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+        " AND dispatch = %s AND owner = %s LIMIT 1",
+        (workspace, item, dispatch, states.DELIVERY_REVIEWER_OWNER),
+    ).fetchone()
+    return row is not None
+
+
 @handles("getItemLog")
 def get_item_log(req: Request) -> Reply:
     """The log of one dispatch's worker Jobs (owner intent I123, the job-log addendum): what
@@ -1999,6 +2014,11 @@ def get_item_log(req: Request) -> Reply:
         else None
     )
     lines = [{**line, "at": line["at"].isoformat()} for line in (read.lines if read else [])]
+    if dispatch is not None and _reviewed_delivery(req.conn, req.workspace_id, item_id, dispatch):
+        # R7: a delivery review Job's lines are the reviewer's prose (its answer, its result's
+        # reason); kept and collected whole (R4), served only through the item's redacted
+        # findings path (getItemFindings), never here: each line is shown as withheld.
+        lines = [{**line, "text": DELIVERY_LOG_WITHHELD} for line in lines]
     return Reply(
         200,
         {
@@ -2692,32 +2712,52 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 DISPOSITIONS = ("accepted", "revise", "unaccepted")
 
 
+#: Where the delivery writer commits a review's disposition and evidence on its review stay,
+#: in the same transaction as the disposition onto the spec (sortyard.lane.runtime
+#: `write_delivery`): `{disposition, dispatch, asked, review_reason}`, its prose withheld from
+#: every other read (`PRINTED`), so a review committed is served whatever closed its stay.
+COMMITTED_REVIEW = "delivery_review"
+
+
 def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[str, Any]]:
-    """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7): each review stay's
+    """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7, R9): each review's
     committed disposition and its reason, the reviewer's prose, served here alone, through the
-    one masking every item read uses (`_masked`), numbered on from the item's other rounds."""
+    one masking every item read uses (`_masked`), numbered on from the item's other rounds. A
+    review is read from what its stay committed (`COMMITTED_REVIEW`), so one whose stay a
+    withdrawal closed before its outcome was signalled is still served; a stay with no such
+    record (written by an earlier release) is read from its outcome."""
     found: list[dict[str, Any]] = []
+
+    def add(stay: Mapping[str, Any], disposition: Any, reason: Any) -> None:
+        entry: dict[str, Any] = {
+            "kind": "delivery-review",
+            "sequence": stay["sequence"],
+            "at": _when(stay["left_at"]),
+            "verdict": disposition,
+            "findings": [],
+            "open": None,
+        }
+        if isinstance(reason, str) and reason:
+            entry["reason"] = _masked(reason[:1000])
+        found.append({"round": after + len(found) + 1, **entry})
+
     for n, row in enumerate(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
+        committed = detail.get(COMMITTED_REVIEW)
+        if isinstance(committed, dict) and committed.get("disposition") in DISPOSITIONS:
+            add(row, committed["disposition"], committed.get("review_reason"))
+            continue
         before = rows[n - 1] if n else None
         if before is None or row["cause"] != "outcome":
             continue
         if detail.get("disposition") not in DISPOSITIONS or detail.get("phase") != before["state"]:
             continue
-        entry: dict[str, Any] = {
-            "kind": "delivery-review",
-            "sequence": before["sequence"],
-            "at": _when(before["left_at"]),
-            "verdict": detail["disposition"],
-            "findings": [],
-            "open": None,
-        }
+        earlier = before["detail"] if isinstance(before["detail"], dict) else {}
+        if isinstance(earlier.get(COMMITTED_REVIEW), dict):
+            continue  # served from its stay's own record, above
         # A person-only stop's reason is its fixed status message; the reviewer's prose is
         # kept under `review_reason` (sortyard.lane.worker.REVIEW_REASON) for this read alone.
-        reason = detail.get("review_reason") or detail.get("reason")
-        if isinstance(reason, str) and reason:
-            entry["reason"] = _masked(reason[:1000])
-        found.append({"round": after + len(found) + 1, **entry})
+        add(before, detail["disposition"], detail.get("review_reason") or detail.get("reason"))
     return found
 
 

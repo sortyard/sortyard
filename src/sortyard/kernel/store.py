@@ -235,6 +235,8 @@ class ItemSpec:
     #: and never guessed (`github.BranchUnknown`). None: it has pushed nothing, and its branch
     #: is its admission's (`github.branch_of`).
     pushed: str | None = None
+    #: The input version `spec` is (1: as admitted), read with it. None: not known.
+    version: int | None = None
 
 
 class Hold:
@@ -379,7 +381,8 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
-                f" {scope_of('s', scope_ready(conn))}, i.position, {PUSHED_BRANCH}"
+                f" {scope_of('s', scope_ready(conn))}, i.position, {PUSHED_BRANCH},"
+                " COALESCE(v.version, 1)"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
@@ -401,6 +404,7 @@ class Items:
             scope,
             row[7],
             row[8],
+            row[9],
         )
 
     def open_stays(self) -> list[dict[str, Any]]:

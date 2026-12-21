@@ -1282,6 +1282,7 @@ def designed(
     by: Mapping[str, Any],
     reason: str,
     key: str = "design",
+    launched: int | None = None,
 ) -> int | None:
     """Append `item`'s spec with the design the design workflow wrote (`design`, SY-DEC-046) as
     its next input version, its other inputs as the latest version has them, and return that
@@ -1289,7 +1290,10 @@ def designed(
     designer was given: a latest spec that is no longer it, with or without a design (a person
     amended the item meanwhile), is never overwritten (None), and the same design written again
     (the outcome observed twice) appends nothing and gives its version. None for an item
-    admitted without a spec, or before migration 0022."""
+    admitted without a spec, or before migration 0022. `launched`, the input version the writing
+    Job was launched on (a non-code delivery write, sy-noncode-delivery-jobs): written only while
+    it is still the latest, and a write looked at again only when it is the very next version, so
+    a newer input version with identical JSON (a replacement relink) is never written past."""
     if not inputs_ready(conn):
         return None
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"design:{tenant}:{item}",))
@@ -1301,8 +1305,8 @@ def designed(
         return None
     spec = {**dict(based_on), key: dict(design)}  # or a non-code `deliverable` (sy-noncode)
     if dict(latest) == spec:  # written already (the stay's outcome looked at again)
-        return int(version)
-    if dict(latest) != dict(based_on):
+        return int(version) if launched is None or version == launched + 1 else None
+    if dict(latest) != dict(based_on) or (launched is not None and version != launched):
         return None  # the item's spec changed meanwhile: this design is stale
     _append(conn, tenant, item, version + 1, spec, scope, links, priority, by, reason)
     return int(version) + 1

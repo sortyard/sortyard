@@ -80,6 +80,7 @@ from datetime import datetime
 from typing import Any
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import admission, asks, drain
@@ -333,6 +334,51 @@ class Runtime:
         return Observer(engine, self.items.open_stays, self.looks, tick=tick if ticks else None)
 
 
+#: A delivery review's committed evidence on its own open review stay (migration 0057), read
+#: back by getItemFindings (`api.handlers.COMMITTED_REVIEW`).
+_COMMIT_REVIEW = "SELECT sortyard.delivery_review_on_stay(%s, %s, %s, %s)"
+
+
+def write_delivery(
+    items: Items,
+    tenant: str,
+    item: str,
+    dispatch: int,
+    deliverable: Mapping[str, Any],
+    based_on: Mapping[str, Any],
+    launched: int | None = None,
+    evidence: Mapping[str, Any] | None = None,
+) -> int | None:
+    """The non-code workflow's one delivery writer (sy-noncode-delivery-jobs): a draft's
+    deliverable, or a review's disposition (with its acceptance stamp), on the item's spec as
+    its next input version, inside `Items.holding_open`'s transaction (its FOR SHARE item-row
+    lock held through commit), under the `based_on` guard and only while `launched`, the input
+    version the Job was launched on, is still the latest (`admission.designed`). A review's
+    `evidence` (its disposition, dispatch and the reviewer's masked reason) is committed in the
+    same transaction on its review stay (R9): a withdrawal that closes the stay after this
+    commit, before the workflow reads its outcome, never loses the reason. None: the stay
+    closed, or the inputs moved on since launch."""
+    with items.holding_open(tenant, item, dispatch) as hold:
+        if not hold:
+            return None
+        by = {"stage": "drafting", "dispatch": dispatch}
+        version = admission.designed(
+            hold.conn,
+            tenant,
+            item,
+            deliverable,
+            based_on,
+            by,
+            "the item's deliverable",
+            key="deliverable",
+            launched=launched,
+        )
+        if version is not None and evidence is not None:
+            said = Jsonb(dict(evidence))
+            hold.conn.execute(_COMMIT_REVIEW, (tenant, item, dispatch, said))
+        return version
+
+
 #: The items an item is blocked by that have not merged (the planner's prerequisites).
 _UNMERGED = (
     "SELECT l.blocked_by FROM sortyard.item_link AS l"
@@ -425,7 +471,15 @@ def build(
         except BranchUnknown:
             branch, unknown = None, True
         return Work(
-            lane, spec.repository, spec.spec, spec.base, spec.scope or None, found, branch, unknown
+            lane,
+            spec.repository,
+            spec.spec,
+            spec.base,
+            spec.scope or None,
+            found,
+            branch,
+            unknown,
+            spec.version,
         )
 
     def target(tenant: str, item: str) -> Target:
@@ -470,25 +524,12 @@ def build(
         dispatch: int,
         deliverable: Mapping[str, Any],
         based_on: Mapping[str, Any],
+        launched: int | None = None,
+        evidence: Mapping[str, Any] | None = None,
     ) -> int | None:
-        """The non-code workflow's one delivery writer (sy-noncode-delivery-jobs): a draft's
-        deliverable, or its acceptance stamp, on the item's spec as its next input version,
-        inside `Items.holding_open`'s transaction (its FOR SHARE item-row lock held through
-        commit) and under the `based_on` guard. None: the stay closed, or the spec moved on."""
-        with items.holding_open(tenant, item, dispatch) as hold:
-            if not hold:
-                return None
-            by = {"stage": "drafting", "dispatch": dispatch}
-            return admission.designed(
-                hold.conn,
-                tenant,
-                item,
-                deliverable,
-                based_on,
-                by,
-                "the item's deliverable",
-                key="deliverable",
-            )
+        return write_delivery(
+            items, tenant, item, dispatch, deliverable, based_on, launched, evidence
+        )
 
     def pinned_table(tenant: str, item: str) -> StateTable | None:
         """The state table the item is pinned to (`sortyard.item_pin`), or None when it has

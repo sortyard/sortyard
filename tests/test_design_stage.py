@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from sortyard import definitions
+from sortyard.api.handlers import DELIVERY_LOG_WITHHELD
 from sortyard.kernel import admission, policy, states
 from sortyard.kernel.store import Items
 from sortyard.lane.worker import DELIVERY_PERSON, outcome_of
@@ -696,6 +697,16 @@ def follow_noncode(w: World) -> None:
     assert made.status == 201, made.body
 
 
+def auto_continue(w: World) -> None:
+    """A pinned policy that answers a draft's needs-direction with continue (a fresh draft) on
+    its own: only the person-only mark (R9) keeps an unreadable draft from it."""
+    rule = '[[rules]]\nstate = "drafting"\ncause = "outcome"\noutcome = "needs-direction"\n'
+    rule += 'answer = "continue"\nreverse = "Withdraw the item."\n'
+    text = policy.shipped_text() + "\n" + rule
+    made = w.api.ws("POST", "/definitions/decision-policy/versions", "operator", {"text": text})
+    assert made.status == 201, made.body
+
+
 def _code_untouched(w: World) -> None:
     """No build or fix Job, no push, no pull request, no ref written, nothing merged."""
     assert not {"build", "fix", "review"} & {b["mode"] for b in w.ran}
@@ -815,6 +826,13 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
             assert REVISE_MEMO["reason"] not in json.dumps(runs), runs
             waiting = [r["detail"]["waiting"] for r in runs if "waiting" in (r["detail"] or {})]
             assert waiting == [DELIVERY_PERSON], runs
+            # R7: nor through the delivery review Jobs' kept logs (getItemLog), whose lines are
+            # collected whole and shown as withheld.
+            for dispatch in {r["dispatch"] for r in runs if r["state"] == "delivery-review"}:
+                path = f"/items/MEMO-3/log?dispatch={dispatch}"
+                log = w.api.ws("GET", path, "viewer").body
+                assert REVISE_MEMO["reason"] not in json.dumps(log), log
+                assert {line["text"] for line in log["lines"]} <= {DELIVERY_LOG_WITHHELD}, log
             got = w.api.ws("GET", "/items/MEMO-3", "viewer").body
             assert REVISE_MEMO["reason"] not in json.dumps(got), got
             assert got["stop"]["phase"] == "delivery-review", got["stop"]
@@ -863,23 +881,45 @@ def test_the_worker_reads_noncode_answers() -> None:
             entry._noncode_result(mode, answer, head)
 
 
+def _writer(current: dict[str, Any], written: list[dict[str, Any]]) -> Any:
+    """A stand-in for the one delivery writer (`runtime.write_delivery`): appends only on the
+    spec and input version launched on; the same write looked at again only as the next one."""
+
+    def write(
+        tenant: str,
+        item: str,
+        dispatch: int,
+        value: Any,
+        based_on: Any,
+        launched: int | None,
+        evidence: Any = None,
+    ) -> int | None:
+        version: int = current["version"]
+        if {**dict(based_on), "deliverable": dict(value)} == current["spec"]:
+            return version if version == (launched or 0) + 1 else None
+        if dict(based_on) != current["spec"] or launched != version:
+            return None
+        current["spec"] = {**current["spec"], "deliverable": dict(value)}
+        current["version"] = version + 1
+        written.append(dict(value))
+        current.setdefault("evidence", []).append(evidence)
+        return version + 1
+
+    return write
+
+
 def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
     """CASE 12: a draft whose stay closed, or whose based_on spec is no longer the latest,
     writes nothing and gives no outcome; an acceptance is stamped once."""
-    current: dict[str, dict[str, Any]] = {"spec": dict(NONCODE)}
+    current: dict[str, Any] = {"spec": dict(NONCODE), "version": 1}
     written: list[dict[str, Any]] = []
     closed = {"now": False}
-
-    def write(tenant: str, item: str, dispatch: int, value: Any, based_on: Any) -> int | None:
-        if dict(based_on) != current["spec"]:
-            return None
-        current["spec"] = {**current["spec"], "deliverable": dict(value)}
-        written.append(dict(value))
-        return len(written) + 1
+    write = _writer(current, written)
 
     from sortyard.lane.worker import (
         BRIEF_DIGEST,
         CHOSEN,
+        INPUT_VERSION,
         SPEC_DIGEST,
         Launcher,
         Work,
@@ -889,11 +929,12 @@ def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
     from tests.worker_harness import LANE
 
     given = "b" * 64  # the digest of the brief the review Job was launched with
-    launched = {"on": spec_digest(current["spec"])}  # the spec the Job was launched on
+    launched = {"on": spec_digest(current["spec"]), "v": 1}  # the spec the Job was launched on
 
     class Kept:
         def get(self, name: str) -> dict[str, Any]:
-            choice = json.dumps({BRIEF_DIGEST: given, SPEC_DIGEST: launched["on"]})
+            on = {BRIEF_DIGEST: given, SPEC_DIGEST: launched["on"], INPUT_VERSION: launched["v"]}
+            choice = json.dumps(on)
             return {"metadata": {"name": name, "annotations": {CHOSEN: choice}}}
 
     launcher = Launcher(
@@ -927,7 +968,7 @@ def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
     # its result writes nothing, even though based_on is read fresh (bound to the launch).
     assert launcher._noncode_stop(_stay("drafting", 3), "job", drafted) is None
     assert written == []
-    launched["on"] = spec_digest(current["spec"])
+    launched["on"], launched["v"] = spec_digest(current["spec"]), current["version"]
     elsewhere = {**drafted, "detail": {"head": "a" * 40, "deliverable": {**MEMO, "artifact": "x"}}}
     off = launcher._noncode_stop(_stay("drafting", 4), "job", elsewhere)
     assert off is not None and off["outcome"] == "needs-direction" and off["detail"]["person_only"]
@@ -935,7 +976,7 @@ def test_a_stale_or_closed_draft_writes_nothing_and_gives_no_outcome() -> None:
         got = launcher._noncode_stop(_stay("drafting", 4), "job", drafted)
         assert got is not None and got["outcome"] == "drafted"
     assert len(written) == 1 and written[0]["dispatch"] == 4
-    launched["on"] = spec_digest(current["spec"])  # the review is launched on the draft
+    launched["on"], launched["v"] = spec_digest(current["spec"]), current["version"]  # the draft
     # Lead (b): an acceptance naming another brief than the one launched is not stamped.
     other = {"outcome": "accepted", "detail": {"head": "a" * 40, "brief": "c" * 64}}
     refused = launcher._noncode_stop(_stay("delivery-review", 5), "job", other)
@@ -958,6 +999,7 @@ def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted(
     from sortyard.lane.worker import (
         BRIEF_DIGEST,
         CHOSEN,
+        INPUT_VERSION,
         SPEC_DIGEST,
         Launcher,
         Work,
@@ -967,20 +1009,15 @@ def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted(
     from tests.worker_harness import LANE
 
     first = {**MEMO, "dispatch": 2, "round": 1}
-    current: dict[str, dict[str, Any]] = {"spec": {**NONCODE, "deliverable": first}}
+    current: dict[str, Any] = {"spec": {**NONCODE, "deliverable": first}, "version": 2}
     written: list[dict[str, Any]] = []
-
-    def write(tenant: str, item: str, dispatch: int, value: Any, based_on: Any) -> int | None:
-        if dict(based_on) != current["spec"]:
-            return None
-        current["spec"] = {**current["spec"], "deliverable": dict(value)}
-        written.append(dict(value))
-        return len(written) + 1
+    write = _writer(current, written)
 
     class Kept:
         def get(self, name: str) -> dict[str, Any]:
             on = spec_digest(current["spec"])
-            choice = json.dumps({BRIEF_DIGEST: "b" * 64, SPEC_DIGEST: on})
+            bound = {BRIEF_DIGEST: "b" * 64, SPEC_DIGEST: on, INPUT_VERSION: current["version"]}
+            choice = json.dumps(bound)
             return {"metadata": {"name": name, "annotations": {CHOSEN: choice}}}
 
     launcher = Launcher(
@@ -1185,6 +1222,7 @@ def test_a_draft_whose_whole_deliverable_is_lost_goes_to_a_person(tmp_path: path
 
             w._printed = garbled  # type: ignore[method-assign]
             follow_noncode(w)
+            auto_continue(w)  # R9: the person-only mark alone sends it to a person
             assert w.admit("MEMO-10", spec=NONCODE).status == 201
             service = Service(w)
             try:
@@ -1219,6 +1257,7 @@ def test_a_draft_whose_message_cannot_be_read_goes_to_a_person(tmp_path: pathlib
 
             w.ends = cut
             follow_noncode(w)
+            auto_continue(w)  # R9: the person-only mark alone sends it to a person
             assert w.admit("MEMO-11", spec=NONCODE).status == 201
             service = Service(w)
             try:
@@ -1231,5 +1270,83 @@ def test_a_draft_whose_message_cannot_be_read_goes_to_a_person(tmp_path: pathlib
             assert "needs-direction" in outcomes(w, "MEMO-11")
             got = w.api.ws("GET", "/items/MEMO-11", "viewer").body
             assert got["state"] == "escalated" and got["stop"]["phase"] == "drafting", got
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_review_committed_before_a_withdrawal_keeps_its_reason_and_binds_its_version(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R9, R7, CASE 6 and 12, end to end: the one delivery writer commits a review's disposition
+    and the reviewer's reason together, on its review stay; a person who withdraws the item
+    before the workflow reads its outcome still finds the review, its reason and all, through
+    the item's findings path, and never through its Job's log (getItemLog withholds the review
+    Job's lines). A write is bound to the input version its Job was launched on: a newer input
+    version with identical JSON is never written past, and a write looked at again is answered
+    only while its launch version is the one before the latest."""
+    from sortyard.lane.runtime import write_delivery
+
+    async def scenario() -> None:
+        actions = {"draft": said({"deliverable": MEMO}), "delivery-review": said(REVISE_MEMO)}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            follow_noncode(w)
+            w.held.add("MEMO-12:delivery-review")
+            assert w.admit("MEMO-12", spec=NONCODE).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w, service, lambda: w.states().get("MEMO-12") == "delivery-review", "review"
+                )
+                await settle(w, service)
+                items = Items(w.connect)
+                read = items.spec(WS, "MEMO-12")
+                runs = w.api.ws("GET", "/items/MEMO-12/runs", "viewer").body["items"]
+                dispatch = [r for r in runs if r["state"] == "delivery-review"][-1]["dispatch"]
+                launched = read.version
+                assert isinstance(launched, int) and "deliverable" in read.spec
+                review = {"disposition": "revise", "dispatch": dispatch, "asked": "revise"}
+                stamped = {**read.spec["deliverable"], "review": review}
+                evidence = {**review, "review_reason": REVISE_MEMO["reason"]}
+                # A version older than the latest (an identical-JSON relink since) is refused.
+                stale = write_delivery(
+                    items, WS, "MEMO-12", dispatch, stamped, read.spec, launched - 1, evidence
+                )
+                assert stale is None
+                # The review is committed, with its reason, by the held writer; then, before
+                # the observer signals its outcome, a person withdraws the item.
+                version = write_delivery(
+                    items, WS, "MEMO-12", dispatch, stamped, read.spec, launched, evidence
+                )
+                assert version == launched + 1
+                again = write_delivery(
+                    items, WS, "MEMO-12", dispatch, stamped, read.spec, launched, evidence
+                )
+                assert again == version  # looked at again: the same write, nothing appended
+                body = {"answer": "withdraw", "reason": "a person withdraws the memo"}
+                asked = w.api.ws("POST", "/items/MEMO-12/requests", "operator", body)
+                assert asked.status == 202, asked.body
+                for _ in range(500):
+                    if w.states().get("MEMO-12") == "withdrawn":
+                        break
+                    await asyncio.sleep(0.02)
+                assert w.states().get("MEMO-12") == "withdrawn", w.states()
+                w.held.discard("MEMO-12:delivery-review")
+                await settle(w, service)
+                await settle(w, service)
+            finally:
+                await service.kill()
+            assert "revise" not in outcomes(w, "MEMO-12")  # no outcome reached the workflow
+            found = w.api.ws("GET", "/items/MEMO-12/findings", "viewer").body["rounds"]
+            delivery = [r for r in found if r["kind"] == "delivery-review"]
+            assert [r["verdict"] for r in delivery] == ["revise"], found
+            assert REVISE_MEMO["reason"] in delivery[0]["reason"]
+            # R7: nowhere else: not in the runs, nor the spec, nor the review Job's log.
+            runs = w.api.ws("GET", "/items/MEMO-12/runs", "viewer").body["items"]
+            assert REVISE_MEMO["reason"] not in json.dumps(runs)
+            shown = w.api.ws("GET", "/items/MEMO-12", "viewer").body
+            assert REVISE_MEMO["reason"] not in json.dumps(shown)
+            log = w.api.ws("GET", f"/items/MEMO-12/log?dispatch={dispatch}", "viewer").body
+            assert REVISE_MEMO["reason"] not in json.dumps(log), log
 
     asyncio.run(scenario())

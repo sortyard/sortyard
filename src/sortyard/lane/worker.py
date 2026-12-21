@@ -226,6 +226,9 @@ ASK_UNBUILT = (
 BRIEF_DIGEST = "brief_sha256"
 # ... and the sha256 of the spec it was launched on: a write it gives binds to that spec alone.
 SPEC_DIGEST = "spec_sha256"
+#: The input version a draft or delivery review Job was launched on, on its choice annotation
+#: (which the agent cannot write): its delivery writes are made only while it is the latest.
+INPUT_VERSION = "input_version"
 #: The bound of a draft's deliverable (sy-noncode-delivery-jobs): its text, in bytes. A larger
 #: one, or one not recovered whole, is not written: the stay ends needs-direction for a person.
 DELIVERABLE_LIMIT = 64 * 1024
@@ -412,7 +415,12 @@ SpecWriter = Callable[[str, str, Mapping[str, Any]], "int | None"]
 # Writes a design onto an item's spec as its next input version (tenant, item, design, the spec
 # the design is for): the version, or None when that spec is no longer the latest (SY-DEC-046).
 DesignWriter = Callable[[str, str, Mapping[str, Any], Mapping[str, Any]], "int | None"]
-DeliverableWriter = Callable[[str, str, int, Mapping[str, Any], Mapping[str, Any]], "int | None"]
+# The delivery writer (sortyard.lane.runtime.write_delivery): tenant, item, dispatch, the value,
+# the spec it is based on, the input version its Job was launched on, and a review's evidence.
+DeliverableWriter = Callable[
+    [str, str, int, Mapping[str, Any], Mapping[str, Any], "int | None", "Mapping[str, Any] | None"],
+    "int | None",
+]
 #: The parts of a design the design stage keeps from what its Job wrote (SY-DEC-046).
 DESIGN_KEYS = ("rule", "place", "covers", "doctrine", "unchanged")
 # Whether a dispatch's kept log is positive evidence that an earlier kernel collected the Job
@@ -779,6 +787,9 @@ class Work:
     #: Its active admission's branch cannot be read from its own push records
     #: (`github.BranchUnknown`): no Job is made, and the item stops for a person.
     unknown: bool = False
+    #: The input version `spec` is, read with it: a draft or delivery review Job's writes are
+    #: bound to it (`INPUT_VERSION`). None: not known (no delivery write is then made).
+    version: int | None = None
 
 
 # From (tenant, item) to the item's work.
@@ -2669,6 +2680,16 @@ def _disposed(review: Mapping[str, Any], detail: Mapping[str, Any]) -> Payload:
     return {"outcome": disposition, "detail": said}
 
 
+def _evidence(review: Mapping[str, Any], detail: Mapping[str, Any]) -> Payload:
+    """A delivery review's evidence as the delivery writer commits it on its review stay with
+    its disposition (R9): the disposition, dispatch, what it asked, and the reviewer's masked
+    reason under `REVIEW_REASON` (withheld from every item read but the findings path, R7)."""
+    said: dict[str, Any] = {k: review.get(k) for k in ("disposition", "dispatch", "asked")}
+    if isinstance(reason := detail.get("reason"), str) and reason:
+        said[REVIEW_REASON] = reason[:1000]
+    return said
+
+
 def declared_artifacts(spec: Mapping[str, Any]) -> frozenset[str]:
     """The artifacts a non-code spec's acceptance names (`{"test": "artifact:<name>"}`): the
     only names a draft's deliverable may be written under."""
@@ -3664,7 +3685,8 @@ class Launcher:
             given = hashlib.sha256(text(job).encode()).hexdigest()
             annotations = job["metadata"]["annotations"]
             on = spec_digest(work.spec)  # the spec it was launched on: its writes bind to it
-            annotations[CHOSEN] = json.dumps({**_kept(job), BRIEF_DIGEST: given, SPEC_DIGEST: on})
+            binding = {BRIEF_DIGEST: given, SPEC_DIGEST: on, INPUT_VERSION: work.version}
+            annotations[CHOSEN] = json.dumps({**_kept(job), **binding})
         # R1, one check at the last moment: a draft or delivery review Job is made only when its
         # final, filtered manifest gives exactly one model credential binding. A sole binding
         # the filters left off (a credential-store-labelled Secret, one whose labels cannot be
@@ -4013,6 +4035,19 @@ class Launcher:
         earlier = spec.get("deliverable")
         held = self._jobs.get(name)
         kept = _kept(held) if held else {}
+        launched = kept.get(INPUT_VERSION)
+
+        def write(value: Mapping[str, Any], evidence: Mapping[str, Any] | None = None) -> bool:
+            # Every write, and every write looked at again, is the one held writer's, checked
+            # against the launch input version under the stay's hold: a stay closed, inputs
+            # moved on since launch (an identical-JSON version too), or a Job bound to no input
+            # version, is nothing written and no outcome (stale).
+            if not isinstance(launched, int) or isinstance(launched, bool):
+                return False
+            assert self._write_deliverable is not None
+            done = self._write_deliverable(tenant, item, dispatch, value, spec, launched, evidence)
+            return done is not None
+
         if outcome != "drafted":
             if isinstance(detail.get("reason"), str) and self._mask is not None:
                 detail["reason"] = self._mask(detail["reason"][:1000])  # the one redaction (R7)
@@ -4020,7 +4055,10 @@ class Launcher:
                 return refused("the item has no deliverable to review")
             review = earlier.get("review")
             if isinstance(review, Mapping) and review.get("dispatch") == dispatch:
-                return _disposed(review, detail)  # committed already: looked at again
+                # Committed already: looked at again, and still bound to its launch version.
+                if not write(earlier, _evidence(review, detail)):
+                    return None
+                return _disposed(review, detail)
             if kept.get(SPEC_DIGEST) != spec_digest(spec):
                 return None  # the spec moved on since launch: stale, nothing written
             given = kept.get(BRIEF_DIGEST)
@@ -4030,13 +4068,13 @@ class Launcher:
             if outcome == REVISE and int(earlier.get("round") or 1) >= 2:
                 disposition = "unaccepted"  # a second revise: the person's stop (CASE 6)
             # The spec keeps the disposition and the dispatch reference alone (R7): the
-            # reviewer's prose stays on the stay's detail, served only through the item's
-            # redacted findings path (getItemFindings) and the revision brief's data section.
+            # reviewer's prose is committed with it on the review stay, in the same transaction
+            # (R9), served only through the item's redacted findings path (getItemFindings).
             review = {"disposition": disposition, "dispatch": dispatch, "asked": outcome}
             stamped = {**earlier, "review": review}
             if disposition == states.ACCEPTED:
                 stamped["accepted"] = dispatch
-            if self._write_deliverable(tenant, item, dispatch, stamped, spec) is None:
+            if not write(stamped, _evidence(review, detail)):
                 return None
             return _disposed(review, detail)
         written: Any = detail.pop("deliverable", None)
@@ -4055,12 +4093,13 @@ class Launcher:
         if len(text.encode()) > DELIVERABLE_LIMIT:
             return refused(f"the deliverable is over its bound ({DELIVERABLE_LIMIT} bytes)")
         if isinstance(earlier, Mapping) and earlier.get("dispatch") == dispatch:
-            return {"outcome": outcome, "detail": detail}  # written already: looked at again
+            # Written already: looked at again, and still bound to its launch version.
+            return {"outcome": outcome, "detail": detail} if write(earlier) else None
         if kept.get(SPEC_DIGEST) != spec_digest(spec):
             return None  # the spec moved on since launch: stale, nothing written
         rounds = int(earlier.get("round") or 1) + 1 if isinstance(earlier, Mapping) else 1
         deliverable = {"artifact": artifact, "text": text, "dispatch": dispatch, "round": rounds}
-        if self._write_deliverable(tenant, item, dispatch, deliverable, spec) is None:
+        if not write(deliverable):
             return None  # stale or closed: nothing written, no outcome
         return {"outcome": outcome, "detail": detail}
 
