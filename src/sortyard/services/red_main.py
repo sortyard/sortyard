@@ -1,37 +1,41 @@
-"""sortyard-red-main: a red default branch of a lane repository is answered by one triage item.
+"""sortyard-red-main: a red default branch of a lane repository is answered by one fix entry.
 
 SY-V3-RED-MAIN-OWNED (SORTYARD-204; requirements history CIH-001 sensing and CIH-002 one task
-owns one incident). For every repository of a watched lane, each pass reads, as the GitHub App,
-the newest finished run of each live workflow on the default branch that ran on push, on a
-schedule or by hand (`workflow_dispatch`). A live workflow is one GitHub lists as active whose
-file is on the default branch (`.github/workflows/`). Then, by workflow:
+owns one incident; sy-red-main-watch-sortyard). For every repository of a watched lane, each
+pass reads, as the GitHub App, the newest finished run of each live workflow on the default
+branch that ran on push, on a schedule or by hand (`workflow_dispatch`). A live workflow is one
+GitHub lists as active whose file is on the default branch (`.github/workflows/`). Then, by
+workflow:
 
 - **red** (failure, timed out, failed to start), newer than the lane took the repository
-  (`since`), and no open triage item for that repository and workflow: it admits one triage
-  item through the API (`admitItem`). The item is built, reviewed and merged by the kernel like
-  any other. Its spec names the repository, the workflow, the failing run and its head, and
-  asks for the change that turns the workflow green.
-- **red again** while that item is open (a later run, not the one it was admitted for): the run
-  is recorded on the item as evidence, a request (`requestItemChange`) whose answer is
-  `resume` (carry on) and whose reason names the run. It is put on the item's timeline; no
-  second item is admitted.
+  (`since`), and no open fix entry for that repository and workflow: it files one urgent fix
+  entry on the project's backlog (`createBacklogEntry`, then `rankBacklogEntry` to the top).
+  Its spec has `runner: "platform"` and names the repository, the workflow, the failing run
+  and its head, the failing tests (read from the failed checks' job logs, as the fix brief
+  reads them) and the merges since the last green run (the commits between its head and the
+  failing one), and asks for the change that turns the workflow green. The feeder admits it
+  like any other entry.
+- **red on a later head** while that entry is open: the entry is updated (`updateBacklogEntry`)
+  to name the later run, its tests and merges, and ranked top again. Once per failing head: a
+  red run of the head it names changes nothing. No second entry is filed.
 - **green** newer than the failure, or the failing run itself turned green by a re-run, while
-  the item is open (not merged): the item is withdrawn as moot (`requestItemChange` with the
-  answer `withdraw`, which the shipped decision policy grants an operator: the role binding
-  must have the role operator).
+  the entry is open: it is closed (`dropBacklogEntry`, the reason naming the green run).
 
-Each pass looks at the newest finished run only: two red runs inside one interval record the
-later one as evidence.
+An entry already admitted is the kernel's: while its item is not ended, nothing else is filed
+for the workflow and the entry is neither changed nor closed.
 
-Other conclusions (cancelled, skipped, neutral) are passed over for the next older run.
+Each pass looks at the newest finished run only. Other conclusions (cancelled, skipped,
+neutral) are passed over for the next older run of the same commit.
 
-Where it sits (SY-DEC-014): outside the counted kernel packages. The kernel owns an item once
-admitted; this service owns only "is there an open triage item for this red workflow". It
-keeps no state of its own that matters: the deduplication key (repository and workflow) is in
-the item's spec (`incident`) and read back through the API (`getProjectQueue`, `getItem`,
-`getItemTimeline`), and an item's id is fixed by the run it answers, so admitting it twice
-admits it once. What it remembers between passes (requests it sent, until they show on the
-timeline) only saves a repeat. A repository that is in no watched lane is never read.
+Where it sits (SY-DEC-014): outside the counted kernel packages. It keeps no state of its own
+that matters: the deduplication key (repository and workflow) is in the entry's spec
+(`incident`) and read back through the API (`listBacklog`), and an entry's id is fixed by the
+run it was first filed for, so filing it twice files it once. A repository that is in no
+watched lane is never read.
+
+Which lanes are watched comes from configuration: `[[lanes]]` in the watch file names lanes
+one by one, and `[every-lane]` watches every other lane of the lane capability files whose
+repositories run required CI (`required_ci`), so a new lane is watched without a list to edit.
 
 It talks to the API as an operator: each watched lane names a role binding (an operator bound
 to the lane's project), and the service issues itself a short-lived token for it from the
@@ -43,7 +47,7 @@ status 2 and names it.
   SORTYARD_RED_MAIN_CONFIG          required  the watch file (TOML, below)
   SORTYARD_LANES_DIR                required  the lane capability files (*.toml), as the API's
   SORTYARD_API_URL                  required  the API's base URL, e.g. http://sortyard-api:8080
-  SORTYARD_WORKSPACE                required  the workspace the items are admitted in
+  SORTYARD_WORKSPACE                required  the workspace the fix entries are filed in
   SORTYARD_DATABASE_*                         as for sortyard-api (HOST, PORT, NAME, USER and
                                               PASSWORD required): where operator tokens are issued
   SORTYARD_GITHUB_APP_ID            required  the GitHub App the read tokens are minted from
@@ -57,10 +61,15 @@ The watch file:
   version = 1
   [[lanes]]
   lane = "canary"                  # a lane capability file; every repository it declares
-  project = "canary"               # the project the triage items are admitted to
+  project = "canary"               # the project the fix entries are filed in
   role-binding = "rb-red-main"     # an operator binding to that project
   since = 2026-11-24T22:00:00Z     # when the lane took its repositories: older runs file nothing
   risk-tier = "medium"             # optional (default medium)
+  [every-lane]                     # optional: every other lane with required CI
+  role-binding = "rb-red-main"     # an operator binding to each of their projects
+  on-behalf-of = "lead"
+  since = 2026-12-19T00:00:00Z
+  project = "sortyard"             # optional: else the lane's one project, else its name
 """
 
 from __future__ import annotations

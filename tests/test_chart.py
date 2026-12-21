@@ -1176,6 +1176,32 @@ def test_red_main_enabled_renders_the_observer_and_nothing_else_new(tmp_path: pa
     ]
 
 
+def test_red_main_every_lane_watches_the_lanes_with_required_ci_from_the_lane_files(
+    tmp_path: pathlib.Path,
+) -> None:
+    """redMain.everyLane watches every lane whose repositories run required CI, with no list
+    of lanes (sy-red-main-watch-sortyard): the service starts on it and watches them."""
+    every = {
+        "enabled": True,
+        "roleBinding": "rb-red-main",
+        "onBehalfOf": "red-main-operator",
+        "since": "2026-12-19T00:00:00Z",
+    }
+    docs = render(*red_main_values(tmp_path, lanes=[], everyLane=every))
+    deploy = keyed(docs)[("Deployment", "sy-sortyard-red-main")]
+    secrets = {**APP_SECRET, "sy-sortyard-postgres": {"password": "a-database-password"}}
+    started = as_started(docs, deploy, "red-main", tmp_path, secrets)
+    observer, _ = red_main.build(started)
+    lanes = load_lanes(started["SORTYARD_LANES_DIR"])
+    expected = sorted(name for name, lane in lanes.items() if red_main.required_ci(lane))
+    assert expected and [w.lane for w in observer.watches] == expected
+    assert {w.role_binding for w in observer.watches} == {"rb-red-main"}
+    message = "redMain.everyLane.since is required"
+    assert message in render_fails(
+        *red_main_values(tmp_path, lanes=[], everyLane={**every, "since": None})
+    )
+
+
 def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_declares(
     tmp_path: pathlib.Path,
 ) -> None:
