@@ -550,7 +550,9 @@ def test_an_item_holding_only_evidence_rules_skips_design_and_builds(
             assert w.admit("EVID-1", spec={**spec(), **held}).status == 201
             service = Service(w)
             try:
-                await drive(w, service, lambda: w.states().get("EVID-1") == "merged", "merged")
+                # Ends at the first design Job too: without the narrow routing, one fails at once
+                # rather than waiting out the drive's deadline.
+                await drive(w, service, lambda: _merged_or_designed(w, "EVID-1"), "merged")
             finally:
                 await service.kill()
             assert "design-review" not in w.path("EVID-1")
@@ -585,6 +587,15 @@ def test_an_item_holding_a_credential_or_sandbox_rule_goes_to_design(
     asyncio.run(scenario())
 
 
+def _merged_or_designed(w: Any, item: str) -> bool:
+    return w.states().get(item) == "merged" or any(b["mode"] == "design" for b in w.ran)
+
+
+def _asked_or_third_round(w: Any, item: str) -> bool:
+    modes = [b["mode"] for b in w.ran]
+    return w.states().get(item) == "escalated" or modes.count("design") >= 3 or "build" in modes
+
+
 #: A decision policy that would answer an unagreed design itself, sending it round again.
 LOOPING_POLICY = (
     policy.shipped_text()
@@ -615,7 +626,8 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             assert w.admit("LOOP-1", spec=RISKY).status == 201
             service = Service(w)
             try:
-                await drive(w, service, lambda: w.states().get("LOOP-1") == "escalated", "asked")
+                # Ends at a third design round or a build too: either fails at once.
+                await drive(w, service, lambda: _asked_or_third_round(w, "LOOP-1"), "asked")
                 for _ in range(3):
                     await settle(w, service)
             finally:
