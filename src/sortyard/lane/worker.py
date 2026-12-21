@@ -77,7 +77,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -389,6 +389,24 @@ START_KEY_ENV, START_KEY = "SORTYARD_START_KEY", "start_key"
 # The container that alone writes the sealed start record (sortyard.services.worker.witness).
 WITNESS = "witness"
 FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
+# A dispatch's whole result kept apart from its log (sortyard.kernel.store.JobLogs.result): by
+# tenant, item, dispatch, the Job and the sha256 the termination message names, the canonical
+# JSON whose digest that is, verified; None when none is stored (sy-whole-result-kept-apart).
+WholeResult = Callable[[str, str, int, str, str], "str | None"]
+
+
+def full_bodies(lines: Iterable[tuple[str, str]]) -> list[str]:
+    """The whole results (canonical JSON) the full-result lines among `lines` (container, text)
+    carry: the push container prints them (FULL_MARKER)."""
+    return [
+        text
+        for c, t in lines
+        if c == RESULT_CONTAINER
+        and t.startswith(FULL_MARKER)
+        and (text := _unpacked(t[len(FULL_MARKER) :])) is not None
+    ]
+
+
 # Writes a spec of record as an item's next input version (tenant, item, spec): the version.
 SpecWriter = Callable[[str, str, Mapping[str, Any]], "int | None"]
 # Writes a design onto an item's spec as its next input version (tenant, item, design, the spec
@@ -2534,6 +2552,32 @@ def approved_design(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
+def _bodies(
+    reader: Any, tenant: str, item: str, dispatch: int, name: str, digest: str
+) -> tuple[list[str] | None, str]:
+    """The whole results to look for `digest` among, for a Launcher `reader`: the one the
+    collector stored apart from the log by that digest, verified (sy-whole-result-kept-apart),
+    when it stores them (`_whole_result`); else those the Job's kept log carries (`_full_log`).
+    None with why when none can be read."""
+    whole_result = getattr(reader, "_whole_result", None)
+    if whole_result is not None:
+        try:
+            body = whole_result(tenant, item, dispatch, name, digest)
+        except Exception as error:  # the database or the pod could not be read
+            return None, f"reading the stored result failed ({type(error).__name__})"
+        if body is None:
+            return None, "the Job has no full-result line matching the digest the result names"
+        return [body], ""
+    full_log = getattr(reader, "_full_log", None)
+    try:
+        lines = full_log(tenant, item, dispatch, name) if full_log else None
+    except Exception as error:  # the database or the pod could not be read
+        return None, f"reading the log failed ({type(error).__name__})"
+    if lines is None:
+        return None, "the Job's log could not be read"
+    return full_bodies(lines), ""
+
+
 def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
     """A review result no one can read whole, put to a person (R9): RESULT_UNREADABLE on a table
     that takes it, which never answers it itself; one before it (table 9) takes
@@ -3010,6 +3054,7 @@ class Launcher:
         acted: WorkerActs | None = None,
         full_log: FullLog | None = None,
         drained: Callable[..., bool] | None = None,
+        whole_result: WholeResult | None = None,
         collected: Collected | None = None,
         gate: drain.Gate | None = None,
         write_spec: SpecWriter | None = None,
@@ -3072,6 +3117,10 @@ class Launcher:
         # brought up to date first): where a review's whole result is read from. None: none
         # can be read, so a result that names a whole one is unreadable.
         self._full_log = full_log
+        # A dispatch's whole result as the collector stored it apart from the log, before its
+        # cap (sy-whole-result-kept-apart): when given, every whole result is read from it, not
+        # from the kept log; None (no collector): from `full_log`.
+        self._whole_result = whole_result
         # Whether a Job's log was read to its end into the kept log (the dispatch's, from its
         # label; None for a Job with none): asked by a sweep before it deletes a Job whose
         # results are final (R4), which keeps the Job otherwise. None: no log is kept.
@@ -3700,23 +3749,13 @@ class Launcher:
         tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
         detail = stay.get("detail") if isinstance(stay.get("detail"), Mapping) else {}
         why = None
-        try:
-            lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None
-        except Exception as error:  # the database or the pod could not be read
-            lines, why = None, f"reading the log failed ({type(error).__name__})"
+        said: list[str] | None = None
         if not isinstance(digest, str) or not isinstance(count, int):
             why = "the result names a whole one without a well-formed digest"
-        elif lines is None:
-            why = why or "the Job's log could not be read"
         else:
+            said, why = _bodies(self, tenant, item, dispatch, name, digest)
+        if said is not None:
             # The push container prints it; the line whose digest matches is the whole result.
-            said = [
-                text
-                for c, t in lines
-                if c == RESULT_CONTAINER
-                and t.startswith(FULL_MARKER)
-                and (text := _unpacked(t[len(FULL_MARKER) :])) is not None
-            ]
             text = next((t for t in said if hashlib.sha256(t.encode()).hexdigest() == digest), None)
             if not said:
                 why = "the Job's log has no full-result line (cut at its cap, or not kept)"
@@ -3811,17 +3850,11 @@ class Launcher:
         if not isinstance(digest, str):
             return None, "the result names no spec and no well-formed digest"
         tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
-        try:
-            lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None
-        except Exception as error:  # the database or the pod could not be read
-            return None, f"reading the log failed ({type(error).__name__})"
-        if lines is None:
-            return None, "the Job's log could not be read"
-        for container, text in lines:
-            if container != RESULT_CONTAINER or not text.startswith(FULL_MARKER):
-                continue
-            body = _unpacked(text[len(FULL_MARKER) :])
-            if body is None or hashlib.sha256(body.encode()).hexdigest() != digest:
+        said, why = _bodies(self, tenant, item, dispatch, name, digest)
+        if said is None:
+            return None, why
+        for body in said:
+            if hashlib.sha256(body.encode()).hexdigest() != digest:
                 continue
             got = outcome_of(str(stay["state"]), body, self._clock(), stay.get("detail"))
             written = (got or {}).get("detail", {}).get(key)
