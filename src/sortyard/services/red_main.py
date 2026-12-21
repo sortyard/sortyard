@@ -67,9 +67,15 @@ The watch file:
   risk-tier = "medium"             # optional (default medium)
   [every-lane]                     # optional: every other lane with required CI
   role-binding = "rb-red-main"     # an operator binding to each of their projects
+  role-bindings = { sortyard = "rb-sortyard" }  # optional: a binding per project, for those
+                                   # a project-confined binding cannot file in
   on-behalf-of = "lead"
   since = 2026-12-19T00:00:00Z
   project = "sortyard"             # optional: else the lane's one project, else its name
+
+A lane `[every-lane]` cannot file for is not watched, and the log says why: one that takes no
+platform entries (its `runners`), or one that takes several projects none of which is given. A
+binding confined to a project other than the watch's is refused by name before any filing.
 """
 
 from __future__ import annotations
@@ -109,6 +115,8 @@ log = logging.getLogger("sortyard.red_main")
 # The events of a run "on the default branch": a push to it, a schedule, a run by hand.
 EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
 RED = frozenset({"failure", "timed_out", "startup_failure"})
+# The runner of a fix entry: a lane that takes none is no filing route.
+PLATFORM = "platform"
 GREEN = frozenset({"success"})
 WORKFLOWS_DIR = ".github/workflows"
 # What a read token is minted with: the workflow runs, the workflow files and the check runs
@@ -550,18 +558,44 @@ def load_watches(text: str, lanes: Mapping[str, Lane]) -> list[Watch]:
         claim(lane, watch.repositories)
         watches.append(watch)
     if every is not None:
-        if set(every) - (keys - {"lane"}):
-            raise ValueError(f"every-lane has only the keys {sorted(keys - {'lane'})}: {every!r}")
+        allowed = (keys - {"lane"}) | {"role-bindings"}
+        if set(every) - allowed:
+            raise ValueError(f"every-lane has only the keys {sorted(allowed)}: {every!r}")
+        bindings = every.get("role-bindings", {})
+        if not isinstance(bindings, dict) or not all(
+            isinstance(v, str) and v for v in bindings.values()
+        ):
+            raise ValueError(f"every-lane role-bindings is {{project = binding}}: {bindings!r}")
         named = {watch.lane for watch in watches}
         for name in sorted(set(lanes) - named):
             lane = lanes[name]
             repositories = [r for r in required_ci(lane) if r not in seen]
             if not repositories:
                 continue
-            project = every.get("project") or (
-                lane.projects[0] if len(lane.projects) == 1 else lane.name
+            # A filing route the API takes: the lane takes platform entries, and the project is
+            # one the lane takes (its `projects`, when it names any).
+            if PLATFORM not in lane.runners:
+                log.warning("lane %s is not watched: it takes no platform entries", name)
+                continue
+            given = every.get("project")
+            if given and (not lane.projects or given in lane.projects):
+                project = str(given)
+            elif len(lane.projects) == 1:
+                project = lane.projects[0]
+            elif not lane.projects:
+                project = lane.name
+            else:
+                log.warning(
+                    "lane %s is not watched: it takes several projects and every-lane names "
+                    "none of them",
+                    name,
+                )
+                continue
+            binding = bindings.get(project, every.get("role-binding"))
+            fields = {k: v for k, v in every.items() if k != "role-bindings"}
+            watch = _watch(
+                {**fields, "project": project, "role-binding": binding}, lane, repositories
             )
-            watch = _watch({**every, "project": project}, lane, repositories)
             claim(lane, watch.repositories)
             watches.append(watch)
     return watches
@@ -633,7 +667,7 @@ def admission(
                     "name": f"{named} passes on {branch}, its failing tests included",
                 }
             ],
-            "runner": "platform",
+            "runner": PLATFORM,
             "list": "now",
             "urgent": True,
             "cases": [
@@ -951,8 +985,10 @@ class OperatorTokens:
         connect: Callable[[], psycopg.Connection[Any]],
         role_binding: str,
         on_behalf_of: str,
+        project: str | None = None,
     ) -> None:
         self._connect, self._binding, self._on_behalf_of = connect, role_binding, on_behalf_of
+        self._project = project
         self._issued: auth.Issued | None = None
         self._lock = threading.Lock()
 
@@ -961,6 +997,17 @@ class OperatorTokens:
             now = datetime.now(UTC)
             if self._issued is None or self._issued.expires_at - now < self.TTL / 2:
                 with self._connect() as conn:
+                    # A binding confined to another project would be refused (403) on every
+                    # filing: said here, by name, before a token is issued.
+                    binding = auth._binding(conn, self._binding) or {}
+                    scope = binding.get("scope") or {}
+                    confined = scope.get("ref") if scope.get("kind") == "project" else None
+                    if self._project and confined is not None and confined != self._project:
+                        raise ValueError(
+                            f"role binding {self._binding!r} is confined to project "
+                            f"{confined!r}: it cannot file in {self._project!r} (every-lane "
+                            "role-bindings names one per project)"
+                        )
                     self._issued = auth.issue_operator_token(
                         conn,
                         self._binding,
@@ -1014,7 +1061,10 @@ def build(env: Mapping[str, str]) -> tuple[Observer, float]:
             env["SORTYARD_API_URL"],
             env["SORTYARD_WORKSPACE"],
             OperatorTokens(
-                lambda: psycopg.connect(conninfo), watch.role_binding, watch.on_behalf_of
+                lambda: psycopg.connect(conninfo),
+                watch.role_binding,
+                watch.on_behalf_of,
+                watch.project,
             ),
         )
         for watch in watches

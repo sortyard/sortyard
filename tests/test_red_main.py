@@ -536,6 +536,15 @@ def test_every_lane_with_required_ci_is_watched_from_configuration() -> None:
         "quiet": load_lane(
             f'{head}lane = "quiet"\n{images}[[repositories]]\nname = "o/quiet"\nchecks = []\n'
         ),
+        # No filing route: takes no platform entries; takes several projects, none given.
+        "local": load_lane(
+            f'{head}lane = "local"\nruners = 0\n'.replace("runers = 0\n", 'runners = ["ask"]\n')
+            + f'{images}[[repositories]]\nname = "o/local"\n'
+        ),
+        "shared": load_lane(
+            f'{head}lane = "shared"\nprojects = ["a", "b"]\n{images}'
+            '[[repositories]]\nname = "o/shared"\n'
+        ),
     }
     text = (
         'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
@@ -547,6 +556,12 @@ def test_every_lane_with_required_ci_is_watched_from_configuration() -> None:
     assert [(w.lane, w.project, w.role_binding, w.repositories) for w in watches] == [
         ("canary", "canary", "rb-canary", (REPO,)),
         ("sortyard", "sortyard", "rb-red-main", ("sortyard/sortyard",)),
+    ]
+    # A binding per project, for a project a confined binding cannot file in.
+    bound = text + 'role-bindings = { sortyard = "rb-sortyard" }\n'
+    assert [w.role_binding for w in red_main.load_watches(bound, lanes)] == [
+        "rb-canary",
+        "rb-sortyard",
     ]
     only = 'version = 1\n[every-lane]\nrole-binding = "rb"\non-behalf-of = "op"\n'
     with pytest.raises(ValueError):
