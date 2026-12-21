@@ -80,11 +80,11 @@ from typing import Any
 
 import psycopg
 
-from sortyard import flake_tickets
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import admission, asks, drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
+from sortyard.kernel.flake_registry import FlakeRegistry
 from sortyard.kernel.item import (
     ENDED,
     JOB_ENDED,
@@ -122,7 +122,6 @@ from sortyard.kernel.store import (
     ItemSpec,
     JobLogs,
     PgGapRegistry,
-    StoredFlakes,
     StoredReruns,
     merged_of,
     pins_ready,
@@ -369,6 +368,7 @@ def build(
     filed: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     compose: worker.Compose | None = None,
+    flakes: FlakeRegistry | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -391,6 +391,8 @@ def build(
     `credential_use` records each worker Job attempt's use of the stored credential it was
     made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
     (`worker.CredentialUse`); none: none recorded.
+    `flakes` is the flake registry the CI adapter keeps strikes in (sy-flake-auto-recheck);
+    none: no test is a known flake, and a red check is red.
     `worker_acts` records the push and report an ended Job's own result shows, on behalf of its
     stay's run (`worker.WorkerActs`); none: none recorded.
     `resolved_run` reads back what a stay's run resolved to (tenant, item, stage, dispatch):
@@ -600,9 +602,10 @@ def build(
             reruns=StoredReruns(connect),
             # Known flaky tests and their strikes (sy-flake-auto-recheck): a red check failing
             # only on them is rechecked once, then quarantined with a fix entry filed.
-            # Registered by the scope's flake-signatures definition (the operator API's), matched
-            # on the failure's output; the second strike files the project's fix ticket.
-            flakes=StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix),
+            # `flakes`: registered by the scope's flake-signatures definition (the operator
+            # API's), matched on the failure's output; the second strike files the project's
+            # fix ticket (`sortyard.flake_tickets`, wired by the kernel service).
+            flakes=flakes,
         ),
         MergeAdapter(
             github,

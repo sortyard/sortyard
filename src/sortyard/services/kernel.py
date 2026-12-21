@@ -102,14 +102,21 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import credential_precedence, definitions, layers, redaction, telemetry
+from sortyard import (
+    credential_precedence,
+    definitions,
+    flake_tickets,
+    layers,
+    redaction,
+    telemetry,
+)
 from sortyard import providers as harnesses
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
 from sortyard.kernel.preflight import Probe, ProbeResult
-from sortyard.kernel.store import pins_ready
+from sortyard.kernel.store import StoredFlakes, pins_ready
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
@@ -574,6 +581,9 @@ def assemble(
         # sy-project-agent-layer: each item's pinned layer stack, composed per Job mode.
         layer_stack=pinned_layer_stack(connect),
         compose=compose_layers,
+        # sy-flake-auto-recheck: the registry of the scope's flake-signatures definition, whose
+        # second strike files the project's fix ticket.
+        flakes=StoredFlakes(connect, flake_tickets.registered(connect), flake_tickets.file_fix),
     )
 
 
