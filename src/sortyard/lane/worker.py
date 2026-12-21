@@ -638,6 +638,26 @@ FIX_DIFF_REVIEW = (
     "findings sent to the fix:\n"
 )
 
+# sy-fix-diff-judges-against-base (lead, 2026-12-20): "previously supported" and "regression"
+# are relative to the base branch. What an item's earlier rounds added and a later round removes
+# was never the base's: removing it is no regression and no data loss. The review of a fix's
+# diff is told the base branch and this rule; the worker's clone step reads the merge base and
+# what the branch adds relative to it in the trusted bare clone, and gives them after the brief
+# (`BASE_ADDS`, sortyard.services.worker).
+BASE_ADDS = "base_adds"
+FIX_DIFF_BASE_RULE = (
+    ' Judge regressions against the base branch {base}: "previously supported", '
+    '"regression" and "data loss" mean relative to {base} as it is now (its tip, '
+    "origin/{base}), never to an earlier round of this item. Code this item's earlier rounds "
+    "added and a later round removes is not a regression and not data loss: removing what "
+    '{base} never had is not a finding of kind "data-loss", and a held finding that says '
+    "otherwise is answered on that ground (do not raise it again; say so in your answer's "
+    "text). Removing what {base} has is judged as before, including what {base} gained after "
+    "this branch forked. The base tip, the merge base of this branch with {base}, and the "
+    "paths and symbols the branch adds relative to that merge base follow this brief; check "
+    "whether {base} supports something with git show origin/{base}:<path>, never at the merge "
+    "base."
+)
 
 ANSWER_RULE = (
     "Answer every finding below by its key, and change code only for those you fix. End your "
@@ -1726,6 +1746,9 @@ def brief(
         )
         if diff_only:
             made["since"] = since
+        fix_diff = diff_only and isinstance(detail.get("earlier"), list)
+        if fix_diff:  # the clone step reads the merge base and what the branch adds after it
+            made[BASE_ADDS] = True
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
             made["recorded"] = [found["key"] for found in recorded]  # what `fixed` answers
         blocking = detail.get("blocking")  # the table's (level 9); before, the kinds of SY-DEC-024
@@ -1750,8 +1773,10 @@ def brief(
             else f"Review the change on {made['branch']} against {work.base} and the spec."
             + (_diff_rule(str(since), work.base) if diff_only else "")
             + (
-                FIX_DIFF_REVIEW + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
-                if diff_only and isinstance(detail.get("earlier"), list)
+                FIX_DIFF_REVIEW
+                + json.dumps(detail.get("earlier") or [], indent=2, sort_keys=True)
+                + FIX_DIFF_BASE_RULE.format(base=work.base)
+                if fix_diff
                 else ""
             )
             + " "
