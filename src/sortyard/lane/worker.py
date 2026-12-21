@@ -2535,7 +2535,7 @@ def _bodies(
         except Exception as error:  # the database or the pod could not be read
             return None, f"reading the stored result failed ({type(error).__name__})"
         if body is None:
-            return None, "no full-result line of the Job matches the digest the result names"
+            return None, "the Job has no full-result line matching the digest the result names"
         return [body], ""
     full_log = getattr(reader, "_full_log", None)
     try:

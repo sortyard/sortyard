@@ -525,7 +525,7 @@ def test_case_2_a_digest_no_line_matches_leaves_the_result_unavailable_for_a_per
         assert got["outcome"] == "result-unreadable", got
         assert got["detail"]["person_only"] is True
         assert "findings" not in got["detail"]
-        assert "matches the digest" in got["detail"]["reason"]
+        assert "has no full-result line matching the digest" in got["detail"]["reason"]
 
 
 @requires_postgres
