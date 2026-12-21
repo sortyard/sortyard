@@ -1492,3 +1492,39 @@ def test_case2_a_granted_waiver_of_a_held_review_with_no_grave_finding_seen_is_s
     sent = payload["request"]
     assert sent["via"] == policies.CHECKED and sent["kind"] == policies.OTHER, sent
     assert sent["closes_held"] == stay and sent[GRANTED_HELD] is True, sent
+
+
+@requires_postgres
+@pytest.mark.parametrize("closing", ["waive", "accept-out-of-scope"])
+def test_case2_an_operators_closing_of_a_cut_held_review_merges_on_a_table_listing_none(
+    closing: str,
+) -> None:
+    """CASE 2 through the API and the item's workflow on an item whose table lists no answers
+    (legacy-held-waiver-lost): the review of the fix's diff is held with its report cut and no
+    security or data-loss finding seen (kind other). An operator's closing answer the policy
+    grants is accepted and approves the held head: green checks merge it, with no further
+    review and no return to escalated."""
+    item = f"legacy-cut-{closing}"
+    hold = {
+        "rule": policies.FIX_DIFF_RULE,
+        "head": B,
+        "findings": [found("naming")],
+        "dropped": 2,
+    }
+    script = {
+        "checking": [{"outcome": "green", "detail": {"head": A}}],
+        "reviewing": [
+            review(A, found("naming")),
+            {"outcome": "unanswered-after-fix", "detail": hold},
+        ],
+        "fixing": [{"outcome": "fixed", "detail": {"head": B}}],
+        # The merge adapter sends the fix's head to the review of its diff (T2).
+        "merging": [{"outcome": "unreviewed", "detail": {"head": B}}],
+    }
+    ran = answered(item, script, send(item, closing), "merged", before=without_answers)
+    assert ran["reply"].status == 202, ran["reply"].body
+    path = ran["path"]
+    assert path[-1] == "merged", path
+    assert path.count("escalated") == 1 and path.count("reviewing") == 2, path
+    after = path[path.index("escalated") + 1 :]
+    assert "reviewing" not in after and "fixing" not in after, path
