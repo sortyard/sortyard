@@ -353,17 +353,29 @@ def test_an_amendment_never_adds_or_drops_the_noncode_marker(api: Api) -> None:
     )
     assert made.status == 201, made.body
     admit(api, "amend-plain")
+    # Each marked spec declares the delivery artifact a non-code item answers with, so only the
+    # marker differs between what is refused and what is taken.
+    marked_spec = {
+        **SPEC,
+        "workflow": "noncode",
+        "acceptance": [{"name": "the answer", "test": "artifact:answer"}],
+    }
+    amended_marked = {
+        "workflow": "noncode",
+        "outcome": "the amended written answer",
+        "acceptance": [{"name": "the amended answer", "test": "artifact:answer"}],
+    }
     marked = {
         "id": "amend-marked",
         "project_id": "proj-a",
         "title": "a marked item",
         "lane": LANE.name,
         "repository": "walwarden/app",
-        "spec": {**SPEC, "workflow": "noncode"},
+        "spec": marked_spec,
     }
     assert api.ws("POST", "/items", "operator", marked).status == 201
     for item, spec in (
-        ("amend-plain", {**NEW_SPEC, "workflow": "noncode"}),
+        ("amend-plain", amended_marked),
         ("amend-marked", NEW_SPEC),
     ):
         refused = amend(api, item, spec=spec)
@@ -374,5 +386,12 @@ def test_an_amendment_never_adds_or_drops_the_noncode_marker(api: Api) -> None:
             "SELECT count(*) FROM sortyard.item_input WHERE workspace_id = %s", (WS,)
         ).fetchone()
     assert kept is not None and kept[0] == 0
-    taken = amend(api, "amend-marked", spec={**NEW_SPEC, "workflow": "noncode"})
+    for item, admitted in (("amend-plain", SPEC), ("amend-marked", marked_spec)):
+        got = api.ws("GET", f"/items/{item}", "viewer").body
+        assert (got["spec"], got["input_version"]) == (admitted, 1), got
+    taken = amend(api, "amend-marked", spec=amended_marked)
     assert taken.status == 200, taken.body
+    assert (taken.body["version"], taken.body["inputs"]["spec"]) == (2, amended_marked)
+    got = api.ws("GET", "/items/amend-marked", "viewer").body
+    assert (got["spec"], got["input_version"]) == (amended_marked, 2), got
+    assert got["spec"]["workflow"] == "noncode"
