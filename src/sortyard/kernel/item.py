@@ -439,7 +439,7 @@ def merge_gate_routes() -> bool:
 
 # A review that held its head for a person (rule fix-diff-review, or a result not read whole):
 # the head's effective verdict is then this, never an approval, until a fresh approval or a
-# checked admin waiver of the hold (R9).
+# checked waiver of the hold the decision policy granted (R9).
 HELD_VERDICT = "held"
 
 
@@ -533,6 +533,10 @@ ADDING = "add-to-set"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 RECHECK = "recheck"  # a request for the checks again: new work only on a new head
 NEW_HEAD = "needs_new_head"  # marks a recheck request held to that (an older one is not)
+# Marks a checked closing request of a held fix-diff review that the decision policy granted the
+# sender's role, whatever the role (I156): its waiver approves the held head as an admin's does.
+# A request recorded before the mark replays as it ran (an admin's alone approved the head).
+GRANTED_HELD = "granted_held"
 CI_OWNER, NEED_OWNER = "ci-adapter", "need"  # the owners of a check stay and of a wait
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -969,11 +973,12 @@ def _person_state(table: StateTable) -> str | None:
     return next((s.name for s in table.states.values() if s.owner == PERSON_OWNER), None)
 
 
-def _admin_waived_held(
+def _granted_waived_held(
     question: Payload, detail: Mapping[str, Any], answer: str, source: str
 ) -> bool:
-    """Whether a decision's answer is a checked admin waiver of a held fix-diff review: a
-    person's request checked against the item's question (`via`), sent by an admin, closing the
+    """Whether a decision's answer is a checked waiver of a held fix-diff review: a person's
+    request checked against the item's question (`via`), sent by a role the item's decision
+    policy granted it (marked GRANTED_HELD; an admin, on a request from before), closing the
     held review by its stay (`closed.held`), with the held review's head. An automatic answer
     (a policy's own, the item's default, the table's) carries no such request and approves
     nothing."""
@@ -983,10 +988,15 @@ def _admin_waived_held(
     by = request.get("by")
     closed = detail.get("closed")
     head = detail.get("head")
+    # Whoever the item's pinned decision policy granted it (I156): a marked request's sender, by
+    # any role; an unmarked one (recorded before the mark) only an admin, as it ran.
+    granted = request.get(GRANTED_HELD) is True or (
+        isinstance(by, Mapping) and by.get("role") == "admin"
+    )
     return (
         request.get("via") == policies.CHECKED
         and isinstance(by, Mapping)
-        and by.get("role") == "admin"
+        and granted
         and answer in policies.CLOSING
         and isinstance(closed, Mapping)
         and closed.get("answer") == answer
@@ -1178,7 +1188,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # lane-file changes a person asked for, which the planning stage is told, as `settled`.
     added: list[str] = []
     # The merge gate (R9): each head's effective verdict, the latest a review gave on it
-    # (`approved` or `findings`; a checked admin waiver of a held fix-diff review counts as an
+    # (`approved` or `findings`; a checked, granted waiver of a held fix-diff review counts as an
     # approval of its head), and the head of the last such verdict (a new head's review is of
     # its diff since that one). Kept on any table at level 9 on; it routes a head no review
     # approved away from a merge stay only in a workflow started with the gate (MERGE_GATE), so
@@ -1548,7 +1558,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     detail["findings"] = list(handed)
             if gated and _scope_growth_waived(question, detail, answer, source):
                 # A person's waive at a scope-growth stop (sy-scope-waive-carries-to-merge),
-                # an admin's too (checked first, so the generic admin waiver below never takes
+                # an admin's too (checked first, so the generic granted waiver below never takes
                 # it without the acceptance): the held review approved its head, and only the
                 # growth was left unaccepted. That head counts as approved for merging, and the
                 # growth reported up to here as accepted (marked on the stay it goes on to), so
@@ -1556,9 +1566,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 verdict_of[detail["head"]] = "approved"
                 last_verdict = detail["head"]
                 detail = {**detail, SCOPE_ACCEPTED: detail["head"]}
-            elif gated and _admin_waived_held(question, detail, answer, source):
-                # A checked admin waiver of a held review of a fix's diff (rule fix-diff-review):
-                # that review's verdict counts as an approval of its exact head, and only that.
+            elif gated and _granted_waived_held(question, detail, answer, source):
+                # A checked waiver of a held review of a fix's diff (rule fix-diff-review), by a
+                # role the policy granted it: that review's verdict counts as an approval of its
+                # exact head, and only that.
                 verdict_of[detail["head"]] = "approved"
                 last_verdict = detail["head"]
             if answer in SETTLING and _asked_outcome(question) == UNKNOWN_NEED:
@@ -1927,7 +1938,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and HEAD.fullmatch(verdict_head)
             ):  # a review that held its head (a fix's diff with a security or data-loss finding
                 # open, a result not read whole): any earlier approval of it no longer counts;
-                # only a fresh approval or a checked admin waiver of the hold authorizes it
+                # only a fresh approval or a checked, granted waiver of the hold authorizes it
                 verdict_of[verdict_head] = HELD_VERDICT
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == NO_PROGRESS and state.owner == MERGE_OWNER:
