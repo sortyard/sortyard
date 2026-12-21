@@ -1299,9 +1299,11 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
     tmp_path: pathlib.Path,
 ) -> None:
     """An unregistered test failing on every head, through the running service: no automatic
-    recheck, a fix is sent, and the fix that cannot make it pass stops the item for a person
-    at a decision (the question a person answers, as GET /items/{id} serves it), with no strike
-    and no ticket."""
+    recheck, a fix is sent, and the fix that cannot make it pass stops the item for a person:
+    its stuck decision, which the table never answers itself, escalates, and the item waits in
+    escalated with the question a person answers (as GET /items/{id} serves it), with no strike
+    and no ticket. The wait is on escalated, where the item stays: the decision before it is
+    left at once by the workflow, whatever the observer's passes do."""
     from sortyard.services import flake_registry
 
     item = "FLAKE-2"
@@ -1319,19 +1321,21 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
             service = Service(w)
             try:
                 try:
-                    await drive(w, service, lambda: w.states()[item] == "decision", "person")
+                    await drive(w, service, lambda: w.states()[item] == "escalated", "person")
                 except AssertionError as error:
                     raise AssertionError(f"{error}; path {w.path(item)}") from None
             finally:
                 await service.kill()
             path = w.path(item)
-            assert "fixing-checks" in path, path
+            fixed = path.index("fixing-checks")
+            assert fixed < path.index("decision", fixed) < path.index("escalated", fixed), path
             assert w.repo.reruns == []  # never re-run automatically
             assert registry_row_w(w) == (0, False, None)
             queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer").body["items"]
             (row,) = [row for row in queue if row["id"] == item]
-            assert row["state"] == "decision", row
+            assert row["state"] == "escalated", row
             shown = w.api.ws("GET", f"/items/{item}", "viewer").body
+            assert shown["owner"] == "person", shown
             assert shown["stop"]["phase"] == "fixing-checks", shown
             assert "withdraw" in shown["question"]["answers"], shown  # a person's to answer
 
