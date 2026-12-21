@@ -361,8 +361,8 @@ kernel:
 # default branch of a watched lane's repository (a push, a schedule or a run by hand) is answered
 # by one urgent fix entry on the backlog (runner platform, ranked top, naming the failing tests
 # and the merges since the last green run); a red run on a later head updates it, and a green
-# run closes it. It needs kernel.enabled. The lanes listed here are watched, and with
-# everyLane.enabled every lane whose repositories run required CI.
+# run closes it. It needs kernel.enabled. The lanes listed here are watched, and (everyLane, on
+# by default) every lane whose repositories run required CI.
 feeder:
   # Lanes that admit their next ready backlog entry, by rank, whenever they have a free slot
   # (sortyard-feeder, owner intent I127). Off unless enabled, and only for the lanes listed.
@@ -466,9 +466,10 @@ redMain:
   # lane files rather than a list (sy-red-main-watch-sortyard). Its fix entries go to the lane's
   # one project (`projects`), else a project named as the lane, unless `project` is given.
   # `roleBinding` is an operator binding to each of those projects; `onBehalfOf` and `since`
-  # as for lanes[].
+  # as for lanes[]; each left out is the first entry of lanes[]'s, so an upgrade with lanes[]
+  # alone watches every lane. `enabled: false` watches the listed lanes only.
   everyLane:
-    enabled: false
+    enabled: true
     #   roleBinding: rb-red-main
     #   onBehalfOf: red-main-operator
     #   since: "2026-12-19T00:00:00Z"

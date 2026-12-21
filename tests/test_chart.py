@@ -1202,6 +1202,39 @@ def test_red_main_every_lane_watches_the_lanes_with_required_ci_from_the_lane_fi
     )
 
 
+def test_red_main_upgraded_with_canary_only_values_watches_every_lane_with_required_ci(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An upgrade that keeps the existing canary-only values (redMain.lanes, no everyLane)
+    watches the sortyard lane too: everyLane is on by default and takes its binding, accountable
+    human and since from the listed lane; `enabled: false` keeps the listed lanes only."""
+    sortyard = LANE_TEXT.replace('lane = "walwarden"', 'lane = "sortyard"').replace(
+        'name = "', 'name = "sortyard-'
+    )
+
+    def values(**over: Any) -> tuple[str, ...]:
+        args = red_main_values(tmp_path, **over)
+        made = yaml.safe_load(pathlib.Path(args[-1]).read_text())
+        made["kernel"]["lanes"]["sortyard"] = sortyard
+        pathlib.Path(args[-1]).write_text(yaml.safe_dump(made))
+        return args
+
+    docs = render(*values())
+    deploy = keyed(docs)[("Deployment", "sy-sortyard-red-main")]
+    secrets = {**APP_SECRET, "sy-sortyard-postgres": {"password": "a-database-password"}}
+    started = as_started(docs, deploy, "red-main", tmp_path, secrets)
+    observer, _ = red_main.build(started)
+    watched = {w.lane: w for w in observer.watches}
+    listed = {lane["lane"] for lane in RED_MAIN["lanes"]}
+    assert set(watched) == listed | {"sortyard"}
+    assert watched["sortyard"].role_binding == WATCHED["roleBinding"]
+    assert watched["sortyard"].on_behalf_of == WATCHED["onBehalfOf"]
+    docs = render(*values(everyLane={"enabled": False}))
+    deploy = keyed(docs)[("Deployment", "sy-sortyard-red-main")]
+    started = as_started(docs, deploy, "red-main", tmp_path, secrets)
+    assert {w.lane for w in red_main.build(started)[0].watches} == listed
+
+
 def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_declares(
     tmp_path: pathlib.Path,
 ) -> None:
