@@ -12,6 +12,7 @@ token is issued for the observer is proved against the real API on Postgres at t
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import pathlib
 from collections.abc import Callable, Iterator
@@ -23,7 +24,9 @@ from typing import Any
 import psycopg
 import pytest
 
+from sortyard.api import auth
 from sortyard.kernel.capabilities import load as load_lane
+from sortyard.lane.github import GitHubError
 from sortyard.services import red_main
 from sortyard.services.github_apps import Apps
 from sortyard.services.red_main import Act, ActionsGitHub, KernelApi, Observer, Watch
@@ -883,3 +886,281 @@ def test_a_triage_item_the_release_before_admitted_is_reconciled_not_filed_again
         assert [(a.what, a.item, a.run) for a in w.observe()] == [("withdrawn", legacy, passed)]
         assert w.api.items[legacy].state == "withdrawn" and triage(w.api) == []
         w.verify()
+
+
+def test_review_run_6_findings_of_sy_red_main_watch_sortyard_hold_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-red-main-watch-sortyard review run 6, findings 4, 5 and 8, through the observer:
+    a red workflow none of whose jobs is a required check files nothing, also when branch
+    protection requires no check at all (5); another red run of a failing head an ended entry
+    answered files nothing, after a restart too (8); a binding confined to another project is
+    refused by name before a token is issued (4)."""
+    with world() as w:
+        # (5) The lane file names no checks for the repository: branch protection's (none).
+        unnamed = dataclasses.replace(w.observer.watches[0], checks=())
+        w.observer = Observer(w.observer.github, w.observer.apis, [unnamed])
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert w.observe() == [] and triage(w.api) == []
+        # A publish workflow fails while the required `test` is supplied by ci only.
+        w.repo.required["main"] = ["test"]
+        publish = w.github.workflow(w.repo, ".github/workflows/publish.yml", "publish")
+        head = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, publish, "failure", head=head)
+        assert w.observe() == [] and triage(w.api) == []
+        # The ci workflow supplies `test`: its red run is answered.
+        run = red(w, head)
+        assert [(a.what, a.workflow, a.run) for a in w.observe()] == [("filed", CI, run)]
+        # (8) The fix ends; another red run id of the same failing head files nothing, in this
+        # observer and in a fresh one (a restart remembers nothing of its own).
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "merged", "terminal")
+        red(w, head)
+        assert w.observe() == [] and w.again().run_once() == []
+        assert triage(w.api) == [entry]
+        w.verify()
+
+    # (4) A binding confined to the canary project cannot file for the sortyard lane's project.
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    issued: list[str] = []
+    monkeypatch.setattr(
+        auth, "_binding", lambda _c, _b: {"scope": {"kind": "project", "ref": "canary"}}
+    )
+    monkeypatch.setattr(auth, "issue_operator_token", lambda *a, **k: issued.append("token"))
+    tokens = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "op", "sortyard")  # type: ignore[arg-type,return-value]
+    with pytest.raises(ValueError, match="scoped to project 'canary', not 'sortyard'"):
+        tokens()
+    assert issued == []
+
+
+def test_review_run_6_findings_of_sy_red_main_watch_sortyard_round_2_hold_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-red-main-watch-sortyard review run 6, its findings as reviewed again, through the
+    observer: a check branch protection requires from another App is no workflow's (5); a
+    second incident appended under the first whose rank failed is ranked top by a fresh
+    observer (6); a green run made in the same second as the red one, with the higher id, closes
+    its entry, and an item that takes no resume is told nothing twice and nothing is filed (3);
+    heads an admitted item's timeline or an ended legacy item answered are not filed again (8);
+    a 350-commit range lists its newest merges ending at the failing head, and a comparison
+    that fails keeps the green baseline and says the list is incomplete (10)."""
+    from tests.fake_kernel_api import FakeItem
+
+    # (5) The lane names no checks; branch protection requires `ci` from another App.
+    with world() as w:
+        unnamed = dataclasses.replace(w.observer.watches[0], checks=())
+        w.observer = Observer(w.observer.github, w.observer.apis, [unnamed])
+        w.repo.required["main"] = ["ci"]
+        w.repo.required_apps["ci"] = 999
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert w.observe() == [] and triage(w.api) == []
+        # From GitHub Actions (or any source), the same check is the workflow's.
+        w.repo.required_apps["ci"] = red_main.ACTIONS_APP_ID
+        assert [a.what for a in w.observe()] == ["filed"]
+        w.verify()
+
+    # (6) A second incident appended under the first, its rank lost.
+    with world() as w:
+        w.api.backlog["other-work"] = _entry_like("other-work")
+        lint = w.github.workflow(w.repo, ".github/workflows/health.yml", "health")
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (first,) = open_entries(w.api)
+        real_top = red_main.KernelApi.top
+
+        def lost(self: red_main.KernelApi, entry: str) -> None:
+            raise red_main.ApiError(0, "POST", "rank", "no answer")
+
+        monkeypatch.setattr(red_main.KernelApi, "top", lost)
+        w.github.workflow_run(w.repo, lint, "failure")
+        assert [a.what for a in w.observe()] == ["unread"]
+        monkeypatch.setattr(red_main.KernelApi, "top", real_top)
+        (second,) = [e for e in open_entries(w.api) if e != first]
+        rank = {e: w.api.backlog[e]["rank"] for e in (first, second, "other-work")}
+        assert rank[second] > rank["other-work"]
+        fresh = w.again()
+        assert [(a.what, a.item) for a in fresh.run_once()] == [("ranked", second)]
+        ranks = {e: w.api.backlog[e]["rank"] for e in (first, second, "other-work")}
+        assert ranks[second] < ranks[first] < ranks["other-work"]
+        assert fresh.run_once() == [] and w.again().run_once() == []
+        w.verify()
+
+    # (3) Green in the same second as the red run, with the higher id.
+    with world() as w:
+        at = "2026-01-01T00:10:00Z"
+        w.github.workflow_run(w.repo, w.workflow, "failure", at=at)
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        passed = w.github.workflow_run(w.repo, w.workflow, "success", at=at)
+        assert [(a.what, a.run) for a in w.observe()] == [("closed", passed)]
+        assert w.api.backlog[entry]["state"] == "dropped"
+        w.verify()
+
+    # (3, 8) An admitted fix whose table takes no resume; a later head; the item ends.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "building", "work")
+        later = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert [a.what for a in w.observe()] == ["evidence-refused"]
+        assert w.observe() == [] and triage(w.api) == [entry]
+        # Recorded on the timeline (a table that takes it): a fresh observer, after the item
+        # ended, files nothing for that head.
+        w.api.refused_answers = set()
+        fresh = w.again()
+        assert [a.what for a in fresh.run_once()] == ["evidence"]
+        w.api.admit_entry(entry, "merged", "terminal")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert w.again().run_once() == [] and triage(w.api) == [entry]
+        w.verify()
+
+    # (8) A legacy item admitted directly that has ended answered its head.
+    with world() as w:
+        head = w.github.push(w.repo, "main")
+        first_run = w.github.workflow_run(w.repo, w.workflow, "failure", head=head)
+        legacy = red_main.item_id(REPO, CI, first_run)
+        incident = {
+            "kind": "red-main",
+            "repository": REPO,
+            "workflow": CI,
+            "run": first_run,
+            "head": head,
+            "failed_at": "2026-01-01T00:00:00Z",
+        }
+        w.api.items[legacy] = FakeItem(
+            {
+                "id": legacy,
+                "project_id": PROJECT,
+                "lane": LANE,
+                "repository": REPO,
+                "title": "Red main",
+                "spec": {"incident": incident},
+            },
+            0,
+            "merged",
+            "terminal",
+        )
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=head)
+        assert w.observe() == [] and w.again().run_once() == [] and triage(w.api) == []
+        w.verify()
+
+    # (10) 350 merges since green: the newest 100, the failing head last with its title.
+    with world() as w:
+        green_head = w.github.push(w.repo, "main")
+        green = w.github.workflow_run(w.repo, w.workflow, "success")
+        for _ in range(349):
+            w.github.push(w.repo, "main")
+        head = w.github.push(w.repo, "main")
+        w.repo.messages[head] = "the failing merge"
+        red(w, head)
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        incident = w.api.backlog[entry]["spec"]["incident"]
+        assert incident["merges_total"] == 350 and incident["merges_complete"] is False
+        assert len(incident["merges"]) == red_main.MERGES
+        assert incident["merges"][-1] == {"sha": head, "title": "the failing merge"}
+        w.verify()
+
+    # (10) The comparison fails: the green baseline stays, the list is said incomplete.
+    with world() as w:
+        green_head = w.github.push(w.repo, "main")
+        green = w.github.workflow_run(w.repo, w.workflow, "success")
+        head = w.github.push(w.repo, "main")
+
+        def fails(*_: Any) -> Any:
+            raise GitHubError(502, "GET", "compare", "Bad Gateway")
+
+        monkeypatch.setattr(red_main.ActionsGitHub, "since", fails)
+        red(w, head)
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        incident = w.api.backlog[entry]["spec"]["incident"]
+        assert incident["last_green"] == {"run": green, "head": green_head}
+        assert incident["merges_complete"] is False and incident["merges"] == []
+
+
+def test_a_found_lane_resolves_a_project_and_a_binding_it_can_file_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sy-red-main-watch-sortyard review run 6 finding 4, reviewed again: a lane every-lane
+    found that takes several projects files in the one role-bindings gives a binding for; and
+    a binding copied from a canary-only watch, scoped to canary, gives way to its operator's
+    binding for the found lane's project (a listed lane's is refused by name)."""
+    images = (
+        '[images]\nworker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
+    )
+    head = 'version = 1\nresolver = "p"\nrunner-pool = "aks"\n'
+    lanes = {
+        "canary": load_lane(f'{head}lane = "canary"\n{images}[[repositories]]\nname = "{REPO}"\n'),
+        "sortyard": load_lane(
+            f'{head}lane = "sortyard"\nprojects = ["sortyard", "infra"]\n{images}'
+            '[[repositories]]\nname = "sortyard/sortyard"\nchecks = ["ci"]\n'
+        ),
+    }
+    text = (
+        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
+        'role-binding = "rb-canary"\non-behalf-of = "lead"\nsince = 2026-12-19T00:00:00Z\n'
+        '[every-lane]\nrole-binding = "rb-canary"\non-behalf-of = "lead"\n'
+        "since = 2026-12-19T00:00:00Z\n"
+        'role-bindings = { sortyard = "rb-sortyard" }\n'
+    )
+    watched = {w.lane: w for w in red_main.load_watches(text, lanes)}
+    assert (watched["sortyard"].project, watched["sortyard"].role_binding) == (
+        "sortyard",
+        "rb-sortyard",
+    )
+    assert watched["sortyard"].discovered and not watched["canary"].discovered
+
+    bindings = {
+        "rb-canary": {"principal": {"id": "op-red"}, "scope": {"kind": "project", "ref": "canary"}},
+        "rb-other": {"principal": {"id": "op-x"}, "scope": {"kind": "project", "ref": "sortyard"}},
+        "rb-red-sortyard": {
+            "principal": {"id": "op-red"},
+            "scope": {"kind": "project", "ref": "sortyard"},
+        },
+    }
+
+    class Rows:
+        def fetchall(self) -> list[tuple[str, dict[str, Any]]]:
+            return sorted(bindings.items())
+
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def execute(self, *_: Any) -> Rows:
+            return Rows()
+
+    def problem(_c: Any, _ws: str, binding: str, project: str) -> str | None:
+        ref = bindings[binding]["scope"]["ref"]
+        return None if ref == project else f"{binding}: scoped to project {ref!r}"
+
+    issued: list[str] = []
+    monkeypatch.setattr(auth, "_binding", lambda _c, b, _ws=None: bindings.get(b))
+    monkeypatch.setattr(auth, "admission_binding_problem", problem)
+
+    def issue(_c: Any, binding: str, *_: Any, **__: Any) -> auth.Issued:
+        issued.append(binding)
+        expires = datetime.now(UTC) + red_main.OperatorTokens.TTL
+        return auth.Issued("tok", binding, "operator", expires)
+
+    monkeypatch.setattr(auth, "issue_operator_token", issue)
+    found = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "lead", "sortyard", WS, True)  # type: ignore[arg-type,return-value]
+    found()
+    assert issued == ["rb-red-sortyard"]
+    listed = red_main.OperatorTokens(lambda: Conn(), "rb-canary", "lead", "sortyard", WS, False)  # type: ignore[arg-type,return-value]
+    with pytest.raises(ValueError, match="cannot file in project 'sortyard'"):
+        listed()
+    assert issued == ["rb-red-sortyard"]

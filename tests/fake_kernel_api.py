@@ -64,6 +64,7 @@ DEFAULTS = {
 SERVED = (
     "admitItem",
     "getProjectQueue",
+    "listItems",
     "getItem",
     "getItemTimeline",
     "requestItemChange",
@@ -250,6 +251,8 @@ class FakeKernelApi:
         self.violations: list[str] = []
         # Changes a reply before it is checked and sent: how a test makes the fake wrong.
         self.mutate: Callable[[str, Any], Any] | None = None
+        # Answers requestItemChange refuses (422), as for an item whose pinned table lists none.
+        self.refused_answers: set[str] = set()
         self.url = "http://fake.invalid"
         self._lock = threading.Lock()
         self._seq = 0
@@ -585,6 +588,33 @@ class FakeKernelApi:
             ]
         }
 
+    def _list_items(
+        self, params: Mapping[str, str], body: Any, role: str, project: str | None
+    ) -> tuple[int, Any]:
+        """Every item of the project, ended ones included, oldest first (one page)."""
+        if project is not None and params["project_id"] != project:
+            raise Refused(403, "the project is outside the token's scope")
+        listed = sorted(
+            (i for i in self.items.values() if i.admitted["project_id"] == params["project_id"]),
+            key=lambda item: item.position,
+        )
+        return 200, {
+            "items": [
+                {
+                    "id": item.admitted["id"],
+                    "title": item.admitted["title"],
+                    "milestone_id": None,
+                    "lane": item.admitted.get("lane"),
+                    "repository": item.admitted.get("repository"),
+                    "state": item.state,
+                    "state_kind": item.state_kind,
+                    "entered_at": WHEN,
+                }
+                for item in listed
+            ],
+            "next_cursor": None,
+        }
+
     def _get_item(
         self, params: Mapping[str, str], body: Any, role: str, project: str | None
     ) -> tuple[int, Any]:
@@ -620,6 +650,9 @@ class FakeKernelApi:
         item = self._item(params, project)
         if item.state_kind == "terminal":
             raise Refused(409, "the item has no running workflow", "no_workflow")
+        if body["answer"] in self.refused_answers:
+            # As the real handler answers an item whose pinned table lists no such answer.
+            raise Refused(422, f"the answer {body['answer']!r} does not fit", "answer")
         self._seq += 1
         request = {
             "id": f"req-{self._seq}",
