@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -105,7 +105,7 @@ def world(since: datetime = SINCE, routed: bool = False) -> Iterator[World]:
                 )
             return run
 
-        github.workflow_run = run_with_job  # type: ignore[method-assign]
+        setattr(github, "workflow_run", run_with_job)  # noqa: B010
         token = api.token("operator", PROJECT)
         watch = Watch(
             LANE,
@@ -146,7 +146,7 @@ SUMMARY = (
 
 def red(w: World, head: str, **kw: Any) -> int:
     """A red run of the workflow at `head`, whose job's log names one failing test."""
-    run = w.github.workflow_run(w.repo, w.workflow, "failure", head=head, bare=True, **kw)
+    run = FakeGitHub.workflow_run(w.github, w.repo, w.workflow, "failure", head=head, **kw)
     w.github.check(
         w.repo,
         head,
@@ -227,10 +227,11 @@ def test_red_main_on_the_sortyard_lane_files_one_urgent_fix_entry(tmp_path: path
         # A second workflow of the same commits fails a test of its own: not this incident's.
         publish = github.workflow(repo, ".github/workflows/publish.yml", "publish")
         tokens = {w.lane: api.token("operator", w.project) for w in watches}
-        apis = {
-            lane: KernelApi(api_url, WS, lambda token=token: token)
-            for lane, token in tokens.items()
-        }
+
+        def bearer(token: str) -> Callable[[], str]:
+            return lambda: token
+
+        apis = {lane: KernelApi(api_url, WS, bearer(token)) for lane, token in tokens.items()}
         observer = Observer(
             Apps(ActionsGitHub(APP_ID, PEM, base_url=github_url), {}), apis, watches
         )
@@ -321,8 +322,8 @@ def test_red_main_on_the_sortyard_lane_files_one_urgent_fix_entry(tmp_path: path
         # CASE 2: a later head, red with the same failing test: the entry is updated.
         later = github.push(repo, "main")
         again = failing(later)
-        acts = [(a.what, a.item, a.run) for a in observer.run_once()]
-        assert ("updated", entry_id, again) in acts
+        updated = [(a.what, a.item, a.run) for a in observer.run_once()]
+        assert ("updated", entry_id, again) in updated
         (entry,) = [e for e in backlog() if e["id"].startswith(red_main.PREFIX)]
         assert backlog()[0]["id"] == entry_id and entry["state"] == "open"
         incident = entry["spec"]["incident"]
