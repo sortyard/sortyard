@@ -102,7 +102,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [SY-DEC-042](../../DECISIONS.md#sy-dec-042--notifications-a-channel-port-outside-the-kernel-one-tap-answers-that-move-work-forward-or-hold-it-the-console-for-anything-destructive-2026-12-06) | 2026-12-06 | Notifications: a channel port outside the kernel, one-tap answers that move work forward or hold it, the console for anything destructive | 17, 8 | Decided, not built |
 | [SY-DEC-043](../../DECISIONS.md#sy-dec-043--the-one-pass-workflow-local-proof-one-review-one-fix-round-that-answers-every-finding-2026-12-07) | 2026-12-07 | The one-pass workflow: local proof, one review, one fix round that answers every finding | 5 | In force |
 | [SY-DEC-044](../../DECISIONS.md#sy-dec-044--the-estate-worker-image-ghcriononcelogicwalwarden-worker-is-built-for-every-worker-touching-pin-by-a-workflow-the-follower-dispatches-2026-12-10-the-original-sy-dec-032-number-collided-with-the-product-errors-record-on-main) | 2026-12-10 | The estate worker image (ghcr.io/noncelogic/walwarden-worker) is built for every worker-touching pin, by a workflow the follower dispatches | 14, ops | Built; held on package visibility |
-| [SY-DEC-048](../../DECISIONS.md#sy-dec-048--the-kernel-has-no-size-cap-its-import-boundary-stays-2026-12-20) | 2026-12-20 | The kernel has no size cap; its import boundary stays | 2, 17 | In force |
+| [SY-DEC-048](../../DECISIONS.md#sy-dec-048--the-kernel-is-its-import-boundary-2026-12-20) | 2026-12-20 | The kernel is its import boundary | 2, 17 | In force |
 
 SY-DEC-002, -003 and -025 do not appear in the log. SY-DEC-044 was first numbered SY-DEC-032,
 which collided with the product-errors record.

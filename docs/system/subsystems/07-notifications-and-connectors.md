@@ -151,7 +151,7 @@ sequenceDiagram
 ```
 
 Key rules from the design: the dispatcher is its own Deployment (`notify.enabled`) outside the
-counted packages ([(5).1](../../../DECISIONS.md#L5963)); it authenticates with the `notifier`
+kernel packages ([(5).1](../../../DECISIONS.md#L5963)); it authenticates with the `notifier`
 role and is never given an operator token ([(5).4](../../../DECISIONS.md#L6073)); one-tap answers
 only move work forward or hold it; withdraw, credential and role changes open the console and
 need a fresh second factor ([context](../../../DECISIONS.md#L4670)); blast radius of a
