@@ -1382,3 +1382,94 @@ def test_a_red_merge_of_a_landing_fix_is_filed_once_it_ends_and_a_lost_rank_is_r
         assert w.api.backlog[first_entry]["rank"] < w.api.backlog[second]["rank"]
         assert fresh.run_once() == [] and w.again().run_once() == []
         w.verify()
+
+
+def test_review_run_6_finding_1_of_sy_red_main_finding_74dc_later_run_is_on_the_item() -> None:
+    """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f-finding-74dc1fa78302283b review run
+    6, finding 1 (admitted-fix-ignores-later-verdicts), through the observer and read back as a
+    caller reads the item (getItem, getItemTimeline). A later red head of an admitted fix, or of
+    a triage item the release before admitted, is put on the item itself while it is queued
+    (amendItem): getItem's spec names the head and the run, and the timeline has the `amend`
+    Event that wrote it, besides the backlog record. Once, in a fresh observer too. An item in
+    work takes no amendment: the record alone holds it, and the act says so."""
+    from tests.fake_kernel_api import FakeItem
+
+    def amend_events(w: World, item: str) -> list[dict[str, Any]]:
+        timeline = w.observer.apis[LANE].timeline(item)
+        return [e for e in timeline if e["transition"]["name"] == "amend"]
+
+    # An admitted fix, queued: the later run is on the item.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry)  # admitted, queued
+        later = w.github.push(w.repo, "main")
+        run = w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert [(a.what, a.item, a.run, a.detail) for a in w.observe()] == [
+            ("evidence", entry, run, "on the item")
+        ]
+        incident = w.observer.apis[LANE].item(entry)["spec"]["incident"]
+        assert incident["heads"][-1] == later and incident["head"] != later
+        assert [r["run"] for r in incident["later_runs"]] == [run]
+        (event,) = amend_events(w, entry)
+        assert f"run {run}" in event["facts"]["reason"] and later in event["facts"]["reason"]
+        assert w.observe() == [] and w.again().run_once() == []
+        assert len(amend_events(w, entry)) == 1 and len(records(w.api)) == 1
+        assert w.api.seen("requestItemChange") == []
+        w.verify()
+
+    # A triage item the release before admitted, queued: the same; its amended heads are read
+    # back from the item itself.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        head = w.github.push(w.repo, "main")
+        first = w.github.workflow_run(w.repo, w.workflow, "failure", head=head)
+        legacy = red_main.item_id(REPO, CI, first)
+        spec = {
+            "outcome": "main green",
+            "acceptance": [{"name": "ci", "test": "tests/test_ci.py"}],
+            "incident": {
+                "kind": "red-main",
+                "repository": REPO,
+                "workflow": CI,
+                "run": first,
+                "head": head,
+                "failed_at": "2026-01-01T00:00:00Z",
+            },
+        }
+        w.api.items[legacy] = FakeItem(
+            {
+                "id": legacy,
+                "project_id": PROJECT,
+                "lane": LANE,
+                "repository": REPO,
+                "title": "Red main",
+                "spec": spec,
+            },
+            0,
+        )
+        later = w.github.push(w.repo, "main")
+        run = w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        assert [(a.what, a.item, a.detail) for a in w.observe()] == [
+            ("evidence", legacy, "on the item")
+        ]
+        assert w.observer.apis[LANE].item(legacy)["spec"]["incident"]["heads"] == [later]
+        assert len(amend_events(w, legacy)) == 1
+        assert w.again().run_once() == [] and len(amend_events(w, legacy)) == 1
+        w.verify()
+
+    # An admitted fix in work: no amendment is taken; the backlog record holds it, said so.
+    with world() as w:
+        w.api.refused_answers = {"resume"}
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry, "building", "work")
+        later = w.github.push(w.repo, "main")
+        w.github.workflow_run(w.repo, w.workflow, "failure", head=later)
+        ((what, detail),) = [(a.what, a.detail) for a in w.observe()]
+        assert what == "evidence" and "backlog record only" in detail
+        assert w.api.seen("amendItem") == [] and len(records(w.api)) == 1
+        w.verify()

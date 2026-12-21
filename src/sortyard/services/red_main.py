@@ -26,7 +26,11 @@ for the workflow and the entry is not changed. A red run on a later head is reco
 evidence, once, on the backlog: an evidence record (`createBacklogEntry`, parked, so the feeder
 never admits it, then dropped at once) whose incident names the head and the item that answers
 it (`answered_by`). It is never a fix of its own; it is read back each pass, so the head is
-never filed again, after the item ended and after a restart too. Nothing is recorded while the
+never filed again, after the item ended and after a restart too. While the item is queued the
+run is put on the item itself as well (`amendItem`: its incident's `heads` and `later_runs`, and
+the `amend` Event on its timeline), so getItem and getItemTimeline show it (SY-DEC-014). An item
+in work takes no amendment, and every answer the shipped table offers it moves it, so there the
+backlog record alone holds the evidence; the act says so. Nothing is recorded while the
 item is landing (its state is the merge adapter's, read fresh after the run) or has ended: the
 failing head may be the fix's own merge, which is filed as a fix of its own once the item ends.
 (The shipped state table takes no `resume` for an item in work: requestItemChange answers 422,
@@ -103,6 +107,7 @@ binding confined to a project other than the watch's is refused by name before a
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import logging
@@ -528,6 +533,11 @@ class KernelApi:
 
     def drop(self, entry: str, reason: str) -> None:
         self._ok("POST", self._entry_path(entry) + "/drop", {"reason": reason})
+
+    def amend(self, item: str, spec: Mapping[str, Any], reason: str) -> None:
+        """amendItem: the item's spec, whole, as its next input version (a queued item only)."""
+        path = f"/items/{urllib.parse.quote(item, safe='')}/inputs"
+        self._ok("POST", path, {"reason": reason, "spec": dict(spec)})
 
     def request(self, item: str, answer: str, reason: str) -> None:
         path = f"/items/{urllib.parse.quote(item, safe='')}/requests"
@@ -1021,10 +1031,11 @@ class Observer:
                 continue
             key = (str(incident["repository"]), str(incident["workflow"]))
             head = str(incident.get("head", ""))
+            amended = [str(h) for h in incident.get("heads") or () if h]
             if doc.get("state_kind") == "terminal":
-                self._ended(api, name, key, [head])
+                self._ended(api, name, key, [head, *amended])
                 continue
-            more = self._evidence_heads(api, name)
+            more = [*amended, *self._evidence_heads(api, name)]
             self.answered.update((*key, h) for h in [head, *more] if h)
             found.setdefault(
                 key,
@@ -1162,6 +1173,7 @@ class Observer:
         doc = api.item(here.item)
         if doc.get("state") in LANDING or doc.get("state_kind") == "terminal":
             return []
+        on_item = self._on_item(api, doc, here, run)
         body = admission(watch, repository, run)
         path = _safe(_PATH, run.workflow.path, "the workflow")
         head = _safe(_SHA, run.head, "a later head")
@@ -1185,7 +1197,49 @@ class Observer:
         self.listed.add(body["id"])
         self.answered.add((repository, run.workflow.path, run.head))
         self._drop_record(api, body["id"], here.item)
-        return [Act("evidence", repository, run.workflow.path, here.item, run.id)]
+        detail = "on the item" if on_item else "item in work: on the backlog record only"
+        return [Act("evidence", repository, run.workflow.path, here.item, run.id, detail)]
+
+    def _on_item(self, api: KernelApi, doc: Mapping[str, Any], here: Open, run: Run) -> bool:
+        """The later failing run put on the item itself while it is queued (amendItem): its
+        spec's incident names the head (`heads`) and the run (`later_runs`), so getItem shows
+        it and the item's timeline has the `amend` Event that wrote it (SY-DEC-014: evidence on
+        the item). An item in work takes no amendment (409) and no request that changes
+        nothing (the shipped table's answers all move it): its evidence is the backlog record
+        alone. Whether the item now carries it."""
+        spec = doc.get("spec")
+        if doc.get("state_kind") != "queue" or not isinstance(spec, dict):
+            return False
+        incident = spec.get("incident")
+        if not isinstance(incident, dict):
+            return False
+        heads = [str(h) for h in incident.get("heads") or () if h]
+        if run.head in heads:
+            return True  # amended before (a pass whose record was not filed)
+        made: dict[str, Any] = copy.deepcopy(spec)
+        made["incident"]["heads"] = list(dict.fromkeys([*heads, run.head]))
+        made["incident"]["later_runs"] = [
+            *(incident.get("later_runs") or ()),
+            {
+                "run": run.id,
+                "head": run.head,
+                "url": run.url,
+                "failed_at": run.created_at.isoformat().replace("+00:00", "Z"),
+            },
+        ]
+        reason = (
+            f"{EVIDENCE.format(run=run.id)}: {_safe(_PATH, run.workflow.path, 'the workflow')} "
+            f"failed again on the default branch at {_safe(_SHA, run.head, 'a later head')}, "
+            f"while this item answers the failure (run {here.run})."
+        )
+        try:
+            api.amend(here.item, made, reason)
+        except ApiError as error:
+            if error.status not in (409, 422, 503):
+                raise
+            log.warning("evidence for item %s not on the item: %s", here.item, error)
+            return False
+        return True
 
     def _drop_record(self, api: KernelApi, entry: str, item: str) -> None:
         """An evidence record is dropped (it is parked until then); one dropped already, or

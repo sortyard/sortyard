@@ -68,6 +68,7 @@ SERVED = (
     "getItem",
     "getItemTimeline",
     "requestItemChange",
+    "amendItem",
     "claimDeliveries",
     "recordDeliveryOutcome",
     "submitNotificationAnswer",
@@ -679,6 +680,49 @@ class FakeKernelApi:
             "item_id": item.admitted["id"],
             "answer": body["answer"],
             "reason": body["reason"],
+        }
+
+    def _amend_item(
+        self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None
+    ) -> tuple[int, Any]:
+        """As the real handler: an item not in its queue refuses (409 in_work); the new spec,
+        whole, is the next input version, and the timeline gets one `amend` Event."""
+        item = self._item(params, project)
+        if item.state_kind != "queue":
+            raise Refused(409, f"item {params['item_id']!r} is in work", "in_work")
+        version = getattr(item, "version", 1)
+        if "spec" in body and body["spec"] != item.admitted["spec"]:
+            before = item.admitted["spec"]
+            item.admitted = {**item.admitted, "spec": body["spec"]}
+            version += 1
+            item.version = version  # type: ignore[attr-defined]
+            self._seq += 1
+            item.events.append(
+                {
+                    "id": f"evt-{self._seq}",
+                    "workspace_id": self.workspace,
+                    "seq": self._seq,
+                    "ts": WHEN,
+                    "actor": {"kind": "operator", "id": "op"},
+                    "object": {"kind": "item", "id": item.admitted["id"]},
+                    "transition": {"name": "amend", "from": item.state, "to": item.state},
+                    "facts": {
+                        "cause": "amend",
+                        "reason": body["reason"],
+                        "changed": {"spec": {"from": before, "to": body["spec"]}},
+                    },
+                    "refs": [],
+                }
+            )
+        return 200, {
+            "item_id": item.admitted["id"],
+            "version": version,
+            "inputs": {
+                "spec": item.admitted["spec"],
+                "scope": None,
+                "blocked_by": sorted(set(item.admitted.get("blocked_by", []))),
+                "priority": None,
+            },
         }
 
     # The notifier's operations.
