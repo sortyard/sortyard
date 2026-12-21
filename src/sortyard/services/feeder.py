@@ -19,8 +19,9 @@ An entry is ready when:
   the first of the lane file's `runners` (sy-runner-defaults-from-lane), and is fed when that
   is one the feeder takes. It admits naming the runner it chose the entry by, and the API
   refuses (409) to admit it on another, so a lane file the API reads newer than this feeder
-  (its default changed to local-agent) never starts work a person takes. One with `runner = "local-agent"` (design, security, credentials,
-  installs: work a person or a local agent does) is never admitted by the feeder.
+  (its default changed to local-agent) never starts work a person takes. One with
+  `runner = "local-agent"` (design, security, credentials, installs: work a person or a
+  local agent does) is never admitted by the feeder.
   The runner is set like any other part of the entry (updateBacklogEntry, `spec.runner`).
   The backlog refuses an entry whose lane runs no runner matching its spec.runner, unless it
   is parked, and a read of one entry says whether it is admittable and
