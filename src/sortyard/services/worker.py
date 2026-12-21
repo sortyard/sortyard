@@ -2136,7 +2136,11 @@ def _fixed_result(
         codes.append(code)
         if reason:
             reasons[str(n)] = reason[:TEXT_LIMIT]
-        if finding.get("kind") in BLOCKING and kind not in SETTLED:
+        # A held finding marked blocking for a person (an unreadable verify round's) blocks as a
+        # security or data-loss one does, whatever its kind (sy-held-findings-by-id).
+        if (finding.get("kind") in BLOCKING or finding.get("blocking") is True) and (
+            kind not in SETTLED
+        ):
             unresolved.append(n)
     outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
     result: dict[str, Any] = {"outcome": outcome, "head": head}

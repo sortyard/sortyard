@@ -707,6 +707,8 @@ class Items:
             record: dict[str, Any] = {k: str(f[k]) for k in whole if f.get(k) is not None}
             if isinstance(f.get("reports"), list):
                 record["reports"] = [r for r in f["reports"] if isinstance(r, dict)]
+            if f.get("blocking") is True:  # marked blocking for a person (an unreadable verify)
+                record["blocking"] = True
             # Each with its held ID: the one the lane gave it when it was first held, or, on a
             # record before held IDs, one by its run and place in the report.
             record["id"] = (

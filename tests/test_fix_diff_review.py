@@ -3809,10 +3809,21 @@ def test_the_open_set_is_the_whole_held_record_kept_by_an_unreadable_hold_and_a_
         )
         found = items.last_findings(WS, "ITEM-1")
         assert found == [upgraded, ordinary], found
+        # An unreadable verify round's mark (`blocking`, held_for_person) is kept with the record.
         books.record(transition(3, "reviewing", from_state="escalated", cause="decision"))
+        marked = [{**upgraded, "blocking": True}, {**ordinary, "blocking": True}]
         books.record(
             transition(
-                4,
+                4, "escalated", from_state="reviewing", from_kind="work", cause="outcome",
+                outcome="result-unreadable",
+                detail={"cause": "result-unreadable", "held_open": marked},
+            )
+        )  # fmt: skip
+        assert items.last_findings(WS, "ITEM-1") == marked
+        books.record(transition(5, "reviewing", from_state="escalated", cause="decision"))
+        books.record(
+            transition(
+                6,
                 "decision",
                 from_state="reviewing",
                 from_kind="work",
@@ -3825,10 +3836,10 @@ def test_the_open_set_is_the_whole_held_record_kept_by_an_unreadable_hold_and_a_
                 },
             )
         )
-        assert [f["id"] for f in items.last_findings(WS, "ITEM-1")] == ["H2.1", "H4.1"]
+        assert [f["id"] for f in items.last_findings(WS, "ITEM-1")] == ["H2.1", "H6.1"]
         books.record(
             transition(
-                5,
+                7,
                 "fixing",
                 from_state="decision",
                 cause="decision",
@@ -4006,12 +4017,12 @@ def test_an_unknown_id_in_a_verify_rounds_new_report_answers_nothing_for_a_perso
     assert read is not None and verify_bounded(read, _VERIFY_STAY) == read
 
 
-def test_an_unreadable_verify_verdict_keeps_its_reports_blocking_re_raises() -> None:
-    """blocking-reraise-loses-its-report (3): an unreadable verify verdict carries the current
-    report's blocking re-raise of a held ID (the held finding blocking with that report, the
-    earlier report beside it) and its new blocking findings, not only the round's recorded
-    findings."""
-    from sortyard.lane.worker import verify_bounded
+def test_an_unreadable_verify_verdict_carries_the_held_set_unchanged_and_blocking() -> None:
+    """blocking-reraise-loses-its-report (person's direction, 2026-12-21): an unreadable verify
+    verdict never rebuilds held_open from what it says. The round's held findings are carried
+    as they were held, each kind kept and each marked blocking for the person, and the result
+    names the kept log of the Job by the report's digest."""
+    from sortyard.lane.worker import blocks, verify_bounded
 
     stay = {
         **_VERIFY_STAY,
@@ -4031,14 +4042,25 @@ def test_an_unreadable_verify_verdict_keeps_its_reports_blocking_re_raises() -> 
         "detail": {"head": HELD, "fixed": "00", "held_checked": "x", "held_unknown": 1,
                    "held_named": ["H9.9"], "new": [again, new]},
     }  # fmt: skip
-    out = verify_bounded(read, stay)
+    log = {"job": "sy-job", "dispatch": 4, "sha256": "ab" * 32}
+    out = verify_bounded(read, stay, log)
     assert out is not None and out["outcome"] == "result-unreadable", out
+    assert out["detail"]["person_only"] is True
     held = out["detail"]["held_open"]
-    assert [f.get("id") for f in held] == ["H3.0", "H3.1", None], held
-    assert held[1]["kind"] == "data-loss" and held[1]["file"] == "src/a.py"
-    assert held[1]["reports"] == [{"kind": "other", "text": "A name."}]
-    assert held[2]["key"] == "fresh" and held[2]["file"] == "src/b.py"
-    assert [f.get("id") for f in out["detail"]["findings"]] == ["H3.0", "H3.1", None]
+    assert [(f["id"], f["kind"], f["text"]) for f in held] == [
+        ("H3.0", "security", "A token."),
+        ("H3.1", "other", "A name."),
+    ], held
+    assert all(blocks(f) for f in held) and out["detail"]["findings"] == held
+    assert out["detail"]["log"] == log and "ab" * 32 in out["detail"]["reason"]
+    # The next review: an approval that leaves the ordinary, blocking-marked finding unanswered
+    # holds for a person, never merges (treated as at least data-loss).
+    from sortyard.lane.worker import fix_diff_bounded
+
+    takes = ["approved", "findings", "unanswered-after-fix", "result-unreadable"]
+    approval = {"outcome": "approved", "detail": {"head": HELD, "held_answers": {"H3.0": "fixed"}}}
+    after = fix_diff_bounded(approval, held, takes, "H5.")
+    assert after is not None and after["outcome"] != "approved", after
 
 
 def test_a_repeat_finding_keeps_the_whole_held_report_for_its_designer() -> None:
@@ -4250,3 +4272,58 @@ def test_an_overflowing_verify_report_with_a_data_loss_re_raise_goes_to_a_person
     assert out["detail"]["person_only"] is True and out["detail"]["fix_diff"]["partial"] is True
     assert [f.get("id") for f in out["detail"]["held_open"]] == ["H3.0", "H3.1"]
     assert out["detail"]["held_open"][1]["kind"] == "other"  # the held record, not a guess
+
+
+def test_an_oversized_verify_result_with_a_data_loss_re_raise_goes_to_a_person_all_blocking() -> (
+    None
+):
+    """blocking-reraise-loses-its-report (person's direction, 2026-12-21), through the launcher:
+    a verify Job whose report does not fit the termination message (its whole report, with a
+    data-loss re-raise of an ordinary held finding, in the kept log by its digest) ends at a
+    person, result-unreadable and person-only; every held finding of the item is carried
+    unchanged and blocking, never rebuilt from the log; and the result links the kept log by
+    the digest the message names. A result too big even for its digest goes the same way."""
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from sortyard.lane.worker import blocks, job_name
+    from sortyard.services import worker as job
+    from tests.test_lane_worker import HEAD, TENANT, call, world
+
+    recorded = [
+        {"id": "H3.0", "key": "leak", "kind": "security", "text": "A token."},
+        {"id": "H3.1", "key": "name", "kind": "other", "text": "A name."},
+    ]
+    again = {"id": "H3.1", "key": "name", "kind": "data-loss", "text": "Rows lost.",
+             "file": "src/a.py", "repository": "o/r"}  # fmt: skip
+    noise = [{"key": f"n{n}", "kind": "other", "text": "x" * 400} for n in range(40)]
+    answer = {"verdict": "verify", "fixed": {"H3.0": True, "H3.1": False},
+              "new": [*noise, again], "evidence": ["d"]}  # fmt: skip
+    final, text = job._packed(job._verdict(json.dumps(answer), HEAD, ["H3.0", "H3.1"]))
+    sent = json.loads(text)
+    assert sent["outcome"] == "result-unreadable" and isinstance(final, job.Whole), sent
+    digest = sent["full"]["sha256"]
+    log = [(RESULT_CONTAINER, job.FULL_MARKER + job.full_line(final.whole))]
+    for message in (text, json.dumps({k: v for k, v in sent.items() if k != "full"})):
+        with world() as w:
+            launcher = w.launcher()
+            launcher._full_log = lambda *_: log
+            detail = {"head": HEAD, "recorded": recorded,
+                      "outcomes": ["approved", "findings", "result-unreadable"]}  # fmt: skip
+            stay = call("ITEM-1", "reviewing", 4, detail=detail)
+            launcher.launch(stay)
+            name = job_name(TENANT, "ITEM-1", 4)
+            w.cluster.finish(name, message)
+            said = launcher.observe(stay)
+        assert said is not None and said["outcome"] == "result-unreadable", said
+        got = said["detail"]
+        assert got["person_only"] is True and got["cause"] == "result-unreadable", got
+        held = got["held_open"]
+        assert [(f["id"], f["kind"], f["text"]) for f in held] == [
+            ("H3.0", "security", "A token."),
+            ("H3.1", "other", "A name."),
+        ], held
+        assert all(blocks(f) for f in held) and got["findings"] == held
+        want = digest if "full" in json.loads(message) else None
+        assert got["log"]["job"] == name and got["log"]["dispatch"] == 4
+        if want is not None:
+            assert got["log"]["sha256"] == want and want in got["reason"]
+        assert "approved" not in json.dumps(got)
