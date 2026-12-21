@@ -1229,6 +1229,11 @@ def test_red_main_upgraded_with_canary_only_values_watches_every_lane_with_requi
     assert set(watched) == listed | {"sortyard"}
     assert watched["sortyard"].role_binding == WATCHED["roleBinding"]
     assert watched["sortyard"].on_behalf_of == WATCHED["onBehalfOf"]
+    docs = render(*values(everyLane={"roleBindings": {"sortyard": "rb-sortyard"}}))
+    deploy = keyed(docs)[("Deployment", "sy-sortyard-red-main")]
+    started = as_started(docs, deploy, "red-main", tmp_path, secrets)
+    bound = {w.lane: w.role_binding for w in red_main.build(started)[0].watches}
+    assert bound == {"walwarden": WATCHED["roleBinding"], "sortyard": "rb-sortyard"}
     docs = render(*values(everyLane={"enabled": False}))
     deploy = keyed(docs)[("Deployment", "sy-sortyard-red-main")]
     started = as_started(docs, deploy, "red-main", tmp_path, secrets)

@@ -474,6 +474,8 @@ redMain:
     #   onBehalfOf: red-main-operator
     #   since: "2026-12-19T00:00:00Z"
     #   project: ""         # optional
+    #   roleBindings: {}    # optional: a binding per project ({project: binding}), for a
+    #                       # project the roleBinding (confined to another) cannot file in
     #   riskTier: medium    # optional
   resources:
     requests:

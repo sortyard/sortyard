@@ -44,6 +44,13 @@ off, and what it leaves out it takes from the first listed lane (sy-red-main-wat
 {{- with $every.project }}
 {{- $watch = printf "%sproject = %s\n" $watch (toJson .) }}
 {{- end }}
+{{- with $every.roleBindings }}
+{{- $pairs := list }}
+{{- range $project, $binding := . }}
+{{- $pairs = append $pairs (printf "%s = %s" (toJson $project) (toJson $binding)) }}
+{{- end }}
+{{- $watch = printf "%srole-bindings = { %s }\n" $watch (join ", " $pairs) }}
+{{- end }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
