@@ -32,6 +32,12 @@ of an action it takes carries the flag). A service account gets its token from
 ``issueServiceAccountToken`` instead and carries no ``--on-behalf-of``. The binding, its operator,
 the workspace and its projects come from ``sortyard-api --bootstrap FILE``
 (sortyard.api.bootstrap): it creates what a declaration file names and the database lacks.
+
+Acting identity credential (lead decision 2026-12-21): ``sortyard-api --issue-identity-token
+<identity-id> --ttl <seconds>`` prints a bearer token bound to one acting identity. A request with
+it acts as the identity, on behalf of its principal, with the identity's rights intersected with
+its principal's membership (as an acting identity through a session does); it is refused once the
+identity is revoked or its principal leaves the workspace. It is not a break-glass token.
 """
 
 from __future__ import annotations
@@ -774,6 +780,27 @@ def issue_operator_token(
     return 0
 
 
+def issue_identity_token(config: Config, identity_id: str, ttl_seconds: int) -> int:
+    """Print a bearer token bound to one acting identity (lead decision 2026-12-21): an agent
+    holding it acts as that identity, on behalf of its principal, with the identity's rights
+    intersected with its principal's membership (`auth.issue_identity_token`)."""
+    lifetime = min(ttl_seconds, config.token_ttl_seconds)
+    if lifetime <= 0:
+        print(
+            f"sortyard-api: token lifetime must be positive (got {lifetime} seconds)",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        with psycopg.connect(config.conninfo()) as conn:
+            issued = auth.issue_identity_token(conn, identity_id, lifetime)
+    except (ValueError, psycopg.Error) as exc:
+        print(f"sortyard-api: {exc}", file=sys.stderr)
+        return 1
+    print(issued.token)
+    return 0
+
+
 def declare_owner(
     config: Config, workspace_id: str, issuer: str, email: str, subject: str, ttl_seconds: int
 ) -> int:
@@ -863,6 +890,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "(the interim bootstrap/break-glass operator credential until OIDC sessions); needs "
         "--on-behalf-of naming the accountable human",
     )
+    commands.add_argument(
+        "--issue-identity-token",
+        metavar="IDENTITY_ID",
+        help="print a bearer token bound to one acting identity and exit: an agent holding it "
+        "acts as the identity, on behalf of its principal, with the identity's rights "
+        "intersected with its principal's; refused once the identity is revoked or its "
+        "principal leaves the workspace",
+    )
     parser.add_argument(
         "--on-behalf-of",
         default="",
@@ -876,7 +911,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=auth.OPERATOR_TTL_SECONDS,
         metavar="SECONDS",
-        help="lifetime of a token from --issue-operator-token (default 43200)",
+        help="lifetime of a token from --issue-operator-token or --issue-identity-token "
+        "(default 43200)",
     )
     commands.add_argument(
         "--declare-owner",
@@ -925,6 +961,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.subject,
             args.claim_ttl,
         )
+    if args.issue_identity_token is not None:
+        if not args.issue_identity_token:
+            parser.error("--issue-identity-token needs an acting identity id")
+        return issue_identity_token(Config.from_env(), args.issue_identity_token, args.ttl)
     if args.issue_operator_token is not None:
         if not args.issue_operator_token:
             parser.error("--issue-operator-token needs a role binding id")
