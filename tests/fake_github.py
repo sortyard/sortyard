@@ -401,6 +401,9 @@ class FakeGitHub:
         self.requests: list[Seen] = []
         # GraphQL calls (outside the REST description): (operation, variables, status, reply).
         self.graphql: list[tuple[str, dict[str, Any], int, Any]] = []
+        # GraphQL errors of the next enqueues GitHub takes, each answered as a partial reply:
+        # the head enqueued, `enqueuePullRequest` answered, a field of its entry an error.
+        self.partial_enqueues: list[list[dict[str, Any]]] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
         # Changes a reply before it is checked and sent: how a test makes the fake wrong.
@@ -819,6 +822,10 @@ class FakeGitHub:
             base = repo.refs[f"refs/heads/{pull.base}"]
             pull.queued, pull.queue_state = self.commit(repo, [base, pull.head]), "QUEUED"
         entry = self._queue_of(repo, pull)["mergeQueueEntry"]
+        if self.partial_enqueues:
+            errors = self.partial_enqueues.pop(0)
+            partial = {"enqueuePullRequest": {"mergeQueueEntry": None}}
+            return answer(200, {"data": partial, "errors": errors})
         return answer(200, {"data": {"enqueuePullRequest": {"mergeQueueEntry": entry}}})
 
     def _queue_of(self, repo: FakeRepo, pull: FakePull) -> dict[str, Any]:

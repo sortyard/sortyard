@@ -905,7 +905,10 @@ class HttpGitHub:
         return self._read(shape, "PUT", path, token, body={"sha": head, "merge_method": method})
 
     def _graphql(self, token: Token, query: str, variables: Mapping[str, Any]) -> Any:
-        """One GraphQL call; GitHub's `errors` (answered with 200) are a `GitHubError` 422."""
+        """One GraphQL call; GitHub's `errors` (answered with 200) are a `GitHubError`: a 422
+        (a refusal) only when the reply carries no data at all, every field of it null; a
+        partial reply (`errors` beside a field GitHub did answer: a mutation it took, say) is
+        no refusal, and is a 0 (the answer does not say what happened)."""
         body = {"query": query, "variables": dict(variables)}
         reply = self._call("POST", GRAPHQL, token.value, body=body)
         errors = reply.get("errors") if isinstance(reply, Mapping) else None
@@ -916,7 +919,13 @@ class HttpGitHub:
             # A reply's text, redacted as a REST error's is (`reply`): it may echo a credential
             # this client never held, opaque and of no known shape.
             shown = _redacted(said[:REDACTED_TEXT], known, reply=True)
-            raise GitHubError(422, "POST", GRAPHQL, shown[:300])
+            data = reply.get("data") if isinstance(reply, Mapping) else None
+            # GitHub took part of it (sy-merge-queue-retry-reenqueue, review run 6 finding 0):
+            # an `enqueuePullRequest` it accepted, with an error in a field of its answer, is
+            # not read as a refusal, which would clear the head's saved enqueue.
+            answered = isinstance(data, Mapping) and any(v is not None for v in data.values())
+            status = 0 if answered or (data is not None and not isinstance(data, Mapping)) else 422
+            raise GitHubError(status, "POST", GRAPHQL, shown[:300])
         if not isinstance(reply, Mapping) or not isinstance(reply.get("data"), Mapping):
             raise GitHubError(0, "POST", GRAPHQL, "the reply does not have the shape")
         return reply["data"]
