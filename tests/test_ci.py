@@ -831,15 +831,25 @@ def test_ci_red_checks_through_the_lane_the_fix_job_s_brief_names_tests_jobs_and
     assert "ghp_" not in masked["test"] and len(masked["test"]) <= 300
 
 
+CI_APP = {"id": 15368, "slug": "github-actions"}
+
+
 def test_ci_a_successful_suite_of_another_app_finishing_later_does_not_hide_the_red_run() -> None:
-    """The lane's CI is the suite of its required check: another suite on the head (another
-    App's check, finishing after the red run) is never the run the brief reads."""
+    """The lane's CI is the suite of its required check, from the App branch protection requires
+    of it: another App's suite reporting the same required context, successful and finishing
+    after the red run, is never the run the brief reads."""
 
     def other_app_later(g: Any, head: str) -> None:
         g.fake.protect(g.repo, "main", ["test"])
-        g.fake.check(g.repo, head, "deploy-preview", "success", log=b"ok\n", workflow_run=88)
+        g.repo.required_apps["test"] = CI_APP["id"]
+        for run in g.repo.runs[head]:
+            run["app"] = dict(CI_APP)
+        other = {"id": 99001, "slug": "another-ci"}
+        g.fake.check(
+            g.repo, head, "test", "success", log=b"ok\n", again=True, workflow_run=88, app=other
+        )
 
-    made, _, _ = _fix_brief(
+    made, _, fake = _fix_brief(
         "fixing-checks",
         RED,
         [
@@ -849,6 +859,9 @@ def test_ci_a_successful_suite_of_another_app_finishing_later_does_not_hide_the_
         arrange=other_app_later,
     )
     assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert made["ci"]["failed_jobs"] == ["pytest (1/4)", "test"]
+    assert BRIEF_X in made["text"]
+    assert len(fake.seen(LOG_OP)) == 2  # the red suite's failed jobs' logs, read
 
 
 def test_ci_two_jobs_sharing_a_name_in_one_run_are_both_read() -> None:
@@ -873,6 +886,45 @@ def test_ci_two_jobs_sharing_a_name_in_one_run_are_both_read() -> None:
     ]
     paths = [seen.path for seen in fake.seen(LOG_OP)]
     assert len(paths) == len(set(paths)) == 2, paths
+
+
+def test_ci_a_same_named_job_starting_after_another_ended_in_one_attempt_is_its_own_job() -> None:
+    """A job that starts after a same-named job of the same workflow attempt ended is a second
+    job, not a re-run: the first one's failure and the second one's timeout are both in the
+    brief, each log read."""
+
+    def after(g: Any, head: str) -> None:
+        log = b"2026-12-20T09:00:00Z running\n"
+        g.fake.check(g.repo, head, "pytest", "timed_out", log=log, again=True, workflow_run=77)
+
+    made, _, fake = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+        arrange=after,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest"}]
+    assert made["ci"]["timed_out"] == ["pytest"]
+    assert len({seen.path for seen in fake.seen(LOG_OP)}) == 2
+
+
+def test_ci_a_job_re_run_in_a_later_attempt_stands_for_its_earlier_run() -> None:
+    """A job re-run (a later attempt of the same workflow run) replaces its earlier run: the
+    earlier run's failure is not the head's any more."""
+
+    def rerun(g: Any, head: str) -> None:
+        log = _actions_log(f"FAILED {BRIEF_Y} - KeyError")
+        g.fake.check(
+            g.repo, head, "pytest", "failure", log=log, again=True, workflow_run=77, attempt=2
+        )
+
+    made, _, _ = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+        arrange=rerun,
+    )
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_Y, "job": "pytest"}]
 
 
 def test_ci_a_log_that_breaks_after_its_failures_keeps_them_and_says_why() -> None:
@@ -902,6 +954,28 @@ def test_ci_failures_past_the_cap_are_counted_in_the_brief() -> None:
     )
     assert len(made["ci"]["failed_tests"]) == CI_TESTS
     assert made["ci"]["more"]["failed_tests"] == "12 more, not listed"
+
+
+def test_ci_a_failure_on_a_line_too_long_to_read_whole_is_counted_in_the_brief() -> None:
+    """A FAILED line whose parameter runs past what a line is read by (cut before its closing
+    bracket) names a failure the brief does not list: the brief says one more, never nothing."""
+    from sortyard.services.check_output import LINE_HEAD
+
+    long = f"FAILED tests/test_big.py::test_p[{'x' * (LINE_HEAD + 10)}] - x"
+    made, _, _ = _fix_brief("fixing-checks", RED, [("pytest (1/4)", "failure", _actions_log(long))])
+    assert made["ci"]["failed_tests"] == []
+    assert made["ci"]["more"]["failed_tests"] == "1 more, not listed"
+
+
+def test_ci_distinct_tests_sharing_their_first_characters_are_each_listed() -> None:
+    """Two test ids alike in their first 300 characters are two tests: each is in the brief."""
+    stem = "tests/test_long.py::test_p[" + "y" * 320
+    made, _, _ = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest (1/4)", "failure", _actions_log(f"FAILED {stem}a]", f"FAILED {stem}b]"))],
+    )
+    assert len(made["ci"]["failed_tests"]) == 2
 
 
 def test_ci_a_launch_called_again_once_its_brief_is_written_reads_no_ci_again() -> None:
@@ -950,6 +1024,25 @@ def test_ci_github_answering_502_to_every_check_listing_never_holds_the_launch()
     began = time.monotonic()
     made, _, _ = _fix_brief(
         "fixing-checks", RED, [("pytest (1/4)", "failure", b"x\n")], arrange=down
+    )
+    assert time.monotonic() - began < CI_SECONDS + 5
+    assert "CI failures could not be read in full: CI on the head was not read" in made["text"]
+
+
+def test_ci_github_answering_slowly_dripping_502s_never_holds_the_launch() -> None:
+    """A GitHub whose 502 replies drip their bodies (never idle long enough for a socket
+    timeout), to the branch read and every try of it: the read ends within its own budget."""
+    import time
+
+    from sortyard.services.check_output import CI_SECONDS
+    from tests.fake_github import Fault
+
+    def slow(g: Any, head: str) -> None:
+        g.fake.fail_next(*[Fault(502, drip=0.5)] * 20, operation="repos/get-branch")
+
+    began = time.monotonic()
+    made, _, _ = _fix_brief(
+        "fixing-checks", RED, [("pytest (1/4)", "failure", b"x\n")], arrange=slow
     )
     assert time.monotonic() - began < CI_SECONDS + 5
     assert "CI failures could not be read in full: CI on the head was not read" in made["text"]

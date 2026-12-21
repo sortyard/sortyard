@@ -98,6 +98,8 @@ FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # FAILED and ERROR lines both name a test that did not pass. Only the brief reads ERROR lines:
 # the check-state adapter's evidence (`FAILED_TEST`) is as it was.
 BRIEF_TEST = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
+# A line that starts naming a failed test, whether or not the rest of it is read.
+BRIEF_NAMED = re.compile(r"^(?:FAILED|ERROR) \S")
 # The line a run of tests ends with (sy-ci-readable-failure-not-unavailable): pytest's final
 # count (`== 2 failed, 12 passed in 1.00s ==`), or node:test's counts (`# fail 2`, TAP; the
 # information sign and `fail 2`, spec reporter), joined into one line. The last one in the
@@ -159,25 +161,6 @@ PASSED_JOBS = frozenset({"success", "skipped", "neutral"})
 CI_READS: Mapping[str, str] = {**HEAD_READS, **READ}
 # The app of GitHub Actions' check runs: the lane's CI when the lane names no check.
 ACTIONS = "github-actions"
-
-
-def current(runs: Sequence[Check]) -> list[Check]:
-    """The jobs of one check suite, each by its own id: a run is left out as re-run only when
-    a later run of its name started once it had completed. Runs of one name that overlap are
-    distinct jobs (`name:` is not unique in a workflow), and each is kept."""
-    return [
-        run
-        for run in runs
-        if not any(
-            other.name == run.name
-            and other.id != run.id
-            and run.done
-            and bool(run.at)
-            and (other.started or other.at) >= run.at
-            and (other.started or other.at, other.id) > (run.started or run.at, run.id)
-            for other in runs
-        )
-    ]
 
 
 # A workflow file's path: a `.yml` or `.yaml` file directly in `.github/workflows` (its name may
@@ -476,8 +459,12 @@ class Summaries:
         head = flush and bool(SUMMARY_HEAD.match(line))
         self._in = head or (self._in and not ended)
         found = self._pattern.match(line) if flush else None
-        if self._in and found and self._brief:
-            if self._cut or len(self.tests) >= self._cap:
+        if self._in and self._brief and flush and self._cut and BRIEF_NAMED.match(line):
+            # A line read by its head only names a test the head may cut anywhere (before a
+            # parameter's closing bracket, say): counted, never kept in part, matched or not.
+            self.left_out += 1
+        elif self._in and found and self._brief:
+            if len(self.tests) >= self._cap:
                 self.left_out += 1
             else:  # whole: masked before any cap (`ci_section`); no error text is kept
                 self.tests.append({"test": found[1], "error": ""})
@@ -796,14 +783,17 @@ class CheckOutput(HttpGitHub):
         """What the lane's latest finished CI run on the head of `branch` said, for a fix brief
         (sy-fix-brief-carries-ci-failures), read fresh from GitHub every time: nothing of it is
         kept, here or anywhere. All of it within `seconds`, the token, the branch and the check
-        runs (each through the client's own retry, bounded by what is left) and every log
-        alike, so a GitHub that does not answer never holds the fix's launch past it.
+        runs (`_ci_json`: each try, its reply's body and every wait before another try read
+        within what is left) and every log alike, so a GitHub that does not answer, or answers
+        slowly, never holds the fix's launch past it.
 
         A run is a check suite (one workflow run). The lane's CI is a suite that holds one of
-        its named checks (`names`, else `base`'s required ones); with none named, a suite of
-        GitHub Actions. Its jobs are its check runs, each by its own id: two jobs may share a
-        name, and a run of a name is only taken for a re-run of an earlier one when it started
-        after that one completed. It is finished when each of its jobs completed, and the
+        its named checks (`names`, else `base`'s required ones, each from the App branch
+        protection requires of it, when it requires one); with none named, a suite of GitHub
+        Actions. Its jobs are its check runs, each by its own id: two jobs may share a name,
+        and a run of a name is only taken for a re-run of an earlier one when GitHub says it
+        ran in a later attempt of the same workflow run (`_latest_attempt`). It is finished
+        when each of its jobs completed, and the
         latest finished one is the one that completed last. Each job that did not pass has its
         log read once, with no retry (one request for that job), for the test ids pytest's
         FAILED and ERROR lines name, each whole and unmasked (`Summaries(brief=True)`): the
@@ -820,48 +810,53 @@ class CheckOutput(HttpGitHub):
 
         token = self._logs_token(repository, deadline, CI_READS)
         try:
-            head = self._read(
-                lambda reply: str(reply["commit"]["sha"]),
-                "GET",
-                f"/repos/{repository}/branches/{branch}",
-                token,
-                budget=left(),
+            head = str(
+                self._ci_json(f"/repos/{repository}/branches/{branch}", token, deadline)["commit"][
+                    "sha"
+                ]
             )
         except GitHubError as error:
             if error.status != 404:
                 raise
             return {"head": None, "jobs": None}
-        if not names and base:
-            names = self._read(
-                lambda reply: tuple(
-                    str(context)
-                    for context in (
-                        ((reply.get("protection") or {}).get("required_status_checks") or {}).get(
-                            "contexts"
+        except (KeyError, TypeError) as error:
+            raise GitHubError(0, "GET", "", "the branch reply does not have the shape") from error
+        # The lane's checks: (name, App id) each, an App id of None standing for any App. The
+        # lane's named checks are names only; the base's required ones carry the App branch
+        # protection requires of each (`checks`; `contexts`, with none, when it gives no `checks`).
+        wanted: list[tuple[str, int | None]] = [(str(name), None) for name in names or ()]
+        if not wanted and base:
+            protected = self._ci_json(f"/repos/{repository}/branches/{base}", token, deadline)
+            required: Any = protected.get("protection") if isinstance(protected, dict) else None
+            required = (
+                required.get("required_status_checks") if isinstance(required, dict) else None
+            )
+            required = required if isinstance(required, dict) else {}
+            if isinstance(required.get("checks"), list):
+                for check in required["checks"]:
+                    if isinstance(check, dict) and check.get("context") is not None:
+                        app_id = check.get("app_id")
+                        wanted.append(
+                            (
+                                str(check["context"]),
+                                app_id if isinstance(app_id, int) and app_id > 0 else None,
+                            )
                         )
-                        or ()
-                    )
-                ),
-                "GET",
-                f"/repos/{repository}/branches/{base}",
-                token,
-                budget=left(),
-            )
+            else:
+                wanted = [(str(context), None) for context in required.get("contexts") or ()]
         runs: list[dict[str, Any]] = []
-        path, query = f"/repos/{repository}/commits/{head}/check-runs", {"per_page": 100, "page": 1}
+        path, page = f"/repos/{repository}/commits/{head}/check-runs", 1
         while True:
-            total, got = self._read(
-                lambda reply: (int(reply["total_count"]), list(reply["check_runs"])),
-                "GET",
-                path,
-                token,
-                query=dict(query),
-                budget=left(),
-            )
+            query = urllib.parse.urlencode({"per_page": 100, "page": page})
+            try:
+                reply = self._ci_json(path, token, deadline, query)
+                total, got = int(reply["total_count"]), list(reply["check_runs"])
+            except (KeyError, TypeError) as error:
+                raise GitHubError(0, "GET", "", "the check runs do not have the shape") from error
             runs += [run for run in got if isinstance(run, dict)]
             if not got or len(runs) >= total:
                 break
-            query["page"] += 1
+            page += 1
         suites: dict[int, list[Check]] = {}
         lanes: set[int] = set()
         for run in runs:
@@ -876,17 +871,27 @@ class CheckOutput(HttpGitHub):
                 suite,
             )
             suites.setdefault(suite, []).append(check)
-            app = str((run.get("app") or {}).get("slug") or ACTIONS)
-            if (check.name in names) if names else app == ACTIONS:
+            app = run.get("app") or {}
+            slug, app_id = str(app.get("slug") or ACTIONS), app.get("id")
+            if wanted:
+                lane = any(
+                    check.name == name and (want is None or want == app_id) for name, want in wanted
+                )
+            else:
+                lane = slug == ACTIONS
+            if lane:
                 lanes.add(suite)
+        # A suite is finished when every run of it completed (a re-run still going is a run of
+        # it not completed); the latest finished one is the one whose run completed last.
         finished = [
-            jobs
+            every
             for suite, every in suites.items()
-            if suite in lanes and (jobs := current(every)) and all(job.done for job in jobs)
+            if suite in lanes and every and all(job.done for job in every)
         ]
         if not finished:
             return {"head": head, "jobs": None}
         chosen = max(finished, key=lambda jobs: max((job.at, job.id) for job in jobs))
+        chosen = self._latest_attempt(token, repository, chosen, deadline)
         read: list[dict[str, Any]] = []
         unread: list[str] = []
         logs: Token | None = None
@@ -912,6 +917,56 @@ class CheckOutput(HttpGitHub):
             said["failed_tests"] = [test["test"] for test in summaries.tests if test["test"]]
             said["left_out"] = summaries.left_out
         return {"head": head, "jobs": read, **({"unread": unread} if unread else {})}
+
+    def _ci_json(self, path: str, token: Token, deadline: float, query: str = "") -> Any:
+        """A read of the fix brief's CI read (`head_ci`): the branch, the base's protection or a
+        page of check runs, each try and its reply's headers and body read within `deadline`
+        (`_get`), tried again after a 5xx, a 429 or no answer only while `deadline` leaves time
+        for the wait and another try: no wait or try ever ends past it."""
+        wait = 0.5
+        while True:
+            try:
+                return json.loads(self._get(path, token, deadline, LISTING, query)[0])
+            except GitHubError as error:
+                again = error.status >= 500 or error.status == 429
+                again = again or (error.status == 0 and str(error.said).startswith("not read"))
+                if not again or deadline - time.monotonic() <= wait:
+                    raise
+            time.sleep(wait)
+            wait = min(wait * 2, 4.0)
+
+    def _latest_attempt(
+        self, token: Token, repository: str, jobs: list[Check], deadline: float
+    ) -> list[Check]:
+        """The jobs of one suite, each by its own id: a job is left out as re-run only when
+        GitHub says another job of its name ran in a later attempt of the same workflow run
+        (`_attempt`). Jobs of one name in one attempt, whether they overlap or one starts after
+        the other ends, are distinct jobs (`name:` is not unique in a workflow), and each is
+        kept; so is a job whose attempt cannot be read."""
+        shared = {job.name for job in jobs if sum(other.name == job.name for other in jobs) > 1}
+        if not shared:
+            return jobs
+        attempts: dict[int, tuple[int, int] | None] = {}
+        for job in jobs:
+            if job.name in shared and job.id:
+                try:
+                    at = self._attempt(token, repository, job.id, deadline)
+                except (*FAILED, AttributeError):
+                    at = None
+                attempts[job.id] = at[:2] if at else None
+        kept = []
+        for job in jobs:
+            mine = attempts.get(job.id)
+            later = mine is not None and any(
+                other.name == job.name
+                and (theirs := attempts.get(other.id)) is not None
+                and theirs[0] == mine[0]
+                and theirs[1] > mine[1]
+                for other in jobs
+            )
+            if not later:
+                kept.append(job)
+        return kept
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no

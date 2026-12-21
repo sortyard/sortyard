@@ -358,9 +358,12 @@ class Fault:
     status: int | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
     message: str = "Injected by the test"
+    # Seconds between the bytes of the answer's body: a reply that drips, never quite idle.
+    drip: float = 0.0
 
 
 DROP = Fault()
+DRIP = "x-fake-drip"  # the handler's own: how slowly it sends a fault's body, never sent
 
 
 @dataclass(frozen=True)
@@ -561,6 +564,7 @@ class FakeGitHub:
         queued: bool = False,
         workflow_run: int | None = None,
         attempt: int = 1,
+        app: Mapping[str, Any] | None = None,
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress (or
         `queued`: not started).
@@ -581,6 +585,7 @@ class FakeGitHub:
             "steps": list(steps),
             "run_id": workflow_run,
             "attempt": attempt,
+            "app": dict(app) if app is not None else None,
             "name": name,
             "status": "completed" if conclusion else ("queued" if queued else "in_progress"),
             "conclusion": conclusion,
@@ -687,7 +692,8 @@ class FakeGitHub:
             status, payload = self.handle(method, target, headers, raw, _faults=True)
             if len(self.requests) > before and isinstance(payload, Fault):
                 fault = payload
-                return fault.status, self._error(fault.message), fault.headers
+                headers = {**fault.headers, **({DRIP: str(fault.drip)} if fault.drip else {})}
+                return fault.status, self._error(fault.message), headers
             return status, payload, {}
 
     def seen(self, operation: str) -> list[Seen]:
@@ -1170,7 +1176,7 @@ class FakeGitHub:
                     "annotations_url": f"{url}/check-runs/{index}/annotations",
                     **(run["output"] or {}),
                 },
-                "app": None,
+                "app": run.get("app"),
                 "pull_requests": [],
             }
             for index, run in enumerate(repo.runs.get(sha, []), start=1)
@@ -1795,8 +1801,10 @@ class _Handler(BaseHTTPRequestHandler):
             status = answer
             data = b"" if payload is None else json.dumps(payload).encode()
         self.send_response(status)
+        drip = float(extra.get(DRIP, 0))
         for name, value in extra.items():
-            self.send_header(name, value)
+            if name != DRIP:
+                self.send_header(name, value)
         if status == 302:
             self.send_header("Location", f"{self.fake.url}/_logs/{self.path.split('/')[-2]}")
         self.send_header("Content-Type", "application/json")
@@ -1804,6 +1812,15 @@ class _Handler(BaseHTTPRequestHandler):
         cut = cut or (self.fake.short_logs and self.path.startswith("/_logs/"))
         self.send_header("Content-Length", str(len(data) + (64 if cut else 0)))
         self.end_headers()
+        if drip:
+            try:
+                for at in range(len(data)):
+                    self.wfile.write(data[at : at + 1])
+                    self.wfile.flush()
+                    time.sleep(drip)
+            except OSError:  # the client stopped reading
+                self.close_connection = True
+            return
         self.wfile.write(data)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve

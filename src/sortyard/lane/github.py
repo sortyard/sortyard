@@ -1599,12 +1599,16 @@ def ci_section(said: Mapping[str, Any]) -> dict[str, Any]:
         return {"head": str(head), "said": NO_FINISHED_RUN + str(head)}
     tests: list[dict[str, str]] = []
     omitted = 0
+    seen: set[tuple[str, str]] = set()
     for job in jobs:
         omitted += int(job.get("left_out") or 0)
         for test in job.get("failed_tests") or ():
-            entry = {"test": str(test)[:CI_TEXT], "job": str(job["name"])[:CI_TEXT]}
-            if test and entry not in tests:
-                tests.append(entry)
+            # Told apart whole, before any clip: ids that share their first `CI_TEXT`
+            # characters are distinct tests, each listed.
+            whole = (str(test), str(job["name"]))
+            if test and whole not in seen:
+                seen.add(whole)
+                tests.append({"test": whole[0][:CI_TEXT], "job": whole[1][:CI_TEXT]})
 
     def named(conclusions: Sequence[str] | None) -> list[str]:
         return [
