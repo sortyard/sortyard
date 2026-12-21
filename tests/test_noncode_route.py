@@ -121,17 +121,21 @@ def test_a_risky_change_item_goes_drafting_then_designing_with_no_draft_job(
 def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A marked item's planning writes no ref; it reaches drafting with no Job (its draft Job
-    is part B); drafting's limit puts it to a person, who is offered no build, fix or check
+    """A marked item's planning writes no ref; it reaches drafting (its draft Job held here, so
+    it never runs); drafting's limit puts it to a person, who is offered no build, fix or check
     answer, and whose restart, rebuild, recheck or direct is refused 422."""
     quick = states.noncode_stage_text().replace(
-        'limit = "30m"\ndefault = { to = "decision" }\nreason = "draft-in-progress"',
-        'limit = "2s"\ndefault = { to = "decision" }\nreason = "draft-in-progress"',
+        'limit = "30m"\ndefault = { retry = 1, then = "decision" }\nreason = "draft-in-progress"',
+        'limit = "2s"\ndefault = { retry = 1, then = "decision" }\nreason = "draft-in-progress"',
     )
     assert quick != states.noncode_stage_text()
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=quick) as w:
+        # A valid binding (the codex template's Codex login), so each draft Job is made and the
+        # limit is reached by the Job never answering, not by a launch that made none.
+        draft = 'say:{"deliverable": {"artifact": "memo", "text": "x"}}'
+        async with world(tmp_path, adopted=quick, actions={"draft": draft}) as w:
+            w.held.add("NC-1:draft")  # its draft Jobs never run: the limit is reached
             assert w.admit("NC-1", spec=NONCODE_SPEC).status == 201
             service = Service(w)
             try:
@@ -140,8 +144,18 @@ def test_a_marked_item_is_planned_read_only_and_its_drafting_limit_is_a_persons(
                 await service.kill()
             path = w.path("NC-1")
             assert "drafting" in path
+            # CASE 12: the limit's one retry is spent (a second draft Job, a new dispatch)
+            # before the decision, and no stay answered at once as a person's (no binding).
+            facts = [e["facts"] for e in w.timeline("NC-1")]
+            assert "needs-direction" not in [f.get("outcome") for f in facts], facts
+            limits = [
+                (e["transition"]["from"], e["transition"]["to"])
+                for e in w.timeline("NC-1")
+                if e["transition"]["name"] == "limit"
+            ]
+            assert limits == [("drafting", "drafting"), ("drafting", "decision")], limits
             assert not {"building", "checking", "reviewing", "fixing"} & set(path)
-            assert w.ran == []  # no Job made for it, and none built
+            assert w.ran == []  # its draft Job never ran, and nothing was built
             assert ref_writes(w) == []  # planning read the repository and wrote no ref
             got = w.api.ws("GET", "/items/NC-1", "viewer").body["question"]
             offered = got["answers"]
@@ -168,8 +182,8 @@ def _noncode_workflow(
     async def scenario() -> None:
         async with kernel(fakes, table) as k:
             identifier = await k.start("NC-W", table=table)
-            if late:  # drafting's author answers nothing: its limit passes
-                await k.idle_in(identifier, "drafting")
+            for _ in range(2 if late else 0):  # drafting's author answers nothing: its limit
+                await k.idle_in(identifier, "drafting")  # passes, its one retry's too (CASE 12)
                 await k.clock.advance(timedelta(minutes=31))
             await k.idle_in(identifier, "escalated")
 
@@ -204,3 +218,35 @@ def test_drafting_retries_spent_is_a_persons_stop_before_any_policy() -> None:
     path = [event["state"] for event in events]
     assert "withdrawn" not in path and path[-2:] == ["decision", "escalated"]
     assert events[-1]["decision"]["source"] == "escalation"
+
+
+def test_a_table_pinned_before_the_retry_route_keeps_its_noncode_route() -> None:
+    """R11: a non-code table an earlier release validated and pinned (its delivery stops'
+    default straight to the decision, no retry) is still the non-code route once read back
+    from its saved record: its marked items are never turned into code work, and the launch
+    guard refuses to build them. Only a table adopted or pinned now must carry the one retry
+    (CASE 12): adoption and a new admission refuse the earlier one."""
+    from sortyard import definitions
+    from sortyard.kernel import admission
+    from sortyard.lane.worker import Launcher, Work
+
+    earlier = states.noncode_stage_text().replace(
+        'default = { retry = 1, then = "decision" }', 'default = { to = "decision" }'
+    )
+    assert earlier.count('default = { to = "decision" }') >= 2
+    pinned = states.from_record(states.to_record(states.load(earlier)))
+    assert states.noncode_active(NONCODE_SPEC, pinned)
+    drafting = states.noncode_route(pinned)
+    assert drafting is not None and drafting.name == "drafting"
+    assert not states.noncode_active({**NONCODE_SPEC, "workflow": "change"}, pinned)
+    # The launch guard reads the same activation: a build of the pinned item is unrunnable.
+    launcher = Launcher.__new__(Launcher)
+    launcher._lookup = lambda tenant, item: Work(None, "o/r", NONCODE_SPEC)  # type: ignore
+    launcher._pinned_table = lambda tenant, item: pinned
+    assert launcher._noncode("t", "NC-1")
+    # A table adopted or pinned now must carry the retry route.
+    errors, _ = definitions._table_errors(earlier, definitions.READ)
+    assert any("one retry" in e for e in errors), errors
+    assert any("no-noncode-stage" in r for r in admission.noncode_reasons(NONCODE_SPEC, pinned))
+    current = states.load(states.noncode_stage_text())
+    assert admission.noncode_reasons(NONCODE_SPEC, current) == []

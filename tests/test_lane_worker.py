@@ -3585,3 +3585,372 @@ def test_a_review_job_made_without_the_brief_annotation_is_a_normal_review() -> 
         recorded_plain = {**gone, "detail": {"head": HEAD, "brief": "plain"}}
         assert said._given_brief(gone, "sy-no-such-job") is False
         assert said._given_brief(recorded_plain, "sy-no-such-job") is True
+
+
+# --- sy-noncode-delivery-jobs, CASE 13-14: the draft and delivery review Jobs -----------------
+
+NONCODE_SPEC = {
+    "outcome": "a memo that answers the owner's question",
+    "workflow": "noncode",
+    "runner": "platform",
+    "acceptance": [{"name": "the memo answers the question", "test": "artifact:memo"}],
+}
+
+
+def _noncode_launcher(w: World) -> tuple[Launcher, list[tuple[str, str]]]:
+    """A launcher whose item is marked non-code and pinned to the non-code table, with every
+    Launcher call a Job goes through (launch, _serial, release) recorded."""
+    from sortyard.kernel import states
+
+    table = states.load(states.noncode_stage_text())
+    launcher = w.launcher()
+    launcher._lookup = lambda tenant, item: Work(LANE, "walwarden/app", NONCODE_SPEC)
+    launcher._pinned_table = lambda tenant, item: table
+    seen: list[tuple[str, str]] = []
+    for method in ("launch", "release", "_serial"):
+        inner = getattr(launcher, method)
+
+        def spy(*args: Any, _inner: Any = inner, _name: str = method, **kw: Any) -> Any:
+            seen.append((_name, str(args[1] if _name != "launch" else args[0]["state"])))
+            return _inner(*args, **kw)
+
+        setattr(launcher, method, spy)
+    return launcher, seen
+
+
+def test_a_noncode_item_is_never_built_and_its_jobs_take_the_design_launch_path() -> None:
+    """CASE 13: the launch guard answers a build or fix of a non-code item unrunnable, with no
+    Job. CASE 14: the draft and delivery review Jobs go through the Launcher's launch and its
+    item lock, read-only, with no stored credential, and are deleted only by `release`, once
+    they ended and were collected."""
+    from sortyard.lane.worker import Provider
+
+    # Made only by the provider template's one binding (R1): codex, the Codex login alone.
+    codex = Provider(argv=["codex", "{stage}"], secrets=["CODEX_AUTH_JSON"])
+    config = WorkerConfig(agents=AGENTS, providers={"codex": codex})
+    with world(config) as w:
+        w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": LANE_SECRET_VALUE})
+        launcher, seen = _noncode_launcher(w)
+        for state in ("building", "fixing"):
+            refused = launcher.launch(call("NC-1", state, 1))
+            assert refused is not None and refused["outcome"] == "unrunnable", refused
+        assert w.cluster.names("job") == []
+        owners = launcher.owners()
+        assert owners["author"](call("NC-1", "drafting", 2, owner="author")) is None
+        draft = job_name(TENANT, "NC-1", 2)
+        assert w.cluster.names("job") == [draft]
+        # Lead (b): the Job keeps the digest of its brief, where the agent cannot write.
+        from sortyard.lane.jobs import BRIEF_KEY
+        from sortyard.lane.worker import BRIEF_DIGEST, made_with
+
+        given = w.cluster.get("configmap", draft)["data"][BRIEF_KEY].encode()
+        kept = made_with(w.cluster.get("job", draft))[BRIEF_DIGEST]
+        assert kept == hashlib.sha256(given).hexdigest()
+        assert ("launch", "drafting") in seen and ("_serial", "NC-1") in seen
+        # Read-only, as a design Job's: its token reads, and no stored credential is mounted.
+        assert all(permissions.get("contents") == "read" for _, permissions in w.tokens.minted)
+        assert "credential" not in made_with(w.cluster.get("job", draft))
+        # R4: the kept log's drain (the log read to its end into the kept log, committed) is
+        # what lets a Job go; until then, or when that read fails, it is kept.
+        from sortyard.lane.jobs import JobsError
+
+        drained = {"now": "unread"}
+        asked: list[str] = []
+
+        def drain(tenant: str, item: str, number: int, job: str, status: Any) -> bool:
+            asked.append(job)
+            if drained["now"] == "failed":
+                raise JobsError("the pod's log could not be read")
+            return drained["now"] == "read"
+
+        launcher._drained = drain
+        w.cluster.finish(draft, result("drafted", deliverable={"artifact": "memo", "text": "x"}))
+        reviewer = owners["delivery-reviewer"]
+        assert reviewer(call("NC-1", "delivery-review", 3, owner="delivery-reviewer")) is None
+        review = job_name(TENANT, "NC-1", 3)
+        assert ("launch", "delivery-review") in seen
+        assert ("release", "NC-1") in seen  # the draft Job, swept by the next launch
+        assert draft in asked and draft in w.cluster.names("job")  # its log unread: kept
+        w.cluster.finish(review, result("accepted"))
+        drained["now"] = "failed"
+        assert set(launcher.collect_all(TENANT, "NC-1")) == {draft, review}  # a failed read
+        assert set(w.cluster.names("job")) == {draft, review}
+        drained["now"] = "read"
+        assert launcher.collect_all(TENANT, "NC-1") == []
+        assert w.cluster.names("job") == []
+
+
+def test_a_noncode_job_takes_no_credential_store_secret_by_any_way() -> None:
+    """CASE 5, R1: a draft or delivery review Job (and every Job of a mode that takes no stored
+    credential) gets no Secret of the credential store, by a lane Secret reference under any
+    name, or a template's envFrom import, known by its prefix or by its credential label; a
+    Secret with no credential label passes as it does for a design Job."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest
+
+    lane = replace(LANE, secrets=("MEMO_TOKEN", "DEPLOY_TOKEN", "TRACE_LEVEL"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "MEMO_TOKEN": ("sortyard-credential-byok-anthropic", "default.ANTHROPIC_API_KEY"),
+            "TRACE_LEVEL": ("relabelled-store", "value"),
+        },
+    )
+    labels = {"deploy-token": {}, "relabelled-store": {"sortyard.io/credential": "true"}}
+    chosen = {
+        "agent": ["claude"],
+        "secrets": [],
+        "env_from": ["sortyard-credential-byos-claude", "relabelled-store", "provider-settings"],
+    }
+    for mode in ("draft", "delivery-review", "design"):
+        clean = label_check({**labels, "provider-settings": {}}.get)
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        env = {e["name"] for e in agent["env"]}
+        assert "DEPLOY_TOKEN" in env, (mode, env)
+        assert not {"MEMO_TOKEN", "TRACE_LEVEL"} & env, (mode, env)
+        imported = [e["secretRef"]["name"] for e in agent.get("envFrom", [])]
+        # A draft or delivery review Job takes no whole-Secret import at all (its keys are
+        # unknown here); a design Job's are as before.
+        assert imported == ([] if mode != "design" else ["provider-settings"]), (mode, imported)
+    # A build Job's lane entries are as before: this rule is the no-stored-credential modes'.
+    job = manifest("j", lane, config, 60, {STAGE_LABEL: "build"}, chosen, label_check(labels.get))
+    (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    assert "MEMO_TOKEN" in {e["name"] for e in agent["env"]}
+
+
+def test_a_noncode_job_gets_a_model_credential_by_its_provider_binding_alone() -> None:
+    """R1, CASE 5: a draft or delivery review Job's model credential is the one its chosen
+    provider template renders (its own variable, read where the deployment maps it). Every
+    other model credential source a lane or template names is left off: the documented
+    `models` Secret under another name, an alias of a configured model key, a key named for
+    one, a model credential's own name, and every whole-Secret import. A plain setting and a
+    Secret with no model credential pass."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest
+
+    lane = replace(
+        LANE,
+        secrets=("MODEL_ALIAS", "LLM_KEY", "OPENAI_API_KEY", "RAW_KEY", "DEPLOY_TOKEN"),
+    )
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "ANTHROPIC_API_KEY": ("deployment-models", "anthropic"),  # the provider's binding
+            "MODEL_ALIAS": ("models", "api-key"),  # the documented models Secret
+            "LLM_KEY": ("deployment-models", "anthropic"),  # an alias of the bound key
+            "RAW_KEY": ("vault", "ANTHROPIC_API_KEY"),  # a key named for one
+        },
+    )
+    chosen = {
+        "provider": "claude",
+        "agent": ["claude"],
+        "secrets": ["ANTHROPIC_API_KEY"],
+        "env_from": ["provider-settings", "openai-keys"],
+    }
+    clean = label_check({"deploy-token": {}, "provider-settings": {}, "openai-keys": {}}.get)
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["ANTHROPIC_API_KEY"] == {"name": "deployment-models", "key": "anthropic"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"MODEL_ALIAS", "LLM_KEY", "OPENAI_API_KEY", "RAW_KEY"} & set(given), (
+            mode,
+            given,
+        )
+        assert "envFrom" not in agent, (mode, agent.get("envFrom"))
+
+
+def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:
+    """R1, CASE 5: a provider template that names two model credentials (the claude harness's
+    and the Codex login) gives a draft or delivery review Job only the one its provider binds;
+    the other, and an alias of CODEX_AUTH_JSON under a generic name (read from the Secret and
+    key the deployment maps the Codex login to), are left off. A template that binds none, or
+    more than one, makes no Job: the stay goes to a person."""
+    from sortyard.lane.worker import (
+        NEEDS_DIRECTION,
+        STAGE_LABEL,
+        NoBinding,
+        label_check,
+        manifest,
+    )
+
+    lane = replace(LANE, secrets=("LOGIN_DATA", "DEPLOY_TOKEN"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "CLAUDE_CODE_OAUTH_TOKEN": ("deployment-claude", "token"),
+            "CODEX_AUTH_JSON": ("worker-login", "data"),  # generic names
+            "LOGIN_DATA": ("worker-login", "data"),  # an alias of the Codex login
+        },
+    )
+    clean = label_check({"deploy-token": {}, "worker-login": {}, "deployment-claude": {}}.get)
+    chosen = {
+        "provider": "claude",
+        "agent": ["claude"],
+        "secrets": ["CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON"],
+    }
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["CLAUDE_CODE_OAUTH_TOKEN"] == {"name": "deployment-claude", "key": "token"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"CODEX_AUTH_JSON", "LOGIN_DATA"} & set(given), (mode, given)
+        read = [ref for ref in given.values() if ref]
+        assert {"name": "worker-login", "key": "data"} not in read, (mode, read)
+    # On codex, the Codex login is the binding and the claude token is left off.
+    codex = {**chosen, "provider": "codex"}
+    job = manifest("j", lane, config, 60, {STAGE_LABEL: "draft"}, codex, clean)
+    (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    names = [e["name"] for e in agent["env"]]
+    assert "CODEX_AUTH_JSON" in names and "CLAUDE_CODE_OAUTH_TOKEN" not in names, names
+    assert "LOGIN_DATA" not in names, names
+
+    # A template binding two credentials of its own provider makes no Job: a person's.
+    from sortyard.lane.worker import Provider
+
+    template = Provider(argv=["claude"], secrets=["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])
+    two = WorkerConfig(agents=AGENTS, providers={"claude": template})
+    launcher = Launcher(
+        jobs=None,  # type: ignore[arg-type]
+        lookup=lambda tenant, item: None,  # type: ignore[arg-type,return-value]
+        tokens=lambda repository, permissions: "token",
+        config=two,
+        choose=lambda tenant, mode: ("claude", "", None),
+    )
+    for mode in ("draft", "delivery-review"):
+        with pytest.raises(NoBinding):
+            launcher.choice(TENANT, mode)
+    assert launcher.choice(TENANT, "build")["provider"] == "claude"  # other modes as before
+    assert NEEDS_DIRECTION == "needs-direction"
+
+
+def test_codex_access_token_is_one_model_credential_by_name_and_by_source() -> None:
+    """R1: the one list of model credentials (`providers.MODEL_CREDENTIAL_ENV`, which the estate
+    agent drops and reads its own from) holds CODEX_ACCESS_TOKEN, so a draft or delivery review
+    Job never gets it beside its bound credential: not under its own name, and not under a
+    generic alias of the generic Secret and key the deployment maps it to."""
+    from sortyard.lane.worker import MODEL_NAMES, STAGE_LABEL, label_check, manifest
+    from sortyard.providers import MODEL_CREDENTIAL_ENV
+
+    assert "CODEX_ACCESS_TOKEN" in MODEL_CREDENTIAL_ENV
+    assert set(MODEL_CREDENTIAL_ENV) <= MODEL_NAMES
+    lane = replace(LANE, secrets=("CODEX_ACCESS_TOKEN", "SESSION_DATA", "DEPLOY_TOKEN"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "CODEX_ACCESS_TOKEN": ("shared-config", "session"),  # generic names
+            "SESSION_DATA": ("shared-config", "session"),  # an alias of the same pair
+        },
+    )
+    clean = label_check({"deploy-token": {}, "shared-config": {}, "codex-auth-json": {}}.get)
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON"]}
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["CODEX_AUTH_JSON"] == {"name": "codex-auth-json", "key": "CODEX_AUTH_JSON"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"CODEX_ACCESS_TOKEN", "SESSION_DATA"} & set(given), (mode, given)
+        assert {"name": "shared-config", "key": "session"} not in given.values(), given
+
+
+def test_a_noncode_mode_with_no_binding_does_not_launch() -> None:
+    """R1: a draft or delivery review Job is made only through its provider template's one
+    binding. A per-mode command (kernel.worker.agents) is no way around it: with no template,
+    or one that binds no model credential, no Job is made and the stay is a person's."""
+    from sortyard.kernel import policy as policies
+    from sortyard.lane.worker import NEEDS_DIRECTION, Provider
+
+    for providers in ({}, {"codex": Provider(argv=["codex", "{stage}"], secrets=[])}):
+        config = WorkerConfig(
+            agents={**AGENTS, "draft": ["writer"], "delivery-review": ["reader"]},
+            providers=providers,
+        )
+        with world(config) as w:
+            launcher, _ = _noncode_launcher(w)
+            owners = launcher.owners()
+            for owner, state, dispatch in (
+                ("author", "drafting", 2),
+                ("delivery-reviewer", "delivery-review", 3),
+            ):
+                stopped = owners[owner](call("NC-1", state, dispatch, owner=owner))
+                assert stopped is not None and stopped["outcome"] == NEEDS_DIRECTION, stopped
+                assert stopped["detail"][policies.PERSON_ONLY_MARK] is True, stopped
+            assert w.cluster.names("job") == []
+            assert w.posts("job") == []
+
+
+@pytest.mark.parametrize("removed", ["credential-labelled", "unreadable-labels", "lessons-secret"])
+def test_a_sole_binding_the_filters_remove_makes_no_noncode_job(removed: str) -> None:
+    """R1, one check at the last moment: a draft or delivery review Job is made only when its
+    final, filtered manifest gives exactly one model credential binding, counted on the pod,
+    never on the template's declarations. The template's sole binding (the Codex login) read
+    from a Secret the filters leave off (one carrying the credential store's label, one whose
+    labels cannot be read, the lessons token's) makes no Job: the stay is a person's."""
+    from sortyard.kernel import policy as policies
+    from sortyard.lane.jobs import CREDENTIAL_LABEL
+    from sortyard.lane.worker import NEEDS_DIRECTION, Lessons, Provider
+
+    codex = Provider(argv=["codex", "{stage}"], secrets=["CODEX_AUTH_JSON"])
+    lessons = (
+        Lessons(None, secret=("codex-auth-json", "CODEX_AUTH_JSON"))
+        if removed == "lessons-secret"
+        else None
+    )
+    config = WorkerConfig(agents=AGENTS, providers={"codex": codex}, lessons=lessons)
+    with world(config) as w:
+        w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": LANE_SECRET_VALUE})
+        if removed == "credential-labelled":
+            w.cluster.objects[("secret", "codex-auth-json")]["metadata"]["labels"] = {
+                CREDENTIAL_LABEL: "true"
+            }
+        launcher, _ = _noncode_launcher(w)
+        if removed == "unreadable-labels":
+            jobs: Any = launcher._jobs
+            read = jobs.secret_labels
+
+            def labels(name: str) -> Any:
+                if name == "codex-auth-json":
+                    raise RuntimeError("forbidden")
+                return read(name)
+
+            jobs.secret_labels = labels
+        owners = launcher.owners()
+        for owner, state, dispatch in (
+            ("author", "drafting", 2),
+            ("delivery-reviewer", "delivery-review", 3),
+        ):
+            stopped = owners[owner](call("NC-1", state, dispatch, owner=owner))
+            assert stopped is not None and stopped["outcome"] == NEEDS_DIRECTION, stopped
+            assert stopped["detail"][policies.PERSON_ONLY_MARK] is True, stopped
+            assert "0 model credentials" in stopped["detail"]["reason"], stopped
+        assert w.cluster.names("job") == []
+        assert w.posts("job") == []
+
+
+def test_model_bindings_counts_the_final_manifest_not_the_declarations() -> None:
+    """R1: the count is of what the pod is given: one bound variable is one; a second model
+    credential, by its name or by a whole-Secret import, makes more than one."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest, model_bindings
+
+    config = WorkerConfig(agents=AGENTS)
+    clean = label_check({"codex-auth-json": {}, "deploy-token": {}}.get)
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON"]}
+    job = manifest("j", LANE, config, 60, {STAGE_LABEL: "draft"}, chosen, clean)
+    assert model_bindings(job, config) == ["CODEX_AUTH_JSON"]
+    (agent,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    ref = {"secretKeyRef": {"name": "elsewhere", "key": "x"}}
+    agent["env"].append({"name": "OPENAI_API_KEY", "valueFrom": ref})
+    assert len(model_bindings(job, config)) == 2
+    agent["env"].pop()
+    agent["envFrom"] = [{"secretRef": {"name": "anything"}}]
+    assert len(model_bindings(job, config)) == 2

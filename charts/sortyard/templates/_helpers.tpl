@@ -184,8 +184,9 @@ doctrine = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- with index $w.agents "spec" }}
 spec = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- end }}
-{{- /* The design workflow's two commands (SY-DEC-046): optional likewise */}}
-{{- range $mode := list "design" "design-review" }}
+{{- /* The design workflow's two commands (SY-DEC-046) and the non-code workflow's two
+(sy-noncode-delivery-jobs): optional likewise */}}
+{{- range $mode := list "design" "design-review" "draft" "delivery-review" }}
 {{- with index $w.agents $mode }}
 {{ $mode }} = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- end }}

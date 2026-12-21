@@ -634,7 +634,7 @@ def noncode_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[s
         " work goes through the change or design workflow)"
         for rule in declared_holds(spec)
     ]
-    if states.noncode_route(table) is None:
+    if states.noncode_route(table, adopting=True) is None:  # pinned now: the retry route too
         reasons.append(
             "no-noncode-stage: a non-code item (workflow noncode) is admitted only under a state"
             " table with the non-code workflow (follow noncode-stage)"
@@ -1196,6 +1196,7 @@ def designed(
     based_on: Mapping[str, Any],
     by: Mapping[str, Any],
     reason: str,
+    key: str = "design",
 ) -> int | None:
     """Append `item`'s spec with the design the design workflow wrote (`design`, SY-DEC-046) as
     its next input version, its other inputs as the latest version has them, and return that
@@ -1213,7 +1214,7 @@ def designed(
     version, latest, scope, priority, links = row
     if not isinstance(latest, Mapping):
         return None
-    spec = {**dict(based_on), "design": dict(design)}
+    spec = {**dict(based_on), key: dict(design)}  # or a non-code `deliverable` (sy-noncode)
     if dict(latest) == spec:  # written already (the stay's outcome looked at again)
         return int(version)
     if dict(latest) != dict(based_on):

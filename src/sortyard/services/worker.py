@@ -238,7 +238,10 @@ PACKED_KEY = "packed_at"
 _PACKED_AT: list[int] = []
 # The work this worker does, by the brief's mode: the spec stage's (SY-DEC-045) and the design
 # workflow's two (SY-DEC-046) read and answer, like a review.
-WORKS = ("build", "fix", "review", "spec", "design", "design-review")
+WORKS = ("build", "fix", "review", "spec", "design", "design-review", "draft", "delivery-review")
+# The non-code workflow's two (sy-noncode-delivery-jobs) read and answer as the design's do.
+NONCODE_WORKS = ("draft", "delivery-review")
+SHA256 = r"[0-9a-f]{64}"  # a sha256 hex digest, as a brief's is sealed
 # A finding's text in a review's whole result (printed to the Job's log, not the message).
 WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
@@ -656,6 +659,40 @@ def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
     )
 
 
+def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
+    """The non-code workflow's result in the agent's answer (sy-noncode-delivery-jobs), or
+    `WorkerError` when its last line is not one the mode answers. A draft:
+    `{"deliverable": {"artifact": .., "text": ..}}` (printed whole to the Job's log, its digest in
+    the message, when too big for it) or `{"needs-direction": "<why>"}`. A delivery review:
+    `{"delivery-review": "accepted" | "revise" | "unaccepted", "reason": ..}`. The kernel judges
+    what it says."""
+    said = _last_json(answer)
+    if not isinstance(said, Mapping):
+        raise WorkerError(f"the {mode} answer does not end with a JSON object")
+    if mode == "delivery-review":
+        verdict = said.get("delivery-review")
+        if verdict not in ("accepted", "revise", "unaccepted"):
+            raise WorkerError('the delivery review answer names no "delivery-review" verdict')
+        result: dict[str, Any] = {"outcome": verdict, "head": head}
+        if isinstance(said.get("reason"), str):
+            result["reason"] = said["reason"][:TEXT_LIMIT]
+        return dict(masked(result))
+    if isinstance(why := said.get("needs-direction"), str) and why.strip():
+        return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
+    if not isinstance(said.get("deliverable"), Mapping):
+        raise WorkerError(
+            'the draft answer is neither {"deliverable": ..} nor {"needs-direction": ..}'
+        )
+    whole: dict[str, Any] = masked(
+        {"outcome": "drafted", "head": head, "deliverable": dict(said["deliverable"])}
+    )
+    if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
+        return whole
+    return Whole(
+        {"outcome": "drafted", "head": head, "full": {"sha256": full_digest(whole)}}, whole
+    )
+
+
 def _last_json(answer: str) -> Any:
     """The JSON value on the answer's last non-empty line, or None."""
     lines = [line for line in answer.splitlines() if line.strip()]
@@ -890,7 +927,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         git("checkout", "--quiet", "-B", branch, start, cwd=workspace)
     elif mode == "review":
         git("checkout", "--quiet", "--detach", reviewed, cwd=workspace)
-    elif mode in ("spec", "design", "design-review"):  # read the base the build will start from
+    elif mode in ("spec", "design", "design-review", *NONCODE_WORKS):  # read the base
         git(
             "checkout", "--quiet", "--detach", f"refs/remotes/origin/{brief['base']}", cwd=workspace
         )
@@ -1157,13 +1194,19 @@ def _write_durably(path: pathlib.Path, text: str) -> None:
             os.close(dir_fd)
 
 
-def _digest(key: str, status: str, answer: str, stats: Any = None, need: Any = None) -> str:
+def _digest(
+    key: str, status: str, answer: str, stats: Any = None, need: Any = None, given: Any = None
+) -> str:
     """The seal over what the agent container hands push. A need's classification
     (`_classified`), when there is one, is sealed with a slot for the stats, so the shapes with
-    and without it never read alike; a result without it seals as before."""
+    and without it never read alike; a result without it seals as before. A draft or delivery
+    review's brief digest (`given`: the sha256 of the brief bytes the agent container read and
+    gave the agent, sy-noncode-delivery-jobs) is sealed in a slot of its own likewise."""
     parts = [status, answer, *([stats] if stats else [])]
-    if need is not None:
+    if need is not None or given is not None:
         parts = [status, answer, stats or None, {"need": need}]
+    if given is not None:
+        parts.append({"brief": given})
     sealed = json.dumps(parts, sort_keys=True).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
@@ -1753,13 +1796,16 @@ def _deadline_said(deadline: str | None, mode: object = None) -> str:
     )
 
 
-def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
+def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel. In the instant before the command's program
     is executed, push is told so on the connection made before it (`_hand_over`, `_launched`), so
     the step's credential-use record the witness then writes is durable before the credential can
     be used (R2, SORTYARD-285); if that `exec` fails, the record is retracted at once on the same
-    connection (`_aborted`), so a command that could not be launched records no use."""
+    connection (`_aborted`), so a command that could not be launched records no use. `given` is
+    the sha256 of the brief bytes this container read the brief from: a draft or delivery
+    review's answer is sealed with it (sy-noncode-delivery-jobs, lead 2026-12-18 (b))."""
+    given = given if brief.get("mode") in NONCODE_WORKS else None
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
@@ -1861,7 +1907,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
                 "answer": answer,
                 **({"stats": stats} if stats else {}),
                 **({"need": need} if need is not None else {}),
-                "digest": _digest(key, status, answer, stats, need),
+                **({"brief": given} if given is not None else {}),
+                "digest": _digest(key, status, answer, stats, need, given),
             }
             _put(work / SENTINEL, json.dumps(sealed))
         else:
@@ -1947,10 +1994,10 @@ def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> st
 
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, int], dict[str, Any] | None]:
-    """Wait for the sentinel; the exit status, the answer and the agent's stats in it, when the
-    entry point of the agent container sealed them. Anything else at that path is
-    `WorkerError`."""
+) -> tuple[str, str, dict[str, int], dict[str, Any] | None, str | None]:
+    """Wait for the sentinel; the exit status, the answer, the agent's stats, its need and the
+    brief digest in it (a draft's or delivery review's), when the entry point of the agent
+    container sealed them. Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -1961,19 +2008,21 @@ def _sealed(
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        stats, need = sealed.get("stats"), sealed.get("need")
+        stats, need, given = sealed.get("stats"), sealed.get("need"), sealed.get("brief")
         if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
         if need is not None and not isinstance(need, dict):
             raise ValueError("not a classification")
-        sealed_with = _digest(key, status, answer, stats, need)
+        if given is not None and not (isinstance(given, str) and re.fullmatch(SHA256, given)):
+            raise ValueError("not a brief digest")
+        sealed_with = _digest(key, status, answer, stats, need, given)
         if not hmac.compare_digest(digest.encode(), sealed_with.encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, telemetry.clean_stats(stats), need
+    return status, answer, telemetry.clean_stats(stats), need, given
 
 
 def _stuck(answer: str) -> str:
@@ -2189,16 +2238,49 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     record = json.loads((state / RECORD).read_text())
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
-    status, answer, stats, need = _sealed(brief, work, key)
+    status, answer, stats, need, given = _sealed(brief, work, key)
     try:
         result = _report(brief, work, state, record, status, answer, need)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
     ran = {**result, "ran": True}
+    if brief.get("mode") in NONCODE_WORKS and given is not None:
+        # The brief digest the agent container sealed with the answer: the brief the agent was
+        # given, bound to its answer by the checked seal (lead, 2026-12-18 (b)); never a later
+        # read of the mounted brief by this container.
+        ran["brief"] = given
     if isinstance(result, Whole):  # a review's whole result stays beside it, for `main` to print
         ran = Whole(ran, result.whole)
-    return _with_stats(ran, stats)
+    return _with_stats(_framed(ran), stats)
+
+
+#: The results whose body is carried whole or not at all: inline when the final message fits,
+#: else named by its whole one's digest and printed whole to the Job's log (R9).
+FRAMED = {"drafted": "deliverable", "designed": "design", "specified": "spec"}
+
+
+def _framed(result: dict[str, Any]) -> dict[str, Any]:
+    """`result`, framed on its final size (R9, draft-truncated-at-final-pack): a draft, design or
+    spec carried inline whose message, with everything added to it after its shape was chosen
+    (`ran`, the brief digest), is over `RESULT_BUDGET` is named by its whole one's digest
+    instead, never cut by `_fit`."""
+    key = FRAMED.get(str(result.get("outcome")))
+    if isinstance(result, Whole) or key is None or key not in result:
+        return result
+    if _size(result) <= RESULT_BUDGET:
+        return result
+    whole = {name: result[name] for name in ("outcome", "head", key) if name in result}
+    extra = {name: value for name, value in result.items() if name not in whole}
+    return Whole(
+        {
+            **extra,
+            "outcome": result["outcome"],
+            "head": result.get("head"),
+            "full": {"sha256": full_digest(whole)},
+        },
+        whole,
+    )
 
 
 def _report(
@@ -2265,6 +2347,8 @@ def _report(
         return _spec_result(answer, before)
     if mode in ("design", "design-review"):  # likewise (SY-DEC-046)
         return _design_result(mode, answer, before)
+    if mode in NONCODE_WORKS:  # likewise (sy-noncode-delivery-jobs): nothing is pushed
+        return _noncode_result(mode, answer, before)
     if mode == "review":
         kinds = brief.get("blocking")
         blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
@@ -2800,7 +2884,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
             raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
-        brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text(encoding="utf-8"))
+        raw = pathlib.Path(os.environ[BRIEF_ENV]).read_bytes()  # read once: its digest is sealed
+        brief = json.loads(raw.decode("utf-8"))
         to = brief.get("branch") if isinstance(brief, dict) else None
         if step == ["witness"]:
             said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))
@@ -2814,7 +2899,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif brief.get("mode") not in WORKS or not brief.get("agent"):
             raise WorkerError("the brief names no work this worker does")
         elif step == ["agent"]:
-            result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))
+            given = hashlib.sha256(raw).hexdigest()
+            result = agent(brief, pathlib.Path(os.environ[WORK_ENV]), given)
         elif step == ["clone"] and (traced := _trace(brief)):  # the Job log names its trace
             print(f"sortyard-worker: trace_id={traced[0]} span_id={traced[1]}", flush=True)
             result = clone(

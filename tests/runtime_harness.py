@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -387,12 +388,29 @@ async def world(
                     **(actions or {}),
                 }
                 agents = {mode: agent_command(tmp_path, act, mode) for mode, act in acts.items()}
+                # A draft or delivery review Job is made only by its provider template's one
+                # model credential binding (R1), never by a per-mode command: with either mode
+                # scripted, the codex template (their default provider) runs each stage's
+                # scripted agent, bound to the Codex login alone.
+                template = ""
+                if {"draft", "delivery-review"} & set(acts):
+                    cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": "codex-login"})
+                    for mode, act in acts.items():
+                        (tmp_path / f"{mode}.action").write_text(act)
+                    script = agent_command(tmp_path, "", "x")[1]
+                    run = 'exec "$1" "$2" "$3/$0.json" "$(cat "$3/$0.action")"'
+                    argv = ["sh", "-c", run, "{stage}", sys.executable, script, str(tmp_path)]
+                    template = (
+                        f"[providers.codex]\nargv = {json.dumps(argv)}\n"
+                        'secrets = ["CODEX_AUTH_JSON"]\n'
+                    )
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
                     + (f"doctrine = {json.dumps(doctrine)}\n" if doctrine else "")
                     + f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
                     "[agents]\n"
                     + "".join(f"{mode} = {json.dumps(argv)}\n" for mode, argv in agents.items())
+                    + template
                 )
                 database = psycopg.conninfo.conninfo_to_dict(api.conninfo)
                 env = {

@@ -26,7 +26,16 @@ ORDER = ("org", "project-agent", "job-class", "workflow-phase", "item", "repo", 
 #: The layers the agent may write, and every stack must hold.
 WRITABLE = ("repo", "scratch")
 #: The Job modes a layer may be mounted for (`sortyard.lane.worker`'s modes).
-JOB_MODES = ("build", "fix", "review", "spec", "design", "design-review")
+JOB_MODES = (
+    "build",
+    "fix",
+    "review",
+    "spec",
+    "design",
+    "design-review",
+    "draft",
+    "delivery-review",
+)
 #: The stack format's version.
 VERSION = 1
 #: The image's stack.

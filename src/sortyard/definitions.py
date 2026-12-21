@@ -340,7 +340,8 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         # (sy-noncode-route): the one validator activation reads (`states.noncode_route`).
         owners = {s.owner for s in loaded.states.values()}
         if owners & {states.AUTHOR_OWNER, states.DELIVERY_REVIEWER_OWNER}:
-            errors += [f"non-code route: {e}" for e in states.noncode_route_errors(loaded)]
+            route = states.noncode_route_errors(loaded, adopting=True)
+            errors += [f"non-code route: {e}" for e in route]
     image = _image_table()
     level = raw.get("version")
     if level in READ and level not in levels:
