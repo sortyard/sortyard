@@ -86,7 +86,6 @@ from itertools import pairwise
 from typing import Any, Protocol
 
 from sortyard import providers
-from sortyard.harness import MODEL_CREDENTIAL_ENV
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
@@ -694,12 +693,12 @@ MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 # and the prefix of every credential kind's Secret (sortyard.secrets.slots.secret_name).
 MODELS_SECRET, CREDENTIAL_SECRET_PREFIX = "models", "sortyard-credential-"
 # Every name that is a model credential's: the one list the estate agent (worker/agent.py)
-# drops and reads its own from (`harness.MODEL_CREDENTIAL_ENV`: CODEX_AUTH_JSON and
+# drops and reads its own from (`providers.MODEL_CREDENTIAL_ENV`: CODEX_AUTH_JSON and
 # CODEX_ACCESS_TOKEN included, never a second copy), and the lane's MODEL_API_KEY (by default
 # read from the `model-api-key` Secret). Each is read from wherever the deployment maps it
 # (`model_sources`), so an alias of its Secret and key is caught too (R1).
-CODEX_LOGIN = MODEL_CREDENTIAL_ENV[1]
-MODEL_NAMES = frozenset({"MODEL_API_KEY", *MODEL_CREDENTIAL_ENV})
+CODEX_LOGIN = providers.MODEL_CREDENTIAL_ENV[1]
+MODEL_NAMES = frozenset({"MODEL_API_KEY", *providers.MODEL_CREDENTIAL_ENV})
 assert all(names <= MODEL_NAMES for _, names in MODEL_CREDENTIALS), "R1: one list"
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16

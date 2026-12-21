@@ -3832,12 +3832,12 @@ def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:
 
 
 def test_codex_access_token_is_one_model_credential_by_name_and_by_source() -> None:
-    """R1: the one list of model credentials (`harness.MODEL_CREDENTIAL_ENV`, which the estate
+    """R1: the one list of model credentials (`providers.MODEL_CREDENTIAL_ENV`, which the estate
     agent drops and reads its own from) holds CODEX_ACCESS_TOKEN, so a draft or delivery review
     Job never gets it beside its bound credential: not under its own name, and not under a
     generic alias of the generic Secret and key the deployment maps it to."""
-    from sortyard.harness import MODEL_CREDENTIAL_ENV
     from sortyard.lane.worker import MODEL_NAMES, STAGE_LABEL, label_check, manifest
+    from sortyard.providers import MODEL_CREDENTIAL_ENV
 
     assert "CODEX_ACCESS_TOKEN" in MODEL_CREDENTIAL_ENV
     assert set(MODEL_CREDENTIAL_ENV) <= MODEL_NAMES
