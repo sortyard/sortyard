@@ -124,3 +124,23 @@ replica/ tests/test_replica.py` prints nothing, so the smoke script didn't chang
 boundary. Only the product's branch moved, from `sortyard/replica-1-a` to `sy/replica-1-a@a7`.
 The boundary is `da69e90f` (green) to `0bfd6edb` (red). #500's body is a merged pull request's and
 can't be edited from a build, so this record holds the root cause and the bisect in its place.
+
+## Text for #500's Bisect section (for a person to paste)
+
+#527's review asks for the boundary results and the full table in #500's own body. A build has no
+GitHub access and #500 is merged, so only a person can edit that body. This is the replacement
+for its Bisect section, as it should read:
+
+> **Bisect, 6370c644..500ecbed.** Each first-parent commit of main was run with its own product
+> and its own `replica/replica.sh` `merged_on_github` against the fake GitHub (harness:
+> `docs/evidence/replica-smoke-red-since-1216-bisect.txt`). The boundary:
+>
+> | Commit | Branch the product pushes | Branch the smoke looks up | Smoke step |
+> |---|---|---|---|
+> | `da69e90f` (#398) | `sortyard/replica-1-a` | `sortyard/replica-1-a` | green |
+> | `0bfd6edb` (#387) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: 404, `GET /_fake/pull?repository=replica/app&branch=sortyard/replica-1-a failed` |
+>
+> `replica/` and `tests/test_replica.py` are identical across the boundary; only the product's
+> branch name moved. Every commit from `6370c644` to `da69e90f` is green, every commit from
+> `0bfd6edb` to `500ecbed` is red with the same 404. Full table:
+> `docs/evidence/replica-smoke-red-since-1216.md` ("Bisect results, 6370c644..500ecbed").
