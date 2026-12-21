@@ -1812,33 +1812,36 @@ class CiAdapter(_Adapter):
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         return sorted(n for n, run in latest.items() if run.status == "in_progress")
 
-    def _workflows(self, target: Target, runs: Iterable[Check]) -> dict[int, str] | None:
+    def _workflows(self, target: Target, runs: Iterable[Check]) -> dict[int, str]:
         """The workflow each check suite of `runs` ran (the port's `workflow_of`, one job read
-        per suite, on a token that reads Actions), by suite. None when any is not known: a run
-        with no suite or id, or a read GitHub refused or failed."""
+        per suite, on a token that reads Actions), by suite: only those known. A run with no
+        suite or id, one that is no Actions job (another App's check), and a read GitHub refused
+        or failed leave its suite out."""
         found: dict[int, str] = {}
         todo: dict[int, int] = {}
         for run in runs:
-            if run.suite in found or run.suite in todo:
+            if run.suite in found or run.suite in todo or not run.suite or not run.id:
                 continue
             if (known := self._suites.get((target.repository, run.suite))) is not None:
                 found[run.suite] = known
-            elif not run.suite or not run.id:
-                return None
             else:
                 todo[run.suite] = run.id
-        if todo:
+        if not todo:
+            return found
+        read = self._port.workflow_of  # type: ignore[attr-defined]
+        try:
+            token = self._port.token(target.repository, {"actions": "read"})
+        except (GitHubError, KeyError, TypeError, ValueError, OSError):
+            return found
+        for suite, job in todo.items():
             try:
-                token = self._port.token(target.repository, {"actions": "read"})
-                for suite, job in todo.items():
-                    name = self._port.workflow_of(token, target.repository, job)  # type: ignore[attr-defined]
-                    if not isinstance(name, str) or not name:
-                        return None
-                    found[suite] = self._suites[(target.repository, suite)] = name
-                    while len(self._suites) > SUITES:
-                        self._suites.pop(next(iter(self._suites)))
+                name = read(token, target.repository, job)
             except (GitHubError, KeyError, TypeError, ValueError, OSError):
-                return None
+                continue
+            if isinstance(name, str) and name:
+                found[suite] = self._suites[(target.repository, suite)] = name
+                while len(self._suites) > SUITES:
+                    self._suites.pop(next(iter(self._suites)))
         return found
 
     def _ci_runs(
@@ -1848,7 +1851,7 @@ class CiAdapter(_Adapter):
         (`_workflows`), never by a job's name another workflow may share: the workflow that ran
         a wanted check on the head, or, before any has started there (a gating `test` starts
         last), the one that ran a wanted check on the base. None when the port cannot tell
-        workflows apart or a workflow is not known (sy-ci-adapter-sharded-jobs)."""
+        workflows apart or the CI workflow is not known (sy-ci-adapter-sharded-jobs)."""
         if not hasattr(self._port, "workflow_of"):
             return None
         held = [run for run in every if run.name in wanted]
@@ -1859,11 +1862,11 @@ class CiAdapter(_Adapter):
         if not held:
             return []  # no CI run known on either: none of the head's jobs is its
         theirs = self._workflows(target, held)
-        mine = self._workflows(target, every)
-        if theirs is None or mine is None:
-            return None
+        if any(run.suite not in theirs for run in held):
+            return None  # the CI workflow is not known: by the jobs' names, as before
         ci = {theirs[run.suite] for run in held}
-        return [run for run in every if mine[run.suite] in ci]
+        mine = self._workflows(target, every)  # a suite not known is not the CI workflow's
+        return [run for run in every if mine.get(run.suite) in ci]
 
     def _on_base(
         self,
@@ -1892,19 +1895,23 @@ class CiAdapter(_Adapter):
         # workflow failing the same test there is no evidence about this one's.
         flows: dict[str, str] | None = None  # the head's failed checks' workflows, by check
         based: dict[str, str] = {}  # the base's checks' workflows, by check
+        on_base: dict[int, str] = {}
         if ran is not None and hasattr(self._port, "workflow_of"):
             heads = [ran[name] for name in names if name in ran]
-            on_head, on_base = self._workflows(target, heads), self._workflows(target, runs)
-            if len(heads) != len(names) or on_head is None or on_base is None:
+            on_head = self._workflows(target, heads)
+            if len(heads) != len(names) or any(run.suite not in on_head for run in heads):
                 return None  # what workflow failed is not known: no evidence of the same one
             flows = {name: on_head[ran[name].suite] for name in names}
-            runs = tuple(run for run in runs if on_base[run.suite] in flows.values())
-            based = {run.name: on_base[run.suite] for run in runs}
+            # The base's runs' workflows; one not known is not the same workflow.
+            on_base = self._workflows(target, runs)
+            runs = tuple(run for run in runs if on_base.get(run.suite) in flows.values())
         elif wanted is not None:
             # A port that cannot tell workflows apart: the base's run that ran a wanted check.
             suites = ci_suites(runs, wanted)
             runs = tuple(run for run in runs if run.suite in suites)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
+        if flows is not None:  # each of the base's checks compared: its run's workflow
+            based = {name: on_base[run.suite] for name, run in latest.items()}
         # The base's failed checks, whatever their names: a pull request's tests run in shards
         # (`pytest (k/n)`) where the base runs them in one job (`full suite`), so the same test
         # fails under another job's name there (sy-ci-adapter-sharded-jobs).
