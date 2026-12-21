@@ -99,3 +99,28 @@ No green slow run on `281fcb8b` can exist. The fix head of #500 is `d660ed6f`, w
 `workflow_dispatch`, so main's nightly run after `33509f46` is the run that shows the fix. A build
 sandbox has no GitHub access and can't dispatch the workflow or read its run list. The run link
 has to come from a person, or from the next nightly run.
+
+## The regression boundary, re-run (#527's review run 6, finding 0)
+
+Review run 6 of #527 says the bisect table tests later script snapshots, fails first on a missing
+helper, and never runs the old-branch lookup on `0bfd6edb` or its parent `da69e90f`. That
+describes #527's first round. Its second round, the table above, runs each commit's own product
+and its own `replica/replica.sh`. To check that the merged table holds, the two boundary rows were
+run again on 2026-12-21. Each ran in a fresh `git worktree` at the commit, with the harness
+appended to that commit's `tests/test_replica.py`, under
+`PYTHONPATH=<worktree>/src:<worktree> python -m pytest tests/test_replica.py -k bisect -s`
+on Postgres 16:
+
+    == da69e90f
+    BISECT pushed=sortyard/replica-1-a lookup=['branch=sortyard/$1'] rc=0 stderr=''
+    1 passed, 20 deselected
+    == 0bfd6edb
+    E  replica: fake GitHub: GET /_fake/pull?repository=replica/app&branch=sortyard/replica-1-a failed
+    1 failed, 20 deselected
+
+Both runs use the old-branch lookup (`branch=sortyard/$1`, from each commit's own
+`merged_on_github`). Neither fails on a missing helper. `git diff --stat da69e90f 0bfd6edb --
+replica/ tests/test_replica.py` prints nothing, so the smoke script didn't change across the
+boundary. Only the product's branch moved, from `sortyard/replica-1-a` to `sy/replica-1-a@a7`.
+The boundary is `da69e90f` (green) to `0bfd6edb` (red). #500's body is a merged pull request's and
+can't be edited from a build, so this record holds the root cause and the bisect in its place.
