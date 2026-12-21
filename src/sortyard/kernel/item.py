@@ -1961,8 +1961,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if person and isinstance(stopped, str) and outcome[0] != RESULT_UNREADABLE:
                 # A result read whole that a person answers by rule (sy-design-routing-narrow: a
                 # second unagreed design review, a repeated finding no design is for): its stay's
-                # run closes naming why, never as a fault of the pipeline.
+                # run closes naming why, never as a fault of the pipeline. The transition was
+                # made above from `here`: it carries this too, or the run closes naming nothing.
                 here["left_detail"] = {"cause": stopped, "waiting": stopped}
+                move = {**move, "left_detail": here["left_detail"]}
             elif outcome[0] == RESULT_UNREADABLE or (
                 person and outcome[1].get("rule") != FIX_DIFF_RULE
             ):

@@ -638,6 +638,17 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             assert outcomes(w, "LOOP-1").count("unagreed") == 1
             # The review's stay closes as a design disagreement, not a fault of the pipeline.
             assert "pipeline" not in json.dumps(w.timeline("LOOP-1"))
+            # The second review's run, as GET /items/{item}/runs serves it, closes naming the
+            # design disagreement it stopped on, never a fault of the pipeline (review run 8,
+            # finding 5: a person-only unagreed was recorded as an unreadable result).
+            runs = w.api.ws("GET", "/items/LOOP-1/runs", "viewer")
+            assert runs.status == 200, runs.body
+            reviews = [r for r in runs.body["items"] if r["state"] == "design-review"]
+            assert len(reviews) == 2 and all(r["left_at"] for r in reviews)
+            last = reviews[-1]["detail"]
+            assert last.get("cause") == "design-disagreement", last
+            assert last.get("waiting") == "design-disagreement" and "fault" not in last
+            assert all(r["detail"].get("fault") != "pipeline" for r in runs.body["items"])
             w.verify()
 
     asyncio.run(scenario())
