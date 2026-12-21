@@ -338,3 +338,41 @@ def test_an_amended_spec_holding_answers_or_proof_keys_is_shown_whole(api: Api) 
     timeline = api.ws("GET", "/items/amend-keys/timeline", "viewer").body
     (event,) = [e for e in timeline["items"] if e["transition"]["name"] == "amend"]
     assert event["facts"]["changed"]["spec"]["to"] == spec
+
+
+def test_an_amendment_never_adds_or_drops_the_noncode_marker(api: Api) -> None:
+    """sy-noncode-route (finding: activation from the latest spec alone): the non-code route is
+    activated by the marker the item was admitted with, so an amendment that would add
+    `workflow: noncode` to an unmarked item, or drop it from a marked one, is refused 422
+    `noncode-marker-fixed` and writes no input version; one that keeps it is taken."""
+    made = api.ws(
+        "POST",
+        "/definitions/state-table/versions",
+        "operator",
+        {"follow": "noncode-stage", "project_id": "proj-a", "reason": "non-code work"},
+    )
+    assert made.status == 201, made.body
+    admit(api, "amend-plain")
+    marked = {
+        "id": "amend-marked",
+        "project_id": "proj-a",
+        "title": "a marked item",
+        "lane": LANE.name,
+        "repository": "walwarden/app",
+        "spec": {**SPEC, "workflow": "noncode"},
+    }
+    assert api.ws("POST", "/items", "operator", marked).status == 201
+    for item, spec in (
+        ("amend-plain", {**NEW_SPEC, "workflow": "noncode"}),
+        ("amend-marked", NEW_SPEC),
+    ):
+        refused = amend(api, item, spec=spec)
+        assert refused.status == 422, (item, refused.body)
+        assert "noncode-marker-fixed" in str(refused.body), refused.body
+    with api.db() as conn:
+        kept = conn.execute(
+            "SELECT count(*) FROM sortyard.item_input WHERE workspace_id = %s", (WS,)
+        ).fetchone()
+    assert kept is not None and kept[0] == 0
+    taken = amend(api, "amend-marked", spec={**NEW_SPEC, "workflow": "noncode"})
+    assert taken.status == 200, taken.body
