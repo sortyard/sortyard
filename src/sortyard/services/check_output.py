@@ -50,8 +50,10 @@ from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.lane.github import (
     API_VERSION,
     CHECKS_FAILED,
+    CI_TESTS,
     EVERY_TEST,
     EVIDENCE_READS,
+    HEAD_READS,
     Attempt,
     Check,
     GitHubError,
@@ -92,6 +94,10 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 KEEP_INDENT = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
 FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
+# The fix brief's read (`Summaries(brief=True)`, sy-fix-brief-carries-ci-failures): pytest's
+# FAILED and ERROR lines both name a test that did not pass. Only the brief reads ERROR lines:
+# the check-state adapter's evidence (`FAILED_TEST`) is as it was.
+BRIEF_TEST = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # The line a run of tests ends with (sy-ci-readable-failure-not-unavailable): pytest's final
 # count (`== 2 failed, 12 passed in 1.00s ==`), or node:test's counts (`# fail 2`, TAP; the
 # information sign and `fail 2`, spec reporter), joined into one line. The last one in the
@@ -145,6 +151,35 @@ EVIDENCE, WORKFLOW_BYTES = 20.0, 1_000_000
 # its caller's deadline leaves: a stalled database (a lock, a host that does not answer) costs a
 # look at most this much each time, and the look goes on as if nothing were kept.
 KEPT = 3.0
+# Seconds the whole CI read of a fix brief may take (`head_ci`), shared by its log requests.
+CI_SECONDS = 20.0
+# Conclusions of a job whose log a fix brief does not read: it passed, or did not run.
+PASSED_JOBS = frozenset({"success", "skipped", "neutral"})
+# What a fix brief's read asks its token for: the branch, its check runs and its jobs' logs.
+CI_READS: Mapping[str, str] = {**HEAD_READS, **READ}
+# The app of GitHub Actions' check runs: the lane's CI when the lane names no check.
+ACTIONS = "github-actions"
+
+
+def current(runs: Sequence[Check]) -> list[Check]:
+    """The jobs of one check suite, each by its own id: a run is left out as re-run only when
+    a later run of its name started once it had completed. Runs of one name that overlap are
+    distinct jobs (`name:` is not unique in a workflow), and each is kept."""
+    return [
+        run
+        for run in runs
+        if not any(
+            other.name == run.name
+            and other.id != run.id
+            and run.done
+            and bool(run.at)
+            and (other.started or other.at) >= run.at
+            and (other.started or other.at, other.id) > (run.started or run.at, run.id)
+            for other in runs
+        )
+    ]
+
+
 # A workflow file's path: a `.yml` or `.yaml` file directly in `.github/workflows` (its name may
 # hold an `@`). A run's `path` names its workflow file, and may carry the ref it was read at after
 # an `@` (`.github/workflows/build.yml@main`): `workflow_file` reads it.
@@ -370,10 +405,17 @@ class Summaries:
     the line being read and at most `TESTS` tests are held; a longer line is read by its head,
     so its classification does not depend on where the chunks split it."""
 
-    def __init__(self) -> None:
+    def __init__(self, brief: bool = False, cap: int = TESTS) -> None:
+        # `brief`: the fix brief's read (sy-fix-brief-carries-ci-failures): ERROR lines name a
+        # test too (`BRIEF_TEST`), and a test id is kept whole, never clipped here: the launcher
+        # masks it whole before any cap cuts it. An id on a line longer than `LINE_HEAD` (read by
+        # its head only) is not kept, only counted in `left_out`. `cap`: tests kept at most.
+        self._brief, self._cap, self._cut = brief, cap, False
+        self._pattern = BRIEF_TEST if brief else FAILED_TEST
         self._head, self._in = b"", False
         self.tests: list[dict[str, str]] = []
         self.dropped = False  # a failed test was left out (more than `TESTS`)
+        self.left_out = 0  # how many (`brief`): past the cap, or named on a line read in part
         self.total = ""  # the last pytest summary line, or node:test's counts
         self._node: dict[str, str] = {}
         # node:test's failing-tests block: inside it; the place a `test at` line gave; the test
@@ -387,12 +429,16 @@ class Summaries:
     def feed(self, chunk: bytes) -> None:
         *ended, rest = chunk.split(b"\n")
         for part in ended:
-            self._line((self._head + part)[:LINE_HEAD])
-            self._head = b""
+            whole = self._head + part
+            self._cut = self._cut or len(whole) > LINE_HEAD
+            self._line(whole[:LINE_HEAD])
+            self._head, self._cut = b"", False
+        self._cut = self._cut or len(self._head + rest) > LINE_HEAD
         self._head = (self._head + rest)[:LINE_HEAD]
 
     def close(self) -> list[dict[str, str]]:
-        """The tests, once the last line (with no newline) is read too (and `total` with them)."""
+        """The tests, once the last line (with no newline) is read too (and `total` with them).
+        A stream that broke is not closed: its last line may be a part of one."""
         if self._head:
             self._line(self._head)
             self._head = b""
@@ -429,13 +475,19 @@ class Summaries:
         ended = total or (flush and bool(SUMMARY_END.match(line)))
         head = flush and bool(SUMMARY_HEAD.match(line))
         self._in = head or (self._in and not ended)
-        found = FAILED_TEST.match(line) if flush else None
-        if self._in and found:
+        found = self._pattern.match(line) if flush else None
+        if self._in and found and self._brief:
+            if self._cut or len(self.tests) >= self._cap:
+                self.left_out += 1
+            else:  # whole: masked before any cap (`ci_section`); no error text is kept
+                self.tests.append({"test": found[1], "error": ""})
+        elif self._in and found:
             if len(self.tests) < TESTS:
                 self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
             else:
                 self.dropped = True
-        self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
+        if not self._brief:  # node:test names are clipped as read: the brief reads pytest's
+            self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
         if total:
             self.total, self._node = inner[:LINE], {}
         elif count := NODE_COUNT.match(line):
@@ -723,6 +775,134 @@ class CheckOutput(HttpGitHub):
                     run = {"output": {"title": text, "summary": ""}}
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
+
+    def head_ci(
+        self,
+        repository: str,
+        branch: str,
+        names: Sequence[str] | None = None,
+        base: str | None = None,
+        seconds: float = CI_SECONDS,
+    ) -> dict[str, Any]:
+        """What the lane's latest finished CI run on the head of `branch` said, for a fix brief
+        (sy-fix-brief-carries-ci-failures), read fresh from GitHub every time: nothing of it is
+        kept, here or anywhere. All of it within `seconds`, the token, the branch and the check
+        runs (each through the client's own retry, bounded by what is left) and every log
+        alike, so a GitHub that does not answer never holds the fix's launch past it.
+
+        A run is a check suite (one workflow run). The lane's CI is a suite that holds one of
+        its named checks (`names`, else `base`'s required ones); with none named, a suite of
+        GitHub Actions. Its jobs are its check runs, each by its own id: two jobs may share a
+        name, and a run of a name is only taken for a re-run of an earlier one when it started
+        after that one completed. It is finished when each of its jobs completed, and the
+        latest finished one is the one that completed last. Each job that did not pass has its
+        log read once, with no retry (one request for that job), for the test ids pytest's
+        FAILED and ERROR lines name, each whole and unmasked (`Summaries(brief=True)`): the
+        caller masks them, then caps them (`ci_section`). A log that breaks part way keeps the
+        tests read before the break. Given: `head` (None: the branch is not on GitHub), `jobs`
+        (None: no finished run on the head), each with `name`, `conclusion`, `failed_tests`
+        (the ids) and `left_out` (named past the cap or on a line too long to read whole), and
+        `unread`, why a job's log was not read in full, when one was not. Raises `GitHubError`
+        (or `TimeoutError`) when the token, the branch or its checks cannot be read."""
+        deadline = time.monotonic() + seconds
+
+        def left() -> float:
+            return deadline - time.monotonic()
+
+        token = self._logs_token(repository, deadline, CI_READS)
+        try:
+            head = self._read(
+                lambda reply: str(reply["commit"]["sha"]),
+                "GET",
+                f"/repos/{repository}/branches/{branch}",
+                token,
+                budget=left(),
+            )
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            return {"head": None, "jobs": None}
+        if not names and base:
+            names = self._read(
+                lambda reply: tuple(
+                    str(context)
+                    for context in (
+                        ((reply.get("protection") or {}).get("required_status_checks") or {}).get(
+                            "contexts"
+                        )
+                        or ()
+                    )
+                ),
+                "GET",
+                f"/repos/{repository}/branches/{base}",
+                token,
+                budget=left(),
+            )
+        runs: list[dict[str, Any]] = []
+        path, query = f"/repos/{repository}/commits/{head}/check-runs", {"per_page": 100, "page": 1}
+        while True:
+            total, got = self._read(
+                lambda reply: (int(reply["total_count"]), list(reply["check_runs"])),
+                "GET",
+                path,
+                token,
+                query=dict(query),
+                budget=left(),
+            )
+            runs += [run for run in got if isinstance(run, dict)]
+            if not got or len(runs) >= total:
+                break
+            query["page"] += 1
+        suites: dict[int, list[Check]] = {}
+        lanes: set[int] = set()
+        for run in runs:
+            suite = int((run.get("check_suite") or {}).get("id") or 0)
+            check = Check(
+                str(run.get("name")),
+                str(run.get("status")),
+                run.get("conclusion"),
+                str(run.get("completed_at") or run.get("started_at") or ""),
+                int(run.get("id") or 0),
+                str(run.get("started_at") or ""),
+                suite,
+            )
+            suites.setdefault(suite, []).append(check)
+            app = str((run.get("app") or {}).get("slug") or ACTIONS)
+            if (check.name in names) if names else app == ACTIONS:
+                lanes.add(suite)
+        finished = [
+            jobs
+            for suite, every in suites.items()
+            if suite in lanes and (jobs := current(every)) and all(job.done for job in jobs)
+        ]
+        if not finished:
+            return {"head": head, "jobs": None}
+        chosen = max(finished, key=lambda jobs: max((job.at, job.id) for job in jobs))
+        read: list[dict[str, Any]] = []
+        unread: list[str] = []
+        logs: Token | None = None
+        for job in sorted(chosen, key=lambda job: (job.name, job.id)):
+            said: dict[str, Any] = {"name": clean(job.name), "conclusion": job.conclusion}
+            read.append(said)
+            if job.conclusion in PASSED_JOBS:
+                continue
+            summaries = Summaries(brief=True, cap=CI_TESTS)
+            try:
+                if not job.id:
+                    raise GitHubError(0, "GET", "", "the check run has no job id")
+                logs = logs or self._logs_token(repository, deadline)
+                self._log(logs, repository, job.id, deadline, summaries)
+            except FAILED as error:
+                status = getattr(error, "status", 0)
+                why = str(getattr(error, "said", None) or type(error).__name__)
+                unread.append(
+                    f"{said['name']}: log not read ({f'{status} ' if status else ''}{why})"
+                )
+            # What was read, a log read whole or the lines before its break (never the part of
+            # a line a broken read ends on: `close` is not called on it).
+            said["failed_tests"] = [test["test"] for test in summaries.tests if test["test"]]
+            said["left_out"] = summaries.left_out
+        return {"head": head, "jobs": read, **({"unread": unread} if unread else {})}
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no
@@ -1091,7 +1271,12 @@ class CheckOutput(HttpGitHub):
         return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
 
     def _log(
-        self, token: Token, repository: str, job: int, deadline: float
+        self,
+        token: Token,
+        repository: str,
+        job: int,
+        deadline: float,
+        summaries: Summaries | None = None,
     ) -> tuple[str, list[dict[str, str]], str, bool]:
         """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut), and
         the failed tests of pytest's summaries and the last summary line read from the whole
@@ -1101,7 +1286,7 @@ class CheckOutput(HttpGitHub):
         where, redirected = self._get(path, token, deadline, REPLY, redirect=True)
         if redirected != -1:
             raise GitHubError(0, "GET", path, "the API gave no download URL")
-        summaries = Summaries()
+        summaries = Summaries() if summaries is None else summaries
         tail, total = self._get(
             where.decode(), NONE, deadline, KEEP, keep=True, each=summaries.feed
         )

@@ -128,6 +128,9 @@ class World:
     # fails (SORTYARD-269).
     red_once: set[str] = field(default_factory=set)
     red_always: set[str] = field(default_factory=set)
+    # The jobs (name, conclusion, log) CI's run reports beside the failed check on a red head of
+    # an item, by item: its shards, say (sy-fix-brief-carries-ci-failures).
+    red_jobs: dict[str, list[tuple[str, str, bytes]]] = field(default_factory=dict)
     ran: list[dict[str, Any]] = field(default_factory=list)  # the brief of every Job run
     # The API's credential store is on the Jobs' cluster (`world(stored=True)`): its credential
     # Secrets are read there, by the API writing them and by the kernel's credential pool,
@@ -253,7 +256,27 @@ class World:
                 item = re.sub(r"@a[0-9]+$", "", pull.branch.removeprefix("sy/"))
                 item = item.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
-                self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
+                jobs = self.red_jobs.get(item, []) if failing else []
+                run = 700 + len(self.repo.runs) if jobs else None  # one workflow run, its jobs
+                for name, conclusion, log in jobs:
+                    self.fake.check(
+                        self.repo,
+                        pull.head,
+                        name,
+                        conclusion,
+                        log=log,
+                        again=True,
+                        workflow_run=run,
+                    )
+                gate = b"pytest: failure\n" if jobs else None  # an aggregate job's log
+                self.fake.check(
+                    self.repo,
+                    pull.head,
+                    CHECK,
+                    "failure" if failing else "success",
+                    log=gate,
+                    workflow_run=run,
+                )
 
     def verify(self) -> None:
         """Both fakes stayed inside their published contracts, no Secret's data was read but a
