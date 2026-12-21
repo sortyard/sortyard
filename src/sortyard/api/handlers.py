@@ -4398,43 +4398,6 @@ def reconcile(
     return created
 
 
-def recovered_start(
-    req: Request,
-    asking: Callable[[str | None], admission.Admission],
-    asked: admission.Admission,
-) -> admission.Admission:
-    """The admission to go on with: `asked`, the spec on its lane's default of now, for every
-    new start (sy-runner-defaults-from-lane). The one exception is recovery: a spec naming no
-    runner whose unfinished admission left a pin for the same request on another runner (the
-    lane's default changed since), and whose start the engine confirms it took, is admitted as
-    that start (it is not a new one). A pin whose start the engine does not have is not
-    followed: the request of now is checked against it (`conflicting`) and refused."""
-    assert req.kernel is not None
-    if asked.spec == admission.as_asked(asked.spec):  # names its runner, or no lane here
-        return asked
-    if req.kernel.started is None:  # the engine cannot confirm a start: nothing to recover
-        return asked
-    req.conn.execute(  # the lock admission takes (`pin_for`): one admission of an id at a time
-        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
-    )
-    known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
-    if req.conn.execute(known, (asked.tenant, asked.item)).fetchone() is not None:
-        return asked
-    if not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
-        return asked
-    pin = req.conn.execute(
-        "SELECT request FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
-        (asked.tenant, asked.item),
-    ).fetchone()
-    if pin is None or pin[0] is None or pin[0] == request_digest(asked):
-        return asked
-    for runner in capabilities.KNOWN_RUNNERS:  # the request digest names the runner it took
-        other = asking(runner)
-        if request_digest(other) == pin[0]:
-            return other if engine_run(req, other) is not None else asked
-    return asked
-
-
 def admit(
     req: Request,
     text: Mapping[str, Any],
@@ -4473,31 +4436,30 @@ def admit(
         )
     lane = req.kernel.lanes.get(text["lane"])
 
-    def asking(runner: str | None) -> admission.Admission:
-        return admission.Admission(
-            tenant=req.workspace_id,
-            item=text["id"],
-            project=text["project_id"],
-            title=text["title"],
-            lane=text["lane"],
-            repository=text["repository"],
-            # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-
-            # from-lane): pinned, digested and stored naming it. The mark that says so is
-            # admission's: a caller's own is dropped (`admission.as_asked`).
-            spec=admission.with_runner(admission.as_asked(spec), lane, runner),
-            base=text["base"],
-            needs=tuple(lists["needs"]),
-            blocked_by=tuple(lists["blocked_by"]),
-            risk_tier=text["risk_tier"],
-            milestone=text["milestone_id"],
-            milestone_label=bool(text.get("milestone_label")),
-            replaces=text["replaces"],
-            scope=text.get("scope"),
-        )
-
     # Every new start takes the runner the lane's policy of now gives (its default for a spec
-    # naming none), and a caller's runner is checked against that before anything else.
-    asked = asking(None)
+    # naming none), and a caller's runner is checked against that before anything else. No
+    # runner an earlier attempt pinned is followed: a pin for another request is refused
+    # (`conflicting`), and a start the engine took is only reconciled with (`reconcile`).
+    asked = admission.Admission(
+        tenant=req.workspace_id,
+        item=text["id"],
+        project=text["project_id"],
+        title=text["title"],
+        lane=text["lane"],
+        repository=text["repository"],
+        # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-
+        # from-lane): pinned, digested and stored naming it. The mark that says so is
+        # admission's: a caller's own is dropped (`admission.as_asked`).
+        spec=admission.with_runner(admission.as_asked(spec), lane),
+        base=text["base"],
+        needs=tuple(lists["needs"]),
+        blocked_by=tuple(lists["blocked_by"]),
+        risk_tier=text["risk_tier"],
+        milestone=text["milestone_id"],
+        milestone_label=bool(text.get("milestone_label")),
+        replaces=text["replaces"],
+        scope=text.get("scope"),
+    )
     if runner is not None:
         took = asked.spec.get("runner") if isinstance(asked.spec, Mapping) else None
         if took != runner:
@@ -4505,7 +4467,6 @@ def admit(
                 f"admitted here on runner {took!r}, not the {runner!r} asked for",
                 "runner",
             )
-    asked = recovered_start(req, asking, asked)
     table, pinned, fresh, pending = pin_for(req, asked)
     # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
     # started already by an attempt that pinned nothing (before migration 0021, its answer
@@ -5254,6 +5215,12 @@ def admit_backlog_entry(req: Request) -> Reply:
     asked["milestone_id"] = entry["milestone"]
     text, lists, spec = admission_request({k: v for k, v in asked.items() if v is not None})
     text["milestone_label"] = True
+    # The entry's runner is checked against the lane it is admitted on as that lane is now, as
+    # the backlog checks it when filed: a runner the lane no longer lists is refused before
+    # anything is started (sy-runner-defaults-from-lane), unless a person parked the entry. A
+    # lane not known here is admission's to refuse (unknown-lane).
+    if text["lane"] in kernel_lanes(req):
+        refuse_unpickable(req, {"spec": spec, "lane": text["lane"]})
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
     _, item = admit(req, text, lists, spec, runner)

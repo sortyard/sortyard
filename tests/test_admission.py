@@ -1396,7 +1396,14 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
                 )
                 assert reply.status == 201, reply.body
                 assert not await unknown(engine, f"{lane}-i")
-                assert spec_of(api, f"{lane}-i")["runner"] == runner
+                stored = spec_of(api, f"{lane}-i")
+                assert stored == {**bare, "runner": runner, admission.RUNNER_DEFAULTED: True}
+                # Exactly one no-runner warning on the stored spec (the one the build brief
+                # shows), for the direct admission as for the backlog's.
+                shown = admission.shown_warnings(stored)
+                assert no_runner(shown) == [no_runner_warning(runner)], shown
+                shown = admission.shown_warnings(spec_of(api, f"{lane}-e"))
+                assert no_runner(shown) == [no_runner_warning(runner)], shown
                 again = api.ws(
                     "POST", "/items", "operator", body(f"{lane}-i", lane=lane, spec=bare)
                 )
@@ -1455,6 +1462,14 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
             assert refused.status == 422, refused.body
             assert refused.body["reason_code"] == "unpickable_entry", refused.body
             assert "spec.runner 'local-agent' is not run here" in refused.body["detail"]
+            # A runner the lane does not run, an unrecognised one included, is refused when
+            # filed, and an entry that names it is never admitted.
+            for n, unheard in enumerate(("ask", "someone-else")):
+                refused = entry(api, f"odd-{n}", "listing", {**bare, "runner": unheard})
+                assert refused.status == 422, refused.body
+                assert refused.body["reason_code"] == "unpickable_entry", refused.body
+                assert f"spec.runner {unheard!r} is not run here" in refused.body["detail"]
+                assert api.ws("GET", f"/backlog/odd-{n}", "viewer").status == 404
 
     asyncio.run(scenario())
 
@@ -1617,15 +1632,54 @@ def test_a_pin_from_a_start_never_taken_never_starts_on_a_runner_the_lane_droppe
         assert api.ws("GET", "/items/dropped", "viewer").status == 404
         assert api.ws("GET", "/backlog/dropped", "viewer").body["state"] == "open"
 
-        # A platform start the engine took, its answer lost: recovered as that start.
+        # An entry naming platform, filed while its lane listed it: once the lane drops it, no
+        # admission starts it (the stale feeder's, naming platform, or a person's plain admit).
+        lanes["named"] = runner_lane("named", ["platform", "local-agent"])
+        named = {**bare, "runner": "platform"}
+        filed = api.ws(
+            "POST",
+            "/backlog",
+            "operator",
+            {
+                "id": "named",
+                "project_id": "proj-a",
+                "title": "Count to ten",
+                "spec": named,
+                "lane": "named",
+                "repository": "walwarden/app",
+            },
+        )
+        assert filed.status == 201, filed.body
+        lanes["named"] = runner_lane("named", ["local-agent"])
+        for over in ({"runner": "platform"}, None):
+            took = api.ws("POST", "/backlog/named/admit", "operator", over)
+            assert took.status == 422, took.body
+            assert took.body["reason_code"] == "unpickable_entry", took.body
+        assert api.ws("GET", "/items/named", "viewer").status == 404
+        assert api.ws("GET", "/backlog/named", "viewer").body["state"] == "open"
+        assert starts.sent == ["dropped"]
+
+        # A platform start the engine took, its answer lost, retried on the same lane policy:
+        # reconciled from the engine's record, no second start sent.
+        starts.lost = True
+        lost = api.ws("POST", "/items", "operator", body("kept", lane="moves", spec=bare))
+        assert lost.status == 503, lost.body
+        again = api.ws("POST", "/items", "operator", body("kept", lane="moves", spec=bare))
+        assert again.status == 201, again.body
+        read = api.ws("GET", "/items/kept", "viewer")
+        assert read.body["spec"]["runner"] == "platform", read.body
+        assert starts.sent == ["dropped", "kept"]  # the recovery sent no start
+
+        # The same, after the lane's default moved to local-agent: the pinned platform runner is
+        # never followed. The retry resolves local-agent, other content than the pin: refused,
+        # and no start is sent, on either runner.
         starts.lost = True
         lost = api.ws("POST", "/items", "operator", body("moved", lane="moves", spec=bare))
         assert lost.status == 503, lost.body
         lanes["moves"] = runner_lane("moves", ["local-agent", "platform"])
         again = api.ws("POST", "/items", "operator", body("moved", lane="moves", spec=bare))
-        assert again.status == 201, again.body
-        read = api.ws("GET", "/items/moved", "viewer")
-        assert read.body["spec"]["runner"] == "platform", read.body
-        assert starts.sent == ["dropped", "moved"]  # the recovery sent no start
+        assert again.status == 409, again.body
+        assert api.ws("GET", "/items/moved", "viewer").status == 404
+        assert starts.sent == ["dropped", "kept", "moved"]  # no start after the one taken
     finally:
         next(apis, None)
