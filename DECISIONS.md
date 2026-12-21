@@ -694,10 +694,9 @@ first also set is removed, and its text is in this file's git history.*
     stage refuses a release with a destructive migration. A failed canary leaves expand
     migrations applied; nothing is migrated down.
   - The release code is `src/sortyard/release`, its own Temporal workflow on the same engine with
-    its own task queue and Deployment. The kernel does not import it, so it is not counted
-    (criterion 10, SY-DEC-010). It shares the engine module and reaches items through the API, as
-    the red-main observer does (SY-DEC-014). Section 4 of the plan calls the release workflow
-    kernel, so the day-28 verdict reports both sizes: counted kernel, and kernel plus release.
+    its own task queue and Deployment. The kernel does not import it, so it is not kernel
+    (SY-DEC-010). It shares the engine module and reaches items through the API, as the
+    red-main observer does (SY-DEC-014).
   - The release worker runs in aks-obs-01, namespace `sortyard`, under a user-assigned managed
     identity federated to its service account, with a custom role scoped to the two container
     apps (read, write, revisions read, activate and deactivate). ARM has no traffic-only action,
@@ -1875,7 +1874,7 @@ this record does not settle it.
      the product file (point (2)), as credential stores (`sortyard.credential_stores`), auth
      providers (SY-DEC-028 (1)) and usage parsers (SY-DEC-029 (6)) are. An unknown adapter name
      refuses the product file at load. The package `src/sortyard/errors/` is imported by the
-     release workflow and its watch (points (3), (4)) and by nothing in the counted kernel
+     release workflow and its watch (points (3), (4)) and by nothing in the kernel
      (`engine`, `kernel`, `lane`); core imports no provider SDK (an architecture-boundary test
      holds it). Adapters talk HTTP on the standard library, as the GitHub and Kubernetes
      clients do.
@@ -1987,7 +1986,7 @@ this record does not settle it.
   2. **What becomes an item:** a group returned by `new_groups` whose `count` is at least
      `[errors] item-min-events` (default 3: one stray event from a single client is not an
      item) becomes one **triage item admitted through the API** (`admitItem`), as the red-main
-     observer admits (SY-DEC-014): an API client outside the counted kernel. It authenticates
+     observer admits (SY-DEC-014): an API client outside the kernel. It authenticates
      with the release worker's **service-account token** holding only the admission role on
      the `[errors] lane`, and the admission records `admitted_by` = the workspace's system
      principal (SY-DEC-028 (4).2), never an operator token. The admitted item is dispatched
@@ -2144,7 +2143,7 @@ this record does not settle it.
   the independent prober's); SY-DEC-020 (the product file and the release record are where the
   source and the commits come from; the watch is a child of the release workflow on the same
   engine); SY-DEC-014 (items are admitted through the API with a fixed id, evidence is a
-  `resume` request, the code sits outside the counted kernel); SY-DEC-015 (bounded items per
+  `resume` request, the code sits outside the kernel); SY-DEC-015 (bounded items per
   release, no flood); SY-DEC-028 (credentials in the store, workspace-shared kinds, extension by
   entry point; the watch and probe are pre-run machine actions attributed to the system
   principal, credential uses included; admission by service-account token with `admitted_by` =
@@ -5518,7 +5517,7 @@ together, as definition keys with these defaults, before the other preventions.
      a rolled-back transaction sends nothing, a committed one is delivered at least once, and
      the workflow's existing once-per-request-id rule (`_Inputs` in the item workflow) makes
      a repeated signal a no-op. The request carries three fields an operator's request does
-     not, and the item workflow honours them (a small change to the counted `kernel`
+     not, and the item workflow honours them (a small change to the `kernel`
      package, made by `sy-notify-answer-api`):
      - **`stay`:** the stay it answers. The workflow puts the request to a decision only
        while the item is in that stay; a request that arrives, or is still queued, after the
@@ -5623,7 +5622,7 @@ together, as definition keys with these defaults, before the other preventions.
        statement, not the commit that follows it, so the bound could not be relied on or
        tested);
        deciding expiry in the workflow from its own timer (it would put the notification's
-       deadline into the counted `kernel` and race the record the same way); claiming
+       deadline into the `kernel` and race the record the same way); claiming
        commit-time exactness (PostgreSQL offers no commit-time predicate, so the claim
        could not be tested).
        **A cancellation settles an undispatched tap itself.** The transaction that cancels a
@@ -6229,7 +6228,7 @@ together, as definition keys with these defaults, before the other preventions.
     expiry decided at the consume statement's clock reading against `expires` less a
     margin.
   - *(4) Having the workflow recompute the principal's rights and channel settings itself:*
-    it would put membership, roles and configuration into the counted `kernel`; the API
+    it would put membership, roles and configuration into the `kernel`; the API
     cancels the record when they change and the workflow only consumes it.
   - *(4) Deduplicating vendor retries by the group's state:* a reopened group would take a
     retry of the refused press as a new tap; presses are recorded by their interaction.
@@ -7292,7 +7291,7 @@ a build entry settles is listed as its open points; this record does not settle 
 - **To reverse:** a further relicensing needs a new owner decision and its own record; versions
   published under Apache-2.0 stay available under it.
 
-## SY-DEC-048 — The kernel has no size cap; its import boundary stays (2026-12-20)
+## SY-DEC-048 — The kernel is its import boundary (2026-12-20)
 
 - **Context:** SY-DEC-010 also set a size cap for the hand-written kernel, from win
   criterion 10 of HARNESS-V3, and SY-DEC-026 turned the cap from a gate into a measure.

@@ -247,7 +247,8 @@ _LINES = r"\d[\d,]*\s+(?:raw\s+|code\s+|counted\s+|hand-written\s+)?lines\b"
 KERNEL_LINE_POLICY = re.compile(
     r"\bline[- ]?(?:budgets?|counts?|caps?)\b"
     r"|\bnet[- ]zero\b"
-    r"|\bcounted\s+lines\b"
+    r"|\bcounted\s+(?:lines|`?kernel\b)"
+    r"|\bboth\s+sizes\b"
     r"|\bkernel(?:'s|`)?\s+(?:size|lines?|budget)\b"
     rf"|\bkernel\b[^.]{{0,120}}?\b{_LINES}"
     rf"|\b{_LINES}[^.]{{0,120}}?\bkernel\b",
@@ -320,6 +321,16 @@ def test_no_brief_or_doc_sets_a_kernel_line_budget() -> None:
     assert found == {}, "a brief or doc still sets or cites the kernel line budget"
     # The import boundary stays, in its record.
     assert set(COUNTED) == recorded_packages()
+    # The record and its index row are named for the boundary, not for a size.
+    titles = [
+        line
+        for path in ("DECISIONS.md", "docs/system/decisions.md")
+        for line in (ROOT / path).read_text().splitlines()
+        if (line.startswith(f"## {RECORD} ") or line.startswith(f"| [{RECORD}]"))
+    ]
+    assert len(titles) == 2, titles
+    for line in titles:
+        assert "import boundary" in line and not re.search(r"size|cap\b|budget", line), line
 
 
 def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
@@ -338,6 +349,9 @@ def test_the_check_is_about_the_kernel_lines_and_not_other_limits() -> None:
         "No item spec asks for net-zero lines.",
         "a line cap on the kernel",
         "the item workflow (counted `kernel` lines, SY-DEC-026)",
+        "an API client outside the counted kernel",
+        "a small change to the counted `kernel` package",
+        "the day-28 verdict reports both sizes: counted kernel, and kernel plus release.",
     ):
         assert KERNEL_LINE_POLICY.search(removed), removed
     for other in (
