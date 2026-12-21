@@ -392,7 +392,7 @@ FullLog = Callable[[str, str, int, str], "list[tuple[str, str]] | None"]
 # A dispatch's whole result kept apart from its log (sortyard.kernel.store.JobLogs.result): by
 # tenant, item, dispatch, the Job and the sha256 the termination message names, the canonical
 # JSON whose digest that is, verified; None when none is stored (sy-whole-result-kept-apart).
-WholeResult = Callable[[str, str, int, str, str], "str | None"]
+WholeResult = Callable[..., "str | None"]  # (tenant, item, dispatch, job, digest[, pods])
 
 
 def full_bodies(lines: Iterable[tuple[str, str]]) -> list[str]:
@@ -2594,16 +2594,27 @@ def approved_design(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
 
 
 def _bodies(
-    reader: Any, tenant: str, item: str, dispatch: int, name: str, digest: str
+    reader: Any,
+    tenant: str,
+    item: str,
+    dispatch: int,
+    name: str,
+    digest: str,
+    pods: Sequence[str] | None = None,
 ) -> tuple[list[str] | None, str]:
     """The whole results to look for `digest` among, for a Launcher `reader`: the one the
     collector stored apart from the log by that digest, verified (sy-whole-result-kept-apart),
     when it stores them (`_whole_result`); else those the Job's kept log carries (`_full_log`).
-    None with why when none can be read."""
+    None with why when none can be read. `pods`: the Job's pods whose own message named the
+    digest, as the caller read its status (`reporting_pods`): only their own records answer,
+    never a sibling's (R9); not given, the store looks the Job up itself."""
     whole_result = getattr(reader, "_whole_result", None)
     if whole_result is not None:
         try:
-            body = whole_result(tenant, item, dispatch, name, digest)
+            if pods is None:
+                body = whole_result(tenant, item, dispatch, name, digest)
+            else:
+                body = whole_result(tenant, item, dispatch, name, digest, pods)
         except Exception as error:  # the database or the pod could not be read
             return None, f"reading the stored result failed ({type(error).__name__})"
         if body is None:
@@ -2617,6 +2628,25 @@ def _bodies(
     if lines is None:
         return None, "the Job's log could not be read"
     return full_bodies(lines), ""
+
+
+def reporting_pods(status: Any, digest: str) -> tuple[str, ...] | None:
+    """The names of the pods of the Job status `status` whose own push container's
+    termination message names the whole result `digest` (`full.sha256`); None when the status
+    lists no pod (the store looks the Job up itself)."""
+    pods = tuple(getattr(status, "pods", ()) or ())
+    if not pods:
+        return None
+    named = []
+    for pod in pods:
+        try:
+            said = json.loads(result_line(getattr(pod, "messages", {}).get(RESULT_CONTAINER, "")))
+        except ValueError:
+            continue
+        full = said.get("full") if isinstance(said, Mapping) else None
+        if isinstance(full, Mapping) and full.get("sha256") == digest:
+            named.append(pod.name)
+    return tuple(named)
 
 
 def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
@@ -3791,7 +3821,14 @@ class Launcher:
     def _credential_files(self, held: Mapping[str, Any]) -> dict[str, bytes] | None:
         return chosen_value(getattr(self._credentials, "fetch", None), held, self._config)
 
-    def _whole(self, stay: Payload, name: str, message: str, reply: Payload) -> Payload:
+    def _whole(
+        self,
+        stay: Payload,
+        name: str,
+        message: str,
+        reply: Payload,
+        status: JobStatus | None = None,
+    ) -> Payload:
         """A review's findings as its whole result has them, read from the Job's kept log when
         the termination message names one (`full`: its digest and how many findings); else the
         reply as it is (a worker before the whole result). A whole result that cannot be read,
@@ -3813,7 +3850,8 @@ class Launcher:
         if not isinstance(digest, str) or not isinstance(count, int):
             why = "the result names a whole one without a well-formed digest"
         else:
-            said, why = _bodies(self, tenant, item, dispatch, name, digest)
+            pods = reporting_pods(status, digest) if status is not None else None
+            said, why = _bodies(self, tenant, item, dispatch, name, digest, pods)
         if said is not None:
             # The push container prints it; the line whose digest matches is the whole result.
             text = next((t for t in said if hashlib.sha256(t.encode()).hexdigest() == digest), None)
@@ -4185,7 +4223,7 @@ class Launcher:
                     # message names, and answered from as any review's (the fix-diff rule
                     # below); only one that cannot be read back is the person's stop, which
                     # no policy answers (policies.PERSON_ONLY).
-                    reply = self._whole(stay, name, status.message, unread)
+                    reply = self._whole(stay, name, status.message, unread, status)
                     if reply["outcome"] != "findings":
                         return reply
                     recovered = True
@@ -4235,7 +4273,7 @@ class Launcher:
         given = reply.get("detail") or {}
         accepted = given.get("accepted_growth") if isinstance(given, Mapping) else None
         if MODES.get(state) == REVIEW and reply["outcome"] == "findings" and not recovered:
-            reply = self._whole(stay, name, status.message, reply)
+            reply = self._whole(stay, name, status.message, reply, status)
         if MODES.get(state) == REVIEW and self._given_brief(stay, name):
             # sy-plain-retry-fresh-review: a fresh review that answers and clears no earlier
             # finding (`plain_verdict`, never matched to one). Its approval is no verdict: the

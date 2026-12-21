@@ -1195,7 +1195,15 @@ class JobLogs:
             return len(kept)
 
     def keep_result(
-        self, tenant: str, item: str, dispatch: int, source: str, named: str, body: str | None
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        source: str,
+        named: str,
+        body: str | None,
+        *,
+        absent: bool = False,
     ) -> bool:
         """Keep, in the dispatch's own row apart from the log and its cap
         (sy-whole-result-kept-apart), what the pod `source` (`job/pod`) said of its whole
@@ -1203,7 +1211,10 @@ class JobLogs:
         full-result line it printed whose digest that is (verified here), or None when it
         printed none that matches (the result is unavailable: a person decides, R9). Whether it
         is kept, now or before: False (the row cannot take it) means it is not collected, and
-        the Job is kept (R4)."""
+        the Job is kept (R4). `absent`: kept only when nothing is kept for `source` yet (a
+        line whose pod is unknown, read from the dispatch's log), checked under the row's lock,
+        so it never replaces a record another collector kept meanwhile (R9); False when one
+        was, unless it is this very body."""
         if body is not None and hashlib.sha256(body.encode()).hexdigest() != named:
             body = None  # never a result that is not the one named
         key = (tenant, item, dispatch)
@@ -1216,6 +1227,8 @@ class JobLogs:
             ).fetchone()
             held = dict(row[0] or {}) if row is not None else {}
             was = held.get(source)
+            if absent and source in held:
+                return isinstance(was, Mapping) and was == {"sha256": named, "body": body}
             if isinstance(was, Mapping) and was.get("sha256") == named:
                 if was.get("body") is not None or body is None:
                     return True
@@ -1257,14 +1270,23 @@ class JobLogs:
         return str(said["sha256"]) if isinstance(said, Mapping) and "sha256" in said else None
 
     def result(
-        self, tenant: str, item: str, dispatch: int, job: str, digest: str
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        digest: str,
+        pods: Sequence[str] | None = None,
     ) -> tuple[bool, str | None]:
         """The whole result kept apart for the Job `job` of the dispatch (`keep_result`) whose
         sha256 is `digest`, from a pod of that Job whose own termination message named it,
         verified again as it is read; None when none is (never part of one), or when any pod of
         the Job that named it was kept as printing no line that matches it (`unavailable`: that
         pod's answer, which no sibling's body overrides, R9). First: whether
-        anything was kept for the Job at all (a Job collected before 0056 has nothing)."""
+        anything was kept for the Job at all (a Job collected before 0056 has nothing).
+        `pods`, when given, are the pods of the Job that named `digest` (the reporting pods as
+        listed now): none is given unless each of them kept its own verified body, so a
+        sibling's never stands for a reporting pod whose own record is not kept yet (R9)."""
         with self._connect() as conn:
             if not logs_ready(conn) or not results_ready(conn):
                 return False, None
@@ -1278,6 +1300,15 @@ class JobLogs:
         # that pod's answer (a person decides, R9): a sibling pod's body never stands for it.
         if any(said.get("body") is None for said in named):
             return bool(mine), None
+        for pod in pods or ():
+            own = held.get(f"{job}/{pod}")
+            if not (
+                isinstance(own, Mapping)
+                and own.get("sha256") == digest
+                and isinstance(own.get("body"), str)
+                and hashlib.sha256(own["body"].encode()).hexdigest() == digest
+            ):
+                return bool(mine), None  # its own answer not kept yet: none stands for it
         for said in named:
             body = said.get("body")
             if isinstance(body, str) and hashlib.sha256(body.encode()).hexdigest() == digest:

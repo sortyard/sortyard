@@ -1253,3 +1253,51 @@ def test_a_lookup_takes_no_dispatch_line_for_a_listed_reporting_pod_with_nothing
         reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
         got = _reader(keeper, whole)._whole(REVIEW_STAY, job, message, reply)
         assert got["outcome"] == "result-unreadable", got
+
+
+def _sibling_kept_reporting_unread(w: World, job: str, step: str, line: str, write: Any) -> None:
+    """An earlier pod of the review's Job printed the whole result and named its digest (its
+    record is kept with that body); the review's own pod names the same digest but printed
+    another result's line, and its log cannot be read (the kubelet refuses it) while the item
+    is in review: nothing is kept for it when the lane looks the result up. Readable again
+    once the review has ended, so its Job is collected (R4)."""
+    from sortyard.services import worker as entry
+
+    if line.startswith(entry.FULL_MARKER) and step == "push":
+        _sibling_pod(w, job, line, True)
+        with w.cluster._lock:
+            mine = w.cluster._pod_of(job)["metadata"]["name"]
+        w.cluster.unreadable = _WhileReviewing(w, {(mine, "push")})
+    _another_result(w, job, step, line, write)
+
+
+class _WhileReviewing(set[tuple[str, str]]):
+    """Logs the kubelet refuses while the item ITEM-1 is in review, and gives after."""
+
+    def __init__(self, w: World, held: set[tuple[str, str]]) -> None:
+        super().__init__(held)
+        self._w = w
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(key) and self._w.states().get("ITEM-1") == "reviewing"
+
+
+@requires_postgres
+def test_a_siblings_kept_body_never_stands_for_a_reporting_pod_not_kept_yet(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Review run 6 of the kept-apart follow-up (finding lookup-loses-reporting-pod). The
+    review's own pod names the digest of its whole result, but its own record is not kept yet
+    (its log cannot be read); an earlier pod of the same Job named that digest and kept a
+    verified body. Driven through the real kernel service, observer, worker entry point and
+    collector: the lookup answers only from the reporting pod's own record, so the review gives
+    result-unreadable, the item API shows the escalation, and no fix round runs (R9)."""
+    asyncio.run(_reviewed(tmp_path, "review-many", _case_2_unkept, _sibling_kept_reporting_unread))
+
+
+def _case_2_unkept(w: World, path: list[str]) -> None:
+    assert path[-1] == "escalated", path
+    assert "fixing" not in path and "merged" not in path, path
+    assert not [b for b in w.ran if b["mode"] == "fix"]
+    body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+    assert body["stop"]["fired"]["outcome"] == "result-unreadable", body["stop"]
