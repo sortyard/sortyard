@@ -591,7 +591,14 @@ def test_infra_case_3_evidence_unavailable_is_read_once_and_leaves_the_red_look_
         with infra_failed() as (w, ci, saved, _, _):
             w.fake.fail_next(Fault(503), Fault(503), operation=operation)
             seen = red_as_today(w, ci, saved)
-            assert len(w.fake.seen(operation)) == 1 and w.fake.faulted() == 1, operation
+            # The infra look's reads come before the red look reads the check's output; the
+            # comparison with the base after it reads workflow runs of its own (what workflow
+            # each check ran: `workflow_of`), which may take the second fault.
+            ops = [request.operation for request in w.fake.requests]
+            infra = ops[: ops.index("actions/download-job-logs-for-workflow-run")]
+            assert infra.count(operation) == 1, operation
+            if operation == "repos/get-content":
+                assert len(w.fake.seen(operation)) == 1 and w.fake.faulted() == 1, operation
             assert not w.fake.seen("actions/list-repo-workflows")
             assert not w.fake.seen("actions/list-workflow-runs")
             (said,) = seen.detail["output"]["checks"]
@@ -600,13 +607,17 @@ def test_infra_case_3_evidence_unavailable_is_read_once_and_leaves_the_red_look_
     with infra_failed() as (w, ci, saved, _, _):
         w.fake.fail_next(Fault(503), operation="actions/get-job-for-workflow-run")
         seen = red_as_today(w, ci, saved)
-        assert not w.fake.seen("actions/get-workflow-run")
+        ops = [request.operation for request in w.fake.requests]
+        infra = ops[: ops.index("actions/download-job-logs-for-workflow-run")]
+        assert "actions/get-workflow-run" not in infra
         (said,) = seen.detail["output"]["checks"]
         assert "12 passed" in said["log"]
     with infra_failed() as (w, ci, saved, _, _):
         w.fake.fail_next(DROP, DROP, operation="actions/get-workflow-run")
         red_as_today(w, ci, saved)
-        assert len(w.fake.seen("actions/get-workflow-run")) == 1
+        ops = [request.operation for request in w.fake.requests]
+        infra = ops[: ops.index("actions/download-job-logs-for-workflow-run")]
+        assert infra.count("actions/get-workflow-run") == 1
 
 
 # What ran in the job GitHub reported cannot be told from the workflow file: red as today.

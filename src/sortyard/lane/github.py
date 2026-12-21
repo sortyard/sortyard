@@ -881,17 +881,26 @@ class HttpGitHub:
             query["page"] += 1
 
     def workflow_of(self, token: Token, repository: str, job: int) -> str:
-        """The workflow the Actions job `job` (a check run's id) ran in, by the name GitHub
-        reports for it (`workflow_name`), on a token that reads Actions: what tells one
-        workflow's check suite from another's on another commit (sy-ci-adapter-sharded-jobs)."""
+        """The workflow the Actions job `job` (a check run's id) ran in, by its identity: the
+        workflow's id (`workflow_id`) its workflow run names, read through the job's run on a
+        token that reads Actions. What tells one workflow's check suite from another's on
+        another commit (sy-ci-adapter-sharded-jobs), never the display name (`workflow_name`),
+        which two workflows may share."""
+
+        def run_of(reply: Any) -> int:
+            run = reply["run_id"]
+            if isinstance(run, bool) or not isinstance(run, int) or run <= 0:
+                raise TypeError("no workflow run")
+            return run
 
         def shape(reply: Any) -> str:
-            name = reply["workflow_name"]
-            if not isinstance(name, str) or not name:
-                raise TypeError("no workflow name")
-            return name
+            workflow = reply["workflow_id"]
+            if isinstance(workflow, bool) or not isinstance(workflow, int) or workflow <= 0:
+                raise TypeError("no workflow id")
+            return f"workflow:{workflow}"
 
-        return self._read(shape, "GET", f"/repos/{repository}/actions/jobs/{int(job)}", token)
+        run = self._read(run_of, "GET", f"/repos/{repository}/actions/jobs/{int(job)}", token)
+        return self._read(shape, "GET", f"/repos/{repository}/actions/runs/{run}", token)
 
     def rerun_job(self, token: Token, repository: str, run_id: int) -> None:
         # A write: sent once (`_call`), so the same job is never asked to re-run twice here.
@@ -2040,7 +2049,8 @@ class CiAdapter(_Adapter):
         (`_workflows`), never by a job's name another workflow may share: the workflow that ran
         a wanted check on the head, or, before any has started there (a gating `test` starts
         last), the one that ran a wanted check on the base. None when the port cannot tell
-        workflows apart or the CI workflow is not known (sy-ci-adapter-sharded-jobs)."""
+        workflows apart; empty when no CI workflow is known by its identity (no wanted check ran,
+        or GitHub did not say what workflow it ran) (sy-ci-adapter-sharded-jobs)."""
         if not hasattr(self._port, "workflow_of"):
             return None
         held = [run for run in every if run.name in wanted]
@@ -2048,14 +2058,17 @@ class CiAdapter(_Adapter):
             held = [
                 r for r in self._port.checks(token, target.repository, base) if r.name in wanted
             ]
-        if not held:
-            return []  # no CI run known on either: none of the head's jobs is its
+        # Only a workflow known by its identity is the CI workflow: a read GitHub refused or
+        # failed is never made up by matching jobs by name, which another workflow may share.
+        # A wanted check of the head is the head's CI by its own name (as GitHub requires it);
+        # any other job is only in a CI workflow known by its identity.
+        own = [run for run in every if run.name in wanted]
         theirs = self._workflows(target, held)
-        if any(run.suite not in theirs for run in held):
-            return None  # the CI workflow is not known: by the jobs' names, as before
-        ci = {theirs[run.suite] for run in held}
+        ci = {theirs[run.suite] for run in held if run.suite in theirs}
+        if not ci:
+            return own  # no CI workflow known: no other job of the head is proven its
         mine = self._workflows(target, every)  # a suite not known is not the CI workflow's
-        return [run for run in every if mine.get(run.suite) in ci]
+        return [run for run in every if run.name in wanted or mine.get(run.suite) in ci]
 
     def _on_base(
         self,
