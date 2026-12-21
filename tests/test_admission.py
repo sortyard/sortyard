@@ -1562,9 +1562,7 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
 
 
 @requires_postgres
-def test_a_resubmitted_admitted_spec_with_its_runner_and_a_runner_defaulted_field_has_no_warning() -> (
-    None
-):
+def test_a_resubmitted_spec_with_its_runner_and_a_runner_defaulted_field_has_no_warning() -> None:
     """Review finding 3 of run 6 (sy-runner-defaults-from-lane): admission must not take a
     caller-writable `runner-defaulted` field as proof that it chose the runner. Admission
     decides that by comparing the spec as asked against the spec as admitted, not by reading a
