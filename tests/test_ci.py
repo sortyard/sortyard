@@ -1152,3 +1152,29 @@ def test_ci_a_person_s_direction_through_the_lane_carries_the_red_run_on_the_hea
     assert len(directed["ci"]["head"]) == 40 and head
     assert {"test": BRIEF_X, "job": "pytest (1/4)", "attempt": 1} in directed["ci"]["failed_tests"]
     assert BRIEF_X in directed["text"]
+
+
+def test_ci_a_stalled_attempt_lookup_never_starves_the_failed_jobs_log() -> None:
+    """ci-attempt-lookup-starves-logs: the job's attempt lookup stalls (a reply that drips past
+    the CI read's whole budget) while its log endpoint is healthy. The log is read first, so
+    the failed test is listed (without its attempt), and the read stays within its budget."""
+    import time
+
+    from sortyard.services.check_output import CI_SECONDS
+    from tests.fake_github import Fault
+
+    def stall(g: Any, head: str) -> None:
+        g.fake.fail_next(*[Fault(200, drip=1.0)] * 5, operation="actions/get-job-for-workflow-run")
+
+    began = time.monotonic()
+    made, _, fake = _fix_brief(
+        "fixing-checks",
+        RED,
+        [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+        arrange=stall,
+    )
+    assert time.monotonic() - began < CI_SECONDS + 5
+    assert len(fake.seen(LOG_OP)) == 1
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)", "attempt": None}]
+    assert made["ci"]["failed_jobs"] == ["pytest (1/4)"]
+    assert BRIEF_X in made["text"] and "could not be read" not in made["text"]

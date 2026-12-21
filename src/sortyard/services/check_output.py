@@ -897,17 +897,22 @@ class CheckOutput(HttpGitHub):
         read: list[dict[str, Any]] = []
         unread: list[str] = []
         logs: Token | None = None
+        failed: list[tuple[Check, dict[str, Any]]] = []
+        # Logs first: every failed job's log is read before any attempt is looked up, and the
+        # attempts get only what the logs left of the budget. An attempt that cannot be read
+        # in it is None: the job and its tests are listed without it, never dropped.
         for job in sorted(chosen, key=lambda job: (job.name, job.id)):
             said: dict[str, Any] = {"name": clean(job.name), "conclusion": job.conclusion}
             read.append(said)
             if job.conclusion in PASSED_JOBS:
                 continue
+            said["attempt"] = None
+            failed.append((job, said))
             summaries = Summaries(brief=True, cap=CI_TESTS)
             try:
                 if not job.id:
                     raise GitHubError(0, "GET", "", "the check run has no job id")
                 logs = logs or self._logs_token(repository, deadline)
-                said["attempt"] = self._said_attempt(logs, repository, job.id, deadline)
                 self._log(logs, repository, job.id, deadline, summaries)
             except FAILED as error:
                 status = getattr(error, "status", 0)
@@ -919,6 +924,9 @@ class CheckOutput(HttpGitHub):
             # a line a broken read ends on: `close` is not called on it).
             said["failed_tests"] = [test["test"] for test in summaries.tests if test["test"]]
             said["left_out"] = summaries.left_out
+        for job, said in failed:
+            if logs is not None and job.id and left() > 0:
+                said["attempt"] = self._said_attempt(logs, repository, job.id, deadline)
         return {"head": head, "jobs": read, **({"unread": unread} if unread else {})}
 
     def _ci_json(self, path: str, token: Token, deadline: float, query: str = "") -> Any:
