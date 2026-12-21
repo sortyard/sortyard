@@ -17,7 +17,7 @@ import pathlib
 import shutil
 import subprocess
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -1246,6 +1246,39 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
             "no-outcome",
             "unnamed-acceptance",
         ]
+        # A nonblank path to a file the base does not hold yet is a test file named, admitted:
+        # the item's build writes its acceptance test (BUILD_STEPS, one that fails on the base),
+        # so admission asks the spec to name one, never the repository to hold it already.
+        unwritten = {
+            **SPEC,
+            "runner": "platform",
+            "cases": BOUNDED,
+            "acceptance": [{"test": "tests/test_not_written_yet.py", "name": "it counts"}],
+        }
+        assert entry("unwritten", unwritten).status == 201
+        written_later = admit("unwritten")
+        assert written_later.status == 201, written_later.body
+        assert written_later.body["entry"]["warnings"] == []
+        # A refusal recorded before the change, under the old check, for an entry that names a
+        # test file and lacks only a display name (now an unnamed-acceptance warning) no longer
+        # stands: the unchanged entry is admittable again at once. One naming no test file does.
+        legacy = "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
+        unnamed = {**loose, "outcome": "the widget counts to ten"}
+        untested = {**unnamed, "acceptance": [{"name": "it counts"}]}
+        for entry_id, spec in (("legacy-unnamed", unnamed), ("legacy-untested", untested)):
+            assert entry(entry_id, spec).status == 201
+            with psycopg.connect(api.conninfo) as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.backlog_admit_refusal"
+                    " (workspace_id, entry_id, entry_updated_at, status, reason)"
+                    " SELECT workspace_id, id, updated_at, 422, %s FROM sortyard.backlog_entry"
+                    " WHERE id = %s",
+                    (legacy, entry_id),
+                )
+        assert api.ws("GET", "/backlog/legacy-unnamed", "viewer").body["admittable"] is True
+        held = api.ws("GET", "/backlog/legacy-untested", "viewer").body
+        assert held["admittable"] is False, held
+        assert [r["reason"] for r in held["admittable_reasons"]] == ["refusal"], held
 
         # CASE 3: the build brief the lane worker delivers to the admitted item's build Job (its
         # ConfigMap) shows the warning, and a spec of thousands of warnings still fits it.
@@ -1266,7 +1299,7 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
             def delivered(item: str, dispatch: int) -> dict[str, Any]:
                 stored.launcher().launch(call(item, "building", dispatch))
                 data = cluster.get("configmap", job_name(TENANT, item, dispatch))["data"]
-                assert len(data[BRIEF_KEY]) <= 1_048_576  # what the ConfigMap holds
+                assert len(data[BRIEF_KEY].encode()) <= 1_048_576  # what the ConfigMap holds
                 return dict(json.loads(data[BRIEF_KEY]))
 
             made = delivered("warn-1", 1)
@@ -1276,6 +1309,32 @@ def test_admission_refuses_only_mechanical_spec_problems_and_the_rest_are_warnin
             lines = [line for line in crowded.splitlines() if "case-contradicts-scope" in line]
             assert len(lines) == admission.WARNINGS_SHOWN, len(lines)
             assert "more warnings, not shown" in crowded
+
+            # A spec that fills the ConfigMap nearly to its limit: the warnings take only the
+            # room the rest of the delivered brief leaves, so its build Job still starts.
+            def bare(made: Mapping[str, Any]) -> int:
+                """The delivered brief's bytes without its warning lines."""
+                lines = made["text"].split("\n")
+                at = next(n for n, line in enumerate(lines) if "with warnings" in line)
+                end = at + 1
+                while end < len(lines) and lines[end].startswith(("- ", "and ")):
+                    end += 1
+                text = "\n".join(lines[:at] + lines[end:])
+                return len(json.dumps({**made, "text": text}, ensure_ascii=False).encode())
+
+            unpadded, counts = bare(delivered("warn-many", 3)), []
+            for n, margin in enumerate((300, 1500), start=4):
+                full = {**many, "notes": "x" * ((1_048_576 - margin - unpadded) // 2)}
+                assert entry(f"warn-full-{n}", full).status == 201
+                assert admit(f"warn-full-{n}").status == 201
+                filled = delivered(f"warn-full-{n}", n)
+                assert 1_048_576 - margin - 100 <= bare(filled) <= 1_048_576 - margin + 100
+                text = filled["text"]
+                assert "admitted this spec with warnings" in text
+                assert "more warnings, not shown" in text
+                kept = [line for line in text.splitlines() if "case-contradicts-scope" in line]
+                counts.append(len(kept))
+            assert 0 < counts[0] < counts[1] < admission.WARNINGS_SHOWN, counts
         # A spec with nothing to warn of has no such lines.
         bounded = {**SPEC, "runner": "platform", "cases": BOUNDED}
         plain = build_brief(

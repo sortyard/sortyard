@@ -415,13 +415,20 @@ def shown_warnings(spec: Any, known: Known | None = None, admitted: Any = None) 
     """`warnings`, bounded: at most `WARNINGS_SHOWN` of them, each cut to `WARNING_CHARS`, and
     one line counting the rest. At most about 6 kB, whatever the spec's size. `admitted`, when
     given, is `spec` as admitted (`with_runner`): its no-runner warning comes first."""
+    shown, count = cut_warnings(spec, known, admitted)
+    rest = count - len(shown)
+    return [*shown, f"and {rest} more warnings, not shown"] if rest > 0 else shown
+
+
+def cut_warnings(
+    spec: Any, known: Known | None = None, admitted: Any = None
+) -> tuple[list[str], int]:
+    """The first `WARNINGS_SHOWN` of `warnings` (after `runner_warnings` when `admitted` is
+    given), each cut to `WARNING_CHARS`, and how many there are in all."""
     took = spec if admitted is None else admitted
     found = [*runner_warnings(spec, admitted), *warnings(took, known)]
-    shown = [w if len(w) <= WARNING_CHARS else w[: WARNING_CHARS - 1] + "…" for w in found]
-    rest = len(shown) - WARNINGS_SHOWN
-    if rest > 0:
-        shown = [*shown[:WARNINGS_SHOWN], f"and {rest} more warnings, not shown"]
-    return shown
+    cut = (w if len(w) <= WARNING_CHARS else w[: WARNING_CHARS - 1] + "…" for w in found)
+    return list(cut)[:WARNINGS_SHOWN], len(found)
 
 
 #: The kinds of a spec's `feasibility` reference: an operation id of the API, a property of a

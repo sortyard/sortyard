@@ -4934,16 +4934,35 @@ def list_backlog(req: Request) -> Reply:
 REFUSAL_STANDS = timedelta(hours=6)
 
 
-def standing_refusal(reason: str) -> str:
+def standing_refusal(reason: str, spec: str) -> str:
     """SQL true when a recorded refusal's `reason` (its kinds as `kind: …`, joined by `; `)
-    still refuses: it names no kind, or one admission still refuses. A refusal for kinds that
-    now only warn (`admission.WARNING_KINDS`, sy-admission-checks-warn) no longer stands, so an
-    entry refused for them before the change is taken again at once."""
+    still refuses the entry whose spec is the jsonb `spec`: it names no kind, or one admission
+    still refuses of that spec. A refusal for kinds that now only warn (`admission.WARNING_KINDS`,
+    sy-admission-checks-warn) no longer stands, nor one for a spec check
+    (`admission.admission_spec_reasons`) the spec now passes: an acceptance list refused before
+    the change for a missing display name names a test file, which only warns now. So an entry
+    refused for them alone before the change is taken again at once."""
     kinds = f"regexp_matches({reason}, '(?:^|; )([a-z][a-z-]*):', 'g')"
     warned = ", ".join(f"'{kind}'" for kind in admission.WARNING_KINDS)
+    nonblank = "~ '[^[:space:]]'"
+    tests = (
+        f"CASE WHEN jsonb_typeof({spec} -> 'acceptance') = 'array'"
+        f" THEN {spec} -> 'acceptance' ELSE '[]'::jsonb END"
+    )
+    named_test = (  # admission._test_path, as SQL: an acceptance entry with a nonblank test
+        f"EXISTS (SELECT 1 FROM jsonb_array_elements({tests}) AS t(v)"
+        f" WHERE jsonb_typeof(v -> 'test') = 'string' AND (v ->> 'test') {nonblank})"
+    )
+    runner = f"(jsonb_typeof({spec} -> 'runner') = 'string' AND ({spec} ->> 'runner') {nonblank})"
+    ask = f"({spec} ->> 'runner') = '{admission.ASK_RUNNER}'"  # an ask names no test (ask_reasons)
+    passed = (
+        f"(m[1] = 'no-acceptance-test' AND COALESCE({ask} OR {named_test}, false))"
+        f" OR (m[1] = 'no-runner' AND COALESCE({runner}, false))"
+    )
     return (
         f"(NOT EXISTS (SELECT 1 FROM {kinds} AS k(m))"
-        f" OR EXISTS (SELECT 1 FROM {kinds} AS k(m) WHERE m[1] NOT IN ({warned})))"
+        f" OR EXISTS (SELECT 1 FROM {kinds} AS k(m)"
+        f" WHERE m[1] NOT IN ({warned}) AND NOT ({passed})))"
     )
 
 
@@ -5086,9 +5105,11 @@ def admittability(req: Request, entry: Doc) -> Doc:
             reasons.append({"reason": "blocked_by", "detail": f"not merged yet{where}: {waiting}"})
     if entry["state"] == "open":
         row = req.conn.execute(
-            "SELECT status, reason FROM sortyard.backlog_admit_refusal"
-            " WHERE workspace_id = %s AND entry_id = %s AND entry_updated_at = %s"
-            " AND refused_at >= now() - %s AND " + standing_refusal("reason"),
+            "SELECT r.status, r.reason FROM sortyard.backlog_admit_refusal AS r"
+            " JOIN sortyard.backlog_entry AS e"
+            "   ON (e.workspace_id, e.id) = (r.workspace_id, r.entry_id)"
+            " WHERE r.workspace_id = %s AND r.entry_id = %s AND r.entry_updated_at = %s"
+            " AND r.refused_at >= now() - %s AND " + standing_refusal("r.reason", "e.spec"),
             (req.workspace_id, entry["id"], entry["updated_at"], REFUSAL_STANDS),
         ).fetchone()
         if row is not None:

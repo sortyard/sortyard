@@ -1040,6 +1040,42 @@ def _shown(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
+def written_size(made: Mapping[str, Any]) -> int:
+    """The bytes `made` takes in its ConfigMap, as the launcher writes it (UTF-8, unescaped);
+    one that UTF-8 cannot hold, as escaped (what `brief` measures it by otherwise)."""
+    try:
+        return len(json.dumps(made, ensure_ascii=False).encode())
+    except UnicodeEncodeError:
+        return len(json.dumps(made))
+
+
+WARNINGS_HEAD = (
+    "Admission admitted this spec with warnings (not refusals; where one matters to the work, "
+    "say so in your answer):"
+)
+
+
+def _warning_lines(warned: Sequence[str], count: int, room: int) -> list[str]:
+    """The brief's lines for admission's `count` warnings (sy-admission-checks-warn): those of
+    `warned` (`admission.cut_warnings`) that fit in `room` bytes of the ConfigMap, the rest
+    counted on one line; none when not even that fits.
+    Each line takes its JSON-escaped UTF-8 bytes and its newline's two (`written_size`)."""
+
+    def cost(line: str) -> int:
+        return written_size({"": line}) - len('{"": ""}') + 2
+
+    def counted(n: int) -> list[str]:
+        rest = count - n
+        tail = [f"and {rest} more warnings, not shown"] if rest else []
+        return [WARNINGS_HEAD, *(f"- {w}" for w in warned[:n]), *tail]
+
+    for n in range(len(warned), -1, -1):
+        lines = counted(n)
+        if sum(map(cost, lines)) <= room:
+            return lines
+    return []
+
+
 def with_lessons(made: Mapping[str, Any], block: str | None) -> dict[str, Any]:
     """`made` with the lessons block after its text, when the brief with it still fits the
     ConfigMap (its UTF-8 bytes as written); otherwise `made` whole, with no part of the block."""
@@ -1583,11 +1619,14 @@ def brief(
     agent: Sequence[str] = (),
     layer: str | None = None,
     lessons: bool = True,
+    room: int = 0,
 ) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told.
     `layer`: the project agent layer's source when the Job gets it (`PROJECT_AGENT_KEY`).
     `lessons`: with the approved team lessons block (`lessons_block`) when it fits; False: the
-    ordinary brief (the launcher adds the block to the brief it writes)."""
+    ordinary brief (the launcher adds the block to the brief it writes). `room`: the bytes of
+    the ConfigMap kept for what the launcher adds to it (its credential-use record), which
+    admission's warnings never take."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
@@ -1641,12 +1680,10 @@ def brief(
         return made
     lines += filed_finding(work.filed)  # a review finding filed in the backlog
     lines += red_main_evidence(work.spec)  # a red main's GitHub evidence, as data
-    if mode in (BUILD, FIX) and (warned := admissions.shown_warnings(work.spec)):
-        lines += [  # sy-admission-checks-warn: what admission warned of, never refused
-            "Admission admitted this spec with warnings (not refusals; where one matters to the"
-            " work, say so in your answer):",
-            *(f"- {warning}" for warning in warned),
-        ]
+    # sy-admission-checks-warn: what admission warned of, never refused. Put in last, at this
+    # place, with the room the rest of the brief leaves (`_warning_lines`).
+    warned, warned_count = admissions.cut_warnings(work.spec) if mode in (BUILD, FIX) else ([], 0)
+    warned_at = len(lines)
     if layer is not None:  # sy-project-agent-layer: one line names it
         made[PROJECT_AGENT_KEY] = layer
         lines.append(
@@ -1922,7 +1959,11 @@ def brief(
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
         again = detail | marker | ({"outcomes": given} if given is not None else {})
-        return brief(mode, work, {**call, "detail": again}, config, agent, layer, lessons)
+        return brief(mode, work, {**call, "detail": again}, config, agent, layer, lessons, room)
+    if warned:  # advisory: never what takes the brief past its ConfigMap
+        room_left = CONFIGMAP - room - written_size(made)
+        lines[warned_at:warned_at] = _warning_lines(warned, warned_count, room_left)
+        made["text"] = "\n".join(lines) + "\n"
     return with_lessons(made, lessons_block(mode, work, config)[0]) if lessons else made
 
 
@@ -3626,19 +3667,36 @@ class Launcher:
         def text(held: Mapping[str, Any]) -> str:
             kept = _kept(held)
             held_layer = kept.get(PROJECT_AGENT_KEY)  # the Job that is there: its own layer
+            read = call
             if MODES[state] == FIX and self._ci_failures is not None:
                 # The head's CI, read here, only when the brief is written (never for a brief
                 # already there: `Jobs.launch`), once per brief (sy-fix-brief-carries-ci-failures).
                 read = {**call, CI_KEY: self._ci_read(tenant, item)}
-                agent = chosen["agent"]
-                again = brief(MODES[state], work, read, self._config, agent, held_layer, False)
+
+            def briefed(room: int) -> dict[str, Any]:
+                if read is call and held_layer == layer and not room:
+                    return made
+                config, agent = self._config, chosen["agent"]
+                again = brief(MODES[state], work, read, config, agent, held_layer, False, room)
                 again["trace"] = made["trace"]
-            elif held_layer != layer:
-                agent = chosen["agent"]
-                again = brief(MODES[state], work, call, self._config, agent, held_layer, False)
-                again["trace"] = made["trace"]
-            else:
-                again = made
+                return again
+
+            again = briefed(0)
+            given = with_use(held, kept, again)
+            # What this adds to the brief `brief` made (its trace, credential-use record, the
+            # held Job's argv) is kept out of the room admission's warnings take, so they never
+            # take it past its ConfigMap (sy-admission-checks-warn): made again with that room.
+            bare = {key: value for key, value in again.items() if key != "trace"}
+            added = written_size(given) - written_size(bare)
+            if added > 0 and written_size(given) > CONFIGMAP:
+                given = with_use(held, kept, briefed(added))
+            # As UTF-8, not escaped: the rounds' Unicode takes its bytes in the ConfigMap's 1 MiB.
+            plain = given.get("brief") == PLAIN  # a plain brief carries nothing more
+            return json.dumps(with_lessons(given, None if plain else block), ensure_ascii=False)
+
+        def with_use(
+            held: Mapping[str, Any], kept: Mapping[str, Any], again: Mapping[str, Any]
+        ) -> dict[str, Any]:
             given = {**again, "agent": kept.get("agent") or made["agent"]}
             if (credential := kept.get("credential")) and credential.get("slot"):
                 given["credential_use"] = {
@@ -3650,9 +3708,7 @@ class Launcher:
                     "attempt": attempt_of(str(held["metadata"]["name"]), first),
                     "job": str(held["metadata"]["name"]),
                 }
-            # As UTF-8, not escaped: the rounds' Unicode takes its bytes in the ConfigMap's 1 MiB.
-            plain = given.get("brief") == PLAIN  # a plain brief carries nothing more
-            return json.dumps(with_lessons(given, None if plain else block), ensure_ascii=False)
+            return given
 
         # The rounds the brief is made with (a build's or a fix's), kept beside the Job in a
         # Secret of their own, never on its annotations: a capacity failover in place briefs
