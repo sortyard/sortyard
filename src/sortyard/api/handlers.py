@@ -2635,9 +2635,15 @@ def design_objections(rows: Sequence[Mapping[str, Any]]) -> dict[int, str]:
     said: dict[int, str] = {}
     for before, row in itertools.pairwise(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
-        reason = detail.get("reason")
         if before["state"] != DESIGN_REVIEW_STATE or row["cause"] != "outcome":
             continue
+        # Its findings result (one finding, kind design-review, whole: read back by digest when
+        # its message could not carry it), or the revise reason a worker before it gave.
+        found = detail.get("findings")
+        if detail.get("finding") == DESIGN_REVIEW_STATE and isinstance(found, list) and found:
+            reason = found[0].get("text") if isinstance(found[0], dict) else None
+        else:
+            reason = detail.get("reason")
         if isinstance(reason, str) and reason.strip():
             said[int(row["sequence"])] = str(redaction.masked(reason))
     return said

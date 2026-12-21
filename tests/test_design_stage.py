@@ -300,7 +300,13 @@ def test_the_worker_reads_design_answers() -> None:
     asked = entry._design_result("design", json.dumps({"needs-direction": "which App?"}), head)
     assert asked == {"outcome": "needs-direction", "head": head, "reason": "which App?"}
     verdict = entry._design_result("design-review", json.dumps(REVISE), head)
-    assert verdict == {"outcome": "revise", "head": head, "reason": REVISE["reason"]}
+    objection = [{"kind": "design-review", "text": REVISE["reason"]}]  # its findings result
+    assert verdict == {
+        "outcome": "revise",
+        "head": head,
+        "finding": "design-review",
+        "findings": objection,
+    }
     # An approval says what it checked, or the kernel reads no outcome from it.
     head_line = {"outcome": "approved", "head": head}
     bare = outcome_of("design-review", json.dumps(head_line), 0.0)
@@ -617,10 +623,9 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
     async def scenario() -> None:
         first = {"design-review": "revise", "reason": "two places: env.py and job.py"}
         leaked = "ghp_" + "A1b2C3d4E5" * 3
-        second = {
-            "design-review": "revise",
-            "reason": f"the rule does not cover the refresh; it printed {leaked} in job.py",
-        }
+        # A 315-character objection (CASE 4): served whole, redacted, never cut.
+        second = {"design-review": "revise", "reason": LONG_OBJECTION}
+        leaked = LONG_LEAK
         actions = {
             "design": each({"design": DESIGN}, {"design": DESIGN}, {"design": DESIGN}),
             "design-review": each(first, second, first),
@@ -661,6 +666,7 @@ def test_a_second_unagreed_review_stops_for_a_person_with_both_reviews(
             rounds = found.body["rounds"]
             designed = {r["dispatch"]: r for r in rounds if r["kind"] == "design-review"}
             redacted_second = second["reason"].replace(leaked, "***")
+            assert len(second["reason"]) == 315
             for ref, text in zip(reviews, (first["reason"], redacted_second), strict=True):
                 one = designed[ref["dispatch"]]
                 assert one["verdict"] == "revise"
@@ -1151,3 +1157,87 @@ def test_a_draft_whose_whole_deliverable_cannot_be_read_is_a_persons() -> None:
     assert got["detail"]["person_only"] is True and got["detail"]["phase"] == "drafting"
     assert "could not be read" in got["detail"]["reason"]
     assert written == []
+
+
+#: A 315-character design objection (sy-design-routing-narrow CASE 4), a credential inside it.
+LONG_LEAK = "ghp_" + "Z9y8X7w6V5" * 3
+LONG_OBJECTION = (
+    f"the refresh path writes the slot outside the fenced write and printed {LONG_LEAK}; "
+).ljust(315, "x")
+
+
+def test_a_long_design_objection_is_carried_whole_by_the_findings_result_path() -> None:
+    """CASE 4 (R9): a design review's objection is its run's findings result, one finding of
+    kind design-review: whole on the message when it fits, and, when the final message cannot
+    carry it, named by its whole result's digest and read back whole from the Job's kept log,
+    as a code review's findings are; never cut. And no dispatch-log note repeats it (R7)."""
+    from sortyard.lane.jobs import RESULT_CONTAINER
+    from sortyard.lane.worker import FULL_MARKER, unreadable_result
+
+    assert len(LONG_OBJECTION) == 315
+    head = "a" * 40
+    answer = json.dumps({"design-review": "revise", "reason": LONG_OBJECTION})
+    result = entry._design_result("design-review", answer, head)
+    masked_text = LONG_OBJECTION.replace(LONG_LEAK, "***")
+    assert result["findings"] == [{"kind": "design-review", "text": masked_text}]
+    # Inline: the lane reads it whole off the message.
+    _, text = entry._packed(dict(result))
+    got = outcome_of("design-review", text, 0.0, None)
+    assert got is not None and got["outcome"] == "revise"
+    assert got["detail"]["findings"][0]["text"] == masked_text
+    # Over the budget (everything `push` adds after the shape was chosen): the digest.
+    framed: tuple[entry.Whole, str] | None = None
+    unread: tuple[entry.Whole, str] | None = None
+    for size in range(2000, 2800, 50):
+        big = {**result, "checked": ["c" * (size // 5)] * 5, "ran": True, "brief": "b" * 64}
+        final, text = entry._packed(big)
+        sent = json.loads(text)
+        if sent["outcome"] == "result-unreadable":  # not even its digest fits: the kept log
+            assert isinstance(final, entry.Whole)
+            assert final.whole["findings"] == result["findings"], size
+            unread = unread or (final, text)
+            continue
+        assert sent["outcome"] == "revise", (size, sent)
+        if "full" not in sent:
+            assert sent["findings"] == result["findings"], size  # inline only when whole
+        else:
+            assert isinstance(final, entry.Whole)
+            framed = framed or (final, text)
+    assert framed is not None
+    final, text = framed
+    assert final.whole["findings"][0]["text"] == masked_text
+    log = [(RESULT_CONTAINER, FULL_MARKER + entry.full_line(final.whole))]
+    notes: list[str] = []
+    launched = _Launched(dict(RISKY))
+    launcher = launched.launcher()
+    launcher._full_log = lambda tenant, item, dispatch, name: log
+    launcher._note = lambda tenant, item, dispatch, said: notes.append(said)
+    launcher._design_revisions = lambda tenant, item: []
+    stay = _stay("design-review", 3)
+    reply = outcome_of("design-review", text, 0.0, None)
+    assert reply is not None
+    whole = launcher._whole(stay, "job", text, reply)
+    assert whole["outcome"] == "revise", whole
+    assert whole["detail"]["findings"][0]["text"] == masked_text
+    launched.spec = {**launched.spec, "design": {**DESIGN, "round": 1, "dispatch": 2}}
+    assert launcher._design_stop(stay, "job", whole) is not None
+    # A log that does not hold it whole is a person's, never a cut objection.
+    launcher._full_log = lambda tenant, item, dispatch, name: []
+    lost = launcher._whole(stay, "job", text, reply)
+    assert lost["outcome"] != "revise"
+    # Not even its digest on the message: read back whole from the kept log all the same.
+    if unread is not None:
+        final, text = unread
+        log[:] = [(RESULT_CONTAINER, FULL_MARKER + entry.full_line(final.whole))]
+        launcher._full_log = lambda tenant, item, dispatch, name: log
+        held = unreadable_result("design-review", text, stay, "job")
+        assert held is not None
+        back = launcher._whole(stay, "job", text, held)
+        assert back["outcome"] == "revise", back
+        assert back["detail"]["findings"][0]["text"] == masked_text
+    # No dispatch-log note repeats an objection, on any path.
+    second = launcher._design_stop(_stay("design-review", 5), "job", whole)
+    launcher._design_revisions = lambda tenant, item: [3]
+    stop = launcher._design_stop(_stay("design-review", 5), "job", whole)
+    assert second is not None and stop is not None and stop["outcome"] == "unagreed"
+    assert notes == []
