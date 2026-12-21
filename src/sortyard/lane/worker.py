@@ -85,7 +85,7 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import Any, Protocol
 
-from sortyard import providers, redaction
+from sortyard import providers
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
@@ -3429,7 +3429,11 @@ class Launcher:
         """The fix brief's CI section: what `CiAdapter.head_failures` read, masked whole by the
         one redaction other brief data goes through, and only then capped (`ci_section`), so no
         cap cuts a credential below what the mask knows. A read that fails says why in the
-        section (`CI_UNREAD`) and never holds the Job."""
+        section (`CI_UNREAD`) and never holds the Job. The redaction is the one the runtime hands
+        in (`mask`, sortyard.redaction.masked; the kernel imports none, SY-DEC-048): without it
+        nothing read is put in the brief, only why."""
+        if self._mask is None:
+            return {"unread": ["withheld: this kernel has no redaction to publish it through"]}
         try:
             said: dict[str, Any] = (
                 dict(self._ci_failures(tenant, item)) if self._ci_failures else {}
@@ -3441,10 +3445,10 @@ class Launcher:
                 "CI not read for the fix brief of %s/%s (%s)", tenant, item, type(error).__name__
             )
             said = {"unread": [f"CI on the head was not read ({reason})"]}
-            masked = dict(_redact(said, self._mask or redaction.masked))
+            masked = dict(_redact(said, self._mask))
             return {"unread": [str(why)[:CI_TEXT] for why in masked["unread"]]}
-        # Masked always: by the runtime's one redaction, the same one when it gives none.
-        return ci_section(dict(_redact(said, self._mask or redaction.masked)))
+        # Masked always, by the runtime's one redaction.
+        return ci_section(dict(_redact(said, self._mask)))
 
     def _creating(self, tenant: str, name: str) -> AbstractContextManager[None]:
         """Held around the create of the Job `name` (`drain.Gate`): raises `drain.Drained` while

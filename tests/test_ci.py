@@ -560,6 +560,7 @@ def _fix_brief(
     from sortyard.lane.github import CiAdapter
     from sortyard.lane.jobs import BRIEF_KEY
     from sortyard.lane.worker import job_name
+    from sortyard.redaction import masked
     from sortyard.services.github_apps import Apps
     from tests.test_lane_worker import TENANT, call
     from tests.test_lane_worker import world as cluster
@@ -573,6 +574,7 @@ def _fix_brief(
         if arrange is not None:
             arrange(g, head)
         w.ci_failures = CiAdapter(Apps(g.port), g.target_of).head_failures
+        w.mask = masked  # as the service hands it in (services/kernel.py)
         w.launcher().launch(call("ITEM-1", state, 5, detail=detail))
         if twice:  # the owner's call again (a retry after a later step failed, say)
             w.launcher().launch(call("ITEM-1", state, 5, detail=detail))

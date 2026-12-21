@@ -142,6 +142,8 @@ class World:
     #: The fix brief's CI read (tenant, item), wired into the launcher when set
     #: (sy-fix-brief-carries-ci-failures).
     ci_failures: Callable[[str, str], Mapping[str, Any]] | None = None
+    #: The one redaction the service hands the kernel (sortyard.redaction.masked); unset, none.
+    mask: Callable[[Any], Any] | None = None
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -167,6 +169,7 @@ class World:
             layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
             compose=_compose if self.composing else None,
             ci_failures=self.ci_failures,
+            mask=self.mask,
             collected=(
                 (
                     lambda tenant, item, dispatch, job: self.collected.get(
