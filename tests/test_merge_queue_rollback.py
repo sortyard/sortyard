@@ -313,3 +313,46 @@ def test_a_partial_enqueue_answer_never_lets_a_retry_re_enqueue_a_removed_head()
     assert states[states.index("merging") :] == ["merging", "merging", "decision", "escalated"]
     assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
     assert "MANUAL" in str(fakes.questions[-1])
+
+
+@requires_postgres
+def test_a_nulled_enqueue_answer_never_lets_a_retry_re_enqueue_a_removed_head() -> None:
+    """CASE 2, a nulled GraphQL answer (review run 6 finding 0, round 3): GitHub takes the
+    observer's enqueue, and a field error below it nulls the whole `enqueuePullRequest`
+    payload. That is no refusal, so the head's saved enqueue is kept. An operator removes the
+    head; the limit's retry, in a new dispatch, sends no second enqueue for the same SHA, and
+    the item reaches a person (no-progress)."""
+    from tests.test_github_contract import REPO, _item_states, _queue_flow, asyncio_sleep
+
+    error = {
+        "type": "FORBIDDEN",
+        "path": ["enqueuePullRequest", "mergeQueueEntry", "headCommit"],
+        "message": "Resource not accessible by integration",
+    }
+
+    async def play(k: Any, fake: Any, pull: Any, observe: Any, settled: Any) -> Any:
+        await settled()
+        assert pull.queued is None and _enqueues(fake) == 0  # still calculating mergeability
+        fake.nulled_enqueues.append([error])
+        with pytest.raises(GitHubError) as raised:  # the partial answer: no refusal
+            await observe()
+        assert raised.value.status == 0
+        assert _enqueues(fake) == 1 and pull.queued is not None  # GitHub took it
+        fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes it
+        for _ in range(4):
+            if _item_states(k.fakes)[-1:] == ["escalated"] or _enqueues(fake) > 1:
+                break
+            await k.clock.advance(timedelta(minutes=31))
+            for _ in range(40):
+                if _item_states(k.fakes)[-1:] == ["escalated"] or _enqueues(fake) > 1:
+                    break
+                await asyncio_sleep()
+        assert _enqueues(fake) == 1 and pull.queued is None  # never enqueued again
+        return None
+
+    _, fakes, _ = _queue_flow(play, computing=1)
+    assert len(_dispatches(fakes)) == 2, fakes.calls_for("merging")
+    states = _item_states(fakes)
+    assert states[states.index("merging") :] == ["merging", "merging", "decision", "escalated"]
+    assert fakes.questions and fakes.questions[-1].get("cause") == "no-progress"
+    assert "MANUAL" in str(fakes.questions[-1])

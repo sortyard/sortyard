@@ -406,6 +406,9 @@ class FakeGitHub:
         # GraphQL errors of the next enqueues GitHub takes, each answered as a partial reply:
         # the head enqueued, `enqueuePullRequest` answered, a field of its entry an error.
         self.partial_enqueues: list[list[dict[str, Any]]] = []
+        # Errors of a non-null field below an enqueue GitHub took, nulling its whole payload
+        # (`{"enqueuePullRequest": null}`), as GraphQL's null propagation answers it.
+        self.nulled_enqueues: list[list[dict[str, Any]]] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
         # Changes a reply before it is checked and sent: how a test makes the fake wrong.
@@ -827,6 +830,9 @@ class FakeGitHub:
             base = repo.refs[f"refs/heads/{pull.base}"]
             pull.queued, pull.queue_state = self.commit(repo, [base, pull.head]), "QUEUED"
         entry = self._queue_of(repo, pull)["mergeQueueEntry"]
+        if self.nulled_enqueues:
+            errors = self.nulled_enqueues.pop(0)
+            return answer(200, {"data": {"enqueuePullRequest": None}, "errors": errors})
         if self.partial_enqueues:
             errors = self.partial_enqueues.pop(0)
             partial = {"enqueuePullRequest": {"mergeQueueEntry": None}}

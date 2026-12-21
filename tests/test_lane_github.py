@@ -2773,6 +2773,40 @@ FIELD_ERROR = {
 }
 
 
+#: GitHub refusing the mutation itself: the error is of the root field, no field below it.
+ROOT_ERROR = {
+    "type": "UNPROCESSABLE",
+    "path": ["enqueuePullRequest"],
+    "message": "Expected head oid does not match the pull request's head",
+}
+
+
+@requires_postgres
+def test_a_nulled_enqueue_answer_keeps_the_head_and_a_removal_is_never_re_enqueued() -> None:
+    """sy-merge-queue-retry-reenqueue, review run 6 finding 0 (round 3): GitHub takes the
+    observer's enqueue, and a field error below it nulls the whole `enqueuePullRequest`
+    payload (GraphQL's null propagation). That is no refusal: the head stays kept by item and
+    head, and after an operator's removal no retry in a new dispatch enqueues it again."""
+    from sortyard.kernel.item import NO_PROGRESS
+    from tests.test_github_contract import REPO
+
+    with _queue_lane() as (fake, pull, adapter, items, opener):
+        head = pull.head
+        fake.nulled_enqueues.append([FIELD_ERROR])
+        _enter(opener, "ITEM-1", 4, "merging")
+        with pytest.raises(GitHubError) as raised:
+            adapter.observe(_merge_call(head, 4, observer=True))
+        assert raised.value.status == 0 and not refused(raised.value)
+        assert _enqueues(fake) == 1 and pull.queued is not None  # GitHub took it
+        assert (items.queue_head(QUEUE_TENANT, "ITEM-1", head) or {}).get("queued") is not None
+        fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes the head
+        for dispatch in (5, 6):
+            _enter(opener, "ITEM-1", dispatch, "merging")
+            retry = adapter.observe(_merge_call(head, dispatch, action="update-branch"))
+            assert retry.outcome == NO_PROGRESS, retry
+        assert _enqueues(fake) == 1 and pull.queued is None
+
+
 @requires_postgres
 def test_a_partial_enqueue_answer_keeps_the_head_and_a_removal_is_never_re_enqueued() -> None:
     """sy-merge-queue-retry-reenqueue, review run 6 finding 0 (round 2): GitHub takes the
@@ -2803,8 +2837,9 @@ def test_a_partial_enqueue_answer_keeps_the_head_and_a_removal_is_never_re_enque
 
 def test_only_a_graphql_answer_with_no_data_is_read_as_a_refusal() -> None:
     """The adapter's one GraphQL entry (`_graphql`, every query and mutation): errors with no
-    data, or every field null, are a refusal (422); errors beside a field GitHub answered (a
-    partial reply, to a mutation or a read) are not (0, the answer does not say)."""
+    data, or every field null by the root field's own error, are a refusal (422); errors
+    beside a field GitHub answered, or of a field below a root field it ran (a partial reply,
+    to a mutation or a read), are not (0, the answer does not say)."""
     replies: list[Any] = []
 
     class Port(HttpGitHub):
@@ -2817,9 +2852,17 @@ def test_only_a_graphql_answer_with_no_data_is_read_as_a_refusal() -> None:
     port, token = Port(), Token("t", "2026-12-21T00:00:00Z", {})
     errors = [FIELD_ERROR]
     for reply, status in [
-        ({"data": None, "errors": errors}, 422),
+        # Executed, a field below the root erring and nulling up to `data`: GitHub ran it.
+        ({"data": None, "errors": errors}, 0),
+        ({"data": None, "errors": [ROOT_ERROR]}, 422),
+        # No `data` at all: a request GitHub never executed, whatever the error names.
         ({"errors": errors}, 422),
-        ({"data": {"enqueuePullRequest": None}, "errors": errors}, 422),
+        # A field error below the mutation, its non-null field nulling the whole payload:
+        # GitHub ran `enqueuePullRequest` (review run 6 finding 0, round 3), no refusal.
+        ({"data": {"enqueuePullRequest": None}, "errors": errors}, 0),
+        # The mutation itself refused (its root field's error, or one of no field): 422.
+        ({"data": {"enqueuePullRequest": None}, "errors": [ROOT_ERROR]}, 422),
+        ({"data": {"enqueuePullRequest": None}, "errors": [{"message": "no"}]}, 422),
         ({"data": {"enqueuePullRequest": {"mergeQueueEntry": None}}, "errors": errors}, 0),
         ({"data": {"repository": {"pullRequest": None}}, "errors": errors}, 0),
         ({"data": "garbled", "errors": errors}, 0),
