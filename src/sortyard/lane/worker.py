@@ -4415,8 +4415,11 @@ class Launcher:
         elif "history" in kept:
             call["history"] = kept["history"]
         again = {key: value for key, value in kept.items() if key != "history"}
-        with suppress(drain.Drained):  # a drain started since: held as above
-            self._start(call, replacement, {**again, "credential": nxt}, work, mint)
+        try:
+            with suppress(drain.Drained):  # a drain started since: held as above
+                self._start(call, replacement, {**again, "credential": nxt}, work, mint)
+        except NoBinding as unbound:  # R1: `_start`'s last-moment count, on this path too
+            return _noncode_person(stay, None, str(unbound))
         return None
 
 
