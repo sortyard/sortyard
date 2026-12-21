@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import functools
 import hashlib
 import json
 import os
@@ -4436,6 +4435,7 @@ def admit(
     spec: Doc,
     runner: str | None = None,
     policy: Callable[[Doc], str | None] | None = None,
+    before_start: Callable[[], None] | None = None,
 ) -> tuple[bool, Doc]:
     """Admit one item (admitItem, admitBacklogEntry): the kernel's check, the item's workflow
     started in the same transaction, and the audit entry. Returns (created, the item as admitted).
@@ -4448,7 +4448,10 @@ def admit(
     judges only a new start, after the engine is read: a start the engine confirms it took for
     this request is reconciled with and committed from that record, never checked or started
     again; with none confirmed, a new item whose runner the policy refuses is refused 422
-    (`unpickable_entry`), nothing started, and an item admitted before is not started again."""
+    (`unpickable_entry`), nothing started or committed, and an item admitted before is not
+    started again. `before_start`, when given, commits what the caller must have kept before a
+    start (admitBacklogEntry's reserved id): called, as the pin is kept, only once the start is
+    decided, never for a refused admission."""
     if text["replaces"] is not None and req.principal.project_id is not None:
         # The items whose links the replacement moves must be in this token's project too.
         req.conn.execute(
@@ -4515,8 +4518,19 @@ def admit(
     # lost), the item is admitted again as that attempt started it.
     req.conn.execute("SAVEPOINT admission")
     created = admit_under(req, asked, table, pinned)
-    if created and fresh:
-        keep_pin(req, asked, table, pinned)
+
+    # Nothing is committed ahead of the item before the decision to start it is made: the
+    # engine read, a confirmed start reconciled, the lane's runner policy of now applied. A
+    # refused admission leaves no pin (and no reserved id) behind, so the same entry is
+    # admitted later on a lane that takes it, never refused as a different request.
+    def persist() -> None:
+        """What a new start needs committed before it is sent: the id reserved for the entry
+        (`before_start`) and the pin a lost answer's retry is matched against (`keep_pin`)."""
+        if before_start is not None:
+            before_start()
+        if created and fresh:
+            keep_pin(req, asked, table, pinned)
+
     # The pin an unfinished admission left: its start may have been taken and its answer lost.
     # What the engine kept is read first; a run it has is reconciled with, never started again.
     # A pin whose request was not recorded (before migration 0054) and whose run the engine
@@ -4539,9 +4553,12 @@ def admit(
         if pending is None and req.kernel.started is not None:
             run = engine_run(req, asked)
         if run is None:
-            raise unprocessable(problem, "unpickable_entry")
+            raise unprocessable(problem, "unpickable_entry")  # nothing committed: no pin
+        persist()  # the engine's start is this item's: its pin is kept, then corrected to it
         created = reconcile(req, asked, run, table, pinned, pending)
         recovered = True
+    else:
+        persist()
     if created and not recovered and pending is not None and pending.request is None:
         pending = reserve(req, asked, pending)
     # An identical retry of an item on a base its lane no longer takes is answered as admitted,
@@ -5261,9 +5278,10 @@ def admit_backlog_entry(req: Request) -> Reply:
     fields = ("project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
     # An entry whose id names an item that ended without merging starts a new item under a
     # fresh id; the entry keeps its own, so what lists it in blocked_by waits on the new item.
-    item_id = admission.fresh_id(
-        req.conn, req.workspace_id, entry["id"], functools.partial(reserve_id, req, entry["id"])
-    )
+    # A fresh id is reserved (committed) only once admission decides to start it (`admit`'s
+    # `before_start`): a refused admission commits nothing.
+    reserved: list[str] = []
+    item_id = admission.fresh_id(req.conn, req.workspace_id, entry["id"], reserved.append)
     # Each blocker an admitted entry names is the item it was admitted as.
     blockers = [
         row[0]
@@ -5295,9 +5313,14 @@ def admit_backlog_entry(req: Request) -> Reply:
         if lane in kernel_lanes(req)
         else None
     )
+
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
-    _, item = admit(req, text, lists, spec, runner, policy)
+    def reserve_fresh() -> None:
+        for each in reserved:
+            reserve_id(req, entry["id"], each)
+
+    _, item = admit(req, text, lists, spec, runner, policy, reserve_fresh)
     # The warnings of the item as admitted: its spec as stored (the lane and runner it took).
     stored = req.conn.execute(
         "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",

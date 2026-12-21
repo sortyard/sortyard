@@ -25,6 +25,7 @@ from typing import Any
 
 import psycopg
 import psycopg.conninfo
+from psycopg.types.json import Jsonb
 
 from sortyard.api import handlers
 from sortyard.api.permissions import OPERATIONS
@@ -1785,5 +1786,99 @@ def test_a_taken_start_is_reconciled_before_the_lanes_runners_of_now_are_applied
             assert api.ws("GET", f"/backlog/{entry}", "viewer").body["state"] == "open"
         assert [each[1] for each in starts.started] == ["lost", "bare"]
         assert starts.sent == ["lost", "never", "bare"]  # nothing started on a dropped runner
+    finally:
+        next(apis, None)
+
+
+@requires_postgres
+def test_a_runner_refusal_commits_nothing_and_the_entry_admits_on_its_own_lane() -> None:
+    """A platform entry filed on a lane that runs platform; an admission overriding the lane to
+    one running only local-agent is refused 422 unpickable_entry, and commits nothing ahead of
+    that decision: no pin for the refused request, and, for an entry whose id names an ended
+    item, no fresh id reserved. A plain admit on the entry's own lane then starts it (201, not
+    409 different_request), under the id a refusal did not take.
+
+    What a caller does: POST /backlog, POST /backlog/{id}/admit with {lane}, then a plain
+    POST /backlog/{id}/admit. What they get: 422 with nothing kept, then 201 and the item."""
+    lanes = {
+        "both": runner_lane("both", ["platform", "local-agent"]),
+        "local": runner_lane("local", ["local-agent"]),
+    }
+    named = {**SPEC, "cases": BOUNDED, "runner": "platform"}
+    starts = PinningStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel(
+        lanes, starts, connect, lambda: dict(starts.markers), starts.started_with
+    )
+    apis = running_api(kernel=kernel)
+    api = next(apis)
+    where["dsn"] = api.conninfo
+
+    def kept(entry: str) -> tuple[list[str], list[str]]:
+        with api.db() as conn:
+            pins = conn.execute(
+                "SELECT item_id FROM sortyard.item_pin WHERE workspace_id = %s"
+                " AND item_id LIKE %s ORDER BY 1",
+                (WS, f"{entry}%"),
+            ).fetchall()
+            reserved = conn.execute(
+                "SELECT doc -> 'facts' ->> 'item_id' FROM sortyard.event WHERE workspace_id = %s"
+                " AND object_kind = 'backlog_entry' AND object_id = %s AND transition = %s",
+                (WS, entry, admission.RESERVE),
+            ).fetchall()
+        return [row[0] for row in pins], [row[0] for row in reserved]
+
+    try:
+        # redo names an item that ended without merging: its admission takes a fresh id.
+        ended = api.ws("POST", "/items", "operator", body("redo", lane="both", spec=named))
+        assert ended.status == 201, ended.body
+        ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+        enter(ledger, WS, "redo", 1, "admitted")
+        enter(ledger, WS, "redo", 2, "withdrawn")
+        with api.db() as conn:  # an entry naming the ended item, as a backlog sync seeds it
+            conn.execute(
+                "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec,"
+                " lane, repository, blocked_by, rank, source, created_hash)"
+                " VALUES (%s, 'redo', 'proj-a', 'Count to ten', %s, 'both', 'walwarden/app',"
+                " '{}', 1.0, 'native', 'seeded')",
+                (WS, Jsonb(named)),
+            )
+        for entry in ("strand",):
+            filed = api.ws(
+                "POST",
+                "/backlog",
+                "operator",
+                {
+                    "id": entry,
+                    "project_id": "proj-a",
+                    "title": "Count to ten",
+                    "spec": named,
+                    "lane": "both",
+                    "repository": "walwarden/app",
+                },
+            )
+            assert filed.status == 201, filed.body
+        before = list(starts.sent)
+        for entry in ("strand", "redo"):
+            pins_before = kept(entry)[0]
+            refused = api.ws("POST", f"/backlog/{entry}/admit", "operator", {"lane": "local"})
+            assert refused.status == 422, refused.body
+            assert refused.body["reason_code"] == "unpickable_entry", refused.body
+            assert kept(entry) == (pins_before, []), kept(entry)  # nothing committed
+            assert api.ws("GET", f"/backlog/{entry}", "viewer").body["state"] == "open"
+        assert starts.sent == before  # nothing started
+
+        plain = api.ws("POST", "/backlog/strand/admit", "operator")
+        assert plain.status == 201, plain.body
+        assert plain.body["item"]["id"] == "strand" and plain.body["item"]["lane"] == "both"
+        again = api.ws("POST", "/backlog/redo/admit", "operator")
+        assert again.status == 201, again.body
+        assert again.body["item"]["id"] == "redo-v2"
+        assert kept("redo")[1] == ["redo-v2"]  # reserved once the start was decided
+        assert starts.sent == [*before, "strand", "redo-v2"]
     finally:
         next(apis, None)
