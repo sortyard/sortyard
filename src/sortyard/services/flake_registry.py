@@ -8,8 +8,8 @@ is flaky only when its id is a row's id, character for character.
 - `registered`: which of a red check's failed test ids are registered for the item's project
   and repository.
 - `quarantined`: which of them are quarantined (their failures no longer count).
-- `strike`: one strike on each, at most once per failed job (`run_key`, the ids of the jobs
-  the test failed in),
+- `strike`: one strike on each, at most once per failed job run (`run_key`, the ids of the job
+  runs the test failed in: a strike counts only when one of them was not struck before),
   in one transaction on the rows; at the second strike the row is quarantined.
 - `file_tickets`: after that commit, each quarantined row with no ticket gets one fix ticket,
   filed through the ordinary backlog filing (the createBacklogEntry handler, its checks,
@@ -66,6 +66,14 @@ def _project(conn: Any, tenant: str, item: str) -> str | None:
         (tenant, item),
     ).fetchone()
     return None if row is None else str(row[0])
+
+
+def runs_of(run_key: str) -> list[str]:
+    """The failed job runs a strike's `run_key` names (their ids, joined by commas). A strike is
+    counted only when one of them was not struck before (finding
+    flake-strike-counts-same-job-twice): a job run's unchanged failure, seen again beside
+    another job's or without it, is never a second strike."""
+    return sorted({run for run in str(run_key).split(",") if run}) or [str(run_key)]
 
 
 class StoredFlakes:
@@ -126,18 +134,20 @@ class StoredFlakes:
             project = _project(conn, tenant, item)
             if project is None:
                 return rows
+            runs = runs_of(run_key)
             for test in sorted(set(tests)):
                 row = conn.execute(
                     "UPDATE sortyard.flake_registry SET strikes = strikes + 1,"
-                    " struck_runs = array_append(struck_runs, %s),"
+                    " struck_runs = struck_runs || ARRAY(SELECT unnest(%s::text[])"
+                    "   EXCEPT SELECT unnest(struck_runs)),"
                     " quarantined_at = CASE WHEN strikes + 1 >= %s"
                     "   THEN COALESCE(quarantined_at, now()) ELSE quarantined_at END"
                     " WHERE workspace_id = %s AND project_id = %s AND repository = %s"
-                    " AND test_id = %s AND NOT (%s = ANY(struck_runs))"
+                    " AND test_id = %s AND NOT (%s::text[] <@ struck_runs)"
                     " RETURNING strikes, quarantined_at IS NOT NULL, ticket",
-                    (run_key, STRIKES_TO_QUARANTINE, tenant, project, repository, test, run_key),
+                    (runs, STRIKES_TO_QUARANTINE, tenant, project, repository, test, runs),
                 ).fetchone()
-                if row is None:  # struck for these runs before (or not registered): as it is
+                if row is None:  # struck for each of these runs before (or not registered)
                     row = conn.execute(
                         "SELECT strikes, quarantined_at IS NOT NULL, ticket"
                         " FROM sortyard.flake_registry WHERE workspace_id = %s"
@@ -279,8 +289,9 @@ class MemoryFlakes:
         out: dict[str, dict[str, Any]] = {}
         for test in set(tests) & set(self.rows):
             row = self.rows[test]
-            if run_key not in row["runs"]:
-                row["runs"].add(run_key)
+            runs = set(runs_of(run_key))
+            if not runs <= row["runs"]:
+                row["runs"] |= runs
                 row["strikes"] += 1
                 row["quarantined"] |= row["strikes"] >= STRIKES_TO_QUARANTINE
             out[test] = {k: row[k] for k in ("strikes", "quarantined", "ticket")}

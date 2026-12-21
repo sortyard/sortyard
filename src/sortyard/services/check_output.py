@@ -49,6 +49,7 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.lane.github import (
     API_VERSION,
+    BEHIND_STEPS,
     CHECKS_FAILED,
     CI_TESTS,
     EVERY_TEST,
@@ -413,7 +414,7 @@ class Summaries:
         self._brief, self._cap, self._cut = brief, cap, False
         self._pattern = BRIEF_TEST if brief else FAILED_TEST
         self._head, self._in = b"", False
-        self.tests: list[dict[str, str]] = []
+        self.tests: list[dict[str, Any]] = []
         self.dropped = False  # a failed test was left out (more than `TESTS`)
         self.left_out = 0  # how many (`brief`): past the cap, or named on a line read in part
         self.total = ""  # the last pytest summary line, or node:test's counts
@@ -436,7 +437,7 @@ class Summaries:
         self._cut = self._cut or len(self._head + rest) > LINE_HEAD
         self._head = (self._head + rest)[:LINE_HEAD]
 
-    def close(self) -> list[dict[str, str]]:
+    def close(self) -> list[dict[str, Any]]:
         """The tests, once the last line (with no newline) is read too (and `total` with them).
         A stream that broke is not closed: its last line may be a part of one."""
         if self._head:
@@ -483,7 +484,10 @@ class Summaries:
                 self.tests.append({"test": found[1], "error": ""})
         elif self._in and found:
             if len(self.tests) < TESTS:
-                self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
+                test: dict[str, Any] = {"test": found[1][:LINE], "error": (found[2] or "")[:LINE]}
+                if not exact(found[1], found[2], self._cut):
+                    test["inexact"] = True  # the flake registry matches no such id
+                self.tests.append(test)
             else:
                 self.dropped = True
         if not self._brief:  # node:test names are clipped as read: the brief reads pytest's
@@ -544,6 +548,17 @@ class Summaries:
         self._naming = self._naming and not took and len(said) < LINE
         if self._open is not None:
             self._open["test"] = (f"{self._place} {name}" if self._place else name)[:LINE]
+
+
+def exact(test: str, rest: str | None, cut: bool) -> bool:
+    """Whether a FAILED line's id (`FAILED_TEST`) is the test's whole id, for the flake
+    registry's exact match (sy-flake-two-strikes-v2): read from a whole line, shorter than
+    `LINE`, and nothing after it may have been part of it. A parametrized id ends at its first
+    `]` followed by ` - `, so a message holding a `]` (`test_counts[a] - b] - ...`) may be the
+    rest of the id: not exact. An id with no brackets ends at its first space: exact."""
+    if cut or not test or len(test) >= LINE:
+        return False
+    return "[" not in test or "]" not in (rest or "")
 
 
 def node_mark(line: str) -> str:
@@ -938,6 +953,7 @@ class CheckOutput(HttpGitHub):
         found, whole = self._behind(logs, repository, job, deadline)
         if found:
             more = {**done[1], "failed_tests": found["failed_tests"]}
+            more[BEHIND_STEPS] = found.get(BEHIND_STEPS, [])
             more[EVERY_TEST] = found.get(EVERY_TEST) is True
             if "summary_line" not in more and found.get("summary_line"):
                 more["summary_line"] = found["summary_line"]
@@ -1066,7 +1082,8 @@ class CheckOutput(HttpGitHub):
             and isinstance(each.get("id"), int)
             and each.get("run_attempt", attempt) == attempt
         ]
-        tests: list[dict[str, str]] = []
+        tests: list[dict[str, Any]] = []
+        steps: list[dict[str, Any]] = []
         total, named = "", 0
         # Whether `tests` is every test the failed jobs behind it failed (EVERY_TEST): each of
         # them read, its own read naming every test it failed, and none left out here (`TESTS`,
@@ -1088,10 +1105,17 @@ class CheckOutput(HttpGitHub):
             if found := list(read.get("failed_tests") or ()):
                 named += 1
             every = every and read.get(EVERY_TEST) is True and len(found) <= TESTS - len(tests)
-            name = clean(each.get("name"))[:LINE]
-            tests += [{**test, "job": name} for test in found[: TESTS - len(tests)]]
+            name, ran = clean(each.get("name"))[:LINE], int(each["id"])
+            # Each test with the job run it failed in (`job_id`), and each job with its own
+            # failed steps: a flake is pinned to the run read, and a job that failed at a step
+            # beside its tests is not one (sy-flake-two-strikes-v2).
+            tests += [{**test, "job": name, "job_id": ran} for test in found[: TESTS - len(tests)]]
+            failed_steps = read.get("failed_steps") or ()
+            steps.append({"job": name, "job_id": ran, "failed_steps": list(failed_steps)})
             total = total or str(read.get("summary_line") or "")
         made: dict[str, Any] = {"failed_tests": tests, EVERY_TEST: every} if tests else {}
+        if made:
+            made[BEHIND_STEPS] = steps
         return ({**made, "summary_line": total} if made and total else made), whole
 
     def _kept(self, repository: str, job: int, deadline: float) -> tuple[str, Read] | None:

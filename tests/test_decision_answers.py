@@ -1230,15 +1230,105 @@ def test_flake_case_4_an_unregistered_failure_is_red_as_today() -> None:
 
 
 @requires_postgres
+def test_flake_quarantine_counts_as_passed_at_the_limit_for_a_merge_and_with_spent_reruns() -> None:
+    """Finding quarantine-does-not-unblock: a head failing only on a quarantined test is not red
+    at the checking limit's look, for `head_green` (a person-owned merge's match), or in the
+    merge look, which merges it (GitHub not requiring the check); and a head whose re-runs are
+    spent still records the second strike, so the test is quarantined and the item goes on."""
+    from sortyard.kernel.item import APPROVED, LIMIT_STATUS
+    from sortyard.lane.github import RERUNS_PER_HEAD, MergeAdapter, Target
+    from tests.test_lane_github import REPO
+
+    for fw in flaky_world():
+        flaky_look(fw)
+        assert flaky_look(fw).outcome == "green"  # quarantined, its ticket filed
+        flaky_look(fw)  # failing on it still
+        stay = {"outcomes": sorted(load(shipped_text()).states["checking"].next)}
+        limit = {"tenant": WS, "item": fw.item, "state": "checking", "dispatch": 4}
+        seen = fw.ci.observe({**limit, "cause": LIMIT_STATUS, "detail": stay})
+        assert seen.outcome == "green", seen.detail
+        assert fw.ci.head_green(WS, fw.item, fw.head) is not None
+        fw.w.fake.protect(fw.w.repo, "main", [])  # GitHub does not require the check
+        merge = MergeAdapter(
+            fw.w.port, lambda tenant, item: Target(REPO, "main"), flakes=fw.ci._flakes
+        )
+        approved = {"head": fw.head, APPROVED: fw.head}
+        merging = {**limit, "state": "merging", "cause": "outcome", "detail": approved}
+        done = merge.observe(merging)
+        assert done.outcome == "merged", done.detail
+    for fw in flaky_world():
+        for run in range(RERUNS_PER_HEAD):  # the head's re-runs are spent by other checks
+            assert fw.ci._reruns.claim(REPO, fw.head, 90_000 + run, f"x{run}", RERUNS_PER_HEAD)
+        first = flaky_look(fw)
+        assert first.outcome == "red" and registry_row(fw)[0] == 1  # struck, not re-run
+        second = flaky_look(fw)  # the same test fails again: its second strike is recorded
+        assert registry_row(fw)[:2] == (2, True) and second.outcome == "green"
+
+
+@requires_postgres
+def test_flake_strikes_once_per_job_run_and_only_on_exact_ids_of_jobs_failing_nothing_else() -> (
+    None
+):
+    """Findings flake-strike-counts-same-job-twice, flake-id-not-exact and
+    flake-masks-other-failed-steps: a job run's failure seen beside another's, then alone, is
+    one strike; an id the parser may have cut short is never matched; a job behind an aggregate
+    check that failed a lint step beside its registered test is no flake."""
+    from sortyard.services import flake_registry
+    from tests.test_lane_github import REPO
+
+    for fw in flaky_world():
+        fw.w.fake.protect(fw.w.repo, "main", ["a", "b"])
+        fw.w.fake.slow_reruns = True
+        said = {"title": "t", "summary": "1 failed"}
+        for name in ("a", "b"):
+            fw.w.fake.check(fw.w.repo, fw.head, name, "failure", output=said, log=FLAKE_LOG)
+        both = flaky_look(fw, fail=False)
+        assert both.outcome is None and registry_row(fw) == (1, False, None)
+        fw.w.fake.check(fw.w.repo, fw.head, "b", "success", again=True)  # b passes; a as it was
+        alone = flaky_look(fw, fail=False)
+        assert registry_row(fw) == (1, False, None), alone.detail  # no second strike
+    for fw in flaky_world(register_flake=False):
+        short = "tests/test_widget.py::test_counts[a]"
+        with fw.connect() as conn:
+            assert flake_registry.register(conn, WS, "proj-a", REPO, short)
+        log = FLAKE_LOG.replace(f"{FLAKE} - ".encode(), f"{short} - b] - ".encode())
+        seen = flaky_look(fw, log)
+        assert seen.outcome == "red" and fw.w.repo.reruns == []
+    for fw in flaky_world():
+        gate = b"Error: a shard failed\n"
+        said = {"title": "", "summary": ""}
+        lint = [("pytest", "failure"), ("ruff", "failure")]
+        for name, conclusion, log, steps in (
+            ("pytest (1/1)", "failure", FLAKE_LOG, lint),
+            ("test", "failure", gate, [("gate", "failure")]),
+        ):
+            fw.w.fake.check(
+                fw.w.repo,
+                fw.head,
+                name,
+                conclusion,
+                output=said,
+                log=log,
+                workflow_run=91,
+                steps=steps,
+            )
+        seen = flaky_look(fw, fail=False)
+        assert seen.outcome == "red" and fw.w.repo.reruns == []
+        assert registry_row(fw) == (0, False, None)
+
+
+@requires_postgres
 def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_filed(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """sy-flake-two-strikes-v2, through the running kernel service and the shipped workflow
-    (findings flake-ticket-retry-missing and acceptance-not-user-flow): the item's check fails
-    on a registered flaky test, is re-run once by itself, fails on it again and the test is
-    quarantined. The backlog filing of its fix ticket fails, and the re-run after that passes:
-    the item stays in checking (no fix, no person) until the observer's ordinary pass files the
-    ticket, and only then goes on to its review."""
+    (findings quarantine-does-not-unblock, flake-ticket-retry-missing and
+    acceptance-not-user-flow): the item's check fails on a registered flaky test, is re-run
+    once by itself, fails on it again and the test is quarantined. The backlog filing of its
+    fix ticket fails: the item stays in checking (no fix, no person) until the observer's
+    ordinary pass files the ticket. CI stays red on the quarantined test throughout, and the
+    item still goes on to its review and is merged: no look (checking, the checking limit's,
+    merging) counts the quarantined failure."""
     from sortyard.services import flake_registry
 
     item = "FLAKE-1"
@@ -1272,7 +1362,6 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
                 monkeypatch.setattr(handlers, "create_backlog_entry", unreachable)
                 fail()  # the recheck failed on the flake again: the second strike
                 await drive(w, service, lambda: registry_row_w(w)[1], "quarantined")
-                w.fake.check(w.repo, str(head()), "test", "success")  # the next check passes
                 for _ in range(4):
                     await service.run_pass()
                     await w.turn()
@@ -1280,12 +1369,18 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
                 assert w.states()[item] == "checking", w.path(item)
                 assert registry_row_w(w)[2] is None
                 monkeypatch.undo()
-                await drive(w, service, lambda: "reviewing" in w.path(item), "the review")
+                # CI is still red on the quarantined test (no success is ever posted): the
+                # item still goes on to its review, which approves it, and on to merging.
+                await drive(w, service, lambda: "merging" in w.path(item), "merging")
             finally:
                 await service.kill()
             path = w.path(item)
+            assert path.index("reviewing") < path.index("merging"), path
             assert "fixing-checks" not in path and "decision" not in path, path
+            assert "fixing" not in path and "escalated" not in path, path
             assert len(w.repo.reruns) == 1  # one automatic recheck, no third run
+            latest = [r for r in w.repo.runs[str(head())] if r["name"] == "test"]
+            assert latest and latest[-1]["conclusion"] == "failure"  # red throughout
             strikes, quarantined, ticket = registry_row_w(w)
             assert (strikes, quarantined) == (2, True) and ticket
             entry = w.api.ws("GET", f"/backlog/{ticket}", "admin")
@@ -1338,6 +1433,10 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
             assert shown["owner"] == "person", shown
             assert shown["stop"]["phase"] == "fixing-checks", shown
             assert "withdraw" in shown["question"]["answers"], shown  # a person's to answer
+            # The person-owned question GET /items/{id} serves: the fix's no progress (stuck on
+            # the same red head), which the table never answers itself.
+            assert shown["question"]["cause"] == "stuck", shown
+            assert shown["stop"]["fired"]["decision"] == "escalate", shown
 
     asyncio.run(scenario())
 

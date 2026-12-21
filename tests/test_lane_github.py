@@ -1547,7 +1547,12 @@ def test_summaries_hold_little_and_read_long_lines_by_their_head() -> None:
             assert len(summaries._head) <= check_output.LINE_HEAD
         tests = summaries.close()
         assert len(tests) == check_output.TESTS
-        assert tests[0] == {"test": long_id[: check_output.LINE], "error": "E" * check_output.LINE}
+        # Clipped at LINE: kept, but never an exact id (the flake registry matches none).
+        assert tests[0] == {
+            "test": long_id[: check_output.LINE],
+            "error": "E" * check_output.LINE,
+            "inexact": True,
+        }
         assert tests[1]["test"] == "tests/t.py::test_0"
 
 
