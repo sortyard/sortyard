@@ -129,6 +129,9 @@ RED = frozenset({"failure", "timed_out", "startup_failure"})
 # The runner of a fix entry: a lane that takes none is no filing route.
 PLATFORM = "platform"
 GREEN = frozenset({"success"})
+# The GitHub App every Actions job's check run is made by: a required check branch protection
+# expects from another App (`checks[].app_id`) is never supplied by a workflow.
+ACTIONS_APP_ID = 15368
 WORKFLOWS_DIR = ".github/workflows"
 # What a read token is minted with: the workflow runs, the workflow files and the check runs
 # (whose job logs name the failing tests), nothing more.
@@ -137,6 +140,8 @@ READ = {"actions": "read", "checks": "read", "contents": "read"}
 # and failing run, so a second admission of the same incident is the same item.
 PREFIX = "red-main-"
 EVIDENCE = "red-main evidence: run {run}"
+# The failing head an evidence request names, read back from the item's timeline.
+_EVIDENCE_HEAD = re.compile(r"red-main evidence: run \d+: .*? at ([0-9a-f]{40})")
 RUNS_PAGE = 50
 # How long a new head of the branch may go without a run of its own before a red run of an
 # older commit is answered: a run GitHub starts for a push is listed a few seconds after it.
@@ -207,6 +212,26 @@ class ActionsGitHub(CheckOutput):
         """The commit the branch is at."""
         path = f"/repos/{repository}/branches/{branch}"
         return self._read(lambda r: str(r["commit"]["sha"]), "GET", path, token)
+
+    def actions_required_checks(self, token: Token, repository: str, branch: str) -> frozenset[str]:
+        """The checks the branch's protection requires that an Actions workflow can supply: each
+        required check is a name and the App it must come from (`checks[].app_id`, none: any
+        source). One required from another App is no workflow's to supply, whatever its name."""
+
+        def shape(reply: Any) -> frozenset[str]:
+            required = (reply.get("protection") or {}).get("required_status_checks") or {}
+            checks = required.get("checks")
+            if not isinstance(checks, list):  # an older reply: contexts only, any source
+                return frozenset(str(context) for context in required.get("contexts") or ())
+            return frozenset(
+                str(check["context"])
+                for check in checks
+                if isinstance(check, dict)
+                and check.get("context")
+                and check.get("app_id") in (None, -1, ACTIONS_APP_ID)
+            )
+
+        return self._read(shape, "GET", f"/repos/{repository}/branches/{branch}", token)
 
     def job_names(self, token: Token, repository: str, run: Run) -> frozenset[str]:
         """The names of the jobs (each a check run of that name) of a run's attempt."""
@@ -318,26 +343,32 @@ class ActionsGitHub(CheckOutput):
         self, token: Token, repository: str, base: str, head: str
     ) -> tuple[list[dict[str, str]], int]:
         """The commits on `head` that `base` does not have (the merges since the last green
-        run), oldest first, each its sha and the first line of its message, read page by page
-        (at most `MERGES`, the newest kept: the failing head is always among them), and how
-        many there are in all (GitHub's `total_commits`): more than listed is an incomplete
-        comparison, which the entry says."""
+        run), oldest first, each its sha and the first line of its message: the newest `MERGES`
+        of them, and how many there are in all (GitHub's `total_commits`). GitHub lists a
+        comparison oldest first, a page at a time: the first page gives the total, and the
+        last pages (read by number) the newest commits, the failing head last. A comparison
+        whose listed commits do not end at the head is incomplete: its total is never less than
+        the commits it lists plus one, so the entry says so."""
         path = f"/repos/{repository}/compare/{base}...{head}"
-        listed: list[Any] = []
-        total = 0
-        for page in range(1, MERGES // COMPARE_PAGE + 2):
-            total, got = self._read(
+
+        def page(number: int) -> tuple[int, list[Any]]:
+            return self._read(
                 lambda r: (int(r["total_commits"]), list(r["commits"])),
                 "GET",
                 path,
                 token,
-                query={"per_page": COMPARE_PAGE, "page": page},
+                query={"per_page": COMPARE_PAGE, "page": number},
             )
+
+        total, listed = page(1)
+        last = max(1, -(-total // COMPARE_PAGE))
+        # The pages that hold the newest MERGES commits (page 1 is read already).
+        first = max(0, total - MERGES) // COMPARE_PAGE + 1
+        if first > 1:
+            listed = []
+        for number in range(max(first, 2), last + 1):
+            _total, got = page(number)
             listed += got
-            if not got or len(listed) >= total:
-                break
-        # GitHub lists at most 250 commits of a comparison, oldest first: the newest of them,
-        # and the head itself, are kept.
         kept = [
             {
                 "sha": str(each["sha"]),
@@ -345,10 +376,9 @@ class ActionsGitHub(CheckOutput):
             }
             for each in listed[-MERGES:]
         ]
-        if kept and kept[-1]["sha"] != head:
-            kept = [*kept[1:], {"sha": head, "title": ""}] if len(kept) >= MERGES else kept
-            if kept[-1]["sha"] != head:
-                kept.append({"sha": head, "title": ""})
+        if not kept or kept[-1]["sha"] != head:
+            # What GitHub listed does not reach the failing head: incomplete, never padded.
+            return kept, max(total, len(kept) + 1)
         return kept, max(total, len(kept))
 
     def failing_tests(self, token: Token, repository: str, run: Run) -> list[str]:
@@ -424,6 +454,20 @@ class KernelApi:
         path = f"/projects/{urllib.parse.quote(project)}/queue"
         return list(self._ok("GET", path)["items"])
 
+    def items(self, project: str) -> list[dict[str, Any]]:
+        """Every item of the project, ended ones included, every page (listItems)."""
+        found: list[dict[str, Any]] = []
+        query: dict[str, str] = {}
+        while True:
+            path = f"/projects/{urllib.parse.quote(project)}/items"
+            if query:
+                path += "?" + urllib.parse.urlencode(query)
+            reply = self._ok("GET", path)
+            found += list(reply["items"])
+            if not reply.get("next_cursor"):
+                return found
+            query = {"cursor": str(reply["next_cursor"])}
+
     def item(self, item: str) -> dict[str, Any]:
         return dict(self._ok("GET", f"/items/{urllib.parse.quote(item, safe='')}"))
 
@@ -486,6 +530,9 @@ class Watch:
     #: By repository, the checks its lane file names as required (`checks`); a repository
     #: left out takes its default branch's required checks (branch protection).
     checks: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: Watched by `[every-lane]`: its binding is resolved for its project when the one given
+    #: cannot file there (OperatorTokens).
+    discovered: bool = False
 
     def named_checks(self, repository: str) -> tuple[str, ...] | None:
         return dict(self.checks).get(repository)
@@ -502,7 +549,9 @@ def required_ci(lane: Lane) -> tuple[str, ...]:
     )
 
 
-def _watch(entry: Mapping[str, Any], lane: Lane, repositories: Sequence[str]) -> Watch:
+def _watch(
+    entry: Mapping[str, Any], lane: Lane, repositories: Sequence[str], discovered: bool = False
+) -> Watch:
     texts = [entry.get(key) for key in ("project", "role-binding", "on-behalf-of")]
     if not all(isinstance(value, str) and value for value in texts):
         raise ValueError(
@@ -525,6 +574,7 @@ def _watch(entry: Mapping[str, Any], lane: Lane, repositories: Sequence[str]) ->
             for name in sorted(repositories)
             if name in lane.repositories and lane.repositories[name].checks is not None
         ),
+        discovered=discovered,
     )
 
 
@@ -589,23 +639,30 @@ def load_watches(text: str, lanes: Mapping[str, Lane]) -> list[Watch]:
                 log.warning("lane %s is not watched: it takes no platform entries", name)
                 continue
             given = every.get("project")
+            # Of several projects, the one role-bindings gives a binding for, when only one is.
+            bound = [p for p in lane.projects if p in bindings]
             if given and (not lane.projects or given in lane.projects):
                 project = str(given)
             elif len(lane.projects) == 1:
                 project = lane.projects[0]
             elif not lane.projects:
                 project = lane.name
+            elif len(bound) == 1:
+                project = bound[0]
             else:
                 log.warning(
                     "lane %s is not watched: it takes several projects and every-lane names "
-                    "none of them",
+                    "none of them (project, or one of them in role-bindings)",
                     name,
                 )
                 continue
             binding = bindings.get(project, every.get("role-binding"))
             fields = {k: v for k, v in every.items() if k != "role-bindings"}
             watch = _watch(
-                {**fields, "project": project, "role-binding": binding}, lane, repositories
+                {**fields, "project": project, "role-binding": binding},
+                lane,
+                repositories,
+                discovered=True,
             )
             claim(lane, watch.repositories)
             watches.append(watch)
@@ -640,6 +697,7 @@ def admission(
     merges: Sequence[Mapping[str, str]] = (),
     green: Run | None = None,
     total: int | None = None,
+    complete: bool | None = None,
 ) -> dict[str, Any]:
     """The createBacklogEntry body of the urgent fix entry for a red run: runner platform, the
     failing tests and the merges since the last green run in its `incident` data. Its title,
@@ -704,8 +762,17 @@ def admission(
                 "last_green": None if green is None else {"run": green.id, "head": green.head},
                 "merges": [dict(m) for m in merges],
                 # More merges than listed: the comparison is incomplete (the newest are listed).
-                "merges_total": len(merges) if total is None else max(total, len(merges)),
-                "merges_complete": total is None or total <= len(merges),
+                # None: the total is not known (the history or the comparison was not read).
+                "merges_total": (
+                    None
+                    if total is None and complete is False
+                    else len(merges)
+                    if total is None
+                    else max(total, len(merges))
+                ),
+                "merges_complete": (
+                    (total is None or total <= len(merges)) if complete is None else complete
+                ),
                 # Every failing head this entry has answered: one entry per failing head.
                 "heads": [run.head],
             },
@@ -769,6 +836,9 @@ class Observer:
     # Requests sent to an admitted item and not yet seen on its timeline: (item, mark). Only
     # saves a repeat.
     sent: set[tuple[str, str]] = field(default_factory=set)
+    # By item: the failing heads an ended item answered (its incident's and its timeline's
+    # evidence), by (repository, workflow). An ended item never changes, so it is read once.
+    ended: dict[str, tuple[tuple[str, str, str], ...]] = field(default_factory=dict)
 
     def settled(self, repository: str, head: str) -> bool:
         """Whether the branch has been at `head` for the grace period."""
@@ -797,10 +867,30 @@ class Observer:
             log.info("%s %s %s %s %s", act.what, act.repository, act.workflow, act.item, act.detail)
         return acts
 
+    def _evidence_heads(self, api: KernelApi, item: str) -> list[str]:
+        """The failing heads recorded on an admitted item's timeline as evidence."""
+        heads: list[str] = []
+        for event in api.timeline(item):
+            request = (event.get("facts") or {}).get("request")
+            if isinstance(request, dict):
+                found = _EVIDENCE_HEAD.search(str(request.get("reason", "")))
+                if found:
+                    heads.append(found.group(1))
+        return heads
+
+    def _ended(self, api: KernelApi, item: str, key: tuple[str, str], heads: Sequence[str]) -> None:
+        """An ended item's failing heads, its own and its timeline's, are answered for good."""
+        if item not in self.ended:
+            evidence = self._evidence_heads(api, item)
+            self.ended[item] = tuple((*key, h) for h in dict.fromkeys([*heads, *evidence]) if h)
+        self.answered.update(self.ended[item])
+
     def open_entries(self, api: KernelApi, watch: Watch) -> dict[tuple[str, str], Open]:
         """The lane's open fix entries (and those admitted whose item is not ended), by
         (repository, workflow), read from their specs. Should two answer one key, the first
-        listed answers it."""
+        listed answers it. Every failing head any of them answered, ended or not, is recorded
+        (`answered`): from the entry's spec, from its item's timeline, and from a triage item
+        the release before admitted directly."""
         found: dict[tuple[str, str], Open] = {}
         entries = api.backlog(watch.project)
         others = [
@@ -810,6 +900,33 @@ class Observer:
             and not str(entry["id"]).startswith(PREFIX)
             and isinstance(entry.get("rank"), int | float)
         ]
+        # Open red-main entries of the project (any lane): (rank, failed at, id). The urgent
+        # entries are above all other work, the newest incident first: one ranked below an
+        # older incident is not at the top (it was appended and its rank failed).
+        reds: list[tuple[float, datetime, str]] = []
+        for entry in entries:
+            spec = entry.get("spec") or {}
+            incident = spec.get("incident") if isinstance(spec, dict) else None
+            if (
+                str(entry["id"]).startswith(PREFIX)
+                and entry.get("state") == "open"
+                and isinstance(entry.get("rank"), int | float)
+                and isinstance(incident, dict)
+                and incident.get("failed_at")
+            ):
+                reds.append(
+                    (float(entry["rank"]), _when(str(incident["failed_at"])), str(entry["id"]))
+                )
+
+        def top(rank: Any, failed_at: datetime, entry: str) -> bool:
+            if not isinstance(rank, int | float):
+                return True
+            if not all(rank < o for o in others):
+                return False
+            return not any(
+                r < rank and (f, i) < (failed_at, entry) for r, f, i in reds if i != entry
+            )
+
         for entry in entries:
             if not str(entry["id"]).startswith(PREFIX) or entry.get("lane") != watch.lane:
                 continue
@@ -824,50 +941,68 @@ class Observer:
             )
             self.answered.update((*key, h) for h in heads)
             state = entry.get("state")
-            if state == "dropped" or (
-                state == "admitted" and entry.get("item_state_kind") in ("terminal", None)
-            ):
+            item = str(entry.get("item_id") or entry["id"])
+            if state == "admitted" and entry.get("item_state_kind") in ("terminal", None):
+                self._ended(api, item, key, heads)
                 continue
-            rank = entry.get("rank")
+            if state == "dropped":
+                continue
+            if state == "admitted":  # its later failing heads are on its item's timeline
+                more = self._evidence_heads(api, item)
+                self.answered.update((*key, h) for h in more)
+                heads = (*heads, *more)
+            failed_at = _when(str(incident["failed_at"]))
             found.setdefault(
                 key,
                 Open(
                     entry=str(entry["id"]),
                     run=int(incident["run"]),
                     head=str(incident.get("head", "")),
-                    failed_at=_when(str(incident["failed_at"])),
+                    failed_at=failed_at,
                     open=state == "open",
                     tests=tuple(str(t) for t in incident.get("failing_tests") or ()),
                     heads=tuple(dict.fromkeys(heads)),
-                    top=not isinstance(rank, int | float) or all(rank < o for o in others),
-                    admitted=None if state == "open" else str(entry.get("item_id") or entry["id"]),
+                    top=top(entry.get("rank"), failed_at, str(entry["id"])),
+                    admitted=None if state == "open" else item,
                 ),
             )
         # A triage item the release before this one admitted directly (no backlog entry): the
-        # kernel's, as an admitted entry's item is, so it is reconciled the same way.
-        for queued in api.queue(watch.project):
-            if not str(queued["id"]).startswith(PREFIX) or str(queued["id"]) in self.listed:
+        # kernel's, as an admitted entry's item is, so it is reconciled the same way, and an
+        # ended one's failing heads are answered as an ended entry's are. Every item of the
+        # project is read, ended ones included (listItems): the queue lists no ended item.
+        for listed in api.items(watch.project):
+            name = str(listed["id"])
+            if not name.startswith(PREFIX) or name in self.listed:
                 continue
-            item = api.item(str(queued["id"]))
-            spec = item.get("spec") or {}
+            if listed.get("lane") not in (None, watch.lane):
+                continue
+            if name in self.ended:
+                self.answered.update(self.ended[name])
+                continue
+            doc = api.item(name)
+            spec = doc.get("spec") or {}
             incident = spec.get("incident") if isinstance(spec, dict) else None
-            if item.get("lane") != watch.lane or not isinstance(incident, dict):
+            if doc.get("lane") != watch.lane or not isinstance(incident, dict):
                 continue
-            if incident.get("kind") != "red-main" or item.get("state_kind") == "terminal":
+            if incident.get("kind") != "red-main":
                 continue
             key = (str(incident["repository"]), str(incident["workflow"]))
             head = str(incident.get("head", ""))
-            if head:
-                self.answered.add((*key, head))
+            if doc.get("state_kind") == "terminal":
+                self._ended(api, name, key, [head])
+                continue
+            more = self._evidence_heads(api, name)
+            self.answered.update((*key, h) for h in [head, *more] if h)
             found.setdefault(
                 key,
                 Open(
-                    entry=str(item["id"]),
+                    entry=name,
                     run=int(incident["run"]),
                     head=head,
                     failed_at=_when(str(incident["failed_at"])),
                     open=False,
-                    admitted=str(item["id"]),
+                    heads=tuple(dict.fromkeys(h for h in [head, *more] if h)),
+                    admitted=name,
                 ),
             )
         return found
@@ -893,7 +1028,7 @@ class Observer:
         required = (
             frozenset(named)
             if named is not None
-            else frozenset(github.required_checks(token, repository, branch))
+            else github.actions_required_checks(token, repository, branch)
         )
         acts: list[Act] = []
         for workflow in github.live_workflows(token, repository, branch):
@@ -955,7 +1090,11 @@ class Observer:
             return [self.update(api, watch, repository, token, here, run)]
         # Green after the failure: a newer run, or the failing run itself re-run green (a re-run
         # keeps the run's id and its created_at).
-        newer = here is not None and (run.created_at > here.failed_at or run.id == here.run)
+        # Newer by (created_at, id): GitHub's run ids grow, so a green run made in the same
+        # second as the red one, with the higher id, is the later verdict.
+        newer = here is not None and (
+            (run.created_at, run.id) > (here.failed_at, here.run) or run.id == here.run
+        )
         if not run.red and here is not None and newer:
             if not here.open:  # the admitted fix is moot: its item is withdrawn
                 return self.withdraw(api, here, repository, run)
@@ -981,7 +1120,21 @@ class Observer:
             f"default branch at {_safe(_SHA, run.head, 'a later head')}. Recorded as evidence "
             "on this item; no other entry is filed for it."
         )
-        api.request(here.item, "resume", reason)
+        try:
+            api.request(here.item, "resume", reason)
+        except ApiError as error:
+            if error.status not in (409, 422):
+                raise
+            # The item's table takes no such answer in its state (422), or its workflow has
+            # ended (409): the item stays the one answer for the workflow, and the head is not
+            # filed again by this process. The fix it builds is made on the branch's head.
+            self.answered.add((repository, run.workflow.path, run.head))
+            self.sent.add((here.item, mark))
+            return [
+                Act(
+                    "evidence-refused", repository, run.workflow.path, here.item, run.id, str(error)
+                )
+            ]
         self.sent.add((here.item, mark))
         return [Act("evidence", repository, run.workflow.path, here.item, run.id)]
 
@@ -996,30 +1149,45 @@ class Observer:
             f"branch at {_safe(_SHA, run.head, 'its head')} (run {run.id}), after the failure "
             f"this item answers (run {here.run}). Main is green again; the item is moot."
         )
-        api.request(here.item, "withdraw", reason)
+        try:
+            api.request(here.item, "withdraw", reason)
+        except ApiError as error:
+            if error.status not in (409, 422):
+                raise
+            # Not an answer the item takes now (422), or its workflow ended (409): said, once.
+            self.sent.add((here.item, mark))
+            return [
+                Act("not-withdrawn", repository, run.workflow.path, here.item, run.id, str(error))
+            ]
         self.sent.add((here.item, mark))
         return [Act("withdrawn", repository, run.workflow.path, here.item, run.id)]
 
     def _read(
         self, repository: str, token: Token, run: Run
-    ) -> tuple[list[str], list[dict[str, str]], Run | None, int]:
-        """The failing tests of a red run and the merges since the last green run; what cannot
-        be read is left out, never the entry."""
+    ) -> tuple[list[str], list[dict[str, str]], Run | None, int | None, bool]:
+        """The failing tests of a red run, the last green run and the merges since it; what
+        cannot be read is left out, never the entry, and is said: a green baseline found is kept
+        when the comparison after it fails, and merges not read are an incomplete list."""
         github = self.github.of(repository)
         try:
             tests = github.failing_tests(token, repository, run)
         except (GitHubError, ValueError, KeyError, TypeError, AttributeError) as error:
             log.warning("failing tests of %s at %s not read: %s", repository, run.head, error)
             tests = []
+        unread = (GitHubError, ValueError, KeyError, TypeError)
         try:
             green = github.last_green(token, repository, run.workflow, run.branch, run)
-            merges, total = (
-                ([], 0) if green is None else github.since(token, repository, green.head, run.head)
-            )
-        except (GitHubError, ValueError, KeyError, TypeError) as error:
+        except unread as error:
+            log.warning("last green run on %s not read: %s", repository, error)
+            return tests, [], None, None, False
+        if green is None:
+            return tests, [], None, 0, True
+        try:
+            merges, total = github.since(token, repository, green.head, run.head)
+        except unread as error:
             log.warning("merges since green on %s not read: %s", repository, error)
-            green, merges, total = None, [], 0
-        return tests, merges, green, total
+            return tests, [], green, None, False
+        return tests, merges, green, total, total <= len(merges)
 
     def file(self, api: KernelApi, watch: Watch, repository: str, token: Token, run: Run) -> Act:
         body = admission(watch, repository, run, *self._read(repository, token, run))
@@ -1064,7 +1232,14 @@ class OperatorTokens:
     `sortyard-api --issue-operator-token` does, and issued again before it expires. The observer
     is an unattended break-glass caller, so each token names the accountable human the watch
     file gives (`on-behalf-of`, required; SY-DEC-028 (4).3), and its actions are flagged
-    break-glass."""
+    break-glass.
+
+    Before a token is issued, the binding is checked against the project the watch files in
+    (`auth.admission_binding_problem`: an operator or admin binding in the project's scope,
+    its operator active). A lane `[every-lane]` found (`resolve`) whose given binding cannot
+    file there (one copied from a canary-only watch, confined to canary) takes the binding of
+    the same operator that can, when it has one; else the binding is refused by name, as is
+    any listed lane's that cannot file."""
 
     TTL = timedelta(minutes=30)
 
@@ -1074,31 +1249,69 @@ class OperatorTokens:
         role_binding: str,
         on_behalf_of: str,
         project: str | None = None,
+        workspace: str | None = None,
+        resolve: bool = False,
     ) -> None:
         self._connect, self._binding, self._on_behalf_of = connect, role_binding, on_behalf_of
-        self._project = project
+        self._project, self._workspace, self._resolve = project, workspace, resolve
         self._issued: auth.Issued | None = None
         self._lock = threading.Lock()
+
+    def _problem(self, conn: Any, binding: str) -> str | None:
+        if self._project is None:
+            return None
+        if self._workspace is None:  # the scope alone
+            doc = auth._binding(conn, binding) or {}
+            scope = doc.get("scope") or {}
+            confined = scope.get("ref") if scope.get("kind") == "project" else None
+            if confined is not None and confined != self._project:
+                return f"{binding}: scoped to project {confined!r}, not {self._project!r}"
+            return None
+        return auth.admission_binding_problem(conn, self._workspace, binding, self._project)
+
+    def _usable(self, conn: Any) -> str:
+        """The binding tokens are issued for: the one given when it can file in the project,
+        else (a found lane) the same operator's binding that can; `ValueError` otherwise."""
+        problem = self._problem(conn, self._binding)
+        if problem is None:
+            return self._binding
+        if self._resolve and self._workspace is not None:
+            given = auth._binding(conn, self._binding, self._workspace) or {}
+            principal = given.get("principal")
+            rows = conn.execute(
+                "SELECT id, doc FROM sortyard.role_binding WHERE workspace_id = %s ORDER BY id",
+                [self._workspace],
+            ).fetchall()
+            for other, doc in rows:
+                if (
+                    principal
+                    and dict(doc).get("principal") == principal
+                    and self._problem(conn, str(other)) is None
+                ):
+                    log.info(
+                        "role binding %s cannot file in project %s; its operator's binding %s is "
+                        "used",
+                        self._binding,
+                        self._project,
+                        other,
+                    )
+                    return str(other)
+        raise ValueError(
+            f"role binding {self._binding!r} cannot file in project {self._project!r} "
+            f"({problem}; every-lane role-bindings names one per project)"
+        )
 
     def __call__(self) -> str:
         with self._lock:
             now = datetime.now(UTC)
             if self._issued is None or self._issued.expires_at - now < self.TTL / 2:
                 with self._connect() as conn:
-                    # A binding confined to another project would be refused (403) on every
-                    # filing: said here, by name, before a token is issued.
-                    binding = auth._binding(conn, self._binding) or {}
-                    scope = binding.get("scope") or {}
-                    confined = scope.get("ref") if scope.get("kind") == "project" else None
-                    if self._project and confined is not None and confined != self._project:
-                        raise ValueError(
-                            f"role binding {self._binding!r} is confined to project "
-                            f"{confined!r}: it cannot file in {self._project!r} (every-lane "
-                            "role-bindings names one per project)"
-                        )
+                    # A binding that cannot file in the project would be refused (403) on every
+                    # filing: resolved or said here, by name, before a token is issued.
+                    binding = self._usable(conn)
                     self._issued = auth.issue_operator_token(
                         conn,
-                        self._binding,
+                        binding,
                         int(self.TTL.total_seconds()),
                         on_behalf_of=self._on_behalf_of,
                     )
@@ -1153,6 +1366,8 @@ def build(env: Mapping[str, str]) -> tuple[Observer, float]:
                 watch.role_binding,
                 watch.on_behalf_of,
                 watch.project,
+                env["SORTYARD_WORKSPACE"],
+                resolve=watch.discovered,
             ),
         )
         for watch in watches

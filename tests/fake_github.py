@@ -328,6 +328,8 @@ class FakeRepo:
     messages: dict[str, str] = field(default_factory=dict)  # a commit's message, when set
     methods: set[str] = field(default_factory=lambda: {"merge", "squash", "rebase"})
     required: dict[str, list[str]] = field(default_factory=dict)
+    # The App a required check must come from, by its name (none: any source).
+    required_apps: dict[str, int] = field(default_factory=dict)
     strict: set[str] = field(default_factory=set)
     queue: set[str] = field(default_factory=set)  # branches that require a merge queue
     pulls: list[FakePull] = field(default_factory=list)
@@ -1131,7 +1133,10 @@ class FakeGitHub:
                 "required_status_checks": {
                     "enforcement_level": "non_admins" if contexts else "off",
                     "contexts": contexts,
-                    "checks": [{"context": context, "app_id": None} for context in contexts],
+                    "checks": [
+                        {"context": context, "app_id": repo.required_apps.get(context)}
+                        for context in contexts
+                    ],
                 },
             },
             "protection_url": f"{url}/branches/{name}/protection",
@@ -1226,13 +1231,15 @@ class FakeGitHub:
             "ahead_by": len(ahead),
             "behind_by": len(behind),
             "total_commits": len(ahead),
-            # Oldest first, as GitHub lists them.
-            # GitHub pages a comparison's commits (`per_page`, `page`; at most 250 in all).
+            # Oldest first, as GitHub lists them. Unpaged, at most 250; paged (`per_page`,
+            # `page`), every commit of the comparison, a page at a time.
             "commits": [
                 self._commit(repo, sha)
-                for sha in ahead[::-1][:250][
-                    (int(query.get("page", 1)) - 1) * int(query.get("per_page", 250)) :
-                ][: int(query.get("per_page", 250))]
+                for sha in (
+                    ahead[::-1] if "page" in query or "per_page" in query else ahead[::-1][:250]
+                )[(int(query.get("page", 1)) - 1) * int(query.get("per_page", 250)) :][
+                    : int(query.get("per_page", 250))
+                ]
             ],
         }
 
