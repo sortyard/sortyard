@@ -1311,17 +1311,21 @@ def run_id_of(workspace_id: str, item_id: str, stage: str, dispatch: int) -> str
 def _principal(conn: Conn, workspace_id: str, actor: Any) -> tuple[str, str | None] | None:
     """The workspace member an action's actor is, and the acting identity it acted through:
     (principal id, None) for a person acting directly ({"kind": "operator", "id": ...}),
-    (principal id, identity id) for one of a member's acting identities ({"kind": "identity",
-    ...}, not revoked); None for any other (an agent, a role binding's token naming no
-    principal)."""
+    (principal id, identity id) for an acting identity of the workspace ({"kind": "identity",
+    ...}); None for any other (an agent, a role binding's token naming no principal).
+
+    An identity is bound as it acted, whatever it holds now: revoked since, or its principal no
+    longer a member. The action was authorized when it was taken; what the run may use now is
+    `resolve_run`'s, from the identity and membership as stored now (`p.effective_rights`
+    grants a revoked identity, or a departed principal, nothing, so its run resolves to no
+    credential and no Job is made: `sortyard.lane.worker.Unresolved`). Dropping the binding
+    instead would leave the run unbound, its Job made on a pool credential and its use never
+    recorded (R2, R4)."""
     if not isinstance(actor, Mapping):
         return None
     if actor.get("kind") == "identity":
         identity = p.get_identity(conn, workspace_id, str(actor.get("id", "")))
-        if identity is None or identity.revoked_at is not None:
-            return None
-        owner = p.member(conn, workspace_id, identity.principal_id)
-        return None if owner is None else (owner.principal_id, identity.id)
+        return None if identity is None else (identity.principal_id, identity.id)
     if actor.get("kind") != "operator":
         return None
     found = p.member(conn, workspace_id, str(actor.get("id", "")))

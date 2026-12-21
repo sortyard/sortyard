@@ -14,14 +14,16 @@ from sortyard.kernel.capabilities import plain_need
 
 MASK = "***"
 # Credential-shaped text a check can print: provider tokens by their prefixes (Sortyard's own API,
-# session, invite and claim tokens among them: `sy_`, `sys_`, `syi_`, `syc_`), PEM private keys,
+# session, invite, claim and acting identity tokens among them: `sy_`, `sys_`, `syi_`, `syc_`,
+# `sya_`; every `sy` prefix of one letter or none, so a token kind added later is masked too;
+# tests/test_one_redaction.py holds every issuer's prefix to it), PEM private keys,
 # `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
 # A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
 # run of name or token characters starts only where the run starts (the lookbehinds) and does not
 # give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
 _CREDENTIAL_TEXT = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
-    r"|sy[sic]?_[A-Za-z0-9_-]{20,}+|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
+    r"|sy[a-z]?_[A-Za-z0-9_-]{20,}+|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
     re.DOTALL,

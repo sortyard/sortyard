@@ -319,3 +319,138 @@ def test_case_3_the_use_audit_of_its_items_job_names_the_identity(
         _used(w, "ID-THREE", alice, folk["identity"], build, "byos/claude/team")
 
     _flow(tmp_path, [flow], check, until=("building", "reviewing"), stored=True)
+
+
+def test_an_identity_token_answers_a_request_as_the_identity_for_its_principal(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The outcome: an agent holding an identity token answers an item's request over the API;
+    the answer is recorded with the identity as actor and its principal as on-behalf-of (never
+    a break-glass operator), and the workflow hears it as the identity's."""
+    erin = _member(api, "erin", "member")
+    identity = _identity_of(api, erin, "erin-agent")
+    token = _issue(api, identity, monkeypatch, capsys)
+    held(api, "ID-ANSWER", "escalated", escalated("reviewing", "unanswered-after-fix"))
+    assert api.signals is not None
+    sent = len(api.signals.sent)
+
+    reply = api.call(
+        "POST",
+        f"/v1/workspaces/{WS}/items/ID-ANSWER/requests",
+        body={"answer": "withdraw", "reason": "the agent withdraws it"},
+        token=token,
+    )
+    assert reply.status == 202, reply.body
+
+    # The workflow is told who answered: the identity, with the role its rights give.
+    ((workflow, payload),) = api.signals.sent[sent:]
+    assert workflow == workflow_id(WS, "ID-ANSWER")
+    by = payload["request"]["by"]
+    assert (by["kind"], by["id"]) == ("identity", identity), by
+    # The answer's record names the identity as actor, its principal as on-behalf-of.
+    with psycopg.connect(api.conninfo) as conn:
+        (doc,) = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE workspace_id = %s AND doc -> 'object' = %s",
+            [WS, Jsonb({"kind": "item_request", "id": reply.body["id"]})],
+        ).fetchone() or (None,)
+    assert doc is not None
+    assert doc["actor"] == {"kind": "identity", "id": identity}, doc
+    assert doc["on_behalf_of"] == {"kind": "principal", "id": erin}, doc
+    assert doc.get("acting_identity_id") == identity, doc
+    assert not doc.get("break_glass"), doc
+
+
+def test_an_identity_token_is_refused_once_its_principal_leaves_the_workspace(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The decision: the token is refused once its principal is no longer a member of the
+    workspace, though the identity itself is not revoked; and none is issued for it after."""
+    from sortyard.services import api as service
+
+    finn = _member(api, "finn", "member")
+    identity = _identity_of(api, finn, "finn-agent")
+    token = _issue(api, identity, monkeypatch, capsys)
+    assert _admit(api, token, "ID-LEFT-A").status == 201
+
+    with psycopg.connect(api.conninfo) as conn:
+        conn.execute(
+            "DELETE FROM sortyard.workspace_member WHERE workspace_id = %s AND principal_id = %s",
+            [WS, finn],
+        )
+        conn.commit()
+
+    refused = _admit(api, token, "ID-LEFT-B")
+    assert refused.status in (401, 403), refused.body
+    assert api.call("GET", "/v1/session", token=token).status in (401, 403)
+    assert _records(api, "ID-LEFT-B") == ([], [])
+    assert service.main(["--issue-identity-token", identity, "--ttl", "60"]) == 1
+
+
+@pytest.mark.parametrize("gone", ["revoked", "left"])
+def test_an_item_its_identity_admitted_keeps_the_identity_once_it_is_gone(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], gone: str
+) -> None:
+    """An item an identity admitted, the identity revoked (or its principal gone from the
+    workspace) before the item's first model stage is recorded: the stage's run is still bound
+    to the identity and its principal (never left unbound, which would run its Job on a pool
+    credential whose use is never recorded), and resolves to no credential, so no Job is made
+    on any (R2, R4)."""
+    from sortyard import credential_precedence as cp
+    from sortyard import principals as p
+    from sortyard.lane.worker import Unresolved
+
+    gwen = _member(api, f"gwen-{gone}", "member")
+    identity = _identity_of(api, gwen, f"gwen-{gone}-agent")
+    token = _issue(api, identity, monkeypatch, capsys)
+    item = f"ID-GONE-{gone.upper()}"
+    assert _admit(api, token, item).status == 201
+
+    with psycopg.connect(api.conninfo) as conn:
+        if gone == "revoked":
+            member = p.member(conn, WS, gwen)
+            assert member is not None
+            p.revoke_identity(conn, member, identity)
+        else:
+            conn.execute(
+                "DELETE FROM sortyard.workspace_member"
+                " WHERE workspace_id = %s AND principal_id = %s",
+                [WS, gwen],
+            )
+        conn.commit()
+
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    run = cp.stage_runs(connect)(WS, item, "build", 1, None)
+    assert run is not None, "the run is bound to who admitted the item"
+    assert (run["principal_id"], run["acting_identity_id"]) == (gwen, identity), run
+    assert run["bound_by"] == "start"
+    assert run["credential_id"] is None, run
+    # The launcher reads that resolution and makes no Job on it.
+    resolved = cp.resolved_runs(connect)(WS, item, "build", 1)
+    assert resolved is not None and resolved["credential_id"] is None
+    assert str(Unresolved("build", resolved))
+
+
+def test_an_identity_token_printed_in_a_log_is_masked(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An issued identity token is credential-shaped text: printed alone in a Job's log (or in
+    any detail an item read serves), the one redaction masks it, as it masks every other
+    Sortyard token kind."""
+    from sortyard import principals as p
+    from sortyard import redaction
+    from sortyard.api import auth
+
+    hana = _member(api, "hana", "member")
+    token = _issue(api, _identity_of(api, hana, "hana-agent"), monkeypatch, capsys)
+    for line in (token, f"token was {token} here", f"[{token}]", f"'{token}'\n"):
+        assert token not in redaction.masked(line), line
+        assert redaction.MASK in redaction.masked(line)
+    for prefix in (
+        auth.IDENTITY_TOKEN_PREFIX,
+        auth.TOKEN_PREFIX,
+        p.SESSION_PREFIX,
+        p.INVITE_PREFIX,
+        p.CLAIM_PREFIX,
+    ):
+        shaped = prefix + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        assert redaction.masked(f"printed {shaped} alone") == f"printed {redaction.MASK} alone"
