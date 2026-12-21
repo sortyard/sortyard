@@ -2352,8 +2352,9 @@ class CiAdapter(_Adapter):
         checks count as passed (green once the other wanted checks are, and no ticket is
         owed), else the failed jobs (the upstream shards behind an aggregate check, which
         GitHub re-runs with it) are re-run once on the re-run ledger and the look waits; a head
-        whose re-runs cannot cover them is red. At the checking limit (`runless`) nothing is
-        struck or re-run: only a head failing on quarantined tests alone counts as passed.
+        whose re-runs cannot cover them is red. At the checking limit (`runless`) the strikes
+        are recorded but nothing is re-run: a head whose failed tests are all quarantined then
+        counts as passed, any other is red.
         Second: the red read made here."""
         tenant, item, repository = str(call["tenant"]), str(call["item"]), target.repository
         try:
@@ -2369,30 +2370,30 @@ class CiAdapter(_Adapter):
             before = self._flakes.quarantined(tenant, item, repository, tests)
             rows: dict[str, dict[str, Any]] = {}
             targets: list[Check] = []
-            if call.get("runless"):
-                if not tests <= before:
-                    return None, red
-            else:
-                # Each test's strike key: the failed job runs it failed in (its own job's run
-                # id, else the check's); the registry strikes once per run, so one job run's
-                # failure is one strike however the others change.
-                keys: dict[str, set[str]] = {}
-                for check, job, test, job_id in failed:
-                    if test in before:
-                        continue
-                    keys.setdefault(test, set()).add(str(job_id if job else ran[check].id))
+            # Each test's strike key: the failed job runs it failed in (its own job's run id,
+            # else the check's); the registry strikes once per run, so one job run's failure
+            # is one strike however the others change. Struck at the checking limit's look too
+            # (where nothing is re-run), so a second failure seen first there is recorded and
+            # quarantines its test rather than sending the item to a fix (finding
+            # quarantine-does-not-unblock).
+            keys: dict[str, set[str]] = {}
+            for check, job, test, job_id in failed:
+                if test in before:
+                    continue
+                keys.setdefault(test, set()).add(str(job_id if job else ran[check].id))
+            if not call.get("runless"):
                 upstream = [run for name, run in jobs.items() if name not in names]
                 held = {run.suite for run in upstream if run.suite}
                 targets = upstream + [
                     run for run in ran.values() if run.name in names and run.suite not in held
                 ]
-                by_key: dict[str, set[str]] = {}
-                for test, of in keys.items():
-                    by_key.setdefault(",".join(sorted(of)), set()).add(test)
-                for key, struck in sorted(by_key.items()):
-                    rows.update(self._flakes.strike(tenant, item, repository, struck, key))
-                if set(rows) != set(keys):
-                    return None, red
+            by_key: dict[str, set[str]] = {}
+            for test, of in keys.items():
+                by_key.setdefault(",".join(sorted(of)), set()).add(test)
+            for key, struck in sorted(by_key.items()):
+                rows.update(self._flakes.strike(tenant, item, repository, struck, key))
+            if set(rows) != set(keys):
+                return None, red
         except Exception:
             return None, red
         filed, owed = self._file_flake_tickets(call, target)  # after the strike's commit
@@ -2418,6 +2419,8 @@ class CiAdapter(_Adapter):
             if owed:
                 return _waiting(OWED, **seen, **{FLAKY: flaky}), red
             return Observation("green", {**seen, **named, "checks": wanted, FLAKY: flaky}), red
+        if call.get("runless"):
+            return None, red  # at the limit nothing is re-run: red (its strikes are recorded)
         kept = self._reruns.kept(repository, pull.head)
         fresh = [run for run in targets if run.id not in kept]
         if fresh and len(kept) + len(fresh) > RERUNS_PER_HEAD:

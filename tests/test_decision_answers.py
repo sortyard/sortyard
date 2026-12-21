@@ -1303,6 +1303,18 @@ def test_flake_quarantine_counts_as_passed_at_the_limit_for_a_merge_and_with_spe
         assert first.outcome == "red" and registry_row(fw)[0] == 1  # struck, not re-run
         second = flaky_look(fw)  # the same test fails again: its second strike is recorded
         assert registry_row(fw)[:2] == (2, True) and second.outcome == "green"
+    for fw in flaky_world():
+        assert flaky_look(fw).outcome is None and registry_row(fw)[0] == 1  # struck, re-run
+        # The re-run fails on it again, first seen at the checking limit's look: its second
+        # strike is recorded there (nothing re-run), so the test is quarantined and the item
+        # goes on, never to a fix.
+        said = {"title": "test", "summary": "1 failed"}
+        fw.w.fake.check(fw.w.repo, fw.head, "test", "failure", output=said, log=FLAKE_LOG)
+        stay = {"outcomes": sorted(load(shipped_text()).states["checking"].next)}
+        limit = {"tenant": WS, "item": fw.item, "state": "checking", "dispatch": 4}
+        seen = fw.ci.observe({**limit, "cause": LIMIT_STATUS, "detail": stay})
+        assert registry_row(fw)[:2] == (2, True), seen.detail
+        assert seen.outcome == "green" and len(fw.w.repo.reruns) == 1, seen.detail
 
 
 @requires_postgres
@@ -1433,19 +1445,23 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
 def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
-    """An unregistered test failing on every head, through the running service: no automatic
-    recheck, a fix is sent, and the fix that cannot make it pass stops the item for a person:
-    its stuck decision, which the table never answers itself, escalates, and the item waits in
-    escalated with the question a person answers (as GET /items/{id} serves it), with no strike
-    and no ticket. The wait is on escalated, where the item stays: the decision before it is
-    left at once by the workflow, whatever the observer's passes do."""
+    """An unregistered test failing on every head, through the running service (finding
+    acceptance-not-user-flow): no automatic recheck, a fix is sent, and the fix that changes
+    nothing stops the item for a person. A person asks for a recheck through the API; the
+    unchanged head fails on the same test again, and the item stops for a person as no
+    progress: GET /items/{id} serves the person-owned no-progress question, which the table
+    never answers itself. No strike and no ticket at any point."""
     from sortyard.services import flake_registry
 
     item = "FLAKE-2"
     own = OWN_LOG
 
+    def question(w: Any) -> dict[str, Any]:
+        shown = w.api.ws("GET", f"/items/{item}", "viewer").body
+        return dict(shown.get("question") or {})
+
     async def scenario() -> None:
-        fixer = {"fix": "stuck-until-answered:repair.txt"}  # a fix that cannot make it pass
+        fixer = {"fix": "say:nothing to change"}  # a fix that cannot make it pass
         async with world(tmp_path, adopted=None, actions=fixer) as w:
             w.fake.granted["walwarden"]["actions"] = "write"
             with w.connect() as conn:
@@ -1457,6 +1473,19 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
             try:
                 try:
                     await drive(w, service, lambda: w.states()[item] == "escalated", "person")
+                    first = question(w)
+                    assert first.get("cause") != "no-progress", first
+                    assert "recheck" in first.get("answers", []), first
+                    held = len(w.path(item))
+                    sent = {"answer": "recheck", "reason": "the failure looks flaky to me"}
+                    reply = w.api.ws("POST", f"/items/{item}/requests", "operator", sent)
+                    assert reply.status == 202, reply.body
+
+                    def no_progress() -> bool:
+                        after = w.path(item)[held:]
+                        return question(w).get("cause") == "no-progress" or "fixing" in after
+
+                    await drive(w, service, no_progress, "the no-progress question")
                 except AssertionError as error:
                     raise AssertionError(f"{error}; path {w.path(item)}") from None
             finally:
@@ -1464,19 +1493,19 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
             path = w.path(item)
             fixed = path.index("fixing-checks")
             assert fixed < path.index("decision", fixed) < path.index("escalated", fixed), path
+            after = path[held:]
+            assert "checking" in after and "fixing-checks" not in after, path  # no second fix
             assert w.repo.reruns == []  # never re-run automatically
             assert registry_row_w(w) == (0, False, None)
             queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer").body["items"]
             (row,) = [row for row in queue if row["id"] == item]
-            assert row["state"] == "escalated", row
+            assert row["state"] == "escalated" and row["owner"] == "person", row
             shown = w.api.ws("GET", f"/items/{item}", "viewer").body
             assert shown["owner"] == "person", shown
-            assert shown["stop"]["phase"] == "fixing-checks", shown
-            assert "withdraw" in shown["question"]["answers"], shown  # a person's to answer
-            # The person-owned question GET /items/{id} serves: the fix's no progress (stuck on
-            # the same red head), which the table never answers itself.
-            assert shown["question"]["cause"] == "stuck", shown
-            assert shown["stop"]["fired"]["decision"] == "escalate", shown
+            # The person-owned no-progress question: the same red head after the recheck.
+            assert shown["question"]["cause"] == "no-progress", shown
+            assert shown["stop"]["fired"]["cause"] == "no-progress", shown
+            assert "withdraw" in shown["question"]["answers"], shown
 
     asyncio.run(scenario())
 
