@@ -22,15 +22,26 @@ workflow:
   the entry is open: it is closed (`dropBacklogEntry`, the reason naming the green run).
 
 An entry already admitted is the kernel's: while its item is not ended, nothing else is filed
-for the workflow and the entry is not changed. A red run on a later head is recorded on the
-item as evidence (`requestItemChange`, answer `resume`, once), and main green again withdraws
-the item as moot (answer `withdraw`). A triage item the release before admitted directly (read
-from the project's queue) is reconciled the same way.
+for the workflow and the entry is not changed. A red run on a later head is recorded as
+evidence, once, on the backlog: an evidence record (`createBacklogEntry`, parked, so the feeder
+never admits it, then dropped at once) whose incident names the head and the item that answers
+it (`answered_by`). It is never a fix of its own; it is read back each pass, so the head is
+never filed again, after the item ended and after a restart too. Nothing is recorded while the
+item is landing (its state is the merge adapter's, read fresh after the run) or has ended: the
+failing head may be the fix's own merge, which is filed as a fix of its own once the item ends.
+(The shipped state table takes no `resume` for an item in work: requestItemChange answers 422,
+so a request is no record.)
+Main green again withdraws the item as moot (`requestItemChange`, answer `withdraw`). A triage
+item the release before admitted directly (read from the project's items) is reconciled the
+same way.
 
 Only a workflow that supplies a required check blocks merges: the checks the lane file names
 for the repository (`checks`), else those the default branch's protection requires. A red run
 none of whose jobs is a required check files nothing. An ended entry's failing heads (`heads`)
-are never filed again. An open entry ranked below other work is ranked top again.
+are never filed again. An open entry ranked below other work, or below another red-main entry
+raised before it (its `created_at`, or the `raised_at` the observer stamps in its incident when
+it updates it: no other edit moves either), is ranked top again: the entry raised last is the one a
+failed rank left out of place.
 
 What GitHub showed (workflow names, failing tests, commit subjects) is in the entry's
 `incident` data only, never in its title, outcome, cases or acceptance.
@@ -115,6 +126,7 @@ from typing import Any
 import psycopg
 
 from sortyard.api import auth
+from sortyard.kernel import states as kernel_states
 from sortyard.kernel.capabilities import Lane
 from sortyard.lane.github import GitHubError, Token
 from sortyard.services import api as api_service
@@ -140,9 +152,17 @@ READ = {"actions": "read", "checks": "read", "contents": "read"}
 # and failing run, so a second admission of the same incident is the same item.
 PREFIX = "red-main-"
 EVIDENCE = "red-main evidence: run {run}"
+# Why an evidence record is parked and dropped: it answers nothing of its own.
+RECORD = "red-main evidence of item {item}: answered by it, never a fix of its own"
 # The failing head an evidence request names, read back from the item's timeline.
 _EVIDENCE_HEAD = re.compile(r"red-main evidence: run \d+: .*? at ([0-9a-f]{40})")
 RUNS_PAGE = 50
+# The states in which an item's fix may land on the branch (the merge adapter's): a red run of a
+# head read while its item is in one may be the fix's own merge, which the item does not answer.
+LANDING = frozenset(
+    {"merging"}
+    | {n for n, s in kernel_states.shipped().states.items() if s.owner == "merge-adapter"}
+)
 # How long a new head of the branch may go without a run of its own before a red run of an
 # older commit is answered: a run GitHub starts for a push is listed a few seconds after it.
 HEAD_GRACE_SECONDS = 300.0
@@ -823,6 +843,8 @@ class Observer:
     apis: Mapping[str, KernelApi]  # by lane
     watches: Sequence[Watch]
     clock: Callable[[], float] = time.monotonic
+    # The wall clock an entry's `raised_at` is stamped with when it is filed or updated.
+    wall: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     # By repository: the branch head last read and when it was first seen (process memory; a
     # restart only waits the grace again).
     heads: dict[str, tuple[str, float]] = field(default_factory=dict)
@@ -900,9 +922,13 @@ class Observer:
             and not str(entry["id"]).startswith(PREFIX)
             and isinstance(entry.get("rank"), int | float)
         ]
-        # Open red-main entries of the project (any lane): (rank, failed at, id). The urgent
-        # entries are above all other work, the newest incident first: one ranked below an
-        # older incident is not at the top (it was appended and its rank failed).
+        # Open red-main fix entries of the project (any lane): (rank, raised, id). The urgent
+        # entries are above all other work, the one filed or updated last first. Raised is when
+        # the API created the entry (`created_at`, never moved by an edit) or, later, when this
+        # observer last updated it (`raised_at` in its incident, written only by an update here,
+        # so a title-only edit by anyone moves neither). Each is set before the top is asked
+        # for, so one ranked below an entry raised before it was appended or updated and its
+        # rank failed.
         reds: list[tuple[float, datetime, str]] = []
         for entry in entries:
             spec = entry.get("spec") or {}
@@ -912,20 +938,21 @@ class Observer:
                 and entry.get("state") == "open"
                 and isinstance(entry.get("rank"), int | float)
                 and isinstance(incident, dict)
-                and incident.get("failed_at")
+                and not incident.get("answered_by")
+                and (entry.get("created_at") or incident.get("failed_at"))
             ):
-                reds.append(
-                    (float(entry["rank"]), _when(str(incident["failed_at"])), str(entry["id"]))
-                )
+                raised = [str(entry.get("created_at") or incident["failed_at"])]
+                raised += [str(incident["raised_at"])] if incident.get("raised_at") else []
+                reds.append((float(entry["rank"]), max(map(_when, raised)), str(entry["id"])))
+        changed = {i: c for _r, c, i in reds}
 
-        def top(rank: Any, failed_at: datetime, entry: str) -> bool:
+        def top(rank: Any, entry: str) -> bool:
             if not isinstance(rank, int | float):
                 return True
             if not all(rank < o for o in others):
                 return False
-            return not any(
-                r < rank and (f, i) < (failed_at, entry) for r, f, i in reds if i != entry
-            )
+            mine = changed.get(entry)
+            return mine is None or not any(r < rank and c < mine for r, c, i in reds if i != entry)
 
         for entry in entries:
             if not str(entry["id"]).startswith(PREFIX) or entry.get("lane") != watch.lane:
@@ -941,6 +968,12 @@ class Observer:
             )
             self.answered.update((*key, h) for h in heads)
             state = entry.get("state")
+            if incident.get("answered_by"):
+                # An evidence record: its head is answered by the item it names, nothing more.
+                # One left open (its drop failed) is dropped now; it is parked meanwhile.
+                if state == "open":
+                    self._drop_record(api, str(entry["id"]), str(incident["answered_by"]))
+                continue
             item = str(entry.get("item_id") or entry["id"])
             if state == "admitted" and entry.get("item_state_kind") in ("terminal", None):
                 self._ended(api, item, key, heads)
@@ -962,7 +995,7 @@ class Observer:
                     open=state == "open",
                     tests=tuple(str(t) for t in incident.get("failing_tests") or ()),
                     heads=tuple(dict.fromkeys(heads)),
-                    top=top(entry.get("rank"), failed_at, str(entry["id"])),
+                    top=top(entry.get("rank"), str(entry["id"])),
                     admitted=None if state == "open" else item,
                 ),
             )
@@ -1086,7 +1119,11 @@ class Observer:
             if run.head in (here.head, *here.heads) or run.id == here.run:
                 return [self.rank(api, here, repository, run)] if here.open and not here.top else []
             if not here.open:
-                return self.evidence(api, here, repository, run)
+                if (repository, workflow.path, run.head) in self.answered or item_id(
+                    repository, workflow.path, run.id
+                ) in self.listed:
+                    return []  # recorded before (an evidence record, or the item's timeline)
+                return self.evidence(api, watch, repository, run, here)
             return [self.update(api, watch, repository, token, here, run)]
         # Green after the failure: a newer run, or the failing run itself re-run green (a re-run
         # keeps the run's id and its created_at).
@@ -1110,33 +1147,53 @@ class Observer:
                 return True
         return (item, mark) in self.sent
 
-    def evidence(self, api: KernelApi, here: Open, repository: str, run: Run) -> list[Act]:
-        """A later failing head of an admitted fix: recorded on its item (`resume`), once."""
-        mark = EVIDENCE.format(run=run.id)
-        if self._requested(api, here.item, mark):
+    def evidence(
+        self, api: KernelApi, watch: Watch, repository: str, run: Run, here: Open
+    ) -> list[Act]:
+        """A later failing head of an admitted fix (or a triage item the release before
+        admitted): recorded once, on the backlog, as an evidence record. It is parked (the
+        feeder never admits it) and dropped at once; its incident names the head and the item
+        that answers it, so the head is read back as answered by every later pass and process.
+        Fixed by the run: filing it twice files it once.
+
+        Read fresh after the run: an item that is landing (its merge may be the failing head)
+        or has ended answers nothing more, so nothing is recorded and the head is not answered;
+        once the item has ended, a red run of that head is filed as a fix of its own."""
+        doc = api.item(here.item)
+        if doc.get("state") in LANDING or doc.get("state_kind") == "terminal":
             return []
-        reason = (
-            f"{mark}: {_safe(_PATH, run.workflow.path, 'the workflow')} failed again on the "
-            f"default branch at {_safe(_SHA, run.head, 'a later head')}. Recorded as evidence "
-            "on this item; no other entry is filed for it."
+        body = admission(watch, repository, run)
+        path = _safe(_PATH, run.workflow.path, "the workflow")
+        head = _safe(_SHA, run.head, "a later head")
+        record = RECORD.format(item=here.item)
+        body["title"] = f"Red main evidence: {path} on {repository}"[:200]
+        spec = body["spec"]
+        spec["urgent"] = False
+        spec["parked"] = record
+        spec["incident"]["answered_by"] = here.item
+        spec["outcome"] = (
+            f"{EVIDENCE.format(run=run.id)}: {path} failed again on the default branch at {head}, "
+            f"while item {here.item} answers the failure (run {here.run}). Recorded as evidence "
+            "for it; no other fix is filed for it."
         )
-        try:
-            api.request(here.item, "resume", reason)
-        except ApiError as error:
-            if error.status not in (409, 422):
-                raise
-            # The item's table takes no such answer in its state (422), or its workflow has
-            # ended (409): the item stays the one answer for the workflow, and the head is not
-            # filed again by this process. The fix it builds is made on the branch's head.
-            self.answered.add((repository, run.workflow.path, run.head))
-            self.sent.add((here.item, mark))
+        status, reply = api.file(body)
+        if status not in (200, 201):
+            detail = f"{status} {(reply or {}).get('detail', '')}"
             return [
-                Act(
-                    "evidence-refused", repository, run.workflow.path, here.item, run.id, str(error)
-                )
+                Act("evidence-refused", repository, run.workflow.path, here.item, run.id, detail)
             ]
-        self.sent.add((here.item, mark))
+        self.listed.add(body["id"])
+        self.answered.add((repository, run.workflow.path, run.head))
+        self._drop_record(api, body["id"], here.item)
         return [Act("evidence", repository, run.workflow.path, here.item, run.id)]
+
+    def _drop_record(self, api: KernelApi, entry: str, item: str) -> None:
+        """An evidence record is dropped (it is parked until then); one dropped already, or
+        not dropped now, is left: the next pass drops what is still open."""
+        try:
+            api.drop(entry, RECORD.format(item=item))
+        except ApiError as error:
+            log.warning("evidence record %s not dropped: %s", entry, error)
 
     def withdraw(self, api: KernelApi, here: Open, repository: str, run: Run) -> list[Act]:
         """Main green again while the admitted fix is in work: its item is withdrawn as moot."""
@@ -1198,6 +1255,9 @@ class Observer:
         detail = "" if status in (200, 201) else f"{status} {(reply or {}).get('detail', '')}"
         return Act(what, repository, run.workflow.path, body["id"], run.id, detail)
 
+    def _stamp(self) -> str:
+        return self.wall().astimezone(UTC).isoformat().replace("+00:00", "Z")
+
     def rank(self, api: KernelApi, here: Open, repository: str, run: Run) -> Act:
         """An open entry below other work (its rank after filing failed) goes to the top."""
         api.top(here.entry)
@@ -1212,6 +1272,7 @@ class Observer:
         spec = body["spec"]
         spec["incident"]["first_run"] = here.run
         spec["incident"]["heads"] = list(dict.fromkeys([*here.heads, here.head, run.head]))
+        spec["incident"]["raised_at"] = self._stamp()
         api.update(here.entry, {"title": body["title"], "spec": spec})
         api.top(here.entry)
         return Act("updated", repository, run.workflow.path, here.entry, run.id)
