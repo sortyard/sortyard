@@ -29,7 +29,7 @@ running agent; none of that exists.
 
 1. **Checks.** The answer must fit the question's cause (422 lists those that do) and the pinned
    policy must grant it to the caller's role (403) ([`answer_checked`](../../../src/sortyard/api/handlers.py#L3135)).
-   Under the shipped default policy only an admin may close a grave finding; an adopted policy may grant it to an operator.
+   Only an admin may close a grave finding ([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)).
 2. **Inputs first.** `change-spec`, `re-scope` and `relink` write the new spec, scope or links
    as an input version; the signal is sent after commit. An amended spec goes through the spec
    shape check only, not feasibility or the bounded-spec check.
