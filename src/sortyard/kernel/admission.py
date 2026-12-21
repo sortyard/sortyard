@@ -290,11 +290,6 @@ def admission_spec_reasons(spec: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
-#: The key an admitted spec carries when admission gave it its lane's default runner
-#: (sy-runner-defaults-from-lane): the warning `runner_warnings` records for it.
-RUNNER_DEFAULTED = "runner-defaulted"
-
-
 def names_runner(spec: Mapping[str, Any]) -> bool:
     runner = spec.get("runner")
     return isinstance(runner, str) and bool(runner.strip())
@@ -307,26 +302,16 @@ def lane_default(lane: Lane | None) -> str:
     return runners[0] if runners else PLATFORM_RUNNER
 
 
-def as_asked(spec: Any) -> Any:
-    """`spec` as a caller gave it, without the `RUNNER_DEFAULTED` mark: only admission
-    (`with_runner`) sets it, so a spec a caller sends (one read back from an item included)
-    never claims a runner admission did not choose (CASE 4)."""
-    if not isinstance(spec, Mapping):
-        return spec
-    return {key: value for key, value in spec.items() if key != RUNNER_DEFAULTED}
-
-
-def with_runner(spec: Any, lane: Lane | None, runner: str | None = None) -> Any:
+def with_runner(spec: Any, lane: Lane | None) -> Any:
     """`spec` as admitted on `lane` (sy-runner-defaults-from-lane, I148, I156): one that names
-    no runner takes `runner` when given (the choice an earlier admission of the same request
-    made), else the lane's default (`lane_default`), written into the spec with the
-    `RUNNER_DEFAULTED` mark, so later stages read one value and its warning is recorded. A spec
-    naming a runner, and one for a lane not known here (refused unknown-lane, no-runner), are
-    unchanged, as is anything that is not a mapping. Applying it again changes nothing. A
-    caller's spec is taken `as_asked` first: the mark is admission's alone."""
+    no runner takes the lane's default (`lane_default`), written into the spec as its `runner`
+    and nothing else, so later stages read one value. That it was defaulted is never a field of
+    the spec: it is an admission warning (`runner_warnings`). A spec naming a runner, one for a
+    lane not known here (refused unknown-lane), and anything that is not a mapping are kept as
+    given, every caller-owned field included. Applying it again changes nothing."""
     if not isinstance(spec, Mapping) or names_runner(spec) or lane is None:
         return dict(spec) if isinstance(spec, Mapping) else spec
-    return {**spec, "runner": runner or lane_default(lane), RUNNER_DEFAULTED: True}
+    return {**spec, "runner": lane_default(lane)}
 
 
 def names_runner_sql(spec: str) -> str:
@@ -345,10 +330,16 @@ def entry_runner(spec: Mapping[str, Any], lane: Lane | None) -> str | None:
     return lane_default(lane) if lane is not None else None
 
 
-def runner_warnings(spec: Mapping[str, Any]) -> list[str]:
-    """The warning of a spec admitted on its lane's default runner (`with_runner`)."""
-    if spec.get(RUNNER_DEFAULTED) is True and names_runner(spec):
-        return [f"no-runner: took the lane default {spec['runner']}"]
+def runner_warnings(asked: Any, admitted: Any) -> list[str]:
+    """The admission warning of a spec `asked` naming no runner that was admitted as `admitted`
+    on its lane's default (`with_runner`); none for one that named its own."""
+    if (
+        isinstance(asked, Mapping)
+        and not names_runner(asked)
+        and isinstance(admitted, Mapping)
+        and names_runner(admitted)
+    ):
+        return [f"no-runner: took the lane default {admitted['runner']}"]
     return []
 
 
@@ -407,7 +398,6 @@ def warnings(spec: Any, known: Known | None = None) -> list[str]:
         return []
     ask = spec.get("runner") == ASK_RUNNER  # an ask: the spec stage writes its outcome and tests
     return [
-        *runner_warnings(spec),
         *([] if ask else format_warnings(spec)),
         *acceptance_warnings(spec),
         *feasibility_reasons(spec, known),
@@ -421,10 +411,12 @@ WARNINGS_SHOWN = 20
 WARNING_CHARS = 300
 
 
-def shown_warnings(spec: Any, known: Known | None = None) -> list[str]:
+def shown_warnings(spec: Any, known: Known | None = None, admitted: Any = None) -> list[str]:
     """`warnings`, bounded: at most `WARNINGS_SHOWN` of them, each cut to `WARNING_CHARS`, and
-    one line counting the rest. At most about 6 kB, whatever the spec's size."""
-    found = warnings(spec, known)
+    one line counting the rest. At most about 6 kB, whatever the spec's size. `admitted`, when
+    given, is `spec` as admitted (`with_runner`): its no-runner warning comes first."""
+    took = spec if admitted is None else admitted
+    found = [*runner_warnings(spec, admitted), *warnings(took, known)]
     shown = [w if len(w) <= WARNING_CHARS else w[: WARNING_CHARS - 1] + "…" for w in found]
     rest = len(shown) - WARNINGS_SHOWN
     if rest > 0:

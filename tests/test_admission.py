@@ -1331,7 +1331,7 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
     listing [local-agent, platform], as local-agent: the list's order chooses). CASE 2: on a
     lane with no runners list, as platform. CASE 3: a spec naming a runner the lane does not
     list is refused as before. CASE 4: a spec naming a listed runner has no such warning and is
-    stored as given, a no-runner mark it carries included.
+    stored byte-for-byte as given, any extension field (runner-defaulted included) kept.
 
     What a caller does: files a backlog entry (POST /backlog) and admits it (POST
     /backlog/{id}/admit, as the feeder and a person do), or admits an item (POST /items); what
@@ -1351,6 +1351,19 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
 
     def no_runner(warnings: list[str]) -> list[str]:
         return [warning for warning in warnings if warning.startswith("no-runner")]
+
+    def as_json(spec: Any) -> str:
+        """`spec`'s bytes as JSON (key order aside: the store keeps jsonb)."""
+        return json.dumps(spec, sort_keys=True)
+
+    def admit_warnings(api: Api, item: str) -> list[str]:
+        """The warnings the item's admission recorded (its admit Event, GET /events)."""
+        query = f"/events?object_kind=item&object_id={item}&transition=admit&limit=500"
+        reply = api.ws("GET", query, "viewer")
+        assert reply.status == 200, reply.body
+        events = reply.body["items"]
+        assert len(events) == 1, events
+        return list((events[0].get("facts") or {}).get("warnings", []))
 
     def entry(api: Api, entry_id: str, lane: str | None, spec: dict[str, Any]) -> Any:
         return api.ws(
@@ -1396,14 +1409,11 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
                 )
                 assert reply.status == 201, reply.body
                 assert not await unknown(engine, f"{lane}-i")
-                stored = spec_of(api, f"{lane}-i")
-                assert stored == {**bare, "runner": runner, admission.RUNNER_DEFAULTED: True}
-                # Exactly one no-runner warning on the stored spec (the one the build brief
-                # shows), for the direct admission as for the backlog's.
-                shown = admission.shown_warnings(stored)
-                assert no_runner(shown) == [no_runner_warning(runner)], shown
-                shown = admission.shown_warnings(spec_of(api, f"{lane}-e"))
-                assert no_runner(shown) == [no_runner_warning(runner)], shown
+                # Stored as given with only the runner key added; that it was defaulted is
+                # the admission's one no-runner warning (its admit Event), never a spec field.
+                assert spec_of(api, f"{lane}-i") == {**bare, "runner": runner}
+                assert spec_of(api, f"{lane}-e") == {**bare, "runner": runner}
+                assert no_runner(admit_warnings(api, f"{lane}-i")) == [no_runner_warning(runner)]
                 again = api.ws(
                     "POST", "/items", "operator", body(f"{lane}-i", lane=lane, spec=bare)
                 )
@@ -1421,24 +1431,41 @@ def test_a_spec_naming_no_runner_is_admitted_on_its_lanes_default_runner() -> No
                 assert no_runner(read.body["warnings"]) == expected, read.body
                 assert spec_of(api, f"moved-{n}")["runner"] == "local-agent"
 
-            # CASE 4: a listed runner is stored as given, with no no-runner warning, even when the
-            # spec carries the mark a defaulted spec is read back with.
-            mark = admission.RUNNER_DEFAULTED
-            marked: dict[str, Any] = {**bare, "runner": "platform", mark: True}
-            for n, named in enumerate(({**bare, "runner": "local-agent"}, marked)):
+            # CASE 4: a spec naming a listed runner is stored byte-for-byte as submitted, every
+            # caller-owned extension field kept (one named runner-defaulted included), with no
+            # no-runner warning.
+            extended: dict[str, Any] = {**bare, "x-team": {"owner": "ops", "n": [1, 2]}}
+            nameds: list[dict[str, Any]] = [
+                {**bare, "runner": "local-agent"},
+                {**extended, "runner": "platform", "runner-defaulted": True},
+                {**extended, "runner": "local-agent", "runner-defaulted": "caller's own"},
+            ]
+            for n, named in enumerate(nameds):
                 assert entry(api, f"named-{n}", "listing", named).status == 201
                 admitted = admit(api, f"named-{n}")
                 assert admitted.status == 201, admitted.body
                 assert no_runner(admitted.body["entry"]["warnings"]) == [], admitted.body
                 read = api.ws("GET", f"/backlog/named-{n}", "viewer")
                 assert no_runner(read.body["warnings"]) == [], read.body
-                plain = {key: value for key, value in named.items() if key != mark}
-                assert spec_of(api, f"named-{n}") == plain
+                assert read.body["spec"] == named, read.body
+                assert as_json(spec_of(api, f"named-{n}")) == as_json(named)
+                assert no_runner(admit_warnings(api, f"named-{n}")) == []
                 reply = api.ws(
                     "POST", "/items", "operator", body(f"named-i{n}", lane="listing", spec=named)
                 )
                 assert reply.status == 201, reply.body
-                assert spec_of(api, f"named-i{n}") == plain
+                assert as_json(spec_of(api, f"named-i{n}")) == as_json(named)
+                assert no_runner(admit_warnings(api, f"named-i{n}")) == []
+
+            # A spec with no runner but extension fields (runner-defaulted among them) keeps
+            # every one as given, with only the runner key added, and has one warning.
+            unnamed = {**extended, "runner-defaulted": False}
+            reply = api.ws(
+                "POST", "/items", "operator", body("ext-i", lane="listing", spec=unnamed)
+            )
+            assert reply.status == 201, reply.body
+            assert as_json(spec_of(api, "ext-i")) == as_json({**unnamed, "runner": "platform"})
+            assert no_runner(admit_warnings(api, "ext-i")) == [no_runner_warning("platform")]
 
             # A no-runner admission after the lane's first runner changed resolves the runner
             # from the lane of now: for an item admitted on another, that is other content,

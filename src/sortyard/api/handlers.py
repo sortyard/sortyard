@@ -4448,9 +4448,10 @@ def admit(
         lane=text["lane"],
         repository=text["repository"],
         # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-
-        # from-lane): pinned, digested and stored naming it. The mark that says so is
-        # admission's: a caller's own is dropped (`admission.as_asked`).
-        spec=admission.with_runner(admission.as_asked(spec), lane),
+        # from-lane): pinned, digested and stored naming it, the runner key the only one added.
+        # Every other field is the caller's, kept as given; that the runner was defaulted is
+        # an admission warning (the admit Event's), never a field of the spec.
+        spec=admission.with_runner(spec, lane),
         base=text["base"],
         needs=tuple(lists["needs"]),
         blocked_by=tuple(lists["blocked_by"]),
@@ -4542,6 +4543,11 @@ def admit(
             transition="admit",
             before=None,
             after=admitted,
+            # What admission warns of, the runner it defaulted included (sy-admission-checks-
+            # warn, sy-runner-defaults-from-lane): kept with the admission, not in the spec.
+            facts={"warnings": warned}
+            if (warned := admission.shown_warnings(spec, admitted=asked.spec))
+            else None,
         )
     return created, admitted
 
@@ -4660,13 +4666,13 @@ def entry_doc(row: Mapping[str, Any], lanes: Mapping[str, Lane]) -> Doc:
     its own lane, a spec naming no runner on that lane's default (`admission.with_runner`)."""
     doc = {key: value for key, value in row.items() if key != "admitted_spec"}
     if row.get("admitted_spec") is not None:
-        spec = row["admitted_spec"]
+        took = row["admitted_spec"]
     else:
         lane = lanes.get(row["lane"]) if row.get("lane") is not None else None
-        spec = admission.with_runner(admission.as_asked(row["spec"]), lane)
+        took = admission.with_runner(row["spec"], lane)
     return {
         **doc,
-        "warnings": admission.shown_warnings(spec),
+        "warnings": admission.shown_warnings(row["spec"], admitted=took),
         "blocked_by": list(row["blocked_by"]),
         "needs": list(row["needs"]),
         "created_at": row["created_at"].isoformat(),
@@ -5230,7 +5236,8 @@ def admit_backlog_entry(req: Request) -> Reply:
         (req.workspace_id, item_id),
     ).fetchone()
     admitted_spec = stored[0] if stored is not None else spec
-    facts = {"item_id": item_id, "item": item, "warnings": admission.shown_warnings(admitted_spec)}
+    warned = admission.shown_warnings(spec, admitted=admitted_spec)
+    facts = {"item_id": item_id, "item": item, "warnings": warned}
     after = save_entry(req, entry, {"state": "admitted"}, "admit", admitted_as=item_id, facts=facts)
     return Reply(201, {"item": item, "entry": after})
 
