@@ -1301,3 +1301,108 @@ def _case_2_unkept(w: World, path: list[str]) -> None:
     assert not [b for b in w.ran if b["mode"] == "fix"]
     body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
     assert body["stop"]["fired"]["outcome"] == "result-unreadable", body["stop"]
+
+
+class _SiblingFails:
+    """A Kubernetes API whose log of the pod `pod` cannot be read (the kubelet refuses it)."""
+
+    def __init__(self, jobs: KubeJobs, pod: str) -> None:
+        self._jobs, self.pod, self.refused = jobs, pod, 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._jobs, name)
+
+    def logs(self, name: str, since: Any, limit: int, pod: str | None = None) -> Any:
+        if pod == self.pod:
+            self.refused += 1
+            raise OSError("the sibling pod's log could not be read")
+        return self._jobs.logs(name, since, limit, pod=pod)
+
+
+@requires_postgres
+def test_a_reporting_pods_mismatch_is_kept_though_a_sibling_pods_read_fails_in_that_pass(
+    api: Api,
+) -> None:
+    """Review run 6 of the kept-apart follow-up (finding collection-ignores-named-digest).
+    The review's push container has ended naming a digest its own full-result line does not
+    match, while its pod is not final; a failover Job of the dispatch printed the line with that
+    digest; a sibling pod of the review's Job cannot have its log read. The pass that reads the
+    reporting pod's mismatch keeps it unavailable though the sibling's read then fails; a later
+    read of the reporting pod with no full-result line (rotated) never fills it from the
+    dispatch's kept log. The lane's reader gives result-unreadable (a person decides, R9)."""
+    import copy
+    import time
+    import uuid
+
+    from sortyard.lane.runtime import kept_whole_result
+    from sortyard.services import worker as entry
+
+    result, message = _review_result(25, 2000)
+    digest = json.loads(message)["full"]["sha256"]
+    _, fitting = _review_result(1, 10)
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        failover = f"{job}-f1"
+        config = WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+        labels = {ITEM_LABEL: item_label(WS, SEEDED), DISPATCH_LABEL: "1"}
+        plain = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        plain.launch(
+            manifest(failover, LANE, config, 1800, labels), brief="{}", token=str, stamp="1"
+        )
+        cluster.write(failover, "push", f"{entry.FULL_MARKER}{entry.full_line(result.whole)}\n")
+        cluster.finish(failover, fitting)
+        other = {"verdict": "findings", "findings": [{"key": "o", "text": "x", "kind": "other"}]}
+        cluster.write(job, "push", f"{entry.FULL_MARKER}{entry.full_line(other)}\n")
+        cluster.finish(job, message, running=["agent"])
+        with cluster._lock:  # a sibling pod of the review's Job, listed after it
+            mine = cluster._pod_of(job)
+            sibling = copy.deepcopy(mine)
+            name = f"{mine['metadata']['name']}-z"
+            sibling["metadata"].update(name=name, uid=str(uuid.uuid4()))
+            cluster.objects[("pod", name)] = sibling
+            cluster.printed[(name, "push")] = [(time.time(), "pushed\n")]
+        status = plain.results(job)
+        assert status is not None
+        assert [p.name for p in status.pods][-1] == name, status.pods
+        reporting = status.pods[0].name
+        jobs = _SiblingFails(plain, name)
+        keeper = LogCollector(
+            jobs=jobs, logs=JobLogs(connect(api)), stays=lambda: [REVIEW_STAY], mask=masked
+        )
+        keeper.run_pass()  # the pass logs the sibling's failure and goes on
+        assert jobs.refused >= 1
+        assert JobLogs(connect(api)).result(WS, SEEDED, 1, job, digest) == (True, None)
+        # Its pod ends, and a later read of its push log shows no full-result line (rotated).
+        cluster.printed[(reporting, "push")] = [(time.time(), "done\n")]
+        cluster.finish(job, message)
+        keeper.run_pass()
+        keeper.run_pass()
+
+        def whole(tenant: str, item: str, dispatch: int, job: str, named: str) -> Any:
+            return kept_whole_result(connect(api), keeper, tenant, item, dispatch, job, named)
+
+        assert whole(WS, SEEDED, 1, job, digest) is None
+        reply = {"outcome": "findings", "detail": {"head": "a" * 40}}
+        got = _reader(keeper, whole)._whole(REVIEW_STAY, job, message, reply)
+        assert got["outcome"] == "result-unreadable", got
+
+
+@requires_postgres
+def test_a_dispatch_line_never_replaces_an_unavailable_record_kept_during_the_read(
+    api: Api,
+) -> None:
+    """Review run 6 of the kept-apart follow-up (finding collection-ignores-named-digest): the
+    pre-0056 fallback found nothing kept for the pod before its read, but another collector
+    kept it unavailable meanwhile (its own mismatching line). The fallback's write, a line the
+    dispatch's log holds (whose lines say no pod), is refused under the row's lock: the
+    unavailable record stands (a person decides, R9)."""
+    import hashlib
+
+    logs = JobLogs(connect(api))
+    body = '{"outcome":"findings"}'
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    source = "sy-job-1/sy-job-1-00001"
+    assert logs.keep_result(WS, SEEDED, 1, source, digest, None)
+    assert not logs.keep_result(WS, SEEDED, 1, source, digest, body, absent=True)
+    assert logs.result(WS, SEEDED, 1, "sy-job-1", digest) == (True, None)
+    assert logs.unavailable(WS, SEEDED, 1, "sy-job-1", digest)
