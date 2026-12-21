@@ -404,11 +404,17 @@ class FakeGitHub:
         # GraphQL calls (outside the REST description): (operation, variables, status, reply).
         self.graphql: list[tuple[str, dict[str, Any], int, Any]] = []
         # GraphQL errors of the next enqueues GitHub takes, each answered as a partial reply:
-        # the head enqueued, `enqueuePullRequest` answered, a field of its entry an error.
+        # the head enqueued, `enqueuePullRequest` answered, each erring field nulled as GitHub's
+        # schema propagates it (`ENQUEUE_NULLABLE`: up to its nearest nullable field).
         self.partial_enqueues: list[list[dict[str, Any]]] = []
-        # Errors of a non-null field below an enqueue GitHub took, nulling its whole payload
-        # (`{"enqueuePullRequest": null}`), as GraphQL's null propagation answers it.
-        self.nulled_enqueues: list[list[dict[str, Any]]] = []
+        # The next enqueue GitHub takes is answered only once the test sets `release` (`taken`
+        # set when GitHub has taken it): its reply pending at the boundary, the head enqueued.
+        self.held_enqueue: tuple[threading.Event, threading.Event] | None = None
+        self._held = threading.local()
+        # Set (closed): every request that arrives waits until the test sets the event, so a
+        # held reply is handled before any later caller reads GitHub; `gated` counts them.
+        self.gate: threading.Event | None = None
+        self.gated = 0
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
         # Changes a reply before it is checked and sent: how a test makes the fake wrong.
@@ -830,14 +836,21 @@ class FakeGitHub:
             base = repo.refs[f"refs/heads/{pull.base}"]
             pull.queued, pull.queue_state = self.commit(repo, [base, pull.head]), "QUEUED"
         entry = self._queue_of(repo, pull)["mergeQueueEntry"]
-        if self.nulled_enqueues:
-            errors = self.nulled_enqueues.pop(0)
-            return answer(200, {"data": {"enqueuePullRequest": None}, "errors": errors})
+        if self.held_enqueue is not None:  # taken; its reply waits (`_Handler`, lock released)
+            self._held.hold, self.held_enqueue = self.held_enqueue, None
+        data: dict[str, Any] = {"enqueuePullRequest": {"mergeQueueEntry": entry}}
         if self.partial_enqueues:
             errors = self.partial_enqueues.pop(0)
-            partial = {"enqueuePullRequest": {"mergeQueueEntry": None}}
-            return answer(200, {"data": partial, "errors": errors})
-        return answer(200, {"data": {"enqueuePullRequest": {"mergeQueueEntry": entry}}})
+            for erred in errors:
+                _null_propagated(data, list(erred.get("path") or []))
+            return answer(200, {"data": data, "errors": errors})
+        return answer(200, {"data": data})
+
+    def held(self) -> tuple[threading.Event, threading.Event] | None:
+        """The hold (taken, release) on the reply this thread is answering, once: cleared."""
+        hold = getattr(self._held, "hold", None)
+        self._held.hold = None
+        return hold
 
     def _queue_of(self, repo: FakeRepo, pull: FakePull) -> dict[str, Any]:
         """The pull request's queue, as GitHub's GraphQL gives it: its timeline names each head
@@ -1792,6 +1805,10 @@ class _Handler(BaseHTTPRequestHandler):
             status, data = 200, self.fake.download(self.path.rpartition("/")[2])
             extra: Mapping[str, str] = {}
         else:
+            gate = self.fake.gate
+            if gate is not None:  # GitHub answers no other request until the test opens it
+                self.fake.gated += 1
+                gate.wait(60)
             answer, payload, extra = self.fake.respond(
                 self.command, self.path, dict(self.headers), raw
             )
@@ -1800,6 +1817,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             status = answer
             data = b"" if payload is None else json.dumps(payload).encode()
+            hold = self.fake.held()
+            if hold is not None:  # GitHub took it; the reply is still on its way
+                taken, release = hold
+                taken.set()
+                release.wait(60)
         self.send_response(status)
         for name, value in extra.items():
             self.send_header(name, value)
@@ -1816,6 +1838,33 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+
+# The fields of `enqueuePullRequest`'s answer GitHub's schema makes nullable (by path, list
+# indexes left out): the payload, its `mergeQueueEntry` and that entry's `headCommit`. An error
+# in a non-null field (`state`, `oid`) nulls its nearest nullable parent; one in a nullable
+# field nulls that field alone, its parents answered.
+ENQUEUE_NULLABLE = {
+    ("enqueuePullRequest",),
+    ("enqueuePullRequest", "clientMutationId"),
+    ("enqueuePullRequest", "mergeQueueEntry"),
+    ("enqueuePullRequest", "mergeQueueEntry", "headCommit"),
+}
+
+
+def _null_propagated(data: dict[str, Any], path: list[Any]) -> None:
+    """Null the field at `path` in `data`, or its nearest nullable parent (GraphQL's null
+    propagation); a path naming no field (or none answered) nulls nothing below the root."""
+    names = [p for p in path if isinstance(p, str)]
+    while names and tuple(names) not in ENQUEUE_NULLABLE:
+        names.pop()
+    if not names:
+        return
+    node: Any = data
+    for name in names[:-1]:
+        node = node.get(name) if isinstance(node, dict) else None
+    if isinstance(node, dict):
+        node[names[-1]] = None
 
 
 @contextmanager

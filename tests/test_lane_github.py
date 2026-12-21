@@ -2782,32 +2782,6 @@ ROOT_ERROR = {
 
 
 @requires_postgres
-def test_a_nulled_enqueue_answer_keeps_the_head_and_a_removal_is_never_re_enqueued() -> None:
-    """sy-merge-queue-retry-reenqueue, review run 6 finding 0 (round 3): GitHub takes the
-    observer's enqueue, and a field error below it nulls the whole `enqueuePullRequest`
-    payload (GraphQL's null propagation). That is no refusal: the head stays kept by item and
-    head, and after an operator's removal no retry in a new dispatch enqueues it again."""
-    from sortyard.kernel.item import NO_PROGRESS
-    from tests.test_github_contract import REPO
-
-    with _queue_lane() as (fake, pull, adapter, items, opener):
-        head = pull.head
-        fake.nulled_enqueues.append([FIELD_ERROR])
-        _enter(opener, "ITEM-1", 4, "merging")
-        with pytest.raises(GitHubError) as raised:
-            adapter.observe(_merge_call(head, 4, observer=True))
-        assert raised.value.status == 0 and not refused(raised.value)
-        assert _enqueues(fake) == 1 and pull.queued is not None  # GitHub took it
-        assert (items.queue_head(QUEUE_TENANT, "ITEM-1", head) or {}).get("queued") is not None
-        fake.eject(fake.repos[REPO], pull, "MANUAL")  # an operator removes the head
-        for dispatch in (5, 6):
-            _enter(opener, "ITEM-1", dispatch, "merging")
-            retry = adapter.observe(_merge_call(head, dispatch, action="update-branch"))
-            assert retry.outcome == NO_PROGRESS, retry
-        assert _enqueues(fake) == 1 and pull.queued is None
-
-
-@requires_postgres
 def test_a_partial_enqueue_answer_keeps_the_head_and_a_removal_is_never_re_enqueued() -> None:
     """sy-merge-queue-retry-reenqueue, review run 6 finding 0 (round 2): GitHub takes the
     observer's enqueue and answers it with a field error beside the `enqueuePullRequest` it
