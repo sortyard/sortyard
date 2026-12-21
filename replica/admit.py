@@ -42,6 +42,7 @@ def main(argv: list[str]) -> int:
         "risk_tier": "low",
         "spec": {
             "outcome": "The repository holds a change made for this item.",
+            "runner": "platform",
             "acceptance": [{"test": "tests/test_replica.py", "name": f"item {item} is merged"}],
         },
     }
