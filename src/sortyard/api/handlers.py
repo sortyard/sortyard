@@ -3417,8 +3417,12 @@ def request_item_change(req: Request) -> Reply:
         # the pinned policy to decide: nothing else refuses on finding kind.
         # A policy pinned before its rules for a person's answers (none names `via`) has none
         # to ask: the shipped default's are asked, so an admin's is granted as it always was.
+        # A waiver of a held review (a fix-diff hold, its report cut with no grave finding seen,
+        # or a scope-growth hold: kind other) is asked and sent the same way, whatever its kind:
+        # unchecked, it would carry no `closes_held`, the workflow could not match the grant
+        # to the held head, and the item would come back to escalated (legacy-held-waiver-lost).
         closing, closes = closing_carried(req, item_id, row, answer)
-        if closing["kind"] in policies.GRAVE:
+        if closing["kind"] in policies.GRAVE or closing.get("closes_held") is not None:
             rules = (row["policy"] or {}).get("rules") or []
             asked = row if any("via" in rule for rule in rules) else {**row, "policy": None}
             granted_closing(req, item_id, asked, answer, reason, closing, closes)
