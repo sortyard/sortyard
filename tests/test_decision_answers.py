@@ -34,7 +34,7 @@ from sortyard.api import handlers
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import register, start_item, workflow_id
+from sortyard.kernel.item import GRANTED_HELD, register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_text
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
@@ -1460,3 +1460,35 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_on_a_tabl
             assert path.count("reviewing") == 2 and path.count("fixing") == 1, path
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case2_a_granted_waiver_of_a_held_review_with_no_grave_finding_seen_is_sent_checked(
+    api: Api,
+) -> None:
+    """CASE 2 on an item whose table lists no answers (legacy-held-waiver-lost): the review of
+    a fix's diff is held with its report cut and no security or data-loss finding seen (kind
+    other). An operator's waiver the policy grants is accepted and reaches the workflow checked,
+    closing the held review by its stay and marked granted, so it approves the held head
+    instead of leaving the item to come back to escalated."""
+    without_answers(api)
+    item = "legacy-held-cut"
+    hold = {"rule": policies.FIX_DIFF_RULE, "findings": [], "dropped": 2, "head": "a" * 40}
+    held(api, item, "reviewing", {})
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    stay = enter(connect, item, "decision", detail=hold)
+    asked = {"state": "reviewing", "cause": "outcome", "outcome": "unanswered-after-fix"}
+    enter(
+        connect,
+        item,
+        "escalated",
+        detail={"need": "a-different-answer", "question": {**asked, "detail": hold}},
+    )
+    body = {"answer": "waive", "reason": "the cut report holds nothing grave"}
+    reply = api.ws("POST", f"/items/{item}/requests", "operator", body)
+    assert reply.status == 202, reply.body
+    assert api.signals is not None
+    (_, payload), = api.signals.sent  # fmt: skip
+    sent = payload["request"]
+    assert sent["via"] == policies.CHECKED and sent["kind"] == policies.OTHER, sent
+    assert sent["closes_held"] == stay and sent[GRANTED_HELD] is True, sent
