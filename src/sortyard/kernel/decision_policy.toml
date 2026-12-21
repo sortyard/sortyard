@@ -66,10 +66,7 @@ reverse = "A withdrawn item is not resumed. Admit the work again under a new id,
 # role that would be granted it. An operator may give every answer but those that close a
 # security or data-loss finding (waive, defer, accept-out-of-scope: audit of 2026-12-07, S4),
 # which take an admin (`kind` is the gravest kind of the findings the answer would close); an
-# admin may give every answer. This file is the only place that rule lives (I156, 2026-12-20):
-# a workspace's or project's adopted policy decides instead, and may grant those answers to an
-# operator by leaving out `kind = "other"`; an item keeps the policy it pinned at admission.
-# Each matches only a request
+# admin may give every answer. Each matches only a request
 # requestItemChange checked against the item's question (`via = "answers"`): an item whose table
 # lists no answers, such as one admitted before them, is decided by the three rules above alone,
 # as it was.

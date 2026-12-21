@@ -102,9 +102,9 @@ Promise: ranked by `held` (most first), then by how long it has waited, then by 
 [`request_item_change`](../../../src/sortyard/api/handlers.py#L3046)) is the answer. Promise: an
 answer that does not fit the question's cause is refused before it is sent (422 `answer`,
 [`answer_checked`](../../../src/sortyard/api/handlers.py#L3135)); an answer the pinned decision
-policy does not grant to the caller's role is refused (403 `decision_policy`); under the
-shipped default policy, closing a security or data-loss finding takes admin (an adopted policy
-may grant it to an operator); `change-spec`, `re-scope` and
+policy does not grant to the caller's role is refused (403 `decision_policy`); closing a
+security or data-loss finding takes admin whatever the policy
+([`grave_floor`](../../../src/sortyard/api/handlers.py#L3114)); `change-spec`, `re-scope` and
 `relink` must bring the new spec, scope or links, which are written as a new input version
 before the signal ([`answer_inputs`](../../../src/sortyard/api/handlers.py#L3248),
 [`ANSWER_INPUTS`](../../../src/sortyard/api/handlers.py#L2826)); a `defer` admits a follow-up
