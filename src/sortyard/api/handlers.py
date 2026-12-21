@@ -4398,12 +4398,44 @@ def reconcile(
     return created
 
 
+def taken_default(
+    req: Request, asked: admission.Admission, spec: Doc
+) -> tuple[admission.Admission, Mapping[str, Any] | None]:
+    """`asked` as the start the engine confirms it took for this request, with that engine
+    record; else `asked` as given and None. Only a spec naming no runner can differ: its
+    unfinished admission pinned the lane's default of then, which may have moved since (its
+    answer lost). That pin's request is matched against this one on each runner a lane runs
+    here (and the shipped ones), and only one the engine confirms it started is taken."""
+    assert req.kernel is not None
+    if not isinstance(spec, Mapping) or admission.names_runner(spec) or req.kernel.started is None:
+        return asked, None
+    if not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
+        return asked, None
+    row = req.conn.execute(
+        "SELECT p.request FROM sortyard.item_pin AS p WHERE p.workspace_id = %s"
+        " AND p.item_id = %s AND NOT EXISTS (SELECT 1 FROM sortyard.item AS i"
+        " WHERE i.workspace_id = p.workspace_id AND i.id = p.item_id)",
+        (asked.tenant, asked.item),
+    ).fetchone()
+    if row is None or row[0] is None or row[0] == request_digest(asked):
+        return asked, None
+    runners = {each for lane in req.kernel.lanes.values() for each in lane.runners}
+    runners |= {admission.PLATFORM_RUNNER, admission.LOCAL_RUNNER, admission.ASK_RUNNER}
+    for each in sorted(runners):
+        then = dataclasses.replace(asked, spec={**spec, "runner": each})
+        if request_digest(then) == row[0]:
+            run = engine_run(req, then)
+            return (then, run) if run is not None else (asked, None)
+    return asked, None
+
+
 def admit(
     req: Request,
     text: Mapping[str, Any],
     lists: Mapping[str, list[str]],
     spec: Doc,
     runner: str | None = None,
+    policy: Callable[[Doc], str | None] | None = None,
 ) -> tuple[bool, Doc]:
     """Admit one item (admitItem, admitBacklogEntry): the kernel's check, the item's workflow
     started in the same transaction, and the audit entry. Returns (created, the item as admitted).
@@ -4411,7 +4443,12 @@ def admit(
     given, is the runner the caller admits on: an item this admission would put on another (its
     lane's default differing from the caller's view of it) is refused before anything is
     written, so a caller that chose the entry by its runner never starts work it did not
-    choose (the feeder, sy-runner-defaults-from-lane)."""
+    choose (the feeder, sy-runner-defaults-from-lane). `policy`, when given, is the lane's
+    runner policy of now (admitBacklogEntry): why the spec's runner is not taken, or None. It
+    judges only a new start, after the engine is read: a start the engine confirms it took for
+    this request is reconciled with and committed from that record, never checked or started
+    again; with none confirmed, a new item whose runner the policy refuses is refused 422
+    (`unpickable_entry`), nothing started, and an item admitted before is not started again."""
     if text["replaces"] is not None and req.principal.project_id is not None:
         # The items whose links the replacement moves must be in this token's project too.
         req.conn.execute(
@@ -4461,7 +4498,11 @@ def admit(
         replaces=text["replaces"],
         scope=text.get("scope"),
     )
-    if runner is not None:
+    # A spec naming no runner whose start the engine confirms it took on another default (the
+    # lane's default moved since, its answer lost): reconciled as that start, from that one
+    # engine record (`confirmed`), never checked against the runners of now or started again.
+    asked, confirmed = taken_default(req, asked, spec)
+    if runner is not None and confirmed is None:
         took = asked.spec.get("runner") if isinstance(asked.spec, Mapping) else None
         if took != runner:
             raise conflict(
@@ -4483,17 +4524,33 @@ def admit(
     # one a retry can show to be its own.
     recovered = False
     if created and pending is not None:
-        run = engine_run(req, asked) if req.kernel.started is not None else None
+        run = confirmed
+        if run is None and req.kernel.started is not None:
+            run = engine_run(req, asked)
         if run is not None:
             created = reconcile(req, asked, run, table, pinned, pending)
             recovered = True
-        elif pending.request is None:
-            pending = reserve(req, asked, pending)
+    # Only now, with no start the engine confirms, is the lane's runner policy of now applied:
+    # to the new start this admission would send. Before refusing, a start with no pin (one
+    # that pinned nothing, its answer lost) is looked for too: one the engine has is reconciled.
+    problem = policy(dict(asked.spec)) if policy is not None and not recovered else None
+    if problem is not None and created:
+        run = None
+        if pending is None and req.kernel.started is not None:
+            run = engine_run(req, asked)
+        if run is None:
+            raise unprocessable(problem, "unpickable_entry")
+        created = reconcile(req, asked, run, table, pinned, pending)
+        recovered = True
+    if created and not recovered and pending is not None and pending.request is None:
+        pending = reserve(req, asked, pending)
     # An identical retry of an item on a base its lane no longer takes is answered as admitted,
     # and starts nothing: a workflow that runs goes on, one that is gone is not started again
-    # on an excluded base (#229 review).
+    # on an excluded base (#229 review). So too an item admitted before whose runner its lane
+    # no longer runs: it is not started again on that runner.
     lane = req.kernel.lanes.get(asked.lane)
     excluded = lane is not None and bool(lane.bases) and asked.base not in lane.bases
+    excluded = excluded or problem is not None
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
         # An item admitted before pins starts again (only if its workflow is gone) as it was.
@@ -4923,11 +4980,16 @@ def runner_problem(req: Request, entry: Mapping[str, Any]) -> str | None:
     return None
 
 
+def unpickable(req: Request, entry: Mapping[str, Any]) -> str | None:
+    """Why no lane takes `entry` (its runner), or None: always None when it is parked."""
+    if parked(entry.get("spec") or {}):
+        return None
+    return runner_problem(req, entry)
+
+
 def refuse_unpickable(req: Request, entry: Mapping[str, Any]) -> None:
     """422 for an entry no lane takes (its runner), unless it is parked."""
-    if parked(entry.get("spec") or {}):
-        return
-    problem = runner_problem(req, entry)
+    problem = unpickable(req, entry)
     if problem is not None:
         raise unprocessable(problem, "unpickable_entry")
 
@@ -5225,11 +5287,17 @@ def admit_backlog_entry(req: Request) -> Reply:
     # the backlog checks it when filed: a runner the lane no longer lists is refused before
     # anything is started (sy-runner-defaults-from-lane), unless a person parked the entry. A
     # lane not known here is admission's to refuse (unknown-lane).
-    if text["lane"] in kernel_lanes(req):
-        refuse_unpickable(req, {"spec": spec, "lane": text["lane"]})
+    # The check is admission's, made only before a new start (`admit`): a start the engine
+    # confirms it took for this request is reconciled with, whatever the lane runs now.
+    lane = text["lane"]
+    policy = (
+        (lambda asked_spec: unpickable(req, {"spec": asked_spec, "lane": lane}))
+        if lane in kernel_lanes(req)
+        else None
+    )
     # An item admitted before with the same content (through admitItem) is taken as it is:
     # the entry still moves to admitted, so this call made a change and answers 201.
-    _, item = admit(req, text, lists, spec, runner)
+    _, item = admit(req, text, lists, spec, runner, policy)
     # The warnings of the item as admitted: its spec as stored (the lane and runner it took).
     stored = req.conn.execute(
         "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",

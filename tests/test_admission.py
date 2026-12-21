@@ -1697,16 +1697,93 @@ def test_a_pin_from_a_start_never_taken_never_starts_on_a_runner_the_lane_droppe
         assert read.body["spec"]["runner"] == "platform", read.body
         assert starts.sent == ["dropped", "kept"]  # the recovery sent no start
 
-        # The same, after the lane's default moved to local-agent: the pinned platform runner is
-        # never followed. The retry resolves local-agent, other content than the pin: refused,
-        # and no start is sent, on either runner.
+        # The same, after the lane's default moved to local-agent: the start the engine took is
+        # this request's, so the retry is reconciled from that engine record, committed on the
+        # platform runner it started on, and no start is sent, on either runner.
         starts.lost = True
         lost = api.ws("POST", "/items", "operator", body("moved", lane="moves", spec=bare))
         assert lost.status == 503, lost.body
-        lanes["moves"] = runner_lane("moves", ["local-agent", "platform"])
+        lanes["moves"] = runner_lane("moves", ["local-agent"])
         again = api.ws("POST", "/items", "operator", body("moved", lane="moves", spec=bare))
-        assert again.status == 409, again.body
-        assert api.ws("GET", "/items/moved", "viewer").status == 404
+        assert again.status == 201, again.body
+        read = api.ws("GET", "/items/moved", "viewer")
+        assert read.body["spec"]["runner"] == "platform", read.body
         assert starts.sent == ["dropped", "kept", "moved"]  # no start after the one taken
+    finally:
+        next(apis, None)
+
+
+@requires_postgres
+def test_a_taken_start_is_reconciled_before_the_lanes_runners_of_now_are_applied() -> None:
+    """A backlog admission naming platform whose start the engine took, its answer lost; the lane
+    then drops platform. The retry (a person's plain admit, and the feeder's naming platform) is
+    reconciled with the start the engine confirms: the item is committed from that one engine
+    record and the entry admitted, with no runner check and no second workflow. The same
+    admission with no start in the engine is refused 422, nothing started; so is one whose start
+    the engine never took. A no-runner entry admitted on platform the same way is recovered
+    after the lane's default moved, through the backlog too.
+
+    What a caller does: POST /backlog, POST /backlog/{id}/admit. What they get: 201 and the item
+    on the runner its workflow runs on, or 422 unpickable_entry with the entry still open."""
+    lanes = {"cut": runner_lane("cut", ["platform", "local-agent"])}
+    bare = {key: value for key, value in {**SPEC, "cases": BOUNDED}.items() if key != "runner"}
+    named = {**bare, "runner": "platform"}
+    starts = PinningStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel(
+        lanes, starts, connect, lambda: dict(starts.markers), starts.started_with
+    )
+    apis = running_api(kernel=kernel)
+    api = next(apis)
+    where["dsn"] = api.conninfo
+
+    def file(entry: str, spec: dict[str, Any]) -> None:
+        filed = api.ws(
+            "POST",
+            "/backlog",
+            "operator",
+            {
+                "id": entry,
+                "project_id": "proj-a",
+                "title": "Count to ten",
+                "spec": spec,
+                "lane": "cut",
+                "repository": "walwarden/app",
+            },
+        )
+        assert filed.status == 201, filed.body
+
+    try:
+        for entry, spec in (("lost", named), ("never", named), ("bare", bare), ("gone", named)):
+            file(entry, spec)
+        # Each first admission on platform: lost's and bare's starts taken, answers lost;
+        # never's start not taken by the engine. gone is not admitted before the lane changes.
+        for entry, refuse in (("lost", False), ("never", True), ("bare", False)):
+            starts.lost, starts.refused = not refuse, refuse
+            first = api.ws("POST", f"/backlog/{entry}/admit", "operator", {"runner": "platform"})
+            assert first.status == 503, first.body
+        assert [each[1] for each in starts.started] == ["lost", "bare"], starts.started
+        lanes["cut"] = runner_lane("cut", ["local-agent"])  # platform removed
+
+        for entry, over in (("lost", None), ("bare", {"runner": "platform"})):
+            again = api.ws("POST", f"/backlog/{entry}/admit", "operator", over)
+            assert again.status == 201, again.body
+            item = api.ws("GET", f"/items/{entry}", "viewer")
+            assert item.status == 200 and item.body["spec"]["runner"] == "platform", item.body
+            assert api.ws("GET", f"/backlog/{entry}", "viewer").body["state"] == "admitted"
+        assert starts.sent == ["lost", "never", "bare"]  # no second workflow
+
+        for entry in ("never", "gone"):
+            refused = api.ws("POST", f"/backlog/{entry}/admit", "operator")
+            assert refused.status == 422, refused.body
+            assert refused.body["reason_code"] == "unpickable_entry", refused.body
+            assert api.ws("GET", f"/items/{entry}", "viewer").status == 404
+            assert api.ws("GET", f"/backlog/{entry}", "viewer").body["state"] == "open"
+        assert [each[1] for each in starts.started] == ["lost", "bare"]
+        assert starts.sent == ["lost", "never", "bare"]  # nothing started on a dropped runner
     finally:
         next(apis, None)
