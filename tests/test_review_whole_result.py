@@ -52,6 +52,7 @@ async def _run(
 
 def test_the_kernel_and_the_worker_name_the_same_full_result_line() -> None:
     assert lane_worker.FULL_MARKER == entry.FULL_MARKER
+    assert lane_worker.GROWTH_MARKER == entry.GROWTH_MARKER  # sy-scope-growth-record-not-hold
 
 
 @requires_postgres

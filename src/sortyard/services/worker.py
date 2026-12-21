@@ -244,6 +244,10 @@ WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
+# The line of the push container's log that carries a fix's scope growth whole (every entry,
+# with its path; sy-scope-growth-record-not-hold): the termination message carries only its
+# count and digest (`scope_growth`), so a fix's answers are never sized against its paths.
+GROWTH_MARKER = "sortyard-worker: scope growth "
 # The key a Job attempt's credential-use record is sealed with: minted by the launcher for that
 # attempt and given to `clone` and `push` only (sortyard.lane.worker.START_KEY_ENV; a test holds
 # them equal). `clone` hands it to `agent` as the sentinel's key, which the agent command cannot
@@ -2064,7 +2068,11 @@ def _object_then_braces(line: str) -> Any:
 
 
 def _fixed_result(
-    brief: Mapping[str, Any], answer: str, head: str, committed: bool
+    brief: Mapping[str, Any],
+    answer: str,
+    head: str,
+    committed: bool,
+    beside: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """A fix's result when its brief handed findings to answer (SY-DEC-043), else None.
 
@@ -2113,10 +2121,12 @@ def _fixed_result(
         if finding.get("kind") in BLOCKING and kind not in SETTLED:
             unresolved.append(n)
     outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
-    result: dict[str, Any] = {"outcome": outcome, "head": head}
+    result: dict[str, Any] = {"outcome": outcome, "head": head, **(beside or {})}
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
     if unresolved:
         result["unresolved"] = unresolved
+    # Sized with what rides beside the answers (`beside`: the push and the scope growth's
+    # count), so nothing added after this pushes the message over its budget.
     while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
         longest = max(reasons, key=lambda n: len(reasons[n]))
         reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
@@ -2331,13 +2341,21 @@ def _report(
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
         return {**unrelated, "pushed": head}
-    fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     base = _current_base(url, origin, brief.get("base"))
     scope = brief.get("scope")
     grown = scope_growth(
         origin, before, head, brief.get("spec"), base, scope if isinstance(scope, Mapping) else None
     )
-    return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
+    # The growth's paths never ride on the termination message (sy-scope-growth-record-not-hold,
+    # CASE 3): however many there are, the fix's answers are never cut or lost for them. The
+    # message carries their count and digest; the whole list is printed to the Job's log, which
+    # the lane reads back by that digest to record it on the item and the pull request.
+    beside: dict[str, Any] = {"pushed": head}
+    if grown:
+        print(GROWTH_MARKER + full_line(grown), flush=True)
+        beside["scope_growth"] = {"count": len(grown), "sha256": full_digest(grown)}
+    fixed = _fixed_result(brief, answer, head, True, beside)
+    return fixed or {"outcome": "fixed", "head": head, **beside}
 
 
 #: Scope growth (sy-repeat-finding-redesign, CASE 2): what a fix's own diff adds that a fix
@@ -2387,7 +2405,12 @@ GROWTH_KINDS: tuple[tuple[str, str, str | None, str | None, str | None], ...] = 
         None,
     ),
 )
-GROWTH_LIMIT = 8  # entries listed, each with a path and a line of what was added
+# Entries listed, each with a path and a line of what was added. The list rides on the Job's
+# kept log, never on the termination message (`GROWTH_MARKER`), so it is not sized against a
+# fix's answers (sy-scope-growth-record-not-hold, CASE 3).
+GROWTH_LIMIT = 32
+# The most scope growth ids a review's answer accepts on its result (its termination message).
+ACCEPTED_LIMIT = 16
 #: An added line's comment (cut off before a line is matched), by the commenting forms of the
 #: languages a diff here holds; a line that is all comment has nothing left to match.
 _COMMENT = re.compile(r"^\s*(\*|/\*).*$|(^|\s)(#|//|/\*|--(\s|$)).*$")
@@ -2602,7 +2625,7 @@ def _accepted_growth(answer: str) -> list[str] | None:
     ids = said.get("scope-growth-accepted") if isinstance(said, Mapping) else None
     if not isinstance(ids, list):
         return None
-    return [entry[:200] for entry in ids[: GROWTH_LIMIT * 2] if isinstance(entry, str)]
+    return [entry[:200] for entry in ids[:ACCEPTED_LIMIT] if isinstance(entry, str)]
 
 
 def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, Any]:

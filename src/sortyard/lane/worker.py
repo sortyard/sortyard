@@ -2359,6 +2359,27 @@ def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Pay
     return _unreadable(stay, head, reason)
 
 
+#: The line of the push container's log carrying a fix's scope growth whole (the worker entry
+#: point prints it: sortyard.services.worker.GROWTH_MARKER; a test holds them equal).
+GROWTH_MARKER = "sortyard-worker: scope growth "
+#: Where a fix's outcome holds the growth's count and digest until its paths are read back.
+GROWTH_FULL = "scope_growth_full"
+
+
+def growth_record(grown: list[Any]) -> dict[str, Any]:
+    """A fix's scope growth as the item records it: its entries, bounded, and their paths as
+    a list the item page shows (sy-scope-growth-record-not-hold, CASE 2)."""
+    entries = [
+        {k: str(e[k])[:200] for k in ("id", "kind", "path", "added") if k in e}
+        for e in grown[:64]  # the scan lists at most 32 and one `unlisted` past them
+        if isinstance(e, Mapping) and isinstance(e.get("id"), str)
+    ]
+    return {
+        "scope_growth": entries,
+        "scope_growth_paths": [f"{e.get('kind')}: {e.get('path')}" for e in entries],
+    }
+
+
 def outcome_of(
     state: str,
     message: str,
@@ -2507,14 +2528,13 @@ def outcome_of(
     # Both fix routes record it (`fixing`, and `fixing-checks`, the fix of a red check:
     # sy-scope-growth-record-not-hold), with its paths as a list the item page shows.
     if MODES.get(state) == FIX and isinstance(grown := result.get("scope_growth"), list):
-        detail["scope_growth"] = [
-            {k: str(e[k])[:200] for k in ("id", "kind", "path", "added") if k in e}
-            for e in grown[:16]
-            if isinstance(e, Mapping) and isinstance(e.get("id"), str)
-        ]
-        detail["scope_growth_paths"] = [
-            f"{e.get('kind')}: {e.get('path')}" for e in detail["scope_growth"]
-        ]
+        detail.update(growth_record(grown))  # a worker before the growth's count (CASE 3)
+    elif MODES.get(state) == FIX and isinstance(grown, Mapping):
+        # The termination message carries only the growth's count and digest; the lane reads
+        # the paths back from the Job's kept log (`Launcher._growth_paths`).
+        count, digest = grown.get("count"), grown.get("sha256")
+        if type(count) is int and count >= 0 and isinstance(digest, str):
+            detail[GROWTH_FULL] = {"count": count, "sha256": digest[:64]}
     if MODES.get(state) == REVIEW and isinstance(ids := result.get("accepted_growth"), list):
         detail["accepted_growth"] = [str(e)[:200] for e in ids[:32] if isinstance(e, str)]
     outcome = str(result["outcome"])
@@ -3352,6 +3372,41 @@ class Launcher:
         )
         return _unreadable(stay, reply["detail"].get("head"), reason)
 
+    def _growth_paths(self, stay: Payload, name: str, reply: Payload) -> Payload:
+        """A fix's outcome with its scope growth's entries and paths, read back from the Job's
+        kept log by the digest its message names (sy-scope-growth-record-not-hold, CASE 3).
+        Growth never holds the item: when the paths cannot be read, the outcome goes on with
+        its count and why (`scope_growth_unread`), its answers as the fix gave them."""
+        detail = dict(reply.get("detail") or {})
+        full = detail.pop(GROWTH_FULL, None)
+        if not isinstance(full, Mapping):
+            return reply
+        count, digest = full["count"], full["sha256"]
+        detail["scope_growth_count"] = count
+        tenant, item, dispatch = str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
+        why = "the Job's log has no scope-growth line matching its digest"
+        try:
+            lines = self._full_log(tenant, item, dispatch, name) if self._full_log else None
+        except Exception as error:  # the database or the pod could not be read
+            lines, why = None, f"reading the log failed ({type(error).__name__})"
+        for container, text in lines or []:
+            if container != RESULT_CONTAINER or not text.startswith(GROWTH_MARKER):
+                continue
+            body = _unpacked(text[len(GROWTH_MARKER) :])
+            if body is None or hashlib.sha256(body.encode()).hexdigest() != digest:
+                continue
+            try:
+                grown = json.loads(body)
+            except ValueError:
+                grown = None
+            if isinstance(grown, list) and len(grown) == count:
+                return {**reply, "detail": {**detail, **growth_record(grown)}}
+            why = "the scope-growth line does not hold the count its message names"
+        if lines is None and self._full_log is not None and "failed" not in why:
+            why = "the Job's log could not be read"
+        detail["scope_growth_unread"] = why
+        return {**reply, "detail": detail}
+
     def _spec_of_record(self, stay: Payload, name: str, reply: Payload) -> Payload | None:
         """A spec Job's result as the spec stage ends on it (SY-DEC-045): the spec it wrote,
         read whole from the kept log when its message names a digest, held to the three
@@ -3625,6 +3680,8 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
+        if MODES.get(state) == FIX:
+            reply = self._growth_paths(stay, name, reply)
         if reply["outcome"] == REFUSED:
             # A refused review (no verdict, no findings) is forwarded as an outcome only when the
             # item's pinned table, read here, routes it: its state declares `refused` and its

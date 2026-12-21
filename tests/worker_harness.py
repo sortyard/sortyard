@@ -236,7 +236,7 @@ elif action == "commit-growth-unlisted-then-retry":
     # retry in a file of its own (new growth, one entry); then it answers the findings.
     later = pathlib.Path("migrations").exists()
     if not later:
-        for n in range(10):
+        for n in range(40):  # past the scan's list (GROWTH_LIMIT, 32)
             path = pathlib.Path(f"migrations/{n:04d}_step.sql")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("SELECT 1;\n")
@@ -311,6 +311,20 @@ elif action.startswith("commit-files:"):
         git("add", str(path))
     git("commit", "-q", "-m", "add the fix's files")
     answer_the_brief()
+elif action.startswith("commit-files-reasoned:"):
+    # commit-files-reasoned:<json>: as commit-files:, then answers every finding handed in
+    # fixed with a long reason each, so the answers alone fill the termination message.
+    for name, text in json.loads(action.split(":", 1)[1]).items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git("add", str(path))
+    git("commit", "-q", "-m", "add the fix's files")
+    handed = brief().get("answers") or []
+    print(json.dumps({"answers": [
+        {"key": f["key"], "answer": "fixed",
+         "reason": f"Answer {f['key']}: " + "the fix changes what the finding names. " * 14}
+        for f in handed]}))
 elif action.startswith("stuck-until-answered:"):
     # A fixer that answers stuck until a person's answer (continue, direct, ...) sends it on;
     # then it commits a repair and answers the findings it was handed.
@@ -499,6 +513,15 @@ elif action in ("review-growth-accept", "review-growth-silent"):
     else:
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": "keep-me", "text": "Something to change.", "kind": "other"}]}))
+elif action == "review-five-then-approve":
+    # The first review finds five ordinary things; the review of the fix's diff approves.
+    handed = brief()
+    if "fix-diff-review" in handed.get("text", ""):
+        print(json.dumps({"verdict": "approve", "checked": ["five-0"], "evidence": ["git diff"]}))
+    else:
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": f"five-{n}", "text": f"Thing {n} to change.", "kind": "other"}
+            for n in range(5)]}))
 elif action == "review-growth-accept-but-retry":
     # sy-scope-waive-carries-to-merge: as review-growth-accept, but a retry entry is never
     # accepted (the reviewer leaves it for a person); every finding it is told of, it checks.

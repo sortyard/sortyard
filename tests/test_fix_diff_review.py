@@ -643,6 +643,73 @@ def test_a_fix_touching_a_path_outside_the_listed_scope_is_noticed_on_the_item_a
 
 
 @requires_postgres
+def test_many_growth_paths_beside_a_full_fix_result_keep_every_answer_and_every_path(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-scope-growth-record-not-hold, CASE 3. A fix handed five findings answers each with a
+    long reason (its answers alone fill the termination message) and commits twelve files with
+    long paths outside the item's listed scope. The fix's result keeps every answer, never a
+    generic failure: its message carries only the growth's count, and the item goes on to
+    review and merges. Every one of the twelve paths is recorded on the item (its fix run, the
+    field the item page shows) and on the pull request, one comment each."""
+    from sortyard.lane.github import growth_mark
+
+    deep = "docs/" + "a-long-directory-name-the-fix-grew-into/" * 3
+    paths = [f"{deep}note_{n:02d}.md" for n in range(12)]
+    files = json.dumps({p: f"note {n}\n" for n, p in enumerate(paths)})
+
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": f"commit-files-reasoned:{files}",
+            "review": "review-five-then-approve",
+        }
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
+            scope = {"repositories": ["walwarden/app"], "paths": ["feature.txt", "src/"]}
+            made = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], scope=scope)
+            assert made.status == 201, made.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
+            finally:
+                await service.kill()
+            path = w.path("ITEM-1")
+            assert path[-1] == "merged", path
+            assert "escalated" not in path and "decision" not in path, path
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            (fixed,) = [r for r in runs if r["from_state"] == "fixing" and r["cause"] == "outcome"]
+            detail = fixed["detail"]
+            # Every fix answer kept: five codes (as the item serves them), each with its reason
+            # on the item's record (cut to fit, never lost).
+            assert detail["answers"]["codes"] == "f,f,f,f,f", detail
+            with w.connect() as conn:
+                row = conn.execute(
+                    "SELECT detail->'answers' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
+                    " AND from_state = 'fixing' AND cause = 'outcome'"
+                ).fetchone()
+            assert row is not None
+            (answers,) = row
+            assert answers["codes"] == "f,f,f,f,f", answers
+            assert sorted(answers["reasons"]) == ["0", "1", "2", "3", "4"], answers
+            for n, reason in answers["reasons"].items():
+                assert reason.startswith(f"Answer five-{n}: "), reason
+                assert len(reason) >= 200, reason
+            # Every path recorded on the item, none folded into an unlisted count.
+            assert detail["scope_growth_count"] == len(paths), detail
+            shown = detail["scope_growth_paths"]
+            assert shown == [f"outside-scope: {p}" for p in paths], shown
+            # And on the pull request, one comment each.
+            (pull,) = w.repo.pulls
+            said = [c for c in pull.comments if "Scope growth noticed" in c]
+            for p in paths:
+                marked = [c for c in said if c.startswith(growth_mark("outside-scope", p))]
+                assert len(marked) == 1, (p, said)
+            assert len(said) == len(paths), said
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_a_security_finding_about_scope_growth_still_holds_for_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -2365,7 +2432,7 @@ def test_a_report_scope_growth_pushes_over_budget_is_read_back_whole_or_goes_to_
 
     text = "The fix logs the deploy token to the job output. " * 11  # under TEXT_LIMIT: not cut
     finding = {"key": "leak", "kind": "security", "file": "fix.txt", "text": text.strip()}
-    ids = [f"scope-growth:{n}:" + "p" * 160 for n in range(entry.GROWTH_LIMIT + 6)]
+    ids = [f"scope-growth:{n}:" + "p" * 160 for n in range(entry.ACCEPTED_LIMIT - 2)]
     answer = json.dumps(
         {"verdict": "findings", "findings": [finding], "scope-growth-accepted": ids}
     )
