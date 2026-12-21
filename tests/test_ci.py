@@ -927,6 +927,32 @@ def test_ci_a_job_re_run_in_a_later_attempt_stands_for_its_earlier_run() -> None
     assert made["ci"]["failed_tests"] == [{"test": BRIEF_Y, "job": "pytest"}]
 
 
+def test_ci_a_same_named_job_whose_reply_leaves_out_its_attempt_is_never_taken_for_a_re_run() -> (
+    None
+):
+    """GitHub may leave `run_attempt` out of a job's reply. Two same-named jobs that failed at
+    once in attempt 1, one reply without its attempt, while another job re-ran in attempt 2 (the
+    run's latest): the run's latest attempt is not that job's, so neither is taken for a re-run
+    of the other. Both logs are read and both failures are in the brief."""
+
+    def overlapping(g: Any, head: str) -> None:
+        workflow = g.fake.workflow(g.repo, ".github/workflows/ci.yml", name="CI")
+        run = g.fake.workflow_run(g.repo, workflow, "failure", head=head, attempt=2)
+        x = _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9")
+        y = _actions_log(f"FAILED {BRIEF_Y} - KeyError")
+        g.fake.check(g.repo, head, "pytest", "failure", log=x, again=True, workflow_run=run)
+        bare = g.repo.runs[head][-1]["id"]
+        g.fake.check(g.repo, head, "pytest", "failure", log=y, again=True, workflow_run=run, took=5)
+        g.fake.check(
+            g.repo, head, "lint", "failure", log=b"x\n", again=True, workflow_run=run, attempt=2
+        )
+        g.fake.bare_attempts.add(bare)
+
+    made, _, fake = _fix_brief("fixing-checks", RED, [], arrange=overlapping)
+    assert sorted(t["test"] for t in made["ci"]["failed_tests"]) == sorted([BRIEF_X, BRIEF_Y])
+    assert "unread" not in made["ci"] and len({seen.path for seen in fake.seen(LOG_OP)}) == 3
+
+
 def test_ci_a_log_that_breaks_after_its_failures_keeps_them_and_says_why() -> None:
     """A download that ends before its length keeps the tests read before the break, and the
     brief says the log was not read in full."""

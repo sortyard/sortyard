@@ -942,7 +942,10 @@ class CheckOutput(HttpGitHub):
         GitHub says another job of its name ran in a later attempt of the same workflow run
         (`_attempt`). Jobs of one name in one attempt, whether they overlap or one starts after
         the other ends, are distinct jobs (`name:` is not unique in a workflow), and each is
-        kept; so is a job whose attempt cannot be read."""
+        kept; so is a job whose attempt cannot be read, and one whose own reply does not say
+        its attempt (`run_attempt` left out): the workflow run's latest attempt `_attempt`
+        falls back to is not that job's (another job may be what re-ran in it), so it neither
+        stands for nor is left out for a job of its name."""
         shared = {job.name for job in jobs if sum(other.name == job.name for other in jobs) > 1}
         if not shared:
             return jobs
@@ -953,7 +956,7 @@ class CheckOutput(HttpGitHub):
                     at = self._attempt(token, repository, job.id, deadline)
                 except (*FAILED, AttributeError):
                     at = None
-                attempts[job.id] = at[:2] if at else None
+                attempts[job.id] = at[:2] if at and at[2] else None
         kept = []
         for job in jobs:
             mine = attempts.get(job.id)
