@@ -24,28 +24,76 @@ The item merged in Sortyard and on the fake GitHub, but on `sy/<item>@a<n>`. The
 old name returned 404, so the smoke failed every night from 12-16 on. The product was right. The
 smoke's check was out of date.
 
-## Bisect results
+## Bisect results, 6370c644..500ecbed (finding 1)
 
 `kind` and `docker` aren't available in the build sandbox, so the full `replica/replica.sh up`
-couldn't run here. The bisect below runs the smoke's own shell functions against Postgres and
-the fake GitHub, through the cluster-free tests in `tests/test_replica.py`. For each row,
-`replica/replica.sh` was taken from the named commit, and the tests were run with
-`python -m pytest tests/test_replica.py` on Postgres 16 (2026-12-21):
+(a kind cluster) couldn't run here. What makes the smoke red is one step of it: after the lane
+merges an item, `merged_on_github ITEM` asks the fake GitHub for that item's pull request. The
+bisect runs exactly that step, at each commit, with nothing from a later commit:
 
-| `replica/replica.sh` from | Result |
-|---|---|
-| `6787f85d` (before the fix; smoke looks up `sortyard/<item>`) | red: no `admission_branch`, because the smoke has no notion of the admission's branch |
-| `281fcb8b` (round 1 of the fix) | red: `item replica-1-a's latest push record names branch '', not its admission's sy/replica-1-a@a7` (the same message the slow run on `281fcb8b` failed with) |
-| `d660ed6f` / `33509f46` / main | green: 21 passed, 1 skipped (the kind-cluster test, which needs a booted replica) |
+1. that commit's product names the branch a newly admitted item (admission 7) pushes to, through
+   `sortyard.lane.github.branch_of(item, admission, pushed)`, the call `lane/runtime.py` makes
+   (`branch_of(item)` where the commit's `branch_of` takes no admission);
+2. that commit's real worker entry point (`tests/worker_harness.run_worker`, the replica's scripted
+   agent) pushes the item's commit to that branch on that commit's fake GitHub, and the real
+   GitHub client (`CheckOutput`) opens and squash-merges its pull request;
+3. that commit's own `replica/replica.sh` `merged_on_github` function (with `admission_branch`
+   where the commit has it) runs against the fake, as the smoke runs it, with the database's
+   answers stubbed as the replica's would give them after that push.
 
-In history, the branch name changes between `da69e90f` (the parent of `0bfd6edb`, still
-`sortyard/<item>`) and `0bfd6edb` (`sy/<item>@a<n>`). The smoke went red the same day, 12-16.
+The harness is `docs/evidence/replica-smoke-red-since-1216-bisect.txt`. For each commit it was
+appended to that commit's `tests/test_replica.py` in a fresh `git worktree` and run there with
+`PYTHONPATH=<worktree>/src:<worktree> python -m pytest tests/test_replica.py -k bisect -s` on
+Postgres 16 (2026-12-21; each run imported `sortyard` from its own worktree). Every first-parent
+commit of main from `6370c644` to `500ecbed`:
+
+| Commit | Branch the product pushes | Branch the smoke looks up | Smoke step |
+|---|---|---|---|
+| `6370c644` (#394) | `sortyard/replica-1-a` | `sortyard/replica-1-a` | green |
+| `430e70a9` (#395) | `sortyard/replica-1-a` | `sortyard/replica-1-a` | green |
+| `6df8edca` (#396) | `sortyard/replica-1-a` | `sortyard/replica-1-a` | green |
+| `28cbb25e` (#397) | `sortyard/replica-1-a` | `sortyard/replica-1-a` | green |
+| `da69e90f` (#398) | `sortyard/replica-1-a` | `sortyard/replica-1-a` | **green** |
+| `0bfd6edb` (#387) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | **red**: 404, `fake GitHub: GET /_fake/pull?repository=replica/app&branch=sortyard/replica-1-a failed` |
+| `adafc333` (#393) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `cfe951b7` (#400) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `5d017edf` (#401) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `2e2eaeef` (#399) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `db3ab120` (#402) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `0e7da19f` (#403) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `7d8d6310` (#404) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `5b217710` (#406) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `d7286802` (#405) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `f0ee41f4` (#409) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `5e61861b` (#410) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `070f716c` (#408) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `dd1c05d3` (#407) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `c676d032` (#413) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `500ecbed` (#411) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+
+The regression boundary is `da69e90f` (green) to `0bfd6edb` (red). `0bfd6edb` changed only the
+product's branch; its `replica/replica.sh` is the same as `da69e90f`'s. The same harness on #500's
+own commits:
+
+| Commit | Branch the product pushes | Branch the smoke looks up | Smoke step |
+|---|---|---|---|
+| `6787f85d` (parent of #500's first commit) | `sy/replica-1-a@a7` | `sortyard/replica-1-a` | red: the same 404 |
+| `281fcb8b` (#500 round 1) | `sy/replica-1-a@a7` | `sy/replica-1-a@a7` (`admission_branch`) | green |
+| `d660ed6f` (#500 fix head, squashed as `33509f46`) | `sy/replica-1-a@a7` | `sy/replica-1-a@a7` (`admission_branch`) | green |
+
+`281fcb8b` is green here because the harness's push record names the branch, as the product's
+records do after a push. Its slow run failed later, on the round-1 check of a push record that
+names no branch (`item replica-1-a's latest push record names branch '', not its admission's
+sy/replica-1-a@a7`); `d660ed6f` answered that, and `tests/test_replica.py`
+(`test_the_smoke_finds_the_pull_request_of_the_admissions_branch`) covers both cases on main.
 
 ## The slow run on `281fcb8b` (finding 0)
 
 This finding doesn't hold as stated. `281fcb8b` was round 1 of #500, not the fix head. Its slow
 run got past the branch lookup and then failed on the push-record check that round had added. The
-`d660ed6f` commit message records this, and the `281fcb8b` row of the bisect above reproduces it.
+`d660ed6f` commit message records this; the bisect above shows `281fcb8b` passing the branch
+lookup itself, and main's `test_the_smoke_finds_the_pull_request_of_the_admissions_branch`
+reproduces the push-record failure it then hit (a record naming branch `''`).
 No green slow run on `281fcb8b` can exist. The fix head of #500 is `d660ed6f`, which merged as
 `33509f46`. The slow workflow (`.github/workflows/slow.yml`) runs nightly on `main` and on
 `workflow_dispatch`, so main's nightly run after `33509f46` is the run that shows the fix. A build
