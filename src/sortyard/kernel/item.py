@@ -849,6 +849,11 @@ class _Inputs:
                 return REQUESTED, request
 
 
+#: The key under which the lane names why a result it read whole stops for a person (a design
+#: disagreement, a repeated finding no design is for): recorded as that cause, not a pipeline
+#: fault (sy-design-routing-narrow).
+PERSON_STOP_CAUSE = "person_stop"
+
 #: The workflow version patch (Context.patched) behind the person's stop on a person-only outcome
 #: and the person route forced for a held review (sy-fix-diff-hold-auto-direct): a history
 #: recorded before it replays as it ran. It is asked only where it changes what the item does.
@@ -1952,7 +1957,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
                 here["left_detail"] = {**fault, "waiting": fault.get("reason")}
                 move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
-            if outcome[0] == RESULT_UNREADABLE or (
+            stopped = outcome[1].get(PERSON_STOP_CAUSE) if person else None
+            if person and isinstance(stopped, str) and outcome[0] != RESULT_UNREADABLE:
+                # A result read whole that a person answers by rule (sy-design-routing-narrow: a
+                # second unagreed design review, a repeated finding no design is for): its stay's
+                # run closes naming why, never as a fault of the pipeline.
+                here["left_detail"] = {"cause": stopped, "waiting": stopped}
+            elif outcome[0] == RESULT_UNREADABLE or (
                 person and outcome[1].get("rule") != FIX_DIFF_RULE
             ):
                 # A review whose whole result could not be read from the kept log: the review

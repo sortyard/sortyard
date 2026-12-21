@@ -36,10 +36,10 @@ DESIGN = {
     "rule": "A Job's environment holds exactly the credential resolved for its stage.",
     "place": "src/widget/env.py: environment()",
     "covers": ["the widget counts to ten with the resolved credential only"],
-    "doctrine": ["R4"],
+    "doctrine": ["R1"],
     "unchanged": ["the widget's reset"],
 }
-APPROVED = {"design-review": "approved", "checked": ["one rule, one place", "R4", "scope"]}
+APPROVED = {"design-review": "approved", "checked": ["one rule, one place", "R1", "scope"]}
 REF_WRITES = ("git/create-ref", "git/delete-ref", "git/update-ref")
 
 
@@ -87,16 +87,18 @@ def test_a_risky_change_item_goes_drafting_then_designing_with_no_draft_job(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 8: under the non-code stage over the design workflow, a change spec (no workflow
-    noncode) holding R4 is admitted, goes drafting then designing, and no draft Job is made."""
+    noncode) holding R1 (a credential hold, sy-design-routing-narrow) is admitted, goes drafting
+    then designing, and no draft Job is made."""
 
     async def scenario() -> None:
         actions = {
             "design": "say:" + json.dumps({"design": DESIGN}),
             "design-review": "say:" + json.dumps(APPROVED),
         }
-        async with world(tmp_path, adopted=None, actions=actions, doctrine="R4. Collect.") as w:
+        doctrine = "R1. One credential.\nR4. Collect."
+        async with world(tmp_path, adopted=None, actions=actions, doctrine=doctrine) as w:
             follow(w, "noncode-design-stage")
-            risky = {**spec(), "holds": ["R4"]}
+            risky = {**spec(), "holds": ["R1"]}
             admitted = w.admit("RISKY-1", spec=risky)
             assert admitted.status == 201, admitted.body
             # The same hold on a non-code spec is refused before any item exists.
