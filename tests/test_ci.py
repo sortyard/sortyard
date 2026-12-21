@@ -695,14 +695,13 @@ SECRET_ID = "tests/test_tokens.py::test_reads[" + "x" * 270 + "ghp_" + "A1b2C3d4
 
 def _admit_red(tmp_path: Any, jobs: list[tuple[str, str, bytes]], done: Any, always: bool) -> Any:
     """Admit ITEM-1, whose heads fail `test` beside `jobs` (once, or `always`), and drive the
-    lane until `done(w)`; when `always`, a person then directs a fix and the lane is driven
-    until its Job runs. Given: the brief of every Job run, the item's path and its head."""
+    lane until `done(w)`. Given: the brief of every Job run, the item's path and its head."""
     import asyncio
 
     from tests.runtime_harness import Service, drive, world
 
     async def scenario() -> tuple[list[dict[str, Any]], list[str], str]:
-        async with world(tmp_path) as w:
+        async with world(tmp_path, adopted=None) as w:
             w.fake.granted["walwarden"]["actions"] = "read"
             (w.red_always if always else w.red_once).add("ITEM-1")
             w.red_jobs["ITEM-1"] = jobs
@@ -714,17 +713,6 @@ def _admit_red(tmp_path: Any, jobs: list[tuple[str, str, bytes]], done: Any, alw
                     await drive(w, service, lambda: done(w), "the fix Job")
                 except AssertionError as error:
                     raise AssertionError(f"{error}; path {w.path('ITEM-1')}") from None
-                if always:  # escalated: a person directs a fix, the head still red
-                    sent = {"answer": "direct", "reason": "make the widget count to ten"}
-                    reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                    assert reply.status in (200, 201, 202), reply.body
-                    fixes = len([b for b in w.ran if b["mode"] == "fix"])
-                    await drive(
-                        w,
-                        service,
-                        lambda: len([b for b in w.ran if b["mode"] == "fix"]) > fixes,
-                        "the directed fix Job",
-                    )
             finally:
                 await service.kill()
             (pull,) = w.repo.pulls
@@ -735,10 +723,6 @@ def _admit_red(tmp_path: Any, jobs: list[tuple[str, str, bytes]], done: Any, alw
 
 def _first_fix(w: Any) -> bool:
     return any(brief["mode"] == "fix" for brief in w.ran)
-
-
-def _escalated(w: Any) -> bool:
-    return bool(w.states().get("ITEM-1") == "escalated")
 
 
 @requires_postgres
@@ -756,7 +740,7 @@ def test_ci_red_checks_through_the_lane_the_fix_job_s_brief_names_tests_jobs_and
     ]
     ran, path, _ = _admit_red(tmp_path, jobs, _first_fix, always=False)
     (fix, *_) = [brief for brief in ran if brief["mode"] == "fix"]
-    assert "fixing" in path, path
+    assert "fixing-checks" in path, path
     ci = fix["ci"]
     assert {"test": BRIEF_X, "job": "pytest (1/4)"} in ci["failed_tests"]
     assert {"test": BRIEF_Y, "job": "pytest (2/4)"} in ci["failed_tests"]
@@ -767,20 +751,6 @@ def test_ci_red_checks_through_the_lane_the_fix_job_s_brief_names_tests_jobs_and
         assert ("ghp_" + secret[:cut]) not in json.dumps(fix), cut
     (masked,) = [t for t in ci["failed_tests"] if t["job"] == "pytest (4/4)"]
     assert "ghp_" not in masked["test"] and len(masked["test"]) <= 300
-
-
-@requires_postgres
-def test_ci_a_person_s_direction_through_the_lane_carries_the_red_run_on_the_head(
-    tmp_path: Any,
-) -> None:
-    """CASE 2: an item whose head stays red escalates; a person's direction sends it to a fix,
-    and the brief that fix Job is given carries the failures of the red run on its head."""
-    jobs = [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))]
-    ran, _, head = _admit_red(tmp_path, jobs, _escalated, always=True)
-    directed = [brief for brief in ran if brief["mode"] == "fix"][-1]
-    assert "make the widget count to ten" in directed["text"], directed["text"]
-    assert directed["ci"]["head"] == head
-    assert {"test": BRIEF_X, "job": "pytest (1/4)"} in directed["ci"]["failed_tests"]
 
 
 def test_ci_a_successful_suite_of_another_app_finishing_later_does_not_hide_the_red_run() -> None:

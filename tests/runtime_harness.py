@@ -256,9 +256,27 @@ class World:
                 item = re.sub(r"@a[0-9]+$", "", pull.branch.removeprefix("sy/"))
                 item = item.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
-                for name, conclusion, log in self.red_jobs.get(item, []) if failing else ():
-                    self.fake.check(self.repo, pull.head, name, conclusion, log=log, again=True)
-                self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
+                jobs = self.red_jobs.get(item, []) if failing else []
+                run = 700 + len(self.repo.runs) if jobs else None  # one workflow run, its jobs
+                for name, conclusion, log in jobs:
+                    self.fake.check(
+                        self.repo,
+                        pull.head,
+                        name,
+                        conclusion,
+                        log=log,
+                        again=True,
+                        workflow_run=run,
+                    )
+                gate = b"pytest: failure\n" if jobs else None  # an aggregate job's log
+                self.fake.check(
+                    self.repo,
+                    pull.head,
+                    CHECK,
+                    "failure" if failing else "success",
+                    log=gate,
+                    workflow_run=run,
+                )
 
     def verify(self) -> None:
         """Both fakes stayed inside their published contracts, no Secret's data was read but a
