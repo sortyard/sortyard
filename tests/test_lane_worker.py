@@ -16,7 +16,7 @@ import hashlib
 import json
 import pathlib
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -139,6 +139,9 @@ class World:
     #: only when `composing` wires the layer stack into the launcher (sy-project-agent-layer).
     stacks: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     composing: bool = False
+    #: The fix brief's CI read (tenant, item), wired into the launcher when set
+    #: (sy-fix-brief-carries-ci-failures).
+    ci_failures: Callable[[str, str], Mapping[str, Any]] | None = None
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -163,6 +166,7 @@ class World:
             acted=(lambda *entry: self.acted.append(entry)) if self.collecting else None,
             layer_stack=(lambda tenant, item: self.stacks.get(item)) if self.composing else None,
             compose=_compose if self.composing else None,
+            ci_failures=self.ci_failures,
             collected=(
                 (
                     lambda tenant, item, dispatch, job: self.collected.get(

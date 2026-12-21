@@ -540,6 +540,9 @@ def build(
         pinned_table=pinned_table,
         layer_stack=layer_stack,
         compose=compose,
+        # The fix brief's CI failures, read once per brief by the CI adapter made below
+        # (sy-fix-brief-carries-ci-failures).
+        ci_failures=lambda tenant, item: ci.head_failures(tenant, item),
         # Masked as every kept line is; without the mask no log is kept, nor this line.
         note=None
         if mask is None

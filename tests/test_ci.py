@@ -519,3 +519,163 @@ def test_another_workflow_failing_the_test_on_main_is_no_evidence_for_the_ci_run
     states = _sharded(("pytest (2/4)", "failure", _pytest_log(TEST_Y)), other=other)
     assert "fixing-checks" in states and "waiting-on-base" not in states, states
     _fixed_on(TEST_Y)
+
+
+# --- the fix brief carries the head's CI failures (sy-fix-brief-carries-ci-failures) -----------
+# Whenever an item enters fixing and its head has a finished CI run, the fix brief the launcher
+# writes lists that run's failed test ids (pytest's FAILED and ERROR lines, every job, shards
+# included), each with its job, and the jobs that timed out or were cancelled: the lane reads CI
+# from GitHub as the App, once per brief and never kept; the fixer never does. A read that fails
+# says so in the brief and never holds the fix.
+
+BRIEF_X = "tests/test_widget.py::test_counts_to_ten"
+BRIEF_Y = "tests/test_gadget.py::test_opens[slow]"
+LOG_OP = "actions/download-job-logs-for-workflow-run"
+
+
+def _actions_log(*lines: str) -> bytes:
+    """A job log as Actions serves it (a byte-order mark, timestamps), with pytest's summary."""
+    return (
+        "﻿2026-12-20T09:00:00.0000000Z ============ short test summary info ============\n"
+        + "".join(f"2026-12-20T09:00:01.0000000Z {line}\n" for line in lines)
+        + f"2026-12-20T09:00:02.0000000Z ======= {len(lines)} failed, 12 passed in 1.00s =======\n"
+    ).encode()
+
+
+def _fix_brief(
+    state: str,
+    detail: dict[str, Any],
+    checks: list[tuple[str, str | None, bytes]],
+    *,
+    run: int = 77,
+    arrange: Any = None,
+) -> tuple[dict[str, Any], str, Any]:
+    """Launch the fix Job of ITEM-1, whose work branch head has `checks` (name, conclusion,
+    log) in workflow run `run`, through the launcher wired as the runtime wires it: its CI read
+    is the lane's CI adapter over the GitHub App's client. Given: the brief the Job was given,
+    the head, and the fake GitHub (its requests)."""
+    from sortyard.lane.github import CiAdapter
+    from sortyard.lane.jobs import BRIEF_KEY
+    from sortyard.lane.worker import job_name
+    from sortyard.services.github_apps import Apps
+    from tests.test_lane_worker import TENANT, call
+    from tests.test_lane_worker import world as cluster
+    from tests.test_red_carries_failure import world as github
+
+    with github() as g, cluster() as w:
+        g.fake.granted["walwarden"]["actions"] = "read"
+        head = g.open().head
+        for name, conclusion, log in checks:
+            g.fake.check(g.repo, head, name, conclusion, log=log, again=True, workflow_run=run)
+        if arrange is not None:
+            arrange(g, head)
+        w.ci_failures = CiAdapter(Apps(g.port), g.target_of).head_failures
+        w.launcher().launch(call("ITEM-1", state, 5, detail=detail))
+        name = job_name(TENANT, "ITEM-1", 5)
+        written: dict[str, Any] = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        return written, head, g.fake
+
+
+RED = {"finding": "checks failed: test", "failed": ["test"]}
+
+
+def test_ci_case_1_red_checks_failing_two_tests_across_shards_the_brief_names_both() -> None:
+    made, head, _ = _fix_brief(
+        "fixing-checks",
+        RED,
+        [
+            ("checks", "success", b"ok\n"),
+            ("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9")),
+            ("pytest (2/4)", "failure", _actions_log(f"ERROR {BRIEF_Y} - KeyError: 'x'")),
+            ("pytest (3/4)", "success", b"ok\n"),
+            ("test", "failure", b"pytest: failure\n"),
+        ],
+    )
+    ci = made["ci"]
+    assert ci["head"] == head
+    assert ci["failed_tests"] == [
+        {"test": BRIEF_X, "job": "pytest (1/4)"},
+        {"test": BRIEF_Y, "job": "pytest (2/4)"},
+    ]
+    assert ci["failed_jobs"] == ["pytest (1/4)", "pytest (2/4)", "test"]
+    for said in (BRIEF_X, BRIEF_Y, "pytest (1/4)", "pytest (2/4)", "no GitHub access"):
+        assert said in made["text"]
+    assert "could not be read" not in made["text"]
+
+
+def test_ci_case_2_a_directed_fix_carries_the_earlier_red_runs_failures() -> None:
+    directed = {
+        "finding": "a person's direction",
+        "direction": "make the widget count to ten",
+        "answered": {"answer": "direct"},
+    }
+    made, _, _ = _fix_brief(
+        "fixing",
+        directed,
+        [("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError: 9"))],
+    )
+    assert made["ci"]["failed_tests"] == [{"test": BRIEF_X, "job": "pytest (1/4)"}]
+    assert "make the widget count to ten" in made["text"] and BRIEF_X in made["text"]
+
+
+def test_ci_case_3_a_job_ended_by_timeout_is_named_as_timed_out() -> None:
+    made, _, _ = _fix_brief(
+        "fixing-checks",
+        RED,
+        [
+            ("pytest (1/4)", "timed_out", b"2026-12-20T09:00:00Z running\n"),
+            ("pytest (2/4)", "cancelled", b"2026-12-20T09:00:00Z running\n"),
+            ("pytest (3/4)", "success", b"ok\n"),
+        ],
+    )
+    assert made["ci"]["timed_out"] == ["pytest (1/4)"]
+    assert made["ci"]["cancelled"] == ["pytest (2/4)"]
+    assert '"timed_out": [\n    "pytest (1/4)"' in made["text"]
+
+
+def test_ci_case_4_no_finished_run_on_the_head_the_brief_says_so() -> None:
+    from sortyard.lane.github import NO_FINISHED_RUN
+
+    made, head, _ = _fix_brief(
+        "fixing",
+        {"findings": [{"key": "k", "text": "a review finding", "kind": "bug"}]},
+        [("pytest (1/4)", "failure", b"x\n"), ("pytest (2/4)", None, b"")],
+    )
+    assert made["ci"] == {"head": head, "said": NO_FINISHED_RUN + head}
+    assert NO_FINISHED_RUN + head in made["text"]
+
+
+def test_ci_case_5_a_job_log_read_that_fails_is_said_with_what_was_read() -> None:
+    from tests.fake_github import Fault
+
+    def first_log_fails(g: Any, head: str) -> None:
+        g.fake.fail_next(Fault(502), operation=LOG_OP)
+
+    made, _, fake = _fix_brief(
+        "fixing-checks",
+        RED,
+        [
+            ("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - AssertionError")),
+            ("pytest (2/4)", "failure", _actions_log(f"FAILED {BRIEF_Y} - KeyError")),
+        ],
+        arrange=first_log_fails,
+    )
+    ci = made["ci"]
+    # What was read: the second shard's test; and the line for the one that was not.
+    assert ci["failed_tests"] == [{"test": BRIEF_Y, "job": "pytest (2/4)"}]
+    assert "CI failures could not be read in full: pytest (1/4): log not read (502" in made["text"]
+    # Exactly one request for each job's log: the failed one is not asked again.
+    paths = [seen.path for seen in fake.seen(LOG_OP)]
+    assert len(paths) == len(set(paths)) == 2, paths
+
+
+def test_ci_a_failed_read_of_the_head_never_holds_the_fix() -> None:
+    from tests.fake_github import Fault
+
+    def checks_fail(g: Any, head: str) -> None:
+        g.fake.fail_next(*[Fault(404)] * 1, operation="checks/list-for-ref")
+
+    made, _, _ = _fix_brief(
+        "fixing-checks", RED, [("pytest (1/4)", "failure", b"x\n")], arrange=checks_fail
+    )
+    assert "CI failures could not be read in full: CI on the head was not read" in made["text"]

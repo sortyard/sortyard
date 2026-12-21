@@ -153,6 +153,13 @@ EVIDENCE_READS: Mapping[str, str] = {"actions": "read", "contents": "read"}
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
+# The fix brief's CI section (sy-fix-brief-carries-ci-failures, `CiAdapter.head_failures`): what
+# it says when the head has no finished run, and its caps (test ids, job names per list, and the
+# characters of each).
+NO_FINISHED_RUN = "no finished CI run on the head "
+CI_TESTS = 50
+CI_JOBS = 30
+CI_TEXT = 300
 #: A read failed check's `failure` says, under this key, true only when its `failed_tests` is every
 #: test the check failed: each log behind it read whole, its count read, and none left out for
 #: room (sy-ci-adapter-sharded-jobs). A partial list is no evidence that a head failed nothing of
@@ -1544,6 +1551,54 @@ def base_green(port: GitHub, target: Target, detail: Mapping[str, Any]) -> bool 
     return None
 
 
+def ci_section(said: Mapping[str, Any]) -> dict[str, Any]:
+    """The fix brief's CI section from what `head_ci` read (sy-fix-brief-carries-ci-failures):
+    the failed test ids, each with its job (pytest's FAILED and ERROR lines, every job, shards
+    included), the jobs that failed, timed out or were cancelled, and why any job's log was not
+    read (`unread`). Every list and text is capped (`CI_TESTS`, `CI_JOBS`, `CI_TEXT`); what a
+    list left out is counted in `more`."""
+    head = said.get("head")
+    if head is None:
+        return {"head": None, "said": "the work branch is not on GitHub"}
+    jobs = said.get("jobs")
+    if jobs is None:
+        return {"head": str(head), "said": NO_FINISHED_RUN + str(head)}
+    tests: list[dict[str, str]] = []
+    for job in jobs:
+        for test in job.get("failed_tests") or ():
+            entry = {"test": str(test.get("test"))[:CI_TEXT], "job": str(job["name"])[:CI_TEXT]}
+            if test.get("test") and entry not in tests:
+                tests.append(entry)
+
+    def named(conclusions: Sequence[str] | None) -> list[str]:
+        return [
+            str(job["name"])[:CI_TEXT]
+            for job in jobs
+            if (
+                job.get("conclusion") in conclusions
+                if conclusions
+                else job.get("conclusion") not in ("success", "skipped", "neutral")
+            )
+        ]
+
+    made: dict[str, Any] = {
+        "head": str(head),
+        "failed_tests": tests,
+        "failed_jobs": named(None),
+        "timed_out": named(("timed_out",)),
+        "cancelled": named(("cancelled",)),
+    }
+    if said.get("unread"):
+        made["unread"] = [str(why)[:CI_TEXT] for why in said["unread"]]
+    more: dict[str, str] = {}
+    for key, value in list(made.items()):
+        keep = CI_TESTS if key == "failed_tests" else CI_JOBS
+        if isinstance(value, list) and len(value) > keep:
+            more[key] = f"{len(value) - keep} more, not listed"
+            made[key] = value[:keep]
+    return {**made, **({"more": more} if more else {})}
+
+
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch.
 
@@ -1607,6 +1662,18 @@ class CiAdapter(_Adapter):
         if state != "green" or not names:
             return None
         return {"pull": pull.number, "head": pull.head, **named, "checks": names}
+
+    def head_failures(self, tenant: str, item: str) -> dict[str, Any]:
+        """The fix brief's CI section (`ci_section`) of the item's work branch head, read once
+        from GitHub as the App (`head_ci`), never kept: the fixer has no GitHub access and needs
+        none (sy-fix-brief-carries-ci-failures). Raises when the port reads no CI or the branch
+        or its checks cannot be read."""
+        target = self._target_of(tenant, item)
+        read = getattr(self._port, "head_ci", None)
+        if read is None:
+            raise GitHubError(0, "GET", "head_ci", "this GitHub port reads no CI")
+        token = self._port.token(target.repository, HEAD_READS)
+        return ci_section(read(token, target.repository, target.branch_of(item)))
 
     def observe(self, call: Payload) -> Observation:
         if call.get("cause") != LIMIT_STATUS:

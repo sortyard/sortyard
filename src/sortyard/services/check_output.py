@@ -91,7 +91,9 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # The control characters but a tab: removed before a log line's indentation is read.
 KEEP_INDENT = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
 SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
-FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
+# pytest's FAILED and ERROR lines both name a test that did not pass
+# (sy-fix-brief-carries-ci-failures).
+FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 # The line a run of tests ends with (sy-ci-readable-failure-not-unavailable): pytest's final
 # count (`== 2 failed, 12 passed in 1.00s ==`), or node:test's counts (`# fail 2`, TAP; the
 # information sign and `fail 2`, spec reporter), joined into one line. The last one in the
@@ -145,6 +147,10 @@ EVIDENCE, WORKFLOW_BYTES = 20.0, 1_000_000
 # its caller's deadline leaves: a stalled database (a lock, a host that does not answer) costs a
 # look at most this much each time, and the look goes on as if nothing were kept.
 KEPT = 3.0
+# Seconds the whole CI read of a fix brief may take (`head_ci`), shared by its log requests.
+CI_SECONDS = 20.0
+# Conclusions of a job whose log a fix brief does not read: it passed, or did not run.
+PASSED_JOBS = frozenset({"success", "skipped", "neutral"})
 # A workflow file's path: a `.yml` or `.yaml` file directly in `.github/workflows` (its name may
 # hold an `@`). A run's `path` names its workflow file, and may carry the ref it was read at after
 # an `@` (`.github/workflows/build.yml@main`): `workflow_file` reads it.
@@ -723,6 +729,61 @@ class CheckOutput(HttpGitHub):
                     run = {"output": {"title": text, "summary": ""}}
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
+
+    def head_ci(
+        self, token: Token, repository: str, branch: str, seconds: float = CI_SECONDS
+    ) -> dict[str, Any]:
+        """What the latest finished CI run on the head of `branch` said, for a fix brief
+        (sy-fix-brief-carries-ci-failures), read fresh from GitHub every time: nothing of it is
+        kept, here or anywhere. The branch and its check runs are read through the client's own
+        retry (`_read`, `checks`); a run is a check suite (one workflow run), finished when
+        every check in it completed, and the latest finished one is the one that completed
+        last. Each of its jobs that did not pass has its log read once, with no retry (one
+        request for that job), for the test ids pytest's FAILED and ERROR lines name. All of it
+        within `seconds`. Given: `head` (None: the branch is not on GitHub), `jobs` (None: no
+        finished run on the head), each with `name`, `conclusion` and its `failed_tests`, and
+        `unread`, why a job's log was not read, when one was not. Raises `GitHubError` when the
+        branch or its checks cannot be read."""
+        deadline = time.monotonic() + seconds
+        path = f"/repos/{repository}/branches/{branch}"
+        try:
+            head = self._read(lambda reply: str(reply["commit"]["sha"]), "GET", path, token)
+        except GitHubError as error:
+            if error.status != 404:
+                raise
+            return {"head": None, "jobs": None}
+        suites: dict[int, dict[str, Check]] = {}
+        for run in self.checks(token, repository, head):
+            latest = suites.setdefault(run.suite, {})
+            if run.name not in latest or (run.at, run.id) >= (
+                latest[run.name].at,
+                latest[run.name].id,
+            ):
+                latest[run.name] = run
+        finished = [runs for runs in suites.values() if runs and all(r.done for r in runs.values())]
+        if not finished:
+            return {"head": head, "jobs": None}
+        chosen = max(finished, key=lambda runs: max((r.at, r.id) for r in runs.values()))
+        jobs: list[dict[str, Any]] = []
+        unread: list[str] = []
+        logs: Token | None = None
+        for run in sorted(chosen.values(), key=lambda r: r.name):
+            job: dict[str, Any] = {"name": clean(run.name), "conclusion": run.conclusion}
+            jobs.append(job)
+            if run.conclusion in PASSED_JOBS:
+                continue
+            try:
+                if not run.id:
+                    raise GitHubError(0, "GET", "", "the check run has no job id")
+                logs = logs or self._logs_token(repository, deadline)
+                job["failed_tests"] = self._log(logs, repository, run.id, deadline)[1]
+            except FAILED as error:
+                status = getattr(error, "status", 0)
+                said = clip(getattr(error, "said", None) or type(error).__name__, 120)
+                unread.append(
+                    f"{job['name']}: log not read ({f'{status} ' if status else ''}{said})"
+                )
+        return {"head": head, "jobs": jobs, **({"unread": unread} if unread else {})}
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure` (`_direct`). A job whose own log names no
