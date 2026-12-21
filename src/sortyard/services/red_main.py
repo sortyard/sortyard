@@ -125,7 +125,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import FrameType
 from typing import Any
@@ -831,6 +831,10 @@ class Open:
     # The item admitted from it (its own id, or a fresh one), or a triage item the release
     # before admitted directly; the entry's id while it is open.
     admitted: str | None = None
+    # The later failing runs its evidence records hold (run, head, url, failed_at), oldest
+    # first: each is put on the queued item until it carries it (an amendment the API refused
+    # when the run was recorded, its run since replaced by a newer verdict).
+    later: tuple[tuple[int, str, str, str], ...] = ()
 
     @property
     def item(self) -> str:
@@ -935,6 +939,8 @@ class Observer:
         (`answered`): from the entry's spec, from its item's timeline, and from a triage item
         the release before admitted directly."""
         found: dict[tuple[str, str], Open] = {}
+        # By the item an evidence record names: the later runs it recorded.
+        later: dict[str, list[tuple[int, str, str, str]]] = {}
         entries = api.backlog(watch.project)
         others = [
             float(entry["rank"])
@@ -992,6 +998,15 @@ class Observer:
             if incident.get("answered_by"):
                 # An evidence record: its head is answered by the item it names, nothing more.
                 # One left open (its drop failed) is dropped now; it is parked meanwhile.
+                if incident.get("run") is not None and incident.get("head"):
+                    later.setdefault(str(incident["answered_by"]), []).append(
+                        (
+                            int(incident["run"]),
+                            str(incident["head"]),
+                            str(incident.get("run_url") or ""),
+                            str(incident.get("failed_at") or ""),
+                        )
+                    )
                 if state == "open":
                     self._drop_record(api, str(entry["id"]), str(incident["answered_by"]))
                 continue
@@ -1060,7 +1075,12 @@ class Observer:
                     admitted=name,
                 ),
             )
-        return found
+        return {
+            key: replace(here, later=tuple(sorted(set(later.get(here.item, ())))))
+            if here.item in later
+            else here
+            for key, here in found.items()
+        }
 
     def repository(
         self,
@@ -1139,12 +1159,18 @@ class Observer:
             # One entry per failing workflow: a later failing head updates it (once per head);
             # an admitted one's item gets it as evidence (the kernel owns its spec).
             if run.head in (here.head, *here.heads) or run.id == here.run:
+                if not here.open:
+                    return self.backfill(api, repository, run, here)
                 return [self.rank(api, here, repository, run)] if here.open and not here.top else []
             if not here.open:
                 # Recorded before (an evidence record, or the item's timeline) or not, the item
                 # is read: a queued item not yet carrying the head gets it (an amendment the API
-                # refused for a while is asked again once it recovers).
-                return self.evidence(api, watch, repository, run, here)
+                # refused for a while is asked again once it recovers), and so does every
+                # earlier recorded run it does not carry yet.
+                return [
+                    *self.backfill(api, repository, run, here),
+                    *self.evidence(api, watch, repository, run, here),
+                ]
             return [self.update(api, watch, repository, token, here, run)]
         # Green after the failure: a newer run, or the failing run itself re-run green (a re-run
         # keeps the run's id and its created_at).
@@ -1188,25 +1214,26 @@ class Observer:
         ) in self.listed
         carried = _carries(doc, run.head)
         on_item = self._on_item(api, doc, here, run)
-        if on_item is None:
-            # The API could not take the amendment now (5xx): nothing is recorded, so the head
-            # is not answered and the next pass, in this process or a fresh one, asks again.
-            return [
-                Act(
-                    "evidence-deferred",
-                    repository,
-                    run.workflow.path,
-                    here.item,
-                    run.id,
-                    "the item did not take the amendment now: asked again next pass",
-                )
-            ]
+        deferred = Act(
+            "evidence-deferred",
+            repository,
+            run.workflow.path,
+            here.item,
+            run.id,
+            "the item did not take the amendment now: on the backlog record, put on the item "
+            "on a later pass",
+        )
         if recorded:
+            if on_item is None:
+                return [deferred]
             if on_item and not carried:  # recorded before, put on the item only now
                 return [
                     Act("evidence", repository, run.workflow.path, here.item, run.id, "on the item")
                 ]
             return []
+        # The API could not take the amendment now (5xx): the run is recorded on the backlog
+        # all the same, so it is kept should a newer verdict replace it before the next pass;
+        # the record's run is put on the queued item by a later pass (`backfill`, `later`).
         body = admission(watch, repository, run)
         path = _safe(_PATH, run.workflow.path, "the workflow")
         head = _safe(_SHA, run.head, "a later head")
@@ -1230,8 +1257,41 @@ class Observer:
         self.listed.add(body["id"])
         self.answered.add((repository, run.workflow.path, run.head))
         self._drop_record(api, body["id"], here.item)
+        if on_item is None:
+            return [deferred]
         detail = "on the item" if on_item else "item in work: on the backlog record only"
         return [Act("evidence", repository, run.workflow.path, here.item, run.id, detail)]
+
+    def backfill(self, api: KernelApi, repository: str, run: Run, here: Open) -> list[Act]:
+        """Every later failing run an evidence record of the item holds, other than `run`, put
+        on the queued item it does not yet carry (oldest first): one whose amendment the API
+        refused when it was recorded is not lost once a newer verdict replaces it. An item in
+        work or ended takes none; a 5xx leaves it to a later pass."""
+        pending = [r for r in here.later if r[1] != run.head and r[1] not in here.heads]
+        if not pending:
+            return []
+        doc = api.item(here.item)
+        if doc.get("state") in LANDING or doc.get("state_kind") != "queue":
+            return []
+        acts: list[Act] = []
+        for number, head, url, failed_at in pending:
+            if _carries(doc, head):
+                continue
+            try:
+                created = _when(failed_at) if failed_at else run.created_at
+            except ValueError:
+                created = run.created_at
+            earlier = replace(run, id=number, head=head, url=url, created_at=created)
+            on_item = self._on_item(api, doc, here, earlier)
+            if on_item is None:
+                break  # the API is not taking amendments now: the rest wait for a later pass
+            if not on_item:
+                continue
+            acts.append(
+                Act("evidence", repository, run.workflow.path, here.item, number, "on the item")
+            )
+            doc = api.item(here.item)
+        return acts
 
     def _on_item(self, api: KernelApi, doc: Mapping[str, Any], here: Open, run: Run) -> bool | None:
         """The later failing run put on the item itself while it is queued (amendItem): its

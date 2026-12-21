@@ -1478,7 +1478,8 @@ def test_review_run_6_finding_1_of_sy_red_main_finding_74dc_later_run_is_on_the_
 def test_review_run_6_finding_queued_evidence_amendment_is_retried_after_a_refusal() -> None:
     """sy-red-main-watch-sortyard-finding-5361cd62e8fc771f-finding-74dc1fa78302283b, the fix
     round's finding queued-evidence-amendment-never-retried. The API answers 503 to amendItem
-    for a queued admitted fix: nothing is recorded, the act says the evidence is deferred, and
+    for a queued admitted fix: the run is kept on the backlog record, the act says the item's
+    evidence is deferred, and
     the next pass (here a fresh observer, as after a restart) puts the later run on the item
     once the API takes it: getItem names the head and getItemTimeline has its `amend` Event. A
     record filed before without the item write (as the release before did on a 503) is not
@@ -1503,7 +1504,7 @@ def test_review_run_6_finding_queued_evidence_amendment_is_retried_after_a_refus
                 assert [(a.what, a.item, a.run) for a in w.observe()] == [
                     ("evidence-deferred", entry, run)
                 ]
-                assert records(w.api) == [] and amend_events(w, entry) == []
+                assert len(records(w.api)) == 1 and amend_events(w, entry) == []
             assert [(a.what, a.item, a.run, a.detail) for a in w.again().run_once()] == [
                 ("evidence", entry, run, "on the item")
             ]
@@ -1532,3 +1533,86 @@ def test_review_run_6_finding_queued_evidence_amendment_is_retried_after_a_refus
         assert len(amend_events(w, entry)) == 1 and len(records(w.api)) == 1
         assert w.again().run_once() == []
         w.verify()
+
+
+def test_review_finding_deferred_verdict_evidence_is_kept_when_a_newer_head_fails() -> None:
+    """Fix round finding deferred-verdict-evidence-lost: amendItem answers 503 for a queued
+    admitted fix's later red run, and a newer head fails before the next pass (GitHub's newest
+    verdict is now the newer run). Neither run is lost: the refused one is on a backlog
+    evidence record at once, and once the API recovers the next pass (a fresh observer, as
+    after a restart) puts both runs on the item: getItem names both heads, getItemTimeline has
+    an `amend` Event for each. Each run is recorded once. The same for a triage item the
+    release before admitted directly."""
+    from tests.fake_kernel_api import FakeItem
+
+    def amend_events(w: World, item: str) -> list[dict[str, Any]]:
+        timeline = w.observer.apis[LANE].timeline(item)
+        return [e for e in timeline if e["transition"]["name"] == "amend"]
+
+    def legacy_item(w: World) -> str:
+        head = w.github.push(w.repo, "main")
+        first = w.github.workflow_run(w.repo, w.workflow, "failure", head=head)
+        name = red_main.item_id(REPO, CI, first)
+        spec = {
+            "outcome": "main green",
+            "acceptance": [{"name": "ci", "test": "tests/test_ci.py"}],
+            "incident": {
+                "kind": "red-main",
+                "repository": REPO,
+                "workflow": CI,
+                "run": first,
+                "head": head,
+                "failed_at": "2026-01-01T00:00:00Z",
+            },
+        }
+        w.api.items[name] = FakeItem(
+            {
+                "id": name,
+                "project_id": PROJECT,
+                "lane": LANE,
+                "repository": REPO,
+                "title": "Red main",
+                "spec": spec,
+            },
+            0,
+        )
+        return name
+
+    def admitted_fix(w: World) -> str:
+        w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [a.what for a in w.observe()] == ["filed"]
+        (entry,) = triage(w.api)
+        w.api.admit_entry(entry)  # admitted, queued
+        return entry
+
+    for make in (admitted_fix, legacy_item):
+        with world() as w:
+            w.api.refused_answers = {"resume"}
+            item = make(w)
+            first_head = w.github.push(w.repo, "main")
+            first = w.github.workflow_run(w.repo, w.workflow, "failure", head=first_head)
+            w.api.unavailable["amendItem"] = 1
+            assert [(a.what, a.item, a.run) for a in w.observe()] == [
+                ("evidence-deferred", item, first)
+            ]
+            # The refused run is kept already, before any later pass.
+            assert [w.api.backlog[r]["spec"]["incident"]["run"] for r in records(w.api)] == [first]
+            newer_head = w.github.push(w.repo, "main")
+            newer = w.github.workflow_run(w.repo, w.workflow, "failure", head=newer_head)
+            acts = w.again().run_once()
+            assert sorted((a.what, a.item, a.run, a.detail) for a in acts) == sorted(
+                [
+                    ("evidence", item, first, "on the item"),
+                    ("evidence", item, newer, "on the item"),
+                ]
+            )
+            incident = w.observer.apis[LANE].item(item)["spec"]["incident"]
+            assert first_head in incident["heads"] and newer_head in incident["heads"]
+            assert sorted(r["run"] for r in incident["later_runs"]) == sorted([first, newer])
+            reasons = [e["facts"]["reason"] for e in amend_events(w, item)]
+            assert len(reasons) == 2
+            assert any(first_head in r for r in reasons) and any(newer_head in r for r in reasons)
+            kept = [w.api.backlog[r]["spec"]["incident"]["run"] for r in records(w.api)]
+            assert sorted(kept) == sorted([first, newer])
+            assert w.again().run_once() == [] and len(amend_events(w, item)) == 2
+            w.verify()
