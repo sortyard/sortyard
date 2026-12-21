@@ -37,7 +37,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.store import Items, longest_check
-from sortyard.lane.github import NO_RUN, Check, CiAdapter
+from sortyard.lane.github import NO_RUN, Check, CiAdapter, Target
 from tests.api_harness import WS, Api, FakeStarts, running_api
 from tests.pg import requires_postgres
 from tests.test_definitions_pinning import SLOW_LANE, admit_ok
@@ -455,18 +455,6 @@ def test_the_running_ceiling_is_twice_the_longest_run_between_30m_and_3h() -> No
     assert ceilings(again) == dict.fromkeys(CI_STATES, SIXTY_FOUR)
 
 
-class Hung(Fakes):
-    """The CI adapter of a run that never finishes: it takes each dispatch of checking (the
-    first, and the re-run the default asks for), and at every look at a limit the run is still
-    in progress."""
-
-    def owner(self, call: Any) -> Any:
-        if call["state"] != "checking":
-            return super().owner(call)
-        self.calls.append(call)
-        return RUN if call["cause"] == LIMIT_STATUS else SILENT
-
-
 async def hung_to_decision(k: Kernel, began: datetime) -> list[float]:
     """Move the clock a minute at a time until the item reaches decision; the minutes (from
     `began`) at which each limit passed and its default applied."""
@@ -489,15 +477,22 @@ async def hung_to_decision(k: Kernel, began: datetime) -> list[float]:
     raise AssertionError(f"never reached decision: {fakes.states()}")
 
 
-class Recording(Hung):
-    """`Hung`, whose every transition is also written by the kernel's own record step (the
-    Event Ledger and the item row), and whose decision service looks at the item over the API
-    (GET /items/{id}) when it is asked."""
+class Recording(Fakes):
+    """The CI states owned by the real CI adapter (`ci`), reading a fake GitHub on which the
+    head's required check stays in progress; every transition is also written by the kernel's
+    own record step (the Event Ledger and the item row), and the decision service looks at the
+    item over the API (GET /items/{id}) when it is asked."""
 
-    def __init__(self, ledger: Ledger, api: Api) -> None:
+    def __init__(self, ledger: Ledger, api: Api, ci: CiAdapter) -> None:
         super().__init__()
-        self.ledger, self.api = ledger, api
+        self.ledger, self.api, self.ci = ledger, api, ci
         self.seen_at_decision: list[Any] = []
+
+    def owner(self, call: Any) -> Any:
+        if call["state"] not in CI_STATES:
+            return super().owner(call)
+        self.calls.append(call)
+        return self.ci(dict(call))
 
     def record(self, event: Any) -> None:
         self.ledger.record(event)
@@ -540,7 +535,7 @@ def test_admission_starts_the_workflow_that_cuts_a_hung_run_off_at_its_ceiling(
     made, and after one limit more the item is in decision: as GET /items/{id} and its
     timeline (written by the kernel's record step) show."""
 
-    async def scenario() -> tuple[list[float], Recording, list[tuple[str, str, datetime]]]:
+    async def scenario(w: Any) -> tuple[list[float], Recording, list[tuple[str, str, datetime]]]:
         async with time_skipping_engine() as skipping:
             blocking = BlockingEngine(skipping.target)
 
@@ -557,7 +552,13 @@ def test_admission_starts_the_workflow_that_cuts_a_hung_run_off_at_its_ceiling(
                 for n, each in enumerate(minutes):
                     kept = took(each * 60, run_id=n + 1)
                     items.record_durations(REPO, "main", f"ITEM-1-h{n}", [kept])
-                fakes = Recording(Ledger(connect), api)
+                # The real CI adapter, on the fake GitHub: the item's pull request, whose
+                # required check `test` started and never ends.
+                w.fake.protect(w.repo, "main", ["test"])
+                head = w.open("ITEM-1").head
+                w.fake.check(w.repo, head, "test", None)
+                ci = CiAdapter(w.port, lambda tenant, item: Target(REPO, "main"), lambda: False)
+                fakes = Recording(Ledger(connect), api, ci)
                 owners = {s.owner: fakes.owner for s in SHIPPED.states.values() if s.owner}
                 registry = Registry()
                 register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
@@ -568,6 +569,13 @@ def test_admission_starts_the_workflow_that_cuts_a_hung_run_off_at_its_ceiling(
                     k = Kernel(skipping.engine, skipping.clock, fakes)
                     await k.idle_in(workflow_id(WS, "ITEM-1"), "checking")
                     passed = await hung_to_decision(k, began)
+                    # The decision service is asked after the transition is recorded: the
+                    # worker runs until it has looked.
+                    await until(
+                        lambda: asyncio.sleep(0, fakes.seen_at_decision),
+                        bool,
+                        "the decision service asked",
+                    )
                 finally:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
@@ -576,7 +584,8 @@ def test_admission_starts_the_workflow_that_cuts_a_hung_run_off_at_its_ceiling(
                 blocking.close()
                 next(apis, None)
 
-    passed, fakes, path = asyncio.run(scenario())
+    with world() as w:
+        passed, fakes, path = asyncio.run(scenario(w))
 
     # The item's own history up to its decision, as the API serves it: into checking, the
     # stay's default at the ceiling (the one re-run: checking again), at the limit after it
@@ -595,6 +604,10 @@ def test_admission_starts_the_workflow_that_cuts_a_hung_run_off_at_its_ceiling(
     assert len(passed) == 2, passed
     # When the decision service is asked, the item is in decision (GET /items/{id}).
     assert [seen["state"] for seen in fakes.seen_at_decision][:1] == ["decision"]
+    # Each look at a limit asked the provider whether the run was still going (`running`), and
+    # the CI adapter answered so until the ceiling.
+    looks = [c for c in fakes.calls_for("checking") if c["cause"] == LIMIT_STATUS]
+    assert looks and all(c.get("running") for c in looks), looks
     # One re-run: the run dispatched twice, at attempts 1 and 2.
     assert {c["attempt"] for c in fakes.calls_for("checking") if c["cause"] != "decision"} == {
         1,
