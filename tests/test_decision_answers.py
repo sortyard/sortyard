@@ -1428,7 +1428,7 @@ def test_flake_a_look_never_reads_green_on_a_ticket_scan_older_than_its_quaranti
         def overlapped(
             tenant: str, item: str, repository: str, real: Any = real, connect: Any = fw.connect
         ) -> dict[str, str]:
-            filed = real(tenant, item, repository)
+            filed: dict[str, str] = real(tenant, item, repository)
             with connect() as conn:  # the other look's strike two; its filing failed
                 conn.execute(
                     "UPDATE sortyard.flake_registry SET strikes = 2, quarantined_at = now()"
