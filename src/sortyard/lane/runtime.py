@@ -1090,32 +1090,7 @@ def build(
                 raise LookupError("the Job's log could not be read")
             said = full_bodies(lines)
             return next((b for b in said if hashlib.sha256(b.encode()).hexdigest() == digest), None)
-        failed: Exception | None = None
-        try:  # the kept one first, then read from the Job's pods when none is kept yet
-            kept = collector.whole_result(tenant, item, dispatch, job, digest)
-        except Exception as error:  # its pods could not be read now
-            kept, failed = None, error
-        if kept is not None:
-            return kept
-        # Read the store again: a pod's verified result may have been kept before a sibling
-        # pod's read failed; that one is the result, whatever the failure.
-        present, body = JobLogs(connect).result(tenant, item, dispatch, job, digest)
-        if body is not None:
-            return body
-        if present and failed is None:
-            return None  # its pods' results were kept apart: none of them is this one
-        # A Job collected before 0056 has nothing kept apart: its full-result line was kept in
-        # the dispatch's log as before, and is read from there, verified by the same digest.
-        bodies: list[str] = []
-        after = 0
-        with connect() as conn:
-            while page := read_log(conn, tenant, item, dispatch, after).lines:
-                bodies += full_bodies((str(line["container"]), str(line["text"])) for line in page)
-                after = int(page[-1]["seq"])
-        found = next((b for b in bodies if hashlib.sha256(b.encode()).hexdigest() == digest), None)
-        if found is None and failed is not None:
-            raise failed
-        return found
+        return kept_whole_result(connect, collector, tenant, item, dispatch, job, digest)
 
     def log_drained(
         tenant: str, item: str, dispatch: int | None, job: str, status: Any = None
@@ -1185,3 +1160,46 @@ def build(
         watch,
         scheduler.sweep,
     )
+
+
+def kept_whole_result(
+    connect: Callable[[], Any],
+    collector: LogCollector,
+    tenant: str,
+    item: str,
+    dispatch: int,
+    job: str,
+    digest: str,
+) -> str | None:
+    """A Job's whole result by the digest `digest` its termination message names, verified:
+    the one kept apart from its log (`LogCollector.whole_result`, read from the Job's pods when
+    none is kept yet); when no kept record matches that digest, whatever other pods of the Job
+    kept (the pod that named it may be gone from the listing, or the Job was collected before
+    0056), the full-result line the dispatch's kept log holds whose digest it is. None: none
+    matches (a person decides, R9); a failure to read the pods stands only when none does."""
+    failed: Exception | None = None
+    try:  # the kept one first, then read from the Job's pods when none is kept yet
+        kept = collector.whole_result(tenant, item, dispatch, job, digest)
+    except Exception as error:  # its pods could not be read now
+        kept, failed = None, error
+    if kept is not None:
+        return kept
+    # Read the store again: a pod's verified result may have been kept before a sibling
+    # pod's read failed; that one is the result, whatever the failure.
+    body = JobLogs(connect).result(tenant, item, dispatch, job, digest)[1]
+    if body is not None:
+        return body
+    # No record kept apart matches the digest asked for (whatever other pods kept: the pod
+    # that named it may have gone, or the Job was collected before 0056): its full-result
+    # line, kept in the dispatch's log as before, is read from there, verified by the same
+    # digest.
+    bodies: list[str] = []
+    after = 0
+    with connect() as conn:
+        while page := read_log(conn, tenant, item, dispatch, after).lines:
+            bodies += full_bodies((str(line["container"]), str(line["text"])) for line in page)
+            after = int(page[-1]["seq"])
+    found = next((b for b in bodies if hashlib.sha256(b.encode()).hexdigest() == digest), None)
+    if found is None and failed is not None:
+        raise failed
+    return found

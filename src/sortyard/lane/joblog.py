@@ -263,6 +263,9 @@ class LogCollector:
             running = running or not ended
             seen: dict[str, list[str]] = {}
             read = self._read(tenant, item, dispatch, name, status, final=ended, seen=seen)
+            # A whole result any read saw is kept the moment it is seen, before anything else
+            # this read found (a pod gone, a log refused) can send it round again.
+            self._keep_seen(tenant, item, dispatch, name, status, seen)
             if read is None:
                 lost = lost or ended  # its pod is gone: its last lines cannot be read
                 continue
@@ -315,6 +318,9 @@ class LogCollector:
                 answered=answered,
                 seen=seen,
             )
+            # Kept the moment this read saw it, before any other container's log is checked:
+            # a later read that no longer sees it (or sees only the summary) never loses it.
+            self._keep_seen(tenant, item, dispatch, job, status, {pod.name: seen})
             if read is None or not self._kept_to(tenant, item, dispatch, job, pod.name, reached):
                 return False
             # Every container that ran (each has ended, its result read) had its log read: one
@@ -463,6 +469,28 @@ class LogCollector:
             pod.name,
         )
         return False
+
+    def _keep_seen(
+        self,
+        tenant: str,
+        item: str,
+        dispatch: int,
+        job: str,
+        status: JobStatus | None,
+        seen: Mapping[str, Sequence[str]],
+    ) -> None:
+        """Keep apart, now, each whole result a read just saw (`seen`, by pod) whose digest is
+        the one its pod's termination message names: only a verified body is kept here, never
+        a pod's result as unavailable (that is `_keep_pod_result`'s, on a whole read), and
+        `JobLogs.keep_result` never writes over a kept body. A row that refuses it is passed
+        over: `_keep_pod_result` finds it unkept, so the Job is not collected (R4)."""
+        pods = tuple(getattr(status, "pods", ()) or ()) if status is not None else ()
+        for pod in pods:
+            bodies = seen.get(pod.name) or ()
+            named = named_digest(getattr(pod, "messages", {}).get(RESULT_CONTAINER, ""))
+            body = _matching(bodies, named) if named is not None and bodies else None
+            if named is not None and body is not None:
+                self._logs.keep_result(tenant, item, dispatch, f"{job}/{pod.name}", named, body)
 
     def _keep_job_results(
         self,
