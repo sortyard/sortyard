@@ -611,10 +611,10 @@ class FakeCluster:
         if sum(len(k.encode()) + len(str(v).encode()) for k, v in noted.items()) > ANNOTATIONS:
             return self._status(422, "Invalid", "metadata.annotations: Too long")
         payload = {**(body.get("data") or {}), **(body.get("stringData") or {})}
-        held = sum(len(k.encode()) + len(str(v).encode()) for k, v in payload.items())
+        size = sum(len(k.encode()) + len(str(v).encode()) for k, v in payload.items())
         binary = body.get("binaryData") or {}  # counted as the bytes it decodes to
-        held += sum(len(k.encode()) + len(base64.b64decode(v)) for k, v in binary.items())
-        if held > DATA:
+        size += sum(len(k.encode()) + len(base64.b64decode(v)) for k, v in binary.items())
+        if size > DATA:
             return self._status(422, "Invalid", "data: Too long")
         stored = copy.deepcopy(body)
         self._serial += 1

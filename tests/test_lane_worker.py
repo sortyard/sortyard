@@ -3976,7 +3976,7 @@ def test_a_brief_too_big_for_its_configmap_reaches_the_agent_whole(
     from tests.fake_jobs import mounted
 
     remote = make_remote(tmp_path / "remote")
-    made = {
+    made: dict[str, Any] = {
         "version": 1,
         "mode": "build",
         "tenant": TENANT,
