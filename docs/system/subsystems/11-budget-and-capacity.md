@@ -110,7 +110,8 @@ Usage today is the agent's own report: the `stats` fields in
 [`STATS`](../../../src/sortyard/kernel/trace_ids.py#L23) (input, output, cache read and cache write tokens, turns,
 tool calls, compactions, peak context, durations, command-class counts), cleaned by the worker
 and again by the kernel, written to `trace_job.result` by [`JobTraces.ended`](../../../src/sortyard/lane/traces.py#L131)
-and to spans. It is not priced, not summed and not read by any decision.
+and to spans. A Job's result also leaves them on its finished stay (`stats` in `item_run.detail`, served
+by `GET /items/{id}/runs`). It is not priced, not summed and not read by any decision.
 
 ### Timing
 

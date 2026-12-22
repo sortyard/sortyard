@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from sortyard.engine import Engine, WorkflowNotFound
-from sortyard.kernel.item import JOB_ENDED, Payload, send_outcome, workflow_id
+from sortyard.kernel.item import JOB_ENDED, JOB_STATS, Payload, send_outcome, workflow_id
 
 log = logging.getLogger("sortyard.kernel.observer")
 
@@ -57,6 +57,7 @@ class Observer:
                 detail=reply.get("detail"),
                 dispatch=int(stay["dispatch"]),
                 job_ended=reply.get(JOB_ENDED) is True,
+                stats=reply.get(JOB_STATS),
             )
         except WorkflowNotFound:
             return None  # the item's workflow ended since the stay was read

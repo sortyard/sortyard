@@ -105,6 +105,7 @@ from sortyard.kernel.item import (
     CHECK_LOG,
     ENDED,
     FLAT_LOGS,
+    JOB_STATS,
     RESULT_UNREADABLE,
     UNANSWERED_AFTER_FIX,
     UNRELATED,
@@ -2571,6 +2572,15 @@ def _failed_reason(message: str) -> str:
     return ": " + reason.strip()[:300]
 
 
+def _result_stats(message: str) -> dict[str, int]:
+    """The cleaned `stats` of a worker's result; none for a message that carries none."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return {}
+    return trace_ids.clean_stats(result.get("stats")) if isinstance(result, dict) else {}
+
+
 def _parses(message: str) -> bool:
     try:
         json.loads(message)
@@ -4142,11 +4152,17 @@ class Launcher:
         succeeded with a result that cannot be read or that the state cannot use (a message
         the kubelet cut, say), gives `ENDED` with the reason: nothing more will come from it,
         so the stay ends now and the table's default applies at once, not at the limit.
+        Whatever the outcome, the stats of the Job's result, cleaned, are beside it (JOB_STATS)
+        when it has any: the workflow keeps them on the stay the outcome ends.
         """
+        ended: list[JobStatus] = []
         with self._serial(str(stay["tenant"]), str(stay["item"])):
-            return self._observe(stay)
+            reply = self._observe(stay, ended)
+        stats = _result_stats(ended[0].message) if ended else {}
+        return {**reply, JOB_STATS: stats} if reply is not None and stats else reply
 
-    def _observe(self, stay: Payload) -> Payload | None:
+    def _observe(self, stay: Payload, ended: list[JobStatus]) -> Payload | None:
+        """`observe`, under the item's lock; the ended Job's status is added to `ended`."""
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         # An earlier Job kept by a later dispatch's launch (a container of it was still running)
         # is collected, and deleted once final, on each look of the later stay.
@@ -4175,6 +4191,7 @@ class Launcher:
         self._jobs.revoke_secret(name, self._revoke)
         if status is None:
             return None
+        ended.append(status)
         if self._traced is not None:  # kept before a failover or a cleanup deletes it
             dispatch = int(stay["dispatch"])
             first = job_name(tenant, item, dispatch)
