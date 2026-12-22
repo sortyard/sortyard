@@ -152,6 +152,37 @@ def test_case_2_the_period_and_the_project_leave_the_rest_out(api: Api) -> None:
 
 
 @requires_postgres
+def test_a_period_finer_than_the_ledgers_microseconds_is_ordered_as_asked(api: Api) -> None:
+    """Bounds are compared as given, not as rounded: a period inside one microsecond is valid
+    and empty; one that is empty or backwards by less than a microsecond is refused."""
+    items = Items(api)
+    items.built_and_reviewed("a-1", "proj-a", START - timedelta(hours=1), BUILD, None)
+    second = "2026-12-07T00:00:00"  # the build ended at exactly this instant
+    for start, end in (
+        (".0000001Z", ".0000002Z"),
+        (".0000001Z", ".00000011Z"),
+        (".0000009Z", ".000001Z"),
+        (".0000001Z", ".0000002+00:00"),
+    ):
+        reply = usage(api, **{"from": second + start, "to": second + end})
+        assert (reply.status, reply.body.get("items")) == (200, []), (start, end, reply.body)
+    reply = usage(api, **{"from": second + "Z", "to": second + ".0000001Z"})
+    assert reply.body["items"] == [row("proj-a", "building", 1, BUILD, 0)]
+    for start, end in (
+        (".0000002Z", ".0000001Z"),
+        (".0000001Z", ".00000010Z"),
+        (".0000001Z", "Z"),
+        (".0Z", "Z"),
+    ):
+        assert usage(api, **{"from": second + start, "to": second + end}).status == 400, end
+    # The same instant in another offset, and a later one that reads as earlier.
+    fine = {"from": second + ".0000001Z", "to": "2026-12-06T23:00:00.0000001-01:00"}
+    assert usage(api, **fine).status == 400
+    fine["to"] = "2026-12-06T23:00:00.0000002-01:00"
+    assert usage(api, **fine).status == 200
+
+
+@requires_postgres
 def test_case_3_a_stage_without_stats_is_listed_with_zero_sums(api: Api) -> None:
     """CASE 3: stays without stats are counted, never dropped; a stat a Job did not report is
     zero."""
@@ -171,11 +202,36 @@ def test_a_stay_interrupted_and_resumed_is_one_stay(api: Api) -> None:
     items = Items(api)
     items.item("a-1", "proj-a")
     dispatch = items.enter("a-1", "building", START)
-    items.enter("a-1", "decision", START + timedelta(hours=1), cause="request")
-    items.enter("a-1", "building", START + timedelta(hours=1), cause="decision", dispatch=dispatch)
-    assert usage(api).body["items"] == []  # still open
-    items.enter("a-1", "checking", START + timedelta(hours=2), BUILD)
+    for hour in (1, 2):  # interrupted twice
+        at = START + timedelta(hours=hour)
+        items.enter("a-1", "decision", at, cause="request")
+        assert usage(api).body["items"] == []  # the decision is pending: it may resume
+        items.enter("a-1", "building", at, cause="decision", dispatch=dispatch)
+        assert usage(api).body["items"] == []  # still open
+    items.enter("a-1", "checking", START + timedelta(hours=3), BUILD)
     assert usage(api).body["items"] == [row("proj-a", "building", 1, BUILD, 0)]
+
+
+@requires_postgres
+def test_an_interrupted_stay_ends_when_the_decision_sends_the_item_elsewhere(api: Api) -> None:
+    """A stay a request interrupted counts once the decision did not resume it, whatever its
+    stage; one that ended into a decision by itself (no request) cannot resume and counts at
+    once."""
+    items = Items(api)
+    for item, stage in (("a-1", "building"), ("a-2", "reviewing")):
+        items.item(item, "proj-a")
+        items.enter(item, stage, START)
+        items.enter(item, "decision", START + timedelta(hours=1), cause="request")
+    assert usage(api).body["items"] == []
+    items.enter("a-1", "waiting", START + timedelta(hours=2), cause="decision")
+    assert usage(api).body["items"] == [row("proj-a", "building", 0, ZERO, 1)]
+    # Answered with new work in the same stage: another dispatch, so the first stay ended.
+    items.enter("a-2", "reviewing", START + timedelta(hours=2), cause="decision")
+    ended = [row("proj-a", "building", 0, ZERO, 1), row("proj-a", "reviewing", 0, ZERO, 1)]
+    assert usage(api).body["items"] == ended
+    items.enter("a-2", "decision", START + timedelta(hours=3), REVIEW)
+    ended[1] = row("proj-a", "reviewing", 1, REVIEW, 1)
+    assert usage(api).body["items"] == ended
 
 
 @requires_postgres

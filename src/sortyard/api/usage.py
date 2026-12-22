@@ -7,11 +7,14 @@ the stays that ended in [from, to); nothing is stored. A stage is the state the 
 wait, a check or a merge has no Job, so it is no stage without stats.
 
 A stay that a request interrupted and a decision resumed is several runs of one dispatch, and
-one Job: it ends with the last of them, so the earlier ones are not counted.
+one Job: it ends with the last of them, so the earlier ones are not counted. While the decision
+on the request is pending the stay may still resume, so it has not ended: none of its runs is
+counted until the decision is made (the rule sortyard.stats_on_stay keeps, migration 0059).
 """
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from psycopg.rows import dict_row
@@ -57,13 +60,28 @@ _USAGE = (
     "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_run AS n"
     "     WHERE n.workspace_id = r.workspace_id AND n.item_id = r.item_id"
     "       AND n.dispatch = r.dispatch AND n.sequence > r.sequence)"
+    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_run AS d"
+    "     WHERE d.workspace_id = r.workspace_id AND d.item_id = r.item_id"
+    "       AND d.sequence = r.sequence + 1 AND d.left_at IS NULL"
+    "       AND d.cause = 'request' AND d.state_kind = 'decision')"
     " GROUP BY i.project_id, r.state ORDER BY i.project_id, r.state"
 )
 
 
-def _bound(req: Request, name: str) -> datetime:
+#: The fraction of a second of a bound `cutoff` takes.
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def _bound(req: Request, name: str) -> tuple[datetime, tuple[datetime, str]]:
+    """A bound at the ledger's precision (`cutoff`, for the query), and the instant exactly as
+    asked, to compare: its whole second, then its fraction's digits (without the zeros that end
+    them, digits compare as the fractions do)."""
+    asked = req.query.get(name, "")
     try:
-        return cutoff(req.query.get(name, ""))
+        bound = cutoff(asked)
+        fraction = _FRACTION.search(asked)
+        digits = fraction[1].rstrip("0") if fraction else ""
+        return bound, (cutoff(_FRACTION.sub("", asked)), digits)
     except ValueError:
         raise store.bad_request(f"{name} is required: an ISO 8601 time with its offset") from None
 
@@ -72,14 +90,12 @@ def _bound(req: Request, name: str) -> datetime:
 def get_usage(req: Request) -> Reply:
     """Per project and stage, the summed stats of the stays that ended in [from, to), and how
     many of them had none. A project-confined caller reads its own project only."""
-    project_id = req.query.get("project_id")
-    if project_id == "":
-        raise store.bad_request("project_id names a project")
-    if project_id is None:
-        project_id = req.principal.project_id
+    if "project_id" in req.blank:
+        raise store.bad_request("project_id may not be empty")
+    project_id = req.query.get("project_id", req.principal.project_id)
     in_project_scope(req.principal, project_id)
-    start, end = _bound(req, "from"), _bound(req, "to")
-    if end <= start:
+    (start, asked_start), (end, asked_end) = _bound(req, "from"), _bound(req, "to")
+    if asked_end <= asked_start:
         raise store.bad_request("to is after from")
     args = {
         "ws": req.workspace_id,

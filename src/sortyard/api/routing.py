@@ -43,7 +43,7 @@ log = logging.getLogger("sortyard.api")
 PROBLEM = "application/problem+json"
 #: Operations whose handlers see a query parameter given with an empty value (`?since=`) as
 #: given, so they refuse it as malformed (400) instead of reading it as absent.
-KEEPS_BLANK = frozenset({"listRuns", "getItemThroughput", "getProjectHandActions", "getUsage"})
+KEEPS_BLANK = frozenset({"listRuns", "getItemThroughput", "getProjectHandActions"})
 JSON = "application/json"
 BODY_TYPES = {"application/json", "application/merge-patch+json"}
 
