@@ -320,10 +320,11 @@ class Case(unittest.TestCase):
     def agent_argv(self, mode, limit="20", *args):
         return [sys.executable, str(AGENT), mode, *(["--limit", limit] if limit else []), *args]
 
-    def run_job(self, play, mode="build", findings=(), **env):
+    def run_job(self, play, mode="build", findings=(), steps=("clone", "agent", "push"), **env):
         """A build or fix Job's three containers (the real `sortyard-worker clone`, `agent` running
         this command, and `push`) on a behaviour of the fake: push's result, and what each
-        printed. `findings` are those a fix is handed to answer."""
+        printed. `findings` are those a fix is handed to answer. Fewer `steps` give the last
+        one's result, and leave the next to be run with `self.job_env`."""
         unsafe = real_worker._privileged(pathlib.Path("/proc/self/status").read_text())
         if unsafe:
             self.skipTest(f"the entry point runs no agent while holding {unsafe}")
@@ -347,7 +348,7 @@ class Case(unittest.TestCase):
             **({"answers": list(findings)} if findings else {}),
         }
         (job / "brief.json").write_text(json.dumps(brief))
-        job_env = {
+        self.job_env = {
             **self.agent_env(mode, play, **env),
             "SORTYARD_BRIEF": str(job / "brief.json"),
             "SORTYARD_WORKDIR": str(work),
@@ -355,10 +356,10 @@ class Case(unittest.TestCase):
             "SORTYARD_RESULT": str(job / "result.json"),
         }
         printed = {}
-        for step in ("clone", "agent", "push"):
+        for step in steps:
             done = subprocess.run(
                 [sys.executable, str(pathlib.Path(real_worker.__file__)), step],
-                env=job_env,
+                env=self.job_env,
                 cwd=job,
                 capture_output=True,
                 text=True,
@@ -1903,6 +1904,65 @@ class Progress(Case):
                     if more:  # the reply is whole: naming the models took none of its room
                         self.assertEqual(result["outcome"], "replied", result)
                         self.assertEqual(len(result["answers"]["reasons"]), 5)
+
+    @unittest.skipUnless(_SRC, "no sortyard checkout (SORTYARD_SRC)")
+    def test_a_log_that_cannot_be_written_does_not_hold_back_the_commits(self):
+        # R5: the stats line is only logging. Whether the push container's output is closed, full
+        # or never read (the write blocks), a build's and a fix's commits reach the work branch,
+        # those of a run stopped at its limit too.
+        def closed():
+            reader, writer = os.pipe()
+            os.close(reader)
+            return writer, None
+
+        def full():
+            return os.open("/dev/full", os.O_WRONLY), None
+
+        def unread():
+            reader, writer = os.pipe()
+            os.set_blocking(writer, False)
+            for size in (4096, 1):
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(writer, b"x" * size)
+            os.set_blocking(writer, True)
+            return writer, reader
+
+        stopped = {"FAKE_CLAUDE_MODELS": "[]", "FAKE_CLAUDE_HANG": "1", "FAKE_CLAUDE_COMMIT": "1"}
+        cases = [
+            (log, mode, "edit-commit", {})
+            for log in (closed, full, unread)
+            for mode in ("build", "fix")
+        ] + [(closed, "build", "models", stopped)]
+        before = self.git("rev-parse", BRANCH, cwd=self.origin)
+        for log, mode, play, env in cases:
+            with self.subTest(log=log.__name__, mode=mode, play=play):
+                shutil.rmtree(self.tmp / "job", ignore_errors=True)
+                self.git("update-ref", f"refs/heads/{BRANCH}", before, cwd=self.origin)
+                self.run_job(play, mode, steps=("clone", "agent"), **env)
+                writer, reader = log()
+                try:
+                    push = subprocess.Popen(
+                        [sys.executable, str(pathlib.Path(real_worker.__file__)), "push"],
+                        env=self.job_env,
+                        cwd=self.tmp / "job",
+                        stdout=writer,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        push.wait(timeout=10 if reader is not None else 60)
+                    except subprocess.TimeoutExpired:
+                        self.assertIsNotNone(reader, "only an unread log may block")
+                    finally:
+                        push.kill()
+                        push.wait()
+                finally:
+                    for end in (writer, reader):
+                        if end is not None:
+                            os.close(end)
+                head = self.git("rev-parse", "HEAD", cwd=self.tmp / "job" / "work" / "clone")
+                self.assertNotEqual(head, before)
+                self.assertEqual(self.git("rev-parse", BRANCH, cwd=self.origin), head)
 
     def test_model_names_past_what_the_worker_reads_are_counted_never_dropped_unsaid(self):
         models = agent.Models()

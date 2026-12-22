@@ -132,12 +132,13 @@ agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns
 `max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
 agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
 what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those fields
-alone, and seals them with the exit status and the answer. `push` prints them all on one line of
-the Job's log (`STATS_MARKER`), whatever becomes of the result, and the log collector keeps that
-line past the kept log's cap; it puts the numbers alone on the result as
-`stats`, a failed result's too, when they fit its budget. The size it packed them against (the
-result's bytes before them) is said only to a conformance run, on its evidence descriptor
-(`PACKED_KEY`): never into the result, whose budget it would take from, and never to the Job's
+alone, and seals them with the exit status and the answer. `push` prints them all on one line of the
+Job's log (`STATS_MARKER`) once the commits are pushed or the report failed (a log that cannot be
+written holds no work back), and the log collector keeps that line past the kept log's cap; it puts
+the numbers alone on the result as `stats`, a failed result's too, when they fit its budget. The
+size it packed them against (the result's bytes before them) is said only to a conformance run, on
+its evidence descriptor (`PACKED_KEY`): never into the result, whose budget it would take from, and
+never to the Job's
 log, whose kept-log cap is shared by every attempt of the dispatch and is the room a review's
 whole record needs (R9). `_fit` may shorten the result afterwards, so a judge of the packing
 (sortyard.harness.conformance) reads that size rather than rebuilding it. Nothing else of the
@@ -2379,6 +2380,15 @@ class Reported(WorkerError):
         self.pushed = getattr(error, "pushed", None)
 
 
+def _log_stats(stats: Mapping[str, Any]) -> None:
+    """Print the run's stats on their line of the Job's log (`STATS_MARKER`). Called once the
+    agent's commits are pushed, so a log that is closed, full or not read (a write that blocks)
+    cannot hold them back; a write that fails loses the line alone, never the result."""
+    if stats:
+        with contextlib.suppress(OSError, ValueError):  # ValueError: a closed file
+            print(STATS_MARKER + json.dumps(stats, separators=(",", ":")), flush=True)
+
+
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Wait for the agent to end, then report (`_report`), with the agent's stats. Every
     result after the sentinel's seal held, a failed one too, says the agent ran (`ran`): its
@@ -2389,13 +2399,13 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
     status, answer, stats, need, given = _sealed(brief, work, key)
-    if stats:  # before the report, so however it ends or is packed the log says the run's stats
-        print(STATS_MARKER + json.dumps(stats, separators=(",", ":")), flush=True)
     try:
         result = _report(brief, work, state, record, status, answer, need)
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
+    finally:
+        _log_stats(stats)  # however the report ended; never before it (R5)
     ran = {**result, "ran": True}
     if brief.get("mode") in NONCODE_WORKS and given is not None:
         # The brief digest the agent container sealed with the answer: the brief the agent was

@@ -497,6 +497,10 @@ def play_it():
         # The main agent's messages, each naming its model (FAKE_CLAUDE_MODELS, in order), and
         # one of a subagent on another model. Then another process, holding this one's output,
         # writes an assistant message of its own there: whole, and with no parent.
+        if os.environ.get("FAKE_CLAUDE_COMMIT"):
+            pathlib.Path("work.txt").write_text("the work\n")
+            git("add", "--all")
+            git("commit", "--quiet", "-m", "the agent's own commit")
         said = {"type": "text", "text": "Working."}
         for number, model in enumerate(json.loads(os.environ["FAKE_CLAUDE_MODELS"])):
             print(assistant(f"msg_m{number}", said, model), flush=True)
