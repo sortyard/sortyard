@@ -256,22 +256,57 @@ def test_two_retries_at_once_get_the_same_job() -> None:
             assert lost.status == 503, lost.body
             item = lost.body["item_id"]
             begun = len(starts.started)
-            reached, go = threading.Event(), threading.Event()
-            starts.held = (reached, go)
             starts.reads_lost = int(first_status == 503)
-            with ThreadPoolExecutor(2) as pool:
-                try:
-                    first = pool.submit(api.ws, "POST", "/adhoc-jobs", "operator", job)
-                    assert reached.wait(10)
-                    second = pool.submit(api.ws, "POST", "/adhoc-jobs", "operator", job)
-                    waits(api, second)
-                finally:
-                    go.set()
-                one, two = first.result(), second.result()
+            one, two = two_at_once(api, starts, job)
             assert one.status == first_status, one.body
             assert one.body["id" if first_status == 201 else "item_id"] == item
             assert (two.status, two.body["id"]) == (201, item), two.body
             assert len(starts.started) == begun
+
+
+@requires_postgres
+def test_a_retry_that_waited_is_answered_with_the_committed_job() -> None:
+    """The retry that waited while another finished the job gets that job, sending the engine
+    nothing, whether the engine is away or loses its answer by then, or the item was changed
+    since. A refusal would have its caller post again, which starts a second workflow."""
+    renamed = (
+        "CREATE FUNCTION sortyard.test_renamed() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN NEW.title := 'Renamed since'; RETURN NEW; END $$;"
+        " CREATE TRIGGER test_renamed BEFORE INSERT ON sortyard.item"
+        " FOR EACH ROW EXECUTE FUNCTION sortyard.test_renamed()"
+    )
+    starts = Starts()
+    for api, job in on(starts):
+        for since in ("down", "lost", "renamed"):
+            starts.next = ["lost"]
+            lost = api.ws("POST", "/adhoc-jobs", "operator", job)
+            assert lost.status == 503, lost.body
+            item = lost.body["item_id"]
+            sent = list(starts.sent)
+            if since == "renamed":  # as if a person had, right after the first retry's commit
+                with api.db() as conn:
+                    conn.execute(renamed)
+            else:  # the first retry reads its start back and sends none: only a second would
+                starts.next = [since]
+            one, two = two_at_once(api, starts, job)
+            assert (one.status, one.body["id"]) == (201, item), one.body
+            assert (two.status, two.body) == (201, one.body), two.body
+            assert starts.sent == sent
+
+
+def two_at_once(api: Api, starts: Starts, job: dict[str, str]) -> tuple[Any, Any]:
+    """The answers to `job` posted twice, the second while the first holds its admission."""
+    reached, go = threading.Event(), threading.Event()
+    starts.held = (reached, go)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            first = pool.submit(api.ws, "POST", "/adhoc-jobs", "operator", job)
+            assert reached.wait(10)
+            second = pool.submit(api.ws, "POST", "/adhoc-jobs", "operator", job)
+            waits(api, second)
+        finally:
+            go.set()
+        return first.result(), second.result()
 
 
 def waits(api: Api, posted: Future[Any]) -> None:

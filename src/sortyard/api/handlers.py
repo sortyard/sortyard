@@ -4113,7 +4113,12 @@ def create_adhoc_job(req: Request) -> Reply:
         "acceptance": [{"name": "a report that answers the prompt", "test": "artifact:report"}],
     }
     lists: dict[str, list[str]] = {key: [] for key in _ADMIT_LISTS}
-    text["id"] = unfinished_job(req, text, lists, spec) or text["id"]
+    unfinished = unfinished_job(req, text, lists, spec)
+    if unfinished is not None:
+        text["id"] = unfinished
+        if finished_meanwhile(req, unfinished):
+            asked = admission_of(req, text, lists, spec, lane)
+            return Reply(201, admitted_doc(asked))
     try:
         _, admitted = admit(req, text, lists, spec)
     except ApiError as refused:
@@ -4165,9 +4170,10 @@ def unfinished_job(
 
     Of several, one that can be finished now comes first: started with this installation's
     workflow markers, and not held by another request (admission's lock, taken here until the
-    transaction ends). With none free the first is still the answer: admission waits for its
-    lock, then finishes it or answers it as the other request left it. One started with other
-    markers is admission's to refuse (`conflicting`, 409 different_markers)."""
+    transaction ends). With none free the first is still the answer: the caller waits for its
+    lock (`finished_meanwhile`), then answers it as the other request committed it, or finishes
+    it. One started with other markers is admission's to refuse (`conflicting`, 409
+    different_markers)."""
     if req.kernel is None or not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
         return None
     lane = req.kernel.lanes.get(text["lane"])
@@ -4198,6 +4204,20 @@ def unfinished_job(
         if finished is None:
             return item
     return next(iter([*current, *others]), None)
+
+
+def finished_meanwhile(req: Request, item: str) -> bool:
+    """Whether another request committed the job `unfinished_job` gave, asked once this request
+    holds admission's lock on its id (waited for here, kept until the transaction ends). Such a
+    job is this request's answer as committed, never admitted again: admission would ask the
+    engine to start it once more, or compare it with what the item has become since, and a
+    refusal there would tell the caller to post again, when no pin is left to find: a second
+    job."""
+    req.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{req.workspace_id}:{item}",)
+    )
+    known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
+    return req.conn.execute(known, (req.workspace_id, item)).fetchone() is not None
 
 
 AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]
@@ -4668,6 +4688,20 @@ def admission_of(
     )
 
 
+def admitted_doc(asked: admission.Admission) -> Doc:
+    """An admitted item as admission answers it."""
+    return {
+        "id": asked.item,
+        "project_id": asked.project,
+        "lane": asked.lane,
+        "repository": asked.repository,
+        "base": asked.base,
+        "needs": list(asked.needs),
+        "blocked_by": sorted(set(asked.blocked_by)),
+        "workflow_id": workflow_id(asked.tenant, asked.item),
+    }
+
+
 def admit(
     req: Request,
     text: Mapping[str, Any],
@@ -4810,16 +4844,7 @@ def admit(
         raise ApiError(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"
         ) from None
-    admitted = {
-        "id": asked.item,
-        "project_id": asked.project,
-        "lane": asked.lane,
-        "repository": asked.repository,
-        "base": asked.base,
-        "needs": list(asked.needs),
-        "blocked_by": sorted(set(asked.blocked_by)),
-        "workflow_id": workflow_id(req.workspace_id, asked.item),
-    }
+    admitted = admitted_doc(asked)
     if created:
         # Who admitted the item and for whom: the AuditLog entry and the ledger Event, with the
         # same two parties (SY-DEC-028 (4).4). Admitting is no hand (exit_report.hands_of).
