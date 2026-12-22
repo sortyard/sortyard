@@ -39,7 +39,7 @@ Outside:
 | **Trace id on reads** | `getItem` and `getItemLog` return `trace_id`; the worker prints `trace_id=… span_id=…` in its log. | [`getItem`](../../../spec/openapi.json#L16956) ([handler](../../../src/sortyard/api/handlers.py#L2716)), [`getItemLog`](../../../src/sortyard/api/handlers.py#L1809), [`worker.py`](../../../src/sortyard/services/worker.py#L2063) |
 | **Safe span attributes** | An attribute is a name, a number or a flag. A string that is not a short name, or that the redaction would change, is left out. Prompts, findings, log text and tokens cannot reach the collector. | [`attribute`](../../../src/sortyard/telemetry.py#L74) |
 | **Non-blocking export** | A bounded outbox (4096 spans) flushed every 5 s in batches of 256; a failed batch is requeued; only a full outbox drops (oldest first, counted). No redirect followed. | [`Tracer`](../../../src/sortyard/telemetry.py#L153), [`flush`](../../../src/sortyard/telemetry.py#L229), [`_export`](../../../src/sortyard/telemetry.py#L281) |
-| **Kept, masked Job log** | Each dispatch's container lines, masked once as a block, kept in order with container and print time, capped at 2 MiB with a marker line; ends `complete` or `incomplete`. | [`LogCollector`](../../../src/sortyard/lane/joblog.py#L165), [`LOG_CAP`](../../../src/sortyard/kernel/store.py#L545); [`getItemLog`](../../../spec/openapi.json#L18276) ([handler](../../../src/sortyard/api/handlers.py#L1780)); CLI [`sortyard logs`](../../../src/sortyard/services/cli.py) |
+| **Kept, masked Job log** | Each dispatch's container lines, masked once as a block, kept in order with container and print time, capped at 2 MiB with a marker line (each Job's stats line is kept after it); ends `complete` or `incomplete`. | [`LogCollector`](../../../src/sortyard/lane/joblog.py#L165), [`LOG_CAP`](../../../src/sortyard/kernel/store.py#L545); [`getItemLog`](../../../spec/openapi.json#L18276) ([handler](../../../src/sortyard/api/handlers.py#L1780)); CLI [`sortyard logs`](../../../src/sortyard/services/cli.py) |
 
 ## Abstractions it depends on
 
@@ -169,7 +169,7 @@ Only the kernel exports traces. The API, red-main and engine export none.
 | No OTLP endpoint | none; no span is built | no | no |
 | Bad `SORTYARD_OTLP_PROXY` | kernel exits 2 at start | API still serves | no |
 | Pod gone before its log was read | `getItemLog` `incomplete: true`; `sortyard logs --follow` exits 3 | **Not verified** | no |
-| Log over 2 MiB per dispatch | `truncated`, one marker line last | as API | no |
+| Log over 2 MiB per dispatch | `truncated`, one marker line, then each Job's stats line | as API | no |
 | Kubernetes API error | none; `JobsError` names request and status in the kernel log; the Job is kept for the next look | item stays in state | no |
 | Job hits `activeDeadlineSeconds` | the Job fails; the observer ends the stay at once through `@ended` on the table's failure route ([`_observe`](../../../src/sortyard/lane/worker.py#L2162)), not at the stay's limit. `timed-out` is only the trace's classification ([`DEADLINE_REASON`](../../../src/sortyard/lane/traces.py#L55)) | item moves on | no |
 | Engine not answering at kernel start | `wait-engine` init container fails; pod restarts | API answers 503 `engine` on admission | no |

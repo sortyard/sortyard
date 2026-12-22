@@ -143,7 +143,7 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.providers import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
-from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
+from sortyard.services.worker import STATS_LIMIT, AttestedOutput  # noqa: E402  (the path is checked first)
 
 TOKEN_ENV = MODEL_CREDENTIAL_ENV[0]  # "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
@@ -235,7 +235,9 @@ TOOLS = frozenset(
     }
 )
 STAT_MAX = 10**12  # sortyard STAT_MAX: the largest number the worker keeps
-MODELS_LIMIT = 512  # sortyard MODELS_LIMIT: bytes of JSON the worker keeps of the model names
+# Bytes of JSON the model names may take of the stats file, whose numbers need far less than the
+# rest of what the worker reads of it (STATS_LIMIT).
+MODELS_LIMIT = STATS_LIMIT - 8192
 USAGE_STATS = {  # Claude Code's usage field: the stats name of its total
     "input_tokens": "input_tokens",
     "output_tokens": "output_tokens",
@@ -801,7 +803,73 @@ def tail(text: str) -> str:
     return scrub(text.strip())[-TAIL:]
 
 
-class Progress:
+class Events:
+    """The events in a stream of Claude Code's output, a line at a time as it comes. Nothing it is
+    given can raise out of `write`, so it can never change how the run ends (R5). Memory is
+    bounded: one unfinished line of at most `LINE_LIMIT` bytes."""
+
+    def __init__(self) -> None:
+        self._pending, self._skipping = b"", False
+
+    def write(self, data: bytes) -> int:
+        try:
+            lines = (self._pending + data).split(b"\n")
+            self._pending = lines.pop()
+            for line in lines:
+                if not self._skipping and len(line) <= LINE_LIMIT:
+                    self._line(line)
+                self._skipping = False
+            if len(self._pending) > LINE_LIMIT:  # too long to be an event worth reading
+                self._pending, self._skipping = b"", True
+        except Exception:
+            self._pending, self._skipping = b"", True
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def _line(self, line: bytes) -> None:
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(event, Mapping):
+            self._event(event)
+
+    def _event(self, event: Mapping[str, Any]) -> None:
+        raise NotImplementedError
+
+
+class Models(Events):
+    """The model names on the main agent's assistant messages, as the stream says them (a
+    credential in one masked). It is given Claude Code's own attested output alone (the `own` of
+    `AttestedOutput`), never what another process wrote there. Names past `MODELS_LIMIT` bytes,
+    which the worker would not read, are counted in `left_out`, for the log to say."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: set[str] = set()
+        self.left_out = self._size = 0
+
+    def _event(self, event: Mapping[str, Any]) -> None:
+        message = event.get("message")
+        if event.get("type") != "assistant" or not isinstance(message, Mapping):
+            return
+        name = message.get("model")
+        if event.get("parent_tool_use_id") is not None or not isinstance(name, str) or not name:
+            return  # a subagent's message, or one that names no model
+        name = scrub(name)
+        if name in self.names:
+            return
+        size = len(json.dumps(name)) + 2  # and its separator
+        if self._size + size > MODELS_LIMIT:
+            self.left_out += 1
+            return
+        self._size += size
+        self.names.add(name)
+
+
+class Progress(Events):
     """Claude Code's events, read as they come (the `echo` of `AttestedOutput`): one line on
     standard error for each tool call and each compaction, which the worker's kept log and the
     container's log show while it runs (I123: nobody can tell working from looping or stuck
@@ -813,38 +881,20 @@ class Progress:
     output, its own or not, so it is shown and counted but never read for the answer, which
     comes from the attested output only; and nothing it is given can raise out of `write`, so
     it can never change how the run ends (R5). Memory is bounded: one unfinished line of at most
-    `LINE_LIMIT` bytes, the current message's usage and `MODELS_LIMIT` bytes of model names.
+    `LINE_LIMIT` bytes and the current message's usage.
     """
 
     def __init__(self, began: float, out: Any = None, clock: Any = time.monotonic) -> None:
+        super().__init__()
         self._began, self._out, self._clock = began, out, clock
         self._ended: float | None = None
-        self._pending, self._skipping = b"", False
         self._message: str | None = None
         self._usage: dict[str, int] = {}  # the current message's usage, counted when it ends
         self.turns = self.tool_calls = self.compactions = self.peak_context = 0
         self.tokens = dict.fromkeys(USAGE_STATS.values(), 0)
-        self.models: list[str] = []  # the names the main agent's messages carry, sorted
         self.commands = {kind: [0, 0.0, 0] for kind in COMMAND_CLASSES}  # calls, seconds, failed
         self._timing: dict[str, tuple[str, float]] = {}  # tool call id: class, start
         self._dropped: dict[str, str] = {}  # id: class of a call no longer timed, for its result
-
-    def write(self, data: bytes) -> int:
-        try:
-            lines = (self._pending + data).split(b"\n")
-            self._pending = lines.pop()
-            for line in lines:
-                if not self._skipping and len(line) <= LINE_LIMIT:
-                    self._event(line)
-                self._skipping = False
-            if len(self._pending) > LINE_LIMIT:  # too long to be an event worth reading
-                self._pending, self._skipping = b"", True
-        except Exception:
-            self._pending, self._skipping = b"", True
-        return len(data)
-
-    def flush(self) -> None:
-        pass
 
     def stop(self) -> None:
         """The run has ended (its output is read to the end, or its limit passed): a command
@@ -866,13 +916,7 @@ class Progress:
             self.tokens[name] = min(STAT_MAX, self.tokens[name] + value)
         self._usage = {}
 
-    def _event(self, line: bytes) -> None:
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            return
-        if not isinstance(event, Mapping):
-            return
+    def _event(self, event: Mapping[str, Any]) -> None:
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "compact_boundary":
             self.compactions += 1
@@ -890,8 +934,6 @@ class Progress:
             self._end_message()
             self._message = ident
             self.turns += 1
-        if event.get("parent_tool_use_id") is None:  # the main agent's, not a subagent's
-            self._model(message.get("model"))
         usage = message.get("usage")
         if isinstance(usage, Mapping):
             seen = {name: _bounded(usage.get(key)) for key, name in USAGE_STATS.items()}
@@ -914,14 +956,6 @@ class Progress:
                     self._started(block.get("id"), kind)
                     shown = f"Bash {kind.replace('_', '-')}"
                 self.say(f"tool {shown}")
-
-    def _model(self, name: object) -> None:
-        """Keep a model name as the stream says it (a credential in it masked); one that would
-        take the names past `MODELS_LIMIT` is left out, so the stats file stays readable."""
-        if isinstance(name, str) and name:
-            names = sorted({*self.models, scrub(name)})
-            if len(json.dumps(names)) <= MODELS_LIMIT:
-                self.models = names
 
     def _started(self, ident: object, kind: str) -> None:
         self.commands[kind][0] += 1
@@ -949,12 +983,11 @@ class Progress:
                 if kind is not None and block.get("is_error") is True:  # a non-zero exit
                     self.commands[kind][2] += 1
 
-    def stats(self, result: Mapping[str, Any] | None, ran: float) -> dict[str, Any]:
+    def stats(self, result: Mapping[str, Any] | None, ran: float) -> dict[str, int]:
         """The run's numbers for the worker (sortyard STATS): the counts seen, and what the
-        attested result event says of turns, tokens and time when there is one; and `models`,
-        the model names seen, when there are any."""
+        attested result event says of turns, tokens and time when there is one."""
         self._end_message()
-        found: dict[str, Any] = {
+        found = {
             "turns": self.turns,
             "tool_calls": self.tool_calls,
             "compactions": self.compactions,
@@ -980,8 +1013,6 @@ class Progress:
         for key, name in USAGE_STATS.items():
             if isinstance(usage, Mapping) and (value := _bounded(usage.get(key))) is not None:
                 found[name] = value
-        if self.models:
-            found["models"] = list(self.models)
         return found
 
 
@@ -1261,9 +1292,11 @@ def run_attested(
     limit: float,
     home: pathlib.Path,
     echo: Any = None,
+    own: Any = None,
 ) -> tuple[int, str, str]:
     """Run an agent CLI on `prompt` under the time limit: its exit status, its own attested
-    standard output, and its standard error (only shown, never read for the answer)."""
+    standard output, and its standard error (only shown, never read for the answer). `echo` is written
+    everything put on that output as it comes; `own`, the CLI's own attested pieces alone."""
     adopt_orphans()
     # The prompt and the agent's standard error are files; its answer is not (see the module
     # documentation). Neither file is read for the answer: standard error is only shown.
@@ -1274,7 +1307,7 @@ def run_attested(
         with (
             files["in"].open("rb") as stdin,
             files["err"].open("wb") as err,
-            AttestedOutput(echo=echo, limit=OUTPUT_LIMIT) as output,
+            AttestedOutput(echo=echo, limit=OUTPUT_LIMIT, own=own) as output,
         ):
             try:
                 child = subprocess.Popen(
@@ -1337,10 +1370,10 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
         notes += [CI_SERVICES_NOTE, *([PROC_NOTE] if "PID namespace" in kind else [])]
     prompt = "\n\n".join([prompt.rstrip(), *notes]) + "\n"
     began = time.monotonic()
-    progress, result = Progress(began), None
+    progress, models, result = Progress(began), Models(), None
     try:
         status, said, complained = run_attested(
-            "Claude Code", argv, env, prompt, limit, home, echo=progress
+            "Claude Code", argv, env, prompt, limit, home, echo=progress, own=models
         )
         result = result_event(said)
     finally:
@@ -1356,7 +1389,9 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
             progress.say(
                 f"ended: {found['tool_calls']} tool calls, {found['compactions']} compactions"
             )
-            write_stats(found)
+            if models.left_out:
+                progress.say(f"model names left out of the stats, too long: {models.left_out}")
+            write_stats({**found, **({"models": sorted(models.names)} if models.names else {})})
         except Exception as error:
             print(
                 f"estate-agent: the run's stats were not kept: {type(error).__name__}",

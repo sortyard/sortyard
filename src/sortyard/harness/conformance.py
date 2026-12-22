@@ -318,27 +318,24 @@ def _size(result: Mapping[str, Any]) -> int:
 
 
 def _packed(
-    result: Mapping[str, Any], stats: Mapping[str, Any], at: int | None = None
-) -> dict[str, Any] | None:
+    result: Mapping[str, Any], stats: Mapping[str, int], at: int | None = None
+) -> dict[str, int] | None:
     """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
     them when they fit its budget, else without the command-class numbers (`cmd_*`), else
-    without the model names too, else none. Measured at `at`, the size the push step says it
-    packed them against (`PACKED_KEY`, on its evidence descriptor), since `_fit` may have
-    shortened the result after; without it, on the result without its stats and the branch the
-    worker adds after."""
+    none. Measured at `at`, the size the push step says it packed them against (`PACKED_KEY`,
+    on its evidence descriptor), since `_fit` may have shortened the result after; without it,
+    on the result without its stats and the branch the worker adds after."""
     from sortyard.services.worker import RESULT_BUDGET
 
     base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
     if at is None:
         at = _size(base)
 
-    def fits(kept: Mapping[str, Any]) -> bool:
+    def fits(kept: Mapping[str, int]) -> bool:
         # `{...}` packed with `,"stats":{...}` before its closing brace.
         return at + len(',"stats":') + _size(kept) <= RESULT_BUDGET
 
-    base_stats = {k: v for k, v in stats.items() if not k.startswith("cmd_")}
-    numbers = {k: v for k, v in base_stats.items() if k != MODELS}
-    for kept in (dict(stats), base_stats, numbers):
+    for kept in (dict(stats), {k: v for k, v in stats.items() if not k.startswith("cmd_")}):
         if not kept:
             return None
         if fits(kept):
@@ -383,7 +380,7 @@ def _judge(
     for name in evidence.get("rejected") or ():
         why = "is not a stats name" if name not in STATS else "is not a whole number in range"
         if name == MODELS:
-            why = "is not a list of names within its limit"
+            why = "is not a list of names"
         breaches.append(f"stats field {name} {why}")
     disposition = evidence.get("stats")
     if disposition == "unreadable":
@@ -428,9 +425,10 @@ def _judge(
             breaches.append("the capacity result's reset is not the line's, in UTC")
 
     # Stats: the command's accepted numbers under the worker's own (which take precedence),
-    # packed as the worker packs a result.
+    # packed as the worker packs a result (the model names are on its stats line alone).
     own = evidence.get("own")
     merged = {**accepted, **(own if isinstance(own, Mapping) else {})}
+    merged.pop(MODELS, None)
     stats = result.get("stats")
     carried = dict(stats) if isinstance(stats, Mapping) else None
     at = seen.get("packed_at")

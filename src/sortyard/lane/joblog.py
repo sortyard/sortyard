@@ -20,7 +20,9 @@ assignment whose value is on the next line) and a line not ended yet are held ba
 the next read gives their rest; the cursor is the last line kept, so a collector that restarts
 reads them again from the pod and keeps no state of its own. Held lines are bounded
 (`HOLD_LINES`, `HOLD_BYTES`): past that, and once the Job has ended, everything is masked and
-kept. A dispatch keeps at most `LOG_CAP` bytes (sortyard.kernel.store), then one marker line.
+kept. A dispatch keeps at most `LOG_CAP` bytes (sortyard.kernel.store), then one marker line,
+and after it only the stats line each Job's push container prints (STATS_MARKER: the run's
+numbers and the models it used), so the item's log says them however much the Job printed.
 
 A whole result the push container prints on its full-result line (FULL_MARKER, named by its
 digest in the pod's own termination message when the message could not carry it) is kept
@@ -52,7 +54,14 @@ from typing import Any
 
 from sortyard.kernel.store import WORKER_OWNERS, Cursor, JobLogs
 from sortyard.lane.jobs import RESULT_CONTAINER, RUNNING, Jobs, JobStatus, PodResult, result_line
-from sortyard.lane.worker import FAILOVERS, FULL_MARKER, full_bodies, item_label, job_name
+from sortyard.lane.worker import (
+    FAILOVERS,
+    FULL_MARKER,
+    STATS_MARKER,
+    full_bodies,
+    item_label,
+    job_name,
+)
 
 log = logging.getLogger("sortyard.lane.joblog")
 
@@ -421,6 +430,20 @@ class LogCollector:
                 into[step] = cursor
             if cursor is not None:
                 kept += self._logs.keep(tenant, item, dispatch, key, step, was, lines, cursor)
+        # After every container's lines: whichever of them reached the cap, the log is cut now.
+        return kept + self._keep_stats(tenant, item, dispatch, read)
+
+    def _keep_stats(self, tenant: str, item: str, dispatch: int, read: Mapping[str, str]) -> int:
+        """Keep, on a log cut at its cap, the stats line the push container printed in `read`
+        (`JobLogs.keep_past_cap`: once, and nothing on a log not cut). How many were kept."""
+        kept = 0
+        # The last piece is a line not ended yet, or empty: read whole next time.
+        for piece in read.get(RESULT_CONTAINER, "").split("\n")[:-1]:
+            at, text = stamped(piece)
+            if at is not None and text.startswith(STATS_MARKER):
+                kept += self._logs.keep_past_cap(
+                    tenant, item, dispatch, RESULT_CONTAINER, at, self._mask(text)
+                )
         return kept
 
     def _keep_pod_result(
@@ -552,8 +575,8 @@ class LogCollector:
     ) -> None:
         """A log cut at its cap keeps no more lines, but each Job of it that has ended since
         (and was not read to its end yet) has its whole results kept apart
-        (`_keep_job_results`), is audited, and is then marked read to its end: nothing else it
-        printed is kept, by design."""
+        (`_keep_job_results`), is audited, has its stats line kept (`_keep_stats`), and is then
+        marked read to its end: nothing else it printed is kept, by design."""
         for name in self._chain(tenant, item, dispatch):
             if name in drained:
                 continue
@@ -563,6 +586,9 @@ class LogCollector:
             if self._keep_job_results(tenant, item, dispatch, name, status):
                 if self._audit is not None:  # as `collect` does: audited, then marked (R4)
                     self._audit(tenant, item, name)  # raises: not marked, read again
+                for pod in status.pods:  # raises too when a log cannot be read now
+                    read = self._jobs.logs(name, {}, READ_CAP, pod=pod.name)
+                    self._keep_stats(tenant, item, dispatch, read or {})
                 self._logs.drained(tenant, item, dispatch, name)
 
     def whole_result(

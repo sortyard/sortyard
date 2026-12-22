@@ -12,7 +12,6 @@ The sender is `sortyard.telemetry`, outside the kernel.
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -42,10 +41,10 @@ STATS = (
     *(f"cmd_{kind}_{what}" for kind in COMMAND_CLASSES for what in ("calls", "seconds", "failed")),
 )
 STAT_MAX = 10**12
-# The models the run's messages named: a list of names, at most MODELS_LIMIT bytes as JSON. The
-# worker keeps it in its result, which the Job's log shows; the traces read numbers only.
+# The models the run's messages named: a list of names. The worker says it on its stats line in
+# the Job's log, never in its result, whose budget it could not be held to; the traces read
+# numbers only.
 MODELS = "models"
-MODELS_LIMIT = 512
 
 
 def clean_stats(raw: Any) -> dict[str, int]:
@@ -59,12 +58,11 @@ def clean_stats(raw: Any) -> dict[str, int]:
 
 def clean_models(raw: Any) -> list[str]:
     """The model names in `raw`'s `MODELS`, distinct and sorted; none when it is not a list of
-    names within `MODELS_LIMIT`. The names are not checked against any known model."""
+    names. The names are not checked against any known model."""
     names = raw.get(MODELS) if isinstance(raw, Mapping) else None
     if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
         return []
-    names = sorted(set(names))
-    return names if len(json.dumps(names)) <= MODELS_LIMIT else []
+    return sorted(set(names))
 
 
 def _digest(*parts: str) -> bytes:

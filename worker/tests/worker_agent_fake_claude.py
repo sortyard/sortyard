@@ -495,12 +495,18 @@ def play_it():
         answer("Done.")
     if play == "models":
         # The main agent's messages, each naming its model (FAKE_CLAUDE_MODELS, in order), and
-        # one of a subagent on another model.
+        # one of a subagent on another model. Then another process, holding this one's output,
+        # writes an assistant message of its own there: whole, and with no parent.
         said = {"type": "text", "text": "Working."}
         for number, model in enumerate(json.loads(os.environ["FAKE_CLAUDE_MODELS"])):
             print(assistant(f"msg_m{number}", said, model), flush=True)
         print(assistant("msg_sub", said, "claude-haiku-5-5", parent="toolu_9"), flush=True)
-        answer("Done.")
+        forged = assistant("msg_forged", said, "forged-by-another-process")
+        subprocess.run([sys.executable, "-c", f"print({forged!r}, flush=True)"], check=True)
+        if os.environ.get("FAKE_CLAUDE_HANG"):
+            (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
+            time.sleep(60)
+        answer(os.environ.get("FAKE_CLAUDE_ANSWER", "Done."))
     if play == "events-then-limit":
         # A failure with no result: events, then the limit message as a plain line, exit 1.
         print(tool_use("msg_e1", "Bash", 1), flush=True)

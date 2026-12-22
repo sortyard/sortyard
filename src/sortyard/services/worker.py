@@ -127,12 +127,14 @@ workspace, outside the clone; owner intent I123, the traces addendum): one JSON 
 numbers, by the names in `sortyard.telemetry.STATS` (turns, tool calls, compactions, peak
 context tokens, input, output and cache tokens, its duration in milliseconds, and the turn and
 tool-call limits it ran with), and `models`, the names of the models it ran on (a list of text,
-at most `MODELS_LIMIT` bytes, masked). Without it the worker still records what it knows itself: the
+masked). Without it the worker still records what it knows itself: the
 agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns` and
 `max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
 agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
 what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those fields
-alone, and seals them with the exit status and the answer; `push` puts them on the result as
+alone, and seals them with the exit status and the answer. `push` prints them all on one line of
+the Job's log (`STATS_MARKER`), whatever becomes of the result, and the log collector keeps that
+line past the kept log's cap; it puts the numbers alone on the result as
 `stats`, a failed result's too, when they fit its budget. The size it packed them against (the
 result's bytes before them) is said only to a conformance run, on its evidence descriptor
 (`PACKED_KEY`): never into the result, whose budget it would take from, and never to the Job's
@@ -216,7 +218,7 @@ LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 DEADLINE_ENV = "SORTYARD_DEADLINE"
 # Where the agent command may write its stats (in the workspace, never the clone), and the most
 # of it that is read.
-STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 4096
+STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 256 << 10
 # Opt-in, a conformance run only: the descriptor `agent` reports what it observed on.
 EVIDENCE_FD_ENV = "SORTYARD_CONFORMANCE_FD"
 _TRACE_ID, _SPAN_ID = re.compile(r"[0-9a-f]{32}"), re.compile(r"[0-9a-f]{16}")
@@ -249,6 +251,10 @@ WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
+# The line of the Job's log that carries the run's stats whole, the model names among them: one
+# JSON object after it. Printed by `push` alone (sortyard.lane.worker.STATS_MARKER; a test holds
+# them equal), and bounded by `STATS_LIMIT`.
+STATS_MARKER = "sortyard-worker: stats "
 # The key a Job attempt's credential-use record is sealed with: minted by the launcher for that
 # attempt and given to `clone` and `push` only (sortyard.lane.worker.START_KEY_ENV; a test holds
 # them equal). `clone` hands it to `agent` as the sentinel's key, which the agent command cannot
@@ -489,17 +495,17 @@ def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dic
 
 
 def _with_stats(result: dict[str, Any], stats: Mapping[str, Any] | None) -> dict[str, Any]:
-    """`result` with the agent's `stats`, when there are some and they fit its budget. When
+    """`result` with the numbers of the agent's `stats` (the model names are on the stats line
+    alone), when there are some and they fit its budget. When
     they do not, the command-class numbers (`cmd_*`) go first, so the rest is kept as it was
-    before they were added, then the model names; when that does not fit either, no stats. When
-    there are stats, the size they were packed against is kept for `main` to send to
-    a conformance run (`PACKED_KEY`), never added to the result or printed to the Job's log."""
+    before they were added; when that does not fit either, no stats. When there are stats, the
+    size they were packed against is kept for `main` to send to a conformance run (`PACKED_KEY`),
+    never added to the result or printed to the Job's log."""
+    stats = {key: value for key, value in (stats or {}).items() if key != MODELS}
     if stats:
         _PACKED_AT[:] = [_size(result)]
     if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
         stats = {key: value for key, value in stats.items() if not key.startswith("cmd_")}
-    if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
-        stats = {key: value for key, value in stats.items() if key != MODELS}
     if not stats or _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
         return result
     if isinstance(result, Whole):  # the whole result stays beside it, for `main` to print
@@ -1459,7 +1465,9 @@ class AttestedOutput:
     read and never joins two writers' pieces in one read, and a writer can claim another's pid
     only with CAP_SYS_ADMIN over our pid namespace. Only the child's own pieces are kept; what
     other processes write there (ones the child gave the socket to, or that took it) goes to
-    `echo` if one is given, and is never part of what `collect` returns.
+    `echo` if one is given, and is never part of what `collect` returns. `own`, if given, is
+    written the child's own pieces alone, as they come: all of them, however many, and those of a
+    child stopped at its limit too, which `collect` then does not return.
 
         with AttestedOutput() as output:
             child = subprocess.Popen(argv, stdout=output.child_fd, ...)
@@ -1472,10 +1480,10 @@ class AttestedOutput:
     not given to another process while its output is read.
     """
 
-    def __init__(self, echo: Any = None, limit: int = ANSWER_LIMIT) -> None:
+    def __init__(self, echo: Any = None, limit: int = ANSWER_LIMIT, own: Any = None) -> None:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        self._echo, self._limit = echo, limit
+        self._echo, self._limit, self._own = echo, limit, own
 
     @property
     def child_fd(self) -> int:
@@ -1533,6 +1541,8 @@ class AttestedOutput:
                 self._echo.flush()
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
+                if self._own is not None:
+                    self._own.write(data)
             left -= len(data) if left > 0 else 0
         if self._echo is not None:
             self._echo.flush()
@@ -2379,6 +2389,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     verify = os.environ.get(VERIFY_DIR_ENV)
     key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
     status, answer, stats, need, given = _sealed(brief, work, key)
+    if stats:  # before the report, so however it ends or is packed the log says the run's stats
+        print(STATS_MARKER + json.dumps(stats, separators=(",", ":")), flush=True)
     try:
         result = _report(brief, work, state, record, status, answer, need)
     except WorkerError as error:

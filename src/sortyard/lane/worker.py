@@ -382,6 +382,9 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # worker entry point prints it (sortyard.services.worker.FULL_MARKER; a test holds them equal).
 # Read lines are (container, text); the push container prints it.
 FULL_MARKER = "sortyard-worker: full result "
+# The line the push container prints the run's stats on, the model names among them
+# (sortyard.services.worker.STATS_MARKER; a test holds them equal): kept past the log's cap.
+STATS_MARKER = "sortyard-worker: stats "
 # The variable that gives `clone` and `push` (never `agent`) the Job attempt's start key, which
 # its credential-use record is sealed with (sortyard.services.worker.START_KEY_ENV), and the
 # field of the Job's choice annotation the launcher keeps it in, to check the seal.

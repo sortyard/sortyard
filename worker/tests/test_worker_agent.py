@@ -320,9 +320,10 @@ class Case(unittest.TestCase):
     def agent_argv(self, mode, limit="20", *args):
         return [sys.executable, str(AGENT), mode, *(["--limit", limit] if limit else []), *args]
 
-    def run_job(self, play, **env):
-        """A build Job's three containers (the real `sortyard-worker clone`, `agent` running this
-        command, and `push`) on a behaviour of the fake: push's result, and what each printed."""
+    def run_job(self, play, mode="build", findings=(), **env):
+        """A build or fix Job's three containers (the real `sortyard-worker clone`, `agent` running
+        this command, and `push`) on a behaviour of the fake: push's result, and what each
+        printed. `findings` are those a fix is handed to answer."""
         unsafe = real_worker._privileged(pathlib.Path("/proc/self/status").read_text())
         if unsafe:
             self.skipTest(f"the entry point runs no agent while holding {unsafe}")
@@ -332,7 +333,7 @@ class Case(unittest.TestCase):
             made.mkdir(parents=True)
         brief = {
             "version": 1,
-            "mode": "build",
+            "mode": mode,
             "tenant": "acme",
             "item": ITEM,
             "dispatch": 1,
@@ -341,12 +342,13 @@ class Case(unittest.TestCase):
             "base": "main",
             "branch": BRANCH,
             "spec": {"id": ITEM},
-            "agent": [sys.executable, str(AGENT), "build", "--limit", "20"],
-            "text": brief_text("build"),
+            "agent": [sys.executable, str(AGENT), mode, "--limit", "20"],
+            "text": brief_text(mode),
+            **({"answers": list(findings)} if findings else {}),
         }
         (job / "brief.json").write_text(json.dumps(brief))
         job_env = {
-            **self.agent_env("build", play, **env),
+            **self.agent_env(mode, play, **env),
             "SORTYARD_BRIEF": str(job / "brief.json"),
             "SORTYARD_WORKDIR": str(work),
             "SORTYARD_STATE": str(state),
@@ -1839,34 +1841,89 @@ class Progress(Case):
         self.assertIn("progress", done.stderr)
         self.assertNotIn('"type"', done.stdout)  # the answer is the result, not the events
 
-    @unittest.skipUnless(real_worker is not None, "no sortyard source (SORTYARD_SRC)")
-    def test_the_jobs_stats_line_names_the_models_the_run_used(self):
-        # sy-job-stats-name-the-model, CASE 1-3, on the line push prints to the Job's log.
+    @unittest.skipUnless(_SRC, "no sortyard checkout (SORTYARD_SRC)")
+    def test_the_items_log_names_the_models_a_build_or_fix_used(self):
+        # sy-job-stats-name-the-model, CASE 1-3: a build's and a fix's three containers run for
+        # real, the kernel's collector keeps what they printed, and a caller reads the stats line
+        # with getItemLog; also when the result has no room for it and past the kept log's cap.
+        with mock.patch.object(sys, "path", [str(pathlib.Path(_SRC).resolve()), *sys.path]):
+            from tests import pg, test_job_log
+            from tests.api_harness import running_api
+            from tests.fake_jobs import FakeCluster
+        if not pg.AVAILABLE:
+            self.skipTest("no Postgres (set PGHOST and put psql on PATH; CI requires it)")
         opus, sonnet = "claude-opus-5-6", "claude-sonnet-5-6"
-        for case, said, models in (
-            ("CASE 1", [opus, opus], [opus]),
-            ("CASE 2", [sonnet, opus, sonnet], [opus, sonnet]),
-            ("CASE 3", [None], None),  # the subagent's model is not the main agent's
-        ):
-            with self.subTest(case):
-                shutil.rmtree(self.tmp / "job", ignore_errors=True)
-                result, printed = self.run_job("models", FAKE_CLAUDE_MODELS=json.dumps(said))
-                line = json.loads(printed["push"].strip().splitlines()[-1])
-                self.assertEqual(line, result)
-                self.assertEqual(line["stats"].get("models"), models)
-                self.assertEqual("models" in line["stats"], models is not None)
-                self.assertGreaterEqual(line["stats"]["turns"], len(said) + 1)
-                self.assertEqual(line["stats"]["output_tokens"], 80)
+        long = ["m" * 256, "n" * 256, "o" * 2000]
+        findings = [{"key": f"k{n}"} for n in range(5)]
+        reply = json.dumps(
+            {"answers": [{**f, "answer": "already-fixed", "reason": "r" * 504} for f in findings]}
+        )
+        full = {"findings": findings, "FAKE_CLAUDE_ANSWER": reply}
+        cases = (  # mode, models said, models read, past the cap, more of the Job
+            ("CASE 1", "build", [opus, opus], [opus], False, {}),
+            ("CASE 1", "fix", [opus, opus], [opus], True, {}),
+            ("CASE 2", "build", [sonnet, opus, sonnet], [opus, sonnet], True, {}),
+            ("CASE 2", "fix", [sonnet, opus, sonnet], [opus, sonnet], False, full),
+            ("CASE 2, long names", "build", long, long, False, {}),
+            ("CASE 3", "build", [None], None, False, {}),  # the subagent's is not the main's
+            ("CASE 3", "fix", [None], None, True, full),
+        )
+        with contextlib.closing(running_api()) as running, FakeCluster() as cluster:
+            api = next(running)
+            for dispatch, (case, mode, said, models, capped, more) in enumerate(cases, 1):
+                with self.subTest(case, mode=mode, capped=capped):
+                    shutil.rmtree(self.tmp / "job", ignore_errors=True)
+                    result, printed = self.run_job(
+                        "models", mode, FAKE_CLAUDE_MODELS=json.dumps(said), **more
+                    )
+                    job = test_job_log.launched(cluster, dispatch)
+                    stay = {**test_job_log.STAY, "dispatch": dispatch}
+                    if capped:
+                        cluster.write(job, "agent", ("x" * 1000 + "\n") * 2200)
+                        test_job_log.collector(api, cluster, [stay]).run_pass()
+                    for step, text in printed.items():
+                        cluster.write(job, step, text)
+                    cluster.finish(job, json.dumps(result))
+                    test_job_log.collector(api, cluster, [stay]).run_pass()
+                    path = f"/items/{test_job_log.SEEDED}/log?dispatch={dispatch}"
+                    lines, after = [], 0
+                    while page := api.ws("GET", f"{path}&after={after}", "viewer").body["lines"]:
+                        lines, after = lines + page, page[-1]["seq"]
+                    texts = [line["text"] for line in lines if line["container"] == "push"]
+                    marker = "sortyard-worker: stats "
+                    kept = [text for text in texts if text.startswith(marker)]
+                    self.assertEqual(len(kept), 1, texts)
+                    stats = json.loads(kept[0][len(marker) :])
+                    self.assertEqual(stats.get("models"), models)
+                    self.assertEqual("models" in stats, models is not None)
+                    self.assertGreaterEqual(stats["turns"], len(said) + 1)
+                    self.assertEqual(stats["output_tokens"], 80)
+                    truncated = any("[log truncated" in line["text"] for line in lines)
+                    self.assertEqual(truncated, capped)
+                    if more:  # the reply is whole: naming the models took none of its room
+                        self.assertEqual(result["outcome"], "replied", result)
+                        self.assertEqual(len(result["answers"]["reasons"]), 5)
 
-    def test_model_names_are_bounded_and_never_cost_the_other_stats(self):
-        progress = agent.Progress(0.0, out=io.StringIO())
-        for name in ("claude-opus-5-6", "x" * 10_000, 7, "", *(f"m{n:03}" for n in range(500))):
-            event = {"type": "assistant", "message": {"id": str(name)[:9], "model": name}}
-            progress.write(json.dumps(event).encode() + b"\n")
-        stats = progress.stats(None, 1.0)
-        self.assertIn("claude-opus-5-6", stats["models"])
-        self.assertLessEqual(len(json.dumps(stats["models"])), agent.MODELS_LIMIT)
-        self.assertEqual(stats["turns"], 504)
+    def test_model_names_past_what_the_worker_reads_are_counted_never_dropped_unsaid(self):
+        models = agent.Models()
+        names = ["claude-opus-5-6", 7, "", *(f"{n:03}" + "m" * 1000 for n in range(300))]
+        for name in names:
+            event = {"type": "assistant", "message": {"model": name}}
+            models.write(json.dumps(event).encode() + b"\n")
+        self.assertIn("claude-opus-5-6", models.names)
+        self.assertEqual(len(models.names) + models.left_out, 301)
+        self.assertGreater(models.left_out, 0)
+        self.assertLessEqual(len(json.dumps(sorted(models.names))), agent.MODELS_LIMIT)
+
+    def test_a_run_stopped_at_its_limit_names_the_models_it_used(self):
+        self.checkout("build")
+        env = {"FAKE_CLAUDE_MODELS": '["claude-opus-5-6"]', "FAKE_CLAUDE_HANG": "1"}
+        done = self.run_agent(
+            "build", "models", limit="2", SORTYARD_STATS_FILE=str(self.stats_file()), **env
+        )
+        self.assertEqual(done.returncode, 124, done.stderr)
+        stats = json.loads(self.stats_file().read_text())
+        self.assertEqual(stats["models"], ["claude-opus-5-6"])
 
     def test_a_run_stopped_at_its_limit_still_leaves_what_was_seen(self):
         # The stuck case the direction is about: its counts reach the span though no result came.
