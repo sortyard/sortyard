@@ -452,6 +452,29 @@ elif action == "review-reraise-outside":
     if "fix-diff-review" in handed.get("text", ""):
         found = {**found, "repository": "walwarden/infra", "file": "retry.tf"}
     print(json.dumps({"verdict": "findings", "findings": [found]}))
+elif action == "review-reraise-reworded":
+    # The first review finds two problems in the item's repository and one outside it; the
+    # review of the fix's diff raises the two again (same keys), in another order, saying what
+    # the fix left: one in another file, one moved outside the item's scope.
+    handed = brief()
+    app, infra = {"repository": "walwarden/app"}, {"repository": "walwarden/infra"}
+    if "fix-diff-review" in handed.get("text", ""):
+        found = [
+            {"key": "retry-count", "text": "The ingress still retries once.", "kind": "other",
+             **infra, "file": "retry.tf"},
+            {"key": "no-rollback", "text": "The rollback the fix added can never run.",
+             "kind": "other", **app, "file": "deploy/undo.py"},
+        ]
+    else:
+        found = [
+            {"key": "no-rollback", "text": "The install has no rollback.", "kind": "other",
+             **app, "file": "deploy/install.py"},
+            {"key": "retry-count", "text": "The retry count is wrong.", "kind": "other",
+             **app, "file": "retry.py"},
+            {"key": "infra-tag", "text": "The image tag is not pinned.", "kind": "other",
+             **infra, "file": "deploy.tf"},
+        ]
+    print(json.dumps({"verdict": "findings", "findings": found}))
 elif action == "review-many":
     # A review with far more findings than the termination message holds (60, each a few
     # hundred characters, two of them naming a credential so the kept log's mask would rewrite
