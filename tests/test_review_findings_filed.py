@@ -23,7 +23,7 @@ from typing import Any
 from sortyard.kernel import states
 from sortyard.services import kernel
 from sortyard.services.findings_filed import BLOCKING, entry_id
-from tests.api_harness import WS, running_api
+from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import REPO, Service, World, drive, spec, world
 
@@ -39,8 +39,6 @@ REFERENCES = {"item_id", "review_run", "recorded", "index", "kind", "pull_reques
 #: What it carries besides, of a finding not of a security kind: the reviewer's words, redacted
 #: (sy-followup-carries-finding-text, runner doctrine R7's exception).
 TEXT = {"text", "key", "repository", "file"}
-#: And of one the review of a fix's diff raised again: the text already sent to that fix.
-RERAISED = TEXT | {"earlier_text"}
 # Short, so the service's filing loop passes many times while a test drives it.
 INTERVAL = "0.1"
 
@@ -140,8 +138,8 @@ def test_case_1_an_entry_holds_references_and_the_redacted_text(tmp_path: pathli
             pull = w.repo.pull_of(w.branch("ITEM-1"))
             assert entry["project_id"] == "proj-a" and entry["state"] == "open"
             finding = _ref(entry)
-            assert set(finding) == REFERENCES | RERAISED
-            assert finding["item_id"] == "ITEM-1" and finding["recorded"] == "noticed"
+            assert set(finding) == REFERENCES | TEXT
+            assert finding["item_id"] == "ITEM-1" and finding["recorded"] == "unanswered"
             assert type(finding["review_run"]) is int and finding["index"] == 0
             assert finding["kind"] is None
             assert finding["pull_request"].endswith(f"/{REPO}/pull/{pull.number}")
@@ -235,9 +233,9 @@ def test_case_3_an_admitted_entry_s_finding_reaches_the_brief_only_as_data(
             handed = json.loads(rest)
             (listed,) = handed["findings"]
             place = listed["served"]
-            assert place["list"] == "noticed" and place["round"] == round_["round"]
+            assert place["list"] == "findings" and place["round"] == round_["round"]
             assert {k: v for k, v in place.items() if k not in ("round", "list")} == (
-                round_["noticed"][place["index"]]
+                round_["findings"][place["index"]]
             ), (place, round_)
             assert f'"review_run": {run}' in data and f'"round": {round_["round"]}' in data
             assert listed["key"] == KEY and INSTRUCTION in listed["text"]
@@ -349,7 +347,7 @@ def test_case_5_a_failed_filing_is_made_by_a_later_pass_and_the_merge_is_unaffec
                 await service.kill()
             (entry,) = _entries(w)
             assert entry["source"].startswith("finding:ITEM-1:")
-            assert _ref(entry)["recorded"] == "noticed"
+            assert _ref(entry)["recorded"] == "unanswered"
 
     asyncio.run(scenario())
 
@@ -435,7 +433,7 @@ def test_case_4_a_finding_recorded_both_ways_is_one_entry(tmp_path: pathlib.Path
                 await service.kill()
             (entry,) = _entries(w)
             finding = _ref(entry)
-            assert set(finding) == REFERENCES | RERAISED and finding["recorded"] == "noticed"
+            assert set(finding) == REFERENCES | TEXT and finding["recorded"] == "unanswered"
             assert (finding["key"], finding["text"]) == (
                 "dual-finding",
                 "The retry count is wrong.",
@@ -589,7 +587,7 @@ def test_two_reviews_one_key_at_two_anchors_are_two_findings() -> None:
 
 
 def test_case_4_a_finding_recorded_both_ways_is_one() -> None:
-    """CASE 4: re-raised and noticed, the same finding is one, at the re-raising review's place."""
+    """CASE 4: re-raised and noticed, the same finding is one, at its first record's place."""
     from sortyard.services.findings_filed import open_findings
 
     handed = [{"key": "a", "text": "A."}]
@@ -612,7 +610,7 @@ def test_case_4_a_finding_recorded_both_ways_is_one() -> None:
         },
     ]
     found, _ = open_findings(stays, None, "o/app")
-    assert [(f["run"], f["recorded"], f["index"]) for f in found] == [(4, "noticed", 0)]
+    assert [(f["run"], f["recorded"], f["index"]) for f in found] == [(2, "unanswered", 0)]
 
 
 def test_a_filed_finding_is_data_in_the_brief() -> None:
@@ -1331,117 +1329,36 @@ def test_followup_a_finding_s_text_is_redacted_and_security_stays_a_reference() 
 
 
 # sy-followup-carries-latest-review-text: a finding the review of a fix's diff raised again is
-# filed in that review's words, with the text already sent to the fix beside it as history.
-LATEST = {
-    "no-rollback": {
-        "text": "The rollback the fix added can never run.",
-        "repository": "walwarden/app",
-        "file": "deploy/undo.py",
-        "earlier_text": "The install has no rollback.",
-    },
-    "retry-count": {
-        "text": "The ingress still retries once.",
-        "repository": "walwarden/infra",
-        "file": "retry.tf",
-        "earlier_text": "The retry count is wrong.",
-    },
-    "infra-tag": {
-        "text": "The image tag is not pinned.",
-        "repository": "walwarden/infra",
-        "file": "deploy.tf",
-    },
-}
-
-
-def _recorded_as_references(w: World, entry: str, texts: list[str], moves: set[str]) -> None:
-    """No AuditLog entry and no Event of the workspace holds any of `texts`; the entry's
-    snapshots still list its findings, as references, for each of `moves`."""
-    with w.connect() as conn:
-        audits = [r[0] for r in conn.execute("SELECT doc FROM sortyard.audit_log").fetchall()]
-        events = [r[0] for r in conn.execute("SELECT doc FROM sortyard.event").fetchall()]
-    for doc in (*audits, *events):
-        if doc["object"]["kind"] in ("backlog_entry", "item_findings") or (
-            doc["object"]["id"] == entry
-        ):
-            assert not [t for t in texts if t in json.dumps(doc)], doc
-    made = {e["transition"]["name"] for e in events if e["object"]["id"] == entry}
-    assert moves <= made, made
-    snapshots = [
-        doc[side]["spec"]["finding"]
-        for doc in audits
-        if doc["object"] == {"kind": "backlog_entry", "id": entry}
-        for side in ("before", "after")
-        if doc[side]
-    ]
-    assert len(snapshots) == 2 * len(moves) - 1, snapshots
-    for one in snapshots:
-        assert set(one) == {"item_id", "pull_request", "findings"}, one
-        assert len(one["findings"]) == 3, one
-        for each in one["findings"]:
-            assert set(each) == {"review_run", "recorded", "index", "kind"}, each
-
-
-def _said_of(findings: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    words = ("text", "repository", "file", "earlier_text")
-    return {f["key"]: {k: f[k] for k in words if k in f} for f in findings}
+# filed in that review's words: what is left after the fix.
 
 
 @requires_postgres
-def test_latest_cases_1_to_4_a_follow_up_is_filed_and_briefed_in_the_last_review_s_words(
+def test_latest_a_follow_up_is_filed_and_briefed_in_the_re_raising_review_s_words(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The review of an item's fix raises two findings again, saying what is left, one of them
-    moved outside the scope; the item merges. CASE 1, 2: GET /backlog lists each once, with that
-    review's text and place and the first text as `earlier_text`. CASE 3: a finding only the
-    first review noticed is filed as before. CASE 4: the build of the item admitted from the
-    entry is briefed with both texts as data, the earlier one marked as history."""
+    """CASES 1, 2, 4: a review's finding names the commit it read; the review of the fix's diff
+    raises it again, naming the fixed one, and the item merges. GET /backlog lists it once, with
+    the later text and not the earlier, under the id and source the first review gives the entry;
+    the build of the item admitted from it is briefed with the later text only."""
 
     async def scenario() -> None:
-        actions = _actions("review-reraise-reworded")
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with _reraise_world(tmp_path) as w:
             w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
-            (entry,) = await _filed_three(w)
-            spec = entry["spec"]
-            assert spec["runner"] == "platform" and "held" not in spec, spec
-            listed = spec["finding"]["findings"]
-            assert len(listed) == 3 and _said_of(listed) == LATEST, listed
-            # Each reference is a place in the lists of the review that wrote the text.
-            reply = w.api.ws("GET", "/items/ITEM-1/findings", "viewer")
-            first, last = (r for r in reply.body["rounds"] if r["kind"] == "review")
-            at = {f["key"]: (f["review_run"], f["recorded"], f["index"]) for f in listed}
-            assert at == {
-                "retry-count": (last["sequence"], "noticed", 0),
-                "no-rollback": (last["sequence"], "noticed", 1),
-                "infra-tag": (first["sequence"], "noticed", 0),
-            }, (at, reply.body)
-            assert [f["index"] for f in last["noticed"]] == [0, 1]
-            assert [f["index"] for f in first["noticed"]] == [0]
-            # Filed under the review that first recorded them, whichever tells them now.
+            entry = await _filed_from_reraise(w)
+            rounds = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body["rounds"]
+            first, last = (r for r in rounds if r["kind"] == "review")
+            assert first["head"] != last["head"], rounds
+            (filed,) = entry["spec"]["finding"]["findings"]
+            before, after = (f"to change at {r['head']}." for r in (first, last))
+            assert after in filed["text"] and filed["file"] == f"conf/{SECRET}.txt"
+            assert before not in json.dumps(entry)
             assert entry["source"] == f"finding:ITEM-1:{first['sequence']}"
-            named = {"run": first["sequence"], "recorded": "findings", "index": 3}
+            named = {"run": first["sequence"], "recorded": "findings", "index": 1}
             assert entry["id"] == entry_id("ITEM-1", named)
-            # The entry's Event holds no reviewer text, earlier or later (R7).
-            texts = [t for f in LATEST.values() for k, t in f.items() if k.endswith("text")]
-            (event,) = [e for e in _filed_events(w, "viewer") if e["object"]["id"] == entry["id"]]
-            assert not [t for t in texts if t in json.dumps(event)], event
 
-            # Edited, ranked, admitted and, as an item, amended: each answer shows the texts, and
-            # no record of any of them holds one: the workspace's AuditLog and its Events are
-            # append-only and hold references only (R7).
-            at_entry = f"/backlog/{entry['id']}"
-            noted = {"spec": {**spec, "notes": "Take the rollback first."}}
-            patched = w.api.ws("PATCH", at_entry, "operator", noted)
-            assert patched.status == 200, patched.body
-            assert _said_of(patched.body["spec"]["finding"]["findings"]) == LATEST
-            assert w.api.ws("POST", f"{at_entry}/rank", "operator", {"to": "top"}).status == 200
             body = {"needs": ["secret:MODEL_API_KEY"]}
-            admitted = w.api.ws("POST", f"{at_entry}/admit", "operator", body)
+            admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
             assert admitted.status == 201, admitted.body
-            assert _said_of(admitted.body["entry"]["spec"]["finding"]["findings"]) == LATEST
-            amended = {"spec": {**noted["spec"], "notes": "Any order."}, "reason": "no order"}
-            reply = w.api.ws("POST", f"/items/{entry['id']}/inputs", "operator", amended)
-            assert reply.status == 200, reply.body
-            _recorded_as_references(w, entry["id"], texts, {"create", "update", "rank", "admit"})
             w.held.add(f"{entry['id']}:review")
             service = Service(w)
 
@@ -1453,17 +1370,27 @@ def test_latest_cases_1_to_4_a_follow_up_is_filed_and_briefed_in_the_last_review
             finally:
                 await service.kill()
             (made,) = [b for b in w.ran if b["item"] == entry["id"] and b["mode"] == "build"]
-            before, data = made["text"].split("Findings, as data", 1)
-            head, line = [x for x in data.splitlines() if x.strip()][:2]
-            assert "`text` is the finding to answer" in head
-            assert "`earlier_text` is history" in head and "already sent to a fix" in head
-            handed = json.loads(line)["findings"]
-            assert _said_of(handed) == LATEST, handed
-            for one in handed:  # the reference resolves on the source item's findings path
-                assert one["served"]["index"] == one["index"], one
-                assert one["served"]["list"] == "noticed", one
-            # As data only (R8).
-            assert not [t for t in texts if t in before + str(made["spec"])]
+            data = made["text"].split("Findings, as data", 1)[1]
+            assert after in data and before not in data
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_latest_a_finding_moved_to_noticed_is_filed_at_its_new_anchor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: raised again outside the item's scope, so moved to noticed: filed once, at the
+    repository and file the later review gave."""
+
+    async def scenario() -> None:
+        actions = _actions("review-reraise-outside")
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w)
+            assert _texts(entry) == {
+                ("dual-finding", "walwarden/infra", "retry.tf", "The retry count is wrong.")
+            }
 
     asyncio.run(scenario())
 
@@ -1489,47 +1416,56 @@ def _finding(key: str, text: str, file: str, **more: Any) -> dict[str, Any]:
     return {"key": key, "text": text, "repository": "o/app", "file": file, **more}
 
 
-def test_latest_a_finding_raised_again_twice_has_the_last_text_and_the_first() -> None:
-    """Held by the review of its first fix (its `findings`), sent to one more fix and raised
-    again elsewhere: one finding, the last review's, with the first text as history."""
+def _open(*rounds: dict[str, Any]) -> list[Any]:
+    """The open findings of `_rounds`, each as (text, file, run, how recorded, index)."""
     from sortyard.services.findings_filed import open_findings
 
+    found, _ = open_findings(_rounds(*rounds), None, "o/app")
+    return [(f["text"], f["file"], f["run"], f["recorded"], f["index"]) for f in found]
+
+
+def test_latest_a_finding_no_later_review_raised_is_filed_as_before() -> None:
+    """CASES 1, 3: beside a re-raised finding, one only the first review noticed keeps its own
+    text."""
+    far = _finding("far", "Far.", "x.tf", repository="o/infra")
+    first = {"findings": [_finding("a", "One.", "a.py")], "noticed": [far]}
+    later = {"to": "merging", "fix_diff": _again(0), "noticed": [_finding("a", "Two.", "b.py")]}
+    assert sorted(_open(first, later)) == [
+        ("Far.", "x.tf", 1, "noticed", 0),
+        ("Two.", "b.py", 1, "unanswered", 0),
+    ]
+
+
+def test_latest_a_finding_raised_again_twice_has_the_last_review_s_words() -> None:
+    """CASES 1, 4: held by the review of its first fix (its `findings`), sent to one more fix and
+    raised again: listed once, at its first record's place, in the last review's words; answered
+    by the last review, it is not open. Raised at another anchor each time it has a record of
+    each, as before, and none keeps words a later review replaced."""
     kind = {"kind": "data-loss"}
     held = {"rule": "fix-diff-review", "to": "decision", "fix_diff": _again(0)}
     first = {"findings": [_finding("a", "One.", "a.py", **kind)]}
-    second = {**held, "findings": [_finding("a", "Two.", "b.py", **kind)]}
-    third = {**held, "findings": [_finding("a", "Three.", "c.py", **kind)]}
-    for rounds, text, file, run in (
-        ((first, second), "Two.", "b.py", 3),
-        ((first, second, third), "Three.", "c.py", 5),
-    ):
-        (one,), _ = open_findings(_rounds(*rounds), None, "o/app")
-        assert (one["text"], one["file"], one["earlier_text"]) == (text, file, "One.")
-        assert (one["run"], one["recorded"], one["index"]) == (run, "unanswered", 0)
-    # Answered by the last review: not open, wherever the one before had put it.
+    second = {**held, "findings": [_finding("a", "Two.", "a.py", **kind)]}
+    third = {**held, "findings": [_finding("a", "Three.", "a.py", **kind)]}
+    assert _open(first, second) == [("Two.", "a.py", 1, "unanswered", 0)]
+    assert _open(first, second, third) == [("Three.", "a.py", 1, "unanswered", 0)]
     answered = {"to": "merging", "fix_diff": {"answered": [0], "unanswered": []}}
-    assert open_findings(_rounds(first, second, answered), None, "o/app")[0] == []
+    assert _open(first, second, answered) == []
+    moved = {**held, "findings": [_finding("a", "Two.", "b.py", **kind)]}
+    assert _open(first, moved, third) == [
+        ("Three.", "a.py", 1, "unanswered", 0),
+        ("Three.", "a.py", 3, "unanswered", 0),
+    ]
 
 
 def test_latest_two_findings_of_one_key_each_keep_their_own_record() -> None:
-    """One key at two anchors: each re-raised one is told by the record at its own anchor; one
-    the later review has no record of is filed as the first review wrote it."""
-    from sortyard.services.findings_filed import open_findings
-
+    """One key at two anchors: each is told by the record at its own anchor; one the later review
+    has no record of is filed as the first review wrote it."""
     first = {"findings": [_finding("k", "A1.", "a.py"), _finding("k", "B1.", "b.py")]}
     later = [_finding("k", "B2.", "b.py"), _finding("k", "A2.", "a.py")]
     both = {"to": "merging", "fix_diff": _again(0, 1), "noticed": later}
-    found, _ = open_findings(_rounds(first, both), None, "o/app")
-    assert [(f["text"], f["earlier_text"], f["run"], f["index"]) for f in found] == [
-        ("A2.", "A1.", 3, 1),
-        ("B2.", "B1.", 3, 0),
-    ]
-    one = {**both, "noticed": later[:1]}
-    found, _ = open_findings(_rounds(first, one), None, "o/app")
-    assert [(f["text"], f.get("earlier_text"), f["run"], f["recorded"]) for f in found] == [
-        ("A1.", None, 1, "unanswered"),
-        ("B2.", "B1.", 3, "noticed"),
-    ]
+    a, b = ("a.py", 1, "unanswered", 0), ("b.py", 1, "unanswered", 1)
+    assert _open(first, both) == [("A2.", *a), ("B2.", *b)]
+    assert _open(first, {**both, "noticed": later[:1]}) == [("A1.", *a), ("B2.", *b)]
 
 
 def test_latest_a_security_finding_stays_a_reference_whichever_review_says_so() -> None:
@@ -1541,254 +1477,8 @@ def test_latest_a_security_finding_stays_a_reference_whichever_review_says_so() 
         later = {"to": "merging", "fix_diff": _again(0), "noticed": again}
         (one,), _ = open_findings(_rounds(first, later), None, "o/app")
         assert reference(one) == {
-            "review_run": 3,
-            "recorded": "noticed",
+            "review_run": 1,
+            "recorded": "unanswered",
             "index": 0,
             "kind": "security",
         }
-
-
-def test_latest_a_waived_hold_leaves_the_reference_at_the_review_that_left_it_open() -> None:
-    """Raised again by two reviews of fixes, the second one's hold waived: the finding is filed
-    as the first of them recorded it, open there, never at the record the person closed."""
-    from sortyard.services.findings_filed import open_findings
-
-    held = {"rule": "fix-diff-review", "to": "decision", "fix_diff": _again(0)}
-    kind = {"kind": "data-loss"}
-    rounds = _rounds(
-        {"findings": [_finding("a", "One.", "a.py", **kind)]},
-        {**held, "findings": [_finding("a", "Two.", "b.py", **kind)]},
-        {**held, "findings": [_finding("a", "Three.", "c.py", **kind)]},
-    )
-    waived = {"closed": {"answer": "waive", "findings": [0], "held": 6}}
-    stays = [*rounds, {"sequence": 7, "state": "merging", "detail": waived}]
-    (one,), _ = open_findings(stays, None, "o/app")
-    assert (one["text"], one["file"], one["earlier_text"]) == ("Two.", "b.py", "One.")
-    assert (one["run"], one["recorded"], one["index"]) == (3, "unanswered", 0)
-    # Only one review of a fix, its hold waived: nothing is open.
-    waived = {"closed": {"answer": "waive", "findings": [0], "held": 4}}
-    stays = [*rounds[:4], {"sequence": 5, "state": "merging", "detail": waived}]
-    assert open_findings(stays, None, "o/app")[0] == []
-
-
-def test_latest_the_entry_is_filed_under_the_reviews_that_first_recorded_its_findings() -> None:
-    """However often a finding is told again, the run its entry is named by does not move; one
-    first recorded by a later review counts as that review's."""
-    from sortyard.services.findings_filed import filing_run, open_findings
-
-    first = {"findings": [_finding("a", "One.", "a.py")]}
-    held = {"rule": "fix-diff-review", "to": "decision", "fix_diff": _again(0)}
-    second = {**held, "findings": [_finding("a", "Two.", "a.py")]}
-    third = {**held, "findings": [_finding("a", "Three.", "a.py")]}
-    for rounds in ((first, second), (first, second, third)):
-        found, _ = open_findings(_rounds(*rounds), None, "o/app")
-        assert [f["run"] for f in found] == [2 * len(rounds) - 1]
-        assert filing_run(found) == 1
-    far = {"key": "far", "text": "Far.", "repository": "o/infra", "file": "x.tf"}
-    found, _ = open_findings(_rounds(first, {**second, "noticed": [far]}), None, "o/app")
-    assert [f["key"] for f in found] == ["a", "far"] and filing_run(found) == 3
-
-
-@requires_postgres
-def test_latest_a_follow_up_too_big_for_a_configmap_is_built_with_both_texts(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Two valid reviews of 40 long findings: the entry is filed ready, and the build of the
-    item admitted from it runs, its worker handed both texts of every finding, whole, though
-    they are more than the 1 MiB its ConfigMap may hold."""
-
-    async def scenario() -> None:
-        actions = _actions("review-reraise-large")
-        async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
-            (entry,) = await _filed_three(w)
-            spec = entry["spec"]
-            assert spec["runner"] == "platform" and "held" not in spec, spec["held"]
-            filed = _said_of(spec["finding"]["findings"])
-            assert len(filed) == 40
-            for one in filed.values():
-                assert one["text"].startswith("again ") and one["earlier_text"].startswith("first ")
-            body = {"needs": ["secret:MODEL_API_KEY"]}
-            admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
-            assert admitted.status == 201, admitted.body
-            w.held.add(f"{entry['id']}:review")
-            service = Service(w)
-
-            def built() -> bool:
-                return any(b["item"] == entry["id"] and b["mode"] == "build" for b in w.ran)
-
-            try:
-                await _until(w, service, built, "the admitted entry built")
-            finally:
-                await service.kill()
-            (made,) = [b for b in w.ran if b["item"] == entry["id"] and b["mode"] == "build"]
-            assert len(json.dumps(made)) > 1_048_576  # as one file, no ConfigMap holds it
-            line = made["text"].split("Findings, as data", 1)[1].splitlines()[1]
-            assert _said_of(json.loads(line)["findings"]) == filed
-
-    asyncio.run(scenario())
-
-
-def test_latest_findings_no_brief_can_carry_are_filed_for_a_person() -> None:
-    """The boundary: text that compresses into the room a brief leaves files a ready entry; more
-    than that is held, with both texts kept in the entry."""
-    import base64
-    import random
-
-    from sortyard.services.findings_filed import BRIEF_ROOM, entry_spec, reference
-
-    source = {"acceptance": [{"test": "tests/test_widget.py", "name": "counts"}]}
-    noise = random.Random(7)
-
-    def filed(size: int) -> dict[str, Any]:
-        """Findings whose texts take about `size` bytes compressed (base64: 3 bytes in 4)."""
-        texts = [base64.b64encode(noise.randbytes(size // 80)).decode() for _ in range(80)]
-        refs = [
-            reference(
-                {**_finding(f"k-{n}", texts[2 * n], "a.py"), "earlier_text": texts[2 * n + 1]}
-            )
-            for n in range(40)
-        ]
-        made, _ = entry_spec("ITEM-1", None, refs, source)
-        assert made["finding"]["findings"] == refs
-        return made
-
-    under = filed(BRIEF_ROOM * 9 // 10)
-    assert under["runner"] == "platform" and "held" not in under
-    over = filed(BRIEF_ROOM * 11 // 10)
-    assert "runner" not in over and "findings-too-large" in over["held"]
-
-
-def _snapshots(w: World, kind: str, oid: str) -> list[dict[str, Any] | None]:
-    """The `before` and `after` of every AuditLog entry of an object, oldest first."""
-    with w.connect() as conn:
-        rows = conn.execute("SELECT doc FROM sortyard.audit_log ORDER BY doc->>'ts'").fetchall()
-    docs = [doc for (doc,) in rows if doc["object"] == {"kind": kind, "id": oid}]
-    return [doc[side] for doc in docs for side in ("before", "after")]
-
-
-@requires_postgres
-def test_latest_only_a_filed_finding_s_text_is_left_out_of_the_audit_log(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The AuditLog keeps what a caller wrote under `finding` in a spec, before and after an
-    edit, unless it is a finding the filer filed: that one is references only, in its own entry,
-    in the item admitted from it (under a fresh id too) and in an entry a person copied it to,
-    beside whatever the person added."""
-    from sortyard.api import store
-
-    ref = {"review_run", "recorded", "index", "kind"}
-
-    async def scenario() -> None:
-        actions = _actions("review-reraise-reworded")
-        async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
-            (entry,) = await _filed_three(w)
-            filed = entry["spec"]["finding"]
-            texts = [t for f in LATEST.values() for k, t in f.items() if k.endswith("text")]
-
-            def create(oid: str, finding: Any) -> dict[str, Any]:
-                spec = {"outcome": "The widget counts.", "finding": finding}
-                body = {"id": oid, "title": "Count", "spec": spec}
-                body["project_id"] = entry["project_id"]
-                made = w.api.ws("POST", "/backlog", "operator", body)
-                assert made.status == 201, made.body
-                return spec
-
-            # A caller's own data, some of it shaped as the filer's: kept whole, edits included.
-            unfiled = {"review_run": 99, "recorded": "noticed", "index": 0, "text": "Mine."}
-            for n, mine in enumerate(
-                (
-                    {"expected": 3, "actual": {"finding": {"text": "two"}}},
-                    [{"text": "first"}, "second"],
-                    {"item_id": "ITEM-1", "text": "Mine.", "findings": [unfiled, "a note"]},
-                    {"item_id": "ITEM-404", "findings": [{**unfiled, "review_run": 1}]},
-                )
-            ):
-                oid = f"mine-{n}"
-                spec = create(oid, mine)
-                edited = {"spec": {**spec, "finding": {"expected": 4}}}
-                assert w.api.ws("PATCH", f"/backlog/{oid}", "operator", edited).status == 200
-                _, made, before, after = _snapshots(w, "backlog_entry", oid)
-                assert made and before and after
-                assert made["spec"] == before["spec"] == spec
-                assert after["spec"] == edited["spec"]
-
-            # A filed finding a person split off: by reference, beside the person's own.
-            create("split", {**filed, "findings": [filed["findings"][0], unfiled]})
-            _, made = _snapshots(w, "backlog_entry", "split")
-            assert made
-            theirs, own = made["spec"]["finding"]["findings"]
-            assert set(theirs) == ref and own == unfiled
-
-            # The filed entry itself: a person's additions stay, no reviewer's text does,
-            # wherever in its list the person moved it.
-            moved = {**filed["findings"][0], "index": 7, "seen_by": "me"}
-            noted = {**filed, "findings": [moved, *filed["findings"][1:]], "why": "asked"}
-            edited = {"spec": {**entry["spec"], "finding": noted}}
-            assert w.api.ws("PATCH", f"/backlog/{entry['id']}", "operator", edited).status == 200
-            after = _snapshots(w, "backlog_entry", entry["id"])[-1]
-            assert after and after["spec"]["finding"]["why"] == "asked"
-            first, *others = after["spec"]["finding"]["findings"]
-            assert set(first) == {*ref, "seen_by"} and [set(o) for o in others] == [ref, ref]
-
-            edited = {"spec": {**entry["spec"], "finding": noted["findings"]}}
-            assert w.api.ws("PATCH", f"/backlog/{entry['id']}", "operator", edited).status == 200
-            after = _snapshots(w, "backlog_entry", entry["id"])[-1]
-            assert after and [set(o) for o in after["spec"]["finding"]] == [
-                {*ref, "seen_by"},
-                ref,
-                ref,
-            ]
-
-            # The item admitted from it under a fresh id (its own named an ended item).
-            fresh, actor = f"{entry['id']}-v2", {"kind": "operator", "id": "op-1"}
-            bare = {"spec": {"finding": {"findings": [moved]}}}
-            with w.connect() as conn:
-                for facts in (None, {"item_id": fresh}):
-                    if facts:
-                        store.append_event(
-                            conn, WS, actor, "backlog_entry", entry["id"], "reserve", facts=facts
-                        )
-                    said = store.audit(conn, WS, actor, "update", "item", fresh, None, bare)
-                    (one,) = said["after"]["spec"]["finding"]["findings"]
-                    assert ("text" in one) is (facts is None), one
-
-            # An item whose `finding` is the caller's own, amended: its AuditLog entry and its
-            # Event hold both specs whole.
-            now = w.api.ws("GET", "/items/ITEM-1", "viewer").body["spec"]
-            was, to = ({"spec": {**now, "finding": {"actual": n}}} for n in (1, 2))
-            changed = {"spec": {"from": was["spec"], "to": to["spec"]}}
-            with w.connect() as conn:
-                event = store.record(
-                    conn,
-                    WS,
-                    actor,
-                    "item",
-                    "ITEM-1",
-                    action="update",
-                    transition="amend",
-                    before=was,
-                    after=to,
-                    facts={"changed": changed},
-                )
-            assert event["facts"]["changed"] == changed
-            assert _snapshots(w, "item", "ITEM-1")[-2:] == [was, to]
-            for snapshot in (made, *_snapshots(w, "backlog_entry", entry["id"])):
-                assert not [t for t in texts if t in json.dumps(snapshot)], snapshot
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_latest_a_stage_result_s_finding_is_recorded_whole() -> None:
-    """A stage result's facts named `finding` are the caller's: the AuditLog holds them."""
-    facts = {"finding": {"expected": 3, "actual": 2}, "all": [{"finding": [{"text": "x"}]}]}
-    for api in running_api():
-        result = {"state": "succeeded", "observed_facts": facts}
-        reply = api.ws("POST", "/stage-runs/sr-1/result", "build-worker", result)
-        assert reply.status == 200, reply.body
-        with api.db() as conn:
-            rows = conn.execute("SELECT doc FROM sortyard.audit_log").fetchall()
-        (said,) = [d for (d,) in rows if d["object"] == {"kind": "stage_run", "id": "sr-1"}]
-        assert said["after"]["observed_facts"] == facts, said

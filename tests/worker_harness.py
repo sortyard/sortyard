@@ -15,7 +15,7 @@ import pathlib
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any
 
 from sortyard.kernel.capabilities import Lane, load
@@ -452,41 +452,6 @@ elif action == "review-reraise-outside":
     if "fix-diff-review" in handed.get("text", ""):
         found = {**found, "repository": "walwarden/infra", "file": "retry.tf"}
     print(json.dumps({"verdict": "findings", "findings": [found]}))
-elif action == "review-reraise-reworded":
-    # The first review finds two problems in the item's repository and one outside it; the
-    # review of the fix's diff raises the two again (same keys), in another order, saying what
-    # the fix left: one in another file, one moved outside the item's scope.
-    handed = brief()
-    app, infra = {"repository": "walwarden/app"}, {"repository": "walwarden/infra"}
-    if "fix-diff-review" in handed.get("text", ""):
-        found = [
-            {"key": "retry-count", "text": "The ingress still retries once.", "kind": "other",
-             **infra, "file": "retry.tf"},
-            {"key": "no-rollback", "text": "The rollback the fix added can never run.",
-             "kind": "other", **app, "file": "deploy/undo.py"},
-        ]
-    else:
-        found = [
-            {"key": "no-rollback", "text": "The install has no rollback.", "kind": "other",
-             **app, "file": "deploy/install.py"},
-            {"key": "retry-count", "text": "The retry count is wrong.", "kind": "other",
-             **app, "file": "retry.py"},
-            {"key": "infra-tag", "text": "The image tag is not pinned.", "kind": "other",
-             **infra, "file": "deploy.tf"},
-        ]
-    print(json.dumps({"verdict": "findings", "findings": found}))
-elif action == "review-reraise-large":
-    # Two valid reviews of 40 long findings each: the review of the fix's diff raises every one
-    # again in other words. Both texts of them all are more than a ConfigMap holds.
-    handed = brief()
-    said = "again" if "fix-diff-review" in handed.get("text", "") else "first"
-    words = ["timeout", "retry", "handler", "ledger", "commit", "branch", "secret", "worker"]
-    found = [{"key": f"large-{n:02d}", "kind": "other", "repository": "walwarden/app",
-              "file": f"src/module_{n}.py",
-              "text": f"{said} {n}: " + " ".join(
-                  words[(n * i + i // 7) % 8] + str(i * (n + 3) % 997) for i in range(1300))}
-             for n in range(40)]
-    print(json.dumps({"verdict": "findings", "findings": found}))
 elif action == "review-many":
     # A review with far more findings than the termination message holds (60, each a few
     # hundred characters, two of them naming a credential so the kept log's mask would rewrite
@@ -848,7 +813,6 @@ def run_worker(
     start_key: str | None = None,
     legacy_key: bool = False,
     between: Callable[[pathlib.Path], None] | None = None,
-    files: Mapping[str, bytes] | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -869,12 +833,9 @@ def run_worker(
     the termination message, keep them.
 
     Given `between`, it is called with `root` once `agent` has ended and before `push` starts:
-    what only the agent container had (its own `/tmp`) is gone by then in a real pod. Given
-    `files`, the brief directory holds exactly them: what the Job's ConfigMap mounts.
+    what only the agent container had (its own `/tmp`) is gone by then in a real pod.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
-    for name, held in (files or {}).items():
-        (root / name).write_bytes(held)
     if start_key:  # the Job attempt's start key, which the pod gives clone and push only
         trusted["SORTYARD_START_KEY"] = start_key
     if legacy_key:  # a Job from before R10: no memory-backed key volumes

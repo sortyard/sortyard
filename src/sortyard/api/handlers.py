@@ -4021,7 +4021,7 @@ _ADMIT_LISTS = ("needs", "blocked_by")
 
 #: Who files the review findings a merged item left open in its project's backlog
 #: (sortyard.services.findings_filed), on its AuditLog entries and ledger Events.
-FINDING_FILER = store.FINDING_FILER
+FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
 _FILED_ENTRY = (
     "SELECT b.project_id, b.state FROM sortyard.backlog_entry AS b"
     " JOIN sortyard.event AS e ON e.workspace_id = b.workspace_id"

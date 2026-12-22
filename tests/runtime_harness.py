@@ -45,13 +45,13 @@ from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Items
 from sortyard.lane.github import branch_of
-from sortyard.lane.jobs import TOKEN_KEY, result_line
+from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY, result_line
 from sortyard.lane.worker import START_KEY_ENV
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
 from tests.api_harness import WS, Api, Response, running_api
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
-from tests.fake_jobs import FakeCluster, brief_in, mounted
+from tests.fake_jobs import FakeCluster
 from tests.verify_table import verify_table_text
 from tests.worker_harness import DIGEST, agent_command, make_remote, remote_head, run_worker
 
@@ -201,8 +201,7 @@ class World:
             try:
                 if self._job_ended(name) or self.cluster.unstartable(name):
                     continue  # ended, or its brief or its token is not there yet
-                files = mounted(self.cluster.get("configmap", name))
-                brief = brief_in(files)
+                brief = json.loads(self.cluster.get("configmap", name)["data"][BRIEF_KEY])
                 token = self.cluster.secret_value(name, TOKEN_KEY)
                 start_key = next(
                     (
@@ -227,7 +226,6 @@ class World:
                 forward=functools.partial(self._printed, name),
                 stats=True,
                 start_key=start_key,
-                files=files,
             )
             self.ran.append(brief)
             if (
