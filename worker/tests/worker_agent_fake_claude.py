@@ -491,6 +491,41 @@ def play_it():
             (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
             time.sleep(60)
         answer("Done.")
+    if play in ("two-results", "result-then-crash"):
+        # A background command ends after the first answer: Claude Code goes on and writes a
+        # second result, whose `usage` is of its own part and `modelUsage` of the run so far
+        # (seen on Claude Code 2.1.354, 2026-12-22). Or it dies before that second result.
+        print(result_lines("Waiting for the tests."), flush=True)
+        print(event("system", subtype="init", model="claude-opus-5-5", tools=["Bash"]))
+        print(assistant("msg_r3", {"type": "text", "text": "They passed."}), flush=True)
+        if play == "result-then-crash":
+            sys.exit(1)
+        usage = {
+            "input_tokens": 100,
+            "output_tokens": 700,
+            "cache_creation_input_tokens": 5000,
+            "cache_read_input_tokens": 90000,
+        }
+        so_far = {
+            "inputTokens": 106,
+            "outputTokens": 780,
+            "cacheCreationInputTokens": 7400,
+            "cacheReadInputTokens": 120000,
+        }
+        print(
+            event(
+                "result",
+                subtype="success",
+                is_error=False,
+                result="Done after the tests.",
+                num_turns=1,
+                duration_ms=9,
+                usage=usage,
+                modelUsage={"claude-opus-5-5": so_far},
+            ),
+            flush=True,
+        )
+        sys.exit(0)
     if play == "events-then-limit":
         # A failure with no result: events, then the limit message as a plain line, exit 1.
         print(tool_use("msg_e1", "Bash", 1), flush=True)

@@ -131,7 +131,7 @@ import tempfile
 import time
 import tomllib
 import zoneinfo
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -823,6 +823,7 @@ class Progress:
         self._usage: dict[str, int] = {}  # the current message's usage, counted when it ends
         self.turns = self.tool_calls = self.compactions = self.peak_context = 0
         self.tokens = dict.fromkeys(USAGE_STATS.values(), 0)
+        self._reported = dict(self.tokens)  # `tokens` at the last result event
         self.commands = {kind: [0, 0.0, 0] for kind in COMMAND_CLASSES}  # calls, seconds, failed
         self._timing: dict[str, tuple[str, float]] = {}  # tool call id: class, start
         self._dropped: dict[str, str] = {}  # id: class of a call no longer timed, for its result
@@ -875,6 +876,10 @@ class Progress:
         if kind == "system" and event.get("subtype") == "compact_boundary":
             self.compactions += 1
             self.say(f"compaction {self.compactions}")
+            return
+        if kind == "result":  # its usage covers the messages before it
+            self._end_message()
+            self._message, self._reported = None, dict(self.tokens)
             return
         message = event.get("message")
         if kind == "user" and isinstance(message, Mapping):
@@ -937,9 +942,13 @@ class Progress:
                 if kind is not None and block.get("is_error") is True:  # a non-zero exit
                     self.commands[kind][2] += 1
 
-    def stats(self, result: Mapping[str, Any] | None, ran: float) -> dict[str, int]:
+    def stats(self, results: Sequence[Mapping[str, Any]], ran: float) -> dict[str, int]:
         """The run's numbers for the worker (sortyard STATS): the counts seen, and what the
-        attested result event says of turns, tokens and time when there is one."""
+        attested result events say when there are any: the last one of turns and time, all of
+        them of tokens. Claude Code goes on after a result when a background command ends, and
+        writes another, whose `usage` covers only the part since the one before (2.1.354; its
+        `modelUsage` is the one that runs on). So the run's tokens are the sum of the results'
+        usage, and of the messages after the last result, which no result covers."""
         self._end_message()
         found = {
             "turns": self.turns,
@@ -958,15 +967,18 @@ class Progress:
                 found[f"cmd_{kind}_calls"] = min(STAT_MAX, calls)
                 found[f"cmd_{kind}_seconds"] = min(STAT_MAX, int(seconds))
                 found[f"cmd_{kind}_failed"] = min(STAT_MAX, failed)
-        result = result or {}
+        result = results[-1] if results else {}
         if (turns := _bounded(result.get("num_turns"))) is not None:
             found["turns"] = max(found["turns"], turns)
         if (took := _bounded(result.get("duration_ms"))) is not None:
             found["duration_ms"] = took
-        usage = result.get("usage")
+        usages = [each.get("usage") for each in results]
         for key, name in USAGE_STATS.items():
-            if isinstance(usage, Mapping) and (value := _bounded(usage.get(key))) is not None:
-                found[name] = value
+            said = [_bounded(u.get(key)) if isinstance(u, Mapping) else None for u in usages]
+            parts = [value for value in said if value is not None]
+            if parts and len(parts) == len(said):  # else the messages' own count stands
+                after = self.tokens[name] - self._reported[name]
+                found[name] = min(STAT_MAX, sum(parts) + after)
         return found
 
 
@@ -975,10 +987,12 @@ def _bounded(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= STAT_MAX else None
 
 
-def result_event(said: str) -> Mapping[str, Any] | None:
-    """The last `result` event of Claude Code's attested output, if any. Lines are split on LF
-    alone, the NDJSON delimiter: a JSON string may hold U+2028 and other line separators."""
-    for line in reversed(said.split("\n")):
+def result_events(said: str) -> list[Mapping[str, Any]]:
+    """The `result` events of Claude Code's attested output, in order; the last is its answer.
+    Lines are split on LF alone, the NDJSON delimiter: a JSON string may hold U+2028 and other
+    line separators."""
+    found: list[Mapping[str, Any]] = []
+    for line in said.split("\n"):
         if '"result"' not in line:
             continue
         try:
@@ -986,8 +1000,8 @@ def result_event(said: str) -> Mapping[str, Any] | None:
         except (ValueError, RecursionError):
             continue
         if isinstance(event, Mapping) and event.get("type") == "result":
-            return event
-    return None
+            found.append(event)
+    return found
 
 
 def plain_lines(said: str) -> str:
@@ -1322,12 +1336,13 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
         notes += [CI_SERVICES_NOTE, *([PROC_NOTE] if "PID namespace" in kind else [])]
     prompt = "\n\n".join([prompt.rstrip(), *notes]) + "\n"
     began = time.monotonic()
-    progress, result = Progress(began), None
+    progress = Progress(began)
+    results: list[Mapping[str, Any]] = []
     try:
         status, said, complained = run_attested(
             "Claude Code", argv, env, prompt, limit, home, echo=progress
         )
-        result = result_event(said)
+        results = result_events(said)
     finally:
         # The servers estate-ci-services started were killed with the rest of the tree; their
         # clusters go too, however the run ended.
@@ -1337,7 +1352,7 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
         # However it ended (at its limit too): what was seen of the run, for the job's span.
         # Nothing here may change how the run ends (R5).
         try:
-            found = progress.stats(result, time.monotonic() - began)
+            found = progress.stats(results, time.monotonic() - began)
             progress.say(
                 f"ended: {found['tool_calls']} tool calls, {found['compactions']} compactions"
             )
@@ -1350,13 +1365,14 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
             )
     if complained.strip():
         print(scrub(complained.rstrip()), file=sys.stderr, flush=True)
-    if result is None:
+    if not results:
         plain = plain_lines(said)
         if status != 0:  # Claude Code's own attested output, never its stderr
             limit_said(plain)
         # Only what was not an event: a tool result or a message never reaches the reason.
         shown = tail(plain) or tail(complained)
         raise AgentError(f"Claude Code exited {status} with no result: {shown}")
+    result = results[-1]
     answer = result.get("result")
     if status != 0 or result.get("is_error") or not isinstance(answer, str):
         errors = result_errors(result)

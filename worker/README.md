@@ -70,7 +70,10 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   tokens and its Bash commands' calls, seconds and non-zero exits by class
   (`cmd_<class>_calls`, `cmd_<class>_seconds`, and `cmd_<class>_failed` from the sortyard
   release that keeps it, sortyard#298; an older one drops it) go to `SORTYARD_STATS_FILE` when the worker sets it, for the job's
-  span. The answer is
+  span. The tokens are those of the whole run: Claude Code goes on after its answer when a
+  background command ends, and then writes another `result` event, whose `usage` covers only
+  the part since the one before, so the `usage` of all of them is added up (and the messages'
+  own, for messages no `result` event covers). The answer is
   the last `result` event of Claude Code's own output. Then it
   commits whatever the agent left uncommitted on the checked-out branch. That commit leaves out
   new files under `node_modules`, `.pnpm-store`, `.turbo`, `__pycache__`, `.pytest_cache` and
@@ -446,6 +449,12 @@ stand-in of the Messages API (no real model, no network), beside 2.1.331:
   shaped like the Job, against that stand-in (`tests/worker_agent_messages_mock.py`), for a build
   and a fix with `--model opus`: it asserts the model asked for is `claude-opus-5-6` and that the
   model's Bash call wrote in the workspace and was refused beside it, through `estate-sandbox`.
+- A background Bash command that ends after the answer makes Claude Code go on and write another
+  `result` event. Run by hand against a stand-in that gave each message its own token counts,
+  with two and with three `result` events: each event's `usage` was the sum of the messages since
+  the event before it, and only `modelUsage` and `total_cost_usd` covered the run so far. An
+  `assistant` event carries the usage its message started with, so its output tokens are too few;
+  a run stopped at its limit, which has only those, reports too few output tokens.
 
 ## Checked by running (2026-11-24)
 

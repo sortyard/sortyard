@@ -1834,6 +1834,29 @@ class Progress(Case):
         self.assertIn("progress", done.stderr)
         self.assertNotIn('"type"', done.stdout)  # the answer is the result, not the events
 
+    TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+    def test_a_run_with_two_results_reports_the_tokens_of_the_whole_run(self):
+        # must_catch: a 32-minute build that reported 6 input and 779 output tokens, those of
+        # its last result event alone.
+        self.checkout("build")
+        done = self.run_agent("build", "two-results", SORTYARD_STATS_FILE=str(self.stats_file()))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_fake_accepted()
+        self.assertIn("Done after the tests.", done.stdout)
+        stats = json.loads(self.stats_file().read_text())
+        self.assertEqual([stats[name] for name in self.TOKENS], [106, 780, 120000, 7400])
+
+    def test_messages_after_the_last_result_are_counted_too(self):
+        self.checkout("build")
+        done = self.run_agent(
+            "build", "result-then-crash", SORTYARD_STATS_FILE=str(self.stats_file())
+        )
+        self.assertEqual(done.returncode, 1, done.stderr)
+        stats = json.loads(self.stats_file().read_text())
+        # The result's own (6, 30000) and the one message after it (3, 15000).
+        self.assertEqual((stats["input_tokens"], stats["cache_read_tokens"]), (9, 45000))
+
     def test_a_run_stopped_at_its_limit_still_leaves_what_was_seen(self):
         # The stuck case the direction is about: its counts reach the span though no result came.
         self.checkout("build")
@@ -1943,7 +1966,7 @@ class Progress(Case):
         self.result(progress, "b")  # git: 3 s
         now[0] = 400.0
         self.result(progress, "a")  # the suite: 300 s
-        stats = progress.stats(None, 300.0)
+        stats = progress.stats([], 300.0)
         self.assertEqual((stats["cmd_pytest_all_calls"], stats["cmd_pytest_all_seconds"]), (1, 300))
         self.assertEqual((stats["cmd_git_calls"], stats["cmd_git_seconds"]), (1, 3))
         self.assertEqual((stats["cmd_pytest_all_failed"], stats["cmd_git_failed"]), (0, 0))
@@ -1959,7 +1982,7 @@ class Progress(Case):
         self.result(progress, "a", failed=True)
         self.result(progress, "c")
         self.result(progress, "a", failed=True)  # a second result for one call counts nothing
-        stats = progress.stats(None, 1.0)
+        stats = progress.stats([], 1.0)
         self.assertEqual((stats["cmd_pytest_all_calls"], stats["cmd_pytest_all_failed"]), (2, 1))
         self.assertEqual(
             (stats["cmd_pytest_files_calls"], stats["cmd_pytest_files_failed"]), (1, 1)
@@ -1972,7 +1995,7 @@ class Progress(Case):
         now[0] = 50.0
         progress.stop()  # the run ended here; what follows is cleanup
         now[0] = 90.0
-        stats = progress.stats(None, 90.0)
+        stats = progress.stats([], 90.0)
         self.assertEqual(stats["cmd_pytest_all_seconds"], 50)
 
     def test_a_call_dropped_past_the_limit_keeps_the_time_it_had(self):
@@ -1982,7 +2005,7 @@ class Progress(Case):
         now[0] = 30.0
         for number in range(agent.PENDING_LIMIT):  # the first is dropped by the last of these
             self.bash(progress, f"c{number}", "ls", f"m{number + 1}")
-        stats = progress.stats(None, 30.0)
+        stats = progress.stats([], 30.0)
         self.assertEqual(stats["cmd_pytest_all_seconds"], 30)
         self.assertLessEqual(len(progress._timing), agent.PENDING_LIMIT)
 
@@ -1996,7 +2019,7 @@ class Progress(Case):
             self.bash(progress, f"c{number}", "ls", f"m{number + 1}")
         self.result(progress, "first", failed=True)
         self.result(progress, "first", failed=True)  # a second result counts nothing
-        stats = progress.stats(None, 1.0)
+        stats = progress.stats([], 1.0)
         self.assertEqual(stats["cmd_pytest_all_failed"], 1)
 
     def test_a_tool_name_outside_claude_codes_own_is_shown_as_other(self):
