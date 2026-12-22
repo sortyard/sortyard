@@ -2654,6 +2654,125 @@ class JobShapedContainer(unittest.TestCase):
         self.assertIn("run sandboxed: Landlock ABI", logs["stderr"])
         self.assertNotIn(TOKEN, "".join(logs.values()))
 
+    def run_installed_claude(self, mode):
+        """sy-worker-claude-code-opus-5-6: the installed estate-agent runs the installed Claude
+        Code (no stand-in) with `--model opus`, against a local Messages API (no network); the
+        model answers with one Bash call. Returns the files the run left in its log."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="worker-installed-claude-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        finding = {"key": "hello", "text": "say hello"} if mode == "fix" else None
+        (tmp / "brief.txt").write_text(brief_text(mode, finding))
+        (tmp / "run.sh").write_text(INSTALLED_CLAUDE)
+        for path in (tmp, tmp / "brief.txt", tmp / "run.sh"):
+            path.chmod(0o755)  # read by the container's user
+        name = f"sortyard-opus-test-{mode}-{os.getpid()}"
+        argv = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            name,
+            "--network",
+            "none",
+            "--user",
+            "10001:10001",
+            "--security-opt",
+            "seccomp=unconfined",
+            "--tmpfs",
+            "/work:mode=0777,exec",
+            "--entrypoint",
+            "sh",
+            "--volume",
+            f"{WORKER}:/opt/worker:ro",
+            "--volume",
+            f"{tmp}:/opt/input:ro",
+            "--env",
+            f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}",
+            "--env",
+            "SORTYARD_WORKDIR=/work",
+            self.image,
+            "/opt/input/run.sh",
+            mode,
+        ]
+        try:
+            done = subprocess.run(argv, capture_output=True, timeout=300)
+        finally:
+            subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
+        parts = done.stdout.split(b"\0")
+        return {
+            parts[i].decode(): base64.b64decode(parts[i + 1]).decode(errors="replace")
+            for i in range(0, len(parts) - 1, 2)
+        }
+
+    def assert_opus_5_6_and_sandboxed_bash(self, mode):
+        logs = self.run_installed_claude(mode)
+        self.assertEqual(logs["status"].strip(), "0", logs.get("stderr"))
+        self.assertIn(f"{INSTALLED_CLAUDE_PIN} (Claude Code)", logs["version"])
+        # `--model opus` reached the installed Claude Code unchanged, and it asked the API for
+        # claude-opus-5-6 on every turn (2.1.331 asked for claude-opus-5-5).
+        asked = [json.loads(line) for line in logs["requests.jsonl"].splitlines()]
+        turns = [r for r in asked if r["path"].split("?")[0] == "/v1/messages"]
+        self.assertTrue(any("Bash" in r["tools"] for r in turns), asked)
+        self.assertEqual({r["model"] for r in turns}, {"claude-opus-5-6"}, asked)
+        # The model's Bash call ran through estate-sandbox: it wrote in the workspace and was
+        # refused outside it (the container's /work is writable by its user, outside a sandbox).
+        result = logs["tool-result"]
+        self.assertIn("inside-written", result)
+        self.assertIn("outside-refused", result)
+        self.assertNotIn("outside-written", result)
+        self.assertNotIn("outside-exists", logs)
+        self.assertIn("probed.txt", logs["commits"])
+        self.assertIn("run sandboxed: Landlock ABI", logs["stderr"])
+        self.assertNotIn(TOKEN, "".join(logs.values()))
+
+    def test_a_build_with_opus_runs_claude_opus_5_6_and_its_bash_tool_is_sandboxed(self):
+        self.assert_opus_5_6_and_sandboxed_bash("build")
+
+    def test_a_fix_with_opus_runs_claude_opus_5_6_and_its_bash_tool_is_sandboxed(self):
+        self.assert_opus_5_6_and_sandboxed_bash("fix")
+
+
+# The Claude Code the image installs (tools/package.json), which the run below must be.
+INSTALLED_CLAUDE_PIN = "2.1.354"
+
+# Runs in the container: a remote and a clone as `sortyard-worker clone` makes them, a local
+# Messages API (worker_agent_messages_mock.py) whose model makes one Bash call, then the image's
+# own estate-agent (its own estate-sandbox, its own `claude`) as the worker entry point runs it,
+# with `--model opus`. The Bash call writes in the workspace and tries to write beside it.
+INSTALLED_CLAUDE = r"""
+set -eu
+mode="$1"
+for i in $(seq 80); do /bin/true; done
+cd /work
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+git init --quiet --initial-branch main seed
+git -C seed config user.name seed; git -C seed config user.email seed@example.invalid
+echo scratch > seed/README.md; git -C seed add --all; git -C seed commit --quiet -m start
+git -C seed checkout --quiet -b sortyard/SORTYARD-999
+echo hello > seed/hello.txt; git -C seed add --all; git -C seed commit --quiet -m change
+git clone --quiet --bare seed origin.git; git clone --quiet origin.git clone
+git -C clone checkout --quiet -B sortyard/SORTYARD-999 refs/remotes/origin/sortyard/SORTYARD-999
+git -C clone config user.name sortyard-worker; git -C clone config user.email worker@sortyard.invalid
+mkdir log
+HOME=/tmp claude --version > log/version
+python3 /opt/worker/tests/worker_agent_messages_mock.py /work/log \
+  'if echo inside > probed.txt; then echo inside-written; fi; if touch /work/outside 2>/dev/null; then echo outside-written; else echo outside-refused; fi' &
+mock=$!
+for i in $(seq 100); do test -s log/port && break; sleep 0.1; done
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat log/port)"
+cd clone
+status=0
+python3 -c 'import ctypes, os, sys; ctypes.CDLL(None).prctl(38, 1, 0, 0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
+  /usr/local/bin/estate-agent "$mode" --limit 120 --model opus < /opt/input/brief.txt \
+  > /work/log/stdout 2> /work/log/stderr || status=$?
+kill "$mock" 2>/dev/null || true
+echo "$status" > /work/log/status
+if test -e /work/outside; then echo yes > /work/log/outside-exists; fi
+git log --format=%s --name-only refs/remotes/origin/sortyard/SORTYARD-999..HEAD > /work/log/commits 2>&1 || true
+cd /work/log && for f in *; do printf '%s\0' "$f"; base64 -w0 "$f"; printf '\0'; done
+"""
+
 
 class Image(unittest.TestCase):
     """The Dockerfile: the base by digest, exact pins, and no credential."""
