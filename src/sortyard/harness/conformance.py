@@ -37,7 +37,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sortyard.harness import CAPACITY, CAPACITY_KEY, DONE, LIMIT, MODELS, STATS
+from sortyard.harness import CAPACITY, CAPACITY_KEY, DONE, LIMIT, STATS
 
 SCENARIOS = ("done", "no-change", "capacity", "stats")
 BRANCH = "sy/conformance"
@@ -379,8 +379,6 @@ def _judge(
         breaches.append(f"the command exited {CAPACITY} with no capacity line last")
     for name in evidence.get("rejected") or ():
         why = "is not a stats name" if name not in STATS else "is not a whole number in range"
-        if name == MODELS:
-            why = "is not a list of names"
         breaches.append(f"stats field {name} {why}")
     disposition = evidence.get("stats")
     if disposition == "unreadable":
@@ -425,10 +423,9 @@ def _judge(
             breaches.append("the capacity result's reset is not the line's, in UTC")
 
     # Stats: the command's accepted numbers under the worker's own (which take precedence),
-    # packed as the worker packs a result (the model names are on its stats line alone).
+    # packed as the worker packs a result.
     own = evidence.get("own")
     merged = {**accepted, **(own if isinstance(own, Mapping) else {})}
-    merged.pop(MODELS, None)
     stats = result.get("stats")
     carried = dict(stats) if isinstance(stats, Mapping) else None
     at = seen.get("packed_at")

@@ -4,8 +4,7 @@ Every id is derived, so nothing about a trace is held anywhere: the trace from t
 the item (the first 16 bytes of a SHA-256), a span from the item and what it stands for (a stay's
 sequence, a Job's dispatch, the workflow). The kernel (`sortyard.lane.traces`, the brief in
 `sortyard.lane.worker`), getItem and the worker all compute them here. `STATS` is the worker
-result's optional `stats`: what the agent command reported of its run, whole numbers by name;
-`MODELS` is the one other field it may hold, the names of the models the run used.
+result's optional `stats`: what the agent command reported of its run, whole numbers by name.
 The sender is `sortyard.telemetry`, outside the kernel.
 """
 
@@ -41,10 +40,6 @@ STATS = (
     *(f"cmd_{kind}_{what}" for kind in COMMAND_CLASSES for what in ("calls", "seconds", "failed")),
 )
 STAT_MAX = 10**12
-# The models the run's messages named: a list of names. The worker says it on its stats line in
-# the Job's log, never in its result, whose budget it could not be held to; the traces read
-# numbers only.
-MODELS = "models"
 
 
 def clean_stats(raw: Any) -> dict[str, int]:
@@ -54,15 +49,6 @@ def clean_stats(raw: Any) -> dict[str, int]:
     return {
         key: value for key in STATS if type(value := raw.get(key)) is int and 0 <= value <= STAT_MAX
     }
-
-
-def clean_models(raw: Any) -> list[str]:
-    """The model names in `raw`'s `MODELS`, distinct and sorted; none when it is not a list of
-    names. The names are not checked against any known model."""
-    names = raw.get(MODELS) if isinstance(raw, Mapping) else None
-    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
-        return []
-    return sorted(set(names))
 
 
 def _digest(*parts: str) -> bytes:

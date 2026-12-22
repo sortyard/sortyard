@@ -414,37 +414,6 @@ def test_logs_refuses_usage_and_names_what_is_missing(monkeypatch: pytest.Monkey
     assert "t0ken-value" not in err.getvalue()
 
 
-@requires_postgres
-@pytest.mark.parametrize("by", ["one read", "a later pass", "the final read"])
-def test_a_jobs_stats_line_is_kept_once_past_the_cap(api: Api, by: str) -> None:
-    """The run's stats line, printed after the log's cap was reached, is in the item's log after
-    the marker, once and masked, whichever read comes on it: the one that reaches the cap, a pass
-    after it, or the last read before the Job's pods are let go. Nothing else is kept there."""
-    from sortyard.services.worker import STATS_MARKER
-
-    said = f'{STATS_MARKER}{{"turns":3,"models":["claude-opus-5-6","{SECRET}"]}}'
-    with FakeCluster() as cluster:
-        job = launched(cluster)
-        cluster.write(job, "agent", ("x" * 1000 + "\n") * 2200)
-        keeper = collector(api, cluster, [STAY])
-        if by != "one read":
-            keeper.run_pass()
-            assert lines(api)[-1] == LOG_TRUNCATED
-        cluster.write(job, "agent", f"{STATS_MARKER}{{}}\n")  # the agent's own: not the worker's
-        cluster.write(job, "push", f'{said}\n{{"outcome":"built"}}\n{STATS_MARKER}{{"half')
-        cluster.finish(job, '{"outcome":"built"}')
-        status = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token).results(job)
-        assert status is not None
-        if by == "the final read":
-            assert keeper.final_read(WS, SEEDED, 1, job, status)
-        for _ in range(2):  # read again, by a pass and before release: still once
-            keeper.run_pass()
-            assert keeper.final_read(WS, SEEDED, 1, job, status)
-        assert lines(api)[-2:] == [LOG_TRUNCATED, said.replace(SECRET, "***")]
-        with api.db() as conn:
-            assert read_log(conn, WS, SEEDED, 1, 0, 10_000).lines[-1]["container"] == "push"
-
-
 # -- a whole result kept apart from the log (sy-whole-result-kept-apart) -----------------------
 
 

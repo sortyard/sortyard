@@ -150,7 +150,7 @@ def assistant(ident, block, model=None, parent=None):
             "id": ident,
             "type": "message",
             "role": "assistant",
-            **({"model": model} if model is not None else {}),
+            **({} if model is None else {"model": model}),
             "content": [block],
             "usage": USAGE,
         },
@@ -494,23 +494,12 @@ def play_it():
             time.sleep(60)
         answer("Done.")
     if play == "models":
-        # The main agent's messages, each naming its model (FAKE_CLAUDE_MODELS, in order), and
-        # one of a subagent on another model. Then another process, holding this one's output,
-        # writes an assistant message of its own there: whole, and with no parent.
-        if os.environ.get("FAKE_CLAUDE_COMMIT"):
-            pathlib.Path("work.txt").write_text("the work\n")
-            git("add", "--all")
-            git("commit", "--quiet", "-m", "the agent's own commit")
-        said = {"type": "text", "text": "Working."}
-        for number, model in enumerate(json.loads(os.environ["FAKE_CLAUDE_MODELS"])):
-            print(assistant(f"msg_m{number}", said, model), flush=True)
-        print(assistant("msg_sub", said, "claude-haiku-5-5", parent="toolu_9"), flush=True)
-        forged = assistant("msg_forged", said, "forged-by-another-process")
-        subprocess.run([sys.executable, "-c", f"print({forged!r}, flush=True)"], check=True)
-        if os.environ.get("FAKE_CLAUDE_HANG"):
-            (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
-            time.sleep(60)
-        answer(os.environ.get("FAKE_CLAUDE_ANSWER", "Done."))
+        # One message and tool call for each [model, parent tool call] of FAKE_CLAUDE_MODELS.
+        for number, (model, parent) in enumerate(json.loads(os.environ["FAKE_CLAUDE_MODELS"])):
+            block = {"type": "tool_use", "id": f"toolu_{number}", "name": "Read", "input": {}}
+            print(assistant(f"msg_m{number}", block, model, parent), flush=True)
+            print(tool_result(number), flush=True)
+        answer("Done.")
     if play == "events-then-limit":
         # A failure with no result: events, then the limit message as a plain line, exit 1.
         print(tool_use("msg_e1", "Bash", 1), flush=True)

@@ -67,7 +67,7 @@ SORTYARD-336 would make explicit.
 | In | One model credential at most: an env variable of the kind's file name, or a read-only file at `credential-paths.<kind>`. | [`manifest`](../../../src/sortyard/lane/worker.py#L1095) |
 | Out | The answer is what the command's own process writes to standard output, read through an attested socket; the last line is the JSON verdict, stuck, missing-dependency or capacity line. | [`AttestedOutput`](../../../src/sortyard/services/worker.py#L974) |
 | Out | Exit 0 done; 124 stopped at its limit with its work committed and its own checks run; 75 out of capacity with `{"capacity":{"reset":…}}`. Anything else after the stop is "stopped at its limit" and its work is lost. | [`_run`](../../../src/sortyard/services/worker.py#L1072), [`_report`](../../../src/sortyard/services/worker.py#L1798), [`CAPACITY_STATUS`](../../../src/sortyard/services/worker.py#L244) |
-| Out | Optional stats: one JSON object of whole numbers, and `models` (a list of names), in `SORTYARD_STATS_FILE`; push prints them on the Job log's `sortyard-worker: stats` line. | [`_stats`](../../../src/sortyard/services/worker.py#L366) |
+| Out | Optional stats: one JSON object of whole numbers in `SORTYARD_STATS_FILE`. | [`_stats`](../../../src/sortyard/services/worker.py#L366) |
 | Out | Commits on the checked-out branch; never a push (the `push` container pushes). | brief text, [`brief`](../../../src/sortyard/lane/worker.py#L864) |
 
 The estate's `estate-agent` wrapper (Claude Code for build and fix, Codex for review) is the

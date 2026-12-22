@@ -66,13 +66,15 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   comes: `estate-agent: progress +<seconds>s turn <n> tool <name>` (a name of other characters
   shows as `other`; a Bash call adds the class of its command: `pytest-all`, `pytest-files`,
   `git`, `build`, `lint` or `other`) or `... compaction <n>`, and an `ended:` line with the
-  counts; no text of the work, and no command, is shown. However the run ends, its turns, tool calls, compactions, peak context,
+  counts; no text of the work, and no command, is shown. The first time a message of the main
+  agent (not a subagent's) names a model, and again for each other name, it prints
+  `estate-agent: model <name>`, for example `estate-agent: model claude-opus-5-6`: each name
+  once, cut at 100 characters, at most 5 a run; Claude Code's `<synthetic>` (a message no model
+  wrote) is not shown. However the run ends, its turns, tool calls, compactions, peak context,
   tokens and its Bash commands' calls, seconds and non-zero exits by class
   (`cmd_<class>_calls`, `cmd_<class>_seconds`, and `cmd_<class>_failed` from the sortyard
   release that keeps it, sortyard#298; an older one drops it) go to `SORTYARD_STATS_FILE` when the worker sets it, for the job's
-  span, with `models`: the sorted distinct model names the main agent's messages carry, as
-  Claude Code's own attested output says them (left out when none does), which the worker prints
-  on the stats line of the Job's log (`sortyard-worker: stats {...}`). The answer is
+  span. The answer is
   the last `result` event of Claude Code's own output. Then it
   commits whatever the agent left uncommitted on the checked-out branch. That commit leaves out
   new files under `node_modules`, `.pnpm-store`, `.turbo`, `__pycache__`, `.pytest_cache` and

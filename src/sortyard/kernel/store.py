@@ -966,8 +966,7 @@ class PgGapRegistry:
 # A worker Job's log (migration 0026; owner intent I123, the job-log addendum): what each
 # container of a dispatch's Jobs printed, masked once as it is written (sortyard.redaction).
 
-#: The most a dispatch's log keeps, in bytes of text; past it one marker line ends the log
-#: (after it, only a kernel note and each Job's stats line: `note`, `keep_past_cap`).
+#: The most a dispatch's log keeps, in bytes of text; past it one marker line ends the log.
 LOG_CAP = 2 * 1024 * 1024
 LOG_TRUNCATED = f"[log truncated: the dispatch printed more than {LOG_CAP // 1024 // 1024} MiB]"
 #: The container a line Sortyard itself wrote is filed under (the truncation marker).
@@ -1339,43 +1338,6 @@ class JobLogs:
             conn.execute(
                 f"UPDATE sortyard.job_log SET lines = %s, bytes = %s WHERE {_KEY}",
                 (count + 1, size + len(text.encode()), *key),
-            )
-            return True
-
-    def keep_past_cap(
-        self, tenant: str, item: str, dispatch: int, container: str, at: Any, text: str
-    ) -> bool:
-        """Keep one line (text already masked) `container` printed at `at` on a log cut at its
-        cap, after the marker line: what the worker itself says of the run (its stats line,
-        bounded by the worker), readable however much was printed before it. Once: a line the log
-        holds already, kept before the cut too, is not kept again. Nothing on a log not cut,
-        which keeps the line in its place (`keep`). Whether it was kept."""
-        key = (tenant, item, dispatch)
-        with self._connect() as conn:
-            if not logs_ready(conn):
-                return False
-            row = conn.execute(
-                f"SELECT lines, bytes, truncated FROM sortyard.job_log WHERE {_KEY} FOR UPDATE",
-                key,
-            ).fetchone()
-            if row is None or not row[2]:
-                return False
-            held = conn.execute(
-                f"SELECT 1 FROM sortyard.job_log_line WHERE {_KEY} AND container = %s"
-                " AND at = %s AND text = %s",
-                (*key, container, at, text),
-            ).fetchone()
-            if held is not None:
-                return False
-            conn.execute(
-                "INSERT INTO sortyard.job_log_line"
-                " (workspace_id, item_id, dispatch, seq, container, at, text)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (*key, row[0] + 1, container, at, text),
-            )
-            conn.execute(
-                f"UPDATE sortyard.job_log SET lines = %s, bytes = %s WHERE {_KEY}",
-                (row[0] + 1, row[1] + len(text.encode()), *key),
             )
             return True
 

@@ -130,23 +130,6 @@ def test_contract_stats_are_carried_in_the_result(tmp_path: pathlib.Path) -> Non
     assert {k: carried[k] for k in ("turns", "input_tokens", "cmd_git_calls")} == json.loads(stats)
 
 
-def test_the_model_names_are_accepted_and_anything_else_there_is_a_breach(
-    tmp_path: pathlib.Path,
-) -> None:
-    code, report = cli(
-        tmp_path / "a", "stats", "--stats", '{"turns": 3, "models": ["b", "a", "b"]}'
-    )
-    assert code == 0, report["breaches"]
-    assert report["evidence"]["accepted"] == {"turns": 3, "models": ["a", "b"]}
-    assert report["result"]["stats"]["turns"] == 3 and "models" not in report["result"]["stats"]
-    for n, bad in enumerate(("opus", [], ["a", 1], [""])):
-        stats = json.dumps({"turns": 3, "models": bad})
-        code, report = cli(tmp_path / f"b{n}", "stats", "--stats", stats)
-        assert code == 1 and report["result"]["stats"]["turns"] == 3
-        assert "models" not in report["result"]["stats"]
-        assert "stats field models is not a list of names" in " | ".join(report["breaches"])
-
-
 def test_an_unknown_name_or_a_bad_value_is_a_breach_naming_it(tmp_path: pathlib.Path) -> None:
     stats = json.dumps({"turns": 7, "mood": 3, "tool_calls": 2.5, "output_tokens": "9"})
     code, report = cli(tmp_path, "stats", "--stats", stats)

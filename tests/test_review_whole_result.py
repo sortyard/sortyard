@@ -50,9 +50,8 @@ async def _run(
         check(w, w.path("ITEM-1"))
 
 
-def test_the_kernel_and_the_worker_name_the_same_full_result_and_stats_lines() -> None:
+def test_the_kernel_and_the_worker_name_the_same_full_result_line() -> None:
     assert lane_worker.FULL_MARKER == entry.FULL_MARKER
-    assert lane_worker.STATS_MARKER == entry.STATS_MARKER
 
 
 @requires_postgres

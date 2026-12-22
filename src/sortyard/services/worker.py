@@ -126,23 +126,20 @@ The agent command may report its own run in the file `SORTYARD_STATS_FILE` names
 workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of whole
 numbers, by the names in `sortyard.telemetry.STATS` (turns, tool calls, compactions, peak
 context tokens, input, output and cache tokens, its duration in milliseconds, and the turn and
-tool-call limits it ran with), and `models`, the names of the models it ran on (a list of text,
-masked). Without it the worker still records what it knows itself: the
+tool-call limits it ran with). Without it the worker still records what it knows itself: the
 agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns` and
 `max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
 agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
-what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those fields
-alone, and seals them with the exit status and the answer. `push` prints them all on one line of
-the Job's log (`STATS_MARKER`) once the commits are pushed or the report failed (a log that cannot
-be written holds no work back), and the log collector keeps that line past the kept log's cap; it
-puts the numbers alone on the result as `stats`, a failed result's too, when they fit its budget.
-The size it packed them against (the result's bytes before them) is said only to a conformance run,
-on its evidence descriptor (`PACKED_KEY`): never into the result, whose budget it would take from,
-and never to the Job's log, whose kept-log cap is shared by every attempt of the dispatch and is
-the room a review's whole record needs (R9). `_fit` may shorten the result afterwards, so a judge
-of the packing (sortyard.harness.conformance) reads that size rather than rebuilding it. Nothing
-else of the file is kept. The brief's `trace` (the item's trace id and this Job's span id) is
-printed by `clone` as the Job's first log line and given to the agent as `TRACEPARENT`.
+what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers
+alone, and seals them with the exit status and the answer; `push` puts them on the result as
+`stats`, a failed result's too, when they fit its budget. The size it packed them against (the
+result's bytes before them) is said only to a conformance run, on its evidence descriptor
+(`PACKED_KEY`): never into the result, whose budget it would take from, and never to the Job's
+log, whose kept-log cap is shared by every attempt of the dispatch and is the room a review's
+whole record needs (R9). `_fit` may shorten the result afterwards, so a judge of the packing
+(sortyard.harness.conformance) reads that size rather than rebuilding it. Nothing else of the
+file is kept. The brief's `trace` (the item's trace id and this Job's span id) is printed by
+`clone` as the Job's first log line and given to the agent as `TRACEPARENT`.
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -182,7 +179,6 @@ from typing import Any
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
-from sortyard.kernel.trace_ids import MODELS, clean_models
 from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
@@ -218,7 +214,7 @@ LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 DEADLINE_ENV = "SORTYARD_DEADLINE"
 # Where the agent command may write its stats (in the workspace, never the clone), and the most
 # of it that is read.
-STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 256 << 10
+STATS_ENV, STATS_FILE, STATS_LIMIT = "SORTYARD_STATS_FILE", "agent-stats.json", 4096
 # Opt-in, a conformance run only: the descriptor `agent` reports what it observed on.
 EVIDENCE_FD_ENV = "SORTYARD_CONFORMANCE_FD"
 _TRACE_ID, _SPAN_ID = re.compile(r"[0-9a-f]{32}"), re.compile(r"[0-9a-f]{16}")
@@ -251,10 +247,6 @@ WHOLE_TEXT_LIMIT = 20000
 # The line of the Job's log that carries a review's whole result (every finding); the
 # termination message names its digest (`full`) when the packed result is not the whole one.
 FULL_MARKER = "sortyard-worker: full result "
-# The line of the Job's log that carries the run's stats whole, the model names among them: one
-# JSON object after it. Printed by `push` alone (sortyard.lane.worker.STATS_MARKER; a test holds
-# them equal), and bounded by `STATS_LIMIT`.
-STATS_MARKER = "sortyard-worker: stats "
 # The key a Job attempt's credential-use record is sealed with: minted by the launcher for that
 # attempt and given to `clone` and `push` only (sortyard.lane.worker.START_KEY_ENV; a test holds
 # them equal). `clone` hands it to `agent` as the sentinel's key, which the agent command cannot
@@ -421,26 +413,19 @@ def _agent_env(
     return env
 
 
-def _clean(raw: Any) -> dict[str, Any]:
-    """What is kept of a run's stats: its numbers (`clean_stats`) and the names of the models it
-    ran on (`clean_models`), masked, as the agent wrote them."""
-    models = clean_models(raw)
-    return {**telemetry.clean_stats(raw), **({MODELS: masked(models)} if models else {})}
-
-
-def _stats(work: pathlib.Path) -> dict[str, Any]:
-    """What the agent command reported in its stats file, if any; the file is removed."""
+def _stats(work: pathlib.Path) -> dict[str, int]:
+    """The numbers the agent command reported in its stats file, if any; the file is removed."""
     return _stats_read(work)[1]
 
 
-def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, Any], list[str]]:
+def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, int], list[str]]:
     """One read of the stats file, which is then removed: how it went (`absent` when there is
     no file, `read`, or `unreadable`: any other failure to open or read it as one JSON object),
-    the fields kept (`_clean`), and the name of every field it dropped (never their
+    the numbers kept (`clean_stats`), and the name of every field it dropped (never their
     values; all of them, bounded by the read's `STATS_LIMIT`), for a conformance run's
     evidence."""
     path = work / STATS_FILE
-    found: dict[str, Any] = {}
+    found: dict[str, int] = {}
     rejected: list[str] = []
     disposition = "absent"
     try:
@@ -448,7 +433,7 @@ def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, Any], list[str]]:
             disposition = "unreadable"
             if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raw = json.loads(file.read(STATS_LIMIT))
-                found = _clean(raw)
+                found = telemetry.clean_stats(raw)
                 if isinstance(raw, Mapping):
                     disposition = "read"
                     rejected = [str(name) for name in raw if name not in found]
@@ -494,14 +479,12 @@ def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dic
     return telemetry.clean_stats(own)
 
 
-def _with_stats(result: dict[str, Any], stats: Mapping[str, Any] | None) -> dict[str, Any]:
-    """`result` with the numbers of the agent's `stats` (the model names are on the stats line
-    alone), when there are some and they fit its budget. When
+def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict[str, Any]:
+    """`result` with the agent's `stats`, when there are some and they fit its budget. When
     they do not, the command-class numbers (`cmd_*`) go first, so the rest is kept as it was
     before they were added; when that does not fit either, no stats. When there are stats, the
     size they were packed against is kept for `main` to send to a conformance run (`PACKED_KEY`),
     never added to the result or printed to the Job's log."""
-    stats = {key: value for key, value in (stats or {}).items() if key != MODELS}
     if stats:
         _PACKED_AT[:] = [_size(result)]
     if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
@@ -1465,9 +1448,7 @@ class AttestedOutput:
     read and never joins two writers' pieces in one read, and a writer can claim another's pid
     only with CAP_SYS_ADMIN over our pid namespace. Only the child's own pieces are kept; what
     other processes write there (ones the child gave the socket to, or that took it) goes to
-    `echo` if one is given, and is never part of what `collect` returns. `own`, if given, is
-    written the child's own pieces alone, as they come: all of them, however many, and those of a
-    child stopped at its limit too, which `collect` then does not return.
+    `echo` if one is given, and is never part of what `collect` returns.
 
         with AttestedOutput() as output:
             child = subprocess.Popen(argv, stdout=output.child_fd, ...)
@@ -1480,10 +1461,10 @@ class AttestedOutput:
     not given to another process while its output is read.
     """
 
-    def __init__(self, echo: Any = None, limit: int = ANSWER_LIMIT, own: Any = None) -> None:
+    def __init__(self, echo: Any = None, limit: int = ANSWER_LIMIT) -> None:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        self._echo, self._limit, self._own = echo, limit, own
+        self._echo, self._limit = echo, limit
 
     @property
     def child_fd(self) -> int:
@@ -1541,8 +1522,6 @@ class AttestedOutput:
                 self._echo.flush()
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
-                if self._own is not None:
-                    self._own.write(data)
             left -= len(data) if left > 0 else 0
         if self._echo is not None:
             self._echo.flush()
@@ -2144,7 +2123,7 @@ def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> st
 
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, Any], dict[str, Any] | None, str | None]:
+) -> tuple[str, str, dict[str, int], dict[str, Any] | None, str | None]:
     """Wait for the sentinel; the exit status, the answer, the agent's stats, its need and the
     brief digest in it (a draft's or delivery review's), when the entry point of the agent
     container sealed them. Anything else at that path is `WorkerError`."""
@@ -2172,7 +2151,7 @@ def _sealed(
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, _clean(stats), need, given
+    return status, answer, telemetry.clean_stats(stats), need, given
 
 
 def _stuck(answer: str) -> str:
@@ -2373,19 +2352,10 @@ class Reported(WorkerError):
 
     ran = True
 
-    def __init__(self, error: WorkerError, stats: Mapping[str, Any], timeout: bool) -> None:
+    def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
         super().__init__(str(error))
         self.stats, self.timeout = dict(stats), timeout
         self.pushed = getattr(error, "pushed", None)
-
-
-def _log_stats(stats: Mapping[str, Any]) -> None:
-    """Print the run's stats on their line of the Job's log (`STATS_MARKER`). Called once the
-    agent's commits are pushed, so a log that is closed, full or not read (a write that blocks)
-    cannot hold them back; a write that fails loses the line alone, never the result."""
-    if stats:
-        with contextlib.suppress(OSError, ValueError):  # ValueError: a closed file
-            print(STATS_MARKER + json.dumps(stats, separators=(",", ":")), flush=True)
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -2403,8 +2373,6 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     except WorkerError as error:
         timeout = status == LIMIT_STATUS or status.endswith("(stopped at its limit)")
         raise Reported(error, stats, timeout) from error
-    finally:
-        _log_stats(stats)  # however the report ended; never before it (R5)
     ran = {**result, "ran": True}
     if brief.get("mode") in NONCODE_WORKS and given is not None:
         # The brief digest the agent container sealed with the answer: the brief the agent was
