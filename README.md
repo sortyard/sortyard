@@ -130,7 +130,10 @@ runs a prompt as an ad-hoc job (`createAdhocJob`, `POST .../adhoc-jobs {"project
 with no item spec to write, on a project whose state table has the non-code stage; its
 reviewed report is read with `getItem` (`spec.deliverable.text`), and no pull request is made.
 After a 503 the same request posted again finishes the job that may have started, or is refused
-(409) if the installation now starts workflows with other markers; it never starts a second. The
+(409) if the installation now starts workflows with other markers; it never starts a second.
+What each project used in a period is read with `getUsage` (`GET .../usage?from=&to=&project_id=`;
+admin, operator and viewer): per project and stage, the Jobs, time, turns and tokens of the stays
+that ended in it, and how many of those stays had no stats. The
 routed operations and the roles allowed on each are `sortyard.api.permissions.OPERATIONS`,
 held to the spec's `x-sortyard-roles` by `tests/test_api_contract.py`, which also runs every
 operation against the spec's status codes and response schemas.

@@ -92,6 +92,11 @@
   "getStageRunContextPacket": [],
   "getTask": [],
   "getThroughputWindow": [],
+  "getUsage": [
+   "from",
+   "project_id",
+   "to"
+  ],
   "getView": [],
   "getViewRequest": [],
   "getWorkspace": [],
@@ -12531,6 +12536,102 @@
          "application/json": {
           "schema": {
            "$ref": "throughput-window.schema.json"
+          }
+         }
+        },
+        "description": "OK"
+       }
+      }
+     }
+    },
+    "/v1/workspaces/{workspace_id}/usage": {
+     "get": {
+      "operationId": "getUsage",
+      "responses": {
+       "200": {
+        "content": {
+         "application/json": {
+          "schema": {
+           "additionalProperties": false,
+           "properties": {
+            "from": {
+             "format": "date-time",
+             "type": "string"
+            },
+            "items": {
+             "description": "One entry per project and stage with a stay that ended in the period, by project and then stage.",
+             "items": {
+              "additionalProperties": false,
+              "properties": {
+               "cache_read_tokens": {
+                "minimum": 0,
+                "type": "integer"
+               },
+               "cache_write_tokens": {
+                "minimum": 0,
+                "type": "integer"
+               },
+               "duration_ms": {
+                "minimum": 0,
+                "type": "integer"
+               },
+               "input_tokens": {
+                "minimum": 0,
+                "type": "integer"
+               },
+               "jobs": {
+                "description": "The ended stays whose Job's stats are added up here.",
+                "minimum": 0,
+                "type": "integer"
+               },
+               "output_tokens": {
+                "minimum": 0,
+                "type": "integer"
+               },
+               "project_id": {
+                "$ref": "common.schema.json#/$defs/id"
+               },
+               "stage": {
+                "description": "The state the stays were in, as listItemRuns names it (`building`, `reviewing`, ...).",
+                "type": "string"
+               },
+               "stays_without_stats": {
+                "description": "The ended stays of the stage that have no stats: nothing of them is in the sums.",
+                "minimum": 0,
+                "type": "integer"
+               },
+               "turns": {
+                "minimum": 0,
+                "type": "integer"
+               }
+              },
+              "required": [
+               "project_id",
+               "stage",
+               "jobs",
+               "duration_ms",
+               "turns",
+               "input_tokens",
+               "output_tokens",
+               "cache_read_tokens",
+               "cache_write_tokens",
+               "stays_without_stats"
+              ],
+              "type": "object"
+             },
+             "type": "array"
+            },
+            "to": {
+             "format": "date-time",
+             "type": "string"
+            }
+           },
+           "required": [
+            "from",
+            "to",
+            "items"
+           ],
+           "type": "object"
           }
          }
         },
