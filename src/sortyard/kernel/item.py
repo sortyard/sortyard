@@ -99,6 +99,7 @@ from sortyard.kernel.states import (
     shipped,
     to_record,
 )
+from sortyard.kernel.trace_ids import clean_stats
 
 ITEM_WORKFLOW = "sortyard.item"
 OWNER_STEP = "sortyard.item.owner"
@@ -246,9 +247,11 @@ async def send_outcome(
     detail: Payload | None = None,
     dispatch: int | None = None,
     job_ended: bool = False,
+    stats: Mapping[str, int] | None = None,
 ) -> None:
     """Report an owner's outcome for the state the item is in. `job_ended`: it was read from a
     worker Job that has ended, so one the state does not take ends the stay (JOB_ENDED).
+    `stats`: what that Job's result said of its run, kept on the stay it ends (JOB_STATS).
 
     An outcome for another state is ignored, and so is one that arrived before the item
     entered the state. Pass the `dispatch` number the owner was called with to have a late
@@ -264,6 +267,7 @@ async def send_outcome(
             "outcome": outcome,
             "detail": dict(detail or {}),
             **({JOB_ENDED: True} if job_ended else {}),
+            **({JOB_STATS: dict(stats)} if stats else {}),
         },
     )
 
@@ -521,6 +525,11 @@ ENDED_REASON = "ended"
 # Set on an outcome input read from a Job that has ended: one the state does not take
 # then ends the stay as ENDED (route failure) instead of being passed over until the limit.
 JOB_ENDED = "job_ended"
+# The key of a worker Job's cleaned stats (`trace_ids.clean_stats`): beside the outcome on its
+# reply and its input, never in the outcome's detail (which the next stay is handed), and on the
+# record of the stay the outcome ended. Only a Job's result with stats brings it, and it changes
+# no step the workflow schedules, so a history without it replays unchanged.
+JOB_STATS = "stats"
 FAILED_ROUTE = 1 << 30  # retries counted as spent: the default goes on to its `then`
 # A need the lane file does not declare (G3): the planning stage's outcome that asks a person.
 UNKNOWN_NEED = "unknown-need"
@@ -788,6 +797,9 @@ class _Inputs:
         #: only when `queue` (a workflow with MERGE_QUEUE); reset on entering a new stay.
         self.queue = False
         self.queued = False
+        #: The stats of the Job whose outcome ended the current stay (JOB_STATS), until the next
+        #: record step closes that stay with them.
+        self.stats: dict[str, int] = {}
 
     def _new_request(self, received: Any) -> dict[str, Any] | None:
         request = _request(received) if self._take_requests else None
@@ -844,8 +856,10 @@ class _Inputs:
                     self.queued = True  # sy-merge-queue-v3: noted, and passed over
                     continue
                 if _takes(self._ctx, state, outcome):
+                    self.stats = clean_stats(received.get(JOB_STATS))
                     return outcome
                 if outcome is not None and received.get(JOB_ENDED) is True:
+                    self.stats = clean_stats(received.get(JOB_STATS))
                     why = f"the Job ended with {outcome[0]}, which {state.name} does not take"
                     return ENDED, {"reason": why, "route": "failure"}
             request = self._new_request(received)
@@ -1358,6 +1372,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # sy-merge-queue-v3: the merge adapter may answer QUEUED_OUTCOME (a workflow
             # started with MERGE_QUEUE only); an item started before replays unchanged.
             sent = {**sent, MERGE_QUEUE: True}
+        if inputs.stats:
+            # The stay this transition closes keeps its Job's stats, whatever route led here.
+            left = move.get("left_detail") or {}
+            move = {**move, "left_detail": {**left, JOB_STATS: inputs.stats}}
+            inputs.stats = {}
         await ctx.step(
             RECORD_STEP,
             {

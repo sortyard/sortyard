@@ -88,6 +88,7 @@ from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import (
     ENDED,
     JOB_ENDED,
+    JOB_STATS,
     LIMIT_STATUS,
     PERSON_OWNER,
     PULL_AT_APPROVAL,
@@ -261,6 +262,13 @@ def slot(conn: psycopg.Connection[Any], transition: Payload, releases: bool) -> 
 def _ended_job(reply: Payload | None) -> Payload | None:
     """A worker Job's reply, marked as from a Job that has ended (`item.JOB_ENDED`)."""
     return None if reply is None else {**reply, JOB_ENDED: True}
+
+
+def _with_stats(reply: Payload, said: Payload | None) -> Payload | None:
+    """`said`, what a look made of a worker Job's `reply`, with that Job's stats (JOB_STATS)."""
+    if said is None or JOB_STATS not in reply:
+        return said
+    return {**said, JOB_STATS: reply[JOB_STATS]}
 
 
 def pull_body(spec: ItemSpec) -> str:
@@ -520,6 +528,7 @@ def build(
         reviewed_commit=items.reviewed_commit,
         refused_head=getattr(items, "refused_head", None),
         briefed=getattr(items, "briefed", None),
+        late_stats=getattr(items, "late_stats", None),
         revoke=github.revoke,
         current=items.stay_open,
         holding=items.holding_open,
@@ -631,14 +640,14 @@ def build(
         that may pass is raised, and the next look tries again."""
         reply = launcher.observe(stay)
         if reply is not None and reply["outcome"] == NO_CHANGE:
-            return _green_or(stay, reply)
+            return _with_stats(reply, _green_or(stay, reply))
         if reply is None or reply["outcome"] not in PUSHED:
             return reply
         if reply["outcome"] == BUILT and _pull_at_approval(stay):
             # sy-review-before-ci: the build goes to its review first; opening the pull request
             # would start CI on a head no review has seen. It opens at the review's approval.
             return reply
-        return _opened(stay, reply)
+        return _with_stats(reply, _opened(stay, reply))
 
     def reviewed(stay: Payload) -> Payload | None:
         """The reviewer's look. On a table whose build goes to its review first, an approval
@@ -646,7 +655,7 @@ def build(
         reply = launcher.observe(stay)
         if reply is None or reply["outcome"] != APPROVED_OUTCOME or not _pull_at_approval(stay):
             return reply
-        return _opened(stay, reply)
+        return _with_stats(reply, _opened(stay, reply))
 
     def _opened(stay: Payload, reply: Payload) -> Payload | None:
         """Open the item's pull request (unless open or merged) for a Job's reply; a refusal

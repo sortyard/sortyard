@@ -9970,6 +9970,14 @@
                  "pull": {
                   "description": "The number of the pull request the stay's work is on, where the lane's GitHub adapter recorded one (a checking, merging or merged stay).",
                   "type": "integer"
+                 },
+                 "stats": {
+                  "additionalProperties": {
+                   "minimum": 0,
+                   "type": "integer"
+                  },
+                  "description": "What the stay's worker Job reported of its run, on a finished stay whose Job's result carried any: whole numbers by name (`turns`, `input_tokens`, `output_tokens`, `duration_ms`, ...). Absent otherwise.",
+                  "type": "object"
                  }
                 },
                 "type": "object"
