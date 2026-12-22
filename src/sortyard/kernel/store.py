@@ -22,6 +22,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
@@ -660,6 +661,17 @@ class Items:
                 "SELECT sortyard.brief_on_stay(%s, %s, %s, %s)", (tenant, item, dispatch, brief)
             )
 
+    def late_stats(self, tenant: str, item: str, dispatch: int, stats: Mapping[str, int]) -> None:
+        """Keep a Job's cleaned stats on the stay of `dispatch` that ended before the Job's
+        result was read (migration 0059): once, and never on an open stay, whose outcome brings
+        its own. Before 0059 none are kept, as before it, and collection goes on."""
+        with self._connect() as conn:
+            if late_stats_ready(conn):
+                conn.execute(
+                    "SELECT sortyard.stats_on_stay(%s, %s, %s, %s)",
+                    (tenant, item, dispatch, Jsonb(dict(stats))),
+                )
+
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
         recorded that transition: what a review of the fix's diff checks the fix answers (rule
@@ -1012,6 +1024,22 @@ def results_ready(conn: Conn) -> bool:
         ).fetchone()
         _RESULTS_READY = row is not None
     return _RESULTS_READY
+
+
+_LATE_STATS_READY = False
+
+
+def late_stats_ready(conn: Conn) -> bool:
+    """Whether a stay that ended can still be given its Job's stats (migration 0059); once
+    seen, kept."""
+    global _LATE_STATS_READY
+    if not _LATE_STATS_READY:
+        row = conn.execute(
+            "SELECT to_regprocedure('sortyard.stats_on_stay(text, text, integer, jsonb)')"
+            " IS NOT NULL"
+        ).fetchone()
+        _LATE_STATS_READY = bool(row and row[0])
+    return _LATE_STATS_READY
 
 
 def traces_ready(conn: Conn) -> bool:

@@ -2572,13 +2572,20 @@ def _failed_reason(message: str) -> str:
     return ": " + reason.strip()[:300]
 
 
-def _result_stats(message: str) -> dict[str, int]:
-    """The cleaned `stats` of a worker's result; none for a message that carries none."""
-    try:
-        result = json.loads(message)
-    except ValueError:
-        return {}
-    return trace_ids.clean_stats(result.get("stats")) if isinstance(result, dict) else {}
+def _result_stats(status: JobStatus) -> dict[str, int]:
+    """The cleaned `stats` of the result of an ended Job's worker, or, when its own message
+    carries none, of the first of its pods whose result does; none when no result has any."""
+    pods = [
+        result_line(pod.messages.get(RESULT_CONTAINER, "")) for pod in getattr(status, "pods", ())
+    ]
+    for message in (status.message, *pods):
+        try:
+            result = json.loads(message)
+        except ValueError:
+            continue
+        if isinstance(result, dict) and (stats := trace_ids.clean_stats(result.get("stats"))):
+            return stats
+    return {}
 
 
 def _parses(message: str) -> bool:
@@ -3128,8 +3135,13 @@ class Launcher:
         layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
         compose: Compose | None = None,
         ci_failures: Callable[[str, str], Mapping[str, Any]] | None = None,
+        late_stats: Callable[[str, str, int, Mapping[str, int]], None] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
+        # Keeps an ended Job's cleaned stats on the stay of its dispatch (tenant, item, dispatch,
+        # stats) when that stay ended before the Job's result was read; on any other it does
+        # nothing. None: only the outcome that ends a stay brings its stats.
+        self._late_stats = late_stats
         # The CI section of a fix brief (tenant, item): the latest finished CI run on the item's
         # head, read from GitHub by the lane for every fix brief and never kept
         # (sy-fix-brief-carries-ci-failures). None: fix briefs carry none.
@@ -4158,7 +4170,7 @@ class Launcher:
         ended: list[JobStatus] = []
         with self._serial(str(stay["tenant"]), str(stay["item"])):
             reply = self._observe(stay, ended)
-        stats = _result_stats(ended[0].message) if ended else {}
+        stats = _result_stats(ended[0]) if ended else {}
         return {**reply, JOB_STATS: stats} if reply is not None and stats else reply
 
     def _observe(self, stay: Payload, ended: list[JobStatus]) -> Payload | None:
@@ -4378,6 +4390,13 @@ class Launcher:
         recorded = self._acted is not None or self._used is not None
         if recorded and stage in set(MODES.values()) and number.isdigit():
             self._audit(tenant, item, str(stage), int(number), name, status)
+        if (
+            self._late_stats is not None
+            and dispatch is not None
+            and (stats := _result_stats(status))
+            and self._last_of(tenant, item, dispatch, name)
+        ):
+            self._late_stats(tenant, item, dispatch, stats)
         # A Job whose pods were let go with no proof of collection (`JobStatus.lost`) has ended,
         # but is deleted only on proof (`_pre_gate_collected`), never on that (R4).
         lost = bool(getattr(status, "lost", False))
@@ -4632,6 +4651,15 @@ class Launcher:
                 break
             name = after
         return name
+
+    def _last_of(self, tenant: str, item: str, dispatch: int, name: str) -> bool:
+        """Whether no Job took the dispatch over from its Job `name` (a failover numbered after
+        it is still there): only the last one's stats are the stay's, as its outcome would bring
+        them. Read from the Jobs listed, as one numbered between may be collected and gone."""
+        first = job_name(tenant, item, dispatch)
+        there = self._jobs.earlier(item_label(tenant, item), dispatch + 1)
+        chain = [job for job in there if job == first or job.startswith(f"{first}-f")]
+        return all(attempt_of(job, first) <= attempt_of(name, first) for job in chain)
 
     def _failover(self, stay: Payload, name: str, wait: dict[str, Any]) -> Payload | None:
         """A capacity outcome of the Job `name`. When it ran on a stored credential, that
