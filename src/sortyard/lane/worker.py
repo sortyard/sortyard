@@ -139,6 +139,7 @@ from sortyard.lane.github import (
     permissions_for,
 )
 from sortyard.lane.jobs import (
+    AGENT,
     BRIEF_KEY,
     COLLECT_FINALIZER,
     DISPATCH_LABEL,
@@ -366,7 +367,7 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 # when the pod starts (sortyard.secrets.kubernetes.SEALED): the agent runs only when they match.
 SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
-CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
+CLONE, TERMINATION_LOG, RESULT_LIMIT = "clone", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
 # The seconds of a Job's deadline the agent is not given (SY-DEC-037): what the clone before it,
 # the commit of what it left when it is stopped, and the push after it have, so that a build
@@ -4163,7 +4164,9 @@ class Launcher:
         gives nothing (the state's limit and default apply). A Job that ended and failed, or
         succeeded with a result that cannot be read or that the state cannot use (a message
         the kubelet cut, say), gives `ENDED` with the reason: nothing more will come from it,
-        so the stay ends now and the table's default applies at once, not at the limit.
+        so the stay ends now and the table's default applies at once, not at the limit. So does
+        a build, fix or review Job whose agent was killed for its memory while push still waits
+        for it (`JobStatus.oom`): the Job itself runs on, and is collected once it has ended.
         Whatever the outcome, the stats of the Job's result, cleaned, are beside it (JOB_STATS)
         when it has any: the workflow keeps them on the stay the outcome ends.
         """
@@ -4184,7 +4187,10 @@ class Launcher:
         dispatch = int(stay["dispatch"])
         if (status is None or status.phase != RUNNING) and (on := self._handed(name)) != name:
             status, name = self._jobs.status(on), on
-        if status is not None and status.phase == RUNNING:
+        # Its agent was killed for its memory: push waits for a sentinel that never comes.
+        agents = MODES.get(state) in (BUILD, FIX, REVIEW)
+        oom = status.oom if agents and status is not None else None
+        if status is not None and status.phase == RUNNING and oom is None:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if (
                 minted is not None
@@ -4209,6 +4215,12 @@ class Launcher:
             first = job_name(tenant, item, dispatch)
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
         self._audit(tenant, item, MODES[state], dispatch, name, status)
+        if oom is not None:
+            return _ended(
+                f"the Job {name} failed: its agent ran out of memory"
+                f" (OOMKilled, memory limit {oom or 'not set'})",
+                "failure",
+            )
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.

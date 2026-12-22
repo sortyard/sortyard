@@ -177,6 +177,7 @@ build has `1h` ([`item_states.toml`](../../../src/sortyard/kernel/item_states.to
 
 ```mermaid
 flowchart TD
+    O["build, fix or review agent OOMKilled, push still running"] --> F
     E[Job ended] --> R{Job succeeded and push exit 0}
     R -- no --> F["@ended, route failure"]
     R -- yes --> M{outcome_of reads a result the state takes}
@@ -195,6 +196,15 @@ Code: [`_observe`](../../../src/sortyard/lane/worker.py#L2110), [`_whole`](../..
 review's termination message carries a packed result and the digest of the whole one; the
 whole result is a base64 line in the `push` log ([`FULL_MARKER`](../../../src/sortyard/lane/worker.py#L204)),
 so no finding is dropped at the 4 KiB message cap ([R9](../doctrine.md#r9-no-finding-is-dropped)).
+
+One Job is taken as failed before it has ended: a build, fix or review Job whose `agent`
+container Kubernetes reports terminated with reason `OOMKilled` (and an exit status other than 0)
+while `push` still runs. `push` would wait for the agent's sentinel until the Job's deadline, so
+the next look ends the stay by the failure route, with a reason that names the container's memory
+limit (`JobStatus.oom`, read by [`KubeJobs.status`](../../../src/sortyard/lane/jobs.py)). The Job
+itself runs on to its deadline: its log is read, and it is collected and deleted, as any other
+Job's that outlived its stay. An agent container that ended any other way changes nothing: `push`
+finishes its work.
 
 ### Failover
 
@@ -262,6 +272,7 @@ verified**. The board column is the Plane board; the runner writes nothing there
 | Stage run resolved to no usable credential | `unrunnable` with `detail.unresolved` {stage, step, why} ([`Unresolved`](../../../src/sortyard/lane/worker.py#L606)) | none |
 | Every credential of the stage out of capacity | `capacity` then a wait on need `model-capacity`; one escalation Event per lane and reset ([`record`](../../../src/sortyard/lane/runtime.py#L515)); how asks list it: **Not verified** | none |
 | Job ended with no readable result (failed pod, message cut) | `@ended` with `reason` naming exit statuses and size, "not JSON: cut short?"; stay ends at once by the table's default | none |
+| Agent of a build, fix or review Job killed for its memory while push still runs | `@ended` with `reason` "its agent ran out of memory (OOMKilled, memory limit 8Gi)"; stay ends at the next look by the table's failure route | none |
 | Credential rewritten between choice and pod start, on a choice made by an earlier release (one that carries seal fields) | failed result "the stored credential this Job was chosen on was written again or removed" ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)); no `ran`, no use recorded. A current choice runs on its own immutable copy, so a rotation after selection does not fail it ([`manifest`](../../../src/sortyard/lane/worker.py#L1132)) | none |
 | Agent killed after its grace | failed result "its work is lost: the credential guard did not run"; `timeout: true` | none |
 | Sentinel forged or missing | failed result "the agent-ended sentinel was not written by the worker's entry point" ([`_sealed`](../../../src/sortyard/services/worker.py#L1562)) | none |

@@ -774,3 +774,149 @@ def test_case_3_sweeps_racing_the_first_release_record_it_once() -> None:
             assert _sweep(first) == []
             assert raced == [[]] and w.cluster.names("job") == []
             assert _deletions(connect, name) == [RESUMED]
+
+
+# An agent killed for its memory (sy-killed-agent-ends-job): an item admitted through the API runs
+# under the real kernel service, and its stays, timeline and log are read back from the API.
+
+OOM_ITEM = "OOM-1"
+STAGES = {"build": "building", "fix": "fixing", "review": "reviewing"}
+
+
+def _agent_ended(
+    cluster: FakeCluster, name: str, reason: str, code: int, limit: str | None = "8Gi"
+) -> None:
+    """The Job's agent container has ended as Kubernetes reports it, under the memory limit the
+    namespace gave its pod; push still runs, waiting for the agent's sentinel."""
+    cluster.finish(name, "", exits={"agent": code}, running=("push",))
+    pod = cluster._pod_of(name)
+    agent = next(c for c in pod["spec"]["containers"] if c["name"] == "agent")
+    if limit is not None:
+        agent["resources"] = {"limits": {"memory": limit}}
+    state = next(c for c in pod["status"]["containerStatuses"] if c["name"] == "agent")["state"]
+    state["terminated"]["reason"] = reason
+
+
+def _agent_ends(tmp_path: pathlib.Path, mode: str, check: Any) -> None:
+    """Run `check(world, service, Job name)` on an item whose Job of `mode` is made and held."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.held = {f"{OOM_ITEM}:{mode}"}
+            if mode == "fix":
+                w.red_once = {OOM_ITEM}
+            assert w.admit(OOM_ITEM).status == 201
+            service = Service(w)
+            try:
+                stage = STAGES[mode]
+                await drive(w, service, lambda: w.states()[OOM_ITEM] == stage, stage)
+                name = _stays(w, stage)[0]["job"]
+                await drive(w, service, lambda: name in w.cluster.names("job"), "its Job")
+                await check(w, service, name)
+            finally:
+                await service.kill()
+            w.verify()
+
+    asyncio.run(asyncio.wait_for(scenario(), 240))
+
+
+def _stays(w: Any, state: str) -> list[dict[str, Any]]:
+    """The item's stays in `state` as the API gives them, each with the name of its Job."""
+    from tests.api_harness import WS
+
+    reply = w.api.ws("GET", f"/items/{OOM_ITEM}/runs", "viewer")
+    assert reply.status == 200, reply.body
+    return [
+        {**run, "job": job_name(WS, OOM_ITEM, run["dispatch"])}
+        for run in reply.body["items"]
+        if run["state"] == state
+    ]
+
+
+@requires_postgres
+@pytest.mark.parametrize("mode", ["build", "fix", "review"])
+def test_an_agent_killed_for_its_memory_ends_its_stay_at_the_next_poll_and_its_log_is_kept(
+    tmp_path: pathlib.Path, mode: str
+) -> None:
+    """CASE 1 and 3: the agent container is OOMKilled while push still waits for it: one look
+    ends the stay as failed, its reason naming the memory and the limit; what the killed Job
+    printed, before and after, is kept, complete once the Job ends."""
+    import asyncio
+
+    async def check(w: Any, service: Any, name: str) -> None:
+        stay = _stays(w, STAGES[mode])[0]
+        w.cluster.write(name, "agent", "compiling everything at once\n")
+        _agent_ended(w.cluster, name, "OOMKilled", 137)
+        await service.run_pass()
+        for _ in range(100):  # no further look of the observer: the workflow takes the outcome
+            left = next(s for s in _stays(w, STAGES[mode]) if s["job"] == name)
+            if left["left_at"] is not None:
+                break
+            await asyncio.sleep(0.1)
+        assert left["left_at"] is not None, "the item still waits for the killed agent"
+        said = json.dumps(w.timeline(OOM_ITEM))
+        assert "its agent ran out of memory (OOMKilled, memory limit 8Gi)" in said, said
+        # Its push runs on to the Job's deadline: the Job is not deleted before it is collected.
+        assert name in w.cluster.names("job")
+        w.cluster.write(name, "push", "stopped waiting\n")
+        w.cluster.fail(name)
+        for _ in range(100):
+            await service.collect_pass()
+            path = f"/items/{OOM_ITEM}/log?dispatch={stay['dispatch']}"
+            log = w.api.ws("GET", path, "viewer").body
+            if log["complete"]:
+                break
+            await asyncio.sleep(0.05)
+        assert log["complete"] is True and log["incomplete"] is False
+        lines = [(line["container"], line["text"]) for line in log["lines"]]
+        assert ("agent", "compiling everything at once") in lines
+        assert ("push", "stopped waiting") in lines
+
+    _agent_ends(tmp_path, mode, check)
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("reason", "code"), [("Completed", 0), ("Error", 1), ("Error", 137), ("OOMKilled", 0)]
+)
+def test_an_agent_that_ended_any_other_way_leaves_push_to_finish(
+    tmp_path: pathlib.Path, reason: str, code: int
+) -> None:
+    """CASE 2: the agent ended with success, a failure or another kill (or only a process it
+    started was killed for memory, and it ended with success itself): looks change nothing
+    while push runs, and push's result then moves the item on."""
+
+    async def check(w: Any, service: Any, name: str) -> None:
+        from tests.runtime_harness import drive
+
+        _agent_ended(w.cluster, name, reason, code)
+        for _ in range(3):
+            await service.run_pass()
+        assert [s["left_at"] for s in _stays(w, "building")] == [None]
+        w.held = set()  # push finishes its work: the build's commit is pushed and reported
+        await drive(w, service, lambda: w.states()[OOM_ITEM] == "merged", "the merge")
+        assert len(_stays(w, "building")) == 1
+
+    _agent_ends(tmp_path, "build", check)
+
+
+def test_the_status_of_a_running_job_says_its_agent_ran_out_of_memory_only_while_push_runs() -> (
+    None
+):
+    """What the port reads: the limit, or that none is set; nothing once push has ended too."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        for name, limit in (("sy-one-1", "512Mi"), ("sy-one-2", None)):
+            jobs.launch(job(name), brief="{}", token=mint, stamp="100")
+            assert jobs.status(name) == JobStatus(RUNNING)
+            _agent_ended(cluster, name, "OOMKilled", 137, limit)
+            status = jobs.status(name)
+            assert status is not None and status.phase == RUNNING and not status.final
+            assert status.oom == (limit or "") and status.exits["agent"] == 137
+        cluster.finish("sy-one-1", '{"outcome":"failed"}', 1, exits={"agent": 137})
+        ended = jobs.status("sy-one-1")
+        assert ended is not None and ended.phase == FAILED and ended.oom is None
+        assert cluster.violations == []

@@ -56,6 +56,8 @@ JOB_LABEL, ITEM_LABEL, DISPATCH_LABEL = (
 MINTED = "sortyard.dev/token-minted-at"
 # The container whose termination message is the Job's result.
 RESULT_CONTAINER = "push"
+# The container the agent runs in, and the reason Kubernetes gives one killed for its memory.
+AGENT, OOM_KILLED = "agent", "OOMKilled"
 # The keys of the brief ConfigMap and the per-job Secret.
 BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # The per-job Secret's key holding every token a refresh replaced, one per line, newest last: each
@@ -145,6 +147,10 @@ class JobStatus:
     #: more can be read of it (`final`, so its log ends, incomplete), but it is not deleted on
     #: that (R4): only on proof (`Launcher.release`).
     lost: bool = False
+    #: Of a Job still running: its agent container was killed for its memory while push, which
+    #: would wait for it until the Job's deadline, still runs. The container's memory limit
+    #: (empty when it has none); None when that did not happen.
+    oom: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +294,26 @@ def _never_starts(pod: Mapping[str, Any]) -> bool:
     )
     bound = (pod.get("spec") or {}).get("nodeName")
     return not bound and not began and held.get("phase") in (None, "Pending")
+
+
+def _out_of_memory(pod: Mapping[str, Any]) -> str | None:
+    """The memory limit of the pod's agent container (empty when it has none) when Kubernetes
+    killed it for its memory while push still runs, else None. One that exited 0 was not
+    killed itself (only a process it had started was, which gives the container the same
+    reason): it left its result for push, which finishes its work."""
+    states = {
+        c.get("name"): c.get("state") or {}
+        for c in (pod.get("status") or {}).get("containerStatuses") or ()
+    }
+    ended = (states.get(AGENT) or {}).get("terminated") or {}
+    if ended.get("reason") != OOM_KILLED or ended.get("exitCode") == 0:
+        return None
+    if (states.get(RESULT_CONTAINER) or {}).get("running") is None:
+        return None
+    for made in (pod.get("spec") or {}).get("containers") or ():
+        if made.get("name") == AGENT:
+            return str(((made.get("resources") or {}).get("limits") or {}).get("memory") or "")
+    return ""
 
 
 def _pod_final(pod: Mapping[str, Any]) -> bool:
@@ -564,8 +590,6 @@ class KubeJobs:
         if job is None:
             return None
         phase = _phase(job)
-        if phase == RUNNING and not containers:
-            return JobStatus(RUNNING)
         # This Job's own pods (a pod of an earlier Job of the same name is not), the one that
         # succeeded first: the report is read from it.
         uid = (job.get("metadata") or {}).get("uid")
@@ -578,6 +602,10 @@ class KubeJobs:
                 for o in (pod.get("metadata") or {}).get("ownerReferences") or ()
             )
         ]
+        ooms = [_out_of_memory(pod) for pod in pods] if phase == RUNNING else []
+        oom = next((limit for limit in ooms if limit is not None), None)
+        if phase == RUNNING and not containers and oom is None:
+            return JobStatus(RUNNING)
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
         message, live = "", []
         exits: dict[str, int] = {}
@@ -711,6 +739,7 @@ class KubeJobs:
             tuple(read),
             released,
             lost,
+            oom,
         )
 
     def _delete(self, path: str) -> None:
