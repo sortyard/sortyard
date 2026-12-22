@@ -5,6 +5,9 @@ A lane's repository entry may declare `local-checks`, the commands its CI runs f
 and types; the brief the launcher hands the agent lists them and makes them part of done. These
 tests load a lane file as the kernel does and read the brief from the ConfigMap the launcher
 creates on the strict fake cluster.
+
+The same briefs say when the Job may not change CI workflow files
+(sy-brief-says-no-workflow-edits): GitHub refuses its push, and three rounds were lost to that.
 """
 
 from __future__ import annotations
@@ -196,3 +199,43 @@ def test_case_1_2_each_command_reaches_both_briefs_exactly_as_declared(command: 
         done = next(line for line in brief.splitlines() if line.startswith("Done means"))
         assert _spans(listed)[-2:] == [command, "mypy src tests"]
         assert command in _spans(done)
+
+
+NO_WORKFLOW_EDITS = (
+    "This Job's push is refused if it changes any file under .github/workflows: put a new test "
+    "where the existing CI already runs it, and if the work cannot be done without such a "
+    "change, say so as stuck instead of making it."
+)
+RED = {"finding": "checks-failed: test", "failed": ["test"], "head": HEAD}
+
+
+def fix_briefs(text: str) -> list[str]:
+    """The fix briefs for review findings, and for failed checks after and before the review."""
+    with lane_world(text) as w:
+        return [
+            brief_text(w, "ITEM-1", "fixing", 4, detail=FIX),
+            brief_text(w, "ITEM-2", "fixing", 4, detail=RED),
+            brief_text(w, "ITEM-3", "fixing-checks", 4, detail=RED),
+        ]
+
+
+@pytest.mark.parametrize("entry", ["", "workflow-files = false"])
+def test_no_workflow_edits_case_1_build_brief_says_the_push_is_refused(entry: str) -> None:
+    build, _ = briefs(lane_text(entry))
+    assert build.splitlines().count(NO_WORKFLOW_EDITS) == 1
+
+
+@pytest.mark.parametrize("entry", ["", "workflow-files = false"])
+def test_no_workflow_edits_case_2_fix_briefs_say_it_for_findings_and_checks(entry: str) -> None:
+    for fix in fix_briefs(lane_text(entry)):
+        assert fix.splitlines().count(NO_WORKFLOW_EDITS) == 1
+
+
+def test_no_workflow_edits_case_3_a_repository_with_workflow_files_is_not_told() -> None:
+    declared, plain = lane_text("workflow-files = true"), lane_text("")
+    told = [*briefs(plain), *fix_briefs(plain)]
+    untold = [*briefs(declared), *fix_briefs(declared)]
+    for with_it, without in zip(told, untold, strict=True):
+        assert "push is refused" in with_it and "push is refused" not in without
+        # The sentence is the only difference between the two.
+        assert with_it.replace(NO_WORKFLOW_EDITS + "\n", "") == without

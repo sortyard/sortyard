@@ -523,6 +523,16 @@ def local_checks_rule(checks: Sequence[str]) -> str:
     )
 
 
+# A repository whose lane entry does not declare `workflow-files` (sy-brief-says-no-workflow-edits):
+# its Jobs' token has no workflows permission (`_mint`), so GitHub refuses a push that changes a
+# workflow file. A Job learned it only after its work was done, and the round was lost.
+NO_WORKFLOW_EDITS = (
+    "This Job's push is refused if it changes any file under .github/workflows: put a new test "
+    "where the existing CI already runs it, and if the work cannot be done without such a "
+    "change, say so as stuck instead of making it."
+)
+
+
 def stop_when_done(mode: str, checks: Sequence[str]) -> str:
     """The build's or fix's done rule; with local checks, done also means every one passes."""
     rule = STOP_WHEN_DONE[mode]
@@ -1703,6 +1713,8 @@ def brief(
         if local:
             lines.append(local_checks_rule(local))
         lines.append(stop_when_done(mode, local))
+        if declared is None or not declared.workflow_files:
+            lines.append(NO_WORKFLOW_EDITS)
     if mode in (BUILD, FIX) and MISSING in takes:  # G3: a need found only during the work
         made["missing"] = True
         lines.append(MISSING_RULE)
