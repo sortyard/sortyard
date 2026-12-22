@@ -22,7 +22,7 @@ from typing import Any
 
 from sortyard.kernel import states
 from sortyard.services import kernel
-from sortyard.services.findings_filed import BLOCKING
+from sortyard.services.findings_filed import BLOCKING, entry_id
 from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import REPO, Service, World, drive, spec, world
@@ -1326,3 +1326,159 @@ def test_followup_a_finding_s_text_is_redacted_and_security_stays_a_reference() 
     blank = {**plain, "text": "***"}
     spec, _ = entry_spec("ITEM-1", None, [plain, blank], source)
     assert "runner" not in spec and "finding-text-unreadable" in spec["held"]
+
+
+# sy-followup-carries-latest-review-text: a finding the review of a fix's diff raised again is
+# filed in that review's words: what is left after the fix.
+
+
+@requires_postgres
+def test_latest_a_follow_up_is_filed_and_briefed_in_the_re_raising_review_s_words(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASES 1, 2, 4: a review's finding names the commit it read; the review of the fix's diff
+    raises it again, naming the fixed one, and the item merges. GET /backlog lists it once, with
+    the later text and not the earlier, under the id and source the first review gives the entry;
+    the build of the item admitted from it is briefed with the later text only."""
+
+    async def scenario() -> None:
+        async with _reraise_world(tmp_path) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            entry = await _filed_from_reraise(w)
+            rounds = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body["rounds"]
+            first, last = (r for r in rounds if r["kind"] == "review")
+            assert first["head"] != last["head"], rounds
+            (filed,) = entry["spec"]["finding"]["findings"]
+            before, after = (f"to change at {r['head']}." for r in (first, last))
+            assert after in filed["text"] and filed["file"] == f"conf/{SECRET}.txt"
+            assert before not in json.dumps(entry)
+            assert entry["source"] == f"finding:ITEM-1:{first['sequence']}"
+            named = {"run": first["sequence"], "recorded": "findings", "index": 1}
+            assert entry["id"] == entry_id("ITEM-1", named)
+
+            body = {"needs": ["secret:MODEL_API_KEY"]}
+            admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
+            assert admitted.status == 201, admitted.body
+            w.held.add(f"{entry['id']}:review")
+            service = Service(w)
+
+            def built() -> bool:
+                return any(b["item"] == entry["id"] and b["mode"] == "build" for b in w.ran)
+
+            try:
+                await _until(w, service, built, "the admitted entry built")
+            finally:
+                await service.kill()
+            (made,) = [b for b in w.ran if b["item"] == entry["id"] and b["mode"] == "build"]
+            data = made["text"].split("Findings, as data", 1)[1]
+            assert after in data and before not in data
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_latest_a_finding_moved_to_noticed_is_filed_at_its_new_anchor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 2: raised again outside the item's scope, so moved to noticed: filed once, at the
+    repository and file the later review gave."""
+
+    async def scenario() -> None:
+        actions = _actions("review-reraise-outside")
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w)
+            assert _texts(entry) == {
+                ("dual-finding", "walwarden/infra", "retry.tf", "The retry count is wrong.")
+            }
+
+    asyncio.run(scenario())
+
+
+def _rounds(*details: dict[str, Any]) -> list[dict[str, Any]]:
+    """An item's stays: a review of sequence 1, 3, 5... and the stay each one's verdict led to,
+    with its detail: `to` (default fixing) and the rest."""
+    stays: list[dict[str, Any]] = []
+    for n, given in enumerate(details):
+        detail = dict(given)
+        to = detail.pop("to", "fixing")
+        stays.append({"sequence": 2 * n + 1, "state": "reviewing", "detail": {}})
+        stay = {"sequence": 2 * n + 2, "state": to, "from_state": "reviewing"}
+        stays.append({**stay, "detail": detail})
+    return stays
+
+
+def _again(*places: int) -> dict[str, Any]:
+    return {"answered": [], "unanswered": list(places)}
+
+
+def _finding(key: str, text: str, file: str, **more: Any) -> dict[str, Any]:
+    return {"key": key, "text": text, "repository": "o/app", "file": file, **more}
+
+
+def _open(*rounds: dict[str, Any]) -> list[Any]:
+    """The open findings of `_rounds`, each as (text, file, run, how recorded, index)."""
+    from sortyard.services.findings_filed import open_findings
+
+    found, _ = open_findings(_rounds(*rounds), None, "o/app")
+    return [(f["text"], f["file"], f["run"], f["recorded"], f["index"]) for f in found]
+
+
+def test_latest_a_finding_no_later_review_raised_is_filed_as_before() -> None:
+    """CASES 1, 3: beside a re-raised finding, one only the first review noticed keeps its own
+    text."""
+    far = _finding("far", "Far.", "x.tf", repository="o/infra")
+    first = {"findings": [_finding("a", "One.", "a.py")], "noticed": [far]}
+    later = {"to": "merging", "fix_diff": _again(0), "noticed": [_finding("a", "Two.", "b.py")]}
+    assert sorted(_open(first, later)) == [
+        ("Far.", "x.tf", 1, "noticed", 0),
+        ("Two.", "b.py", 1, "unanswered", 0),
+    ]
+
+
+def test_latest_a_finding_raised_again_twice_has_the_last_review_s_words() -> None:
+    """CASES 1, 4: held by the review of its first fix (its `findings`), sent to one more fix and
+    raised again: listed once, at its first record's place, in the last review's words; answered
+    by the last review, it is not open. Raised at another anchor each time it has a record of
+    each, as before, and none keeps words a later review replaced."""
+    kind = {"kind": "data-loss"}
+    held = {"rule": "fix-diff-review", "to": "decision", "fix_diff": _again(0)}
+    first = {"findings": [_finding("a", "One.", "a.py", **kind)]}
+    second = {**held, "findings": [_finding("a", "Two.", "a.py", **kind)]}
+    third = {**held, "findings": [_finding("a", "Three.", "a.py", **kind)]}
+    assert _open(first, second) == [("Two.", "a.py", 1, "unanswered", 0)]
+    assert _open(first, second, third) == [("Three.", "a.py", 1, "unanswered", 0)]
+    answered = {"to": "merging", "fix_diff": {"answered": [0], "unanswered": []}}
+    assert _open(first, second, answered) == []
+    moved = {**held, "findings": [_finding("a", "Two.", "b.py", **kind)]}
+    assert _open(first, moved, third) == [
+        ("Three.", "a.py", 1, "unanswered", 0),
+        ("Three.", "a.py", 3, "unanswered", 0),
+    ]
+
+
+def test_latest_two_findings_of_one_key_each_keep_their_own_record() -> None:
+    """One key at two anchors: each is told by the record at its own anchor; one the later review
+    has no record of is filed as the first review wrote it."""
+    first = {"findings": [_finding("k", "A1.", "a.py"), _finding("k", "B1.", "b.py")]}
+    later = [_finding("k", "B2.", "b.py"), _finding("k", "A2.", "a.py")]
+    both = {"to": "merging", "fix_diff": _again(0, 1), "noticed": later}
+    a, b = ("a.py", 1, "unanswered", 0), ("b.py", 1, "unanswered", 1)
+    assert _open(first, both) == [("A2.", *a), ("B2.", *b)]
+    assert _open(first, {**both, "noticed": later[:1]}) == [("A1.", *a), ("B2.", *b)]
+
+
+def test_latest_a_security_finding_stays_a_reference_whichever_review_says_so() -> None:
+    from sortyard.services.findings_filed import open_findings, reference
+
+    for before, after in (("security", "other"), ("other", "security")):
+        first = {"findings": [_finding("s", "Old words.", "a.py", kind=before)]}
+        again = [_finding("s", "New words.", "a.py", kind=after)]
+        later = {"to": "merging", "fix_diff": _again(0), "noticed": again}
+        (one,), _ = open_findings(_rounds(first, later), None, "o/app")
+        assert reference(one) == {
+            "review_run": 1,
+            "recorded": "unanswered",
+            "index": 0,
+            "kind": "security",
+        }

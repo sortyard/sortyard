@@ -33,7 +33,10 @@ wrote them, through the one redaction every item read uses (`sortyard.redaction.
 worker sandbox has no API access, so a reference alone left the follow-up unbuildable (runner
 doctrine R7's exception, lead decision 2026-12-19, sy-followup-carries-finding-text). A
 security-kind finding stays a reference and its entry is held, as before. A finding whose
-redacted text is empty or masks only is filed held, for a person. An item admitted from such an
+redacted text is empty or masks only is filed held, for a person. A finding the review of a fix's
+diff re-raised carries that review's text, key and anchor, what is left after the fix; its
+reference stays the first record's, and the earlier text stays on the source item
+(sy-followup-carries-latest-review-text). An item admitted from such an
 entry gets its findings through `source_finding`, in the same project only: the references
 (from the filer's `create` Event, which holds no text), the text of its admitted spec, and what
 the source item's redacted findings path serves; its worker gets them in
@@ -203,6 +206,28 @@ def _hands(stay: Mapping[str, Any]) -> bool:
     return stay.get("outcome", "findings") in _HANDING
 
 
+def _retold(
+    unanswered: Sequence[int],
+    handed: Sequence[Mapping[str, Any]],
+    own: Sequence[Mapping[str, Any]],
+) -> dict[int, Mapping[str, Any]]:
+    """The record, of a fix-diff review's `own`, that tells each finding it re-raised (its place
+    in `handed`), by key, as the review's `fix_diff` was judged. One record tells one finding:
+    with a key used twice, the one at the same anchor first, then in order. A place no record is
+    left for has none."""
+    told: dict[int, Mapping[str, Any]] = {}
+    left = list(own)
+    for same in (_anchor, _key):
+        for place in unanswered:
+            if place in told:
+                continue
+            for n, each in enumerate(left):
+                if same(each["finding"]) == same(handed[place]):
+                    told[place] = left.pop(n)
+                    break
+    return told
+
+
 def records(
     stays: Iterable[Mapping[str, Any]], scope: Any = None, repository: str = ""
 ) -> Iterator[dict[str, Any]]:
@@ -210,8 +235,11 @@ def records(
     both the filer and the brief: `{"op": "open", "finding", "recorded", "run", "index",
     "same", "filed"}` (`same`: the anchor of the record it is one with, when the rule
     fix-diff-review re-raised it; `filed`: whether it is filed: a held finding a person closed
-    or an in-scope note is not), `{"op": "answered", "finding"}` for one a later review of a
-    fix's diff answered, and `{"op": "pull", "number"}`."""
+    or an in-scope note is not), `{"op": "retold", "of", "at", "told"}` for one a review of a
+    fix's diff re-raised and told in its own words (`of`: the earlier finding, `at`: its place,
+    `told`: the later record's `finding`, `recorded`, `run` and `index`), `{"op": "answered",
+    "finding"}` for one a later review of a fix's diff answered, and `{"op": "pull",
+    "number"}`."""
     stays = list(stays)
     handed: list[Mapping[str, Any]] = []  # the findings the next fix-diff review numbers
     handed_run: int | None = None  # the review round that recorded them
@@ -271,7 +299,8 @@ def records(
         else:
             run = run_of_review
             offset = _noticed_before(_mapping(review.get("detail"))) if review else 0
-        for i, finding in enumerate(_findings(detail.get("outside" if verify else "noticed"))):
+        noticed = _findings(detail.get("outside" if verify else "noticed"))
+        for i, finding in enumerate(noticed):
             # A fix-diff review's new in-scope note is not outside the scope.
             inside = bool(record) and scopes.inside(area, repository, finding)
             yield {
@@ -285,6 +314,27 @@ def records(
                 "same": reraised.get(_key(finding)) if record else None,
                 "filed": not inside and _key(finding) not in shut,
             }
+        # What the review says now of each finding it re-raised, in its `findings` (none of an
+        # approval's) or its `noticed`. A stay that only carries a review's record on
+        # tells nothing itself.
+        own: list[dict[str, Any]] = []
+        if review is not None and stay.get("state") not in ("merging", "reviewing"):
+            own += [
+                {"finding": f, "recorded": "unanswered", "run": run_of_review, "index": i}
+                for i, f in enumerate(_findings(detail.get("findings")))
+            ]
+        if review is not None or stay.get("state") == "reviewing":
+            own += [
+                {"finding": f, "recorded": "noticed", "run": run, "index": offset + i}
+                for i, f in enumerate(noticed)
+            ]
+        places = [
+            p for p in record.get("unanswered") or [] if type(p) is int and 0 <= p < len(handed)
+        ]
+        for place, told in _retold(places, handed, own).items():
+            if _key(handed[place]) not in shut:
+                at = ("unanswered", handed_run, place)
+                yield {"op": "retold", "of": handed[place], "at": at, "told": told}
         if _hands(stay):  # after its own record, which numbers the findings handed before it
             handed, handed_run = _findings(detail.get("findings")), run_of_review
 
@@ -298,12 +348,22 @@ def open_findings(
     place in the review round's `findings`, or `noticed`, one in its `noticed`), the review
     round's run (`run`: the reviewing stay's sequence, as GET /items/{id}/findings gives a
     round's) and its `index` there; and the item's pull request number, the last one its stays
-    name."""
+    name. A finding a review of a fix's diff re-raised has the text, key and anchor the last
+    such review gave it (`TEXT_FIELDS`), at the place of its first record."""
     found: dict[tuple[str, str, str], dict[str, Any]] = {}
+    retold: dict[tuple[str, str, str], Mapping[str, Any]] = {}  # the last telling of each
     pull: int | None = None
     for each in records(stays, scope, repository):
         if each["op"] == "pull":
             pull = each["number"]
+            continue
+        if each["op"] == "retold":
+            # The earlier finding, and the record an earlier telling put at that same place.
+            for name in found:
+                if name == _anchor(each["of"]) or (
+                    name in retold and _place(retold[name]) == each["at"]
+                ):
+                    retold[name] = each["told"]
             continue
         finding = each["finding"]
         if each["op"] == "answered":
@@ -315,6 +375,7 @@ def open_findings(
                 if k == anchor or (k[0] == key and f["recorded"] == "unanswered")
             ]:
                 del found[name]
+                retold.pop(name, None)
             continue
         if not each["filed"] or not _key(finding):
             continue
@@ -328,7 +389,17 @@ def open_findings(
             }
         else:  # recorded again: what the first record left out (a kind) is added
             found[name] = {**finding, **found[name]}
+    for name, told in retold.items():
+        said, first = told["finding"], found[name]
+        first.update({k: said.get(k) for k in TEXT_FIELDS})
+        if kind_of(said) in SECURITY:  # its text is then never filed, whatever the first said
+            first["kind"] = said["kind"]
     return list(found.values()), pull
+
+
+def _place(record: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """Where a review's lists hold a record: how recorded, its review run, its index there."""
+    return (record["recorded"], record["run"], record["index"])
 
 
 def kind_of(finding: Mapping[str, Any]) -> str | None:
