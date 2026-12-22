@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import json
 import pathlib
@@ -3962,3 +3963,50 @@ def test_model_bindings_counts_the_final_manifest_not_the_declarations() -> None
     agent["env"].pop()
     agent["envFrom"] = [{"secretRef": {"name": "anything"}}]
     assert len(model_bindings(job, config)) == 2
+
+
+@pytest.mark.parametrize("over", (0, 1))
+def test_a_brief_too_big_for_its_configmap_reaches_the_agent_whole(
+    tmp_path: pathlib.Path, over: int
+) -> None:
+    """At the ConfigMap's limit the brief is one file; one byte past it, its text is compressed
+    beside it. Either way the agent command reads the same text from the real entry point; a
+    text that is not the one the brief names runs no agent."""
+    from sortyard.lane.jobs import BRIEF_KEY, brief_data
+    from tests.fake_jobs import mounted
+
+    remote = make_remote(tmp_path / "remote")
+    made = {
+        "version": 1,
+        "mode": "build",
+        "tenant": TENANT,
+        "item": "ITEM-1",
+        "dispatch": 1,
+        "repository": "walwarden/app",
+        "clone_url": str(remote),
+        "base": "main",
+        "branch": "sy/ITEM-1@a1",
+        "agent": agent_command(tmp_path, "commit:feature.txt"),
+        "limit_seconds": 600,
+        "agent_seconds": 300,
+        "text": "Déjà vu. ",
+    }
+    room = 1_048_576 - len(BRIEF_KEY) - len(json.dumps(made, ensure_ascii=False).encode())
+    made["text"] += "x" * (room + over)
+    whole = json.dumps(made, ensure_ascii=False)
+    fields = brief_data(whole)
+    assert ("binaryData" in fields) == bool(over)
+    with FakeCluster() as cluster:
+        jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "sy-brief"}}
+        path = f"{jobs._core}/configmaps"
+        assert jobs._call("POST", path, {**config, **fields}) is not None
+        files = mounted(cluster.get("configmap", "sy-brief"))
+    status, text = run_worker(tmp_path / "job", {}, files=files)
+    assert status == 0, text
+    assert str(seen(tmp_path)["stdin"]).startswith(made["text"])
+    if over:
+        (name,) = set(files) - {BRIEF_KEY}
+        files[name] = gzip.compress(b"Another text.")
+        status, text = run_worker(tmp_path / "other", {}, files=files)
+        assert status != 0 and "not the one it names" in text, text

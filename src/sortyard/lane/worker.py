@@ -140,6 +140,7 @@ from sortyard.lane.github import (
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     COLLECT_FINALIZER,
+    CONFIGMAP_BYTES,
     DISPATCH_LABEL,
     ITEM_LABEL,
     JOB_LABEL,
@@ -152,6 +153,7 @@ from sortyard.lane.jobs import (
     JobsError,
     JobStatus,
     Uncollected,
+    brief_data,
     result_line,
 )
 
@@ -746,7 +748,7 @@ MODEL_NAMES = frozenset({"MODEL_API_KEY", *providers.MODEL_CREDENTIAL_ENV})
 assert all(names <= MODEL_NAMES for _, names in MODEL_CREDENTIALS), "R1: one list"
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
-CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
+CONFIGMAP, DROPPED = CONFIGMAP_BYTES, "check output left out: it did not fit the brief's ConfigMap"
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 # A branch a worker's result may name as the one it pushed to: an item's (`github.branch_of`).
@@ -3728,7 +3730,8 @@ class Launcher:
         if MODES[state] in (DRAFT, DELIVERY_REVIEW):  # the brief written, as its push reads it
             # (lead, 2026-12-18 (b)): its digest kept on the Job's choice, which the agent cannot
             # write; an acceptance is stamped only on a result naming this same digest.
-            given = hashlib.sha256(text(job).encode()).hexdigest()
+            written = brief_data(text(job))["data"][BRIEF_KEY]  # the file its worker digests
+            given = hashlib.sha256(written.encode()).hexdigest()
             annotations = job["metadata"]["annotations"]
             on = spec_digest(work.spec)  # the spec it was launched on: its writes bind to it
             annotations[CHOSEN] = json.dumps({**_kept(job), BRIEF_DIGEST: given, SPEC_DIGEST: on})

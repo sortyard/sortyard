@@ -153,6 +153,7 @@ import base64
 import contextlib
 import ctypes
 import fcntl
+import gzip
 import hashlib
 import hmac
 import json
@@ -257,6 +258,19 @@ START_KEY_ENV = "SORTYARD_START_KEY"
 def canonical(result: Any) -> str:
     """The one serialization a whole result is printed in and digested over."""
     return json.dumps(result, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def whole_brief(brief: Any, path: pathlib.Path) -> Any:
+    """The brief read from `path` with its text. One too big for its ConfigMap comes with its
+    `text` compressed in the file beside it that `text_file` names, with the text's digest
+    (sortyard.lane.jobs.brief_data); a text that is not that one is no brief."""
+    if not isinstance(brief, dict) or "text_file" not in brief:
+        return brief
+    named = brief["text_file"]
+    text = gzip.decompress((path.parent / pathlib.PurePath(named["name"]).name).read_bytes())
+    if hashlib.sha256(text).hexdigest() != named["sha256"]:
+        raise WorkerError("the brief's text is not the one it names")
+    return {**{k: v for k, v in brief.items() if k != "text_file"}, "text": text.decode()}
 
 
 def full_digest(result: Any) -> str:
@@ -3014,7 +3028,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
             raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
         raw = pathlib.Path(os.environ[BRIEF_ENV]).read_bytes()  # read once: its digest is sealed
-        brief = json.loads(raw.decode("utf-8"))
+        brief = whole_brief(json.loads(raw.decode("utf-8")), pathlib.Path(os.environ[BRIEF_ENV]))
         to = brief.get("branch") if isinstance(brief, dict) else None
         if step == ["witness"]:
             said = witness(brief, pathlib.Path(os.environ[WORK_ENV]))

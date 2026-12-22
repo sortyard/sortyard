@@ -381,6 +381,45 @@ def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
     return dict(SYSTEM_PRINCIPAL)
 
 
+#: What a record outside a project's own findings path may hold of a filed review finding
+#: (runner doctrine R7): references, by an allow-list, never what a reviewer wrote.
+FINDING_REFERENCES = frozenset(
+    {"item_id", "pull_request", "review_run", "recorded", "index", "kind", "findings"}
+)
+
+
+def finding_references(finding: Any) -> Any:
+    """A backlog entry's or item spec's `finding` data (or a list of them) as references only:
+    the fields of `FINDING_REFERENCES`, each a plain value or, for `findings`, more of them."""
+    if isinstance(finding, list):
+        return [finding_references(each) for each in finding if isinstance(each, Mapping | list)]
+    if not isinstance(finding, Mapping):
+        return finding
+    return {
+        key: finding_references(value) if key == "findings" else value
+        for key, value in finding.items()
+        if key in FINDING_REFERENCES
+        and (isinstance(value, list) if key == "findings" else not isinstance(value, list | dict))
+    }
+
+
+def without_finding_text(value: Any) -> Any:
+    """`value`, a snapshot or facts about to be recorded, with every `finding` data in it, at any
+    depth, as references only (`finding_references`). The AuditLog and the ledger are append-only
+    and read across the workspace, so no writer of either puts a reviewer's text there: every
+    write of `audit` and `append_event` goes through this, whoever makes it."""
+    if isinstance(value, list | tuple):
+        return [without_finding_text(each) for each in value]
+    if not isinstance(value, Mapping):
+        return value
+    return {
+        key: finding_references(each)
+        if key == "finding" and isinstance(each, Mapping | list)
+        else without_finding_text(each)
+        for key, each in value.items()
+    }
+
+
 def append_event(
     conn: Conn,
     workspace_id: str,
@@ -400,7 +439,7 @@ def append_event(
     """Append one ledger Event; returns it with its assigned ``seq``. It carries both parties
     (`parties`), and is refused, unwritten, without them."""
     both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
-    all_facts = dict(facts or {})
+    all_facts = dict(without_finding_text(facts or {}))
     if _break_glass(actor):
         all_facts["break_glass"] = True
     event: Doc = {
@@ -446,8 +485,9 @@ def audit(
         "channel": channel,
         "action": action,
         "object": {"kind": kind, "id": oid},
-        "before": before,
-        "after": after,
+        # References only for a filed review finding (R7), whichever write this snapshot is of.
+        "before": without_finding_text(before),
+        "after": without_finding_text(after),
     }
     if _break_glass(actor):
         entry["break_glass"] = True

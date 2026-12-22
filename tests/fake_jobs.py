@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import gzip
 import json
 import pathlib
 import re
@@ -51,6 +52,21 @@ ANNOTATIONS, DATA = 262_144, 1_048_576
 LOG_ACCEPTED = frozenset({"*/*", "application/json"})
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _PREFIX = "#/definitions/"
+
+
+def mounted(config: Mapping[str, Any]) -> dict[str, bytes]:
+    """The files a volume of the ConfigMap `config` shows a pod: its data and its binaryData."""
+    files = {key: value.encode() for key, value in (config.get("data") or {}).items()}
+    binary = config.get("binaryData") or {}
+    return {**files, **{key: base64.b64decode(value) for key, value in binary.items()}}
+
+
+def brief_in(files: Mapping[str, bytes]) -> dict[str, Any]:
+    """The brief a Job's files hold, its text put back when it is compressed beside it."""
+    brief: dict[str, Any] = json.loads(files["brief.json"])
+    if "text_file" in brief:
+        brief["text"] = gzip.decompress(files[brief["text_file"]["name"]]).decode()
+    return brief
 
 
 class Contract:
@@ -595,7 +611,10 @@ class FakeCluster:
         if sum(len(k.encode()) + len(str(v).encode()) for k, v in noted.items()) > ANNOTATIONS:
             return self._status(422, "Invalid", "metadata.annotations: Too long")
         payload = {**(body.get("data") or {}), **(body.get("stringData") or {})}
-        if sum(len(k.encode()) + len(str(v).encode()) for k, v in payload.items()) > DATA:
+        held = sum(len(k.encode()) + len(str(v).encode()) for k, v in payload.items())
+        binary = body.get("binaryData") or {}  # counted as the bytes it decodes to
+        held += sum(len(k.encode()) + len(base64.b64decode(v)) for k, v in binary.items())
+        if held > DATA:
             return self._status(422, "Invalid", "data: Too long")
         stored = copy.deepcopy(body)
         self._serial += 1

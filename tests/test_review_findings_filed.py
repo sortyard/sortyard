@@ -22,7 +22,7 @@ from typing import Any
 
 from sortyard.kernel import states
 from sortyard.services import kernel
-from sortyard.services.findings_filed import BLOCKING
+from sortyard.services.findings_filed import BLOCKING, entry_id
 from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import REPO, Service, World, drive, spec, world
@@ -1353,6 +1353,34 @@ LATEST = {
 }
 
 
+def _recorded_as_references(w: World, entry: str, texts: list[str], moves: set[str]) -> None:
+    """No AuditLog entry and no Event of the workspace holds any of `texts`; the entry's
+    snapshots still list its findings, as references, for each of `moves`."""
+    with w.connect() as conn:
+        audits = [r[0] for r in conn.execute("SELECT doc FROM sortyard.audit_log").fetchall()]
+        events = [r[0] for r in conn.execute("SELECT doc FROM sortyard.event").fetchall()]
+    for doc in (*audits, *events):
+        if doc["object"]["kind"] in ("backlog_entry", "item_findings") or (
+            doc["object"]["id"] == entry
+        ):
+            assert not [t for t in texts if t in json.dumps(doc)], doc
+    made = {e["transition"]["name"] for e in events if e["object"]["id"] == entry}
+    assert moves <= made, made
+    snapshots = [
+        doc[side]["spec"]["finding"]
+        for doc in audits
+        if doc["object"] == {"kind": "backlog_entry", "id": entry}
+        for side in ("before", "after")
+        if doc[side]
+    ]
+    assert len(snapshots) == 2 * len(moves) - 1, snapshots
+    for one in snapshots:
+        assert set(one) == {"item_id", "pull_request", "findings"}, one
+        assert len(one["findings"]) == 3, one
+        for each in one["findings"]:
+            assert set(each) == {"review_run", "recorded", "index", "kind"}, each
+
+
 def _said_of(findings: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     words = ("text", "repository", "file", "earlier_text")
     return {f["key"]: {k: f[k] for k in words if k in f} for f in findings}
@@ -1388,14 +1416,32 @@ def test_latest_cases_1_to_4_a_follow_up_is_filed_and_briefed_in_the_last_review
             }, (at, reply.body)
             assert [f["index"] for f in last["noticed"]] == [0, 1]
             assert [f["index"] for f in first["noticed"]] == [0]
+            # Filed under the review that first recorded them, whichever tells them now.
+            assert entry["source"] == f"finding:ITEM-1:{first['sequence']}"
+            named = {"run": first["sequence"], "recorded": "findings", "index": 3}
+            assert entry["id"] == entry_id("ITEM-1", named)
             # The entry's Event holds no reviewer text, earlier or later (R7).
             texts = [t for f in LATEST.values() for k, t in f.items() if k.endswith("text")]
             (event,) = [e for e in _filed_events(w, "viewer") if e["object"]["id"] == entry["id"]]
             assert not [t for t in texts if t in json.dumps(event)], event
 
+            # Edited, ranked, admitted and, as an item, amended: each answer shows the texts, and
+            # no record of any of them holds one: the workspace's AuditLog and its Events are
+            # append-only and hold references only (R7).
+            at_entry = f"/backlog/{entry['id']}"
+            noted = {"spec": {**spec, "notes": "Take the rollback first."}}
+            patched = w.api.ws("PATCH", at_entry, "operator", noted)
+            assert patched.status == 200, patched.body
+            assert _said_of(patched.body["spec"]["finding"]["findings"]) == LATEST
+            assert w.api.ws("POST", f"{at_entry}/rank", "operator", {"to": "top"}).status == 200
             body = {"needs": ["secret:MODEL_API_KEY"]}
-            admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
+            admitted = w.api.ws("POST", f"{at_entry}/admit", "operator", body)
             assert admitted.status == 201, admitted.body
+            assert _said_of(admitted.body["entry"]["spec"]["finding"]["findings"]) == LATEST
+            amended = {"spec": {**noted["spec"], "notes": "Any order."}, "reason": "no order"}
+            reply = w.api.ws("POST", f"/items/{entry['id']}/inputs", "operator", amended)
+            assert reply.status == 200, reply.body
+            _recorded_as_references(w, entry["id"], texts, {"create", "update", "rank", "admit"})
             w.held.add(f"{entry['id']}:review")
             service = Service(w)
 
@@ -1500,3 +1546,114 @@ def test_latest_a_security_finding_stays_a_reference_whichever_review_says_so() 
             "index": 0,
             "kind": "security",
         }
+
+
+def test_latest_a_waived_hold_leaves_the_reference_at_the_review_that_left_it_open() -> None:
+    """Raised again by two reviews of fixes, the second one's hold waived: the finding is filed
+    as the first of them recorded it, open there, never at the record the person closed."""
+    from sortyard.services.findings_filed import open_findings
+
+    held = {"rule": "fix-diff-review", "to": "decision", "fix_diff": _again(0)}
+    kind = {"kind": "data-loss"}
+    rounds = _rounds(
+        {"findings": [_finding("a", "One.", "a.py", **kind)]},
+        {**held, "findings": [_finding("a", "Two.", "b.py", **kind)]},
+        {**held, "findings": [_finding("a", "Three.", "c.py", **kind)]},
+    )
+    waived = {"closed": {"answer": "waive", "findings": [0], "held": 6}}
+    stays = [*rounds, {"sequence": 7, "state": "merging", "detail": waived}]
+    (one,), _ = open_findings(stays, None, "o/app")
+    assert (one["text"], one["file"], one["earlier_text"]) == ("Two.", "b.py", "One.")
+    assert (one["run"], one["recorded"], one["index"]) == (3, "unanswered", 0)
+    # Only one review of a fix, its hold waived: nothing is open.
+    waived = {"closed": {"answer": "waive", "findings": [0], "held": 4}}
+    stays = [*rounds[:4], {"sequence": 5, "state": "merging", "detail": waived}]
+    assert open_findings(stays, None, "o/app")[0] == []
+
+
+def test_latest_the_entry_is_filed_under_the_reviews_that_first_recorded_its_findings() -> None:
+    """However often a finding is told again, the run its entry is named by does not move; one
+    first recorded by a later review counts as that review's."""
+    from sortyard.services.findings_filed import filing_run, open_findings
+
+    first = {"findings": [_finding("a", "One.", "a.py")]}
+    held = {"rule": "fix-diff-review", "to": "decision", "fix_diff": _again(0)}
+    second = {**held, "findings": [_finding("a", "Two.", "a.py")]}
+    third = {**held, "findings": [_finding("a", "Three.", "a.py")]}
+    for rounds in ((first, second), (first, second, third)):
+        found, _ = open_findings(_rounds(*rounds), None, "o/app")
+        assert [f["run"] for f in found] == [2 * len(rounds) - 1]
+        assert filing_run(found) == 1
+    far = {"key": "far", "text": "Far.", "repository": "o/infra", "file": "x.tf"}
+    found, _ = open_findings(_rounds(first, {**second, "noticed": [far]}), None, "o/app")
+    assert [f["key"] for f in found] == ["a", "far"] and filing_run(found) == 3
+
+
+@requires_postgres
+def test_latest_a_follow_up_too_big_for_a_configmap_is_built_with_both_texts(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two valid reviews of 40 long findings: the entry is filed ready, and the build of the
+    item admitted from it runs, its worker handed both texts of every finding, whole, though
+    they are more than the 1 MiB its ConfigMap may hold."""
+
+    async def scenario() -> None:
+        actions = _actions("review-reraise-large")
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w)
+            spec = entry["spec"]
+            assert spec["runner"] == "platform" and "held" not in spec, spec["held"]
+            filed = _said_of(spec["finding"]["findings"])
+            assert len(filed) == 40
+            for one in filed.values():
+                assert one["text"].startswith("again ") and one["earlier_text"].startswith("first ")
+            body = {"needs": ["secret:MODEL_API_KEY"]}
+            admitted = w.api.ws("POST", f"/backlog/{entry['id']}/admit", "operator", body)
+            assert admitted.status == 201, admitted.body
+            w.held.add(f"{entry['id']}:review")
+            service = Service(w)
+
+            def built() -> bool:
+                return any(b["item"] == entry["id"] and b["mode"] == "build" for b in w.ran)
+
+            try:
+                await _until(w, service, built, "the admitted entry built")
+            finally:
+                await service.kill()
+            (made,) = [b for b in w.ran if b["item"] == entry["id"] and b["mode"] == "build"]
+            assert len(json.dumps(made)) > 1_048_576  # as one file, no ConfigMap holds it
+            line = made["text"].split("Findings, as data", 1)[1].splitlines()[1]
+            assert _said_of(json.loads(line)["findings"]) == filed
+
+    asyncio.run(scenario())
+
+
+def test_latest_findings_no_brief_can_carry_are_filed_for_a_person() -> None:
+    """The boundary: text that compresses into the room a brief leaves files a ready entry; more
+    than that is held, with both texts kept in the entry."""
+    import base64
+    import random
+
+    from sortyard.services.findings_filed import BRIEF_ROOM, entry_spec, reference
+
+    source = {"acceptance": [{"test": "tests/test_widget.py", "name": "counts"}]}
+    noise = random.Random(7)
+
+    def filed(size: int) -> dict[str, Any]:
+        """Findings whose texts take about `size` bytes compressed (base64: 3 bytes in 4)."""
+        texts = [base64.b64encode(noise.randbytes(size // 80)).decode() for _ in range(80)]
+        refs = [
+            reference(
+                {**_finding(f"k-{n}", texts[2 * n], "a.py"), "earlier_text": texts[2 * n + 1]}
+            )
+            for n in range(40)
+        ]
+        made, _ = entry_spec("ITEM-1", None, refs, source)
+        assert made["finding"]["findings"] == refs
+        return made
+
+    under = filed(BRIEF_ROOM * 9 // 10)
+    assert under["runner"] == "platform" and "held" not in under
+    over = filed(BRIEF_ROOM * 11 // 10)
+    assert "runner" not in over and "findings-too-large" in over["held"]

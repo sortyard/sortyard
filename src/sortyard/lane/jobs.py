@@ -34,6 +34,8 @@ server gave, and never a request or response body, so no secret value can reach 
 from __future__ import annotations
 
 import base64
+import gzip
+import hashlib
 import json
 import os
 import pathlib
@@ -58,6 +60,9 @@ MINTED = "sortyard.dev/token-minted-at"
 RESULT_CONTAINER = "push"
 # The keys of the brief ConfigMap and the per-job Secret.
 BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
+# What the API server lets a ConfigMap's data hold, and the key a brief's `text` is kept under,
+# compressed, when the brief whole is more than that (`brief_data`).
+CONFIGMAP_BYTES, BRIEF_TEXT_KEY = 1_048_576, "brief-text.gz"
 # The per-job Secret's key holding every token a refresh replaced, one per line, newest last: each
 # may still be live at GitHub (a token lives an hour, and `WorkerConfig.token_age` can be far
 # less), so none is dropped. A Job's deadline bounds how many there are.
@@ -166,6 +171,26 @@ class PodResult:
 # Every credential Secret carries it (R1 recognises one by it, R3): a value of the credential
 # store, and a Job's own copy of the value it runs on.
 CREDENTIAL_LABEL = "sortyard.io/credential"
+
+
+def brief_data(brief: str) -> dict[str, dict[str, str]]:
+    """The ConfigMap fields that carry `brief` (a brief as JSON): the brief as it is, when it
+    fits. One that does not has its `text`, whole, compressed in a file of its own beside it,
+    and names that file and the text's digest in `text_file`; every other field stays in
+    `brief.json`, where the agent command may read it. The worker's entry point puts the text
+    back (`sortyard.services.worker.whole_brief`)."""
+    if len(brief.encode(errors="replace")) + len(BRIEF_KEY) <= CONFIGMAP_BYTES:
+        return {"data": {BRIEF_KEY: brief}}
+    made = json.loads(brief)
+    if not isinstance(made, dict) or not isinstance(made.get("text"), str):
+        return {"data": {BRIEF_KEY: brief}}  # nothing to set aside: the API server refuses it
+    text = made.pop("text").encode(errors="replace")
+    made["text_file"] = {"name": BRIEF_TEXT_KEY, "sha256": hashlib.sha256(text).hexdigest()}
+    packed = base64.b64encode(gzip.compress(text, mtime=0)).decode()
+    return {
+        "data": {BRIEF_KEY: json.dumps(made, ensure_ascii=False)},
+        "binaryData": {BRIEF_TEXT_KEY: packed},
+    }
 
 
 class Jobs(Protocol):
@@ -493,7 +518,7 @@ class KubeJobs:
             self._call(
                 "POST",
                 f"{self._core}/configmaps",
-                {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
+                {**config, **brief_data(brief(current) if callable(brief) else brief)},
                 absent=409,
             )
         if self.secret_minted(name) is None:

@@ -49,7 +49,9 @@ package (SY-DEC-010): it reads the records the kernel keeps and writes the backl
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
+import json
 import logging
 import secrets
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -348,7 +350,9 @@ def open_findings(
     round's run (`run`: the reviewing stay's sequence, as GET /items/{id}/findings gives a
     round's) and its `index` there; and the item's pull request number, the last one its stays
     name. A finding the review of a fix's diff re-raised is as that review wrote it, at its
-    place in that review's own list, with the text first sent to a fix as `earlier_text`."""
+    place in that review's own list, with the text first sent to a fix as `earlier_text`.
+    `first_run` is the run of its first record, which names the entry it is filed in
+    (`filing_run`) whatever later review tells it."""
     found: dict[tuple[str, str, str], dict[str, Any]] = {}
     sent: set[tuple[str, str, str]] = set()  # those first recorded as sent to a fix
     pull: int | None = None
@@ -373,15 +377,18 @@ def open_findings(
             name = next(
                 (n for n, f in found.items() if [f[k] for k in _PLACE] == at), _anchor(earlier)
             )
-            if not _key(earlier) or (name not in found and not each["filed"]):
+            # A record a person closed (a waived hold) tells nothing: what an earlier review
+            # left open stays as that one recorded it.
+            if not _key(earlier) or not each["filed"]:
                 continue
             known = found.get(name)
             if known is None:
                 sent.add(name)
             if not each["again"]:  # the review's own record of it is not on the stay
-                found[name] = {**_said(earlier), **(known or place)}
+                found[name] = {**_said(earlier), **(known or {**place, "first_run": place["run"]})}
                 continue
-            made = {**_said(finding), **place}
+            first = known["first_run"] if known else each["handed"]["run"]
+            made = {**_said(finding), **place, "first_run": first}
             if (kind := _graver(finding, earlier, known or {})) is not None:
                 made["kind"] = kind
             made["earlier_text"] = (known or {}).get("earlier_text", earlier.get("text"))
@@ -391,7 +398,7 @@ def open_findings(
             continue
         name = each["same"] if each["same"] in found else _anchor(finding)
         if name not in found:
-            found[name] = {**_said(finding), **place}
+            found[name] = {**_said(finding), **place, "first_run": place["run"]}
         else:  # recorded again: what the first record left out (a kind) is added
             found[name] = {**_said(finding), **found[name]}
     return list(found.values()), pull
@@ -399,11 +406,20 @@ def open_findings(
 
 #: Where a finding is in GET /items/{id}/findings: which list, of which round, at which index.
 _PLACE = ("recorded", "run", "index")
+#: The fields of an open finding only the filer gives.
+_FILERS = ("earlier_text", "first_run")
 
 
 def _said(finding: Mapping[str, Any]) -> dict[str, Any]:
-    """A finding as its review wrote it, without the field only the filer gives."""
-    return {k: v for k, v in finding.items() if k != "earlier_text"}
+    """A finding as its review wrote it, without the fields only the filer gives."""
+    return {k: v for k, v in finding.items() if k not in _FILERS}
+
+
+def filing_run(findings: Iterable[Mapping[str, Any]]) -> int | None:
+    """The review run an item's open findings are filed under, in the entry's id and source: the
+    latest of the runs that first recorded each. A later review that tells one of them again
+    moves its reference, never the entry's identity."""
+    return max((f["first_run"] for f in findings if type(f["first_run"]) is int), default=None)
 
 
 def _graver(*of: Mapping[str, Any]) -> Any:
@@ -498,15 +514,19 @@ def reference(finding: Mapping[str, Any]) -> dict[str, Any]:
 def references_only(finding: Mapping[str, Any]) -> dict[str, Any]:
     """A filed entry's `finding` data without the reviewer-written text it carries
     (`TEXT_FIELDS`): what a record read outside the project (a ledger Event's facts) may hold."""
-    made = dict(finding)
-    if isinstance(made.get("findings"), list):
-        made["findings"] = [
-            {k: v for k, v in each.items() if k not in TEXT_FIELDS}
-            if isinstance(each, Mapping)
-            else each
-            for each in made["findings"]
-        ]
-    return {k: v for k, v in made.items() if k not in TEXT_FIELDS}
+    return dict(store.finding_references(finding))
+
+
+#: The most the findings of a ready entry take of its worker's brief, compressed as the launcher
+#: writes a brief too big for its ConfigMap (`sortyard.lane.jobs.brief_data`): half the 1 MiB,
+#: so the rest of the brief, and the source item's own read of each finding, fit beside them.
+BRIEF_ROOM = 512 * 1024
+
+
+def too_large(refs: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the findings' data is more than a worker's brief can carry (`BRIEF_ROOM`)."""
+    quoted = json.dumps(json.dumps([dict(r) for r in refs]))  # JSON in the brief's JSON text
+    return len(gzip.compress(quoted.encode(), mtime=0)) > BRIEF_ROOM
 
 
 def admission_table(conn: Any, tenant: str, project: str) -> StateTable:
@@ -573,6 +593,11 @@ def entry_spec(
         )
     if kinds := sorted({str(r["kind"]) for r in refs if r["kind"] in SECURITY}):
         held.append(f"security-finding: a {', '.join(kinds)} finding is answered by a person")
+    if too_large(refs):
+        held.append(
+            "findings-too-large: the findings' text is more than a worker's brief can carry; a"
+            " person splits the entry or shortens it"
+        )
     held += [
         *admission.spec_reasons(spec),
         *admission.consistency_reasons(spec),
@@ -694,7 +719,7 @@ class FindingFiler:
         """File the item's open findings as one entry; its id, or None when an entry of the
         filer's own already has the id (filed before)."""
         refs = [reference(finding) for finding in findings]
-        run = max((r["review_run"] for r in refs if type(r["review_run"]) is int), default=None)
+        run = filing_run(findings)
         oid = entry_id(item, {"run": run, "recorded": "findings", "index": len(refs)})
         claim_id(conn, tenant, oid)
         if conn.execute(_OURS, (tenant, oid, Jsonb(ACTOR))).fetchone() is not None:
@@ -742,7 +767,8 @@ class FindingFiler:
             before=None,
             after=after,
             # References only: the event endpoints serve facts to roles that cannot read the
-            # entry or the source item's findings (R7); the text stays in the entry's spec.
+            # entry or the source item's findings (R7); the text stays in the entry's spec
+            # (`store.record` keeps it out of the AuditLog's snapshot too).
             facts={"filed_from": {**references_only(spec["finding"]), "project_id": project}},
             channel="system",
         )
