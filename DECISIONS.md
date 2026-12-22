@@ -1488,6 +1488,9 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   is the provider's own variable, else `MODEL_API_KEY`, else an alias reading a model credential.
   Every other entry that reads a model credential source, and every whole-Secret import, is left
   off, as on a Job given a stored credential; when they name no such credential, no Job is made.
+  Nor is one when the credential so named reads a Secret of the credential store (by its name's
+  prefix or its `sortyard.io/credential` label) or one whose labels cannot be read: a stored
+  credential is never the lane's secret, and no other is taken in its place.
   What the run resolved to is unchanged and is not resolved again while that Job goes on; its
   `credential_reason` (`run_binding`, and the run `GET /items/{item}/runs` serves) records
   `lane_secret` and why, and the dispatch's log says the same. Nothing else changes: a personal

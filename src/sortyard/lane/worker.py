@@ -1389,6 +1389,14 @@ def reads_credential_store(entry: Mapping[str, Any], clean: Clean | None) -> boo
     return clean is not None and not clean(secret, key)
 
 
+def lanes_own(entry: Mapping[str, Any], clean: Clean | None) -> bool:
+    """Whether the one model credential entry a Job is let keep (`manifest`) may stay: what it
+    reads is known to be no Secret of the credential store, by name and by label. Being chosen
+    by its variable's name exempts it from `may_pass`, never from this (R1). With no label check
+    (`clean`), or labels that cannot be read, it is not known, and it does not stay."""
+    return clean is not None and not reads_credential_store(entry, clean)
+
+
 def reads_lessons_secret(config: WorkerConfig | None, entry: Mapping[str, Any]) -> bool:
     """Whether an `env` or `envFrom` entry, or a chosen stored credential (its original source:
     the value object `ref` it is copied from, or the shared `secret` of an earlier release's
@@ -2147,13 +2155,17 @@ def manifest(
     # name, CODEX_AUTH_JSON included, is read from here, under any alias, or a Secret or key
     # named for one) is left off, and no whole-Secret import passes (its keys are unknown here).
     # So is a Job run on the lane's secret although its run resolved to a stored credential
-    # (`ON_LANE_SECRET`): the one it is given is the lane's (`lane_credential`).
+    # (`ON_LANE_SECRET`): the one it is given is the lane's (`lane_credential`). The one is named
+    # by its variable, which says nothing of the Secret it reads: it stays only when that is
+    # known to be none of the credential store's (`lanes_own`).
     on_lane = bool((chosen or {}).get(ON_LANE_SECRET))
     if stage in NONCODE_MODES or on_lane:
         bound = [lane_credential(config, lane, chosen)] if on_lane else noncode_binding(chosen)
         one = set(bound) if len(bound) == 1 else set()
         lane_secrets = [
-            e for e in lane_secrets if (e["name"] in one and e in declared) or passes(e)
+            e
+            for e in lane_secrets
+            if (e["name"] in one and e in declared and lanes_own(e, clean)) or passes(e)
         ]
         env_from = []
     # The lessons token's Secret is the kernel's alone (R1): no reference to it, under any
@@ -3759,15 +3771,9 @@ class Launcher:
             DISPATCH_LABEL: str(call["dispatch"]),
             STAGE_LABEL: MODES[state],
         }
-        job = manifest(
-            name,
-            work.lane,
-            self._config,
-            made["limit_seconds"],
-            labels,
-            chosen,
-            secret_check(self._config, self._jobs),
-        )
+        clean = secret_check(self._config, self._jobs)
+        limit = made["limit_seconds"]
+        job = manifest(name, work.lane, self._config, limit, labels, chosen, clean)
 
         # The brief carries the argv of the Job that is there, whichever call made it, and the
         # credential-use record its agent container writes once its agent process started on
@@ -3839,10 +3845,23 @@ class Launcher:
                 f" ({', '.join(bound) or 'none'}): a person decides"
             )
         # The same check of a Job run on the lane's secret in place of a stored credential: it
-        # gives the lane's one model credential (`lane_credential`) and no other. A Job already
-        # made was checked then, and goes on whatever the lane names now.
+        # gives the lane's one model credential (`lane_credential`) and no other, and nothing in
+        # it reads a Secret of the credential store, by what it reads and not by its name. A Job
+        # already made was checked then, and goes on whatever the lane names now.
         if fresh and chosen.get(ON_LANE_SECRET):
             one = lane_credential(self._config, work.lane, chosen)
+            pod = job["spec"]["template"]["spec"]
+            given_env = [e for c in (*pod["initContainers"], *pod["containers"]) for e in c["env"]]
+            if one is not None:  # the one chosen too, which `manifest` leaves off when it does
+                secret, key = self._config.secret_ref(one)
+                ref = {"secretKeyRef": {"name": secret, "key": key}}
+                given_env.append({"name": one, "valueFrom": ref})
+            if stored := [e["name"] for e in given_env if reads_credential_store(e, clean)]:
+                raise NoBinding(
+                    f"no {MODES[state]} Job: it would run on the lane's secret, and"
+                    f" {stored[0]} reads a Secret of the credential store, or one whose labels"
+                    " cannot be read"
+                )
             if one is None or model_bindings(job, self._config) != [one]:
                 raise NoBinding(
                     f"no {MODES[state]} Job: it would run on the lane's secret, and neither"

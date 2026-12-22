@@ -2656,9 +2656,11 @@ def _launched(
     mapped: dict[str, tuple[str, str]] | None = None,
     step: str = "workspace",
     scope: str = "workspace",
+    prepare: Any = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """What the launcher answers a review whose run resolved to a stored codex credential, on a
-    deployment whose Jobs cannot read the credential store, and the Jobs it made."""
+    deployment whose Jobs cannot read the credential store, and the Jobs it made;
+    `prepare(cluster, launcher)` acts before the launch."""
     import dataclasses
 
     from sortyard.lane.worker import Provider, WorkerConfig
@@ -2680,6 +2682,8 @@ def _launched(
         work = w.lookup(lw.TENANT, "ITEM-1")
         lane = dataclasses.replace(work.lane, secrets=lane_secrets)
         launcher._lookup = lambda *item: dataclasses.replace(work, lane=lane)
+        if prepare is not None:
+            prepare(w.cluster, launcher)
         reply = launcher.launch(lw.call("ITEM-1", "reviewing", 1))
         return reply, [w.cluster.get("job", name) for name in w.cluster.names("job")]
 
@@ -2721,6 +2725,92 @@ def test_with_no_lane_credential_for_the_provider_no_job_is_made(lane: tuple[str
         "no review Job: it would run on the lane's secret, and neither"
         " kernel.worker.providers.codex nor the lane gives it one model credential to run on"
     )
+
+
+@pytest.mark.parametrize("held", ["labelled", "named", "unreadable", "no-label-check"])
+@pytest.mark.parametrize(
+    ("listed", "lane", "variable"),
+    [
+        (["CODEX_AUTH_JSON", "MODEL_API_KEY"], (), "CODEX_AUTH_JSON"),  # the provider's own
+        (["MODEL_API_KEY"], ("CODEX_AUTH_JSON",), "MODEL_API_KEY"),
+        (["REVIEW_LOGIN"], ("MODEL_API_KEY",), "REVIEW_LOGIN"),  # an alias
+        ([], ("OPENAI_API_KEY",), "OPENAI_API_KEY"),  # the lane's
+    ],
+)
+def test_a_lane_credential_that_reads_the_credential_store_makes_no_job(
+    listed: list[str], lane: tuple[str, ...], variable: str, held: str
+) -> None:
+    """R1: the variable chosen as the lane's credential is mapped to a Secret of the credential
+    store (by its label, or by its name), or to one not known to be none (its labels cannot be
+    read, or nothing here can read any): no Job, whichever way it was chosen, and none on
+    another credential the lane or the template names."""
+    from sortyard.lane.jobs import CREDENTIAL_LABEL
+
+    # A key and Secret that name a model credential, so that the alias is one to choose.
+    secret = "sortyard-credential-byos-codex" if held == "named" else "codex-login"
+
+    def prepare(cluster: Any, launcher: Any) -> None:
+        cluster.add_secret(secret, {"login": "a-stored-login"})
+        if held == "labelled":
+            labels = {CREDENTIAL_LABEL: "true"}
+            cluster.objects[("secret", secret)]["metadata"]["labels"] = labels
+        elif held == "unreadable":
+            read = launcher._jobs.secret_labels
+
+            def labels_of(name: str) -> Any:
+                if name == secret:
+                    raise RuntimeError("forbidden")
+                return read(name)
+
+            launcher._jobs.secret_labels = labels_of
+        elif held == "no-label-check":
+            launcher._jobs.secret_labels = None
+
+    mapped = {variable: (secret, "login")}
+    reply, jobs = _launched({"secrets": listed}, lane, mapped, prepare=prepare)
+    assert jobs == []
+    assert reply["outcome"] == "unrunnable"
+    said = reply["detail"]["finding"]
+    assert said.startswith("no review Job: it would run on the lane's secret, and"), said
+    if held != "no-label-check":
+        assert f"{variable} reads a Secret of the credential store" in said
+
+
+def test_the_manifest_gives_the_lane_credential_only_from_a_secret_known_to_be_no_stored_one() -> (
+    None
+):
+    """R1, on the manifest itself: the chosen variable is given when its Secret's labels are
+    read and are no credential's, and left off when they are, or cannot be read."""
+    from sortyard.lane.worker import (
+        ON_LANE_SECRET,
+        STAGE_LABEL,
+        WorkerConfig,
+        label_check,
+        manifest,
+        model_bindings,
+    )
+    from tests import test_lane_worker as lw
+
+    lane: Any = vars(lw)["LANE"]
+    config = WorkerConfig(agents=lw.AGENTS, secrets={"CODEX_AUTH_JSON": ("shared", "login")})
+    chosen = {
+        "provider": "codex",
+        "agent": ["codex"],
+        "secrets": ["CODEX_AUTH_JSON"],
+        ON_LANE_SECRET: NO_KINDS,
+    }
+
+    def forbidden(name: str) -> Any:
+        raise RuntimeError("forbidden")
+
+    def given(clean: Any) -> list[str]:
+        labels = {STAGE_LABEL: "review"}
+        return model_bindings(manifest("j", lane, config, 60, labels, chosen, clean), config)
+
+    assert given(label_check({"shared": {"team": "a"}}.get)) == ["CODEX_AUTH_JSON"]
+    assert given(label_check({"shared": {"sortyard.io/credential": "true"}}.get)) == []
+    assert given(label_check(forbidden)) == []
+    assert given(None) == []
 
 
 @pytest.mark.parametrize(
