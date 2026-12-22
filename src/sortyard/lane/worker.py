@@ -2584,9 +2584,10 @@ def _result_stats(status: JobStatus) -> dict[str, int]:
 
 def _settled(status: JobStatus) -> bool:
     """Whether the Job's result is the last it will have: the Job has ended, so its controller
-    makes no other pod, and every pod of it is final or none is left; or its pod never starts.
-    An active Job whose every pod has failed is not: a replacement may still report."""
-    if status.unstarted:
+    makes no other pod, and every pod of it is final or none is left; or its pod never starts,
+    or was let go by a release interrupted since. An active Job whose every pod has failed is
+    not: a replacement may still report."""
+    if status.unstarted or getattr(status, "released", False):
         return True
     return status.phase != RUNNING and (status.final or not status.pods)
 
@@ -4399,10 +4400,14 @@ class Launcher:
             and _settled(status)
             and self._last_of(tenant, item, dispatch, name)
         ):
-            # With no stats too: once this Job is gone, only the attempt kept with them says
+            # A failover's with no stats too: once its Job is gone, only the attempt kept says
             # that an earlier one still there was not the dispatch's last.
-            attempt = attempt_of(name, job_name(tenant, item, dispatch))
-            self._late_stats(tenant, item, dispatch, attempt, _result_stats(status))
+            attempt, stats = (
+                attempt_of(name, job_name(tenant, item, dispatch)),
+                _result_stats(status),
+            )
+            if stats or attempt:
+                self._late_stats(tenant, item, dispatch, attempt, stats)
         # A Job whose pods were let go with no proof of collection (`JobStatus.lost`) has ended,
         # but is deleted only on proof (`_pre_gate_collected`), never on that (R4).
         lost = bool(getattr(status, "lost", False))
@@ -4541,6 +4546,11 @@ class Launcher:
         # and its pods let go (`KubeJobs._release`); none is left to read again. Deleted now,
         # and that release recorded once, by the sweep whose delete it was.
         resumed = bool(getattr(status, "released", False))
+        # Read as active with every pod final: its controller may add a pod, or it ended between
+        # the two reads. Its result was not taken as its last (`_settled`), so it is kept, and
+        # read again ended, before it is deleted.
+        if not _settled(status):
+            return False
         if not status.unstarted and not resumed and self._drained is not None:
             try:
                 if not self._drained(tenant, item, number, job, status):

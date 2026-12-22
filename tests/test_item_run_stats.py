@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 import pathlib
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from sortyard.engine import Recorded
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import item as current_item
 from sortyard.kernel.item import start_item
+from sortyard.lane.jobs import RUNNING
 from sortyard.lane.worker import job_name
 from tests import item_pre_job_stats, kernel_db
 from tests.api_harness import WS
@@ -330,6 +332,26 @@ def test_an_earlier_attempt_collected_after_the_last_was_deleted_gives_no_stats(
                 await service.kill()
 
     asyncio.run(asyncio.wait_for(scenario(), 240))
+
+
+@requires_postgres
+def test_a_job_that_ended_while_it_was_read_is_not_deleted_before_its_stats_are_kept() -> None:
+    """The Job is read as active, then its pod as ended (it ended between the two reads): it is
+    kept, and deleted by a later look, which has read its result as its last and kept its stats."""
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            late: list[Any] = []
+            launcher._late_stats = lambda *said, late=late: late.append(said)
+            assert launcher.launch(stay(1)) is None
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, said(BUILD))
+            jobs, read = launcher._jobs, launcher._jobs.results
+            jobs.results = lambda job, read=read: dataclasses.replace(read(job), phase=RUNNING)
+            assert launcher.release(TENANT, "ITEM-1", name) is False
+            assert late == [] and jobs.get(name) is not None
+            jobs.results = read
+            assert launcher.release(TENANT, "ITEM-1", name) is True
+            assert late == [(TENANT, "ITEM-1", 1, 0, BUILD)] and jobs.get(name) is None
 
 
 def _failover_job(w: World, first: str, name: str) -> None:
