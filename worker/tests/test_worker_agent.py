@@ -1954,6 +1954,50 @@ class Progress(Case):
         stats = json.loads(self.stats_file().read_text())
         self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST_AND_MESSAGE)
 
+    def test_a_result_queued_when_the_limit_passes_is_counted(self):
+        # must_catch: a result written in time but not read by the limit, because the command
+        # was busy, dropped for the usage of its messages. Busy here: its log is not taken.
+        self.checkout("build")
+        limit = 4
+        taken, log = os.pipe()
+        with (
+            os.fdopen(taken, "rb") as reader,
+            subprocess.Popen(
+                self.agent_argv("build", str(limit)),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                cwd=self.clone,
+                env=self.agent_env(
+                    "build", "result-queued-at-limit", SORTYARD_STATS_FILE=str(self.stats_file())
+                ),
+            ) as process,
+        ):
+            try:
+                process.stdin.write(brief_text("build").encode())
+                process.stdin.close()
+                self.fake_pids()
+                os.set_blocking(log, False)
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(log, b"\n")
+                os.set_blocking(log, True)
+                os.close(log)
+                (self.log / "go").write_text("go")
+                deadline = time.monotonic() + limit
+                while not (self.log / "queued").exists():
+                    self.assertLess(time.monotonic(), deadline, "no result before the limit")
+                    time.sleep(0.02)
+                time.sleep(limit)  # the limit, counted from before the stand-in began, passes
+                err = reader.read().decode().strip()
+                self.assertEqual(process.wait(timeout=30), 124, err)
+            finally:
+                process.kill()
+        self.assert_fake_accepted()
+        stats = json.loads(self.stats_file().read_text())
+        self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST)
+        self.assertIn("ran past the time limit", err)
+
     def test_a_result_too_long_to_read_still_ends_its_part(self):
         # Its own part counts what its messages showed; the next result covers only the next.
         def line(kind, tokens, **more):
@@ -2110,6 +2154,18 @@ class Progress(Case):
         now[0] = 90.0
         stats = progress.stats(None, 90.0)
         self.assertEqual(stats["cmd_pytest_all_seconds"], 50)
+
+    def test_output_read_after_the_run_ended_adds_no_seconds_past_its_end(self):
+        now = [0.0]
+        progress = agent.Progress(0.0, out=io.StringIO(), clock=lambda: now[0])
+        self.bash(progress, "a", "pytest tests", "m1")
+        now[0] = 50.0
+        progress.stop()
+        now[0] = 90.0  # what was queued at the limit is read now
+        self.result(progress, "a")
+        self.bash(progress, "b", "ls", "m2")
+        stats = progress.stats(None, 90.0)
+        self.assertEqual((stats["cmd_pytest_all_seconds"], stats["cmd_other_seconds"]), (50, 0))
 
     def test_a_call_dropped_past_the_limit_keeps_the_time_it_had(self):
         now = [0.0]

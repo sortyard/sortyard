@@ -145,6 +145,7 @@ TOKEN_PLAYS = (
     "result-then-hang",
     "result-no-newline",
     "result-overlong",
+    "result-queued-at-limit",
 )
 
 
@@ -529,6 +530,15 @@ def play_it():
         if play == "result-overlong":  # past the 4 MiB the progress lines are read from
             print(result_lines("Done.", usage=first, padding="x" * (5 << 20)), flush=True)
             sys.exit(0)
+        if play == "result-queued-at-limit":
+            # The test stops the reader at the tool call's progress line, then the result comes.
+            (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
+            wait_for(LOG / "go")
+            print(tool_use("msg_q1", "Bash", 1), flush=True)
+            time.sleep(0.3)  # read by then, on its own
+            print(result_lines("Done.", usage=first), flush=True)
+            (LOG / "queued").write_text("queued")
+            time.sleep(60)
         # A background command ends after the first answer: Claude Code goes on and writes a
         # second result, whose `usage` is of its own part and `modelUsage` of the run so far
         # (seen on Claude Code 2.1.354, 2026-12-22). Or it dies or is stopped before that one.

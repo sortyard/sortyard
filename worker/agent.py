@@ -854,6 +854,10 @@ class Progress:
         if self._ended is None:
             self._ended = self._clock()
 
+    def _now(self) -> float:
+        """The time a command is counted to: now, or the run's end for output read after it."""
+        return self._clock() if self._ended is None else self._ended
+
     def say(self, what: str) -> None:
         seconds = int(self._clock() - self._began)
         with contextlib.suppress(Exception):
@@ -910,11 +914,11 @@ class Progress:
             if len(self._timing) >= PENDING_LIMIT:  # the oldest keeps the time it had so far
                 old, (old_kind, started) = next(iter(self._timing.items()))
                 del self._timing[old]
-                self.commands[old_kind][1] += self._clock() - started
+                self.commands[old_kind][1] += self._now() - started
                 if len(self._dropped) >= DROPPED_LIMIT:
                     self._dropped.pop(next(iter(self._dropped)))
                 self._dropped[old] = old_kind  # its result still counts a failure
-            self._timing[ident] = (kind, self._clock())
+            self._timing[ident] = (kind, self._now())
 
     def _results(self, content: object) -> None:
         """A tool result ends the timing of its call."""
@@ -926,7 +930,7 @@ class Progress:
                 timed = self._timing.pop(ident, None)
                 kind = timed[0] if timed else self._dropped.pop(ident, None)
                 if timed is not None:
-                    self.commands[timed[0]][1] += self._clock() - timed[1]
+                    self.commands[timed[0]][1] += self._now() - timed[1]
                 if kind is not None and block.get("is_error") is True:  # a non-zero exit
                     self.commands[kind][2] += 1
 
@@ -941,9 +945,8 @@ class Progress:
             "peak_context_tokens": self.peak_context,
             "duration_ms": min(STAT_MAX, int(ran * 1000)),
         }
-        now = self._ended if self._ended is not None else self._clock()  # still running: to the end
-        for kind, started in self._timing.values():
-            self.commands[kind][1] += now - started
+        for kind, started in self._timing.values():  # still running: to the end
+            self.commands[kind][1] += self._now() - started
         self._timing = {}
         for kind, (calls, seconds, failed) in self.commands.items():
             if calls:
@@ -1382,11 +1385,18 @@ def run_attested(
                 except subprocess.TimeoutExpired:
                     _stopped(echo)
                     timed_out = True
-                    try:
+                    with contextlib.suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGTERM)
-                        child.wait(timeout=GRACE)
-                    except (ProcessLookupError, subprocess.TimeoutExpired):
-                        pass
+                    # What it had queued by the limit, and what it writes as it stops, is heard
+                    # too: a result among it says the run's tokens. The answer stays unread.
+                    until, piece = time.monotonic() + GRACE, b""
+                    try:
+                        piece = output.collect(child, timeout=GRACE)
+                        child.wait(timeout=max(0.0, until - time.monotonic()))
+                    except subprocess.TimeoutExpired as late:
+                        piece = late.output or piece
+                    if piece and heard is not None:
+                        heard.write(piece)
             finally:
                 # Always: after the limit, after a signal, and after a normal end, when what
                 # the agent started may still be running. A stop from here on is recorded, not
