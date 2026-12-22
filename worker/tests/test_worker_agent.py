@@ -738,6 +738,78 @@ class BuildAndFix(Case):
         self.assertIn("is not", (self.log / "refused").read_text())
 
 
+class ClaudeCodePin(Case):
+    """sy-worker-claude-code-opus-5-6: the worker image holds Claude Code 2.1.354, which resolves
+    the alias `opus` that build and fix pass to claude-opus-5-6 (2.1.331 resolved it to
+    claude-opus-5-5). The alias is passed as given; no model id is named by the worker."""
+
+    PIN = "2.1.354"
+    PLATFORMS = (
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-arm64",
+        "linux-arm64-musl",
+        "linux-x64",
+        "linux-x64-musl",
+        "win32-arm64",
+        "win32-x64",
+    )
+
+    def test_case_1_the_manifest_the_lock_and_the_readme_name_the_pin(self):
+        manifest = json.loads((WORKER / "tools" / "package.json").read_text())
+        lock = json.loads((WORKER / "tools" / "package-lock.json").read_text())
+        name = "@anthropic-ai/claude-code"
+        self.assertEqual(manifest["dependencies"][name], self.PIN)
+        self.assertEqual(lock["packages"][""]["dependencies"][name], self.PIN)
+        entry = lock["packages"][f"node_modules/{name}"]
+        self.assertEqual(entry["version"], self.PIN)
+        self.assertEqual(
+            entry["resolved"], f"https://registry.npmjs.org/{name}/-/claude-code-{self.PIN}.tgz"
+        )
+        # Every platform package Claude Code names, at the same version with its own hash.
+        self.assertEqual(
+            entry["optionalDependencies"],
+            {f"{name}-{platform}": self.PIN for platform in self.PLATFORMS},
+        )
+        for platform in self.PLATFORMS:
+            native = lock["packages"][f"node_modules/{name}-{platform}"]
+            self.assertEqual(native["version"], self.PIN, platform)
+            self.assertEqual(
+                native["resolved"],
+                f"https://registry.npmjs.org/{name}-{platform}/-/claude-code-{platform}-{self.PIN}.tgz",
+            )
+            self.assertRegex(native["integrity"], r"^sha512-[A-Za-z0-9+/]{86}==$", platform)
+        # Codex and pnpm are left as they were.
+        self.assertEqual(manifest["dependencies"]["@openai/codex"], "0.172.0")
+        self.assertEqual(manifest["dependencies"]["pnpm"], "10.28.2")
+        readme = (WORKER / "README.md").read_text()
+        self.assertIn(f"| Claude Code | {self.PIN} (`{name}`, exact", readme)
+        self.assertIn(f"Claude Code {self.PIN} then runs every Bash command", readme)
+        # The image build checks the installed `claude` is the locked version.
+        dockerfile = (WORKER / "Dockerfile").read_text()
+        self.assertIn(
+            f'test "$(claude --version | cut -d\' \' -f1)" = "$(want {name})"', dockerfile
+        )
+
+    def run_with_opus(self, mode):
+        start = self.checkout(mode)
+        done = self.run_agent(mode, "edit", "--model", "opus", FAKE_CLAUDE_MODEL="opus")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_fake_accepted()
+        self.assertEqual(len(self.commits_since(start)), 1)
+
+    def test_case_3_a_build_passes_opus_unchanged(self):
+        self.run_with_opus("build")
+
+    def test_case_3_a_fix_passes_opus_unchanged(self):
+        self.run_with_opus("fix")
+
+    def test_case_3_no_model_id_is_hard_coded(self):
+        # Build and fix choose no model of their own: the alias they are given is passed on.
+        code = (WORKER / "agent.py").read_text()
+        self.assertNotRegex(code, r"claude-(?:opus|sonnet|haiku|fable)-\d")
+
+
 class Spec(Case):
     """The spec stage (sortyard SY-DEC-045): Codex reads the repository read-only, as a review
     does, and answers with the item's spec of record, or why the ask needs a person."""
@@ -2581,6 +2653,125 @@ class JobShapedContainer(unittest.TestCase):
         self.assertEqual(logs["sigcont"], logs["sigcont-direct"])  # ...none from inside
         self.assertIn("run sandboxed: Landlock ABI", logs["stderr"])
         self.assertNotIn(TOKEN, "".join(logs.values()))
+
+    def run_installed_claude(self, mode):
+        """sy-worker-claude-code-opus-5-6: the installed estate-agent runs the installed Claude
+        Code (no stand-in) with `--model opus`, against a local Messages API (no network); the
+        model answers with one Bash call. Returns the files the run left in its log."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="worker-installed-claude-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        finding = {"key": "hello", "text": "say hello"} if mode == "fix" else None
+        (tmp / "brief.txt").write_text(brief_text(mode, finding))
+        (tmp / "run.sh").write_text(INSTALLED_CLAUDE)
+        for path in (tmp, tmp / "brief.txt", tmp / "run.sh"):
+            path.chmod(0o755)  # read by the container's user
+        name = f"sortyard-opus-test-{mode}-{os.getpid()}"
+        argv = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            name,
+            "--network",
+            "none",
+            "--user",
+            "10001:10001",
+            "--security-opt",
+            "seccomp=unconfined",
+            "--tmpfs",
+            "/work:mode=0777,exec",
+            "--entrypoint",
+            "sh",
+            "--volume",
+            f"{WORKER}:/opt/worker:ro",
+            "--volume",
+            f"{tmp}:/opt/input:ro",
+            "--env",
+            f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}",
+            "--env",
+            "SORTYARD_WORKDIR=/work",
+            self.image,
+            "/opt/input/run.sh",
+            mode,
+        ]
+        try:
+            done = subprocess.run(argv, capture_output=True, timeout=300)
+        finally:
+            subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
+        parts = done.stdout.split(b"\0")
+        return {
+            parts[i].decode(): base64.b64decode(parts[i + 1]).decode(errors="replace")
+            for i in range(0, len(parts) - 1, 2)
+        }
+
+    def assert_opus_5_6_and_sandboxed_bash(self, mode):
+        logs = self.run_installed_claude(mode)
+        self.assertEqual(logs["status"].strip(), "0", logs.get("stderr"))
+        self.assertIn(f"{INSTALLED_CLAUDE_PIN} (Claude Code)", logs["version"])
+        # `--model opus` reached the installed Claude Code unchanged, and it asked the API for
+        # claude-opus-5-6 on every turn (2.1.331 asked for claude-opus-5-5).
+        asked = [json.loads(line) for line in logs["requests.jsonl"].splitlines()]
+        turns = [r for r in asked if r["path"].split("?")[0] == "/v1/messages"]
+        self.assertTrue(any("Bash" in r["tools"] for r in turns), asked)
+        self.assertEqual({r["model"] for r in turns}, {"claude-opus-5-6"}, asked)
+        # The model's Bash call ran through estate-sandbox: it wrote in the workspace and was
+        # refused outside it (the container's /work is writable by its user, outside a sandbox).
+        result = logs["tool-result"]
+        self.assertIn("inside-written", result)
+        self.assertIn("outside-refused", result)
+        self.assertNotIn("outside-written", result)
+        self.assertNotIn("outside-exists", logs)
+        self.assertIn("probed.txt", logs["commits"])
+        self.assertIn("run sandboxed: Landlock ABI", logs["stderr"])
+        self.assertNotIn(TOKEN, "".join(logs.values()))
+
+    def test_a_build_with_opus_runs_claude_opus_5_6_and_its_bash_tool_is_sandboxed(self):
+        self.assert_opus_5_6_and_sandboxed_bash("build")
+
+    def test_a_fix_with_opus_runs_claude_opus_5_6_and_its_bash_tool_is_sandboxed(self):
+        self.assert_opus_5_6_and_sandboxed_bash("fix")
+
+
+# The Claude Code the image installs (tools/package.json), which the run below must be.
+INSTALLED_CLAUDE_PIN = "2.1.354"
+
+# Runs in the container: a remote and a clone as `sortyard-worker clone` makes them, a local
+# Messages API (worker_agent_messages_mock.py) whose model makes one Bash call, then the image's
+# own estate-agent (its own estate-sandbox, its own `claude`) as the worker entry point runs it,
+# with `--model opus`. The Bash call writes in the workspace and tries to write beside it.
+INSTALLED_CLAUDE = r"""
+set -eu
+mode="$1"
+for i in $(seq 80); do /bin/true; done
+cd /work
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+git init --quiet --initial-branch main seed
+git -C seed config user.name seed; git -C seed config user.email seed@example.invalid
+echo scratch > seed/README.md; git -C seed add --all; git -C seed commit --quiet -m start
+git -C seed checkout --quiet -b sortyard/SORTYARD-999
+echo hello > seed/hello.txt; git -C seed add --all; git -C seed commit --quiet -m change
+git clone --quiet --bare seed origin.git; git clone --quiet origin.git clone
+git -C clone checkout --quiet -B sortyard/SORTYARD-999 refs/remotes/origin/sortyard/SORTYARD-999
+git -C clone config user.name sortyard-worker; git -C clone config user.email worker@sortyard.invalid
+mkdir log
+HOME=/tmp claude --version > log/version
+python3 /opt/worker/tests/worker_agent_messages_mock.py /work/log \
+  'if echo inside > probed.txt; then echo inside-written; fi; if touch /work/outside 2>/dev/null; then echo outside-written; else echo outside-refused; fi' &
+mock=$!
+for i in $(seq 100); do test -s log/port && break; sleep 0.1; done
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat log/port)"
+cd clone
+status=0
+python3 -c 'import ctypes, os, sys; ctypes.CDLL(None).prctl(38, 1, 0, 0, 0); os.execv(sys.argv[1], sys.argv[1:])' \
+  /usr/local/bin/estate-agent "$mode" --limit 120 --model opus < /opt/input/brief.txt \
+  > /work/log/stdout 2> /work/log/stderr || status=$?
+kill "$mock" 2>/dev/null || true
+echo "$status" > /work/log/status
+if test -e /work/outside; then echo yes > /work/log/outside-exists; fi
+git log --format=%s --name-only refs/remotes/origin/sortyard/SORTYARD-999..HEAD > /work/log/commits 2>&1 || true
+cd /work/log && for f in *; do printf '%s\0' "$f"; base64 -w0 "$f"; printf '\0'; done
+"""
 
 
 class Image(unittest.TestCase):

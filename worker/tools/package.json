@@ -4,7 +4,7 @@
   "private": true,
   "description": "The command line tools of the estate's Sortyard worker image, at exact versions. package-lock.json holds the integrity hash of every package; the image is built with npm ci.",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.331",
+    "@anthropic-ai/claude-code": "2.1.354",
     "@openai/codex": "0.172.0",
     "pnpm": "10.28.2"
   }

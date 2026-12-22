@@ -202,9 +202,12 @@ their memory, so that it cannot change what the agent answers or commits, whatev
 at 0 any process of the same uid could attach).
 
 **Design.** `estate-agent` sets `CLAUDE_CODE_SHELL_PREFIX=/usr/local/bin/estate-sandbox` for
-Claude Code. Claude Code 2.1.331 then runs every Bash command as
-`bash -c -l "estate-sandbox '<command line>'"` (read from that version's own behaviour, with a
-prefix that recorded its arguments): the command line, its children and everything they start
+Claude Code. Claude Code 2.1.354 then runs every Bash command as
+`bash -c -l "estate-sandbox '<command line>'"` (`-l` left out once its shell snapshot is taken;
+read from that version's own behaviour, with a prefix and a shell that recorded their arguments,
+2026-12-22: 2.1.331 did the same, and 2.1.354 only adds to the command line's own preamble before
+the command's `eval`; Claude Code's own `env` probe of the shell runs without the prefix, and
+runs nothing of the model's): the command line, its children and everything they start
 run inside what `estate-sandbox` makes, and Claude Code (and everything above it) is outside.
 
 - **A Landlock domain** around the command (Linux 5.13 and later; no privilege). The kernel
@@ -405,7 +408,7 @@ Read on 2026-11-24 from the two repositories of the Walwarden lane.
 | Node.js | 24.22.3 (nodejs.org, sha256 pinned) | noncelogic/walwarden `.nvmrc` and `.node-version` say 24, `engines.node` is `>=24 <25`, `deploy.yml` uses 24. noncelogic/walwarden-context has no engines field; its `ci.yml` uses Node 22 and its packages take `@types/node` 24. One Node serves both: 24. |
 | npm | 11.19.1 (the one in that Node) | walwarden: `package-lock.json`, `npm ci`, `engines.npm` `>=10`. Its `packageManager` field says `npm@10.9.7`; the bundled npm 11 satisfies the engines range and ran `npm ci` (below). |
 | pnpm | 10.28.2 | walwarden-context: `packageManager` `pnpm@10.28.2`, `pnpm-lock.yaml`, and `ci.yml` installs that version. Installed from `tools/package-lock.json` with `npm ci`, not through corepack, so nothing is downloaded at run time. |
-| Claude Code | 2.1.331 (`@anthropic-ai/claude-code`, exact, from `tools/package-lock.json`) | The agent of build and fix. npm 11 does not run the package's postinstall script under `npm ci`; `claude --version` is checked in the build and the real runs below used this install. |
+| Claude Code | 2.1.354 (`@anthropic-ai/claude-code`, exact, from `tools/package-lock.json`) | The agent of build and fix. It resolves the alias `opus`, which build and fix pass as `--model`, to `claude-opus-5-6` (2.1.331 resolved it to `claude-opus-5-5`); no model id is named here. npm 11 does not run the package's postinstall script under `npm ci`; `claude --version` is checked in the build. The real runs of 2026-11-24 below used the install this one replaced, 2.1.331; what was checked against 2.1.354 is under "Checked against Claude Code 2.1.354" below. |
 | Codex CLI | 0.172.0 (`@openai/codex`, exact; its native binary is the optional dependency `@openai/codex-linux-x64`, `0.172.0-linux-x64`, locked with its own integrity hash) | The review's agent (I74). The newest stable release on 2026-12-01 (published 2026-11-24). `codex --version` is checked in the build. |
 | git, Python 3.11, CA certificates | from the Sortyard image | The worker entry point and the agent command. |
 
@@ -426,6 +429,23 @@ Left out, and why:
 - **turbo, typescript, vitest, tsx, nx.** Development dependencies of the repositories,
   installed by `pnpm install` / `npm ci` in the clone.
 - **gh.** The agent container holds no GitHub token.
+
+## Checked against Claude Code 2.1.354 (2026-12-22)
+
+The pin moved from 2.1.331 to 2.1.354 (sy-worker-claude-code-opus-5-6), so that the alias `opus`
+build and fix pass resolves to `claude-opus-5-6`. The runs under "Checked by running (2026-11-24)"
+are of 2.1.331 and were not repeated with the real model. 2.1.354 was checked against a local
+stand-in of the Messages API (no real model, no network), beside 2.1.331:
+
+- `--model opus` asks the API for `claude-opus-5-6` on every turn (2.1.331 asked for
+  `claude-opus-5-5`); the worker names no model id.
+- The Bash tool runs the model's command only through `CLAUDE_CODE_SHELL_PREFIX`, as one argument
+  (see "Design" above); the stream-json events `agent.py` reads, the result text of a
+  subscription's limit, and the shape of `setup-token`'s output are as in 2.1.331. No code changed.
+- In CI, `JobShapedContainer` runs the image's own `estate-agent` and `claude` in a container
+  shaped like the Job, against that stand-in (`tests/worker_agent_messages_mock.py`), for a build
+  and a fix with `--model opus`: it asserts the model asked for is `claude-opus-5-6` and that the
+  model's Bash call wrote in the workspace and was refused beside it, through `estate-sandbox`.
 
 ## Checked by running (2026-11-24)
 
