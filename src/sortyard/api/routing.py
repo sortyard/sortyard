@@ -33,6 +33,7 @@ from sortyard.api import notify as _notify  # noqa: F401  (registers its handler
 from sortyard.api import requests as _requests  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import tokens as _tokens  # noqa: F401  (registers its handlers)
+from sortyard.api import usage as _usage  # noqa: F401  (registers its handlers)
 from sortyard.api import view_requests as _view_requests  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn

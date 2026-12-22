@@ -16944,6 +16944,174 @@
         "x-sortyard-mcp-tool": "get_lane_rate"
       }
     },
+    "/v1/workspaces/{workspace_id}/usage": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "getUsage",
+        "summary": "What each project's Jobs used in a period, by stage",
+        "tags": [
+          "Work"
+        ],
+        "description": "The stats kept on the stays (listItemRuns `detail.stats`) that ended in [from, to), added up per project and stage from sortyard.item_run on every call; nothing is stored. A stage is the state of a stay that runs a worker Job (a build, a fix, a review, ...); waits, checks and merges run none and are not listed. A stay counts once, whole, in the period it ended in, also when a request interrupted it and it was resumed; an open stay is not counted, nor is one a request interrupted while the decision on that request is pending, since it may resume. A stat a Job did not report counts as zero. A stay that ended with no stats (its Job reported none, or it ended before stats were kept) is counted in `stays_without_stats` only, so a stage with no stats at all is listed with zero sums. Without `project_id` every project of the workspace is listed; a token confined to one project gets that project only, and is refused (403) another. A query parameter given with an empty value (`project_id=`) is refused (400), never read as absent.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "description": "The period's start (included), with its offset. A bound finer than a microsecond, the ledger's precision, is answered rounded up to the next one.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "description": "The period's end (not included), with its offset; after `from`, as given.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "Only this project.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "from",
+                    "to",
+                    "items"
+                  ],
+                  "properties": {
+                    "from": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "to": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "items": {
+                      "description": "One entry per project and stage with a stay that ended in the period, by project and then stage.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "project_id",
+                          "stage",
+                          "jobs",
+                          "duration_ms",
+                          "turns",
+                          "input_tokens",
+                          "output_tokens",
+                          "cache_read_tokens",
+                          "cache_write_tokens",
+                          "stays_without_stats"
+                        ],
+                        "properties": {
+                          "project_id": {
+                            "$ref": "common.schema.json#/$defs/id"
+                          },
+                          "stage": {
+                            "description": "The state the stays were in, as listItemRuns names it (`building`, `reviewing`, ...).",
+                            "type": "string"
+                          },
+                          "jobs": {
+                            "description": "The ended stays whose Job's stats are added up here.",
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "duration_ms": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "turns": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "input_tokens": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "output_tokens": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "cache_read_tokens": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "cache_write_tokens": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "stays_without_stats": {
+                            "description": "The ended stays of the stage that have no stats: nothing of them is in the sums.",
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/backlog": {
       "parameters": [
         {

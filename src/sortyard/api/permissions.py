@@ -105,6 +105,8 @@ _OPERATIONS = [
     _op("getItemThroughput", "GET", "/item-throughput", "admin operator viewer conductor"),
     # Merges per busy lane-hour per lane (I119), computed from the ledger on each call.
     _op("getLaneRate", "GET", "/lane-rate", "admin operator viewer conductor"),
+    # What each project's Jobs used in a period, by stage (sy-usage-totals, I99).
+    _op("getUsage", "GET", "/usage", "admin operator viewer"),
     # Hand actions per merged item (FIX-CHECKLIST class 6), the exit report's count.
     _op(
         "getProjectHandActions",

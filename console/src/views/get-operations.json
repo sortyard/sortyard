@@ -31,6 +31,7 @@
  "getSession": "/v1/session",
  "getStageRunContextPacket": "/v1/workspaces/{workspace_id}/stage-runs/{stage_run_id}/context-packet",
  "getTask": "/v1/workspaces/{workspace_id}/tasks/{task_id}",
+ "getUsage": "/v1/workspaces/{workspace_id}/usage",
  "getView": "/v1/workspaces/{workspace_id}/views/{view_id}",
  "getViewRequest": "/v1/workspaces/{workspace_id}/view-requests/{request_id}",
  "listAddressBindings": "/v1/workspaces/{workspace_id}/notify/bindings",
