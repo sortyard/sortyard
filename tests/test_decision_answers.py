@@ -1554,17 +1554,35 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
     item goes on to its review: never to a fix or a person. Every look the service makes is
     recorded as it is made (finding acceptance-not-user-flow, review run 6): the look that
     moves the item out of checking is the deadline's, and no other look saw the second failure.
+    The deadline's look may be made from STEP_TIMEOUT / 2 before the deadline (finding
+    acceptance-not-user-flow, review run 6, finding 4): the limit leaves both failures time to
+    be posted before that window opens, and the test proves they were, from the deadline the
+    look itself carries, so the look can neither find the head pending nor act on the first
+    failure.
     """
-    from sortyard.kernel.item import LIMIT_STATUS
+    from datetime import UTC, datetime
+    from datetime import timedelta as delta
+
+    from sortyard.kernel.item import LIMIT_STATUS, STEP_TIMEOUT
     from sortyard.lane.github import CiAdapter
     from sortyard.services import flake_registry
 
     item = "FLAKE-3"
+    # The deadline's look becomes eligible STEP_TIMEOUT / 2 (30s) before the deadline: a limit
+    # of 30s or less makes it eligible as soon as the item enters checking, before either
+    # failure is posted. This one opens that window 30s after entry, which posting both
+    # failures (a few seconds) is well within; the test asserts it was.
+    limit = int((STEP_TIMEOUT / 2).total_seconds()) + 30
     looks: list[tuple[str, str | None, int]] = []  # (cause, outcome, failures posted by then)
     posted = [0]
+    second: list[datetime] = []  # when the rerun's failure was posted
+    windows: list[datetime] = []  # when each deadline look became eligible
     real = CiAdapter.observe
 
     def watched(self: CiAdapter, call: Any) -> Any:
+        if call.get("item") == item and call.get("cause") == LIMIT_STATUS:
+            deadline = datetime.fromisoformat(str(call["deadline"]))
+            windows.append(deadline - min(STEP_TIMEOUT / 2, delta(seconds=limit)))
         seen = real(self, call)
         if call.get("item") == item and call.get("state") == "checking":
             looks.append((str(call.get("cause")), seen.outcome, posted[0]))
@@ -1573,7 +1591,7 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
     monkeypatch.setattr(CiAdapter, "observe", watched)
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=checking_limit(20)) as w:
+        async with world(tmp_path, adopted=checking_limit(limit)) as w:
             w.fake.granted["walwarden"]["actions"] = "write"
             w.ci_held = True
             with w.connect() as conn:
@@ -1593,8 +1611,10 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
                 await drive(w, service, lambda: len(w.repo.reruns) == 1, "the automatic recheck")
                 assert registry_row_w(w)[:2] == (1, False)
                 fail()  # the recheck fails on it again; only the deadline's look sees it
+                second.append(datetime.now(UTC))
+                assert not looks or looks[-1][0] != LIMIT_STATUS, looks  # not looked at yet
                 loop = asyncio.get_running_loop()
-                until = loop.time() + 120
+                until = loop.time() + limit + 120
                 while w.states()[item] == "checking":
                     assert loop.time() < until, w.path(item)
                     await asyncio.sleep(0.2)
@@ -1604,6 +1624,8 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
             path = w.path(item)
             assert "fixing-checks" not in path and "decision" not in path, path
             assert len(w.repo.reruns) == 1  # nothing re-run at the deadline
+            # The rerun's failure was posted before the deadline's look could be made at all.
+            assert len(windows) == 1 and second and second[0] < windows[0], (second, windows)
             # The deadline's look, and it alone, saw the second failure and moved the item on;
             # no ordinary look after the second failure was posted read anything.
             after = [look for look in looks if look[2] == 2]
