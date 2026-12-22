@@ -2462,7 +2462,8 @@ def _reviewed(
                 w.held.difference_update(items)
                 await drive(w, service, lambda: all(map(looked, items)), "the first reviews")
                 if during is not None:
-                    await during(w, folk, functools.partial(drive, w, service))
+                    assert all(made.values()), f"an item was given no review Job: {w.states()}"
+                    await during(w, folk, functools.partial(drive, w, service, deadline=60))
                 # Whatever the launch of a review writes after its Job is made is written.
                 await service.run_pass()
             finally:
@@ -2587,7 +2588,8 @@ def test_an_item_a_member_restarted_is_reviewed_on_the_lanes_secret_as_an_untouc
 def test_a_review_resumed_on_the_lanes_secret_still_says_so(tmp_path: Any) -> None:
     """CASE 1, resumed: while the review Job of alice's item runs, she stores a personal
     codex credential and a request that changes nothing is made, so the same review goes on as a
-    new stay of the same dispatch. Its one Job still runs on the lane's secret, and both stays' runs say so."""
+    new stay of the same dispatch. Its one Job still runs on the lane's secret, and both stays'
+    runs say so."""
 
     async def during(w: Any, folk: People, turns: Any) -> None:
         alice, token = folk["alice"]
