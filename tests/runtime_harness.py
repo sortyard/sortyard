@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import json
 import os
@@ -41,7 +42,7 @@ from sortyard.api import handlers
 from sortyard.engine import Engine
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
-from sortyard.kernel.item import start_item
+from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item, started_run
 from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Items
 from sortyard.lane.github import branch_of
@@ -360,13 +361,16 @@ async def world(
     stored: bool = False,
     doctrine: str = "",
     more_lanes: Mapping[str, str] | None = None,
+    lost_starts: int = 0,
 ) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
     (tests/verify_table.py) unless a test asks for the shipped default (None). With `stored`,
     Jobs run in the cluster the API's credential store writes to (as the chart has it: the
     credential Secrets in the worker namespace), so the kernel's Jobs run on the stored
-    credentials the API was given (SY-DEC-031); without it the two are separate fakes."""
+    credentials the API was given (SY-DEC-031); without it the two are separate fakes.
+    `lost_starts`: the engine takes this many first starts and the API gets no answer to them (a
+    timeout); the API then reads a start back from the engine, as a deployed one does."""
     bare = make_remote(tmp_path)
     fake = FakeGitHub(APP_ID, KEY.public_key())
     lanes = tmp_path / "lanes"
@@ -378,15 +382,28 @@ async def world(
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)
 
+        to_lose = [lost_starts]
+
         def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
             blocking.call(
                 lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
             )
+            if to_lose[0]:
+                to_lose[0] -= 1
+                raise TimeoutError("the engine took the start and its answer was lost")
 
         # As the API service builds it (sortyard.services.api): with a connection of its own,
         # so a new item's pin is kept before its start.
         conninfo: list[str] = []
         door = handlers.Kernel(load_lanes(str(lanes)), start, lambda: psycopg.connect(conninfo[0]))
+        if lost_starts:
+            door = dataclasses.replace(
+                door,
+                markers=lambda: {MERGE_GATE: merge_gate_routes()},
+                started=lambda tenant, item: blocking.call(
+                    lambda e: started_run(e, item, tenant=tenant)
+                ),
+            )
         apis = running_api(signal_item=blocking.signal, kernel=door)
         api = next(apis)
         conninfo.append(api.conninfo)

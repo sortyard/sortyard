@@ -408,6 +408,7 @@ BODIES: dict[str, Any] = {
             "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is admitted"}],
         },
     },
+    "createAdhocJob": {"project_id": "proj-a", "lane": "example", "prompt": "What is ten?"},
     "requestItemChange": {"answer": "resume", "reason": "the contract test asks"},
     "startDrain": {"reason": "the contract test drains"},
     "resumeDrain": {"reason": "the contract test resumes"},
@@ -675,6 +676,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("startDrain", "operator", 201),
     ("resumeDrain", "admin", 200),
     ("admitItem", "grooming-agent", 201),
+    ("createAdhocJob", "operator", 201),  # run after the loop, under the non-code stage
     ("amendItem", "operator", 200),
     ("createBacklogEntry", "grooming-agent", 201),
     ("listBacklog", "viewer", 200),
@@ -1174,7 +1176,7 @@ def test_every_operation_succeeds_as_the_spec_says(
             continue
         if op_id in ("cancelCodexSignIn", "pollClaudeSignIn", "submitClaudeSignIn"):
             continue
-        if op_id == "cancelClaudeSignIn":
+        if op_id in ("cancelClaudeSignIn", "createAdhocJob"):
             continue
         if op_id in NOTIFY_FLOW:
             continue
@@ -1217,6 +1219,16 @@ def test_every_operation_succeeds_as_the_spec_says(
         assert r.status == 200, (op_id, r.status, r.body)
         check_response(op_id, r)
         check_replay(api, op_id, "admin", path, BODIES.get(op_id), r, rows)
+    # An ad-hoc job is admitted once its project follows the non-code stage.
+    follow = {"follow": "noncode-stage", "project_id": "proj-a", "reason": "ad-hoc jobs"}
+    followed = api.ws("POST", "/definitions/state-table/versions", "operator", follow)
+    assert followed.status == 201, followed.body
+    path, body = target("createAdhocJob", "operator")
+    rows = stored_rows(api)
+    job = api.call("POST", path, "operator", body)
+    assert job.status == 201, job.body
+    check_response("createAdhocJob", job)
+    check_replay(api, "createAdhocJob", "operator", path, body, job, rows)
     # The entry the loop admits is dropped by then: admit one of its own.
     fresh = {**BODIES["createBacklogEntry"], "id": "bl-in"}
     created = api.ws("POST", "/backlog", "operator", fresh)

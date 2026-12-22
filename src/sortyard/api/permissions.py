@@ -158,6 +158,8 @@ _OPERATIONS = [
     _op("amendItem", "POST", "/items/{item_id}/inputs", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
     _op("admitItem", "POST", "/items", "admin operator grooming-agent"),
+    # A prompt run as a non-code item, its spec built here (sy-adhoc-job-endpoint).
+    _op("createAdhocJob", "POST", "/adhoc-jobs", "admin operator"),
     # The backlog (SY-DEC-021): entries written, ranked and read before they are admitted.
     _op(
         "listBacklog",
