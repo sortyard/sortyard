@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import base64
 import email.utils
+import functools
 import http.client
 import json
 import math
@@ -1626,8 +1627,12 @@ def _flake_failures(
                 return None
             if not test["test"] or len(test["test"]) >= CI_TEXT or test.get("inexact"):
                 return None
-            if "[" in test["test"] and "]" in str(test.get("error") or ""):
-                return None  # the error may be the rest of the id (a read kept from before)
+            error = str(test.get("error") or "")
+            if "[" in test["test"] and ("]" in error or len(error) >= CI_TEXT):
+                # The error may be the rest of the id: it holds a `]`, or it is at the parser's
+                # cut, past which one may have been (a read kept from before #550, whose parser
+                # clipped it there and marked nothing inexact; finding flake-id-not-exact).
+                return None
             job_id = test.get("job_id")
             if "job" in test and (not isinstance(job_id, int) or isinstance(job_id, bool)):
                 return None  # a job read behind an aggregate check, not pinned by its run id
@@ -1915,6 +1920,9 @@ class CiAdapter(_Adapter):
             others = [name for name in wanted if name not in names]
             if all(name in ran and ran[name].done and not ran[name].failed for name in others):
                 state, names = "green", wanted
+                # Green by quarantine only once no fix ticket is owed: the scan is taken last.
+                if self._file_flake_tickets(call, target)[1]:
+                    return None
         if state != "green" or not names:
             return None
         return {"pull": pull.number, "head": pull.head, **named, "checks": names}
@@ -2352,8 +2360,9 @@ class CiAdapter(_Adapter):
         checks count as passed (green once the other wanted checks are, and no ticket is
         owed), else the failed jobs (the upstream shards behind an aggregate check, which
         GitHub re-runs with it) are re-run once on the re-run ledger and the look waits; a head
-        whose re-runs cannot cover them is red. At the checking limit (`runless`) nothing is
-        struck or re-run: only a head failing on quarantined tests alone counts as passed.
+        whose re-runs cannot cover them is red. At the checking limit (`runless`) the strikes
+        are recorded but nothing is re-run: a head whose failed tests are all quarantined then
+        counts as passed, any other is red.
         Second: the red read made here."""
         tenant, item, repository = str(call["tenant"]), str(call["item"]), target.repository
         try:
@@ -2369,37 +2378,41 @@ class CiAdapter(_Adapter):
             before = self._flakes.quarantined(tenant, item, repository, tests)
             rows: dict[str, dict[str, Any]] = {}
             targets: list[Check] = []
-            if call.get("runless"):
-                if not tests <= before:
-                    return None, red
-            else:
-                # Each test's strike key: the failed job runs it failed in (its own job's run
-                # id, else the check's); the registry strikes once per run, so one job run's
-                # failure is one strike however the others change.
-                keys: dict[str, set[str]] = {}
-                for check, job, test, job_id in failed:
-                    if test in before:
-                        continue
-                    keys.setdefault(test, set()).add(str(job_id if job else ran[check].id))
+            # Each test's strike key: the failed job runs it failed in (its own job's run id,
+            # else the check's); the registry strikes once per run, so one job run's failure
+            # is one strike however the others change. Struck at the checking limit's look too
+            # (where nothing is re-run), so a second failure seen first there is recorded and
+            # quarantines its test rather than sending the item to a fix (finding
+            # quarantine-does-not-unblock).
+            keys: dict[str, set[str]] = {}
+            for check, job, test, job_id in failed:
+                if test in before:
+                    continue
+                keys.setdefault(test, set()).add(str(job_id if job else ran[check].id))
+            if not call.get("runless"):
                 upstream = [run for name, run in jobs.items() if name not in names]
                 held = {run.suite for run in upstream if run.suite}
                 targets = upstream + [
                     run for run in ran.values() if run.name in names and run.suite not in held
                 ]
-                by_key: dict[str, set[str]] = {}
-                for test, of in keys.items():
-                    by_key.setdefault(",".join(sorted(of)), set()).add(test)
-                for key, struck in sorted(by_key.items()):
-                    rows.update(self._flakes.strike(tenant, item, repository, struck, key))
-                if set(rows) != set(keys):
-                    return None, red
+            by_key: dict[str, set[str]] = {}
+            for test, of in keys.items():
+                by_key.setdefault(",".join(sorted(of)), set()).add(test)
+            for key, struck in sorted(by_key.items()):
+                rows.update(self._flakes.strike(tenant, item, repository, struck, key))
+            if set(rows) != set(keys):
+                return None, red
         except Exception:
             return None, red
-        filed, owed = self._file_flake_tickets(call, target)  # after the strike's commit
         try:
             now = self._flakes.quarantined(tenant, item, repository, tests)
         except Exception:
             return None, red
+        # The ticket scan is taken after the quarantine is read (and after the strike's
+        # commit): a row another look quarantined at once, whose filing failed, is in `now`
+        # only if it is committed, and then this scan sees it owed (finding
+        # flake-ticket-retry-missing).
+        filed, owed = self._file_flake_tickets(call, target)
         flaky = {
             test: {
                 **rows.get(test, {}),
@@ -2418,6 +2431,8 @@ class CiAdapter(_Adapter):
             if owed:
                 return _waiting(OWED, **seen, **{FLAKY: flaky}), red
             return Observation("green", {**seen, **named, "checks": wanted, FLAKY: flaky}), red
+        if call.get("runless"):
+            return None, red  # at the limit nothing is re-run: red (its strikes are recorded)
         kept = self._reruns.kept(repository, pull.head)
         fresh = [run for run in targets if run.id not in kept]
         if fresh and len(kept) + len(fresh) > RERUNS_PER_HEAD:
@@ -2678,12 +2693,33 @@ class MergeAdapter(_Adapter):
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
 
+    def _quarantined(self, takes: Any, failing: list[str], why: str, **seen: Any) -> Observation:
+        """A merge GitHub will not make of a head whose checks `failing` count as passed only
+        because they fail on quarantined tests (sy-flake-two-strikes-v2; finding
+        quarantine-does-not-unblock): GitHub still reads them red, and no fix of the item
+        changes that (the test's fix is its ticket's). A person's: `no-progress` on a table
+        whose merging takes it, else the stay waits (and its limit puts it to a person); never
+        `conflict`, which sends the item to a fix."""
+        why = (
+            f"{why}; checks {', '.join(failing)} fail only on quarantined flaky tests, which"
+            " GitHub still counts: no fix of the item changes that"
+        )
+        if isinstance(takes, list) and NO_PROGRESS in takes:
+            return Observation(NO_PROGRESS, {**seen, "finding": why, "reason": why})
+        return _waiting(why, **seen)
+
     def _unmergeable(
-        self, call: Payload, stay: Mapping[str, Any], pull: Pull, seen: dict[str, Any]
+        self,
+        call: Payload,
+        stay: Mapping[str, Any],
+        pull: Pull,
+        seen: dict[str, Any],
+        stuck: Callable[..., Observation] | None = None,
     ) -> Observation:
         """Green checks, and GitHub calls the pull request `blocked`: looked at again,
         since GitHub may not have recomputed it since the last check completed; only
-        UNMERGEABLE_LOOKS looks on one head are a finding (`conflict`)."""
+        UNMERGEABLE_LOOKS looks on one head are a finding (`stuck`: `conflict`, or a
+        person's when the checks are green by quarantine only)."""
         said = str(pull.mergeable_state)
         looks = self._count(call, UNMERGEABLE, pull.head, said)
         if looks is None:  # no store: the stay's detail as the call carries it, plus this look
@@ -2697,7 +2733,7 @@ class MergeAdapter(_Adapter):
                 **seen,
                 **{UNMERGEABLE: {"head": pull.head, "count": looks, "said": said}},
             )
-        return self._stuck(f"GitHub will not merge: {said}", **seen)
+        return (stuck or self._stuck)(f"GitHub will not merge: {said}", **seen)
 
     def _reviewed(self, token: Token, repository: str, pull: Pull, reviewed: Any) -> bool:
         """Whether the head is the reviewed commit, or the reviewed commit with only merges of
@@ -3114,6 +3150,7 @@ class MergeAdapter(_Adapter):
         every: list[Check] = []
         wanted: list[str] = []
         state, names, named = self._checks(token, target, pull, ran, every=every, wanted_out=wanted)
+        forgiven: list[str] = []
         if state == "red" and quarantined_only(
             self._port, self._flakes, call, token, target, pull, names, ran, every
         ):
@@ -3121,7 +3158,15 @@ class MergeAdapter(_Adapter):
             others = [name for name in wanted if name not in names]
             done = all(name in ran and ran[name].done for name in others)
             if not any(ran[name].failed for name in others if name in ran):
+                forgiven = sorted(names)
                 state, names = ("green" if done else "pending"), wanted
+        # A head green here only by quarantine still has a red check on GitHub: a merge GitHub
+        # will not make (the check required, `blocked`) is no change the item's fix can clear,
+        # so it is never `conflict` (sent to a fix); it is a person's (finding
+        # quarantine-does-not-unblock).
+        stuck = (
+            self._stuck if not forgiven else functools.partial(self._quarantined, takes, forgiven)
+        )
         if state == "red":
             return Observation(
                 "conflict", {**seen, **named, **self._red(call, token, target, pull, names)}
@@ -3136,9 +3181,9 @@ class MergeAdapter(_Adapter):
         if queue is not None:  # GitHub merges it through the queue, never directly
             return self._enqueue(call, target, repository, pull, queue, seen)
         if pull.mergeable_state == BLOCKED:
-            return self._unmergeable(call, stay, pull, seen)
+            return self._unmergeable(call, stay, pull, seen, stuck)
         if pull.mergeable_state not in MERGEABLE_STATES:
-            return self._stuck(f"GitHub will not merge: {pull.mergeable_state}", **seen)
+            return stuck(f"GitHub will not merge: {pull.mergeable_state}", **seen)
         try:
             merged = self._port.merge(token, repository, pull.number, pull.head, self._method)
         except GitHubError as error:
@@ -3165,7 +3210,7 @@ class MergeAdapter(_Adapter):
             if count >= REFUSED_LIMIT:
                 # The same finding on every look, however many refusals the stay has counted.
                 refusals[REFUSALS]["count"] = REFUSED_LIMIT
-                return self._stuck(f"merge refused: {error.said}", **seen, **refusals)
+                return stuck(f"merge refused: {error.said}", **seen, **refusals)
             return _waiting(
                 "merge refused; the pull request is read again next", **seen, **refusals
             )
