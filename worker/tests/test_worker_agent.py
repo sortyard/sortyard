@@ -534,6 +534,63 @@ class BuildAndFix(Case):
         self.assertTrue(self.git("log", "-1", "--format=%s").startswith("wip(build): "))
         self.assertEqual(self.git("show", "HEAD:work.txt"), "half done")
 
+    def test_a_stop_as_claude_ends_keeps_the_work_however_it_ends(self):
+        # must_catch: a stop that waits for the output being read, lost to the failure of a Claude
+        # Code that ended meanwhile: exit 1, nothing committed, so nothing pushed (R5).
+        for mode in ("build", "fix"):
+            for play in ("error", "crash", "capacity", "answer"):
+                with self.subTest(mode=mode, play=play):
+                    start = self.checkout(mode)
+                    done = self.run_agent(mode, f"stopped-{play}")
+                    self.assertEqual(done.returncode, 124, done.stderr)
+                    self.assert_fake_accepted()
+                    self.assertIn("stopped by signal 15", done.stderr)
+                    self.assertNotIn('{"capacity"', done.stdout)
+                    self.assertEqual(len(self.commits_since(start)), 1)
+                    subject = self.git("log", "-1", "--format=%s")
+                    self.assertTrue(subject.startswith(f"wip({mode}): "), subject)
+                    self.assertEqual(self.git("show", "HEAD:work.txt"), "half done")
+
+    def test_a_stop_as_the_reviewer_ends_gives_no_answer(self):
+        for play in ("error", "answer"):
+            with self.subTest(play=play):
+                self.checkout("review")
+                done = self.run_agent("review", f"stopped-{play}")
+                self.assertEqual(done.returncode, 128 + signal.SIGTERM, done.stderr)
+                self.assertEqual(done.stdout, "")
+
+    def test_a_stop_after_claude_failed_keeps_the_work_unless_a_process_outlived_it(self):
+        # The stop comes while the tree is killed or the failure is read: recorded, not raised.
+        saved = dict(agent._STOPS)
+        for error, signum, want in (
+            (agent.AgentError("Claude Code failed"), signal.SIGTERM, agent.Kept),
+            (agent.Capacity("weekly limit", None), signal.SIGTERM, agent.Kept),
+            (agent.Outlived("processes outlived it"), signal.SIGTERM, agent.Outlived),
+            (agent.AgentError("Claude Code failed"), 0, agent.AgentError),
+        ):
+
+            def failing(*_args, error=error, signum=signum, **_kwargs):
+                agent._STOPS.update(defer=True, signum=signum)
+                raise error
+
+            with self.subTest(error=repr(error), signum=signum):
+                try:
+                    with (
+                        mock.patch.object(agent, "git", return_value="sortyard/x"),
+                        mock.patch.object(agent, "keep_git"),
+                        mock.patch.object(agent, "seal_git"),
+                        mock.patch.object(agent, "run_claude", side_effect=failing),
+                        mock.patch.object(agent, "keep_work", return_value=0) as keep,
+                        contextlib.redirect_stderr(io.StringIO()),
+                        self.assertRaises(agent.AgentError) as raised,
+                    ):
+                        agent.work("build", "brief", "", 20.0)
+                finally:
+                    agent._STOPS.clear()
+                    agent._STOPS.update(saved)
+                self.assertIs(type(raised.exception), want)
+                self.assertEqual(keep.called, want is agent.Kept)
+
     def test_the_time_limit_comes_from_the_seconds_the_worker_gives_the_agent(self):
         # sortyard SY-DEC-037: SORTYARD_LIMIT_SECONDS less COMMIT_MARGIN, half of a short figure;
         # a flag or ESTATE_AGENT_LIMIT still wins, and a figure that cannot be read is no figure.

@@ -477,6 +477,17 @@ def play_it():
         (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
         time.sleep(60)
         answer("too late")
+    if play.startswith("stopped-"):
+        # The worker's stop reaches the agent command just as this ends, each way it can end.
+        pathlib.Path("work.txt").write_text("half done\n")
+        os.kill(os.getppid(), signal.SIGTERM)
+        if play == "stopped-error":
+            answer("API Error: 500", error=True, status=1)
+        if play == "stopped-capacity":
+            answer("You've hit your weekly limit", error=True, status=1)
+        if play == "stopped-answer":
+            answer(os.environ.get("FAKE_CLAUDE_ANSWER", "Done."))
+        sys.exit(1)  # stopped-crash: no result
     if play in ("progress", "progress-hang"):
         # Events as a long run makes them, with a pause the test reads the log in: a tool call
         # of a plain name, one whose name carries the credential, one with no name, then a

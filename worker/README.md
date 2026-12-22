@@ -151,8 +151,8 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   less (sortyard SY-DEC-037) for the clone and the push, and stops it there with SIGTERM.
   A build or fix stopped at its limit, or by SIGTERM, keeps its work: what Claude Code left
   uncommitted is committed as `wip(<mode>): ...` with every guard (branch, history, credential),
-  then the command exits 124; a stop that comes after Claude Code ended is held until that
-  commit is done. The worker pushes a stopped run's commits for that status only, and the
+  then the command exits 124, also when Claude Code fails or answers as the stop comes; a stop
+  that comes after Claude Code ended is held until that commit is done. The worker pushes a stopped run's commits for that status only, and the
   item's next build continues from them. A review is given the worker's figure whole.
   The limit covers everything Claude Code starts. The command adopts the orphans of that tree
   (it makes itself their parent), so a process that left Claude Code's session or process group

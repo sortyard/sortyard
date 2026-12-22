@@ -720,6 +720,11 @@ class Stopped(AgentError):
         self.status = 128 + signum
 
 
+class Outlived(AgentError):
+    """What the agent CLI started could not be killed: nothing it left is kept, not even when
+    this command was told to stop, as those processes could still change it."""
+
+
 def credential_forms(token: str) -> tuple[bytes, ...]:
     """The credential as bytes, and what it looks like inside base64 text.
 
@@ -1355,7 +1360,7 @@ def run_attested(
                     # Read until the agent exits, then what it had queued: a process it left
                     # holding the output cannot make this command wait for it.
                     # A slice at a time, each kept whole, so `heard` misses nothing. A stop
-                    # waits for its slice to be heard.
+                    # waits for its slice to be heard, and wins over how the agent ended in it.
                     until, ended = time.monotonic() + limit, False
                     _STOPS["defer"] = True
                     while not ended:
@@ -1369,7 +1374,7 @@ def run_attested(
                             said_bytes = (said_bytes + piece)[-OUTPUT_LIMIT:]
                             if heard is not None:
                                 heard.write(piece)
-                        if not ended and _STOPS["signum"]:
+                        if _STOPS["signum"]:
                             raise Stopped(_STOPS["signum"])
                         if not ended and left <= SLICE:
                             raise subprocess.TimeoutExpired(argv, limit)
@@ -1389,7 +1394,7 @@ def run_attested(
                 _STOPS["defer"] = True
                 kill_tree(child)
                 if descendants():
-                    raise AgentError(f"processes {name} started outlived it; nothing is kept")
+                    raise Outlived(f"processes {name} started outlived it; nothing is kept")
         if timed_out:
             raise TimeLimit(f"{name} ran past the time limit of {limit:g} s and was stopped")
         said = said_bytes.decode("utf-8", "replace")
@@ -1707,6 +1712,15 @@ def work(mode: str, brief: str, model: str, limit: float) -> int:
         # Stopped before it ended: what it did is kept all the same, committed on the branch
         # for the worker to push and the next build to continue from (sortyard SY-DEC-037).
         stopped = error
+    except Outlived:
+        raise
+    except AgentError as error:
+        # Claude Code failed, and a stop was recorded before this command could say so: a
+        # stopped run's work is kept however Claude Code ended (R5).
+        if not _STOPS["signum"]:
+            raise
+        print(scrub(f"estate-agent: {error}"), file=sys.stderr, flush=True)
+        stopped = Stopped(_STOPS["signum"])
     _STOPS["defer"] = True  # a stop from here on is recorded: the commit and its guards finish
     seal_git()
     try:
