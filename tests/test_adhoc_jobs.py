@@ -11,6 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import psycopg
@@ -147,6 +151,16 @@ class Starts(FakeStarts):
     def __init__(self) -> None:
         super().__init__()
         self.next: list[str] = []
+        #: When set, a read of a start says it was reached, then waits to be let go: the
+        #: request that reads holds its id's admission lock meanwhile.
+        self.held: tuple[threading.Event, threading.Event] | None = None
+
+    def started_with(self, tenant: str, item: str) -> dict[str, Any] | None:
+        held, self.held = self.held, None
+        if held is not None:
+            held[0].set()
+            assert held[1].wait(30)
+        return super().started_with(tenant, item)
 
     def __call__(self, tenant: str, item: str, risk_tier: str, table: Any) -> None:
         failure = self.next.pop(0) if self.next else None
@@ -162,23 +176,10 @@ def test_only_the_same_request_takes_an_unfinished_job() -> None:
     """Whether the engine took the start or was away, and however often it fails to answer, the
     same request finishes the same job; another request never takes it."""
     starts = Starts()
-    where: list[str] = []
-    (lane,) = example_kernel().lanes.values()
-    kernel = handlers.Kernel(
-        {lane.name: lane},
-        starts,
-        lambda: psycopg.connect(where[0]),
-        lambda: dict(starts.markers),
-        starts.started_with,
-    )
-    for api in running_api(kernel=kernel):
-        where.append(api.conninfo)
-        follow = {"follow": "noncode-stage", "project_id": "proj-a", "reason": "prompts"}
-        assert api.ws("POST", "/definitions/state-table/versions", "operator", follow).status == 201
+    for api, base in on(starts):
 
-        def post(api: Api, **change: str) -> Any:
-            job = {"project_id": "proj-a", "lane": lane.name, "prompt": PROMPT, **change}
-            return api.ws("POST", "/adhoc-jobs", "operator", job)
+        def post(api: Api, job: dict[str, str] = base, **change: str) -> Any:
+            return api.ws("POST", "/adhoc-jobs", "operator", {**job, **change})
 
         for failure in ("down", "lost"):
             starts.next = [failure]
@@ -196,6 +197,96 @@ def test_only_the_same_request_takes_an_unfinished_job() -> None:
             assert [started[1] for started in starts.started].count(item) == 1
             fresh = post(api)
             assert fresh.status == 201 and fresh.body["id"] != item
+
+
+def on(starts: Starts) -> Iterator[tuple[Api, dict[str, str]]]:
+    """The API on `starts`, its project under the non-code stage, and a job to post to it."""
+    where: list[str] = []
+    (lane,) = example_kernel().lanes.values()
+    kernel = handlers.Kernel(
+        {lane.name: lane},
+        starts,
+        lambda: psycopg.connect(where[0]),
+        lambda: dict(starts.markers),
+        starts.started_with,
+    )
+    for api in running_api(kernel=kernel):
+        where.append(api.conninfo)
+        follow = {"follow": "noncode-stage", "project_id": "proj-a", "reason": "prompts"}
+        assert api.ws("POST", "/definitions/state-table/versions", "operator", follow).status == 201
+        yield api, {"project_id": "proj-a", "lane": lane.name, "prompt": PROMPT}
+
+
+@requires_postgres
+def test_a_retry_after_the_markers_changed_is_refused_and_starts_nothing() -> None:
+    """The start was taken and its answer lost, then the deployment's merge-gate marker changed:
+    the same request is refused as admission refuses it, naming the job's id, and starts no
+    second workflow. With the marker back, it finishes the job."""
+    starts = Starts()
+    for api, job in on(starts):
+        starts.next = ["lost"]
+        lost = api.ws("POST", "/adhoc-jobs", "operator", job)
+        assert lost.status == 503, lost.body
+        item = lost.body["item_id"]
+        starts.markers = {"merge_gate": True}
+        for _ in range(2):
+            refused = api.ws("POST", "/adhoc-jobs", "operator", job)
+            assert refused.status == 409, refused.body
+            assert refused.body["reason_code"] == "different_markers"
+            assert refused.body["item_id"] == item
+            assert "another prompt or title" in refused.body["detail"]
+        assert starts.sent == [item]
+        other = api.ws("POST", "/adhoc-jobs", "operator", {**job, "title": "Another"})
+        assert other.status == 201 and other.body["id"] != item, other.body
+        starts.markers = {"merge_gate": False}
+        done = api.ws("POST", "/adhoc-jobs", "operator", job)
+        assert (done.status, done.body["id"]) == (201, item), done.body
+        assert [started[1] for started in starts.started] == [item, other.body["id"]]
+
+
+@requires_postgres
+def test_two_retries_at_once_get_the_same_job() -> None:
+    """A retry posted while another holds the job's admission waits for it and gets that job,
+    whether the first finishes it or fails again: no second workflow is started."""
+    starts = Starts()
+    for api, job in on(starts):
+        for first_status in (201, 503):
+            starts.next = ["lost"]
+            lost = api.ws("POST", "/adhoc-jobs", "operator", job)
+            assert lost.status == 503, lost.body
+            item = lost.body["item_id"]
+            begun = len(starts.started)
+            reached, go = threading.Event(), threading.Event()
+            starts.held = (reached, go)
+            starts.reads_lost = int(first_status == 503)
+            with ThreadPoolExecutor(2) as pool:
+                try:
+                    first = pool.submit(api.ws, "POST", "/adhoc-jobs", "operator", job)
+                    assert reached.wait(10)
+                    second = pool.submit(api.ws, "POST", "/adhoc-jobs", "operator", job)
+                    waits(api, second)
+                finally:
+                    go.set()
+                one, two = first.result(), second.result()
+            assert one.status == first_status, one.body
+            assert one.body["id" if first_status == 201 else "item_id"] == item
+            assert (two.status, two.body["id"]) == (201, item), two.body
+            assert len(starts.started) == begun
+
+
+def waits(api: Api, posted: Future[Any]) -> None:
+    """Return once a request waits for an advisory lock, or `posted` was answered without."""
+    deadline = time.monotonic() + 8
+    with api.db() as conn:
+        while not posted.done():
+            waiting = conn.execute(
+                "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database"
+                " = (SELECT oid FROM pg_database WHERE datname = current_database())"
+            ).fetchone()
+            if waiting is not None:
+                return
+            assert time.monotonic() < deadline, "the second request neither waited nor answered"
+            time.sleep(0.02)
 
 
 @requires_postgres

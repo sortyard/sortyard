@@ -4121,7 +4121,12 @@ def create_adhoc_job(req: Request) -> Reply:
         # caller is told the id, which it did not choose.
         if refused.status in (409, 503) and pin_kept(req, text["id"]):
             refused.extra["item_id"] = text["id"]
-            refused.detail += f"; {text['id']!r} may have started: post the same request again"
+            refused.detail += f"; {text['id']!r} may have started: " + (
+                # Refused for as long as the markers differ: a new job is another request.
+                "for a new job, post another prompt or title"
+                if refused.reason_code == "different_markers"
+                else "post the same request again"
+            )
         raise
     return Reply(201, admitted)
 
@@ -4155,10 +4160,14 @@ def unfinished_job(
 ) -> str | None:
     """The id an earlier createAdhocJob of this same request left unfinished: its pin is kept
     and names this request (`request_digest`), and no item has the id. Admitted under it, the
-    start the engine may have taken is recovered (`admit`), not made twice. None: there is none,
-    or each is another request's to finish now (its lock is held), or was started with workflow
-    markers this installation no longer gives, which admission refuses for good
-    (`conflicting`). The id is locked until the transaction ends, so one request takes it."""
+    start the engine may have taken is recovered (`admit`), not made twice. None only when there
+    is no such pin: while there is one, this request is a retry and never gets a fresh id.
+
+    Of several, one that can be finished now comes first: started with this installation's
+    workflow markers, and not held by another request (admission's lock, taken here until the
+    transaction ends). With none free the first is still the answer: admission waits for its
+    lock, then finishes it or answers it as the other request left it. One started with other
+    markers is admission's to refuse (`conflicting`, 409 different_markers)."""
     if req.kernel is None or not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
         return None
     lane = req.kernel.lanes.get(text["lane"])
@@ -4170,10 +4179,12 @@ def unfinished_job(
         "  WHERE i.workspace_id = p.workspace_id AND i.id = p.item_id) ORDER BY p.item_id",
         (req.workspace_id,),
     ).fetchall()
+    current: list[str] = []
+    others: list[str] = []  # started with workflow markers this installation no longer gives
     for item, request, kept in rows:
-        asked = admission_of(req, {**text, "id": item}, lists, spec, lane)
-        if request != request_digest(asked) or (kept is not None and dict(kept) != markers):
-            continue
+        if request == request_digest(admission_of(req, {**text, "id": item}, lists, spec, lane)):
+            (current if kept is None or dict(kept) == markers else others).append(str(item))
+    for item in current:
         locked = req.conn.execute(  # admission's own lock (`pin_for`), without waiting
             "SELECT pg_try_advisory_xact_lock(hashtext(%s))", (f"admit:{req.workspace_id}:{item}",)
         ).fetchone()
@@ -4185,8 +4196,8 @@ def unfinished_job(
             (req.workspace_id, item),
         ).fetchone()
         if finished is None:
-            return str(item)
-    return None
+            return item
+    return next(iter([*current, *others]), None)
 
 
 AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]

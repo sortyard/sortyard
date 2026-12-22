@@ -17307,7 +17307,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. An empty or blank prompt, an unknown property, or a field holding text that cannot be stored (a NUL character, an unpaired surrogate) is 422; a request with no body is 400. When the engine does not answer (503) the workflow may have started all the same: posting the same request again finishes that job under the id it was given, rather than starting a second one.",
+        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. An empty or blank prompt, an unknown property, or a field holding text that cannot be stored (a NUL character, an unpaired surrogate) is 422; a request with no body is 400. When the engine does not answer (503) the workflow may have started all the same: posting the same request again finishes that job under the id it was given, rather than starting a second one. While that job is unfinished and this installation starts workflows with other markers than it was started with, the same request is refused (409, `different_markers`).",
         "requestBody": {
           "required": true,
           "content": {
@@ -17371,7 +17371,7 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "An earlier attempt of this same request may have started its workflow, and what the engine kept of that start cannot be read back or matched. No item was created.",
+            "description": "An earlier attempt of this same request may have started its workflow, and what the engine kept of that start cannot be read back or matched, or this installation now starts workflows with other markers (`different_markers`: another prompt or title is a new job). No item was created.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17384,7 +17384,7 @@
                       "properties": {
                         "item_id": {
                           "type": "string",
-                          "description": "The id the job was given, present when its workflow may have started. Posting the same request again admits the item under this id."
+                          "description": "The id the job was given, present when its workflow may have started. The same request posted again stays bound to this id."
                         }
                       }
                     }
