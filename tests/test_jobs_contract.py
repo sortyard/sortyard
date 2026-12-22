@@ -947,7 +947,8 @@ def test_an_item_whose_retry_is_killed_for_its_memory_too_goes_to_a_decision(
         path = w.path(OOM_ITEM)
         at = path.index("building")
         assert path[at : at + 3] == ["building", "building", "decision"]
-        assert sum(RAN_OUT in json.dumps(event) for event in w.timeline(OOM_ITEM)) == 2
+        left = [e for e in w.timeline(OOM_ITEM) if e["transition"]["from"] == "building"]
+        assert [RAN_OUT in json.dumps(event) for event in left] == [True, True]
 
     _agent_ends(tmp_path, "build", check)
 
