@@ -23,7 +23,7 @@ from typing import Any
 from sortyard.kernel import states
 from sortyard.services import kernel
 from sortyard.services.findings_filed import BLOCKING, entry_id
-from tests.api_harness import WS
+from tests.api_harness import WS, running_api
 from tests.pg import requires_postgres
 from tests.runtime_harness import REPO, Service, World, drive, spec, world
 
@@ -1657,3 +1657,138 @@ def test_latest_findings_no_brief_can_carry_are_filed_for_a_person() -> None:
     assert under["runner"] == "platform" and "held" not in under
     over = filed(BRIEF_ROOM * 11 // 10)
     assert "runner" not in over and "findings-too-large" in over["held"]
+
+
+def _snapshots(w: World, kind: str, oid: str) -> list[dict[str, Any] | None]:
+    """The `before` and `after` of every AuditLog entry of an object, oldest first."""
+    with w.connect() as conn:
+        rows = conn.execute("SELECT doc FROM sortyard.audit_log ORDER BY doc->>'ts'").fetchall()
+    docs = [doc for (doc,) in rows if doc["object"] == {"kind": kind, "id": oid}]
+    return [doc[side] for doc in docs for side in ("before", "after")]
+
+
+@requires_postgres
+def test_latest_only_a_filed_finding_s_text_is_left_out_of_the_audit_log(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The AuditLog keeps what a caller wrote under `finding` in a spec, before and after an
+    edit, unless it is a finding the filer filed: that one is references only, in its own entry,
+    in the item admitted from it (under a fresh id too) and in an entry a person copied it to,
+    beside whatever the person added."""
+    from sortyard.api import store
+
+    ref = {"review_run", "recorded", "index", "kind"}
+
+    async def scenario() -> None:
+        actions = _actions("review-reraise-reworded")
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            (entry,) = await _filed_three(w)
+            filed = entry["spec"]["finding"]
+            texts = [t for f in LATEST.values() for k, t in f.items() if k.endswith("text")]
+
+            def create(oid: str, finding: Any) -> dict[str, Any]:
+                spec = {"outcome": "The widget counts.", "finding": finding}
+                body = {"id": oid, "title": "Count", "spec": spec}
+                body["project_id"] = entry["project_id"]
+                made = w.api.ws("POST", "/backlog", "operator", body)
+                assert made.status == 201, made.body
+                return spec
+
+            # A caller's own data, some of it shaped as the filer's: kept whole, edits included.
+            unfiled = {"review_run": 99, "recorded": "noticed", "index": 0, "text": "Mine."}
+            for n, mine in enumerate(
+                (
+                    {"expected": 3, "actual": {"finding": {"text": "two"}}},
+                    [{"text": "first"}, "second"],
+                    {"item_id": "ITEM-1", "text": "Mine.", "findings": [unfiled, "a note"]},
+                    {"item_id": "ITEM-404", "findings": [{**unfiled, "review_run": 1}]},
+                )
+            ):
+                oid = f"mine-{n}"
+                spec = create(oid, mine)
+                edited = {"spec": {**spec, "finding": {"expected": 4}}}
+                assert w.api.ws("PATCH", f"/backlog/{oid}", "operator", edited).status == 200
+                _, made, before, after = _snapshots(w, "backlog_entry", oid)
+                assert made and before and after
+                assert made["spec"] == before["spec"] == spec
+                assert after["spec"] == edited["spec"]
+
+            # A filed finding a person split off: by reference, beside the person's own.
+            create("split", {**filed, "findings": [filed["findings"][0], unfiled]})
+            _, made = _snapshots(w, "backlog_entry", "split")
+            assert made
+            theirs, own = made["spec"]["finding"]["findings"]
+            assert set(theirs) == ref and own == unfiled
+
+            # The filed entry itself: a person's additions stay, no reviewer's text does,
+            # wherever in its list the person moved it.
+            moved = {**filed["findings"][0], "index": 7, "seen_by": "me"}
+            noted = {**filed, "findings": [moved, *filed["findings"][1:]], "why": "asked"}
+            edited = {"spec": {**entry["spec"], "finding": noted}}
+            assert w.api.ws("PATCH", f"/backlog/{entry['id']}", "operator", edited).status == 200
+            after = _snapshots(w, "backlog_entry", entry["id"])[-1]
+            assert after and after["spec"]["finding"]["why"] == "asked"
+            first, *others = after["spec"]["finding"]["findings"]
+            assert set(first) == {*ref, "seen_by"} and [set(o) for o in others] == [ref, ref]
+
+            edited = {"spec": {**entry["spec"], "finding": noted["findings"]}}
+            assert w.api.ws("PATCH", f"/backlog/{entry['id']}", "operator", edited).status == 200
+            after = _snapshots(w, "backlog_entry", entry["id"])[-1]
+            assert after and [set(o) for o in after["spec"]["finding"]] == [
+                {*ref, "seen_by"},
+                ref,
+                ref,
+            ]
+
+            # The item admitted from it under a fresh id (its own named an ended item).
+            fresh, actor = f"{entry['id']}-v2", {"kind": "operator", "id": "op-1"}
+            bare = {"spec": {"finding": {"findings": [moved]}}}
+            with w.connect() as conn:
+                for facts in (None, {"item_id": fresh}):
+                    if facts:
+                        store.append_event(
+                            conn, WS, actor, "backlog_entry", entry["id"], "reserve", facts=facts
+                        )
+                    said = store.audit(conn, WS, actor, "update", "item", fresh, None, bare)
+                    (one,) = said["after"]["spec"]["finding"]["findings"]
+                    assert ("text" in one) is (facts is None), one
+
+            # An item whose `finding` is the caller's own, amended: its AuditLog entry and its
+            # Event hold both specs whole.
+            now = w.api.ws("GET", "/items/ITEM-1", "viewer").body["spec"]
+            was, to = ({"spec": {**now, "finding": {"actual": n}}} for n in (1, 2))
+            changed = {"spec": {"from": was["spec"], "to": to["spec"]}}
+            with w.connect() as conn:
+                event = store.record(
+                    conn,
+                    WS,
+                    actor,
+                    "item",
+                    "ITEM-1",
+                    action="update",
+                    transition="amend",
+                    before=was,
+                    after=to,
+                    facts={"changed": changed},
+                )
+            assert event["facts"]["changed"] == changed
+            assert _snapshots(w, "item", "ITEM-1")[-2:] == [was, to]
+            for snapshot in (made, *_snapshots(w, "backlog_entry", entry["id"])):
+                assert not [t for t in texts if t in json.dumps(snapshot)], snapshot
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_latest_a_stage_result_s_finding_is_recorded_whole() -> None:
+    """A stage result's facts named `finding` are the caller's: the AuditLog holds them."""
+    facts = {"finding": {"expected": 3, "actual": 2}, "all": [{"finding": [{"text": "x"}]}]}
+    for api in running_api():
+        result = {"state": "succeeded", "observed_facts": facts}
+        reply = api.ws("POST", "/stage-runs/sr-1/result", "build-worker", result)
+        assert reply.status == 200, reply.body
+        with api.db() as conn:
+            rows = conn.execute("SELECT doc FROM sortyard.audit_log").fetchall()
+        (said,) = [d for (d,) in rows if d["object"] == {"kind": "stage_run", "id": "sr-1"}]
+        assert said["after"]["observed_facts"] == facts, said

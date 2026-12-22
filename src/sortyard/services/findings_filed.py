@@ -76,7 +76,7 @@ log = logging.getLogger(__name__)
 ACTOR = handlers.FINDING_FILER
 #: The ledger Event that records an item's findings filed (its object: this kind, the item's id,
 #: so the item's own history is untouched): the only proof an item is done.
-MARK, FILED = "item_findings", "findings-filed"
+MARK, FILED = store.FINDINGS_MARK, store.FINDINGS_FILED
 #: The step between ranks: a filed entry goes to the bottom, as one the API creates.
 RANK_STEP = 1024.0
 TITLE_LIMIT = 200
@@ -466,7 +466,7 @@ CARRIED = ("holds", "touches")
 #: The fields of a finding the reviewer wrote that a filed entry carries, redacted, as data
 #: (runner doctrine R7's exception, lead decision 2026-12-19): its text, key and anchor, and,
 #: when a review of a fix's diff re-raised it, the text already sent to that fix.
-TEXT_FIELDS = ("text", "key", "repository", "file", "earlier_text")
+TEXT_FIELDS = store.FINDING_TEXT
 
 
 #: What marks `earlier_text` in an entry that carries one.
@@ -514,7 +514,7 @@ def reference(finding: Mapping[str, Any]) -> dict[str, Any]:
 def references_only(finding: Mapping[str, Any]) -> dict[str, Any]:
     """A filed entry's `finding` data without the reviewer-written text it carries
     (`TEXT_FIELDS`): what a record read outside the project (a ledger Event's facts) may hold."""
-    return dict(store.finding_references(finding))
+    return store.finding_references(finding)
 
 
 #: The most the findings of a ready entry take of its worker's brief, compressed as the launcher
@@ -747,9 +747,15 @@ class FindingFiler:
         row = conn.execute(_INSERT, (*values, store.content_hash({"id": oid, **asked}))).fetchone()
         if row is None:  # never: the id was free under the item's lock and the project's
             raise RuntimeError(f"the finding entry {oid} of {item} was taken while filed")
+        # References only, in the AuditLog's snapshot and in the Event's facts: both are read by
+        # roles that cannot read the entry or the source item's findings (R7); the text stays in
+        # the entry's spec. (`store.audit` does so for every later write of the entry, by the
+        # Event this one appends.)
+        references = references_only(spec["finding"])
         after = {
             "id": oid,
             **asked,
+            "spec": {**spec, "finding": references},
             "rank": rank,
             "state": "open",
             "drop_reason": None,
@@ -766,10 +772,7 @@ class FindingFiler:
             transition="create",
             before=None,
             after=after,
-            # References only: the event endpoints serve facts to roles that cannot read the
-            # entry or the source item's findings (R7); the text stays in the entry's spec
-            # (`store.record` keeps it out of the AuditLog's snapshot too).
-            facts={"filed_from": {**references_only(spec["finding"]), "project_id": project}},
+            facts={"filed_from": {**references, "project_id": project}},
             channel="system",
         )
         return oid

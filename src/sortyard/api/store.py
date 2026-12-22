@@ -381,43 +381,109 @@ def _on_behalf_of(conn: Conn, workspace_id: str, actor: Doc) -> Doc:
     return dict(SYSTEM_PRINCIPAL)
 
 
-#: What a record outside a project's own findings path may hold of a filed review finding
-#: (runner doctrine R7): references, by an allow-list, never what a reviewer wrote.
-FINDING_REFERENCES = frozenset(
-    {"item_id", "pull_request", "review_run", "recorded", "index", "kind", "findings"}
+#: Who files the review findings a merged item left open in its project's backlog
+#: (sortyard.services.findings_filed), on its AuditLog entries and ledger Events: no caller of
+#: the API writes as it, so its Events prove what was filed.
+FINDING_FILER = {"kind": "system", "id": "review-findings-filer"}
+#: The ledger Event that records an item's findings filed, naming the `entries` made (its
+#: object: this kind, the item's id).
+FINDINGS_MARK, FINDINGS_FILED = "item_findings", "findings-filed"
+
+#: The fields of a filed finding its reviewer wrote (runner doctrine R7): its text, key and
+#: anchor, and the text already sent to a fix of one a later review raised again.
+FINDING_TEXT = ("text", "key", "repository", "file", "earlier_text")
+
+# The references the filer recorded for the entries it made: those of the ids given, and those
+# of the source item given.
+_FILED_FROM = (
+    "SELECT e.object_id, e.doc->'facts'->'filed_from' FROM sortyard.event AS e"
+    " WHERE e.workspace_id = %(ws)s AND e.object_kind = 'backlog_entry'"
+    "   AND e.transition = 'create' AND e.doc->'actor' = %(filer)s"
+    "   AND e.object_id IN (SELECT unnest(%(ids)s::text[])"
+    "     UNION SELECT jsonb_array_elements_text(CASE jsonb_typeof(m.doc->'facts'->'entries')"
+    "         WHEN 'array' THEN m.doc->'facts'->'entries' ELSE '[]' END)"
+    "       FROM sortyard.event AS m WHERE m.workspace_id = %(ws)s"
+    f"        AND m.object_kind = '{FINDINGS_MARK}' AND m.object_id = %(source)s"
+    f"        AND m.transition = '{FINDINGS_FILED}' AND m.doc->'actor' = %(filer)s)"
+)
+# Whether the entry reserved the id as the item it is admitted as (`admission.fresh_id`).
+_RESERVED_BY = (
+    "SELECT 1 FROM sortyard.event WHERE workspace_id = %s AND object_kind = 'backlog_entry'"
+    " AND object_id = %s AND transition = 'reserve' AND doc->'facts'->>'item_id' = %s"
 )
 
 
-def finding_references(finding: Any) -> Any:
-    """A backlog entry's or item spec's `finding` data (or a list of them) as references only:
-    the fields of `FINDING_REFERENCES`, each a plain value or, for `findings`, more of them."""
-    if isinstance(finding, list):
-        return [finding_references(each) for each in finding if isinstance(each, Mapping | list)]
-    if not isinstance(finding, Mapping):
-        return finding
-    return {
-        key: finding_references(value) if key == "findings" else value
-        for key, value in finding.items()
-        if key in FINDING_REFERENCES
-        and (isinstance(value, list) if key == "findings" else not isinstance(value, list | dict))
-    }
+def _place(finding: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """Where a filed finding is in its source item's findings: what identifies its reference."""
+    return (finding.get("review_run"), finding.get("recorded"), finding.get("index"))
 
 
-def without_finding_text(value: Any) -> Any:
-    """`value`, a snapshot or facts about to be recorded, with every `finding` data in it, at any
-    depth, as references only (`finding_references`). The AuditLog and the ledger are append-only
-    and read across the workspace, so no writer of either puts a reviewer's text there: every
-    write of `audit` and `append_event` goes through this, whoever makes it."""
-    if isinstance(value, list | tuple):
-        return [without_finding_text(each) for each in value]
-    if not isinstance(value, Mapping):
-        return value
-    return {
-        key: finding_references(each)
-        if key == "finding" and isinstance(each, Mapping | list)
-        else without_finding_text(each)
-        for key, each in value.items()
+def finding_references(
+    finding: Mapping[str, Any], places: Sequence[tuple[Any, Any, Any]] | None = None
+) -> Doc:
+    """A filed entry's `finding` data without what a reviewer wrote (`FINDING_TEXT`) of each
+    finding in it: all of them, or those at `places` only. Everything else is as it was given."""
+
+    def reference(each: Any) -> Any:
+        if not isinstance(each, Mapping) or (places is not None and _place(each) not in places):
+            return each
+        return {key: value for key, value in each.items() if key not in FINDING_TEXT}
+
+    # An entry filed one per finding (before they were grouped) is its own reference.
+    made = dict(reference(finding) if "review_run" in finding else finding)
+    if isinstance(made.get("findings"), list):
+        made["findings"] = [reference(each) for each in made["findings"]]
+    return made
+
+
+def without_filed_text(conn: Conn, workspace_id: str, kind: str, oid: str, spec: Any) -> Any:
+    """`spec`, of the object a record is about, with the review findings the filer filed as
+    references only: the AuditLog and the ledger are append-only and read across the workspace,
+    so a reviewer's text stays out of them (runner doctrine R7). Only a backlog entry's or an
+    item's `spec.finding` can hold one, and only what the filer's own Events prove is taken out:
+    every finding of an entry it made (and of the item admitted from it), and in any other spec
+    those that are references it filed (an entry a person split or copied). Whatever else is
+    named `finding`, there or anywhere, is recorded as it is."""
+    finding = spec.get("finding") if isinstance(spec, Mapping) else None
+    if kind not in ("backlog_entry", "item") or not isinstance(finding, Mapping | list):
+        return spec
+    ids = [oid]
+    fresh = re.fullmatch(r"(.+)-v\d+", oid) if kind == "item" else None
+    if fresh and conn.execute(_RESERVED_BY, [workspace_id, fresh[1], oid]).fetchone():
+        ids.append(fresh[1])
+    source = finding.get("item_id") if isinstance(finding, Mapping) else None
+    asked = {
+        "ws": workspace_id,
+        "filer": Jsonb(FINDING_FILER),
+        "ids": ids,
+        "source": source if isinstance(source, str) else None,
     }
+    filed = conn.execute(_FILED_FROM, asked).fetchall()
+    if not filed:
+        return spec
+    places: list[tuple[Any, Any, Any]] | None = None  # all: the object is the filer's own
+    if not any(entry in ids for entry, _ in filed):
+        froms = [found for _, found in filed if isinstance(found, Mapping)]
+        listed = [each for found in froms for each in (found.get("findings") or [found])]
+        places = [_place(each) for each in listed if isinstance(each, Mapping)]
+    if isinstance(finding, list):  # a filed entry's, as a person rewrote it
+        return {**spec, "finding": finding_references({"findings": finding}, places)["findings"]}
+    return {**spec, "finding": finding_references(finding, places)}
+
+
+def _recorded(
+    conn: Conn, workspace_id: str, kind: str, oid: str, holder: Any, keys: Sequence[str]
+) -> Any:
+    """`holder`, a mapping about to be recorded, with the spec under each of `keys` that it has
+    as a record may hold it (`without_filed_text`). Anything else is as it was."""
+    if not isinstance(holder, Mapping):
+        return holder
+    specs = {
+        key: without_filed_text(conn, workspace_id, kind, oid, holder[key])
+        for key in keys
+        if key in holder
+    }
+    return {**holder, **specs}
 
 
 def append_event(
@@ -439,7 +505,12 @@ def append_event(
     """Append one ledger Event; returns it with its assigned ``seq``. It carries both parties
     (`parties`), and is refused, unwritten, without them."""
     both = parties(conn, workspace_id, actor, on_behalf_of, acting_identity_id, run_id)
-    all_facts = dict(without_finding_text(facts or {}))
+    all_facts = dict(facts or {})
+    # An amendment's Event names the item's spec before and after it, under `changed`.
+    changed = all_facts.get("changed")
+    if kind == "item" and isinstance(changed, Mapping) and "spec" in changed:
+        spec = _recorded(conn, workspace_id, kind, oid, changed["spec"], ("from", "to"))
+        all_facts["changed"] = {**changed, "spec": spec}
     if _break_glass(actor):
         all_facts["break_glass"] = True
     event: Doc = {
@@ -486,8 +557,8 @@ def audit(
         "action": action,
         "object": {"kind": kind, "id": oid},
         # References only for a filed review finding (R7), whichever write this snapshot is of.
-        "before": without_finding_text(before),
-        "after": without_finding_text(after),
+        "before": _recorded(conn, workspace_id, kind, oid, before, ("spec",)),
+        "after": _recorded(conn, workspace_id, kind, oid, after, ("spec",)),
     }
     if _break_glass(actor):
         entry["break_glass"] = True
