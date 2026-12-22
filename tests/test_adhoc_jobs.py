@@ -109,6 +109,8 @@ def test_a_refused_prompt_writes_nothing(tmp_path: pathlib.Path) -> None:
             changes: list[dict[str, Any]] = [
                 {"prompt": ""},
                 {"prompt": " \n"},
+                {"prompt": "ten\x00"},
+                {"title": "ten\x00"},
                 {"lane": "nowhere"},
                 {"spec": {}},
             ]

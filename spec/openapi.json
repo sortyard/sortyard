@@ -17307,7 +17307,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. A request with no body, an empty or blank prompt or an unknown property is 422.",
+        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. A request with no body, an empty or blank prompt, a NUL character in the prompt or the title, or an unknown property is 422.",
         "requestBody": {
           "content": {
             "application/json": {

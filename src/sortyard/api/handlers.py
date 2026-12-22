@@ -4089,6 +4089,8 @@ def create_adhoc_job(req: Request) -> Reply:
     prompt = non_empty_string(body, "prompt")
     if not prompt.strip():
         raise unprocessable("prompt must not be blank")
+    if "\x00" in prompt or "\x00" in str(body.get("title")):  # Postgres stores no NUL
+        raise unprocessable("prompt and title must not hold a NUL character")
     first_line = prompt.strip().splitlines()[0]
     text: dict[str, Any] = {
         **_ADMIT_OPTIONAL,
