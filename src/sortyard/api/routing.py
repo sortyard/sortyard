@@ -321,6 +321,7 @@ _BODY_REQUIRED = {
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
     "issueOperatorToken",
     "requestItemChange", "amendItem", "admitItem", "createBacklogEntry", "updateBacklogEntry",
+    "createAdhocJob",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
     "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",

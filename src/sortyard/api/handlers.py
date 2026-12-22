@@ -4083,21 +4083,24 @@ _ADHOC_TITLE = 80
 def create_adhoc_job(req: Request) -> Reply:
     """A prompt admitted as a non-code item (sy-adhoc-job-endpoint): the spec is built here, on
     the lane's first repository and admitItem's default base, and admitted as admitItem's is,
-    so its refusals (an unknown lane, a table with no non-code stage) are admission's own."""
+    so its refusals (an unknown lane, a table with no non-code stage) are admission's own.
+
+    The caller names no id, so a start whose answer was lost is recovered by posting the same
+    request again: it takes the id that admission left unfinished (`unfinished_job`)."""
     body = object_body(req)
     closed(body, {"project_id", "lane", "prompt", "title"}, ["project_id", "lane", "prompt"])
-    prompt = non_empty_string(body, "prompt")
+    for key in body:  # every field is text that is looked up or stored
+        storable_string(body, key)
+    prompt = body["prompt"]
     if not prompt.strip():
         raise unprocessable("prompt must not be blank")
-    if "\x00" in prompt or "\x00" in str(body.get("title")):  # Postgres stores no NUL
-        raise unprocessable("prompt and title must not hold a NUL character")
     first_line = prompt.strip().splitlines()[0]
     text: dict[str, Any] = {
         **_ADMIT_OPTIONAL,
         "id": store.new_id("adhoc"),
-        "project_id": non_empty_string(body, "project_id"),
-        "title": non_empty_string(body, "title") if "title" in body else first_line[:_ADHOC_TITLE],
-        "lane": non_empty_string(body, "lane"),
+        "project_id": body["project_id"],
+        "title": body.get("title", first_line[:_ADHOC_TITLE]),
+        "lane": body["lane"],
     }
     in_project_scope(req.principal, text["project_id"])
     lane = kernel_lanes(req).get(text["lane"])
@@ -4109,8 +4112,81 @@ def create_adhoc_job(req: Request) -> Reply:
         "runner": admission.PLATFORM_RUNNER,
         "acceptance": [{"name": "a report that answers the prompt", "test": "artifact:report"}],
     }
-    created, admitted = admit(req, text, {key: [] for key in _ADMIT_LISTS}, spec)
-    return Reply(201 if created else 200, admitted)
+    lists: dict[str, list[str]] = {key: [] for key in _ADMIT_LISTS}
+    text["id"] = unfinished_job(req, text, lists, spec) or text["id"]
+    try:
+        _, admitted = admit(req, text, lists, spec)
+    except ApiError as refused:
+        # A pin kept for the id outlives this refusal, and its workflow may have started: the
+        # caller is told the id, which it did not choose.
+        if refused.status in (409, 503) and pin_kept(req, text["id"]):
+            refused.extra["item_id"] = text["id"]
+            refused.detail += f"; {text['id']!r} may have started: post the same request again"
+        raise
+    return Reply(201, admitted)
+
+
+def storable_string(body: Doc, key: str) -> str:
+    """A non-empty string Postgres can look up and store: no NUL, and nothing UTF-8 cannot
+    hold (a lone surrogate, which JSON's `\\ud800` escape decodes to)."""
+    value = non_empty_string(body, key)
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise unprocessable(f"{key} is not valid Unicode (an unpaired surrogate)") from None
+    if "\x00" in value:
+        raise unprocessable(f"{key} must not hold a NUL character")
+    return value
+
+
+def pin_kept(req: Request, item: str) -> bool:
+    """Whether an admission of `item` committed its pin, as it does before it sends a start."""
+    return pins_ready(req.conn) and (
+        req.conn.execute(
+            "SELECT 1 FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+            (req.workspace_id, item),
+        ).fetchone()
+        is not None
+    )
+
+
+def unfinished_job(
+    req: Request, text: Mapping[str, Any], lists: Mapping[str, list[str]], spec: Doc
+) -> str | None:
+    """The id an earlier createAdhocJob of this same request left unfinished: its pin is kept
+    and names this request (`request_digest`), and no item has the id. Admitted under it, the
+    start the engine may have taken is recovered (`admit`), not made twice. None: there is none,
+    or each is another request's to finish now (its lock is held), or was started with workflow
+    markers this installation no longer gives, which admission refuses for good
+    (`conflicting`). The id is locked until the transaction ends, so one request takes it."""
+    if req.kernel is None or not (pins_ready(req.conn) and pin_requests_ready(req.conn)):
+        return None
+    lane = req.kernel.lanes.get(text["lane"])
+    markers = dict(req.kernel.markers())
+    rows = req.conn.execute(
+        "SELECT p.item_id, p.request, p.markers FROM sortyard.item_pin AS p"
+        " WHERE p.workspace_id = %s AND starts_with(p.item_id, 'adhoc-') AND p.request IS NOT NULL"
+        " AND NOT EXISTS (SELECT 1 FROM sortyard.item AS i"
+        "  WHERE i.workspace_id = p.workspace_id AND i.id = p.item_id) ORDER BY p.item_id",
+        (req.workspace_id,),
+    ).fetchall()
+    for item, request, kept in rows:
+        asked = admission_of(req, {**text, "id": item}, lists, spec, lane)
+        if request != request_digest(asked) or (kept is not None and dict(kept) != markers):
+            continue
+        locked = req.conn.execute(  # admission's own lock (`pin_for`), without waiting
+            "SELECT pg_try_advisory_xact_lock(hashtext(%s))", (f"admit:{req.workspace_id}:{item}",)
+        ).fetchone()
+        if locked is None or not locked[0]:
+            continue
+        # Read again under the lock: another request may have finished it meanwhile.
+        finished = req.conn.execute(
+            "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            (req.workspace_id, item),
+        ).fetchone()
+        if finished is None:
+            return str(item)
+    return None
 
 
 AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]
@@ -4549,6 +4625,38 @@ def taken_default(
     return asked, None
 
 
+def admission_of(
+    req: Request,
+    text: Mapping[str, Any],
+    lists: Mapping[str, list[str]],
+    spec: Doc,
+    lane: Lane | None,
+) -> admission.Admission:
+    """What `admit` asks the kernel to admit, from a request's checked fields: the one place it
+    is built, so its digest (`request_digest`) is the same wherever it is worked out."""
+    return admission.Admission(
+        tenant=req.workspace_id,
+        item=text["id"],
+        project=text["project_id"],
+        title=text["title"],
+        lane=text["lane"],
+        repository=text["repository"],
+        # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-
+        # from-lane): pinned, digested and stored naming it, the runner key the only one added.
+        # Every other field is the caller's, kept as given; that the runner was defaulted is
+        # an admission warning (the admit Event's), never a field of the spec.
+        spec=admission.with_runner(spec, lane),
+        base=text["base"],
+        needs=tuple(lists["needs"]),
+        blocked_by=tuple(lists["blocked_by"]),
+        risk_tier=text["risk_tier"],
+        milestone=text["milestone_id"],
+        milestone_label=bool(text.get("milestone_label")),
+        replaces=text["replaces"],
+        scope=text.get("scope"),
+    )
+
+
 def admit(
     req: Request,
     text: Mapping[str, Any],
@@ -4601,27 +4709,7 @@ def admit(
     # naming none), and a caller's runner is checked against that before anything else. No
     # runner an earlier attempt pinned is followed: a pin for another request is refused
     # (`conflicting`), and a start the engine took is only reconciled with (`reconcile`).
-    asked = admission.Admission(
-        tenant=req.workspace_id,
-        item=text["id"],
-        project=text["project_id"],
-        title=text["title"],
-        lane=text["lane"],
-        repository=text["repository"],
-        # A spec naming no runner is admitted on its lane's default (sy-runner-defaults-
-        # from-lane): pinned, digested and stored naming it, the runner key the only one added.
-        # Every other field is the caller's, kept as given; that the runner was defaulted is
-        # an admission warning (the admit Event's), never a field of the spec.
-        spec=admission.with_runner(spec, lane),
-        base=text["base"],
-        needs=tuple(lists["needs"]),
-        blocked_by=tuple(lists["blocked_by"]),
-        risk_tier=text["risk_tier"],
-        milestone=text["milestone_id"],
-        milestone_label=bool(text.get("milestone_label")),
-        replaces=text["replaces"],
-        scope=text.get("scope"),
-    )
+    asked = admission_of(req, text, lists, spec, lane)
     # A spec naming no runner whose start the engine confirms it took on another default (the
     # lane's default moved since, its answer lost): reconciled as that start, from that one
     # engine record (`confirmed`), never checked against the runners of now or started again.

@@ -17307,8 +17307,9 @@
         "tags": [
           "Work"
         ],
-        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. A request with no body, an empty or blank prompt, a NUL character in the prompt or the title, or an unknown property is 422.",
+        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. An empty or blank prompt, an unknown property, or a field holding text that cannot be stored (a NUL character, an unpaired surrogate) is 422; a request with no body is 400. When the engine does not answer (503) the workflow may have started all the same: posting the same request again finishes that job under the id it was given, rather than starting a second one.",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
@@ -17369,6 +17370,29 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "409": {
+            "description": "An earlier attempt of this same request may have started its workflow, and what the engine kept of that start cannot be read back or matched. No item was created.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "item_id": {
+                          "type": "string",
+                          "description": "The id the job was given, present when its workflow may have started. Posting the same request again admits the item under this id."
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
           "422": {
             "description": "Refused: the body is malformed, or the item fails admission. For a failed admission `reasons` lists every failure as `rule: what`, and nothing was created.",
             "content": {
@@ -17395,11 +17419,24 @@
             }
           },
           "503": {
-            "description": "The service runs without a workflow engine or lane capability files, or the engine did not answer. Nothing was created.",
+            "description": "The service runs without a workflow engine or lane capability files, or the engine did not answer. No item was created, but when `item_id` is given its workflow may have started: post the same request again to finish that job.",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "item_id": {
+                          "type": "string",
+                          "description": "The id the job was given, present when its workflow may have started. Posting the same request again admits the item under this id."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
