@@ -3170,7 +3170,8 @@ class Launcher:
         self._write_deliverable = write_deliverable
         # Writes one line of the kernel's own on a dispatch's kept log (tenant, item, dispatch,
         # text), masked there: a design review's objection, for a person reading the item's log
-        # (SY-DEC-046). None: nothing is written.
+        # (SY-DEC-046), and why an agent killed for its memory ended its stay. The same line is
+        # written once, and the log is opened when it is not yet. None: nothing is written.
         self._note = note
         # Held around every Job this launcher makes (sortyard.kernel.drain): it refuses the
         # create while an operator drain is in force in the workspace, and holds the drain's
@@ -3467,8 +3468,13 @@ class Launcher:
         work, mint = self._mint(tenant, item, state)
         # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
         # (a refresh written after the read is read and revoked first), whether or not the item's
-        # locks held: no token of an earlier Job is live once the later Job is made.
-        self.sweep(tenant, item, dispatch)
+        # locks held: no token of an earlier Job is live once the later Job is made. While the
+        # push of one whose agent was killed for its memory may still publish, no later Job is
+        # made: it would start without those commits, and its own push would be refused.
+        publishing: list[str] = []
+        self.sweep(tenant, item, dispatch, publishing)
+        if publishing:  # the engine asks again
+            raise JobsError(f"the push of {', '.join(publishing)} may still publish its commits")
         fresh = not self._jobs.get(name)  # its brief is decided once, when it is first made
         try:
             chosen = self._on_run(tenant, item, state, dispatch, name)
@@ -4166,7 +4172,9 @@ class Launcher:
         the kubelet cut, say), gives `ENDED` with the reason: nothing more will come from it,
         so the stay ends now and the table's default applies at once, not at the limit. So does
         a build, fix or review Job whose agent was killed for its memory while push still waits
-        for it (`JobStatus.oom`): the Job itself runs on, and is collected once it has ended.
+        for it (`JobStatus.oom`), by the table's retry when it has one left: the Job itself runs
+        on, its token live while its push may still publish (`_publishing`), and is collected
+        once it has ended.
         Whatever the outcome, the stats of the Job's result, cleaned, are beside it (JOB_STATS)
         when it has any: the workflow keeps them on the stay the outcome ends.
         """
@@ -4205,8 +4213,10 @@ class Launcher:
                 self._refresh(name, tenant, item, state, dispatch, str(now))
             return None
         # Ended: the Job's tokens are revoked before its secret goes (a pod in its grace period
-        # pushes with none), then the secret is deleted.
-        self._jobs.revoke_secret(name, self._revoke)
+        # pushes with none), then the secret is deleted. Not while the push of an agent killed
+        # for its memory may still publish what the agent sealed (R5): a later sweep does then.
+        if not self._publishing(status, MODES[state]):
+            self._jobs.revoke_secret(name, self._revoke)
         if status is None:
             return None
         ended.append(status)
@@ -4216,11 +4226,16 @@ class Launcher:
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
         self._audit(tenant, item, MODES[state], dispatch, name, status)
         if oom is not None:
-            return _ended(
+            why = (
                 f"the Job {name} failed: its agent ran out of memory"
-                f" (OOMKilled, memory limit {oom or 'not set'})",
-                "failure",
+                f" (OOMKilled, memory limit {oom or 'not set'})"
             )
+            if self._note is not None:
+                # Opens the dispatch's kept log before the stay closes on this outcome: the
+                # collector goes on with every log opened, so it reads the Job to its end though
+                # it never passed over the stay (R4).
+                self._note(tenant, item, dispatch, why)
+            return _ended(why, "retry")  # the table's retries first, then its decision
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.
@@ -4475,14 +4490,35 @@ class Launcher:
         collected = {"report": None, "pushed": None, "collected": True}
         self._acted(tenant, item, str(stage), number, attempt, name, collected)
 
-    def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
+    def _publishing(self, status: JobStatus | None, stage: str | None) -> bool:
+        """Whether a Job's push may still publish the commits of an agent killed for its memory
+        (`JobStatus.oom`): the agent's entry point may have sealed the sentinel just before, and
+        a revoked token would lose them (R5). For `PUSH_MARGIN` from the agent's end, the time
+        a Job's deadline leaves its push after its agent. An end Kubernetes does not date is
+        taken as recent. Only a build or a fix publishes."""
+        if status is None or status.oom is None or stage not in (BUILD, FIX):
+            return False
+        return status.oom_at is None or self._clock() - status.oom_at < PUSH_MARGIN
+
+    def sweep(
+        self, tenant: str, item: str, dispatch: int, publishing: list[str] | None = None
+    ) -> list[str]:
         """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
         observation, the item's end): each one's tokens are revoked, then its secret deleted
         only as the version read (a refresh written after the read is read and revoked first),
         so no token of an earlier Job is live; then each is put to R4's rule (`release`), which
-        deletes it only once its results are collected. Answers the names kept."""
+        deletes it only once its results are collected. Answers the names kept. A Job whose push
+        may still publish (`_publishing`) keeps its token for a later sweep; its name is added to
+        `publishing`."""
         earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
         for job in earlier:
+            status = self._jobs.status(job)
+            if status is not None and status.oom is not None:
+                labels = (self._jobs.get(job) or {}).get("metadata", {}).get("labels") or {}
+                if self._publishing(status, labels.get(STAGE_LABEL)):
+                    if publishing is not None:
+                        publishing.append(job)
+                    continue
             self._jobs.revoke_secret(job, self._revoke)
         kept, refused = [], []
         for job in earlier:
