@@ -132,18 +132,17 @@ agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns
 `max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
 agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
 what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those fields
-alone, and seals them with the exit status and the answer. `push` prints them all on one line of the
-Job's log (`STATS_MARKER`) once the commits are pushed or the report failed (a log that cannot be
-written holds no work back), and the log collector keeps that line past the kept log's cap; it puts
-the numbers alone on the result as `stats`, a failed result's too, when they fit its budget. The
-size it packed them against (the result's bytes before them) is said only to a conformance run, on
-its evidence descriptor (`PACKED_KEY`): never into the result, whose budget it would take from, and
-never to the Job's
-log, whose kept-log cap is shared by every attempt of the dispatch and is the room a review's
-whole record needs (R9). `_fit` may shorten the result afterwards, so a judge of the packing
-(sortyard.harness.conformance) reads that size rather than rebuilding it. Nothing else of the
-file is kept. The brief's `trace` (the item's trace id and this Job's span id) is printed by
-`clone` as the Job's first log line and given to the agent as `TRACEPARENT`.
+alone, and seals them with the exit status and the answer. `push` prints them all on one line of
+the Job's log (`STATS_MARKER`) once the commits are pushed or the report failed (a log that cannot
+be written holds no work back), and the log collector keeps that line past the kept log's cap; it
+puts the numbers alone on the result as `stats`, a failed result's too, when they fit its budget.
+The size it packed them against (the result's bytes before them) is said only to a conformance run,
+on its evidence descriptor (`PACKED_KEY`): never into the result, whose budget it would take from,
+and never to the Job's log, whose kept-log cap is shared by every attempt of the dispatch and is
+the room a review's whole record needs (R9). `_fit` may shorten the result afterwards, so a judge
+of the packing (sortyard.harness.conformance) reads that size rather than rebuilding it. Nothing
+else of the file is kept. The brief's `trace` (the item's trace id and this Job's span id) is
+printed by `clone` as the Job's first log line and given to the agent as `TRACEPARENT`.
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
