@@ -1478,6 +1478,15 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   `operator_token_names_a_human` as a validated constraint, ending waived sessions when the
   waiver comes off, moving the estate's day-to-day tokens to sessions or service accounts.
   Deploy note: a live human-role token row that is not break-glass stops working on install.
+- **Amendment (2026-12-22, lead decision, `sy-review-login-after-restart`): a provider the
+  deployment runs on the lane's secret.** A run bound to a person may resolve at (3).3 (d) to the
+  workspace's shared credential while the stage's provider template
+  (`kernel.worker.providers.<provider>`) lists no stored credential kinds at all. The deployment
+  has then said that this provider runs on the lane's secret, so the run's Job is made on it,
+  exactly as for a run no person took, instead of stopping the item. What the run resolved to is
+  unchanged; its `run_binding.credential_reason` records `lane_secret` and why, and the
+  dispatch's log says the same. Nothing else changes: a personal credential, a pinned one
+  (stage or item), or a template that lists kinds but not this one still makes no Job.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 

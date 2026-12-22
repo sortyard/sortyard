@@ -367,6 +367,9 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
+#: On a Job's choice: why it runs on the lane's secret although its stage run resolved to the
+#: workspace's stored credential (`Launcher._on_run`, SY-DEC-028 (3)).
+ON_LANE_SECRET = "on_lane_secret"
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
 # The seconds of a Job's deadline the agent is not given (SY-DEC-037): what the clone before it,
 # the commit of what it left when it is stopped, and the push after it have, so that a build
@@ -3498,7 +3501,20 @@ class Launcher:
         except NoBinding as unbound:  # R1: the final manifest binds none, or more than one
             return _noncode_person(call, None, str(unbound))
         self._pinned.pop(name, None)  # the Job holds its choice from here on
+        if why := chosen.get(ON_LANE_SECRET):
+            self._on_lane_secret(tenant, item, MODES[state], dispatch, str(why))
         return None
+
+    def _on_lane_secret(self, tenant: str, item: str, stage: str, dispatch: int, why: str) -> None:
+        """Say that the stay's Job, now made, runs on the lane's secret and why: on its stage
+        run (`credential_precedence.ResolvedRuns.on_lane_secret`) and, for a person reading the
+        item, on the dispatch's log. Read from the Job's own choice and the same each time, so a
+        launch retried after its Job was made says it again and changes nothing."""
+        record = getattr(self._resolved, "on_lane_secret", None)
+        if record is not None:
+            record(tenant, item, stage, dispatch, why)
+        if self._note is not None:
+            self._note(tenant, item, dispatch, f"this {stage} runs on the lane's secret, as {why}")
 
     def _ci_read(self, tenant: str, item: str) -> dict[str, Any]:
         """The fix brief's CI section: what `CiAdapter.head_failures` read, masked whole by the
@@ -3553,7 +3569,10 @@ class Launcher:
         moving to another. The run is read before any pool choice: the pool's look at the
         stage's other credentials (out of capacity, say) never decides a resolved run's Job.
         A Job already made keeps its own record; a stay with no run (no principal took the
-        action) runs as before, on the pool's choice."""
+        action) runs as before, on the pool's choice. So does a run that resolved to the
+        workspace's own credential at the workspace step (no pin, nobody's personal one) when
+        the stage's provider template lists no stored credential kind at all: the deployment
+        runs that provider on the lane's secret, and the choice says why (`ON_LANE_SECRET`)."""
         if self._resolved is None or self._jobs.get(name):
             return self.chosen(tenant, state, name)
         stage = MODES[state]
@@ -3563,12 +3582,6 @@ class Launcher:
         slot = run.get("credential_id")
         if not slot:
             raise Unresolved(stage, run)
-        if self._credentials is None:
-            raise LookupError(
-                f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
-                " Jobs here cannot be given one (the kernel's credential store is not one Jobs"
-                " read): it would run on the lane's secrets instead"
-            )
         # The provider and model as pinned for the stay (its record shows them), without the
         # pool's credential: the run's replaces it.
         pinned = self._pinned.get(name)
@@ -3577,8 +3590,20 @@ class Launcher:
             if pinned is not None
             else self.choice(tenant, stage, pool=False)
         )
-        slot, kind = str(slot), str(slot).rpartition("/")[0]
         provider = str(chosen.get("provider", ""))
+        template = self._config.providers.get(provider)
+        at = (run.get("credential_step"), run.get("credential_scope"))
+        if at == ("workspace", "workspace") and template is not None and not template.credentials:
+            # With no kind listed the pool has none to offer: this is its choice, as unbound.
+            why = f"the deployment's {provider} template lists no stored credential kinds"
+            return {**chosen, ON_LANE_SECRET: why}
+        if self._credentials is None:
+            raise LookupError(
+                f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
+                " Jobs here cannot be given one (the kernel's credential store is not one Jobs"
+                " read): it would run on the lane's secrets instead"
+            )
+        slot, kind = str(slot), str(slot).rpartition("/")[0]
         kinds = list(chosen.get("kinds") or [])
         if kind not in kinds:
             raise LookupError(
@@ -3597,7 +3622,6 @@ class Launcher:
                 " now, or no longer the run's (removed, rotated or reassigned since it was"
                 " resolved); retry"
             )
-        template = self._config.providers.get(provider)
         path = template.paths.get(kind, "") if template else ""
         if not _ENV_NAME.fullmatch(found["file"]) and not path:
             raise LookupError(

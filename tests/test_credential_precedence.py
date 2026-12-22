@@ -2350,3 +2350,188 @@ def test_case_8_the_binding_is_stored_at_creation_and_inherited(tmp_path: Any) -
         review="review-nitpick",
         jobs_store=True,
     )
+
+
+# --- a provider the deployment runs on the lane's secret (sy-review-login-after-restart) ------
+
+
+def _codex_template(w: Any, codex: str) -> None:
+    """The deployment's templates: claude builds on the stored Claude credentials, codex
+    reviews on what `codex` (lines of its template) says."""
+    import json
+
+    from tests.worker_harness import agent_command
+
+    build = agent_command(w.root, "commit:feature.txt", "build")
+    review = agent_command(w.root, "review", "review")
+    config = w.root / "worker.toml"
+    config.write_text(
+        config.read_text()
+        + f"[providers.claude]\nargv = {json.dumps(build)}\n"
+        + 'credentials = ["byos/claude", "byok/anthropic"]\n'
+        + f"[providers.codex]\nargv = {json.dumps(review)}\n{codex}"
+    )
+    w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+
+
+def _reviewed(tmp_path: Any, codex: str, prepare: Any, items: list[str], check: Any) -> None:
+    """Items admitted by no person of the workspace (an operator token). While its first build
+    is running, alice restarts each one but `UNTOUCHED`; `prepare(w, folk)` then sets what the
+    case needs, the builds run, and once every item has left its first review, or its review Job
+    ran, `check(w, folk)` reads what came of it."""
+    import asyncio
+
+    from tests.runtime_harness import Service, drive, world
+
+    async def run() -> None:
+        async with world(tmp_path, adopted=None, stored=True) as w:
+            _codex_template(w, codex)
+            folk = _people(w, ("olivia", "owner"), ("alice", "member"))
+            owner = folk["olivia"][1]
+            _shared(w, owner, "claude", "subscription", "team")
+            _shared(w, owner, "codex", "subscription", "team")
+            w.held.update(items)
+            for item in items:
+                got = w.admit(item)
+                assert got.status == 201, got.body
+
+            def builds(item: str) -> int:
+                return w.path(item).count("building")
+
+            def reviewed(item: str) -> bool:
+                ran = any((b["item"], b["mode"]) == (item, "review") for b in w.ran)
+                path = w.path(item)
+                return ran or ("reviewing" in path and path[-1] != "reviewing")
+
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: all(map(builds, items)), "first builds")
+                asked = [item for item in items if item != "UNTOUCHED"]
+                for item in asked:
+                    body = {"answer": "restart", "reason": "start it again"}
+                    got = _as(w, folk["alice"][1], "POST", f"/items/{item}/requests", body)
+                    assert got.status == 202, got.body
+                await drive(w, service, lambda: all(builds(i) > 1 for i in asked), "restarted")
+                prepare(w, folk)
+                w.held.clear()
+                await drive(w, service, lambda: all(map(reviewed, items)), "the first reviews")
+            finally:
+                await service.kill()
+            check(w, folk)
+
+    asyncio.run(run())
+
+
+def _review_env(w: Any, item: str) -> dict[str, Any]:
+    """The Secret references of the agent container of the item's review Job."""
+    from sortyard.lane.jobs import ITEM_LABEL
+    from sortyard.lane.worker import STAGE_LABEL, item_label
+
+    (job,) = [
+        job
+        for job in (w.cluster.get("job", name) for name in w.cluster.names("job"))
+        if job["metadata"]["labels"].get(ITEM_LABEL) == item_label(WS, item)
+        and job["metadata"]["labels"].get(STAGE_LABEL) == "review"
+    ]
+    pod = job["spec"]["template"]["spec"]
+    (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+    refs = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+    return {name: ref for name, ref in refs.items() if ref}
+
+
+def _review_reasons(w: Any, item: str) -> list[tuple[Any, ...]]:
+    with w.connect() as conn:
+        return list(
+            conn.execute(
+                "SELECT credential_id, credential_step, credential_reason"
+                " FROM sortyard.run_binding WHERE item_id = %s AND stage = 'review'",
+                [item],
+            ).fetchall()
+        )
+
+
+def _review_stop(w: Any, item: str) -> str:
+    """Why the item's review was given no Job, from the stay its review stopped into."""
+    assert not [b for b in w.ran if (b["item"], b["mode"]) == (item, "review")]
+    with w.connect() as conn:
+        row = conn.execute(
+            "SELECT detail ->> 'finding' FROM sortyard.item_run WHERE item_id = %s"
+            " AND from_state = 'reviewing' ORDER BY sequence LIMIT 1",
+            [item],
+        ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+SECRETS_ONLY = 'secrets = ["MODEL_API_KEY"]\n'
+
+
+@requires_postgres
+def test_an_item_a_member_restarted_is_reviewed_on_the_lanes_secret_as_an_untouched_one(
+    tmp_path: Any,
+) -> None:
+    """CASE 1: the codex template lists only secrets and the workspace stores a codex
+    credential. The item alice restarted before its first review gets its review Job, on the
+    lane's secret exactly as the item nobody touched, and its run and its log say so."""
+
+    def check(w: Any, folk: People) -> None:
+        env = _review_env(w, "RESTARTED")
+        assert env == _review_env(w, "UNTOUCHED")
+        assert env["MODEL_API_KEY"]["name"] == "model-api-key"
+        why = "the deployment's codex template lists no stored credential kinds"
+        assert _review_reasons(w, "RESTARTED") == [
+            ("byos/codex/team", "workspace", f"lane_secret ({why})")
+        ]
+        assert _review_reasons(w, "UNTOUCHED") == []  # no person took it: no run is bound
+        said = f"this review runs on the lane's secret, as {why}"
+        for item, times in (("RESTARTED", 1), ("UNTOUCHED", 0)):
+            got = _as(w, folk["alice"][1], "GET", f"/items/{item}/runs")
+            (stay,) = [r for r in got.body["items"] if r["state"] == "reviewing"]
+            log = _as(w, folk["alice"][1], "GET", f"/items/{item}/log?dispatch={stay['dispatch']}")
+            assert log.status == 200, log.body
+            assert [line["text"] for line in log.body["lines"]].count(said) == times, item
+
+    _reviewed(tmp_path, SECRETS_ONLY, lambda w, folk: None, ["RESTARTED", "UNTOUCHED"], check)
+
+
+@requires_postgres
+@pytest.mark.parametrize("by", ["personal", "stage_pin", "item_pin"])
+def test_a_personal_or_pinned_credential_the_template_does_not_list_still_stops(
+    tmp_path: Any, by: str
+) -> None:
+    """CASE 2: the same template, the review resolved to alice's personal credential, or to the
+    workspace's by a stage or an item pin: no review Job, with the reason it has today."""
+
+    def prepare(w: Any, folk: People) -> None:
+        alice, token = folk["alice"]
+        if by == "personal":
+            _personal(w, alice, token, "codex", "subscription")
+        elif by == "stage_pin":
+            _setting(w, folk["olivia"][1], "/credential-settings/review", "byos/codex/team")
+        else:
+            _setting(w, token, "/items/STOPS/credential-settings", "byos/codex/team")
+
+    def check(w: Any, folk: People) -> None:
+        assert _review_stop(w, "STOPS") == (
+            "no review Job: the review stage run resolved to a byos/codex credential, and"
+            " kernel.worker.providers.codex runs on none of that kind"
+        )
+        assert {(step, why) for _, step, why in _review_reasons(w, "STOPS")} == {(by, None)}
+
+    _reviewed(tmp_path, SECRETS_ONLY, prepare, ["STOPS"], check)
+
+
+@requires_postgres
+def test_a_template_that_lists_other_kinds_still_stops(tmp_path: Any) -> None:
+    """CASE 3: the codex template lists byok/openai, not the byos/codex the run resolved to:
+    no review Job, with the reason it has today."""
+
+    def check(w: Any, folk: People) -> None:
+        assert _review_stop(w, "STOPS") == (
+            "no review Job: the review stage run resolved to a byos/codex credential, and"
+            " kernel.worker.providers.codex runs on none of that kind"
+        )
+        assert {(s, why) for _, s, why in _review_reasons(w, "STOPS")} == {("workspace", None)}
+
+    codex = SECRETS_ONLY + 'credentials = ["byok/openai"]\n'
+    _reviewed(tmp_path, codex, lambda w, folk: None, ["STOPS"], check)

@@ -66,8 +66,10 @@ its value), the step and the reason on the run.
 into building, fixing or reviewing): the run of that stay is bound by the person's granted
 request that sent the item there, else inherits the item's latest run, else is bound to the
 principal who admitted the item (its `start`); then it is resolved, and the resolution goes on
-the transition. A run whose action was taken by no principal of the workspace (a bearer token
-of a role binding) gets no binding.
+the transition. When the run resolved to the workspace's credential and its stage's provider
+template lists no stored credential kind, its Job runs on the lane's secret, and the run's
+`credential_reason` then says so (`LANE_SECRET`). A run whose action was taken by no principal
+of the workspace (a bearer token of a role binding) gets no binding.
 
 The workspace-shared registry follows the credential store: the credential API registers what
 it writes, a subscription sign-in what it completes, and `sync_shared` (the API service at
@@ -1298,6 +1300,10 @@ def resolve_run(
 
 # --- the run path ---------------------------------------------------------------------------
 
+#: The reason, with why, of a run that resolved to the workspace's credential and whose Job runs
+#: on the lane's secret (`ResolvedRuns.on_lane_secret`): the one reason beside a credential.
+LANE_SECRET = "lane_secret"
+
 #: The action a person's granted request binds a run of each stage by.
 REQUEST_ACTION: Mapping[str, str] = {"build": "retry", "fix": "fix", "review": "review_start"}
 
@@ -1398,17 +1404,17 @@ def record_stage_run(
     return run, resolve_run(conn, run.id, secrets=secrets)
 
 
-def resolved_runs(
-    connect: Callable[[], Any],
-) -> Callable[[str, str, str, int], dict[str, Any] | None]:
-    """The launcher's `resolved` (sortyard.lane.worker): what the run of a stay (tenant, item,
-    stage, dispatch) resolved to when its transition was recorded (`record_stage_run`): its
+class ResolvedRuns:
+    """The launcher's `resolved` (sortyard.lane.worker): called, what the run of a stay (tenant,
+    item, stage, dispatch) resolved to when its transition was recorded (`record_stage_run`): its
     `credential_id`, `credential_scope`, `credential_step`, `credential_reason` and the bound
-    `principal_id`; None when
-    the stay has no run, or it was never resolved."""
+    `principal_id`; None when the stay has no run, or it was never resolved."""
 
-    def resolved(tenant: str, item: str, stage: str, dispatch: int) -> dict[str, Any] | None:
-        with connect() as conn:
+    def __init__(self, connect: Callable[[], Any]) -> None:
+        self._connect = connect
+
+    def __call__(self, tenant: str, item: str, stage: str, dispatch: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT credential_id, credential_scope, credential_step, credential_reason,"
                 " principal_id FROM sortyard.run_binding WHERE id = %s"
@@ -1426,7 +1432,20 @@ def resolved_runs(
         )
         return dict(zip(keys, row, strict=True))
 
-    return resolved
+    def on_lane_secret(self, tenant: str, item: str, stage: str, dispatch: int, why: str) -> None:
+        """Record on the run, as its reason (`LANE_SECRET`), that its Job runs on the lane's
+        secret and why. What it resolved to stays as resolved: the workspace's credential."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sortyard.run_binding SET credential_reason = %s"
+                " WHERE id = %s AND credential_step = 'workspace'",
+                [f"{LANE_SECRET} ({why})", run_id_of(tenant, item, stage, dispatch)],
+            )
+
+
+def resolved_runs(connect: Callable[[], Any]) -> ResolvedRuns:
+    """The launcher's `resolved`, on this database."""
+    return ResolvedRuns(connect)
 
 
 #: The service account a stage run's worker Job acts as (the `sortyard-worker` entry point):
