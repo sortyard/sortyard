@@ -3,7 +3,7 @@
 
 It accepts only the headless command line the estate agent is meant to use (the flags of the
 legacy estate worker, k3s-harness control-plane/mh_worker.py, checked against `claude --help` of
-Claude Code 2.1.331), checks the environment a real run needs, and then plays the behaviour
+Claude Code 2.1.331 and 2.1.354), checks the environment a real run needs, and then plays the behaviour
 named by FAKE_CLAUDE_PLAY. Anything off that contract exits 64 with the reason on standard
 error and in FAKE_CLAUDE_LOG/refused, so a test cannot pass on a command line Claude Code
 would not have been given.
@@ -89,7 +89,7 @@ def wait_for(path, seconds=20):
 
 
 def bash_tool(command):
-    """Run `command` the way Claude Code 2.1.331's Bash tool runs one when
+    """Run `command` the way Claude Code's Bash tool (2.1.331, and 2.1.354 alike) runs one when
     CLAUDE_CODE_SHELL_PREFIX is set: `bash -c -l "<prefix> '<command line>'"`, where the command
     line sources Claude Code's shell snapshot (in its configuration directory), runs the command
     and writes the working directory to a file in CLAUDE_CODE_TMPDIR, which Claude Code reads

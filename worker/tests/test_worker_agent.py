@@ -738,6 +738,78 @@ class BuildAndFix(Case):
         self.assertIn("is not", (self.log / "refused").read_text())
 
 
+class ClaudeCodePin(Case):
+    """sy-worker-claude-code-opus-5-6: the worker image holds Claude Code 2.1.354, which resolves
+    the alias `opus` that build and fix pass to claude-opus-5-6 (2.1.331 resolved it to
+    claude-opus-5-5). The alias is passed as given; no model id is named by the worker."""
+
+    PIN = "2.1.354"
+    PLATFORMS = (
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-arm64",
+        "linux-arm64-musl",
+        "linux-x64",
+        "linux-x64-musl",
+        "win32-arm64",
+        "win32-x64",
+    )
+
+    def test_case_1_the_manifest_the_lock_and_the_readme_name_the_pin(self):
+        manifest = json.loads((WORKER / "tools" / "package.json").read_text())
+        lock = json.loads((WORKER / "tools" / "package-lock.json").read_text())
+        name = "@anthropic-ai/claude-code"
+        self.assertEqual(manifest["dependencies"][name], self.PIN)
+        self.assertEqual(lock["packages"][""]["dependencies"][name], self.PIN)
+        entry = lock["packages"][f"node_modules/{name}"]
+        self.assertEqual(entry["version"], self.PIN)
+        self.assertEqual(
+            entry["resolved"], f"https://registry.npmjs.org/{name}/-/claude-code-{self.PIN}.tgz"
+        )
+        # Every platform package Claude Code names, at the same version with its own hash.
+        self.assertEqual(
+            entry["optionalDependencies"],
+            {f"{name}-{platform}": self.PIN for platform in self.PLATFORMS},
+        )
+        for platform in self.PLATFORMS:
+            native = lock["packages"][f"node_modules/{name}-{platform}"]
+            self.assertEqual(native["version"], self.PIN, platform)
+            self.assertEqual(
+                native["resolved"],
+                f"https://registry.npmjs.org/{name}-{platform}/-/claude-code-{platform}-{self.PIN}.tgz",
+            )
+            self.assertRegex(native["integrity"], r"^sha512-[A-Za-z0-9+/]{86}==$", platform)
+        # Codex and pnpm are left as they were.
+        self.assertEqual(manifest["dependencies"]["@openai/codex"], "0.172.0")
+        self.assertEqual(manifest["dependencies"]["pnpm"], "10.28.2")
+        readme = (WORKER / "README.md").read_text()
+        self.assertIn(f"| Claude Code | {self.PIN} (`{name}`, exact", readme)
+        self.assertIn(f"Claude Code {self.PIN} then runs every Bash command", readme)
+        # The image build checks the installed `claude` is the locked version.
+        dockerfile = (WORKER / "Dockerfile").read_text()
+        self.assertIn(
+            f'test "$(claude --version | cut -d\' \' -f1)" = "$(want {name})"', dockerfile
+        )
+
+    def run_with_opus(self, mode):
+        start = self.checkout(mode)
+        done = self.run_agent(mode, "edit", "--model", "opus", FAKE_CLAUDE_MODEL="opus")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_fake_accepted()
+        self.assertEqual(len(self.commits_since(start)), 1)
+
+    def test_case_3_a_build_passes_opus_unchanged(self):
+        self.run_with_opus("build")
+
+    def test_case_3_a_fix_passes_opus_unchanged(self):
+        self.run_with_opus("fix")
+
+    def test_case_3_no_model_id_is_hard_coded(self):
+        # Build and fix choose no model of their own: the alias they are given is passed on.
+        code = (WORKER / "agent.py").read_text()
+        self.assertNotRegex(code, r"claude-(?:opus|sonnet|haiku|fable)-\d")
+
+
 class Spec(Case):
     """The spec stage (sortyard SY-DEC-045): Codex reads the repository read-only, as a review
     does, and answers with the item's spec of record, or why the ask needs a person."""
