@@ -122,6 +122,7 @@ import math
 import os
 import pathlib
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -205,6 +206,7 @@ TAIL = 300  # characters of output quoted in a failure reason
 DIFF_LIMIT = 150_000  # characters of diff put in a review prompt; the rest is read with git
 OUTPUT_LIMIT = 32 << 20  # bytes of Claude Code's output kept: its result event, whole, at the end
 LINE_LIMIT = 4 << 20  # bytes of one event line read for progress; a longer line is skipped
+NOTICE_WAIT = 2.0  # seconds a notice waits for standard error to take it (`notice`)
 SLICE = 0.2  # seconds of Claude Code's output read at a time: its tokens are counted between
 # Claude Code's own tools, shown by name in the progress lines; any other name (an MCP server's,
 # or one the repository could have shaped) is shown as `other`.
@@ -806,11 +808,37 @@ def tail(text: str) -> str:
     return scrub(text.strip())[-TAIL:]
 
 
+def notice(text: str, wait: float = NOTICE_WAIT, out: Any = None) -> None:
+    """Say `text` on standard error, scrubbed, without ever being held by it: the container's
+    log may not be taken for a while, or at all, and a write that waits for it would keep this
+    command from stopping Claude Code, from committing its work and from exiting, until the
+    worker kills it and the work is lost (R5). What there is no room for within `wait` seconds
+    is not said. Every line of a build or a fix once Claude Code runs goes through here."""
+    out = out or sys.stderr
+    try:
+        said = scrub(text) + "\n"
+        try:
+            where = out.fileno()
+        except (AttributeError, OSError, ValueError):  # not a file: nothing to wait for
+            out.write(said)
+            return
+        data = said.encode(getattr(out, "encoding", None) or "utf-8", "replace")
+        until = time.monotonic() + wait
+        room = select.poll()
+        room.register(where, select.POLLOUT)
+        while data and room.poll(max(0.0, until - time.monotonic()) * 1000):
+            # A pipe that has room takes this many bytes without waiting.
+            data = data[os.write(where, data[: select.PIPE_BUF]) :]
+    except (OSError, ValueError):
+        pass  # nobody reads it any more
+
+
 class Progress:
     """Claude Code's events, read as they come (the `echo` of `AttestedOutput`): one line on
     standard error for each tool call and each compaction, which the worker's kept log and the
     container's log show while it runs (I123: nobody can tell working from looping or stuck
-    otherwise), and the run's counts for the worker's stats.
+    otherwise), and the run's counts for the worker's stats. A line the log has no room for is
+    left out, not waited for (`notice`).
 
     A line says only the seconds since the start, the turn, the tool (a name of `TOOLS`, else
     `other`) and the compactions so far: nothing Claude Code or the repository wrote, so no text
@@ -861,11 +889,8 @@ class Progress:
     def say(self, what: str) -> None:
         seconds = int(self._clock() - self._began)
         with contextlib.suppress(Exception):
-            print(
-                scrub(f"estate-agent: progress +{seconds}s turn {self.turns} {what}"),
-                file=self._out or sys.stderr,
-                flush=True,
-            )
+            line = f"estate-agent: progress +{seconds}s turn {self.turns} {what}"
+            notice(line, wait=0.0, out=self._out)
 
     def _event(self, line: bytes) -> None:
         try:
@@ -1099,11 +1124,7 @@ def write_stats(found: Mapping[str, int]) -> None:
     try:
         pathlib.Path(path).write_text(json.dumps(dict(found)))
     except Exception as error:
-        print(
-            f"estate-agent: the run's stats were not written: {type(error).__name__}",
-            file=sys.stderr,
-            flush=True,
-        )
+        notice(f"estate-agent: the run's stats were not written: {type(error).__name__}")
 
 
 # The clone's own configuration is writable by code Claude Code runs, and git runs this command's
@@ -1417,8 +1438,8 @@ def run_attested(
 
 def hear_queued(child: subprocess.Popen[bytes], output: AttestedOutput, heard: Any) -> None:
     """Kill an agent whose output was not read to its end, and give `heard` what it had queued:
-    a result among it says the run's tokens. Dead, it queues no more, so this reads all of it
-    however slowly the echo is taken; it is not reaped before, or its pieces would no longer
+    a result among it says the run's tokens. Dead, it queues no more, so this reads all of it,
+    and the echo never waits for the log (`notice`); it is not reaped before, or its pieces would no longer
     be known as its own. Nothing here may keep the tree from being killed after it."""
     with contextlib.suppress(OSError):
         os.killpg(child.pid, signal.SIGKILL)
@@ -1474,13 +1495,9 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
             )
             write_stats(found)
         except Exception as error:
-            print(
-                f"estate-agent: the run's stats were not kept: {type(error).__name__}",
-                file=sys.stderr,
-                flush=True,
-            )
+            notice(f"estate-agent: the run's stats were not kept: {type(error).__name__}")
     if complained.strip():
-        print(scrub(complained.rstrip()), file=sys.stderr, flush=True)
+        notice(complained.rstrip())
     if result is None:
         plain = plain_lines(said)
         if status != 0:  # Claude Code's own attested output, never its stderr
@@ -1750,7 +1767,7 @@ def work(mode: str, brief: str, model: str, limit: float) -> int:
         # stopped run's work is kept however Claude Code ended (R5).
         if not _STOPS["signum"]:
             raise
-        print(scrub(f"estate-agent: {error}"), file=sys.stderr, flush=True)
+        notice(f"estate-agent: {error}")
         stopped = Stopped(_STOPS["signum"])
     _STOPS["defer"] = True  # a stop from here on is recorded: the commit and its guards finish
     seal_git()
@@ -2109,7 +2126,7 @@ def main(argv: list[str] | None = None) -> int:
             return spec(brief, auth, args.limit, args.mode)
         return work(args.mode, brief, args.model, args.limit)
     except AgentError as error:
-        print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)
+        notice(f"estate-agent: {args.mode} failed: {error}")
         if isinstance(error, Capacity):  # the worker reads this last line (SORTYARD-258)
             print(json.dumps({"capacity": {"reset": error.reset}}), flush=True)
         if isinstance(error, Refused) and args.mode == "review":  # the worker reads this line

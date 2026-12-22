@@ -147,6 +147,10 @@ TOKEN_PLAYS = (
     "result-overlong",
     "result-queued-at-limit",
     "result-queued-in-grace",
+    "log-full-ends",
+    "log-full-fails",
+    "log-full-hangs",
+    "log-full-stopping",
 )
 
 
@@ -532,26 +536,49 @@ def play_it():
             print(result_lines("Done.", usage=first, padding="x" * (5 << 20)), flush=True)
             sys.exit(0)
         if play == "result-queued-at-limit":
-            # The test stops the reader at the tool call's progress line, then the result comes.
+            # The test holds the command, then the result comes.
             (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
             wait_for(LOG / "go")
-            print(tool_use("msg_q1", "Bash", 1), flush=True)
-            time.sleep(0.3)  # read by then, on its own
+            print(tool_result(1, "x" * 100_000), flush=True)  # more than one read takes
             print(result_lines("Done.", usage=first), flush=True)
             (LOG / "queued").write_text("queued")
             time.sleep(60)
         if play == "result-queued-in-grace":
-            # Asked to stop, it writes a tool call, whose progress line stops the reader, then
-            # its result; and it does not end by itself.
+            # Asked to stop, it says so, and once the test holds the command writes its result;
+            # it does not end by itself.
             def stopping(_signum, _frame):
-                print(tool_use("msg_q1", "Bash", 1), flush=True)
-                time.sleep(0.3)  # read by then, on its own
+                (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
+                wait_for(LOG / "go")
+                print(tool_result(1, "x" * 100_000), flush=True)  # more than one read takes
                 print(result_lines("Done.", usage=first), flush=True)
                 (LOG / "queued").write_text("queued")
 
             signal.signal(signal.SIGTERM, stopping)
+            time.sleep(60)
+            time.sleep(60)
+        if play.startswith("log-full-"):
+            # Work, then more tool calls than a full log takes the lines of, then the result:
+            # at once, or as it is asked to stop; and it ends, fails or hangs.
+            def busy(*_):
+                for number in range(200):
+                    print(tool_use(f"msg_f{number}", "Bash", number), flush=True)
+                print(result_lines("Done.", usage=first), flush=True)
+                (LOG / "queued").write_text("queued")
+
+            if play == "log-full-stopping":
+                signal.signal(signal.SIGTERM, busy)
+            pathlib.Path("work.txt").write_text("half done\n")
             (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
             wait_for(LOG / "go")
+            if play != "log-full-stopping":
+                busy()
+            if play == "log-full-ends":
+                print("complaint\n" * 20000, file=sys.stderr, flush=True)
+                sys.exit(0)
+            if play == "log-full-fails":
+                os.kill(os.getppid(), signal.SIGTERM)
+                sys.exit(1)
+            time.sleep(60)
             time.sleep(60)
         # A background command ends after the first answer: Claude Code goes on and writes a
         # second result, whose `usage` is of its own part and `modelUsage` of the run so far

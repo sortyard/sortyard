@@ -1954,50 +1954,59 @@ class Progress(Case):
         stats = json.loads(self.stats_file().read_text())
         self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST_AND_MESSAGE)
 
-    def assert_queued_result_counted(self, play, limit, ends, busy, stop=False):
-        """The command, busy because its log is not taken, has a result queued that it has not
-        read when the run is ended; `busy` seconds later its log is taken again."""
+    @contextlib.contextmanager
+    def running(self, play, limit, log):
+        """A build of `play`, its standard error `log`, once the stand-in says it is there."""
         self.checkout("build")
         self.stats_file().unlink(missing_ok=True)
         for name in ("pids", "go", "queued"):
             (self.log / name).unlink(missing_ok=True)
-        taken, log = os.pipe()
-        with (
-            os.fdopen(taken, "rb") as reader,
-            subprocess.Popen(
-                self.agent_argv("build", str(limit)),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=log,
-                cwd=self.clone,
-                env=self.agent_env("build", play, SORTYARD_STATS_FILE=str(self.stats_file())),
-            ) as process,
-        ):
+        with subprocess.Popen(
+            self.agent_argv("build", str(limit)),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            cwd=self.clone,
+            env=self.agent_env("build", play, SORTYARD_STATS_FILE=str(self.stats_file())),
+        ) as process:
             try:
                 process.stdin.write(brief_text("build").encode())
                 process.stdin.close()
                 self.fake_pids()
-                os.set_blocking(log, False)
-                with contextlib.suppress(BlockingIOError):
-                    while True:
-                        os.write(log, b"\n")
-                os.set_blocking(log, True)
-                os.close(log)
-                (self.log / "go").write_text("go")
-                deadline = time.monotonic() + 15
-                while not (self.log / "queued").exists():
-                    self.assertLess(time.monotonic(), deadline, "no result was queued")
-                    time.sleep(0.02)
-                if stop:
-                    process.send_signal(signal.SIGTERM)
-                time.sleep(busy)
-                err = reader.read().decode().strip()
-                self.assertEqual(process.wait(timeout=30), 124, err)
+                yield process
             finally:
                 process.kill()
+
+    def wait_queued(self):
+        deadline = time.monotonic() + 15
+        while not (self.log / "queued").exists():
+            self.assertLess(time.monotonic(), deadline, "no result was queued")
+            time.sleep(0.02)
+
+    def assert_first_counted(self):
         self.assert_fake_accepted()
         stats = json.loads(self.stats_file().read_text())
         self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST)
+
+    def assert_queued_result_counted(self, play, limit, ends, held, stop=False):
+        """The command is held (SIGSTOP) while a result is queued, so it has not read it when
+        the run is ended; it goes on `held` seconds later."""
+        with (
+            tempfile.TemporaryFile() as log,
+            self.running(play, limit, log) as process,
+        ):
+            process.send_signal(signal.SIGSTOP)
+            (self.log / "go").write_text("go")
+            self.wait_queued()
+            if stop:
+                process.send_signal(signal.SIGTERM)
+            time.sleep(held)
+            process.send_signal(signal.SIGCONT)
+            status = process.wait(timeout=30)
+            log.seek(0)
+            err = log.read().decode()
+        self.assertEqual(status, 124, err)
+        self.assert_first_counted()
         self.assertIn(ends, err)
 
     def test_a_result_queued_when_the_run_is_ended_is_counted(self):
@@ -2006,15 +2015,60 @@ class Progress(Case):
         # Code is given its grace to stop, and when the worker stops the command.
         past = "ran past the time limit"
         with self.subTest("at the limit"):  # counted from before the stand-in began
-            self.assert_queued_result_counted("result-queued-at-limit", 4, past, busy=4)
+            self.assert_queued_result_counted("result-queued-at-limit", 4, past, held=4)
         with self.subTest("in the grace"):
             self.assert_queued_result_counted(
-                "result-queued-in-grace", 4, past, busy=agent.GRACE + 1
+                "result-queued-in-grace", 2, past, held=agent.GRACE + 1
             )
         with self.subTest("stopped by the worker"):
             self.assert_queued_result_counted(
-                "result-queued-at-limit", 20, "stopped by signal 15", busy=1, stop=True
+                "result-queued-at-limit", 20, "stopped by signal 15", held=0.5, stop=True
             )
+
+    def test_work_is_committed_and_tokens_counted_when_the_log_is_never_taken(self):
+        # must_catch: a line on standard error waiting for a full log, before the work was
+        # committed or the command had exited, until the worker killed it and the work was lost:
+        # however the run ends, with no room in the log at all or with room for a few lines.
+        cases = (
+            # play, limit, whether the worker stops it, its exit status
+            ("log-full-ends", 20, False, 0),
+            ("log-full-fails", 20, False, 124),  # stopped as Claude Code failed
+            ("log-full-hangs", 4, False, 124),
+            ("log-full-hangs", 20, True, 124),
+            ("log-full-stopping", 3, False, 124),
+        )
+        for play, limit, stop, want in cases:
+            for free in (0, 4096):
+                with self.subTest(play=play, stop=stop, free=free):
+                    self.assert_kept_with_the_log_full(play, limit, stop, want, free)
+
+    def assert_kept_with_the_log_full(self, play, limit, stop, want, free):
+        taken, log = os.pipe()
+        try:
+            with self.running(play, limit, log) as process:
+                os.set_blocking(log, False)
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(log, b"\n" * 4096)
+                os.set_blocking(log, True)
+                if free:
+                    os.read(taken, free)
+                (self.log / "go").write_text("go")
+                if stop:
+                    self.wait_queued()
+                    time.sleep(0.5)  # the command is at its lines by then
+                    process.send_signal(signal.SIGTERM)
+                try:
+                    status = process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    self.fail("the command was held by its full log")
+        finally:
+            os.close(log)
+            os.close(taken)
+        self.assertEqual(status, want)
+        self.assertEqual(self.git("show", "HEAD:work.txt"), "half done")
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), BRANCH)
+        self.assert_first_counted()
 
     def test_a_result_too_long_to_read_still_ends_its_part(self):
         # Its own part counts what its messages showed; the next result covers only the next.
