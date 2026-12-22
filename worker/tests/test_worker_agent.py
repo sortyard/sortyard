@@ -1836,26 +1836,82 @@ class Progress(Case):
 
     TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
+    # What the stand-in's first result says, and that with the one message after it.
+    FIRST, FIRST_AND_MESSAGE = [7, 500, 31000, 2500], [10, 540, 46000, 3700]
+
+    def assert_tokens(self, play, want, status=0, limit="20"):
+        self.checkout("build")
+        self.stats_file().unlink(missing_ok=True)
+        done = self.run_agent(
+            "build", play, limit=limit, SORTYARD_STATS_FILE=str(self.stats_file())
+        )
+        self.assertEqual(done.returncode, status, done.stderr)
+        self.assert_fake_accepted()
+        stats = json.loads(self.stats_file().read_text())
+        self.assertEqual([stats[name] for name in self.TOKENS], want)
+        return done
+
     def test_a_run_with_two_results_reports_the_tokens_of_the_whole_run(self):
         # must_catch: a 32-minute build that reported 6 input and 779 output tokens, those of
-        # its last result event alone.
-        self.checkout("build")
-        done = self.run_agent("build", "two-results", SORTYARD_STATS_FILE=str(self.stats_file()))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assert_fake_accepted()
-        self.assertIn("Done after the tests.", done.stdout)
-        stats = json.loads(self.stats_file().read_text())
-        self.assertEqual([stats[name] for name in self.TOKENS], [106, 780, 120000, 7400])
+        # its last result event alone; and a first result past the output that is kept.
+        for play in ("two-results", "results-far-apart"):
+            with self.subTest(play=play):
+                done = self.assert_tokens(play, [107, 1200, 121000, 7500])
+                self.assertIn("Done after the tests.", done.stdout)
 
-    def test_messages_after_the_last_result_are_counted_too(self):
+    def test_a_run_with_one_result_reports_its_tokens_however_its_line_comes(self):
+        # must_catch: messages counted again beside the result that covers them, when its line
+        # has no line feed or is longer than the progress lines are read from.
+        for play in ("result-no-newline", "result-overlong"):
+            with self.subTest(play=play):
+                self.assert_tokens(play, self.FIRST)
+
+    def test_a_result_and_the_messages_after_it_are_counted_however_the_run_ends(self):
+        # must_catch: a run that ends with no answer losing what its earlier result said.
+        for play, status, limit in (("result-then-crash", 1, "20"), ("result-then-hang", 124, "2")):
+            with self.subTest(play=play):
+                self.assert_tokens(play, self.FIRST_AND_MESSAGE, status, limit)
+
+    def test_a_result_is_counted_when_the_worker_stops_the_command(self):
         self.checkout("build")
-        done = self.run_agent(
-            "build", "result-then-crash", SORTYARD_STATS_FILE=str(self.stats_file())
+        process = subprocess.Popen(
+            self.agent_argv("build"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            cwd=self.clone,
+            env=self.agent_env(
+                "build", "result-then-hang", SORTYARD_STATS_FILE=str(self.stats_file())
+            ),
         )
-        self.assertEqual(done.returncode, 1, done.stderr)
+        try:
+            process.stdin.write(brief_text("build").encode())
+            process.stdin.close()
+            process.stdin = None  # closed: communicate must not flush it
+            self.fake_pids()  # it has written its result and the message after it
+            process.send_signal(signal.SIGTERM)
+            _out, err = process.communicate(timeout=30)
+        finally:
+            process.kill()
+        self.assertEqual(process.returncode, 124, err)
         stats = json.loads(self.stats_file().read_text())
-        # The result's own (6, 30000) and the one message after it (3, 15000).
-        self.assertEqual((stats["input_tokens"], stats["cache_read_tokens"]), (9, 45000))
+        self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST_AND_MESSAGE)
+
+    def test_a_result_too_long_to_read_still_ends_its_part(self):
+        # Its own part counts what its messages showed; the next result covers only the next.
+        def line(kind, tokens, **more):
+            usage = {"usage": {"output_tokens": tokens}}
+            body = {"message": {"id": f"m{tokens}", **usage}} if kind == "assistant" else usage
+            return json.dumps({"type": kind, **body, **more}).encode() + b"\n"
+
+        said = line("assistant", 40) + line("result", 100, result="x" * 2000)
+        said += line("assistant", 5) + line("result", 70)
+        for size in (len(said), 7):  # in one read, and in many
+            with self.subTest(size=size), mock.patch.object(agent, "OUTPUT_LIMIT", 1000):
+                tokens = agent.Tokens()
+                for at in range(0, len(said), size):
+                    tokens.write(said[at : at + size])
+                self.assertEqual(tokens.total()["output_tokens"], 110)
 
     def test_a_run_stopped_at_its_limit_still_leaves_what_was_seen(self):
         # The stuck case the direction is about: its counts reach the span though no result came.
@@ -1868,7 +1924,7 @@ class Progress(Case):
         stats = json.loads(self.stats_file().read_text())
         self.assertEqual((stats["turns"], stats["tool_calls"], stats["compactions"]), (3, 3, 1))
         # The usage its messages carried, though no result came: three messages of the fake.
-        self.assertEqual((stats["input_tokens"], stats["cache_read_tokens"]), (9, 45000))
+        self.assertEqual([stats[name] for name in self.TOKENS], [9, 120, 45000, 3600])
         self.assertIn("compaction 1", done.stderr)
         self.assertNotIn(TOKEN, done.stderr)
 
@@ -1966,7 +2022,7 @@ class Progress(Case):
         self.result(progress, "b")  # git: 3 s
         now[0] = 400.0
         self.result(progress, "a")  # the suite: 300 s
-        stats = progress.stats([], 300.0)
+        stats = progress.stats(None, 300.0)
         self.assertEqual((stats["cmd_pytest_all_calls"], stats["cmd_pytest_all_seconds"]), (1, 300))
         self.assertEqual((stats["cmd_git_calls"], stats["cmd_git_seconds"]), (1, 3))
         self.assertEqual((stats["cmd_pytest_all_failed"], stats["cmd_git_failed"]), (0, 0))
@@ -1982,7 +2038,7 @@ class Progress(Case):
         self.result(progress, "a", failed=True)
         self.result(progress, "c")
         self.result(progress, "a", failed=True)  # a second result for one call counts nothing
-        stats = progress.stats([], 1.0)
+        stats = progress.stats(None, 1.0)
         self.assertEqual((stats["cmd_pytest_all_calls"], stats["cmd_pytest_all_failed"]), (2, 1))
         self.assertEqual(
             (stats["cmd_pytest_files_calls"], stats["cmd_pytest_files_failed"]), (1, 1)
@@ -1995,7 +2051,7 @@ class Progress(Case):
         now[0] = 50.0
         progress.stop()  # the run ended here; what follows is cleanup
         now[0] = 90.0
-        stats = progress.stats([], 90.0)
+        stats = progress.stats(None, 90.0)
         self.assertEqual(stats["cmd_pytest_all_seconds"], 50)
 
     def test_a_call_dropped_past_the_limit_keeps_the_time_it_had(self):
@@ -2005,7 +2061,7 @@ class Progress(Case):
         now[0] = 30.0
         for number in range(agent.PENDING_LIMIT):  # the first is dropped by the last of these
             self.bash(progress, f"c{number}", "ls", f"m{number + 1}")
-        stats = progress.stats([], 30.0)
+        stats = progress.stats(None, 30.0)
         self.assertEqual(stats["cmd_pytest_all_seconds"], 30)
         self.assertLessEqual(len(progress._timing), agent.PENDING_LIMIT)
 
@@ -2019,7 +2075,7 @@ class Progress(Case):
             self.bash(progress, f"c{number}", "ls", f"m{number + 1}")
         self.result(progress, "first", failed=True)
         self.result(progress, "first", failed=True)  # a second result counts nothing
-        stats = progress.stats([], 1.0)
+        stats = progress.stats(None, 1.0)
         self.assertEqual(stats["cmd_pytest_all_failed"], 1)
 
     def test_a_tool_name_outside_claude_codes_own_is_shown_as_other(self):

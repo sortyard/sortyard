@@ -73,7 +73,9 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   span. The tokens are those of the whole run: Claude Code goes on after its answer when a
   background command ends, and then writes another `result` event, whose `usage` covers only
   the part since the one before, so the `usage` of all of them is added up (and the messages'
-  own, for messages no `result` event covers). The answer is
+  own, for messages no `result` event covers). They are counted from Claude Code's attested
+  output as it is read, so a run stopped at its limit or by the worker, or one that wrote more
+  than the 32 MiB kept for the answer, counts every `result` event it wrote. The answer is
   the last `result` event of Claude Code's own output. Then it
   commits whatever the agent left uncommitted on the checked-out branch. That commit leaves out
   new files under `node_modules`, `.pnpm-store`, `.turbo`, `__pycache__`, `.pytest_cache` and
@@ -454,7 +456,8 @@ stand-in of the Messages API (no real model, no network), beside 2.1.331:
   with two and with three `result` events: each event's `usage` was the sum of the messages since
   the event before it, and only `modelUsage` and `total_cost_usd` covered the run so far. An
   `assistant` event carries the usage its message started with, so its output tokens are too few;
-  a run stopped at its limit, which has only those, reports too few output tokens.
+  for the part after the last `result` event, a run stopped at its limit has only those, and
+  reports too few output tokens.
 
 ## Checked by running (2026-11-24)
 
