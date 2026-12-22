@@ -1954,11 +1954,13 @@ class Progress(Case):
         stats = json.loads(self.stats_file().read_text())
         self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST_AND_MESSAGE)
 
-    def test_a_result_queued_when_the_limit_passes_is_counted(self):
-        # must_catch: a result written in time but not read by the limit, because the command
-        # was busy, dropped for the usage of its messages. Busy here: its log is not taken.
+    def assert_queued_result_counted(self, play, limit, ends, busy, stop=False):
+        """The command, busy because its log is not taken, has a result queued that it has not
+        read when the run is ended; `busy` seconds later its log is taken again."""
         self.checkout("build")
-        limit = 4
+        self.stats_file().unlink(missing_ok=True)
+        for name in ("pids", "go", "queued"):
+            (self.log / name).unlink(missing_ok=True)
         taken, log = os.pipe()
         with (
             os.fdopen(taken, "rb") as reader,
@@ -1968,9 +1970,7 @@ class Progress(Case):
                 stdout=subprocess.DEVNULL,
                 stderr=log,
                 cwd=self.clone,
-                env=self.agent_env(
-                    "build", "result-queued-at-limit", SORTYARD_STATS_FILE=str(self.stats_file())
-                ),
+                env=self.agent_env("build", play, SORTYARD_STATS_FILE=str(self.stats_file())),
             ) as process,
         ):
             try:
@@ -1984,11 +1984,13 @@ class Progress(Case):
                 os.set_blocking(log, True)
                 os.close(log)
                 (self.log / "go").write_text("go")
-                deadline = time.monotonic() + limit
+                deadline = time.monotonic() + 15
                 while not (self.log / "queued").exists():
-                    self.assertLess(time.monotonic(), deadline, "no result before the limit")
+                    self.assertLess(time.monotonic(), deadline, "no result was queued")
                     time.sleep(0.02)
-                time.sleep(limit)  # the limit, counted from before the stand-in began, passes
+                if stop:
+                    process.send_signal(signal.SIGTERM)
+                time.sleep(busy)
                 err = reader.read().decode().strip()
                 self.assertEqual(process.wait(timeout=30), 124, err)
             finally:
@@ -1996,7 +1998,23 @@ class Progress(Case):
         self.assert_fake_accepted()
         stats = json.loads(self.stats_file().read_text())
         self.assertEqual([stats[name] for name in self.TOKENS], self.FIRST)
-        self.assertIn("ran past the time limit", err)
+        self.assertIn(ends, err)
+
+    def test_a_result_queued_when_the_run_is_ended_is_counted(self):
+        # must_catch: a result written in time but not read when the run is ended, because the
+        # command was busy, dropped for the usage of its messages: at the limit, while Claude
+        # Code is given its grace to stop, and when the worker stops the command.
+        past = "ran past the time limit"
+        with self.subTest("at the limit"):  # counted from before the stand-in began
+            self.assert_queued_result_counted("result-queued-at-limit", 4, past, busy=4)
+        with self.subTest("in the grace"):
+            self.assert_queued_result_counted(
+                "result-queued-in-grace", 4, past, busy=agent.GRACE + 1
+            )
+        with self.subTest("stopped by the worker"):
+            self.assert_queued_result_counted(
+                "result-queued-at-limit", 20, "stopped by signal 15", busy=1, stop=True
+            )
 
     def test_a_result_too_long_to_read_still_ends_its_part(self):
         # Its own part counts what its messages showed; the next result covers only the next.

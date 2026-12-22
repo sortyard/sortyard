@@ -1340,7 +1340,7 @@ def run_attested(
     with tempfile.TemporaryDirectory(dir=home / "tmp", prefix="run-") as scratch:
         files = {part: pathlib.Path(scratch) / part for part in ("in", "err")}
         files["in"].write_bytes(prompt.encode("utf-8", "replace"))
-        timed_out, said_bytes = False, b""
+        timed_out, drained, said_bytes = False, False, b""
         with (
             files["in"].open("rb") as stdin,
             files["err"].open("wb") as err,
@@ -1370,7 +1370,7 @@ def run_attested(
                         left = until - time.monotonic()
                         try:
                             piece = output.collect(child, timeout=max(0.0, min(SLICE, left)))
-                            ended = True
+                            ended = drained = True
                         except subprocess.TimeoutExpired as late:
                             piece = late.output or b""
                         if piece:
@@ -1387,11 +1387,11 @@ def run_attested(
                     timed_out = True
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGTERM)
-                    # What it had queued by the limit, and what it writes as it stops, is heard
-                    # too: a result among it says the run's tokens. The answer stays unread.
+                    # What it writes as it stops is heard too; the answer stays unread.
                     until, piece = time.monotonic() + GRACE, b""
                     try:
                         piece = output.collect(child, timeout=GRACE)
+                        drained = True
                         child.wait(timeout=max(0.0, until - time.monotonic()))
                     except subprocess.TimeoutExpired as late:
                         piece = late.output or piece
@@ -1402,6 +1402,9 @@ def run_attested(
                 # the agent started may still be running. A stop from here on is recorded, not
                 # raised: it must not cut this short, nor the commit of the work after it.
                 _STOPS["defer"] = True
+                if not drained:  # at the limit, its grace included, or stopped by a signal
+                    _stopped(echo)
+                    hear_queued(child, output, heard)
                 kill_tree(child)
                 if descendants():
                     raise Outlived(f"processes {name} started outlived it; nothing is kept")
@@ -1410,6 +1413,24 @@ def run_attested(
         said = said_bytes.decode("utf-8", "replace")
         complained = files["err"].read_bytes().decode("utf-8", "replace")
     return child.returncode, said, complained
+
+
+def hear_queued(child: subprocess.Popen[bytes], output: AttestedOutput, heard: Any) -> None:
+    """Kill an agent whose output was not read to its end, and give `heard` what it had queued:
+    a result among it says the run's tokens. Dead, it queues no more, so this reads all of it
+    however slowly the echo is taken; it is not reaped before, or its pieces would no longer
+    be known as its own. Nothing here may keep the tree from being killed after it."""
+    with contextlib.suppress(OSError):
+        os.killpg(child.pid, signal.SIGKILL)
+    piece = b""
+    try:
+        piece = output.collect(child, timeout=REAP)
+    except subprocess.TimeoutExpired as late:  # not dead yet: what it wrote until now
+        piece = late.output or b""
+    except OSError:
+        pass
+    if piece and heard is not None:
+        heard.write(piece)
 
 
 def _stopped(echo: Any) -> None:

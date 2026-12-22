@@ -146,6 +146,7 @@ TOKEN_PLAYS = (
     "result-no-newline",
     "result-overlong",
     "result-queued-at-limit",
+    "result-queued-in-grace",
 )
 
 
@@ -538,6 +539,19 @@ def play_it():
             time.sleep(0.3)  # read by then, on its own
             print(result_lines("Done.", usage=first), flush=True)
             (LOG / "queued").write_text("queued")
+            time.sleep(60)
+        if play == "result-queued-in-grace":
+            # Asked to stop, it writes a tool call, whose progress line stops the reader, then
+            # its result; and it does not end by itself.
+            def stopping(_signum, _frame):
+                print(tool_use("msg_q1", "Bash", 1), flush=True)
+                time.sleep(0.3)  # read by then, on its own
+                print(result_lines("Done.", usage=first), flush=True)
+                (LOG / "queued").write_text("queued")
+
+            signal.signal(signal.SIGTERM, stopping)
+            (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
+            wait_for(LOG / "go")
             time.sleep(60)
         # A background command ends after the first answer: Claude Code goes on and writes a
         # second result, whose `usage` is of its own part and `modelUsage` of the run so far
