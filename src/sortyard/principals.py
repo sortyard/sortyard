@@ -1033,6 +1033,43 @@ _IDENTITY = (
 )
 
 
+#: Who makes and revokes an identity by ``sortyard-api --create-identity`` and
+#: ``--revoke-identity``: the command, run by whoever holds the database, never the principal.
+IDENTITY_CREATOR = {"kind": "system", "id": "sortyard-api-create-identity"}
+IDENTITY_REVOKER = {"kind": "system", "id": "sortyard-api-revoke-identity"}
+
+
+def _record_identity(
+    conn: Conn,
+    actor: Member,
+    command: dict[str, str] | None,
+    identity_id: str,
+    *,
+    action: str,
+    transition: str,
+    before: dict[str, Any] | None,
+    after: dict[str, Any],
+) -> None:
+    """The paper trail of an identity's change: by its principal, or, made by ``command``, by
+    that system actor on behalf of the principal, flagged break-glass (SY-DEC-028 (4).3)."""
+    write = functools.partial(
+        store.record,
+        conn,
+        actor.workspace_id,
+        kind="acting_identity",
+        oid=identity_id,
+        action=action,
+        transition=transition,
+        before=before,
+        after=after,
+    )
+    if command is None:
+        write(actor=_actor(actor.principal_id))
+        return
+    with store.caller(command, {"kind": "principal", "id": actor.principal_id}, break_glass=True):
+        write(actor=command, channel="system")
+
+
 def _identity(row: Any) -> ActingIdentity:
     return ActingIdentity(row[0], row[1], row[2], row[3], row[4], frozenset(row[5]), row[6])
 
@@ -1057,10 +1094,17 @@ def _issuing(conn: Conn, actor: Member) -> Member:
 
 @_atomic
 def create_identity(
-    conn: Conn, actor: Member, kind: str, name: str, rights: Iterable[str]
+    conn: Conn,
+    actor: Member,
+    kind: str,
+    name: str,
+    rights: Iterable[str],
+    *,
+    command: dict[str, str] | None = None,
 ) -> ActingIdentity:
     """An acting identity of ``actor``'s principal. Its rights must be a subset of the
-    principal's: a wider set is refused, never clipped silently."""
+    principal's: a wider set is refused, never clipped silently. ``command`` is the system
+    actor that makes it for the principal, when the principal does not (`_record_identity`)."""
     actor = _issuing(conn, actor)
     wanted = frozenset(rights)
     unknown = sorted(wanted - set(ACTIONS))
@@ -1085,11 +1129,10 @@ def create_identity(
     ).fetchone()
     if inserted is None:
         raise store.conflict(f"the principal already has an identity named {name!r}", "exists")
-    store.record(
+    _record_identity(
         conn,
-        actor.workspace_id,
-        _actor(actor.principal_id),
-        "acting_identity",
+        actor,
+        command,
         made.id,
         action="create",
         transition="identity.created",
@@ -1106,6 +1149,45 @@ def get_identity(conn: Conn, workspace_id: str, identity_id: str) -> ActingIdent
     return None if row is None else _identity(row)
 
 
+def create_identity_by_command(
+    conn: Conn, principal_id: str, kind: str, name: str, rights: Iterable[str]
+) -> ActingIdentity:
+    """``sortyard-api --create-identity``: `create_identity` for a principal named by id alone,
+    in the workspace it is a member of. A member of several is refused: nothing names which."""
+    rows = conn.execute(
+        "SELECT workspace_id FROM sortyard.workspace_member WHERE principal_id = %s"
+        " ORDER BY workspace_id",
+        [principal_id],
+    ).fetchall()
+    if not rows:
+        raise store.not_found("member", principal_id)
+    if len(rows) > 1:
+        raise store.conflict(
+            f"principal {principal_id!r} is a member of several workspaces "
+            f"({', '.join(r[0] for r in rows)}): which one the identity is for is not known",
+            "ambiguous_workspace",
+        )
+    actor = member(conn, rows[0][0], principal_id)
+    if actor is None:
+        raise store.not_found("member", principal_id)
+    return create_identity(conn, actor, kind, name, rights, command=IDENTITY_CREATOR)
+
+
+def revoke_identity_by_command(conn: Conn, identity_id: str) -> ActingIdentity:
+    """``sortyard-api --revoke-identity``: `revoke_identity` for the identity's own principal.
+    One already revoked (as its principal's removal does) is left as it is."""
+    row = conn.execute(_IDENTITY + " WHERE id = %s", [identity_id]).fetchone()
+    if row is None:
+        raise store.not_found("acting identity", identity_id)
+    found = _identity(row)
+    if found.revoked_at is not None:
+        return found
+    actor = member(conn, found.workspace_id, found.principal_id)
+    if actor is None:
+        raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
+    return revoke_identity(conn, actor, identity_id, command=IDENTITY_REVOKER)
+
+
 def identities(conn: Conn, workspace_id: str, principal_id: str) -> list[ActingIdentity]:
     rows = conn.execute(
         _IDENTITY + " WHERE workspace_id = %s AND principal_id = %s ORDER BY created_at, id",
@@ -1115,8 +1197,11 @@ def identities(conn: Conn, workspace_id: str, principal_id: str) -> list[ActingI
 
 
 @_atomic
-def revoke_identity(conn: Conn, actor: Member, identity_id: str) -> ActingIdentity:
-    """Revoke one of the actor's own acting identities (removal revokes them all)."""
+def revoke_identity(
+    conn: Conn, actor: Member, identity_id: str, *, command: dict[str, str] | None = None
+) -> ActingIdentity:
+    """Revoke one of the actor's own acting identities (removal revokes them all). ``command``
+    is the system actor that does it for the principal, as for `create_identity`."""
     actor = _current(conn, actor)
     row = conn.execute(
         _IDENTITY + " WHERE workspace_id = %s AND id = %s FOR UPDATE",
@@ -1141,11 +1226,10 @@ def revoke_identity(conn: Conn, actor: Member, identity_id: str) -> ActingIdenti
         found.rights,
         row[0],
     )
-    store.record(
+    _record_identity(
         conn,
-        actor.workspace_id,
-        _actor(actor.principal_id),
-        "acting_identity",
+        actor,
+        command,
         identity_id,
         action="update",
         transition="identity.revoked",
