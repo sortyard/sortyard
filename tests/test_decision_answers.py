@@ -1544,17 +1544,33 @@ def checking_limit(seconds: int) -> str:
 
 @requires_postgres
 def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limit_goes_on(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Finding acceptance-not-user-flow (quarantine-does-not-unblock at the limit), through the
     running kernel service and the shipped workflow with a real checking deadline: the item's
     check fails on a registered flaky test and is re-run once; the re-run fails on it again,
     and no observer pass looks before the checking stay's deadline does. That deadline's look
     records the second strike (nothing re-run), quarantines the test, files its ticket, and the
-    item goes on to its review: never to a fix or a person."""
+    item goes on to its review: never to a fix or a person. Every look the service makes is
+    recorded as it is made (finding acceptance-not-user-flow, review run 6): the look that
+    moves the item out of checking is the deadline's, and no other look saw the second failure.
+    """
+    from sortyard.kernel.item import LIMIT_STATUS
+    from sortyard.lane.github import CiAdapter
     from sortyard.services import flake_registry
 
     item = "FLAKE-3"
+    looks: list[tuple[str, str | None, int]] = []  # (cause, outcome, failures posted by then)
+    posted = [0]
+    real = CiAdapter.observe
+
+    def watched(self: CiAdapter, call: Any) -> Any:
+        seen = real(self, call)
+        if call.get("item") == item and call.get("state") == "checking":
+            looks.append((str(call.get("cause")), seen.outcome, posted[0]))
+        return seen
+
+    monkeypatch.setattr(CiAdapter, "observe", watched)
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=checking_limit(20)) as w:
@@ -1569,6 +1585,7 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
                 (pull,) = [p for p in w.repo.pulls if p.open]
                 said = {"title": "test", "summary": "1 failed"}
                 w.fake.check(w.repo, str(pull.head), "test", "failure", output=said, log=FLAKE_LOG)
+                posted[0] += 1
 
             try:
                 await drive(w, service, lambda: w.states()[item] == "checking", "checking")
@@ -1587,6 +1604,14 @@ def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limi
             path = w.path(item)
             assert "fixing-checks" not in path and "decision" not in path, path
             assert len(w.repo.reruns) == 1  # nothing re-run at the deadline
+            # The deadline's look, and it alone, saw the second failure and moved the item on;
+            # no ordinary look after the second failure was posted read anything.
+            after = [look for look in looks if look[2] == 2]
+            assert after and after[-1] == (LIMIT_STATUS, "green", 2), looks
+            assert all(outcome is None for _, outcome, _ in after[:-1]), looks
+            assert [c for c, _, _ in after].count(LIMIT_STATUS) == 1, looks
+            moved = [look for look in looks if look[1] is not None]
+            assert moved == [(LIMIT_STATUS, "green", 2)], looks
             strikes, quarantined, ticket = registry_row_w(w)
             assert (strikes, quarantined) == (2, True) and ticket
 
