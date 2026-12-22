@@ -320,6 +320,52 @@ class Case(unittest.TestCase):
     def agent_argv(self, mode, limit="20", *args):
         return [sys.executable, str(AGENT), mode, *(["--limit", limit] if limit else []), *args]
 
+    def run_job(self, play, **env):
+        """A build Job's three containers (the real `sortyard-worker clone`, `agent` running this
+        command, and `push`) on a behaviour of the fake: push's result, and what each printed."""
+        unsafe = real_worker._privileged(pathlib.Path("/proc/self/status").read_text())
+        if unsafe:
+            self.skipTest(f"the entry point runs no agent while holding {unsafe}")
+        job = self.tmp / "job"
+        work, state = job / "work", job / "state"
+        for made in (work, state):
+            made.mkdir(parents=True)
+        brief = {
+            "version": 1,
+            "mode": "build",
+            "tenant": "acme",
+            "item": ITEM,
+            "dispatch": 1,
+            "repository": "example/scratch",
+            "clone_url": self.origin.as_uri(),
+            "base": "main",
+            "branch": BRANCH,
+            "spec": {"id": ITEM},
+            "agent": [sys.executable, str(AGENT), "build", "--limit", "20"],
+            "text": brief_text("build"),
+        }
+        (job / "brief.json").write_text(json.dumps(brief))
+        job_env = {
+            **self.agent_env("build", play, **env),
+            "SORTYARD_BRIEF": str(job / "brief.json"),
+            "SORTYARD_WORKDIR": str(work),
+            "SORTYARD_STATE": str(state),
+            "SORTYARD_RESULT": str(job / "result.json"),
+        }
+        printed = {}
+        for step in ("clone", "agent", "push"):
+            done = subprocess.run(
+                [sys.executable, str(pathlib.Path(real_worker.__file__)), step],
+                env=job_env,
+                cwd=job,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(done.returncode, 0, (step, done.stdout, done.stderr))
+            printed[step] = done.stdout
+        return json.loads((job / "result.json").read_text()), printed
+
     def agent_env(self, mode, play, **env):
         fake_mode = "review" if mode == "review" else "work"
         return {**self.env, "FAKE_CLAUDE_PLAY": play, "FAKE_CLAUDE_MODE": fake_mode, **env}
@@ -1627,53 +1673,12 @@ class ModelCapacity(Case):
         """The real `sortyard-worker clone`, `agent` (running this command) and `push`, as a
         Job's three containers run them: push's result is the outcome `capacity` with the reset
         the command printed, its head is where the agent started, and nothing is pushed."""
-        unsafe = real_worker._privileged(pathlib.Path("/proc/self/status").read_text())
-        if unsafe:
-            self.skipTest(f"the entry point runs no agent while holding {unsafe}")
-        job = self.tmp / "job"
-        work, state = job / "work", job / "state"
-        for made in (work, state):
-            made.mkdir(parents=True)
         # A first build: no work branch on the remote yet (one that holds earlier work is
         # continued from its head, sortyard SY-DEC-037).
         self.git("update-ref", "-d", f"refs/heads/{BRANCH}", cwd=self.origin)
         start = self.git("rev-parse", "origin/main")
         remote = self.git("ls-remote", self.origin.as_uri())
-        brief = {
-            "version": 1,
-            "mode": "build",
-            "tenant": "acme",
-            "item": ITEM,
-            "dispatch": 1,
-            "repository": "example/scratch",
-            "clone_url": self.origin.as_uri(),
-            "base": "main",
-            "branch": BRANCH,
-            "spec": {"id": ITEM},
-            "agent": [sys.executable, str(AGENT), "build", "--limit", "20"],
-            "text": brief_text("build"),
-        }
-        (job / "brief.json").write_text(json.dumps(brief))
-        env = {
-            **self.agent_env("build", "limit", FAKE_CLAUDE_ANSWER=LIVE_LIMIT),
-            "SORTYARD_BRIEF": str(job / "brief.json"),
-            "SORTYARD_WORKDIR": str(work),
-            "SORTYARD_STATE": str(state),
-            "SORTYARD_RESULT": str(job / "result.json"),
-        }
-        printed = {}
-        for step in ("clone", "agent", "push"):
-            done = subprocess.run(
-                [sys.executable, str(pathlib.Path(real_worker.__file__)), step],
-                env=env,
-                cwd=job,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            self.assertEqual(done.returncode, 0, (step, done.stdout, done.stderr))
-            printed[step] = done.stdout
-        result = json.loads((job / "result.json").read_text())
+        result, printed = self.run_job("limit", FAKE_CLAUDE_ANSWER=LIVE_LIMIT)
         # The agent container echoes the command's output, then prints its own result line.
         echoed, ended = printed["agent"].strip().rsplit("\n", 1)
         self.assertEqual(json.loads(ended), {"outcome": "agent-ended", "status": "75"})
@@ -1833,6 +1838,35 @@ class Progress(Case):
         self.assertEqual(stats["duration_ms"], 1648)  # the result event's own
         self.assertIn("progress", done.stderr)
         self.assertNotIn('"type"', done.stdout)  # the answer is the result, not the events
+
+    @unittest.skipUnless(real_worker is not None, "no sortyard source (SORTYARD_SRC)")
+    def test_the_jobs_stats_line_names_the_models_the_run_used(self):
+        # sy-job-stats-name-the-model, CASE 1-3, on the line push prints to the Job's log.
+        opus, sonnet = "claude-opus-5-6", "claude-sonnet-5-6"
+        for case, said, models in (
+            ("CASE 1", [opus, opus], [opus]),
+            ("CASE 2", [sonnet, opus, sonnet], [opus, sonnet]),
+            ("CASE 3", [None], None),  # the subagent's model is not the main agent's
+        ):
+            with self.subTest(case):
+                shutil.rmtree(self.tmp / "job", ignore_errors=True)
+                result, printed = self.run_job("models", FAKE_CLAUDE_MODELS=json.dumps(said))
+                line = json.loads(printed["push"].strip().splitlines()[-1])
+                self.assertEqual(line, result)
+                self.assertEqual(line["stats"].get("models"), models)
+                self.assertEqual("models" in line["stats"], models is not None)
+                self.assertGreaterEqual(line["stats"]["turns"], len(said) + 1)
+                self.assertEqual(line["stats"]["output_tokens"], 80)
+
+    def test_model_names_are_bounded_and_never_cost_the_other_stats(self):
+        progress = agent.Progress(0.0, out=io.StringIO())
+        for name in ("claude-opus-5-6", "x" * 10_000, 7, "", *(f"m{n:03}" for n in range(500))):
+            event = {"type": "assistant", "message": {"id": str(name)[:9], "model": name}}
+            progress.write(json.dumps(event).encode() + b"\n")
+        stats = progress.stats(None, 1.0)
+        self.assertIn("claude-opus-5-6", stats["models"])
+        self.assertLessEqual(len(json.dumps(stats["models"])), agent.MODELS_LIMIT)
+        self.assertEqual(stats["turns"], 504)
 
     def test_a_run_stopped_at_its_limit_still_leaves_what_was_seen(self):
         # The stuck case the direction is about: its counts reach the span though no result came.

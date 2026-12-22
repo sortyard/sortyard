@@ -130,6 +130,22 @@ def test_contract_stats_are_carried_in_the_result(tmp_path: pathlib.Path) -> Non
     assert {k: carried[k] for k in ("turns", "input_tokens", "cmd_git_calls")} == json.loads(stats)
 
 
+def test_the_model_names_are_carried_and_anything_else_there_is_a_breach(
+    tmp_path: pathlib.Path,
+) -> None:
+    code, report = cli(
+        tmp_path / "a", "stats", "--stats", '{"turns": 3, "models": ["b", "a", "b"]}'
+    )
+    assert code == 0, report["breaches"]
+    assert report["result"]["stats"]["models"] == ["a", "b"]
+    for n, bad in enumerate(("opus", [], ["a", 1], ["x" * harness.MODELS_LIMIT])):
+        stats = json.dumps({"turns": 3, "models": bad})
+        code, report = cli(tmp_path / f"b{n}", "stats", "--stats", stats)
+        assert code == 1 and report["result"]["stats"]["turns"] == 3
+        assert "models" not in report["result"]["stats"]
+        assert "stats field models is not a list of names" in " | ".join(report["breaches"])
+
+
 def test_an_unknown_name_or_a_bad_value_is_a_breach_naming_it(tmp_path: pathlib.Path) -> None:
     stats = json.dumps({"turns": 7, "mood": 3, "tool_calls": 2.5, "output_tokens": "9"})
     code, report = cli(tmp_path, "stats", "--stats", stats)
@@ -445,6 +461,22 @@ def test_stats_the_worker_packs_out_of_a_full_result_are_no_breach() -> None:
 
 
 # --- the CLI ------------------------------------------------------------------------------
+
+
+def test_the_model_names_leave_a_full_result_before_the_numbers() -> None:
+    from sortyard.services import worker
+
+    accepted, own = {"turns": 2, "models": ["m" * 400]}, {"duration_ms": 5}
+    failed = {"outcome": "failed", "reason": "x" * 2700}
+    result = worker._with_stats(failed, {**accepted, **own})
+    assert result["stats"] == {"turns": 2, **own}
+    evidence = {"status": harness.FAILED, "last_line": "", "stats": "read"}
+    breaches: list[str] = []
+    seen = _seen(push_exit=1)
+    conformance._judge(
+        "stats", {**evidence, "accepted": accepted, "own": own}, result, seen, breaches
+    )
+    assert not [b for b in breaches if b.startswith("stats field")]
 
 
 def test_a_progress_line_that_is_not_utf8_still_gives_a_report(tmp_path: pathlib.Path) -> None:

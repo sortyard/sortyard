@@ -235,6 +235,7 @@ TOOLS = frozenset(
     }
 )
 STAT_MAX = 10**12  # sortyard STAT_MAX: the largest number the worker keeps
+MODELS_LIMIT = 512  # sortyard MODELS_LIMIT: bytes of JSON the worker keeps of the model names
 USAGE_STATS = {  # Claude Code's usage field: the stats name of its total
     "input_tokens": "input_tokens",
     "output_tokens": "output_tokens",
@@ -812,7 +813,7 @@ class Progress:
     output, its own or not, so it is shown and counted but never read for the answer, which
     comes from the attested output only; and nothing it is given can raise out of `write`, so
     it can never change how the run ends (R5). Memory is bounded: one unfinished line of at most
-    `LINE_LIMIT` bytes and the current message's usage.
+    `LINE_LIMIT` bytes, the current message's usage and `MODELS_LIMIT` bytes of model names.
     """
 
     def __init__(self, began: float, out: Any = None, clock: Any = time.monotonic) -> None:
@@ -823,6 +824,7 @@ class Progress:
         self._usage: dict[str, int] = {}  # the current message's usage, counted when it ends
         self.turns = self.tool_calls = self.compactions = self.peak_context = 0
         self.tokens = dict.fromkeys(USAGE_STATS.values(), 0)
+        self.models: list[str] = []  # the names the main agent's messages carry, sorted
         self.commands = {kind: [0, 0.0, 0] for kind in COMMAND_CLASSES}  # calls, seconds, failed
         self._timing: dict[str, tuple[str, float]] = {}  # tool call id: class, start
         self._dropped: dict[str, str] = {}  # id: class of a call no longer timed, for its result
@@ -888,6 +890,8 @@ class Progress:
             self._end_message()
             self._message = ident
             self.turns += 1
+        if event.get("parent_tool_use_id") is None:  # the main agent's, not a subagent's
+            self._model(message.get("model"))
         usage = message.get("usage")
         if isinstance(usage, Mapping):
             seen = {name: _bounded(usage.get(key)) for key, name in USAGE_STATS.items()}
@@ -910,6 +914,14 @@ class Progress:
                     self._started(block.get("id"), kind)
                     shown = f"Bash {kind.replace('_', '-')}"
                 self.say(f"tool {shown}")
+
+    def _model(self, name: object) -> None:
+        """Keep a model name as the stream says it (a credential in it masked); one that would
+        take the names past `MODELS_LIMIT` is left out, so the stats file stays readable."""
+        if isinstance(name, str) and name:
+            names = sorted({*self.models, scrub(name)})
+            if len(json.dumps(names)) <= MODELS_LIMIT:
+                self.models = names
 
     def _started(self, ident: object, kind: str) -> None:
         self.commands[kind][0] += 1
@@ -937,11 +949,12 @@ class Progress:
                 if kind is not None and block.get("is_error") is True:  # a non-zero exit
                     self.commands[kind][2] += 1
 
-    def stats(self, result: Mapping[str, Any] | None, ran: float) -> dict[str, int]:
+    def stats(self, result: Mapping[str, Any] | None, ran: float) -> dict[str, Any]:
         """The run's numbers for the worker (sortyard STATS): the counts seen, and what the
-        attested result event says of turns, tokens and time when there is one."""
+        attested result event says of turns, tokens and time when there is one; and `models`,
+        the model names seen, when there are any."""
         self._end_message()
-        found = {
+        found: dict[str, Any] = {
             "turns": self.turns,
             "tool_calls": self.tool_calls,
             "compactions": self.compactions,
@@ -967,6 +980,8 @@ class Progress:
         for key, name in USAGE_STATS.items():
             if isinstance(usage, Mapping) and (value := _bounded(usage.get(key))) is not None:
                 found[name] = value
+        if self.models:
+            found["models"] = list(self.models)
         return found
 
 
@@ -1008,7 +1023,7 @@ def result_errors(result: Mapping[str, Any]) -> str:
     return "\n".join(e for e in errors if isinstance(e, str)) if isinstance(errors, list) else ""
 
 
-def write_stats(found: Mapping[str, int]) -> None:
+def write_stats(found: Mapping[str, Any]) -> None:
     """Put the run's numbers where the worker reads them (SORTYARD_STATS_FILE), when it says
     where. Never raises: a failure only loses them (R5: the run's end is not changed)."""
     path = os.environ.get(STATS_ENV)

@@ -37,7 +37,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sortyard.harness import CAPACITY, CAPACITY_KEY, DONE, LIMIT, STATS
+from sortyard.harness import CAPACITY, CAPACITY_KEY, DONE, LIMIT, MODELS, STATS
 
 SCENARIOS = ("done", "no-change", "capacity", "stats")
 BRANCH = "sy/conformance"
@@ -318,24 +318,27 @@ def _size(result: Mapping[str, Any]) -> int:
 
 
 def _packed(
-    result: Mapping[str, Any], stats: Mapping[str, int], at: int | None = None
-) -> dict[str, int] | None:
+    result: Mapping[str, Any], stats: Mapping[str, Any], at: int | None = None
+) -> dict[str, Any] | None:
     """The stats the worker's packing keeps in `result` (services.worker._with_stats): all of
     them when they fit its budget, else without the command-class numbers (`cmd_*`), else
-    none. Measured at `at`, the size the push step says it packed them against (`PACKED_KEY`,
-    on its evidence descriptor), since `_fit` may have shortened the result after; without it,
-    on the result without its stats and the branch the worker adds after."""
+    without the model names too, else none. Measured at `at`, the size the push step says it
+    packed them against (`PACKED_KEY`, on its evidence descriptor), since `_fit` may have
+    shortened the result after; without it, on the result without its stats and the branch the
+    worker adds after."""
     from sortyard.services.worker import RESULT_BUDGET
 
     base = {key: value for key, value in result.items() if key not in ("stats", "branch")}
     if at is None:
         at = _size(base)
 
-    def fits(kept: Mapping[str, int]) -> bool:
+    def fits(kept: Mapping[str, Any]) -> bool:
         # `{...}` packed with `,"stats":{...}` before its closing brace.
         return at + len(',"stats":') + _size(kept) <= RESULT_BUDGET
 
-    for kept in (dict(stats), {k: v for k, v in stats.items() if not k.startswith("cmd_")}):
+    base_stats = {k: v for k, v in stats.items() if not k.startswith("cmd_")}
+    numbers = {k: v for k, v in base_stats.items() if k != MODELS}
+    for kept in (dict(stats), base_stats, numbers):
         if not kept:
             return None
         if fits(kept):
@@ -379,6 +382,8 @@ def _judge(
         breaches.append(f"the command exited {CAPACITY} with no capacity line last")
     for name in evidence.get("rejected") or ():
         why = "is not a stats name" if name not in STATS else "is not a whole number in range"
+        if name == MODELS:
+            why = "is not a list of names within its limit"
         breaches.append(f"stats field {name} {why}")
     disposition = evidence.get("stats")
     if disposition == "unreadable":

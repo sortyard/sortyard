@@ -142,13 +142,15 @@ def event(kind, **fields):
     return json.dumps({"type": kind, **fields, "session_id": "fake"})
 
 
-def assistant(ident, block):
+def assistant(ident, block, model=None, parent=None):
     return event(
         "assistant",
+        parent_tool_use_id=parent,
         message={
             "id": ident,
             "type": "message",
             "role": "assistant",
+            **({"model": model} if model is not None else {}),
             "content": [block],
             "usage": USAGE,
         },
@@ -490,6 +492,14 @@ def play_it():
         if play == "progress-hang":
             (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
             time.sleep(60)
+        answer("Done.")
+    if play == "models":
+        # The main agent's messages, each naming its model (FAKE_CLAUDE_MODELS, in order), and
+        # one of a subagent on another model.
+        said = {"type": "text", "text": "Working."}
+        for number, model in enumerate(json.loads(os.environ["FAKE_CLAUDE_MODELS"])):
+            print(assistant(f"msg_m{number}", said, model), flush=True)
+        print(assistant("msg_sub", said, "claude-haiku-5-5", parent="toolu_9"), flush=True)
         answer("Done.")
     if play == "events-then-limit":
         # A failure with no result: events, then the limit message as a plain line, exit 1.

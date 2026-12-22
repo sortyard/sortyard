@@ -70,7 +70,9 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   tokens and its Bash commands' calls, seconds and non-zero exits by class
   (`cmd_<class>_calls`, `cmd_<class>_seconds`, and `cmd_<class>_failed` from the sortyard
   release that keeps it, sortyard#298; an older one drops it) go to `SORTYARD_STATS_FILE` when the worker sets it, for the job's
-  span. The answer is
+  span, with `models`: the sorted distinct model names the main agent's messages carry, as the
+  stream says them (left out when none does), which the worker keeps on the result line of the
+  Job's log. The answer is
   the last `result` event of Claude Code's own output. Then it
   commits whatever the agent left uncommitted on the checked-out branch. That commit leaves out
   new files under `node_modules`, `.pnpm-store`, `.turbo`, `__pycache__`, `.pytest_cache` and

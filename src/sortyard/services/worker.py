@@ -126,11 +126,12 @@ The agent command may report its own run in the file `SORTYARD_STATS_FILE` names
 workspace, outside the clone; owner intent I123, the traces addendum): one JSON object of whole
 numbers, by the names in `sortyard.telemetry.STATS` (turns, tool calls, compactions, peak
 context tokens, input, output and cache tokens, its duration in milliseconds, and the turn and
-tool-call limits it ran with). Without it the worker still records what it knows itself: the
+tool-call limits it ran with), and `models`, the names of the models it ran on (a list of text,
+at most `MODELS_LIMIT` bytes, masked). Without it the worker still records what it knows itself: the
 agent's measured `duration_ms`, the `agent_seconds` it was given, and `max_turns` and
 `max_tool_calls` when the brief sets them; those win over the file's. A failed result of an
 agent stopped at its limit says `"timeout": true`. `agent` reads the file once the command and
-what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those numbers
+what it left are gone (a regular file only, at most `STATS_LIMIT` bytes), keeps those fields
 alone, and seals them with the exit status and the answer; `push` puts them on the result as
 `stats`, a failed result's too, when they fit its budget. The size it packed them against (the
 result's bytes before them) is said only to a conformance run, on its evidence descriptor
@@ -179,6 +180,7 @@ from typing import Any
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
+from sortyard.kernel.trace_ids import MODELS, clean_models
 from sortyard.redaction import masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
@@ -413,19 +415,26 @@ def _agent_env(
     return env
 
 
-def _stats(work: pathlib.Path) -> dict[str, int]:
-    """The numbers the agent command reported in its stats file, if any; the file is removed."""
+def _clean(raw: Any) -> dict[str, Any]:
+    """What is kept of a run's stats: its numbers (`clean_stats`) and the names of the models it
+    ran on (`clean_models`), masked, as the agent wrote them."""
+    models = clean_models(raw)
+    return {**telemetry.clean_stats(raw), **({MODELS: masked(models)} if models else {})}
+
+
+def _stats(work: pathlib.Path) -> dict[str, Any]:
+    """What the agent command reported in its stats file, if any; the file is removed."""
     return _stats_read(work)[1]
 
 
-def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, int], list[str]]:
+def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, Any], list[str]]:
     """One read of the stats file, which is then removed: how it went (`absent` when there is
     no file, `read`, or `unreadable`: any other failure to open or read it as one JSON object),
-    the numbers kept (`clean_stats`), and the name of every field it dropped (never their
+    the fields kept (`_clean`), and the name of every field it dropped (never their
     values; all of them, bounded by the read's `STATS_LIMIT`), for a conformance run's
     evidence."""
     path = work / STATS_FILE
-    found: dict[str, int] = {}
+    found: dict[str, Any] = {}
     rejected: list[str] = []
     disposition = "absent"
     try:
@@ -433,7 +442,7 @@ def _stats_read(work: pathlib.Path) -> tuple[str, dict[str, int], list[str]]:
             disposition = "unreadable"
             if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raw = json.loads(file.read(STATS_LIMIT))
-                found = telemetry.clean_stats(raw)
+                found = _clean(raw)
                 if isinstance(raw, Mapping):
                     disposition = "read"
                     rejected = [str(name) for name in raw if name not in found]
@@ -479,16 +488,18 @@ def _own_stats(brief: Mapping[str, Any], limit: float | None, ran: float) -> dic
     return telemetry.clean_stats(own)
 
 
-def _with_stats(result: dict[str, Any], stats: Mapping[str, int] | None) -> dict[str, Any]:
+def _with_stats(result: dict[str, Any], stats: Mapping[str, Any] | None) -> dict[str, Any]:
     """`result` with the agent's `stats`, when there are some and they fit its budget. When
     they do not, the command-class numbers (`cmd_*`) go first, so the rest is kept as it was
-    before they were added; when that does not fit either, no stats. When there are stats, the
-    size they were packed against is kept for `main` to send to a conformance run (`PACKED_KEY`),
-    never added to the result or printed to the Job's log."""
+    before they were added, then the model names; when that does not fit either, no stats. When
+    there are stats, the size they were packed against is kept for `main` to send to
+    a conformance run (`PACKED_KEY`), never added to the result or printed to the Job's log."""
     if stats:
         _PACKED_AT[:] = [_size(result)]
     if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
         stats = {key: value for key, value in stats.items() if not key.startswith("cmd_")}
+    if stats and _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
+        stats = {key: value for key, value in stats.items() if key != MODELS}
     if not stats or _size({**result, "stats": dict(stats)}) > RESULT_BUDGET:
         return result
     if isinstance(result, Whole):  # the whole result stays beside it, for `main` to print
@@ -2123,7 +2134,7 @@ def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> st
 
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
-) -> tuple[str, str, dict[str, int], dict[str, Any] | None, str | None]:
+) -> tuple[str, str, dict[str, Any], dict[str, Any] | None, str | None]:
     """Wait for the sentinel; the exit status, the answer, the agent's stats, its need and the
     brief digest in it (a draft's or delivery review's), when the entry point of the agent
     container sealed them. Anything else at that path is `WorkerError`."""
@@ -2151,7 +2162,7 @@ def _sealed(
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, telemetry.clean_stats(stats), need, given
+    return status, answer, _clean(stats), need, given
 
 
 def _stuck(answer: str) -> str:
@@ -2352,7 +2363,7 @@ class Reported(WorkerError):
 
     ran = True
 
-    def __init__(self, error: WorkerError, stats: Mapping[str, int], timeout: bool) -> None:
+    def __init__(self, error: WorkerError, stats: Mapping[str, Any], timeout: bool) -> None:
         super().__init__(str(error))
         self.stats, self.timeout = dict(stats), timeout
         self.pushed = getattr(error, "pushed", None)

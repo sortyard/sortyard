@@ -41,14 +41,15 @@ Answer lines (the last nonempty line of the attested answer, one JSON object):
 - a fix that cannot go on: `{"outcome":"stuck","reason":"..."}`.
 
 Stats: the command may write one JSON object to the file `SORTYARD_STATS_FILE` names. Only the
-names in `STATS` holding whole numbers from 0 to `STAT_MAX` are kept; anything else is dropped.
+names in `STATS` holding whole numbers from 0 to `STAT_MAX` are kept, and `MODELS` holding a list
+of model names of at most `MODELS_LIMIT` bytes as JSON; anything else is dropped.
 The worker's own numbers (`duration_ms`, `agent_seconds`, `max_turns`, `max_tool_calls`) take
 precedence over the command's.
 """
 
 from __future__ import annotations
 
-from sortyard.kernel.trace_ids import STAT_MAX, STATS
+from sortyard.kernel.trace_ids import MODELS, MODELS_LIMIT, STAT_MAX, STATS
 
 DONE = "0"
 FAILED = "1"
@@ -74,6 +75,8 @@ __all__ = [
     "DONE",
     "FAILED",
     "LIMIT",
+    "MODELS",
+    "MODELS_LIMIT",
     "STATS",
     "STATS_FILE_ENV",
     "STATUSES",
