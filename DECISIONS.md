@@ -1490,8 +1490,9 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   off, as on a Job given a stored credential; when they name no such credential, no Job is made.
   What the run resolved to is unchanged and is not resolved again while that Job goes on; its
   `credential_reason` (`run_binding`, and the run `GET /items/{item}/runs` serves) records
-  `lane_secret` and why, and the dispatch's log says the same. Nothing else changes: a personal credential, a pinned one
-  (stage or item), or a template that lists kinds but not this one still makes no Job.
+  `lane_secret` and why, and the dispatch's log says the same. Nothing else changes: a personal
+  credential, a pinned one (stage or item), or a template that lists kinds but not this one
+  still makes no Job.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 

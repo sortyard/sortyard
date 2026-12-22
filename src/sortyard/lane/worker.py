@@ -3839,8 +3839,9 @@ class Launcher:
                 f" ({', '.join(bound) or 'none'}): a person decides"
             )
         # The same check of a Job run on the lane's secret in place of a stored credential: it
-        # gives the lane's one model credential (`lane_credential`) and no other.
-        if chosen.get(ON_LANE_SECRET):
+        # gives the lane's one model credential (`lane_credential`) and no other. A Job already
+        # made was checked then, and goes on whatever the lane names now.
+        if fresh and chosen.get(ON_LANE_SECRET):
             one = lane_credential(self._config, work.lane, chosen)
             if one is None or model_bindings(job, self._config) != [one]:
                 raise NoBinding(
