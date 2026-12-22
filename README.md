@@ -156,6 +156,23 @@ Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SH
   and reads backlog entries, items and timelines (in its project, if the binding is
   project-scoped), nothing else. It renews itself with `POST /v1/session/renew` (`renewSession`):
   a fresh token of the same binding; the presented one is not revoked and stays valid until its own expiry (SY-DEC-035), because copies of one token are shared through the credential store.
+- **Acting identities** (an agent acting for a person): made, given a token and revoked from the
+  API pod, each run printing one line:
+
+  ```sh
+  # Prints the new identity's id. Its rights are a subset of the principal's; wider is refused.
+  sortyard-api --create-identity build-agent --principal <principal-id> --kind agent \
+    --rights view,stage.start,credential.personal.write
+  sortyard-api --issue-identity-token <identity-id> --ttl 3600
+  sortyard-api --revoke-identity <identity-id>   # its tokens are refused from the next request
+  ```
+
+  An identity acts over the API with the highest role all of whose rights it holds: `view` alone
+  reads; the three rights above also admit items; `stage.start` alone reaches nothing. The
+  principal must be a member of exactly one workspace. The AuditLog entry of a create or a revoke
+  names the command as actor (`system/sortyard-api-create-identity`,
+  `system/sortyard-api-revoke-identity`) and the principal as `on_behalf_of`, and is flagged
+  `break_glass`.
 
 Every mutation writes an AuditLog entry and a ledger event.
 

@@ -38,6 +38,9 @@ Acting identity credential (lead decision 2026-12-21): ``sortyard-api --issue-id
 it acts as the identity, on behalf of its principal, with the identity's rights intersected with
 its principal's membership (as an acting identity through a session does); it is refused once the
 identity is revoked or its principal leaves the workspace. It is not a break-glass token.
+``sortyard-api --create-identity NAME --principal PRINCIPAL_ID --kind KIND --rights a,b`` makes
+such an identity and prints its id; ``--revoke-identity IDENTITY_ID`` revokes it. Both are
+recorded as the command's own act on behalf of the principal, flagged ``break_glass``.
 """
 
 from __future__ import annotations
@@ -801,6 +804,40 @@ def issue_identity_token(config: Config, identity_id: str, ttl_seconds: int) -> 
     return 0
 
 
+def create_identity(
+    config: Config, name: str, principal_id: str, kind: str, rights: Sequence[str]
+) -> int:
+    """Make an acting identity of a principal, its rights a subset of the principal's, and
+    print its id (`principals.create_identity_by_command`)."""
+    try:
+        with psycopg.connect(config.conninfo()) as conn:
+            made = principals.create_identity_by_command(conn, principal_id, kind, name, rights)
+    except ApiError as error:
+        print(f"sortyard-api: {error.detail}", file=sys.stderr)
+        return 1
+    except psycopg.Error as exc:
+        print(f"sortyard-api: {exc}", file=sys.stderr)
+        return 1
+    print(made.id)
+    return 0
+
+
+def revoke_identity(config: Config, identity_id: str) -> int:
+    """Revoke an acting identity: its tokens are refused from their next request on
+    (`principals.revoke_identity_by_command`)."""
+    try:
+        with psycopg.connect(config.conninfo()) as conn:
+            principals.revoke_identity_by_command(conn, identity_id)
+    except ApiError as error:
+        print(f"sortyard-api: {error.detail}", file=sys.stderr)
+        return 1
+    except psycopg.Error as exc:
+        print(f"sortyard-api: {exc}", file=sys.stderr)
+        return 1
+    print(f"revoked {identity_id}")
+    return 0
+
+
 def declare_owner(
     config: Config, workspace_id: str, issuer: str, email: str, subject: str, ttl_seconds: int
 ) -> int:
@@ -898,6 +935,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         "intersected with its principal's; refused once the identity is revoked or its "
         "principal leaves the workspace",
     )
+    commands.add_argument(
+        "--create-identity",
+        metavar="NAME",
+        help="make an acting identity of a principal, print its id and exit; needs --principal, "
+        "--kind and --rights; recorded as this command's act on behalf of the principal, "
+        "break-glass",
+    )
+    parser.add_argument(
+        "--principal",
+        default="",
+        metavar="PRINCIPAL_ID",
+        help="with --create-identity: the principal the identity acts for",
+    )
+    parser.add_argument(
+        "--kind", default="", help="with --create-identity: the identity's kind, such as agent"
+    )
+    parser.add_argument(
+        "--rights",
+        default="",
+        metavar="RIGHT[,RIGHT...]",
+        help="with --create-identity: the identity's rights, each one the principal holds, of "
+        + ", ".join(principals.ACTIONS),
+    )
+    commands.add_argument(
+        "--revoke-identity",
+        metavar="IDENTITY_ID",
+        help="revoke an acting identity and exit: its tokens are refused from their next request "
+        "on; recorded as --create-identity is",
+    )
     parser.add_argument(
         "--on-behalf-of",
         default="",
@@ -961,6 +1027,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.subject,
             args.claim_ttl,
         )
+    if args.create_identity is not None:
+        rights = [right.strip() for right in args.rights.split(",") if right.strip()]
+        if not (args.create_identity and args.principal and args.kind and rights):
+            parser.error("--create-identity needs a name, --principal, --kind and --rights")
+        return create_identity(
+            Config.from_env(), args.create_identity, args.principal, args.kind, rights
+        )
+    if args.revoke_identity is not None:
+        if not args.revoke_identity:
+            parser.error("--revoke-identity needs an acting identity id")
+        return revoke_identity(Config.from_env(), args.revoke_identity)
     if args.issue_identity_token is not None:
         if not args.issue_identity_token:
             parser.error("--issue-identity-token needs an acting identity id")

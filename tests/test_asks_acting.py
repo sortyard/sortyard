@@ -454,3 +454,169 @@ def test_an_identity_token_printed_in_a_log_is_masked(
     ):
         shaped = prefix + "A1b2C3d4E5f6G7h8I9j0K1l2"
         assert redaction.masked(f"printed {shaped} alone") == f"printed {redaction.MASK} alone"
+
+
+# --- An acting identity is made and revoked by command (sy-create-acting-identity-command) --
+#
+# `sortyard-api --create-identity NAME --principal ID --kind KIND --rights a,b` prints the new
+# identity's id; `--revoke-identity ID` revokes it. Both are the command's own act, on behalf of
+# the principal, break-glass.
+
+MEMBER_RIGHTS = "view,stage.start,credential.personal.write"
+
+
+def _command(
+    api: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *args: str,
+) -> tuple[int, str, str]:
+    """`sortyard-api ARGS` against the API's database: its exit code, output and errors."""
+    from sortyard.services import api as service
+
+    db = psycopg.conninfo.conninfo_to_dict(api.conninfo)
+    for var, key in (
+        ("SORTYARD_DATABASE_HOST", "host"),
+        ("SORTYARD_DATABASE_PORT", "port"),
+        ("SORTYARD_DATABASE_NAME", "dbname"),
+        ("SORTYARD_DATABASE_USER", "user"),
+        ("SORTYARD_DATABASE_PASSWORD", "password"),
+    ):
+        if db.get(key) is not None:
+            monkeypatch.setenv(var, str(db[key]))
+    capsys.readouterr()
+    code = service.main(list(args))
+    out = capsys.readouterr()
+    return code, out.out.strip(), out.err
+
+
+def _create_args(name: str, principal: str, rights: str) -> list[str]:
+    return [
+        "--create-identity", name, "--principal", principal, "--kind", "agent", "--rights", rights
+    ]  # fmt: skip
+
+
+def _identity_docs(api: Any, table: str) -> list[dict[str, Any]]:
+    """The AuditLog entries or ledger Events about acting identities, tokens' issue aside."""
+    where, order = {
+        "audit_log": ("doc -> 'object' ->> 'kind' = 'acting_identity'", "recorded_at, id"),
+        "event": ("object_kind = 'acting_identity'", "seq"),
+    }[table]
+    with psycopg.connect(api.conninfo) as conn:
+        rows = conn.execute(
+            f"SELECT doc FROM sortyard.{table} WHERE workspace_id = %s AND {where}"
+            f" ORDER BY {order}",
+            [WS],
+        ).fetchall()
+    issuer = "sortyard-api-issue-identity-token"
+    return [r[0] for r in rows if r[0]["actor"]["id"] != issuer]
+
+
+def test_an_identity_made_by_command_acts_until_it_is_revoked_by_command(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CASE 1, 3 and 4 of sy-create-acting-identity-command."""
+    ivy = _member(api, "ivy", "member")
+    code, identity, err = _command(
+        api, monkeypatch, capsys, *_create_args("ivy-agent", ivy, MEMBER_RIGHTS)
+    )
+    assert code == 0, err
+    assert identity and "\n" not in identity
+
+    # CASE 1: a token issued for the printed id admits an item as that identity.
+    token = _issue(api, identity, monkeypatch, capsys)
+    reply = _admit(api, token, "ID-MADE-A")
+    assert reply.status == 201, reply.body
+    audits, _ = _records(api, "ID-MADE-A")
+    assert audits
+    for doc in audits:
+        assert doc["actor"] == {"kind": "identity", "id": identity}, doc
+        assert doc["on_behalf_of"] == {"kind": "principal", "id": ivy}, doc
+
+    # CASE 3: revoked, its token is refused on its next request.
+    code, _, err = _command(api, monkeypatch, capsys, "--revoke-identity", identity)
+    assert code == 0, err
+    assert _admit(api, token, "ID-MADE-B").status == 401
+    assert _records(api, "ID-MADE-B") == ([], [])
+    # Revoking it again changes and records nothing.
+    assert _command(api, monkeypatch, capsys, "--revoke-identity", identity)[0] == 0
+
+    # CASE 4: each is the command's act, on behalf of the principal, break-glass.
+    made, revoked = _identity_docs(api, "audit_log")
+    made_event, revoked_event = _identity_docs(api, "event")
+    for doc, command in (
+        (made, "sortyard-api-create-identity"),
+        (made_event, "sortyard-api-create-identity"),
+        (revoked, "sortyard-api-revoke-identity"),
+        (revoked_event, "sortyard-api-revoke-identity"),
+    ):
+        assert doc["object"] == {"kind": "acting_identity", "id": identity}, doc
+        assert doc["actor"] == {"kind": "system", "id": command}, doc
+        assert doc["on_behalf_of"] == {"kind": "principal", "id": ivy}, doc
+    assert (made["action"], revoked["action"]) == ("create", "update")
+    assert made["break_glass"] is True and revoked["break_glass"] is True
+    assert made_event["facts"]["break_glass"] is True
+    assert revoked_event["facts"]["break_glass"] is True
+
+
+def test_an_identity_command_that_cannot_be_done_is_refused_and_writes_nothing(
+    api: Api, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CASE 2 of sy-create-acting-identity-command: rights the principal does not hold; and an
+    unknown right, principal or identity, and a principal of several workspaces."""
+    from sortyard import principals as p
+
+    jack = _member(api, "jack", "viewer")
+    code, out, err = _command(
+        api, monkeypatch, capsys, *_create_args("jack-agent", jack, "view,stage.start")
+    )
+    assert (code, out) == (1, "")
+    assert "stage.start" in err
+    for args in (
+        _create_args("jack-agent", jack, "view,root"),
+        _create_args("no-agent", "principal-none", "view"),
+        ["--revoke-identity", "identity-none"],
+    ):
+        code, out, err = _command(api, monkeypatch, capsys, *args)
+        assert (code, out) == (1, ""), args
+        assert err.startswith("sortyard-api: "), err
+
+    # Which workspace the identity would be for is not guessed.
+    with psycopg.connect(api.conninfo) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.workspace (doc)"
+            ' SELECT doc || \'{"id": "ws-second"}\' FROM sortyard.workspace'
+            " WHERE id = %s",
+            [WS],
+        )
+        p.add_member(conn, "ws-second", jack, "viewer", actor={"kind": "system", "id": "test"})
+        conn.commit()
+    code, out, err = _command(api, monkeypatch, capsys, *_create_args("jack-agent", jack, "view"))
+    assert (code, out) == (1, "")
+    assert "several workspaces" in err
+
+    with psycopg.connect(api.conninfo) as conn:
+        assert conn.execute("SELECT id FROM sortyard.acting_identity").fetchall() == []
+    assert _identity_docs(api, "audit_log") == [] and _identity_docs(api, "event") == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--create-identity", ""],
+        ["--create-identity", "a", "--principal", "p", "--kind", "agent"],
+        ["--create-identity", "a", "--principal", "p", "--kind", "agent", "--rights", " , "],
+        ["--create-identity", "a", "--principal", "p", "--rights", "view"],
+        ["--create-identity", "a", "--kind", "agent", "--rights", "view"],
+        ["--revoke-identity", ""],
+    ],
+)
+def test_an_incomplete_identity_command_is_a_usage_error(
+    args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    from sortyard.services import api as service
+
+    with pytest.raises(SystemExit) as stopped:
+        service.main(args)
+    assert stopped.value.code == 2
+    assert f"error: {args[0]} needs " in capsys.readouterr().err
