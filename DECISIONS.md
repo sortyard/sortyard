@@ -1483,9 +1483,14 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   workspace's shared credential while the stage's provider template
   (`kernel.worker.providers.<provider>`) lists no stored credential kinds at all. The deployment
   has then said that this provider runs on the lane's secret, so the run's Job is made on it,
-  exactly as for a run no person took, instead of stopping the item. What the run resolved to is
-  unchanged; its `run_binding.credential_reason` records `lane_secret` and why, and the
-  dispatch's log says the same. Nothing else changes: a personal credential, a pinned one
+  as for a run no person took, instead of stopping the item. The Job is given one model
+  credential (runner doctrine R1): of the template's `secrets`, else the lane's, the first that
+  is the provider's own variable, else `MODEL_API_KEY`, else an alias reading a model credential.
+  Every other entry that reads a model credential source, and every whole-Secret import, is left
+  off, as on a Job given a stored credential; when they name no such credential, no Job is made.
+  What the run resolved to is unchanged and is not resolved again while that Job goes on; its
+  `credential_reason` (`run_binding`, and the run `GET /items/{item}/runs` serves) records
+  `lane_secret` and why, and the dispatch's log says the same. Nothing else changes: a personal credential, a pinned one
   (stage or item), or a template that lists kinds but not this one still makes no Job.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)

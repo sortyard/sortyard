@@ -2354,10 +2354,14 @@ def test_case_8_the_binding_is_stored_at_creation_and_inherited(tmp_path: Any) -
 
 # --- a provider the deployment runs on the lane's secret (sy-review-login-after-restart) ------
 
+SECRETS_ONLY = 'secrets = ["MODEL_API_KEY"]\n'
+#: Why a run on the workspace's credential has its Job made on the lane's secret, as it says.
+NO_KINDS = "the deployment's codex template lists no stored credential kinds"
 
-def _codex_template(w: Any, codex: str) -> None:
+
+def _codex_template(w: Any, codex: str, secrets: str = "") -> None:
     """The deployment's templates: claude builds on the stored Claude credentials, codex
-    reviews on what `codex` (lines of its template) says."""
+    reviews on what `codex` (lines of its template) says; `secrets`: its secret mappings."""
     import json
 
     from tests.worker_harness import agent_command
@@ -2370,100 +2374,147 @@ def _codex_template(w: Any, codex: str) -> None:
         + f"[providers.claude]\nargv = {json.dumps(build)}\n"
         + 'credentials = ["byos/claude", "byok/anthropic"]\n'
         + f"[providers.codex]\nargv = {json.dumps(review)}\n{codex}"
+        + (f"[secrets]\n{secrets}" if secrets else "")
     )
     w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
 
 
-def _reviewed(tmp_path: Any, codex: str, prepare: Any, items: list[str], check: Any) -> None:
+Made = dict[str, list[dict[str, Any]]]
+
+
+def _review_jobs_made(w: Any, items: list[str]) -> Made:
+    """Each item's review Jobs as the cluster was asked to make them, kept as they are made: a
+    later stage of the item may collect and delete one before a test looks."""
+    from sortyard.lane.jobs import ITEM_LABEL
+    from sortyard.lane.worker import STAGE_LABEL, item_label
+
+    made: Made = {item: [] for item in items}
+    by_label = {item_label(WS, item): item for item in items}
+    create = w.cluster._create
+
+    def creating(resource: str, body: dict[str, Any]) -> Any:
+        status, answer = create(resource, body)
+        labels = body["metadata"].get("labels") or {}
+        if resource == "job" and status == 201 and labels.get(STAGE_LABEL) == "review":
+            made[by_label[labels[ITEM_LABEL]]].append(answer)
+        return status, answer
+
+    w.cluster._create = creating
+    return made
+
+
+def _reviewed(
+    tmp_path: Any,
+    codex: str,
+    items: list[str],
+    check: Any,
+    *,
+    prepare: Any = None,
+    during: Any = None,
+    secrets: str = "",
+    table: str | None = None,
+) -> None:
     """Items admitted by no person of the workspace (an operator token). While its first build
-    is running, alice restarts each one but `UNTOUCHED`; `prepare(w, folk)` then sets what the
-    case needs, the builds run, and once every item has left its first review, or its review Job
-    ran, `check(w, folk)` reads what came of it."""
+    is running, alice restarts each one but `UNTOUCHED` (on a `table` of the test's own, she
+    admits them instead); `prepare(w, folk)` then sets what the
+    case needs, and the builds run. Once every item had its first review Job made, or left its
+    first review without one, `during(w, folk, turns)` acts with those Jobs still held
+    (`turns(done, what)` runs the service on), and `check(w, folk, made)` reads what came of
+    it, `made` being the review Jobs each item was given (`_review_jobs_made`)."""
     import asyncio
 
     from tests.runtime_harness import Service, drive, world
 
     async def run() -> None:
-        async with world(tmp_path, adopted=None, stored=True) as w:
-            _codex_template(w, codex)
+        async with world(tmp_path, adopted=table, stored=True) as w:
+            _codex_template(w, codex, secrets)
             folk = _people(w, ("olivia", "owner"), ("alice", "member"))
             owner = folk["olivia"][1]
             _shared(w, owner, "claude", "subscription", "team")
             _shared(w, owner, "codex", "subscription", "team")
-            w.held.update(items)
+            made = _review_jobs_made(w, items)
+            w.held.update([*items, *(f"{item}:review" for item in items)])
             for item in items:
+                if table is not None:
+                    _admit(w, folk["alice"][1], item)
+                    continue
                 got = w.admit(item)
                 assert got.status == 201, got.body
 
             def builds(item: str) -> int:
                 return w.path(item).count("building")
 
-            def reviewed(item: str) -> bool:
-                ran = any((b["item"], b["mode"]) == (item, "review") for b in w.ran)
+            def looked(item: str) -> bool:
                 path = w.path(item)
-                return ran or ("reviewing" in path and path[-1] != "reviewing")
+                return bool(made[item]) or ("reviewing" in path and path[-1] != "reviewing")
 
             service = Service(w)
             try:
                 await drive(w, service, lambda: all(map(builds, items)), "first builds")
-                asked = [item for item in items if item != "UNTOUCHED"]
+                asked = [i for i in items if i != "UNTOUCHED" and table is None]
                 for item in asked:
                     body = {"answer": "restart", "reason": "start it again"}
                     got = _as(w, folk["alice"][1], "POST", f"/items/{item}/requests", body)
                     assert got.status == 202, got.body
                 await drive(w, service, lambda: all(builds(i) > 1 for i in asked), "restarted")
-                prepare(w, folk)
-                w.held.clear()
-                await drive(w, service, lambda: all(map(reviewed, items)), "the first reviews")
+                if prepare is not None:
+                    prepare(w, folk)
+                w.held.difference_update(items)
+                await drive(w, service, lambda: all(map(looked, items)), "the first reviews")
+                if during is not None:
+                    await during(w, folk, functools.partial(drive, w, service))
+                # Whatever the launch of a review writes after its Job is made is written.
+                await service.run_pass()
             finally:
                 await service.kill()
-            check(w, folk)
+            check(w, folk, made)
 
     asyncio.run(run())
 
 
-def _review_env(w: Any, item: str) -> dict[str, Any]:
-    """The Secret references of the agent container of the item's review Job."""
-    from sortyard.lane.jobs import ITEM_LABEL
-    from sortyard.lane.worker import STAGE_LABEL, item_label
-
-    (job,) = [
-        job
-        for job in (w.cluster.get("job", name) for name in w.cluster.names("job"))
-        if job["metadata"]["labels"].get(ITEM_LABEL) == item_label(WS, item)
-        and job["metadata"]["labels"].get(STAGE_LABEL) == "review"
-    ]
+def _secrets_of(job: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Every Secret an agent of the Job reads its environment from, by variable; it imports none
+    whole and mounts no stored credential."""
     pod = job["spec"]["template"]["spec"]
     (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+    assert "envFrom" not in agent
+    assert "credential" not in {v["name"] for v in pod["volumes"]}
     refs = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
-    return {name: ref for name, ref in refs.items() if ref}
+    return {name: (ref["name"], ref["key"]) for name, ref in refs.items() if ref}
 
 
-def _review_reasons(w: Any, item: str) -> list[tuple[Any, ...]]:
+def _stopped_without_a_review_job(w: Any, folk: People, made: Made, step: str) -> None:
+    """The item's review was given no Job at all, not one that never started: its stay ended
+    unrunnable, and its run says what it resolved to and nothing of the lane's secret, as the
+    API serves both."""
+    assert made == {"STOPS": []}
+    token = folk["alice"][1]
+    run = _first(w, token, "STOPS", "reviewing")
+    assert (run["credential_step"], run["credential_reason"]) == (step, None)
+    got = _as(w, token, "GET", "/items/STOPS/timeline")
+    assert got.status == 200, got.body
+    left = next(e for e in got.body["items"] if e["transition"]["from"] == "reviewing")
+    assert (left["facts"]["cause"], left["facts"]["outcome"]) == ("outcome", "unrunnable")
+    log = _as(w, token, "GET", f"/items/STOPS/log?dispatch={_review_stay(w, token)['dispatch']}")
+    assert "lane's secret" not in str(log.body)
+    # The words of the stop are withheld from every item read (a `finding` no CI adapter wrote:
+    # audit S1), so that they are today's is read from the stay's record.
     with w.connect() as conn:
-        return list(
-            conn.execute(
-                "SELECT credential_id, credential_step, credential_reason"
-                " FROM sortyard.run_binding WHERE item_id = %s AND stage = 'review'",
-                [item],
-            ).fetchall()
-        )
-
-
-def _review_stop(w: Any, item: str) -> str:
-    """Why the item's review was given no Job, from the stay its review stopped into."""
-    assert not [b for b in w.ran if (b["item"], b["mode"]) == (item, "review")]
-    with w.connect() as conn:
-        row = conn.execute(
-            "SELECT detail ->> 'finding' FROM sortyard.item_run WHERE item_id = %s"
-            " AND from_state = 'reviewing' ORDER BY sequence LIMIT 1",
-            [item],
+        said = conn.execute(
+            "SELECT detail ->> 'finding' FROM sortyard.item_run WHERE item_id = 'STOPS'"
+            " AND from_state = 'reviewing' ORDER BY sequence LIMIT 1"
         ).fetchone()
-    assert row is not None
-    return str(row[0])
+    assert said is not None and said[0] == (
+        "no review Job: the review stage run resolved to a byos/codex credential, and"
+        " kernel.worker.providers.codex runs on none of that kind"
+    )
 
 
-SECRETS_ONLY = 'secrets = ["MODEL_API_KEY"]\n'
+def _review_stay(w: Any, token: str, item: str = "STOPS") -> dict[str, Any]:
+    got = _as(w, token, "GET", f"/items/{item}/runs")
+    assert got.status == 200, got.body
+    stays: list[dict[str, Any]] = [r for r in got.body["items"] if r["state"] == "reviewing"]
+    return stays[0]
 
 
 @requires_postgres
@@ -2471,27 +2522,96 @@ def test_an_item_a_member_restarted_is_reviewed_on_the_lanes_secret_as_an_untouc
     tmp_path: Any,
 ) -> None:
     """CASE 1: the codex template lists only secrets and the workspace stores a codex
-    credential. The item alice restarted before its first review gets its review Job, on the
-    lane's secret exactly as the item nobody touched, and its run and its log say so."""
+    credential. The item alice restarted before its first review gets its review Job on the
+    lane's secret, as the item nobody touched does, and its run and its log say so. The lane and
+    the template also name other model credentials (another provider's, an alias, a whole-Secret
+    import): the Job is given the one credential and none of those (R1), and keeps the lane
+    secret that is no model credential."""
+    others = {
+        "ANTHROPIC_API_KEY": ("anthropic", "api-key"),
+        "HELPER": ("deployment-shared", "OPENAI_API_KEY"),
+    }
+    kept = {"DEPLOY_TOKEN": ("deploy-token", "token")}
+    codex = 'secrets = ["MODEL_API_KEY", "HELPER"]\nenv-from = ["model-imports"]\n'
+    mapped = "".join(
+        f'{name} = {{ secret = "{secret}", key = "{key}" }}\n'
+        for name, (secret, key) in {**others, **kept}.items()
+    )
 
-    def check(w: Any, folk: People) -> None:
-        env = _review_env(w, "RESTARTED")
-        assert env == _review_env(w, "UNTOUCHED")
-        assert env["MODEL_API_KEY"]["name"] == "model-api-key"
-        why = "the deployment's codex template lists no stored credential kinds"
-        assert _review_reasons(w, "RESTARTED") == [
-            ("byos/codex/team", "workspace", f"lane_secret ({why})")
+    def prepare(w: Any, folk: People) -> None:
+        for secret, key in [*others.values(), *kept.values()]:
+            w.cluster.add_secret(secret, {key: "a-lane-value"})
+        w.cluster.add_secret("model-imports", {"CODEX_API_KEY": "an-imported-key"})
+
+    def check(w: Any, folk: People, made: Made) -> None:
+        (restarted,), (untouched,) = made["RESTARTED"], made["UNTOUCHED"]
+        lane = {"MODEL_API_KEY": ("model-api-key", "MODEL_API_KEY")}
+        assert _secrets_of(restarted) == {**lane, **kept}
+        unbound = untouched["spec"]["template"]["spec"]["containers"][0]["env"]
+        assert [e for e in unbound if e["name"] == "MODEL_API_KEY"] == [
+            e
+            for e in restarted["spec"]["template"]["spec"]["containers"][0]["env"]
+            if e["name"] == "MODEL_API_KEY"
         ]
-        assert _review_reasons(w, "UNTOUCHED") == []  # no person took it: no run is bound
-        said = f"this review runs on the lane's secret, as {why}"
+        token = folk["alice"][1]
+        (run,) = _runs(w, token, "RESTARTED", "reviewing")
+        assert _resolved(run) == ("byos/codex/team", "workspace", "workspace")
+        assert run["credential_reason"] == f"lane_secret ({NO_KINDS})"
+        assert run["credential_detail"] is None  # nothing stopped it
+        assert _runs(w, token, "UNTOUCHED", "reviewing") == []  # no person took it: none bound
+        said = f"this review runs on the lane's secret, as {NO_KINDS}"
         for item, times in (("RESTARTED", 1), ("UNTOUCHED", 0)):
-            got = _as(w, folk["alice"][1], "GET", f"/items/{item}/runs")
-            (stay,) = [r for r in got.body["items"] if r["state"] == "reviewing"]
-            log = _as(w, folk["alice"][1], "GET", f"/items/{item}/log?dispatch={stay['dispatch']}")
+            dispatch = _review_stay(w, token, item)["dispatch"]
+            log = _as(w, token, "GET", f"/items/{item}/log?dispatch={dispatch}")
             assert log.status == 200, log.body
             assert [line["text"] for line in log.body["lines"]].count(said) == times, item
 
-    _reviewed(tmp_path, SECRETS_ONLY, lambda w, folk: None, ["RESTARTED", "UNTOUCHED"], check)
+    async def during(w: Any, folk: People, turns: Any) -> None:
+        w.held.clear()
+
+        def ran() -> bool:
+            return {b["item"] for b in w.ran if b["mode"] == "review"} == {"RESTARTED", "UNTOUCHED"}
+
+        await turns(ran, "both reviews")
+
+    lane = "".join(f'\n[[secrets]]\nname = "{name}"\n' for name in ("ANTHROPIC_API_KEY", *kept))
+    with pytest.MonkeyPatch.context() as patch:
+        from tests import runtime_harness
+
+        patch.setattr(runtime_harness, "LANE", runtime_harness.LANE + lane)
+        items = ["RESTARTED", "UNTOUCHED"]
+        _reviewed(tmp_path, codex, items, check, prepare=prepare, during=during, secrets=mapped)
+
+
+@requires_postgres
+def test_a_review_resumed_on_the_lanes_secret_still_says_so(tmp_path: Any) -> None:
+    """CASE 1, resumed: while the review Job of alice's item runs, she stores a personal
+    codex credential and a request that changes nothing is made, so the same review goes on as a
+    new stay of the same dispatch. Its one Job still runs on the lane's secret, and both stays' runs say so."""
+
+    async def during(w: Any, folk: People, turns: Any) -> None:
+        alice, token = folk["alice"]
+        await turns(
+            lambda: _first(w, token, "RESUMED", "reviewing")["credential_reason"] is not None,
+            "the run's reason",
+        )
+        _personal(w, alice, token, "codex", "subscription")
+        body = {"answer": "resume", "reason": "carry on"}
+        got = w.api.ws("POST", "/items/RESUMED/requests", "operator", body)
+        assert got.status == 202, got.body
+        await turns(lambda: len(_runs(w, token, "RESUMED", "reviewing")) > 1, "the resumed stay")
+
+    def check(w: Any, folk: People, made: Made) -> None:
+        token = folk["alice"][1]
+        assert len(made["RESUMED"]) == 1
+        first, again = _runs(w, token, "RESUMED", "reviewing")
+        assert first["credential_reason"] == f"lane_secret ({NO_KINDS})"
+        assert again == first
+        assert _resolved(again) == ("byos/codex/team", "workspace", "workspace")
+
+    from tests.runtime_harness import VERIFY_TABLE  # its decision takes `resume`
+
+    _reviewed(tmp_path, SECRETS_ONLY, ["RESUMED"], check, during=during, table=VERIFY_TABLE)
 
 
 @requires_postgres
@@ -2511,14 +2631,10 @@ def test_a_personal_or_pinned_credential_the_template_does_not_list_still_stops(
         else:
             _setting(w, token, "/items/STOPS/credential-settings", "byos/codex/team")
 
-    def check(w: Any, folk: People) -> None:
-        assert _review_stop(w, "STOPS") == (
-            "no review Job: the review stage run resolved to a byos/codex credential, and"
-            " kernel.worker.providers.codex runs on none of that kind"
-        )
-        assert {(step, why) for _, step, why in _review_reasons(w, "STOPS")} == {(by, None)}
+    def check(w: Any, folk: People, made: Made) -> None:
+        _stopped_without_a_review_job(w, folk, made, by)
 
-    _reviewed(tmp_path, SECRETS_ONLY, prepare, ["STOPS"], check)
+    _reviewed(tmp_path, SECRETS_ONLY, ["STOPS"], check, prepare=prepare)
 
 
 @requires_postgres
@@ -2526,12 +2642,105 @@ def test_a_template_that_lists_other_kinds_still_stops(tmp_path: Any) -> None:
     """CASE 3: the codex template lists byok/openai, not the byos/codex the run resolved to:
     no review Job, with the reason it has today."""
 
-    def check(w: Any, folk: People) -> None:
-        assert _review_stop(w, "STOPS") == (
-            "no review Job: the review stage run resolved to a byos/codex credential, and"
-            " kernel.worker.providers.codex runs on none of that kind"
-        )
-        assert {(s, why) for _, s, why in _review_reasons(w, "STOPS")} == {("workspace", None)}
+    def check(w: Any, folk: People, made: Made) -> None:
+        _stopped_without_a_review_job(w, folk, made, "workspace")
 
-    codex = SECRETS_ONLY + 'credentials = ["byok/openai"]\n'
-    _reviewed(tmp_path, codex, lambda w, folk: None, ["STOPS"], check)
+    _reviewed(tmp_path, SECRETS_ONLY + 'credentials = ["byok/openai"]\n', ["STOPS"], check)
+
+
+def _launched(
+    template: dict[str, Any],
+    lane_secrets: tuple[str, ...],
+    mapped: dict[str, tuple[str, str]] | None = None,
+    step: str = "workspace",
+    scope: str = "workspace",
+) -> tuple[Any, list[dict[str, Any]]]:
+    """What the launcher answers a review whose run resolved to a stored codex credential, on a
+    deployment whose Jobs cannot read the credential store, and the Jobs it made."""
+    import dataclasses
+
+    from sortyard.lane.worker import Provider, WorkerConfig
+    from tests import test_lane_worker as lw
+
+    codex = Provider.parse({"argv": ["codex", "review"], **template})
+    config = WorkerConfig(agents=lw.AGENTS, providers={"codex": codex}, secrets=mapped or {})
+    run = {
+        "credential_id": "byos/codex/team",
+        "credential_step": step,
+        "credential_scope": scope,
+        "credential_reason": None,
+        "principal_id": "p-1",
+    }
+    with lw.world(config) as w:
+        w.stored["review"] = ("codex", "gpt-x", None)
+        launcher: Any = w.launcher()
+        launcher._resolved = lambda *stay: run
+        work = w.lookup(lw.TENANT, "ITEM-1")
+        lane = dataclasses.replace(work.lane, secrets=lane_secrets)
+        launcher._lookup = lambda *item: dataclasses.replace(work, lane=lane)
+        reply = launcher.launch(lw.call("ITEM-1", "reviewing", 1))
+        return reply, [w.cluster.get("job", name) for name in w.cluster.names("job")]
+
+
+@pytest.mark.parametrize(
+    ("listed", "lane", "chosen"),
+    [
+        # The provider's own variable before MODEL_API_KEY, whatever the lane names besides.
+        (["MODEL_API_KEY", "CODEX_AUTH_JSON"], ("CLAUDE_CODE_OAUTH_TOKEN",), "CODEX_AUTH_JSON"),
+        # Two of its own: the first the template lists.
+        (["OPENAI_API_KEY", "CODEX_AUTH_JSON"], ("MODEL_API_KEY",), "OPENAI_API_KEY"),
+        # The template's before the lane's; the lane's when the template names none.
+        (["MODEL_API_KEY"], ("CODEX_AUTH_JSON",), "MODEL_API_KEY"),
+        ([], ("ANTHROPIC_API_KEY", "CODEX_AUTH_JSON"), "CODEX_AUTH_JSON"),
+        # Only a variable of another name that reads a model credential.
+        (["REVIEW_LOGIN"], ("ANTHROPIC_API_KEY",), "REVIEW_LOGIN"),
+    ],
+)
+def test_a_job_on_the_lanes_secret_is_given_exactly_one_model_credential(
+    listed: list[str], lane: tuple[str, ...], chosen: str
+) -> None:
+    """R1: of all the lane and the template name, the final Job reads one model credential."""
+    mapped = {"REVIEW_LOGIN": ("models", "login")}
+    template = {"secrets": listed, "env-from": ["model-imports"]}
+    reply, jobs = _launched(template, lane, mapped)
+    assert reply is None
+    (job,) = jobs
+    assert list(_secrets_of(job)) == [chosen]
+
+
+@pytest.mark.parametrize("lane", [(), ("ANTHROPIC_API_KEY", "DEPLOY_TOKEN")])
+def test_with_no_lane_credential_for_the_provider_no_job_is_made(lane: tuple[str, ...]) -> None:
+    """R1: a template that names none (a whole-Secret import is none: its keys are unknown) and
+    a lane with none for the provider: no Job, never one on another provider's credential."""
+    reply, jobs = _launched({"secrets": [], "env-from": ["model-imports"]}, lane)
+    assert jobs == []
+    assert reply["outcome"] == "unrunnable"
+    assert reply["detail"]["finding"] == (
+        "no review Job: it would run on the lane's secret, and neither"
+        " kernel.worker.providers.codex nor the lane gives it one model credential to run on"
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "scope", "kinds"),
+    [
+        ("personal", "personal", []),
+        ("stage_pin", "workspace", []),
+        ("item_pin", "workspace", []),
+        ("workspace", "workspace", ["byok/openai"]),
+    ],
+)
+def test_a_run_that_needs_a_store_jobs_cannot_read_says_so_before_its_template_is_rendered(
+    step: str, scope: str, kinds: list[str]
+) -> None:
+    """A template that renders no command, on a deployment whose Jobs cannot read the credential
+    store: a run that is not the lane's secret's stops for want of the store, as it always did."""
+    template = {"argv": ["{effort}"], "secrets": ["MODEL_API_KEY"], "credentials": kinds}
+    reply, jobs = _launched(template, (), step=step, scope=scope)
+    assert jobs == []
+    assert reply["outcome"] == "unrunnable"
+    assert reply["detail"]["finding"] == (
+        "no review Job: the review stage run resolved to a stored credential, and Jobs here"
+        " cannot be given one (the kernel's credential store is not one Jobs read): it would run"
+        " on the lane's secrets instead"
+    )

@@ -212,8 +212,9 @@ class Resolution:
 
     @property
     def starts(self) -> bool:
-        """Whether the stage may start: on a credential, or on none when it needs none."""
-        return self.reason is None
+        """Whether the stage may start: on a credential (a reason beside one is `LANE_SECRET`),
+        or on none when it needs none."""
+        return self.reason is None or self.credential is not None
 
     @property
     def credential_id(self) -> str | None:
@@ -1361,7 +1362,9 @@ def record_stage_run(
     bound once, when first recorded, by the person's granted request that sent the item there
     (``requested_by``, the request's actor), else inheriting the item's latest run, else to
     the principal who admitted the item (`start`); then resolved (each record again: what is
-    stored now). None when no principal of the workspace took the action (no binding)."""
+    stored now, but a run whose Job was made on the lane's secret keeps what it recorded, as
+    that Job goes on: `_kept_on_lane`). None when no principal of the workspace took the action
+    (no binding)."""
     if stage not in MODEL_STAGES:
         raise ValueError(f"no model stage {stage!r}")
     run_id = run_id_of(workspace_id, item_id, stage, dispatch)
@@ -1401,7 +1404,26 @@ def record_stage_run(
                 action="start",
                 run_id=run_id,
             )
-    return run, resolve_run(conn, run.id, secrets=secrets)
+    return run, _kept_on_lane(conn, run) or resolve_run(conn, run.id, secrets=secrets)
+
+
+def _kept_on_lane(conn: Conn, run: Run) -> Resolution | None:
+    """What ``run`` recorded when its Job was made on the lane's secret (`LANE_SECRET`): the
+    credential it had resolved to, though removed since, and the reason; None for any other."""
+    row = conn.execute(
+        "SELECT credential_step, credential_id, credential_scope, credential_reason, provider"
+        " FROM sortyard.run_binding WHERE id = %s AND starts_with(credential_reason, %s)"
+        " AND credential_id IS NOT NULL",
+        [run.id, LANE_SECRET],
+    ).fetchone()
+    if row is None:
+        return None
+    step, slot, scope, reason, provider = row
+    store_kind, _, name = slot.rpartition("/")
+    of, kind = OF_STORE_KIND[store_kind]
+    # A record of what was resolved, never looked up again: nothing is used on it.
+    credential = Credential(slot, run.workspace_id, scope, None, of, kind, name)
+    return Resolution(step, credential, reason, provider=provider)
 
 
 class ResolvedRuns:
@@ -1434,13 +1456,30 @@ class ResolvedRuns:
 
     def on_lane_secret(self, tenant: str, item: str, stage: str, dispatch: int, why: str) -> None:
         """Record on the run, as its reason (`LANE_SECRET`), that its Job runs on the lane's
-        secret and why. What it resolved to stays as resolved: the workspace's credential."""
-        with self._connect() as conn:
+        secret and why, and on the item's stays that carry the run (`run_record`, written before
+        the Job was made), which GET /items/{item}/runs serves. What it resolved to stays as
+        resolved: the workspace's credential."""
+        run_id, reason = run_id_of(tenant, item, stage, dispatch), f"{LANE_SECRET} ({why})"
+        with self._connect() as conn, conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"run:{tenant}:{item}"])
             conn.execute(
-                "UPDATE sortyard.run_binding SET credential_reason = %s"
-                " WHERE id = %s AND credential_step = 'workspace'",
-                [f"{LANE_SECRET} ({why})", run_id_of(tenant, item, stage, dispatch)],
+                "UPDATE sortyard.run_binding SET credential_reason = %s WHERE id = %s",
+                [reason, run_id],
             )
+            # The item's row first, as `stats_on_stay` takes it: no transition runs meanwhile.
+            conn.execute(
+                "SELECT 1 FROM sortyard.item WHERE (workspace_id, id) = (%s, %s) FOR UPDATE",
+                [tenant, item],
+            )
+            conn.execute("SELECT set_config('sortyard.recording_transition', 'on', true)")
+            conn.execute(
+                "UPDATE sortyard.item_run SET detail ="
+                " jsonb_set(detail, '{stage_run,credential_reason}', to_jsonb(%s::text))"
+                " WHERE (workspace_id, item_id) = (%s, %s)"
+                " AND detail -> 'stage_run' ->> 'id' = %s",
+                [reason, tenant, item, run_id],
+            )
+            conn.execute("SELECT set_config('sortyard.recording_transition', 'off', true)")
 
 
 def resolved_runs(connect: Callable[[], Any]) -> ResolvedRuns:

@@ -1301,7 +1301,8 @@ def may_pass(
 
 class NoBinding(LookupError):
     """A draft or delivery review Job's provider template binds no model credential for its
-    provider, or more than one: no Job is made, and a person decides (R1)."""
+    provider, or more than one, or a Job run on the lane's secret in place of a stored credential
+    would be given other than that one: no Job is made, and a person decides (R1)."""
 
 
 def noncode_binding(chosen: Mapping[str, Any] | None) -> list[str]:
@@ -1318,10 +1319,38 @@ def noncode_binding(chosen: Mapping[str, Any] | None) -> list[str]:
     return [variable for variable in named if variable in own]
 
 
+def lane_credential(
+    config: WorkerConfig, lane: Lane, chosen: Mapping[str, Any] | None
+) -> str | None:
+    """The one variable that is the lane's model credential on a Job run on the lane's secret in
+    place of a stored one (`ON_LANE_SECRET`, R1): the chosen template's own variables before the
+    lane's, and of each, the first it lists that its provider's harness reads its credential from
+    (`noncode_binding`), else MODEL_API_KEY, else one of another name that reads a model
+    credential source. Another provider's variable is never it. None: they name none, and a
+    whole-Secret import (its keys are unknown here) is none either."""
+
+    def aliased(variable: str) -> bool:
+        secret, key = config.secret_ref(variable)
+        named = names_model_credential(secret, key) or known_model_source(config, secret, key)
+        return variable not in MODEL_NAMES and named
+
+    for names in ((chosen or {}).get("secrets") or (), lane.secrets):
+        listed = [str(name) for name in names]
+        found = [
+            *noncode_binding({**(chosen or {}), "secrets": listed}),
+            *(name for name in listed if name == "MODEL_API_KEY"),
+            *filter(aliased, listed),
+        ]
+        if found:
+            return found[0]
+    return None
+
+
 def model_bindings(job: Mapping[str, Any], config: WorkerConfig) -> list[str]:
     """The model credential bindings the final, filtered Job manifest `job` gives its pod (R1):
-    what a draft or delivery review Job is counted by, right before it is made (`Launcher._start`:
-    exactly one, or no Job). Each `env` entry of any container that is a model credential, by
+    what a draft or delivery review Job, and one run on the lane's secret in place of a stored
+    credential, is counted by, right before it is made (`Launcher._start`: exactly one, or no
+    Job). Each `env` entry of any container that is a model credential, by
     its variable's name (`MODEL_NAMES`) or by the Secret and key it reads (`known_model_source`,
     `names_model_credential`); each whole-Secret import (its keys are unknown here, so it may
     hold one); and each stored credential the pod mounts. Never the template's declarations."""
@@ -2117,8 +2146,11 @@ def manifest(
     # reads a model credential source (the `models` Secret, a Secret and key a model credential
     # name, CODEX_AUTH_JSON included, is read from here, under any alias, or a Secret or key
     # named for one) is left off, and no whole-Secret import passes (its keys are unknown here).
-    if stage in NONCODE_MODES:
-        bound = noncode_binding(chosen)
+    # So is a Job run on the lane's secret although its run resolved to a stored credential
+    # (`ON_LANE_SECRET`): the one it is given is the lane's (`lane_credential`).
+    on_lane = bool((chosen or {}).get(ON_LANE_SECRET))
+    if stage in NONCODE_MODES or on_lane:
+        bound = [lane_credential(config, lane, chosen)] if on_lane else noncode_binding(chosen)
         one = set(bound) if len(bound) == 1 else set()
         lane_secrets = [
             e for e in lane_secrets if (e["name"] in one and e in declared) or passes(e)
@@ -3499,6 +3531,8 @@ class Launcher:
         except drain.Drained:  # a drain started since the look above: held all the same
             return drain.held()
         except NoBinding as unbound:  # R1: the final manifest binds none, or more than one
+            if MODES[state] not in NONCODE_MODES:  # a run on the lane's secret (`_on_run`)
+                return {"outcome": UNRUNNABLE, "detail": {"finding": str(unbound)}}
             return _noncode_person(call, None, str(unbound))
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         if why := chosen.get(ON_LANE_SECRET):
@@ -3582,27 +3616,36 @@ class Launcher:
         slot = run.get("credential_id")
         if not slot:
             raise Unresolved(stage, run)
+        pinned = self._pinned.get(name)
+        at = (run.get("credential_step"), run.get("credential_scope"))
+        shared = at == ("workspace", "workspace")
+        # Before anything is rendered: a run that needs the store stops for want of it first.
+        if self._credentials is None and not (
+            shared
+            and self._lists_no_kind(
+                self._choose(tenant, CHOICE_STAGE.get(stage, stage))[0]
+                if pinned is None
+                else pinned.get("provider")
+            )
+        ):
+            raise LookupError(
+                f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
+                " Jobs here cannot be given one (the kernel's credential store is not one Jobs"
+                " read): it would run on the lane's secrets instead"
+            )
         # The provider and model as pinned for the stay (its record shows them), without the
         # pool's credential: the run's replaces it.
-        pinned = self._pinned.get(name)
         chosen = (
             {k: v for k, v in pinned.items() if k != "credential"}
             if pinned is not None
             else self.choice(tenant, stage, pool=False)
         )
         provider = str(chosen.get("provider", ""))
-        template = self._config.providers.get(provider)
-        at = (run.get("credential_step"), run.get("credential_scope"))
-        if at == ("workspace", "workspace") and template is not None and not template.credentials:
+        if shared and self._lists_no_kind(provider):
             # With no kind listed the pool has none to offer: this is its choice, as unbound.
+            # `manifest` keeps every model credential but the lane's one off the Job (R1).
             why = f"the deployment's {provider} template lists no stored credential kinds"
             return {**chosen, ON_LANE_SECRET: why}
-        if self._credentials is None:
-            raise LookupError(
-                f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
-                " Jobs here cannot be given one (the kernel's credential store is not one Jobs"
-                " read): it would run on the lane's secrets instead"
-            )
         slot, kind = str(slot), str(slot).rpartition("/")[0]
         kinds = list(chosen.get("kinds") or [])
         if kind not in kinds:
@@ -3622,6 +3665,7 @@ class Launcher:
                 " now, or no longer the run's (removed, rotated or reassigned since it was"
                 " resolved); retry"
             )
+        template = self._config.providers.get(provider)
         path = template.paths.get(kind, "") if template else ""
         if not _ENV_NAME.fullmatch(found["file"]) and not path:
             raise LookupError(
@@ -3630,6 +3674,12 @@ class Launcher:
         # `resolved` keeps every model variable of the lane and the template off the Job
         # (`manifest`), and a capacity failover off another credential.
         return {**chosen, "credential": {**found, "path": path}, "resolved": slot}
+
+    def _lists_no_kind(self, provider: Any) -> bool:
+        """Whether the deployment has a template for `provider` and it lists no stored credential
+        kind at all: it runs that provider on the lane's secret."""
+        template = self._config.providers.get(str(provider))
+        return template is not None and not template.credentials
 
     def _closed(self, tenant: str, item: str, dispatch: int) -> bool:
         return self._current is not None and not self._current(tenant, item, dispatch)
@@ -3788,6 +3838,16 @@ class Launcher:
                 f"the {MODES[state]} Job would be given {len(bound)} model credentials, not one"
                 f" ({', '.join(bound) or 'none'}): a person decides"
             )
+        # The same check of a Job run on the lane's secret in place of a stored credential: it
+        # gives the lane's one model credential (`lane_credential`) and no other.
+        if chosen.get(ON_LANE_SECRET):
+            one = lane_credential(self._config, work.lane, chosen)
+            if one is None or model_bindings(job, self._config) != [one]:
+                raise NoBinding(
+                    f"no {MODES[state]} Job: it would run on the lane's secret, and neither"
+                    f" kernel.worker.providers.{chosen.get('provider')} nor the lane gives it one"
+                    " model credential to run on"
+                )
         if made.get("brief") == PLAIN and fresh and self._briefed is not None:  # before its Job
             self._briefed(tenant, item, dispatch, PLAIN)
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)
