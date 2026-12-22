@@ -178,7 +178,7 @@ def test_only_the_same_request_takes_an_unfinished_job() -> None:
     starts = Starts()
     for api, base in on(starts):
 
-        def post(api: Api, job: dict[str, str] = base, **change: str) -> Any:
+        def post(api: Api, job: Any = base, **change: str) -> Any:
             return api.ws("POST", "/adhoc-jobs", "operator", {**job, **change})
 
         for failure in ("down", "lost"):
