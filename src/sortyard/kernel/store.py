@@ -661,15 +661,19 @@ class Items:
                 "SELECT sortyard.brief_on_stay(%s, %s, %s, %s)", (tenant, item, dispatch, brief)
             )
 
-    def late_stats(self, tenant: str, item: str, dispatch: int, stats: Mapping[str, int]) -> None:
-        """Keep a Job's cleaned stats on the stay of `dispatch` that ended before the Job's
-        result was read (migration 0059): once, and never on an open stay, whose outcome brings
-        its own. Before 0059 none are kept, as before it, and collection goes on."""
+    def late_stats(
+        self, tenant: str, item: str, dispatch: int, attempt: int, stats: Mapping[str, int]
+    ) -> None:
+        """Keep the cleaned stats of the final result of the Job `attempt` of `dispatch` on its
+        stay, when that ended before the result was read (migration 0060): never on an open stay,
+        whose outcome brings its own. A result with no stats is given too: it settles the stay,
+        so no earlier attempt collected after it gives its own. Before 0060 none are kept, and
+        collection goes on."""
         with self._connect() as conn:
             if late_stats_ready(conn):
                 conn.execute(
-                    "SELECT sortyard.stats_on_stay(%s, %s, %s, %s)",
-                    (tenant, item, dispatch, Jsonb(dict(stats))),
+                    "SELECT sortyard.stats_on_stay(%s, %s, %s, %s, %s)",
+                    (tenant, item, dispatch, attempt, Jsonb(dict(stats))),
                 )
 
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
@@ -1030,13 +1034,13 @@ _LATE_STATS_READY = False
 
 
 def late_stats_ready(conn: Conn) -> bool:
-    """Whether a stay that ended can still be given its Job's stats (migration 0059); once
+    """Whether a stay that ended can still be given its Job's stats (migration 0060); once
     seen, kept."""
     global _LATE_STATS_READY
     if not _LATE_STATS_READY:
         row = conn.execute(
-            "SELECT to_regprocedure('sortyard.stats_on_stay(text, text, integer, jsonb)')"
-            " IS NOT NULL"
+            "SELECT to_regprocedure("
+            "'sortyard.stats_on_stay(text, text, integer, integer, jsonb)') IS NOT NULL"
         ).fetchone()
         _LATE_STATS_READY = bool(row and row[0])
     return _LATE_STATS_READY

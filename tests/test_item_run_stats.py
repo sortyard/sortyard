@@ -29,7 +29,7 @@ from tests.pg import requires_postgres
 from tests.runtime_harness import VERIFY_TABLE, Service, World, drive, world
 from tests.test_item_workflow import SILENT, Fakes, Kernel, replayed_to_the_end, serving, until
 from tests.test_lane_worker import TENANT
-from tests.test_two_party_audit_runs import _failover_chain, _lane
+from tests.test_two_party_audit_runs import _failover_chain, _lane, _second_pod, _statuses
 from tests.verify_table import verify_table
 
 ITEM = "STATS-1"
@@ -242,7 +242,110 @@ def test_only_the_last_job_of_a_dispatch_gives_its_stay_its_stats() -> None:
             assert late == [] and launcher._jobs.get(chain[1]) is None
             w.cluster.finish(chain[2], said(BUILD))
             launcher.observe(stay(2))
-            assert late == [(TENANT, "ITEM-1", 1, BUILD)]
+            assert late == [(TENANT, "ITEM-1", 1, 2, BUILD)]
+
+
+FAILED = {"turns": 2, "input_tokens": 9_000, "output_tokens": 80, "duration_ms": 4_000}
+
+
+@requires_postgres
+@pytest.mark.parametrize("replacement", ["running", "not-made-yet"])
+@pytest.mark.parametrize("stats", [BUILD, None])
+def test_a_replacement_pods_result_gives_the_ended_stay_its_stats(
+    tmp_path: pathlib.Path, replacement: str, stats: dict[str, int] | None
+) -> None:
+    """The build's first pod failed, reporting stats, and the item is withdrawn while the Job's
+    replacement pod runs, or before it is made. The runs show no stats until the replacement
+    has succeeded, then its own: never the failed pod's, though the replacement reports none."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            service = Service(w)
+            try:
+                name = await building(w, service)
+                crashed = {"outcome": "failed", "reason": "the agent crashed", "stats": FAILED}
+                w.cluster.finish(name, json.dumps(crashed), exit_code=1)
+                first = w.cluster._pod_of(name)
+                running = {"running": {"startedAt": "2026-01-01T00:00:00Z"}}
+                status = {"phase": "Running", **_statuses(first, push=running)}
+                w.cluster.objects[("job", name)]["status"] = {"active": 1}
+                if replacement == "running":
+                    _second_pod(w, name, "b", status)
+                asked = {"answer": "withdraw", "reason": "not wanted any more"}
+                assert w.api.ws("POST", f"/items/{ITEM}/requests", "operator", asked).status == 202
+                await drive(w, service, lambda: w.states()[ITEM] == "withdrawn", "the withdrawal")
+                for _ in range(2):
+                    await service.run_pass()
+                    await service.collect_pass()
+                assert name in w.cluster.names("job") and kept(stays(w)) == {}
+                if replacement == "not-made-yet":
+                    _second_pod(w, name, "b", status)
+                done = {"terminated": {"exitCode": 0, "message": said(stats)}}
+                second = w.cluster.objects[("pod", f"{first['metadata']['name']}-b")]
+                second["status"] = {"phase": "Succeeded", **_statuses(first, push=done)}
+                w.cluster.objects[("job", name)]["status"] = {
+                    "succeeded": 1,
+                    "conditions": [{"type": "Complete", "status": "True"}],
+                }
+                gone = lambda: name not in w.cluster.names("job")  # noqa: E731
+                await drive(w, service, gone, "the late Job collected")
+                assert kept(stays(w)) == ({} if stats is None else {"building": stats})
+            finally:
+                await service.kill()
+
+    asyncio.run(asyncio.wait_for(scenario(), 240))
+
+
+@requires_postgres
+@pytest.mark.parametrize("stats", [BUILD, None])
+def test_an_earlier_attempt_collected_after_the_last_was_deleted_gives_no_stats(
+    tmp_path: pathlib.Path, stats: dict[str, int] | None
+) -> None:
+    """The build ran out of capacity and went on in a second Job of its dispatch. The item is
+    withdrawn; the last Job is collected and deleted first, while the first one's log is not
+    drained yet. Collected later, the first Job does not give the stay its stats."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            service = Service(w)
+            try:
+                name = await building(w, service)
+                w.cluster.finish(name, "", running=("push",))
+                last = f"{name}-f1"
+                _failover_job(w, name, last)
+                capacity = json.dumps({"outcome": "capacity", "stats": REVIEW})
+                asked = {"answer": "withdraw", "reason": "not wanted any more"}
+                assert w.api.ws("POST", f"/items/{ITEM}/requests", "operator", asked).status == 202
+                await drive(w, service, lambda: w.states()[ITEM] == "withdrawn", "the withdrawal")
+                w.cluster.finish(last, said(stats))
+                gone = lambda: last not in w.cluster.names("job")  # noqa: E731
+                await drive(w, service, gone, "the last Job collected")
+                expected = {} if stats is None else {"building": stats}
+                assert name in w.cluster.names("job") and kept(stays(w)) == expected
+                w.cluster.finish(name, capacity)
+                gone = lambda: name not in w.cluster.names("job")  # noqa: E731
+                await drive(w, service, gone, "the first Job collected")
+                assert kept(stays(w)) == expected
+            finally:
+                await service.kill()
+
+    asyncio.run(asyncio.wait_for(scenario(), 240))
+
+
+def _failover_job(w: World, first: str, name: str) -> None:
+    """The Job `name` that took the dispatch over from its Job `first`, as the launcher makes it:
+    the same labels, its own uid, with a pod of its own still running."""
+    job = copy.deepcopy(w.cluster.objects[("job", first)])
+    pod = copy.deepcopy(w.cluster._pod_of(first))
+    uid = f"{job['metadata']['uid']}-f1"
+    job["metadata"] |= {"name": name, "uid": uid}
+    pod["metadata"] |= {"name": f"{name}-pod", "uid": f"{pod['metadata']['uid']}-f1"}
+    pod["metadata"]["ownerReferences"][0] |= {"name": name, "uid": uid}
+    pod["metadata"]["labels"] = {
+        key: name if value == first else value for key, value in pod["metadata"]["labels"].items()
+    }
+    w.cluster.objects[("job", name)] = job
+    w.cluster.objects[("pod", f"{name}-pod")] = pod
 
 
 def test_case_4_a_workflow_started_before_this_change_replays_the_same() -> None:

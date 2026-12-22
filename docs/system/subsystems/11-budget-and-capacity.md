@@ -112,7 +112,8 @@ tool calls, compactions, peak context, durations, command-class counts), cleaned
 and again by the kernel, written to `trace_job.result` by [`JobTraces.ended`](../../../src/sortyard/lane/traces.py#L131)
 and to spans. A Job's result also leaves them on its finished stay (`stats` in `item_run.detail`, served
 by `GET /items/{id}/runs`). When the stay ended before the result was read (its limit, a withdrawal), the
-launcher writes them there as it collects the Job, by [`stats_on_stay`](../../../charts/sortyard/migrations/0059_late_stats_on_stay.sql).
+launcher writes them there as it collects the Job, from the final result of the dispatch's last attempt, by
+[`stats_on_stay`](../../../charts/sortyard/migrations/0060_stats_of_the_last_attempt.sql).
 They are not priced, not summed and not read by any decision.
 
 ### Timing

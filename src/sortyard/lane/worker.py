@@ -2573,19 +2573,22 @@ def _failed_reason(message: str) -> str:
 
 
 def _result_stats(status: JobStatus) -> dict[str, int]:
-    """The cleaned `stats` of the result of an ended Job's worker, or, when its own message
-    carries none, of the first of its pods whose result does; none when no result has any."""
-    pods = [
-        result_line(pod.messages.get(RESULT_CONTAINER, "")) for pod in getattr(status, "pods", ())
-    ]
-    for message in (status.message, *pods):
-        try:
-            result = json.loads(message)
-        except ValueError:
-            continue
-        if isinstance(result, dict) and (stats := trace_ids.clean_stats(result.get("stats"))):
-            return stats
-    return {}
+    """The cleaned `stats` of an ended Job's result, the one its outcome is read from
+    (`JobStatus.message`); none when it has none, whatever another pod of the Job reported."""
+    try:
+        result = json.loads(status.message)
+    except ValueError:
+        return {}
+    return trace_ids.clean_stats(result.get("stats")) if isinstance(result, dict) else {}
+
+
+def _settled(status: JobStatus) -> bool:
+    """Whether the Job's result is the last it will have: the Job has ended, so its controller
+    makes no other pod, and every pod of it is final or none is left; or its pod never starts.
+    An active Job whose every pod has failed is not: a replacement may still report."""
+    if status.unstarted:
+        return True
+    return status.phase != RUNNING and (status.final or not status.pods)
 
 
 def _parses(message: str) -> bool:
@@ -3135,12 +3138,12 @@ class Launcher:
         layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
         compose: Compose | None = None,
         ci_failures: Callable[[str, str], Mapping[str, Any]] | None = None,
-        late_stats: Callable[[str, str, int, Mapping[str, int]], None] | None = None,
+        late_stats: Callable[[str, str, int, int, Mapping[str, int]], None] | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         # Keeps an ended Job's cleaned stats on the stay of its dispatch (tenant, item, dispatch,
-        # stats) when that stay ended before the Job's result was read; on any other it does
-        # nothing. None: only the outcome that ends a stay brings its stats.
+        # attempt, stats) when that stay ended before the Job's result was read; on any other it
+        # does nothing. None: only the outcome that ends a stay brings its stats.
         self._late_stats = late_stats
         # The CI section of a fix brief (tenant, item): the latest finished CI run on the item's
         # head, read from GitHub by the lane for every fix brief and never kept
@@ -4393,10 +4396,13 @@ class Launcher:
         if (
             self._late_stats is not None
             and dispatch is not None
-            and (stats := _result_stats(status))
+            and _settled(status)
             and self._last_of(tenant, item, dispatch, name)
         ):
-            self._late_stats(tenant, item, dispatch, stats)
+            # With no stats too: once this Job is gone, only the attempt kept with them says
+            # that an earlier one still there was not the dispatch's last.
+            attempt = attempt_of(name, job_name(tenant, item, dispatch))
+            self._late_stats(tenant, item, dispatch, attempt, _result_stats(status))
         # A Job whose pods were let go with no proof of collection (`JobStatus.lost`) has ended,
         # but is deleted only on proof (`_pre_gate_collected`), never on that (R4).
         lost = bool(getattr(status, "lost", False))
@@ -4655,7 +4661,8 @@ class Launcher:
     def _last_of(self, tenant: str, item: str, dispatch: int, name: str) -> bool:
         """Whether no Job took the dispatch over from its Job `name` (a failover numbered after
         it is still there): only the last one's stats are the stay's, as its outcome would bring
-        them. Read from the Jobs listed, as one numbered between may be collected and gone."""
+        them. Read from the Jobs listed, as one numbered between may be collected and gone; the
+        last one gone too, the attempt kept with its stats refuses an earlier one's."""
         first = job_name(tenant, item, dispatch)
         there = self._jobs.earlier(item_label(tenant, item), dispatch + 1)
         chain = [job for job in there if job == first or job.startswith(f"{first}-f")]
