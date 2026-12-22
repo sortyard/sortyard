@@ -138,6 +138,16 @@ USAGE = {
 }
 
 
+TOKEN_PLAYS = (
+    "two-results",
+    "results-far-apart",
+    "result-then-crash",
+    "result-then-hang",
+    "result-no-newline",
+    "result-overlong",
+)
+
+
 def event(kind, **fields):
     return json.dumps({"type": kind, **fields, "session_id": "fake"})
 
@@ -180,7 +190,7 @@ def compaction():
     )
 
 
-def result_lines(text, error=False):
+def result_lines(text, error=False, usage=None, **more):
     """What the agent prints as its result: Claude Code's events, or Codex's."""
     if not CODEX:
         return "\n".join(
@@ -196,12 +206,14 @@ def result_lines(text, error=False):
                     result=text,
                     num_turns=2,
                     duration_ms=1648,
-                    usage={
+                    usage=usage
+                    or {
                         "input_tokens": 6,
                         "output_tokens": 80,
                         "cache_creation_input_tokens": 2400,
                         "cache_read_input_tokens": 30000,
                     },
+                    **more,
                 ),
             ]
         )
@@ -465,6 +477,17 @@ def play_it():
         (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
         time.sleep(60)
         answer("too late")
+    if play.startswith("stopped-"):
+        # The worker's stop reaches the agent command just as this ends, each way it can end.
+        pathlib.Path("work.txt").write_text("half done\n")
+        os.kill(os.getppid(), signal.SIGTERM)
+        if play == "stopped-error":
+            answer("API Error: 500", error=True, status=1)
+        if play == "stopped-capacity":
+            answer("You've hit your weekly limit", error=True, status=1)
+        if play == "stopped-answer":
+            answer(os.environ.get("FAKE_CLAUDE_ANSWER", "Done."))
+        sys.exit(1)  # stopped-crash: no result
     if play in ("progress", "progress-hang"):
         # Events as a long run makes them, with a pause the test reads the log in: a tool call
         # of a plain name, one whose name carries the credential, one with no name, then a
@@ -491,6 +514,61 @@ def play_it():
             (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
             time.sleep(60)
         answer("Done.")
+    if play in TOKEN_PLAYS:
+        # The usage of a result differs from what its messages showed (theirs is what each
+        # started with), so a total says which of the two it was taken from.
+        first = {
+            "input_tokens": 7,
+            "output_tokens": 500,
+            "cache_creation_input_tokens": 2500,
+            "cache_read_input_tokens": 31000,
+        }
+        if play == "result-no-newline":
+            print(result_lines("Done.", usage=first), end="", flush=True)
+            sys.exit(0)
+        if play == "result-overlong":  # past the 4 MiB the progress lines are read from
+            print(result_lines("Done.", usage=first, padding="x" * (5 << 20)), flush=True)
+            sys.exit(0)
+        # A background command ends after the first answer: Claude Code goes on and writes a
+        # second result, whose `usage` is of its own part and `modelUsage` of the run so far
+        # (seen on Claude Code 2.1.354, 2026-12-22). Or it dies or is stopped before that one.
+        print(result_lines("Waiting for the tests.", usage=first), flush=True)
+        if play == "results-far-apart":  # past the 32 MiB kept of the output
+            for number in range(17):
+                print(tool_result(number, "x" * (2 << 20)), flush=True)
+        print(event("system", subtype="init", model="claude-opus-5-5", tools=["Bash"]))
+        print(assistant("msg_r3", {"type": "text", "text": "They passed."}), flush=True)
+        if play == "result-then-crash":
+            sys.exit(1)
+        if play == "result-then-hang":
+            (LOG / "pids").write_text(f"{os.getpid()} {os.getpid()}")
+            time.sleep(60)
+        usage = {
+            "input_tokens": 100,
+            "output_tokens": 700,
+            "cache_creation_input_tokens": 5000,
+            "cache_read_input_tokens": 90000,
+        }
+        so_far = {
+            "inputTokens": 107,
+            "outputTokens": 1200,
+            "cacheCreationInputTokens": 7500,
+            "cacheReadInputTokens": 121000,
+        }
+        print(
+            event(
+                "result",
+                subtype="success",
+                is_error=False,
+                result="Done after the tests.",
+                num_turns=1,
+                duration_ms=9,
+                usage=usage,
+                modelUsage={"claude-opus-5-5": so_far},
+            ),
+            flush=True,
+        )
+        sys.exit(0)
     if play == "events-then-limit":
         # A failure with no result: events, then the limit message as a plain line, exit 1.
         print(tool_use("msg_e1", "Bash", 1), flush=True)

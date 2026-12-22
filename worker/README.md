@@ -70,7 +70,12 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   tokens and its Bash commands' calls, seconds and non-zero exits by class
   (`cmd_<class>_calls`, `cmd_<class>_seconds`, and `cmd_<class>_failed` from the sortyard
   release that keeps it, sortyard#298; an older one drops it) go to `SORTYARD_STATS_FILE` when the worker sets it, for the job's
-  span. The answer is
+  span. The tokens are those of the whole run: Claude Code goes on after its answer when a
+  background command ends, and then writes another `result` event, whose `usage` covers only
+  the part since the one before, so the `usage` of all of them is added up (and the messages'
+  own, for messages no `result` event covers). They are counted from Claude Code's attested
+  output as it is read, so a run stopped at its limit or by the worker, or one that wrote more
+  than the 32 MiB kept for the answer, counts every `result` event it wrote. The answer is
   the last `result` event of Claude Code's own output. Then it
   commits whatever the agent left uncommitted on the checked-out branch. That commit leaves out
   new files under `node_modules`, `.pnpm-store`, `.turbo`, `__pycache__`, `.pytest_cache` and
@@ -146,8 +151,8 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   less (sortyard SY-DEC-037) for the clone and the push, and stops it there with SIGTERM.
   A build or fix stopped at its limit, or by SIGTERM, keeps its work: what Claude Code left
   uncommitted is committed as `wip(<mode>): ...` with every guard (branch, history, credential),
-  then the command exits 124; a stop that comes after Claude Code ended is held until that
-  commit is done. The worker pushes a stopped run's commits for that status only, and the
+  then the command exits 124, also when Claude Code fails or answers as the stop comes; a stop
+  that comes after Claude Code ended is held until that commit is done. The worker pushes a stopped run's commits for that status only, and the
   item's next build continues from them. A review is given the worker's figure whole.
   The limit covers everything Claude Code starts. The command adopts the orphans of that tree
   (it makes itself their parent), so a process that left Claude Code's session or process group
@@ -446,6 +451,13 @@ stand-in of the Messages API (no real model, no network), beside 2.1.331:
   shaped like the Job, against that stand-in (`tests/worker_agent_messages_mock.py`), for a build
   and a fix with `--model opus`: it asserts the model asked for is `claude-opus-5-6` and that the
   model's Bash call wrote in the workspace and was refused beside it, through `estate-sandbox`.
+- A background Bash command that ends after the answer makes Claude Code go on and write another
+  `result` event. Run by hand against a stand-in that gave each message its own token counts,
+  with two and with three `result` events: each event's `usage` was the sum of the messages since
+  the event before it, and only `modelUsage` and `total_cost_usd` covered the run so far. An
+  `assistant` event carries the usage its message started with, so its output tokens are too few;
+  for the part after the last `result` event, a run stopped at its limit has only those, and
+  reports too few output tokens.
 
 ## Checked by running (2026-11-24)
 
