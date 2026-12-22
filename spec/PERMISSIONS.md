@@ -217,6 +217,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getProjectHandActions` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/hand-actions` | implemented | `get_project_hand_actions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | implemented | `list_backlog` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |  |
 | `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | implemented | `admit_item` | ✓ | ✓ |  |  |  |  |  | ✓ |  |  |
+| `createAdhocJob` | POST | `/v1/workspaces/{workspace_id}/adhoc-jobs` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | implemented | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |  |
 | `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | implemented | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |  |
 | `listItemRuns` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/runs` | implemented | `list_item_runs` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |  |

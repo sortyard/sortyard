@@ -4075,6 +4075,42 @@ def admit_item(req: Request) -> Reply:
     return Reply(201 if created else 200, admitted)
 
 
+#: The longest title an ad-hoc job takes from its prompt when the caller gives none.
+_ADHOC_TITLE = 80
+
+
+@handles("createAdhocJob")
+def create_adhoc_job(req: Request) -> Reply:
+    """A prompt admitted as a non-code item (sy-adhoc-job-endpoint): the spec is built here, on
+    the lane's first repository and admitItem's default base, and admitted as admitItem's is,
+    so its refusals (an unknown lane, a table with no non-code stage) are admission's own."""
+    body = object_body(req)
+    closed(body, {"project_id", "lane", "prompt", "title"}, ["project_id", "lane", "prompt"])
+    prompt = non_empty_string(body, "prompt")
+    if not prompt.strip():
+        raise unprocessable("prompt must not be blank")
+    first_line = prompt.strip().splitlines()[0]
+    text: dict[str, Any] = {
+        **_ADMIT_OPTIONAL,
+        "id": store.new_id("adhoc"),
+        "project_id": non_empty_string(body, "project_id"),
+        "title": non_empty_string(body, "title") if "title" in body else first_line[:_ADHOC_TITLE],
+        "lane": non_empty_string(body, "lane"),
+    }
+    in_project_scope(req.principal, text["project_id"])
+    lane = kernel_lanes(req).get(text["lane"])
+    # No lane, no repository: admission refuses it as unknown-lane before reading one.
+    text["repository"] = next(iter(lane.repositories), "") if lane is not None else ""
+    spec = {
+        "outcome": prompt,
+        "workflow": "noncode",
+        "runner": admission.PLATFORM_RUNNER,
+        "acceptance": [{"name": "a report that answers the prompt", "test": "artifact:report"}],
+    }
+    created, admitted = admit(req, text, {key: [] for key in _ADMIT_LISTS}, spec)
+    return Reply(201 if created else 200, admitted)
+
+
 AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]
 
 

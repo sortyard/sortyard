@@ -17295,6 +17295,139 @@
         "x-sortyard-mcp-tool": "admit_item"
       }
     },
+    "/v1/workspaces/{workspace_id}/adhoc-jobs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "createAdhocJob",
+        "summary": "Run a prompt as an ad-hoc job that ends in a reviewed report",
+        "tags": [
+          "Work"
+        ],
+        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. A request with no body, an empty or blank prompt or an unknown property is 422.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "project_id",
+                  "lane",
+                  "prompt"
+                ],
+                "properties": {
+                  "project_id": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The project whose queue lists the item; its state table must have the non-code stage.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "lane": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The lane the job runs on: the name of a lane capability file.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "prompt": {
+                    "x-sortyard-api-defined": true,
+                    "description": "What the report must answer, in words. It is the item's `outcome`, as written.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "title": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The item's title. Default: the first line of the prompt, cut to 80 characters.",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Admitted: the item is stored and its workflow started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdmittedItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "Refused: the body is malformed, or the item fails admission. For a failed admission `reasons` lists every failure as `rule: what`, and nothing was created.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The service runs without a workflow engine or lane capability files, or the engine did not answer. Nothing was created.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        }
+      }
+    },
     "/v1/workspaces/{workspace_id}/items/{item_id}": {
       "parameters": [
         {
