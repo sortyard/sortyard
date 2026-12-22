@@ -3470,11 +3470,12 @@ class Launcher:
         # (a refresh written after the read is read and revoked first), whether or not the item's
         # locks held: no token of an earlier Job is live once the later Job is made. While the
         # push of one whose agent was killed for its memory may still publish, no later Job is
-        # made: it would start without those commits, and its own push would be refused.
+        # made: it would start without those commits, and its own push would be refused. The stay
+        # is held as in a drain, its limit not running, and asked again (`drain.LOOK_AGAIN`).
         publishing: list[str] = []
         self.sweep(tenant, item, dispatch, publishing)
-        if publishing:  # the engine asks again
-            raise JobsError(f"the push of {', '.join(publishing)} may still publish its commits")
+        if publishing:
+            return drain.held()
         fresh = not self._jobs.get(name)  # its brief is decided once, when it is first made
         try:
             chosen = self._on_run(tenant, item, state, dispatch, name)
@@ -4173,8 +4174,8 @@ class Launcher:
         so the stay ends now and the table's default applies at once, not at the limit. So does
         a build, fix or review Job whose agent was killed for its memory while push still waits
         for it (`JobStatus.oom`), by the table's retry when it has one left: the Job itself runs
-        on, its token live while its push may still publish (`_publishing`), and is collected
-        once it has ended.
+        on, its token live until its push has ended (`_publishing`), and is collected once
+        it has ended.
         Whatever the outcome, the stats of the Job's result, cleaned, are beside it (JOB_STATS)
         when it has any: the workflow keeps them on the stay the outcome ends.
         """
@@ -4492,13 +4493,11 @@ class Launcher:
 
     def _publishing(self, status: JobStatus | None, stage: str | None) -> bool:
         """Whether a Job's push may still publish the commits of an agent killed for its memory
-        (`JobStatus.oom`): the agent's entry point may have sealed the sentinel just before, and
-        a revoked token would lose them (R5). For `PUSH_MARGIN` from the agent's end, the time
-        a Job's deadline leaves its push after its agent. An end Kubernetes does not date is
-        taken as recent. Only a build or a fix publishes."""
-        if status is None or status.oom is None or stage not in (BUILD, FIX):
-            return False
-        return status.oom_at is None or self._clock() - status.oom_at < PUSH_MARGIN
+        (`JobStatus.oom`: push still runs): the agent's entry point may have sealed the sentinel
+        just before, and a revoked token would lose them (R5). Only push's end, as Kubernetes
+        reports it, says it will not, never the time since the agent's: the Job's own deadline
+        bounds it. Only a build or a fix publishes."""
+        return status is not None and status.oom is not None and stage in (BUILD, FIX)
 
     def sweep(
         self, tenant: str, item: str, dispatch: int, publishing: list[str] | None = None
@@ -4508,20 +4507,22 @@ class Launcher:
         only as the version read (a refresh written after the read is read and revoked first),
         so no token of an earlier Job is live; then each is put to R4's rule (`release`), which
         deletes it only once its results are collected. Answers the names kept. A Job whose push
-        may still publish (`_publishing`) keeps its token for a later sweep; its name is added to
-        `publishing`."""
-        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
-        for job in earlier:
+        may still publish (`_publishing`) is left whole, its token with it, for a later sweep:
+        only a Job revoked here is put to `release`, which deletes the Secret, so no token goes
+        unrevoked however soon its push ends. Its name is kept, and added to `publishing`."""
+        kept, refused, revoked = [], [], []
+        for job in self._jobs.earlier(item_label(tenant, item), dispatch):
             status = self._jobs.status(job)
             if status is not None and status.oom is not None:
                 labels = (self._jobs.get(job) or {}).get("metadata", {}).get("labels") or {}
                 if self._publishing(status, labels.get(STAGE_LABEL)):
+                    kept.append(job)
                     if publishing is not None:
                         publishing.append(job)
                     continue
             self._jobs.revoke_secret(job, self._revoke)
-        kept, refused = [], []
-        for job in earlier:
+            revoked.append(job)
+        for job in revoked:
             try:
                 if not self.release(tenant, item, job):
                     kept.append(job)

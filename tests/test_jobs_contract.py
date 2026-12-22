@@ -16,7 +16,6 @@ import re
 import socket
 import ssl
 import subprocess
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -927,7 +926,8 @@ def test_an_item_whose_retry_is_killed_for_its_memory_too_goes_to_a_decision(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 1: the retries are the table's: once they are spent, its decision. No retry's Job is
-    made while the killed one's push may still publish; then that Job's token is revoked."""
+    made while the killed one's push still runs, however long ago the agent ended, and the wait
+    is not taken from the retry's limit; then that Job's token is revoked."""
 
     async def check(w: Any, service: Any, name: str) -> None:
         token = w.cluster.secret_value(name, TOKEN_KEY)
@@ -935,13 +935,16 @@ def test_an_item_whose_retry_is_killed_for_its_memory_too_goes_to_a_decision(
         await service.run_pass()
         assert await _left(w, name, "building") == "building"
         again = _stays(w, "building")[1]["job"]
-        await asyncio.sleep(1.5)  # its launch was tried, and tried again
+        limit = datetime.fromisoformat(_stays(w, "building")[1]["deadline"])
+        _agent_says(w.cluster, name, finishedAt=_ago(3000))
+        await asyncio.sleep(1.5)  # its launch was tried
         for _ in range(2):
             await service.run_pass()
         assert again not in w.cluster.names("job") and token not in w.fake.revoked
-        _agent_says(w.cluster, name, finishedAt=_ago(600))  # the time a push is given is over
+        w.cluster.fail(name)  # its push ended with the Job's deadline
         await drive(w, service, lambda: ("secret", again) in w.cluster.objects, "the retry's Job")
         assert token in w.fake.revoked
+        assert datetime.fromisoformat(_stays(w, "building")[1]["deadline"]) > limit
         _agent_ended(w.cluster, again, "OOMKilled", 137)
         await drive(w, service, lambda: "decision" in w.path(OOM_ITEM), "the decision")
         path = w.path(OOM_ITEM)
@@ -954,16 +957,49 @@ def test_an_item_whose_retry_is_killed_for_its_memory_too_goes_to_a_decision(
 
 
 @requires_postgres
+def test_a_push_that_ends_while_its_job_is_swept_leaves_no_token_unrevoked(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CASE 1: push ends just after a sweep read that it still runs: the Job's Secret, the one
+    place its token is kept, goes only once that token was revoked."""
+
+    async def check(w: Any, service: Any, name: str) -> None:
+        token = w.cluster.secret_value(name, TOKEN_KEY)
+        _agent_ended(w.cluster, name, "OOMKilled", 137)
+        await service.run_pass()
+        assert await _left(w, name, "building") == "building"
+        read = KubeJobs.status
+        raced: list[str] = []
+
+        def status(jobs: KubeJobs, job: str) -> JobStatus | None:
+            found = read(jobs, job)
+            if job == name and found is not None and found.oom is not None and not raced:
+                raced.append(job)
+                w.cluster.finish(name, '{"outcome":"failed"}', 1, exits={"agent": 137})
+            return found
+
+        monkeypatch.setattr(KubeJobs, "status", status)
+        gone = lambda: ("secret", name) not in w.cluster.objects  # noqa: E731
+        await drive(w, service, gone, "the killed Job's Secret deleted")
+        assert raced == [name] and token in w.fake.revoked
+
+    _agent_ends(tmp_path, "build", check)
+
+
+@requires_postgres
+@pytest.mark.parametrize("ago", [0, 3000])
 @pytest.mark.parametrize("mode", ["build", "fix"])
 def test_commits_sealed_before_the_agent_was_killed_for_its_memory_are_pushed_and_built_on(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path, mode: str, ago: int
 ) -> None:
     """CASE 1 (R5): the agent sealed its work, then was killed: the stay ends, and push still
-    publishes, its token live. The next Job starts only then, from those commits."""
+    publishes, its token live, however long ago the agent ended. The next Job starts only then,
+    from those commits."""
 
     async def check(w: Any, service: Any, name: str) -> None:
         token, branch = w.cluster.secret_value(name, TOKEN_KEY), w.branch(OOM_ITEM)
         _agent_ended(w.cluster, name, "OOMKilled", 137)
+        _agent_says(w.cluster, name, finishedAt=_ago(ago))
         await service.run_pass()
         await _left(w, name, STAGES[mode])
         for _ in range(2):  # looks of the later stay, whose sweeps revoke earlier Jobs' tokens
@@ -1022,7 +1058,6 @@ def test_the_status_of_a_running_job_says_its_agent_ran_out_of_memory_only_while
             status = jobs.status(name)
             assert status is not None and status.phase == RUNNING and not status.final
             assert status.oom == (limit or "") and status.exits["agent"] == 137
-            assert status.oom_at == pytest.approx(time.time(), abs=60)
         cluster.finish("sy-one-1", '{"outcome":"failed"}', 1, exits={"agent": 137})
         ended = jobs.status("sy-one-1")
         assert ended is not None and ended.phase == FAILED and ended.oom is None

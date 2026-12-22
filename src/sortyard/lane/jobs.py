@@ -43,7 +43,6 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
@@ -152,9 +151,6 @@ class JobStatus:
     #: would wait for it until the Job's deadline, still runs. The container's memory limit
     #: (empty when it has none); None when that did not happen.
     oom: str | None = None
-    #: When Kubernetes says that agent container ended (seconds since the epoch); None when
-    #: `oom` is, or when Kubernetes does not say.
-    oom_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -300,9 +296,9 @@ def _never_starts(pod: Mapping[str, Any]) -> bool:
     return not bound and not began and held.get("phase") in (None, "Pending")
 
 
-def _out_of_memory(pod: Mapping[str, Any]) -> tuple[str, float | None] | None:
-    """The memory limit of the pod's agent container (empty when it has none) and when it
-    ended, when Kubernetes gives it the reason OOMKilled while push still runs, else None.
+def _out_of_memory(pod: Mapping[str, Any]) -> str | None:
+    """The memory limit of the pod's agent container (empty when it has none), when Kubernetes
+    gives it the reason OOMKilled while push still runs, else None.
     The reason alone decides, whatever the exit status: a container that exited 0 may have
     failed to leave push its sentinel all the same."""
     states = {
@@ -314,15 +310,11 @@ def _out_of_memory(pod: Mapping[str, Any]) -> tuple[str, float | None] | None:
         return None
     if (states.get(RESULT_CONTAINER) or {}).get("running") is None:
         return None
-    try:
-        at = datetime.fromisoformat(str(ended.get("finishedAt"))).timestamp()
-    except ValueError:
-        at = None
     for made in (pod.get("spec") or {}).get("containers") or ():
         if made.get("name") == AGENT:
             limits = (made.get("resources") or {}).get("limits") or {}
-            return str(limits.get("memory") or ""), at
-    return "", at
+            return str(limits.get("memory") or "")
+    return ""
 
 
 def _pod_final(pod: Mapping[str, Any]) -> bool:
@@ -612,7 +604,7 @@ class KubeJobs:
             )
         ]
         ooms = [_out_of_memory(pod) for pod in pods] if phase == RUNNING else []
-        oom, oom_at = next((found for found in ooms if found is not None), (None, None))
+        oom = next((found for found in ooms if found is not None), None)
         if phase == RUNNING and not containers and oom is None:
             return JobStatus(RUNNING)
         pods.sort(key=lambda pod: (pod.get("status") or {}).get("phase") != "Succeeded")
@@ -749,7 +741,6 @@ class KubeJobs:
             released,
             lost,
             oom,
-            oom_at,
         )
 
     def _delete(self, path: str) -> None:

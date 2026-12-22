@@ -208,10 +208,13 @@ for the collector, so the Job's log is read, and it is collected and deleted, as
 that outlived its stay.
 
 The agent may have sealed its sentinel just before it was killed, and `push` may be publishing its
-commits (R5). So a build's or fix's token is not revoked for `PUSH_MARGIN` (300 s) from the
-agent's end, the time a Job's deadline leaves its push (`_publishing`), and no later Job of the
-item is made until that time is over or the push has ended: a retry's Job then starts from what was
-published. The stay itself ends at once.
+commits (R5). So a build's or fix's token stays live until Kubernetes reports `push` ended
+(`_publishing`), however long after the agent: the Job's deadline bounds it. Until then no later
+Job of the item is made: a retry's Job starts from what was published. Its stay waits, held as in a
+drain, so its limit does not count the wait; a `push` left with no sentinel therefore delays the
+retry's Job until the killed Job's deadline. The killed Job's own stay ends at once. A sweep that
+finds `push` still running leaves the Job whole: only a Job whose token it revoked is put to
+`release`, which deletes the Secret the token is read from.
 
 An agent container that ended any other way changes nothing: `push` finishes its work.
 
