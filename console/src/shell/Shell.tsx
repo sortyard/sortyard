@@ -76,6 +76,32 @@ function clearRoute(path?: string, screen?: string) {
 const viewOf = (r: Route) =>
   r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.notify !== undefined ? "settings" : r.segments[0]));
 
+// A view that needs a project, opened with none in its address: the person chooses one, here or at
+// the top. Either way the project picked at the top is the one the view then opens with.
+function ChooseProject({ title, projects, project, onChoose, onChosen }: {
+  title: string;
+  projects: ItemProject[];
+  project: string;
+  onChoose: (id: string) => void;
+  onChosen: (id: string) => void;
+}) {
+  useEffect(() => {
+    if (project) onChosen(project);
+  }, [project]);
+  if (project) return null;
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <h1 className="text-xl font-semibold">{title}</h1>
+      <p>Choose a project to see this.</p>
+      {projects.map((p) => (
+        <button key={p.project_id} onClick={() => onChoose(p.project_id)} className="rounded border px-2 py-1 text-left break-all">
+          {p.project_id}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function Shell({
   session,
   onSignOut,
@@ -192,22 +218,26 @@ export function Shell({
     target?.params ?? (target?.positional && typeof targetRoute === "string" ? paramsFromPositional(targetRoute, target.positional) : {});
   // The item open now: the item page's, or the item_id of a view opened at an item's route.
   const currentItem = itemId ?? (Object.hasOwn(targetParams, "item_id") && targetParams.item_id !== "" ? targetParams.item_id : undefined);
-  // A view's navigation entry carries the route parameters the shell knows (project_id: the
-  // project picked above; item_id: the item open now); one whose route needs a parameter the
-  // shell lacks cannot be opened here, and says what to choose first.
+  // The menu lists the views the shell can always open: those that need nothing, or a project (picked
+  // at the top, or chosen on the view's page: ChooseProject). A view that needs an item is not in it:
+  // it is reached from the item open now, by the links above the item's page.
   const known: Record<string, string> = {
     ...(project ? { project_id: project } : {}),
     ...(currentItem ? { item_id: currentItem } : {}),
   };
-  const navMissing = (v: ConsoleView): string[] =>
-    (typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : []).filter((n) => !Object.hasOwn(known, n));
-  const navPath = (v: ConsoleView): string | null => {
-    const names = typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : [];
-    if (navMissing(v).length) return null;
-    return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+  const needs = (v: ConsoleView): string[] => (typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : []);
+  const menuViews = views.filter((v) => needs(v).every((n) => n === "project_id"));
+  const itemViews = views.filter(
+    (v) => v.id !== target?.viewId && needs(v).includes("item_id") && needs(v).every((n) => Object.hasOwn(known, n)),
+  );
+  // A view's canonical path with the parameters the shell knows.
+  const viewPath = (v: ConsoleView, params: Record<string, string>): string =>
+    ["/console/v", ...[v.id, ...needs(v).flatMap((n) => (Object.hasOwn(params, n) ? [params[n]] : []))].map(encodeURIComponent)].join("/");
+  const openView = (v: ConsoleView) => {
+    clearRoute(viewPath(v, known));
+    setRoute(routeFromHash());
+    contentRef.current?.focus();
   };
-  const navHint = (v: ConsoleView): string =>
-    navMissing(v).includes("item_id") ? "Open an item to open this view" : "Pick a project to open this view";
   const notifyId = notifyRoute ? route.notify : undefined;
 
   return (
@@ -232,27 +262,17 @@ export function Shell({
               {n.label}
             </button>
           ))}
-          {views.length > 0 && <div className="mt-2 text-xs uppercase text-slate-500 dark:text-slate-400">Views</div>}
-          {views.map((v) => {
-            const path = navPath(v);
-            return (
+          {menuViews.length > 0 && <div className="mt-2 text-xs uppercase text-slate-500 dark:text-slate-400">Views</div>}
+          {menuViews.map((v) => (
             <button
               key={v.id}
-              disabled={path === null}
-              title={path === null ? navHint(v) : undefined}
-              onClick={() => {
-                if (path === null) return;
-                clearRoute(path);
-                setRoute(routeFromHash());
-                contentRef.current?.focus();
-              }}
+              onClick={() => openView(v)}
               aria-current={target?.viewId === v.id ? "page" : undefined}
-              className="rounded px-2 py-1 text-left hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-slate-700"
+              className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
             >
               {v.title || v.id}
             </button>
-            );
-          })}
+          ))}
           {viewsFailed && <span className="text-xs text-slate-500 dark:text-slate-400">Views could not be listed.</span>}
         </nav>
         <div className="mt-auto flex flex-col gap-2 text-sm">
@@ -303,6 +323,15 @@ export function Shell({
               No view at <span>{"/" + route.path}</span>.
             </p>
           )}
+          {itemViews.length > 0 && (
+            <nav aria-label="This item" className="mb-3 flex flex-wrap gap-3 text-sm">
+              {itemViews.map((v) => (
+                <button key={v.id} onClick={() => openView(v)} className="underline">
+                  {v.title || v.id}
+                </button>
+              ))}
+            </nav>
+          )}
           <section
             ref={contentRef}
             tabIndex={-1}
@@ -317,7 +346,22 @@ export function Shell({
             ) : noView ? null : target ? (
               // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
               // and its surface never reads with the new route's parameters.
-              <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} />
+              <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} chooseProject={(v) => (
+                <ChooseProject
+                  title={v.title || v.id}
+                  projects={projects}
+                  project={project}
+                  onChoose={(id) => {
+                    pick(id);
+                    contentRef.current?.focus();
+                  }}
+                  onChosen={(id) => {
+                    // Replaced, not pushed: Back leaves the view instead of returning to a choice already made.
+                    history.replaceState(null, "", viewPath(v, { project_id: id }) + window.location.search);
+                    setRoute(routeFromHash());
+                  }}
+                />
+              )} />
             ) : notifyId !== undefined ? (
               <NotifyLink key={notifyId} session={session} notificationId={notifyId} />
             ) : itemId !== undefined ? (
