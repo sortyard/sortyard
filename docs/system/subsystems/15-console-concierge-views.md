@@ -129,7 +129,8 @@ holds the registry and the schema equal.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
 - **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx#L10)): Providers,
-  Subscriptions, API keys, Workflows. These are the console's only writes (`apiSend`:
+  Subscriptions, API keys, Workflows, and Usage (read only: whether each model account has room,
+  and what each project used, from `listCredentials` and `getUsage`). These are the console's only writes (`apiSend`:
   provider config, credentials, subscription sign-in, definition check and adopt).
 
 ### 6. Serving
