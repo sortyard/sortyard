@@ -161,6 +161,9 @@ class PodResult:
     final: bool = False
     #: Its phase as read (`Succeeded`, `Failed`, `Running`, `Pending`).
     phase: str = ""
+    #: When each of its containers that has ended did (`finishedAt`, RFC 3339), by name; one
+    #: whose status gives no time is not named.
+    ended: dict[str, str] = field(default_factory=dict)
 
 
 # Every credential Secret carries it (R1 recognises one by it, R3): a value of the credential
@@ -634,6 +637,7 @@ class KubeJobs:
             meta = pod.get("metadata") or {}
             said: dict[str, str] = {}
             codes: dict[str, int] = {}
+            ended: dict[str, str] = {}
             inits |= {str(c.get("name")) for c in status.get("initContainerStatuses") or ()}
             for container in [
                 *(status.get("initContainerStatuses") or ()),
@@ -649,6 +653,8 @@ class KubeJobs:
                 if type(code := terminated.get("exitCode")) is int:
                     codes[cname] = code
                 said[cname] = str(terminated.get("message") or "")
+                if at := terminated.get("finishedAt"):
+                    ended[cname] = str(at)
             read.append(
                 PodResult(
                     str(meta.get("name") or ""),
@@ -658,6 +664,7 @@ class KubeJobs:
                     codes,
                     _pod_final(pod),
                     str(status.get("phase") or ""),
+                    ended,
                 )
             )
         for result in read:
