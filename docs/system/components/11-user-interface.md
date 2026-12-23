@@ -32,7 +32,7 @@ only through the API: the console has no back door to the database.
   no write operation for views; the tables `console_view` and `console_view_version` exist but
   nothing writes them.
 - **Settings pages** (hand-built, never generated): Providers, Subscriptions (sign-in), API
-  keys (write-only, admin), Workflows (read, check, adopt definitions)
+  keys (write-only, admin), Workflows (read, check, adopt definitions), Usage (read only)
   ([`console/src/settings`](../../../console/src/settings)).
 
 ## How it works today

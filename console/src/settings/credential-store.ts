@@ -25,10 +25,15 @@ export interface Credential {
 export function quotaText(c: Pick<Credential, "capacity">, now: Date = new Date()): string | null {
   if (c.capacity?.state !== "exhausted") return null;
   if (!c.capacity.until) return "out of quota";
-  const until = new Date(c.capacity.until);
+  return `out of quota until ${untilText(c.capacity.until, now)}`;
+}
+
+/** A coming time in the viewer's zone: "3:40 PM", with the date too when it is not today. */
+export function untilText(iso: string, now: Date = new Date()): string {
+  const until = new Date(iso);
   const time = until.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const sameDay = until.toDateString() === now.toDateString();
-  return `out of quota until ${sameDay ? time : `${until.toLocaleDateString()} ${time}`}`;
+  return sameDay ? time : `${until.toLocaleDateString()} ${time}`;
 }
 
 export interface CredentialKind {

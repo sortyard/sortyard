@@ -5,6 +5,7 @@ import { ApiKeys } from "./ApiKeys";
 import { Notifications } from "./Notifications";
 import { Providers } from "./Providers";
 import { Subscriptions } from "./Subscriptions";
+import { Usage } from "./Usage";
 import { Workflows } from "./Workflows";
 
 // Settings: fixed, hand-built screens (I96), never agent-generated views.
@@ -15,6 +16,7 @@ const PAGES = [
   { id: "workflows", label: "Workflows" },
   { id: "notifications", label: "Notifications" },
   { id: "access", label: "Access" },
+  { id: "usage", label: "Usage" },
 ] as const;
 type PageId = (typeof PAGES)[number]["id"];
 
@@ -41,6 +43,7 @@ export function Settings({ session }: { session: Session }) {
       {page === "workflows" && <Workflows session={session} />}
       {page === "notifications" && <Notifications session={session} />}
       {page === "access" && <Access session={session} />}
+      {page === "usage" && <Usage session={session} />}
     </div>
   );
 }
