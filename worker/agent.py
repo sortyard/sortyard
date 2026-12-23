@@ -1603,7 +1603,7 @@ def run_codex(
     if codex_home.exists():
         raise AgentError("the Codex home of the run could not be removed")
     if complained.strip():
-        print(scrub(complained.rstrip()), file=sys.stderr, flush=True)
+        print(masked(scrub(complained.rstrip())), file=sys.stderr, flush=True)
     events = codex_events(said)
     failed = [
         str(event["error"].get("message", ""))
