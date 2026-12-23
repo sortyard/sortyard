@@ -177,6 +177,7 @@ All of R1–R10: see the table above. This page is the map from each rule to cod
 | Failure | API | Console | Board |
 |---|---|---|---|
 | Sentinel missing or digest wrong | Failed result "the agent-ended sentinel was not written by the worker's entry point" ([`_sealed`](../../../src/sortyard/services/worker.py#L1562)), push exits 1; the observed failed Job ends the stay at once through [`@ended`](../../../src/sortyard/kernel/item.py#L384) on the table's failure route, not at the stay's limit ([Job observation](../../../src/sortyard/lane/worker.py#L2144)) | Timeline | none |
+| Agent's entry point killed after the launch, in a Job with a witness, with no sentinel there when its connection to the witness ends | The witness leaves an unsealed sentinel: failed result "the agent ended without a result, probably killed"; the use record stands. A sentinel sealed before the kill is read as usual; without a witness, push waits until the Job's deadline | Timeline | none |
 | Witness not listening or not acking | Agent does not start: "the witness did not seal the credential-use record: the agent never ran" ([`_await_sealed`](../../../src/sortyard/services/worker.py#L1231)) | Timeline | none |
 | Use record with wrong seal, slot, scope or job | Ignored: no `use` audit entry ([`use_record`](../../../src/sortyard/lane/worker.py#L1607)) | none | none |
 | Whole result unreadable (log cut, digest or count mismatch) | Outcome `result-unreadable` with the reason; decision, then a person | Asks, where a view reads them | none |
