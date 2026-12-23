@@ -31,6 +31,7 @@ from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
 from sortyard.kernel.states import (
+    command_stage_text,
     design_stage_text,
     load,
     noncode_stage_text,
@@ -88,6 +89,8 @@ TABLE_OWNERS = sorted(
         | {state.owner for state in load(design_stage_text()).states.values() if state.owner}
         # And the non-code workflow's author and delivery reviewer (sy-noncode-route).
         | {state.owner for state in load(noncode_stage_text()).states.values() if state.owner}
+        # And the command workflow's runner (sy-command-runs).
+        | {state.owner for state in load(command_stage_text()).states.values() if state.owner}
     )
     - {state.owner for state in shipped().states.values() if state.decision}
 )
