@@ -87,6 +87,7 @@ from sortyard.lane.worker import (
     probes,
     stored_wait,
 )
+from sortyard.services.worker import POLL_SECONDS
 from tests.fake_jobs import FakeCluster
 from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
@@ -3975,14 +3976,17 @@ def test_model_bindings_counts_the_final_manifest_not_the_declarations() -> None
 
 KILLED = "the agent ended without a result, probably killed"
 START = "the-start-key-of-this-attempt"
+# From the kill to `push`'s report: a few looks (the witness's at its connection, push's at the
+# sentinel), and a second for a busy machine to schedule them.
+REPORTED_WITHIN = 5 * POLL_SECONDS + 1.0
 # An `agent` container slow to clear up what its command left: the time between the command's end
 # and the sentinel, up to 20 seconds in a real Job, made long enough to be seen.
 SLOW_AGENT = """
-import time
+import sys, time
 from sortyard.services import worker
 kill = worker._kill_descendants
 def slow():
-    time.sleep(2)
+    time.sleep(float(sys.argv[1]))
     return kill()
 worker._kill_descendants = slow
 raise SystemExit(worker.main(["agent"]))
@@ -4003,8 +4007,9 @@ class Pod:
 
 
 @contextmanager
-def running_pod(tmp_path: pathlib.Path, agent: list[str], slow: bool = False) -> Iterator[Pod]:
-    """A build Job on a stored credential after its `clone`: `agent`, `push` and `witness`."""
+def running_pod(tmp_path: pathlib.Path, agent: list[str], slow: float = 0) -> Iterator[Pod]:
+    """A build Job on a stored credential after its `clone`: `agent`, `push` and `witness`; the
+    agent's entry point takes `slow` seconds more between its command's end and the sentinel."""
     bare, root = make_remote(tmp_path), tmp_path / "job"
     trusted, untrusted = worker_env(
         root,
@@ -4038,7 +4043,7 @@ def running_pod(tmp_path: pathlib.Path, agent: list[str], slow: bool = False) ->
     assert cloned.returncode == 0
     witness = start_step("witness", trusted, root / "witness.json")
     push = start_step("push", trusted, root / "push.json")
-    entry = ["-c", SLOW_AGENT] if slow else ["-m", "sortyard.services.worker", "agent"]
+    entry = ["-c", SLOW_AGENT, str(slow)] if slow else ["-m", "sortyard.services.worker", "agent"]
     running = subprocess.Popen(
         [sys.executable, *entry],
         env={**untrusted, "SORTYARD_RESULT": str(root / "agent.json")},
@@ -4054,6 +4059,15 @@ def running_pod(tmp_path: pathlib.Path, agent: list[str], slow: bool = False) ->
             step.communicate(timeout=60)
 
 
+def _reported(path: pathlib.Path) -> dict[str, Any] | None:
+    """The step's result once it is there whole, else None."""
+    try:
+        said: dict[str, Any] = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    return said
+
+
 def _use_stands(pod: Pod) -> None:
     from sortyard.services.worker import use_seal
 
@@ -4062,36 +4076,49 @@ def _use_stands(pod: Pod) -> None:
     assert used["seal"] == use_seal(START, used)
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["command-running", "command-ended"])
 def test_a_killed_agent_ends_its_job_as_failed_and_its_credential_use_stands(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, ended: bool
 ) -> None:
-    """CASE 1: the agent's entry point is killed with SIGKILL while its command runs: `push` ends
-    within a few looks, failed, saying so; nothing is pushed and the use record is still there."""
+    """CASE 1: the agent's entry point is killed with SIGKILL, while its command runs or after the
+    command ended well but before the sentinel: `push` reports a failed result within a few looks,
+    saying so; nothing is pushed and the use record is still there."""
     up = tmp_path / "up"
     command = f"import os, pathlib, time; pathlib.Path({str(up)!r}).write_text(str(os.getpid()))"
-    with running_pod(tmp_path, [sys.executable, "-c", f"{command}; time.sleep(20)"]) as pod:
+    if not ended:
+        command += "; time.sleep(60)"
+    with running_pod(tmp_path, [sys.executable, "-c", command], slow=60 if ended else 0) as pod:
         until = time.monotonic() + 30
         while not (up.exists() and up.read_text()):
             assert time.monotonic() < until, "the agent command did not start"
             time.sleep(0.02)
-        assert pod.push.poll() is None
+        time.sleep(1)  # `push`, started before the agent, is past its imports and waiting
+        assert pod.push.poll() is None and pod.agent.poll() is None
+        assert not os.path.lexists(pod.root / "work" / "agent-done")
         pod.agent.send_signal(signal.SIGKILL)
-        os.kill(int(up.read_text()), signal.SIGKILL)  # its container's processes go with it
+        killed = time.monotonic()
+        if not ended:
+            os.kill(int(up.read_text()), signal.SIGKILL)  # its container's processes go with it
+        while (said := _reported(pod.root / "push.json")) is None:
+            assert time.monotonic() - killed < REPORTED_WITHIN, "push is still waiting"
+            time.sleep(0.02)
         pod.push.communicate(timeout=10)
         assert pod.push.returncode == 1
-        said = pod.result("push")
         assert said["outcome"] == "failed"
         assert KILLED in said["reason"] and "its work is lost" in said["reason"]
+        # The guard may have passed before the kill: only that it could not be verified is known.
+        assert "credential guard passed could not be verified" in said["reason"]
+        assert "did not run" not in said["reason"]
         assert "ran" not in said  # nothing the entry point sealed says so
         assert remote_head(pod.bare, branch("ITEM-1", 1)) is None
         pod.witness.communicate(timeout=10)
         _use_stands(pod)
 
 
-@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("slow", [0, 2])
 @pytest.mark.parametrize("code", [0, 3])
 def test_the_witness_never_replaces_the_result_of_an_agent_that_ended(
-    tmp_path: pathlib.Path, code: int, slow: bool
+    tmp_path: pathlib.Path, code: int, slow: float
 ) -> None:
     """CASE 2: the command ends normally or by its own failure, its entry point quick or slow to
     seal the sentinel after it: `push` reports that sentinel's result as before."""

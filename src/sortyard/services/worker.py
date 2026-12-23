@@ -2153,8 +2153,12 @@ def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> st
 
 def _unfinished(brief: Mapping[str, Any]) -> str:
     """The reason of a Job whose agent's entry point was killed. A build's or fix's commits are
-    lost with it, and the reason says so (R5): no credential check vouched for them."""
-    lost = "; its work is lost: the credential guard did not run"
+    lost with it, and the reason says so (R5). The credential guard may have run and passed before
+    the kill, but only a sealed result vouches for that, and unverified work is never pushed."""
+    lost = (
+        "; its work is lost: with no sealed result, whether the credential guard passed could not "
+        "be verified, so nothing was pushed"
+    )
     return "the agent ended without a result, probably killed" + (
         lost if brief.get("mode") in ("build", "fix") else ""
     )
