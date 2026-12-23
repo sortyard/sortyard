@@ -1144,6 +1144,10 @@ class WorkerConfig:
     # Approved team lessons for build, fix and review briefs (sy-brief-fidemra-lessons). None:
     # no brief carries any.
     lessons: Lessons | None = None
+    # The Secrets Sortyard itself runs on, by name: the GitHub Apps' private keys, the databases'
+    # passwords and the like, as the chart renders them. No command is given any key of one (R1).
+    # None: this deployment does not say, and then no command is given a Secret at all.
+    own_secrets: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         have = {m for m, a in self.agents.items() if a}
@@ -1227,8 +1231,10 @@ def command_may_have(config: WorkerConfig, entry: Mapping[str, Any], clean: Clea
     agents' own allow-list (`may_pass`: no model credential source under any alias, and only a
     Secret known to be none of Sortyard's own), and no repository token: neither what it is
     called nor the Secret and key it reads name one, and no other name this deployment maps to
-    that Secret and key does. The lessons token's Secret, and a name of the worker's own
-    variables, which it would replace, never pass."""
+    that Secret and key does. No key of a Secret Sortyard itself runs on (`own_secrets`: the
+    GitHub Apps' keys, whatever a deployment calls them) passes, by reference, and none at all
+    where the deployment does not say which those are. The lessons token's Secret, and a name of
+    the worker's own variables, which it would replace, never pass."""
     name = str(entry.get("name", ""))
     ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
     if ref is None:
@@ -1237,6 +1243,8 @@ def command_may_have(config: WorkerConfig, entry: Mapping[str, Any], clean: Clea
     aliases = [n for n, read in config.secrets.items() if tuple(read) == source]
     return (
         may_pass(config, entry, clean)
+        and config.own_secrets is not None
+        and source[0] not in config.own_secrets
         and not names_model_credential(*aliases)
         and not names_repository_token(name, *source, *aliases)
         and not reads_lessons_secret(config, entry)
@@ -2318,6 +2326,11 @@ def command_manifest(
         {"name": COMMAND_ENV, "value": told.replace("$", "$$")},
         *named,
     ]
+    if named and config.own_secrets is None:
+        raise LookupError(
+            "the worker configuration does not say which Secrets are Sortyard's own"
+            " (own-secrets), so no command is given one"
+        )
     for entry in agent["env"]:
         if "valueFrom" in entry and not command_may_have(config, entry, clean):
             raise LookupError(
@@ -4713,15 +4726,17 @@ class Launcher:
         observation, the item's end): each one's tokens are revoked, then its secret deleted
         only as the version read (a refresh written after the read is read and revoked first),
         so no token of an earlier Job is live (but a command's that is still to push its results,
-        `tend`: revoked by the sweep after it has ended); then each is put to R4's rule
-        (`release`), which deletes it only once its results are collected. Answers the names
-        kept."""
-        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
-        for job in earlier:
-            if not self.tend(tenant, item, job):
+        `tend`: such a Job is kept as it is, and revoked by the sweep after it has ended); then
+        each is put to R4's rule (`release`), which deletes it only once its results are
+        collected. Answers the names kept."""
+        kept, refused, swept = [], [], []
+        for job in self._jobs.earlier(item_label(tenant, item), dispatch):
+            if self.tend(tenant, item, job):
+                kept.append(job)
+            else:
                 self._jobs.revoke_secret(job, self._revoke)
-        kept, refused = [], []
-        for job in earlier:
+                swept.append(job)
+        for job in swept:
             try:
                 if not self.release(tenant, item, job):
                     kept.append(job)
@@ -4732,18 +4747,22 @@ class Launcher:
         return kept
 
     def tend(self, tenant: str, item: str, job: str) -> bool:
-        """Whether `job` is a command's Job that started and has not ended, whatever its item's
-        state: its push is still to save the results (R5), so its token is kept, and replaced
-        here once it is old, as `observe` does while the stay is open. The push container alone
-        holds it, and pushes to new results branches only. False for any other Job, and for one
-        no container of which has started, which then never starts."""
+        """Whether `job` is a command's Job that may have started and has not ended, whatever its
+        item's state: its push is still to save the results (R5), so its token is kept, and
+        replaced here once it is old, as `observe` does while the stay is open. Clone and push
+        alone hold it, and push to new results branches only.
+
+        It may have started once a pod of it is bound to a node, or is past Pending: a status
+        that names no container yet is no evidence that none runs. False for any other Job, for
+        one whose every pod is final, and for one with no pod, or none bound, as read now. No
+        command of that last one ever runs once its token is revoked: its clone, which comes
+        first, needs a live one to read the repository and to make the results' branch."""
         labels = ((self._jobs.get(job) or {}).get("metadata") or {}).get("labels") or {}
         if labels.get(STAGE_LABEL) != COMMAND:
             return False
         status = self._jobs.results(job)
-        if status is None or status.final or status.unstarted:
-            return False
-        if not (status.live or any(pod.messages for pod in status.pods)):
+        # A pod that is not final is one bound or begun (`jobs._never_starts` is final).
+        if status is None or status.final or all(pod.final for pod in status.pods):
             return False
         minted, now = self._jobs.secret_minted(job), int(self._clock())
         fresh = minted is not None and minted.isdigit()

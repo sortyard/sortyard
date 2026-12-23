@@ -483,6 +483,7 @@ async def world(
                     )
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
+                    + 'own-secrets = ["sortyard-app"]\n'
                     + (f"doctrine = {json.dumps(doctrine)}\n" if doctrine else "")
                     + f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
                     "[agents]\n"

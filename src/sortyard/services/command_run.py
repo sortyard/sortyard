@@ -2,14 +2,17 @@
 
 A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manifest`):
 
-- `clone` checks out the commit the item recorded, detached, in the workspace.
+- `clone` checks out the commit the item recorded, detached, in the workspace, and makes the
+  branch the results will go to, at that commit (`_reserve`): with none to be had the command is
+  never started, so no run ends with results that have nowhere to go.
 - `command` runs the spec's argv there, with no shell, in place of the agent. Its container
   mounts no brief: it reads `SORTYARD_COMMAND` (the argv, the limit in seconds and the names of
   its secrets, as JSON) and hands the command its environment, the named secrets in it, less this
   worker's own variables.
-- `push` waits for that end, commits the results folder on top of the commit, and pushes it to a
-  new branch, whatever the exit code: `results/<item>`, or the first of three other names when
-  that one cannot be had (`_names`). A branch already there (an earlier try's) is never replaced.
+- `push` waits for that end, commits the results folder on top of the commit, and pushes it to
+  that branch, whatever the exit code: `results/<item>`, or the first of three other names when
+  that one cannot be had (`_names`). A branch already there (an earlier try's) is never replaced,
+  and one made for results that then do not come is deleted.
 
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
 before it (SIGTERM to its process group, then SIGKILL) and is gone by then. The Job's deadline
@@ -26,18 +29,22 @@ entry point's, nothing is pushed. The folder is read as data, never through a li
 only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept. Every
 file left out for its size is named in the commit's message, and the first ones in the result.
 
-The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), so a command that prints more would
-lose its end. Its output is turned into the text the log keeps (UTF-8, each byte that is not
-replaced) before it is counted: `command` prints the first `LOG_HEAD` bytes as they come, keeps
-the last `2 * LOG_TAIL` in memory-backed files, and prints those once the command has ended. A
-container killed whole (out of memory, say) cannot: `push`, which sees its lock let go with
-nothing sealed, prints them for it and reports the command killed.
+The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
+stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
+every line: a command that prints more would lose its end. Its output is turned into the text the
+log keeps (UTF-8, each byte that is not replaced) and counted with those times (`_cost`):
+`command` prints the first `LOG_HEAD` bytes as they come, keeps the last `LOG_TAIL` in its own
+memory, and prints those once the command has ended. A container killed whole (out of memory, say)
+cannot: `push`, which sees its lock let go with nothing sealed, prints them for it, from files in
+the memory-backed volume, and reports the command killed. The command could write to those files,
+so each piece in them is sealed, already less its secrets, and `push` prints no other (R10).
 """
 
 from __future__ import annotations
 
 import base64
 import codecs
+import collections
 import contextlib
 import ctypes
 import fcntl
@@ -78,15 +85,20 @@ OWN_ENV = frozenset(
         entry.DEADLINE_ENV,
     }
 )
-#: The most bytes of results pushed in all (50 MB), of one command's output printed as it comes,
-#: of each of the two files that hold its end, and of the files left out as `push` prints them.
+#: The most bytes of results pushed in all (50 MB); of one command's output printed as it comes,
+#: of its end, and of the files left out as `push` prints them, each counted as `_cost` does.
 #: Together the last three stay well under the kept log's cap, which counts the text after the
 #: collector has masked it (a mask can be longer than what it hides).
-RESULTS_LIMIT, LOG_HEAD, LOG_TAIL, LOG_LEFT = 50_000_000, 768 * 1024, 256 * 1024, 64 * 1024
+RESULTS_LIMIT, LOG_HEAD, LOG_TAIL, LOG_LEFT = 50_000_000, 768 * 1024, 512 * 1024, 64 * 1024
+#: What one line costs beside its text: the time Kubernetes gives before it (30 bytes), a space
+#: and what a line takes where it is kept. The pieces the end is dropped by, and the bytes after
+#: which the other of the two files holding it is written.
+STAMP, PIECE, TAIL_FILE = 32, 8 * 1024, 2 * 1024 * 1024
 #: In the workspace: the file `command` holds a lock on while it lives. In the memory-backed
 #: volume (`_sealed_dir`): its output's end, the values it was given, and when `clone` began.
+#: In the state volume, which the command's container does not mount: the branch `clone` made.
 LOCK, TAILS = "command-lock", ("command-log-0", "command-log-1")
-VALUES, BEGAN = "command-values", "command-began"
+VALUES, BEGAN, RESERVED = "command-values", "command-began", "command-branch"
 #: The seconds between two looks at the command, and the least bytes of an encoded or partial
 #: secret value that is one (a value itself counts whatever its length).
 LOOK_SECONDS, TELLING = 0.1, 8
@@ -100,9 +112,14 @@ RETRY, NAMED, NAME_BYTES, LISTED = (2.0, 10.0, 30.0, 60.0, 120.0), 5, 240, 5000
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 
 
+class Ended(WorkerError):
+    """The Job was told to end before its command started: nothing is tried again."""
+
+
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Make the bare clone and the workspace at the recorded commit, by its id when it is on no
-    branch now, and leave the key as an agent's clone does."""
+    branch now, leave the key as an agent's clone does, and make the results' branch: the last
+    step, and one the Job does not go on without."""
     began = time.time()
     _on_term(_end_clone)  # nothing runs yet: a Job past its deadline ends here at once
     commit, url = str(brief["commit"]), str(brief["clone_url"])
@@ -121,6 +138,15 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
     entry._put(_sealed_dir(work) / BEGAN, json.dumps(began))
     entry.hand_key(work, state, {"before": commit})
+    try:
+        branch = _to_branch(url, origin, _names(brief), commit, {}, RETRY[:2])
+    except Ended:
+        raise
+    except WorkerError as error:
+        raise WorkerError(
+            f"the command was not run: no branch could be made for its results: {error}"
+        ) from error
+    (state / RESERVED).write_text(branch)
     return {"outcome": "cloned", "head": commit}
 
 
@@ -129,7 +155,7 @@ def _on_term(handler: Callable[[int, Any], Any]) -> None:
 
 
 def _end_clone(number: int, frame: Any) -> None:
-    raise WorkerError("the Job was ended before the command could start")
+    raise Ended("the Job was ended before the command could start")
 
 
 def _sealed_dir(work: pathlib.Path) -> pathlib.Path:
@@ -208,13 +234,58 @@ class _Redactor:
         return first
 
 
+def _cost(data: bytes) -> int:
+    """The bytes `data` takes of a read of the container's log."""
+    return len(data) + STAMP * data.count(b"\n")
+
+
+def _within(data: bytes, room: int) -> int:
+    """How many of the first bytes of `data` cost at most `room`."""
+    at = 0
+    while at < len(data):
+        end = data.find(b"\n", at)
+        text = (len(data) if end < 0 else end) - at
+        if end < 0 or text + 1 + STAMP > room:
+            return at + max(0, min(text, room))
+        room -= text + 1 + STAMP
+        at = end + 1
+    return at
+
+
+class _Tail:
+    """The last `LOG_TAIL` of what is added to it, in memory."""
+
+    def __init__(self) -> None:
+        self._pieces: collections.deque[bytes] = collections.deque()
+        self._size = 0
+
+    def add(self, data: bytes) -> None:
+        while data:
+            size = _within(data, PIECE)
+            self._pieces.append(data[:size])
+            self._size += _cost(data[:size])
+            data = data[size:]
+            while self._size > LOG_TAIL:
+                self._size -= _cost(self._pieces.popleft())
+
+    def show(self) -> None:
+        """Print it, when there is any, from the start of a line."""
+        if not (data := b"".join(self._pieces)):
+            return
+        text = (data.partition(b"\n")[2] or data).decode("utf-8", "ignore").rstrip("\n")
+        sys.stdout.buffer.write(f"\n{SHORTENED}\n{text}\n".encode())
+        sys.stdout.buffer.flush()
+
+
 class _Log:
     """The command's output on its way to the container's log, less its secrets and as the text
-    the log keeps: its first bytes as they come, its last ones kept in two files written in turn,
-    and printed at the end (`close`)."""
+    the log keeps: its first bytes as they come, its last ones at the end (`close`), from this
+    process's own memory, which the command cannot read or write. They are also kept, each piece
+    sealed, in two files written in turn, for `push` to print if this process is killed."""
 
-    def __init__(self, work: pathlib.Path, forms: list[bytes]) -> None:
-        self._work, self._printed, self._turn, self._size = work, 0, 0, 0
+    def __init__(self, work: pathlib.Path, key: str, forms: list[bytes]) -> None:
+        self._work, self._key, self._tail = work, key, _Tail()
+        self._printed = self._number = self._turn = self._size = 0
         self._file: Any = None
         self._redactor = _Redactor(forms)
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -224,59 +295,72 @@ class _Log:
         self._write(text.replace("\0", "\ufffd").encode())  # Postgres keeps no NUL
 
     def _write(self, data: bytes) -> None:
-        room = max(0, LOG_HEAD - self._printed)
+        room = _within(data, max(0, LOG_HEAD - self._printed))
         while 0 < room < len(data) and data[room] & 0xC0 == 0x80:
             room -= 1  # never within a character
         if now := data[:room]:
             sys.stdout.buffer.write(now)
             sys.stdout.buffer.flush()
-            self._printed += len(now)
+            self._printed += _cost(now)
         if rest := data[room:]:
             self._printed = LOG_HEAD  # what follows the first bytes left out is never printed
-            with contextlib.suppress(OSError):  # a full volume loses the end, never the command
+            self._tail.add(rest)
+            with contextlib.suppress(OSError):  # a full volume never ends the command
                 self._keep(rest)
 
     def _keep(self, data: bytes) -> None:
-        while data:
-            if self._file is None or self._size >= LOG_TAIL:
-                if self._file is not None:
-                    self._file.close()
-                    self._turn = 1 - self._turn
-                path = _sealed_dir(self._work) / TAILS[self._turn]
-                with contextlib.suppress(FileNotFoundError):
-                    path.unlink()
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                self._file, self._size = os.fdopen(os.open(path, flags, 0o600), "wb", 0), 0
-            now, data = data[: LOG_TAIL - self._size], data[LOG_TAIL - self._size :]
-            self._file.write(now)
-            self._size += len(now)
+        if self._file is None or self._size >= TAIL_FILE:
+            if self._file is not None:
+                self._file.close()
+                self._turn = 1 - self._turn
+            path = _sealed_dir(self._work) / TAILS[self._turn]
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            self._file, self._size = os.fdopen(os.open(path, flags, 0o600), "wb", 0), 0
+        self._number += 1
+        said = base64.b64encode(data)
+        # On a line of its own whatever is before it: a piece a full volume cut, say.
+        seal = _piece_seal(self._key, self._number, said)
+        record = b"\n%d %s %s\n" % (self._number, seal, said)
+        self._size += len(record)
+        self._file.write(record)
 
     def close(self) -> None:
         self.write(b"", last=True)
-        if self._file is not None:
-            with contextlib.suppress(OSError):
-                self._file.close()
-            print_end(self._work, self._turn)
+        self._tail.show()
 
 
-def print_end(work: pathlib.Path, last: int | None = None) -> None:
-    """Print the end of the command's output kept for it, the file written last at the end
-    (`last`, else by their times), from the start of a line."""
-    parts: list[tuple[float, bytes]] = []
-    for turn, name in enumerate(TAILS):
+def _piece_seal(key: str, number: int, said: bytes) -> bytes:
+    """The seal of one piece of the output's end, with a key made of the Job's for these alone:
+    no piece, whose text is the command's, can stand for another sealed record."""
+    own = entry._digest(key, TAILS[0], "").encode()
+    return hmac.new(own, b"%d %s" % (number, said), hashlib.sha256).hexdigest().encode()
+
+
+def print_end(work: pathlib.Path, key: str) -> None:
+    """Print the end of the output of a command whose container was killed, from the pieces its
+    entry point sealed: anything else in those files, which the command could write, is passed
+    over."""
+    pieces: dict[int, bytes] = {}
+    for name in TAILS:
         with contextlib.suppress(OSError):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(_sealed_dir(work) / name, flags), "rb") as file:
-                seen = os.fstat(file.fileno())
-                if stat.S_ISREG(seen.st_mode):
-                    order = seen.st_mtime if last is None else float(turn == last)
-                    parts.append((order, file.read(LOG_TAIL)))
-    if not parts:
-        return
-    data = b"".join(data for _, data in sorted(parts, key=lambda part: part[0]))
-    text = (data.partition(b"\n")[2] or data).decode("utf-8", "ignore").rstrip("\n")
-    sys.stdout.buffer.write(f"\n{SHORTENED}\n{text}\n".encode())
-    sys.stdout.buffer.flush()
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    continue
+                lines = file.read(2 * TAIL_FILE).split(b"\n")
+            for line in lines:
+                found = re.fullmatch(rb"([0-9]{1,18}) ([0-9a-f]{64}) ([A-Za-z0-9+/]+=*)", line)
+                if found is None:
+                    continue
+                number, seal, said = int(found[1]), found[2], found[3]
+                if hmac.compare_digest(seal, _piece_seal(key, number, said)):
+                    pieces[number] = base64.b64decode(said)
+    tail = _Tail()
+    for number in sorted(pieces):
+        tail.add(pieces[number])
+    tail.show()
 
 
 def _given(names: Iterable[str]) -> list[bytes]:
@@ -357,7 +441,7 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     handle, partial = entry._partial(work / LOCK)
     fcntl.flock(handle, fcntl.LOCK_EX)
     os.replace(partial, work / LOCK)
-    log, began, code = _Log(work, _forms(values)), time.monotonic(), NOT_RUN
+    log, began, code = _Log(work, key, _forms(values)), time.monotonic(), NOT_RUN
     limited = stopped = False
     sys.stdout.flush()
     try:
@@ -612,26 +696,41 @@ def _free(name: str, heads: Mapping[str, str]) -> bool:
     )
 
 
-def _publish(url: str, origin: pathlib.Path, names: tuple[str, ...], head: str) -> str:
-    """Push `head` to the first of the branches `names` that can be made, and never over one
-    that is there; the branch it is on. Tried again a few times: hours of work wait on it."""
-    for pause in (*RETRY, None):
+def _to_branch(
+    url: str,
+    origin: pathlib.Path,
+    names: tuple[str, ...],
+    head: str,
+    held: Mapping[str, str],
+    pauses: tuple[float, ...],
+) -> str:
+    """Push `head` to the first of the branches `names` that can be made, or that is this Job's
+    own and still at the commit it was made at (`held`), and never over any other; the branch it
+    is on. Tried again after each of `pauses`."""
+    asked: set[str] = set()
+    for pause in (*pauses, None):
         try:
             failed: WorkerError | None = None
             for name in names:
                 heads = _heads(url, origin, names)
-                if on := [each for each in names if heads.get(each) == head]:
+                if on := [each for each in names if each in asked and heads.get(each) == head]:
                     return on[0]  # a push before this one that did reach it
-                if not _free(name, heads):
+                own = name in held and heads.get(name) == held[name]
+                if not own and not _free(name, heads):
                     continue
                 ref = f"refs/heads/{name}"
-                push = ("push", "--quiet", f"--force-with-lease={ref}:", url, f"{head}:{ref}")
+                lease = f"--force-with-lease={ref}:{held[name] if own else ''}"
+                asked.add(name)
                 try:
-                    git(*push, cwd=origin, url=url)
+                    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
                     return name
+                except Ended:
+                    raise
                 except WorkerError as error:  # refused by a rule for this name, say: the next
                     failed = error
             raise failed or WorkerError(f"none of the branches {', '.join(names)} can be made")
+        except Ended:
+            raise
         except WorkerError:
             if pause is None:
                 raise
@@ -639,10 +738,20 @@ def _publish(url: str, origin: pathlib.Path, names: tuple[str, ...], head: str) 
     raise AssertionError("unreachable")
 
 
+def _give_back(url: str, origin: pathlib.Path, name: str, commit: str) -> None:
+    """Delete the branch `clone` made, when it holds no results: only while it is at `commit`."""
+    ref = f"refs/heads/{name}"
+    lease = f"--force-with-lease={ref}:{commit}"
+    try:
+        git("push", "--quiet", lease, url, f":{ref}", cwd=origin, url=url)
+    except WorkerError as error:
+        print(f"sortyard-worker: the empty branch {name} was not deleted: {error}", flush=True)
+
+
 def _print_left(left: list[str]) -> None:
     lines, room = ["sortyard-worker: left out of the results:"], LOG_LEFT
     for name in left:
-        room -= len(name.encode()) + 3
+        room -= len(name.encode()) + 3 + STAMP
         if room < 0:
             lines.append(f"- and more, {len(left)} in all: the results commit's message names them")
             break
@@ -654,12 +763,27 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     """Wait for the command to end, push its results whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
+    made: str | None = None
+    try:
+        result = _push(brief, work, state, told)
+        made = result.get("results_branch")
+        return result
+    finally:
+        reserved = (state / RESERVED).read_text()
+        if made != reserved:
+            url, commit = str(brief["clone_url"]), str(brief["commit"])
+            _give_back(url, state / entry.ORIGIN, reserved, commit)
+
+
+def _push(
+    brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path, told: list[int]
+) -> dict[str, Any]:
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
     if _killed(work, told):
         print("sortyard-worker: the command's container was killed", flush=True)
-        print_end(work)
+        print_end(work, key)
         ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "seconds": None}
     else:
         ended = json.loads(entry._sealed(brief, work, key)[1])
@@ -684,7 +808,11 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             _print_left(left)
         if head is not None:
             url = str(brief["clone_url"])
-            result["results_branch"] = _publish(url, origin, _names(brief), head)
+            reserved = (state / RESERVED).read_text()
+            names = tuple(dict.fromkeys((reserved, *_names(brief))))
+            result["results_branch"] = _to_branch(
+                url, origin, names, head, {reserved: commit}, RETRY
+            )
             result["results_commit"] = head
     except (WorkerError, OSError) as error:
         # Never a delivery without its results: a person decides, told why (R5).

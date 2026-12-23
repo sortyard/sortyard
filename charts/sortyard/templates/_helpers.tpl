@@ -146,6 +146,25 @@ the init container's script).
 {{- end }}
 {{- end -}}
 
+{{- /* Every Secret this release itself reads, by name, as a JSON array: the GitHub Apps' keys, the
+databases' passwords, the worker cluster's access and the other services' credentials. The kernel
+gives no key of one to a command item, whatever a lane calls it (sy-command-runs, R1). A Secret
+reference added to the chart is added here (tests/test_chart.py holds the two together). */ -}}
+{{- define "sortyard.ownSecrets" -}}
+{{- $k := .Values.kernel -}}
+{{- $names := list $k.github.appKeySecret (include "sortyard.kernel.database.secretName" .) (include "sortyard.engine.database.secretName" .) $k.workers.clusterSecret -}}
+{{- range $k.github.apps }}{{ $names = append $names .appKeySecret }}{{ end -}}
+{{- $names = append $names (dig "secret" "name" "" ($k.worker.lessons | default dict)) -}}
+{{- $names = append $names (dig "auth" "oidc" "existingSecret" "" $k) -}}
+{{- $notify := .Values.notify | default dict -}}
+{{- $names = append $names (dig "tokenSecret" "name" "" $notify) -}}
+{{- range $notify.secrets }}{{ $names = append $names . }}{{ end -}}
+{{- range .Values.imagePullSecrets }}{{ $names = append $names .name }}{{ end -}}
+{{- $said := list -}}
+{{- range compact $names }}{{ $said = append $said (toString .) }}{{ end -}}
+{{- $said | uniq | sortAlpha | toJson -}}
+{{- end -}}
+
 {{- /* The worker configuration file (sortyard.services.kernel reads it), as TOML: a JSON string
 or array of strings is the same TOML value. */ -}}
 {{- define "sortyard.kernel.workerConfig" -}}
@@ -169,6 +188,7 @@ token-age = {{ int . }}
 {{- /* toJson leaves DEL (U+007F) as it is: escaped, so the rendered ConfigMap parses */}}
 doctrine = {{ toJson . | replace (printf "%c" 127) "\\u007f" }}
 {{- end }}
+own-secrets = {{ include "sortyard.ownSecrets" . | trim }}
 
 [agents]
 {{- range $mode := list "build" "fix" "review" }}

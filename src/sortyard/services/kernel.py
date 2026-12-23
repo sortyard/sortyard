@@ -55,6 +55,8 @@ The worker configuration file says how workers run in this deployment
   git-url = "https://github.com/{repository}.git"   # optional
   command = ["sortyard-worker"]                      # optional
   deadline = 7200                                    # optional, seconds; also ttl, token-age
+  own-secrets = ["sortyard-app", "postgres"]         # the Secrets Sortyard runs on (the chart
+                                                     # lists them): never given to a command
   [agents]                                           # required: an argv for each
   build = ["agent", "--build"]
   fix = ["agent", "--fix"]
@@ -157,7 +159,7 @@ _WORKER_KEYS = {
     "providers",
     "doctrine",
 }
-_WORKER_KEYS |= {"services", "lessons"}
+_WORKER_KEYS |= {"services", "lessons", "own-secrets"}
 _LESSONS_KEYS = {"url", "team", "secret", "projects", "budgets"}
 _LESSON_MODES = ("build", "fix", "review")
 # The variable the kernel's container gets the Fidemra memory:read token in (chart: from the
@@ -249,6 +251,11 @@ def worker_config(text: str) -> WorkerConfig:
                     f"doctrine is text of at most {DOCTRINE_LIMIT} bytes as a brief holds it"
                 )
             options["doctrine"] = raw["doctrine"]
+        if "own-secrets" in raw:
+            own = raw["own-secrets"]
+            if not isinstance(own, list) or not all(isinstance(n, str) and n for n in own):
+                raise ValueError("own-secrets is a list of Secret names")
+            options["own_secrets"] = frozenset(own)
         if "lessons" in raw:
             options["lessons"] = lessons_config(raw["lessons"])
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}

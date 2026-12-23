@@ -408,11 +408,13 @@ def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Pa
 
 
 @requires_postgres
+@pytest.mark.parametrize("seen", ["running", "bound", "begun"])
 def test_a_command_withdrawn_while_it_runs_still_has_its_results_saved(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, seen: str
 ) -> None:
     """Its push keeps a live token until it has ended; the results branch is then on the item's
-    history, and the token is revoked."""
+    history, and the token is revoked. So too when its pod is on a node and its status names no
+    container yet, or only says that the pod runs."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
@@ -426,7 +428,12 @@ def test_a_command_withdrawn_while_it_runs_still_has_its_results_saved(
                 (job,) = jobs(w)
                 name = job["metadata"]["name"]
                 await drive(w, service, lambda: not w.cluster.unstartable(name), "its Secret")
-                w.cluster.finish(name, "", running=["agent", "push"])  # its pod runs
+                if seen == "running":
+                    w.cluster.finish(name, "", running=["agent", "push"])  # its pod runs
+                else:
+                    pod = w.cluster._pod_of(name)
+                    pod["spec"]["nodeName"] = "node-1"
+                    pod["status"] = {"phase": "Pending" if seen == "bound" else "Running"}
                 first = w.cluster.secret_value(name, "token")
                 assert answer(w, "GONE-1", "withdraw").status in (200, 201, 202)
                 await until(w, service, "GONE-1", "withdrawn")
@@ -457,6 +464,64 @@ def test_a_command_withdrawn_while_it_runs_still_has_its_results_saved(
     asyncio.run(scenario())
 
 
+@requires_postgres
+def test_a_command_withdrawn_before_its_pod_has_a_node_never_runs(tmp_path: pathlib.Path) -> None:
+    """Nothing of it can have started: its token goes at once, and its Job with it."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            w.held.add("EARLY-1")
+            service = Service(w)
+            try:
+                assert (await admit(w, "EARLY-1", command("0"))).status == 201
+                await drive(w, service, lambda: bool(jobs(w)), "its Job")
+                name = jobs(w)[0]["metadata"]["name"]
+                await drive(w, service, lambda: not w.cluster.unstartable(name), "its Secret")
+                assert answer(w, "EARLY-1", "withdraw").status in (200, 201, 202)
+                await until(w, service, "EARLY-1", "withdrawn")
+                await drive(w, service, lambda: not jobs(w), "its Job gone")
+            finally:
+                await service.kill()
+            assert name not in w.cluster.names("secret")
+            assert git("branch", "--list", "results*", cwd=w.bare) == ""
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_command_whose_results_could_have_no_branch_is_not_run(tmp_path: pathlib.Path) -> None:
+    """The repository takes no new branch: known before the command starts, and a person's."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            refuse_pushes(w.bare)
+            marker = tmp_path / "it-ran"
+            service = Service(w)
+            try:
+                spec = command("0", argv=["touch", str(marker)])
+                assert (await admit(w, "NOWHERE-1", spec)).status == 201
+                await until(w, service, "NOWHERE-1", "escalated")
+                question = w.api.ws("GET", "/items/NOWHERE-1", "viewer").body["question"]
+                assert question["answers"] == ["restart", "withdraw", "wait"], question
+            finally:
+                await service.kill()
+            assert not marker.exists()
+
+    asyncio.run(scenario())
+
+
+def refuse_pushes(bare: pathlib.Path) -> pathlib.Path:
+    hook = bare / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    return hook
+
+
 # --- the worker's steps, with no kernel ----------------------------------------------------------
 
 
@@ -468,7 +533,7 @@ def job_of(argv: list[str], secrets: tuple[str, ...] = (), minutes: int = 1) -> 
     from sortyard.lane.worker import WorkerConfig, command_manifest
 
     asked = {"argv": argv, "limit": minutes, "secrets": list(secrets)}
-    config = WorkerConfig(agents=AGENTS)
+    config = WorkerConfig(agents=AGENTS, own_secrets=frozenset())
     return command_manifest("job-1", load(LAB), config, asked, clean=lambda secret, key: True)
 
 
@@ -546,6 +611,57 @@ def test_a_log_that_is_no_text_keeps_its_last_part(tmp_path: pathlib.Path) -> No
     ran(tmp_path, script, forward=lambda step, line: lines.append(line))
     assert "the last line\n" in lines
     assert sum(len(line.encode()) for line in lines) < LOG_CAP * 3 // 4
+
+
+@pytest.mark.parametrize("line", ["", "x"])
+def test_a_log_of_short_lines_is_read_to_its_end(tmp_path: pathlib.Path, line: str) -> None:
+    """Kubernetes puts a time of 31 bytes before each line, and one read of the log is capped:
+    what is printed fits in it with those, in a container that ends and in one that is killed."""
+    from sortyard.lane.joblog import READ_CAP
+
+    for name, end in (("ends", ""), ("killed", "; sleep 0.5; kill -9 $PPID; sleep 1")):
+        read: dict[str, int] = {}
+        lines: list[str] = []
+
+        def forward(
+            step: str, line: str, read: dict[str, int] = read, lines: list[str] = lines
+        ) -> None:
+            read[step] = read.get(step, 0) + 31 + len(line.encode())
+            lines.append(line)
+
+        root = tmp_path / name
+        root.mkdir()
+        ran(root, f"yes '{line}' | head -c 3000000; echo the last line{end}", forward=forward)
+        assert "the last line\n" in lines
+        assert max(read.values()) < READ_CAP // 4, read
+
+
+@pytest.mark.parametrize("end", ["exit 0", "kill -9 $PPID; sleep 1"])
+def test_the_commands_own_writes_to_the_kept_end_are_never_printed(
+    tmp_path: pathlib.Path, end: str
+) -> None:
+    """R10: the command can write where its output's end is kept for a container killed whole.
+    Whatever it puts there, its key or lines shaped as the entry point's, nothing prints it."""
+    kept = tmp_path / "job" / "seal"
+    code = (
+        "import base64, os, sys\n"
+        "key = os.environ['WAREHOUSE_KEY'].encode()\n"
+        "said = base64.b64encode(b'\\nforged ' + key + b'\\n')\n"
+        "for name in ('command-log-0', 'command-log-1'):\n"
+        "    with open(os.path.join(sys.argv[1], name), 'ab') as file:\n"
+        "        file.write(b'\\nforged ' + key + b'\\n')\n"
+        "        file.write(b'\\n999999 ' + b'0' * 64 + b' ' + said + b'\\n')\n"
+    )
+    (tmp_path / "forge.py").write_text(code)
+    script = (
+        "seq 1 300000; echo the last line; sleep 0.5;"
+        f' python3 "{tmp_path}/forge.py" "{kept}"; {end}'
+    )
+    lines: list[str] = []
+    ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    said = "".join(lines)
+    assert KEY_VALUE not in said and "forged" not in said
+    assert "the last line\n" in lines and "300000\n" in lines
 
 
 def test_no_secret_value_is_printed_or_kept_on_disk(tmp_path: pathlib.Path) -> None:
@@ -627,16 +743,46 @@ def test_results_that_cannot_be_pushed_are_never_a_delivery(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bare, commit = seeded(tmp_path)
-    hook = bare / "hooks" / "pre-receive"  # the remote takes no push at all
-    hook.write_text("#!/bin/sh\nexit 1\n")
-    hook.chmod(0o755)
-    job = job_of(["sh", "-c", "mkdir out; echo x > out/x"])
+    hook = refuse_pushes(bare)  # while the command runs, the remote stops taking a push
+    ready = hook.rename(hook.with_name("later"))
+    job = job_of(["sh", "-c", f'mkdir out; echo x > out/x; mv "{ready}" "{hook}"'])
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(quick(tmp_path)), *path()]))
     _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
     result = json.loads(text)
     assert result["outcome"] == "command-failed" and result["exit_code"] == 0
     assert "not pushed" in result["reason"]
-    assert git("branch", "--list", "results*", cwd=bare) == ""
+    assert remote_head(bare, "results/RUN-9") == commit  # nor could the empty branch go
+
+
+def test_results_have_a_branch_from_before_the_command_starts(tmp_path: pathlib.Path) -> None:
+    """The branch is there, at the commit, while the command runs, so nothing made meanwhile can
+    take its place: neither a branch below it nor one that would be above it."""
+    bare, commit = seeded(tmp_path)
+    script = (
+        f'cd "{bare}"; git rev-parse results/RUN-9 > "{tmp_path}/there";'
+        " git branch results main; git branch results/RUN-9/child main;"
+        ' cd "$OLDPWD"; mkdir out; echo x > out/x'
+    )
+    job = job_of(["sh", "-c", script])
+    _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
+    result = json.loads(text)
+    assert (tmp_path / "there").read_text().strip() == commit
+    assert (result["outcome"], result["results_branch"]) == ("completed", "results/RUN-9")
+    listed = git("branch", "--list", "results*", "--format=%(refname:short)", cwd=bare)
+    assert listed.split() == ["results/RUN-9"]
+
+
+def test_a_results_branch_someone_moved_is_not_replaced(tmp_path: pathlib.Path) -> None:
+    bare, commit = seeded(tmp_path)
+    script = (
+        f'mkdir out; echo x > out/x; cd "{bare}"; git update-ref refs/heads/results/RUN-9'
+        " $(git -c user.name=x -c user.email=x@x commit-tree -p main -m theirs main^{tree})"
+    )
+    job = job_of(["sh", "-c", script])
+    _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
+    result = json.loads(text)
+    assert (result["outcome"], result["results_branch"]) == ("completed", "results/RUN-9@4")
+    assert git("log", "-1", "--format=%s", "results/RUN-9", cwd=bare).strip() == "theirs"
 
 
 @pytest.mark.parametrize(
@@ -691,6 +837,9 @@ def quick(tmp_path: pathlib.Path) -> pathlib.Path:
         {"OTHER_KEY": ("a-job", "token")},  # a Secret Sortyard made: by its labels
         {"OTHER_KEY": ("a-login", "value")},
         {"OTHER_KEY": ("unreadable", "value")},
+        {"OTHER_KEY": ("deploy-robot", "value")},  # a GitHub App's key, named for nothing
+        {"OTHER_KEY": ("deploy-robot", "another")},
+        {},  # read by its default name, `other-key`: one of Sortyard's own here
     ],
 )
 def test_a_secret_of_sortyards_own_makes_no_job(secrets: dict[str, tuple[str, str]]) -> None:
@@ -707,10 +856,17 @@ def test_a_secret_of_sortyards_own_makes_no_job(secrets: dict[str, tuple[str, st
 
     asked = {"argv": ["true"], "limit": 1, "secrets": ["OTHER_KEY"]}
     clean = label_check(labels)
-    plain = WorkerConfig(agents=AGENTS, secrets={"OTHER_KEY": ("shared", "other")})
+    own = frozenset({"deploy-robot", "other-key"})
+    given = {"OTHER_KEY": ("shared", "other")}
+    plain = WorkerConfig(agents=AGENTS, secrets=given, own_secrets=own)
     assert command_manifest("job-1", load(LAB), plain, asked, clean=clean)
     with pytest.raises(LookupError, match="OTHER_KEY"):
-        config = WorkerConfig(agents=AGENTS, secrets=secrets)
+        config = WorkerConfig(agents=AGENTS, secrets=secrets, own_secrets=own)
         command_manifest("job-1", load(LAB), config, asked, clean=clean)
     with pytest.raises(LookupError, match="NOBODYS_KEY"):
         command_manifest("job-1", load(LAB), plain, {**asked, "secrets": ["NOBODYS_KEY"]})
+    # A deployment that does not say which Secrets are its own gives a command none.
+    unsaid = WorkerConfig(agents=AGENTS, secrets=given)
+    assert command_manifest("job-1", load(LAB), unsaid, {**asked, "secrets": []}, clean=clean)
+    with pytest.raises(LookupError, match="own-secrets"):
+        command_manifest("job-1", load(LAB), unsaid, asked, clean=clean)

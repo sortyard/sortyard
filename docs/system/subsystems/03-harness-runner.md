@@ -278,14 +278,18 @@ A command item's Job (sy-command-runs, [`command_run`](../../../src/sortyard/ser
 is a worker Job with no agent: the same user, resource limits, network policy and masking, no
 brief in the command's container, and in its environment the secrets the spec names and no other.
 A secret that reads, or is named as, a model credential, a repository token or another credential
-of Sortyard's own makes no Job (`command_may_have`). `clone` checks out the recorded commit.
+of Sortyard's own makes no Job (`command_may_have`): the chart names every Secret the release
+itself reads, the GitHub Apps' keys first, in the worker configuration (`own-secrets`), and with no
+such list a command is given no Secret. `clone` checks out the recorded commit, then makes the
+branch the results will go to, at that commit: when none can be made, the command never starts.
 
 The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
 SIGKILL; a tenth of the limit is kept for that, a minute at most), so it is gone by then. The pod
 has 15 minutes beyond the deadline to end in: `push` goes on through the notice to end, and its
 report counts though the Job has failed (its container killed whole, or its deadline passed). A
 command withdrawn while it runs goes on to its end or its limit, and its push keeps a live token
-until it has saved the results (`Launcher.tend`); the token is then revoked. How the command
+until it has saved the results (`Launcher.tend`), from the moment its pod is bound to a node,
+whatever its containers' status says yet; the token is then revoked. How the command
 ended and its results branch are kept as a `report` on the item's history, whatever its state.
 
 The secrets' values never leave the container: they are replaced in the output before any of it
@@ -293,14 +297,17 @@ is printed or kept, encoded forms too, and the command's container hands `push` 
 it was given, sealed, in memory. With no such record nothing is pushed.
 
 `push` then commits the results folder, whatever the exit code, on top of the commit and pushes it
-to `results/<item>`, or to `results/<item>@<dispatch>` when an earlier try left that branch. Git
+to the branch `clone` made: `results/<item>`, or to `results/<item>@<dispatch>` when an earlier try left that branch. Git
 holds no branch below another (`results/A` and `results/A/b`), so two more names, this dispatch's
 alone (`results/<item, its / as ->@<dispatch>-<digest>`, then the same with `results-`), are there
-for when neither can be made. A missing or empty folder makes no branch. At most 50 MB is pushed,
+for when neither can be made. A missing or empty folder leaves no branch: the one made is deleted. At most 50 MB is pushed,
 the smallest files first. Links, files over that and files holding a credential are left out: the
 commit's message names every one left out for its size, the item the first ones and their count.
-The log's first 768 KiB is printed as it comes and its last part at the end, counted as the text
-the kept log stores, so its cap never cuts the end off.
+The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
+the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
+cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its
+own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
+and only the pieces there that `command` sealed.
 
 ## Built vs designed
 
