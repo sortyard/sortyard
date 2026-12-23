@@ -961,6 +961,37 @@ class Design(Case):
                 self.assertEqual(done.returncode, 1)
                 self.assertEqual(done.stdout, "")
 
+    def test_a_script_runs_draft_executes_code_and_answers_in_three_parts(self):
+        # sortyard sy-adhoc-script-runs: only a draft whose mounted brief says `script`.
+        written = {"artifact": "report", "answer": "10", "script": "print(10)", "output": "10"}
+        whole = json.dumps({"deliverable": written})
+        partial = json.dumps({"deliverable": {"artifact": "report", "text": "10"}})
+        brief = self.log / "script-brief.json"
+        brief.write_text(json.dumps({"mode": "draft", "script": True}))
+        given = {"SORTYARD_BRIEF": str(brief), "FAKE_CODEX_SCRIPT": "1"}
+        self.checkout("draft")
+        done = self.run_mode("draft", "answer", FAKE_CLAUDE_ANSWER=whole, **given)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_fake_accepted()
+        argv = json.loads((self.log / "argv.json").read_text())
+        self.assertEqual(argv, list(agent.CODEX_SCRIPT_ARGS))
+        self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]), json.loads(whole))
+        done = self.run_mode("draft", "answer", FAKE_CLAUDE_ANSWER=partial, **given)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the deliverable has no answer, script, output", done.stderr)
+        # Its delivery review, and a draft of another brief, stay read-only.
+        for mode, answer in (
+            ("delivery-review", json.dumps({"delivery-review": "accepted"})),
+            ("draft", partial),
+        ):
+            with self.subTest(mode=mode):
+                brief.write_text(json.dumps({"mode": mode, "script": mode != "draft"}))
+                done = self.run_mode(
+                    mode, "answer", FAKE_CLAUDE_ANSWER=answer, SORTYARD_BRIEF=str(brief)
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_fake_accepted()
+
     def test_a_design_given_a_model_is_refused_and_never_runs_codex(self):
         self.checkout("design")
         done = self.run_mode("design", "answer", "--model", "opus", FAKE_CLAUDE_ANSWER=self.DESIGN)

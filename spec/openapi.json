@@ -17475,7 +17475,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report`; it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. An empty or blank prompt, an unknown property, or a field holding text that cannot be stored (a NUL character, an unpaired surrogate) is 422; a request with no body is 400. When the engine does not answer (503) the workflow may have started all the same: posting the same request again finishes that job under the id it was given, rather than starting a second one. While that job is unfinished and this installation starts workflows with other markers than it was started with, the same request is refused (409, `different_markers`).",
+        "description": "Admits an item from a prompt alone, with a fresh id (sy-adhoc-job-endpoint). The item's spec is built here: `outcome` the prompt, `workflow` noncode, `runner` platform and one `acceptance` entry, `artifact:report` (and `mode` script when the request gives it); it goes on the lane's first repository and the default base (main). It is admitted as admitItem admits, so admission's checks and refusals apply: a project whose state table has no non-code stage is refused (422, `no-noncode-stage`), an unknown lane too (`unknown-lane`), and nothing is created. The item is drafted, reviewed and delivered with no branch and no pull request; once it is delivered, getItem gives the report as `spec.deliverable.text`. With `mode` script the job is a script run: its draft Job executes code in its own sandbox, with no stored credential and no secret of the lane's, and the report has three parts instead of `text`: `spec.deliverable.answer`, `spec.deliverable.script` (the full text of the script that gave it) and `spec.deliverable.output` (what the script printed, at most 32768 bytes, a longer one cut with a marker that says so). The one delivery review is given the script and the output, and accepts only an answer that matches the output; otherwise it asks for the one revision. A prompt that declares a doctrine hold (a line such as `Holds: R1`: work that needs a live credential) is refused (422, `noncode-holds`) and no Job runs. An empty or blank prompt, an unknown property, or a field holding text that cannot be stored (a NUL character, an unpaired surrogate) is 422; a request with no body is 400. When the engine does not answer (503) the workflow may have started all the same: posting the same request again finishes that job under the id it was given, rather than starting a second one. While that job is unfinished and this installation starts workflows with other markers than it was started with, the same request is refused (409, `different_markers`).",
         "requestBody": {
           "required": true,
           "content": {
@@ -17512,6 +17512,14 @@
                     "description": "The item's title. Default: the first line of the prompt, cut to 80 characters.",
                     "type": "string",
                     "minLength": 1
+                  },
+                  "mode": {
+                    "x-sortyard-api-defined": true,
+                    "description": "`script`: a script run, whose report is the answer, the script that produced it and the script's output. Left out, the report is text.",
+                    "type": "string",
+                    "enum": [
+                      "script"
+                    ]
                   }
                 }
               }

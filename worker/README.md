@@ -382,6 +382,12 @@ execution requires bubblewrap"). What differs from build and fix:
   ChatGPT login
   ([login/src/auth/manager.rs](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/login/src/auth/manager.rs#L1662-L1694)),
   and ephemeral (in-memory) auth is set only through the app server, never by `codex exec`.
+- **A script run's draft executes code** (`draft` with `script` in the brief, sortyard
+  sy-adhoc-script-runs): `-s workspace-write` with `sandbox_workspace_write.network_access=true`
+  (`CODEX_SCRIPT_ARGS`) in place of `-s read-only`, so its commands may write the clone and the
+  temporary directories and reach the network the Job may. It is the same sandbox otherwise, and
+  the managed deny_read of the login applies to it as to every non-full-access mode. Every other
+  mode, the delivery review of a script run included, stays read-only.
 - **The process tree, the time limit, the attested output** (`AttestedOutput`) and the checks
   after the run (HEAD and tracked files unchanged, the clone's git configuration sealed) are the
   same as Claude Code's. The `codex` on PATH is the npm package's `bin/codex.js`, which execs the

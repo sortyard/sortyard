@@ -3779,6 +3779,42 @@ def test_a_noncode_job_gets_a_model_credential_by_its_provider_binding_alone() -
         assert "envFrom" not in agent, (mode, agent.get("envFrom"))
 
 
+def test_a_script_runs_jobs_get_no_secret_of_the_lane() -> None:
+    """R1, sy-adhoc-script-runs: a script run's draft and delivery review Jobs run code an agent
+    wrote, so they get their one bound model credential and no other Secret; any other non-code
+    Job keeps the lane's declared secrets."""
+    from sortyard.lane.worker import STAGE_LABEL, label_check, manifest
+
+    lane = replace(LANE, secrets=("DEPLOY_TOKEN",))
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON", "OTHER"]}
+    clean = label_check({"deploy-token": {}, "codex-auth-json": {}, "other": {}}.get)
+    config = WorkerConfig(agents=AGENTS)
+    for mode in ("draft", "delivery-review"):
+        for script, wanted in ((True, set()), (False, {"DEPLOY_TOKEN", "OTHER"})):
+            job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean, script=script)
+            containers = job["spec"]["template"]["spec"]["containers"]
+            (agent,) = [c for c in containers if c["name"] == "agent"]
+            read = {e["name"] for e in agent["env"] if "valueFrom" in e}
+            assert read == {"CODEX_AUTH_JSON"} | wanted, (mode, script)
+
+
+def test_a_script_runs_parts_are_kept_exact_and_its_output_bounded() -> None:
+    from sortyard.lane.worker import OUTPUT_LIMIT, bounded_output, deliverable_parts
+
+    spec = {**NONCODE_SPEC, "mode": "script"}
+    parts = {"answer": "10", "script": "print(10)\n", "output": "10\n"}
+    assert deliverable_parts(spec, {"artifact": "memo", **parts}) == parts
+    assert deliverable_parts(NONCODE_SPEC, {"text": "x", **parts}) == {"text": "x"}
+    for bad in ({"script": " "}, {"script": "a\x00"}, {"answer": "\ud800"}, {"output": None}):
+        assert deliverable_parts(spec, {**parts, **bad}) is None, bad
+    assert bounded_output("a\x00\ud800") == "a\ufffd\ufffd"
+    assert bounded_output("x" * OUTPUT_LIMIT) == "x" * OUTPUT_LIMIT
+    cut = bounded_output("é" * OUTPUT_LIMIT)
+    assert OUTPUT_LIMIT - 1 <= len(cut.encode()) <= OUTPUT_LIMIT
+    assert cut.endswith(f"é\n[output truncated: it was {2 * OUTPUT_LIMIT} bytes]")
+    assert bounded_output(cut) == cut
+
+
 def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:
     """R1, CASE 5: a provider template that names two model credentials (the claude harness's
     and the Codex login) gives a draft or delivery review Job only the one its provider binds;

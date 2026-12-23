@@ -69,6 +69,13 @@ CODEX_ARGV = [
     "project_doc_max_bytes=0",
     "-",
 ]
+if os.environ.get("FAKE_CODEX_SCRIPT"):  # a script run's draft: CODEX_SCRIPT_ARGS
+    _AT = CODEX_ARGV.index("read-only")
+    CODEX_ARGV[_AT : _AT + 1] = [
+        "workspace-write",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+    ]
 
 
 def refuse(reason):

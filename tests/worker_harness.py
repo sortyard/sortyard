@@ -688,6 +688,27 @@ elif action.startswith("exit-file:"):
     pathlib.Path("answer.txt").write_text(line + "\n")
     print("working")
     sys.exit(int(status))
+elif action.startswith("run-scripts:"):
+    # run-scripts:<a JSON list of [answer, script]>: a script run's draft. Its n-th run executes
+    # the n-th script (Python) and delivers that answer, the script and what it printed.
+    count = seen.with_name(seen.name + ".runs")
+    runs = int(count.read_text()) if count.exists() else 0
+    count.write_text(str(runs + 1))
+    answer, script = json.loads(action[len("run-scripts:"):])[runs]
+    printed = subprocess.run(
+        [sys.executable, "-c", script], check=True, capture_output=True, text=True
+    ).stdout
+    written = {"artifact": "report", "answer": answer, "script": script, "output": printed}
+    print(json.dumps({"deliverable": written}))
+elif action == "review-script":
+    # A script run's delivery review: accepts only an answer that is in the output it was given,
+    # by a script it was given.
+    given = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
+    made = given["spec"]["deliverable"]
+    if made["script"] and made["answer"] in made["output"]:
+        print(json.dumps({"delivery-review": "accepted"}))
+    else:
+        print(json.dumps({"delivery-review": "revise", "reason": "the output says otherwise"}))
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action.startswith("say-each:"):

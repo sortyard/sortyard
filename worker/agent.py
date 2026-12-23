@@ -41,6 +41,10 @@ design-review gets the brief with the clone at the base. design answers with the
              "unchanged":[..]}} or {"needs-direction":"<why>"}; design-review with
              {"design-review":"approved"|"revise"|"to-doctrine",..}. Anything else, or a moved
              HEAD or changed tracked file, exits non-zero. The kernel judges the answer.
+draft        The non-code workflow: Codex, as for design. The draft of a script run (`script` in
+delivery-review the brief at SORTYARD_BRIEF) executes code: its commands may write the clone and
+             the temporary directories and use the network (CODEX_SCRIPT_ARGS), and its answer is
+             {"deliverable":{"artifact":..,"answer":..,"script":..,"output":..}}.
 
 In build and fix Claude Code loads only its user settings (from the agent home), none from the
 repository, and no MCP server: those are programs Claude Code would start itself. Every command
@@ -186,6 +190,18 @@ CODEX_ARGS = (
     "-c",
     "project_doc_max_bytes=0",
     "-",
+)
+# A script run's draft (sortyard sy-adhoc-script-runs) executes code: the same command, but its
+# commands may write the clone and the temporary directories and reach the network. Still Codex's
+# own sandbox: the login stays unreadable to them (CODEX_REQUIREMENTS holds in this mode too).
+CODEX_SCRIPT_ARGS = tuple(
+    word
+    for arg in CODEX_ARGS
+    for word in (
+        ("workspace-write", "-c", "sandbox_workspace_write.network_access=true")
+        if arg == "read-only"
+        else (arg,)
+    )
 )
 # The worker Job's deadline is the limit of the state the item is in, and the shortest is 30
 # minutes (sortyard src/sortyard/kernel/item_states.toml: reviewing, and the lowest tier of
@@ -1527,7 +1543,13 @@ def codex_events(said: str) -> list[Mapping[str, object]]:
     return events
 
 
-def run_codex(prompt: str, auth: str, limit: float, refusable: bool = False) -> str:
+def run_codex(
+    prompt: str,
+    auth: str,
+    limit: float,
+    refusable: bool = False,
+    args: tuple[str, ...] = CODEX_ARGS,
+) -> str:
     """Codex's answer to `prompt` (its last agent message), or AgentError. The login is
     written into a Codex home made for this run and removed after it, whatever happens.
     With `refusable` (the review), a terminal failed turn that is Codex's refusal is `Refused`."""
@@ -1542,9 +1564,7 @@ def run_codex(prompt: str, auth: str, limit: float, refusable: bool = False) -> 
         with os.fdopen(written, "w") as login:
             login.write(auth)
         env = codex_env(home, codex_home)
-        status, said, complained = run_attested(
-            "Codex", [binary, *CODEX_ARGS], env, prompt, limit, home
-        )
+        status, said, complained = run_attested("Codex", [binary, *args], env, prompt, limit, home)
     finally:
         try:
             # A token Codex refreshed during the run is cut from the output too: it is
@@ -1882,11 +1902,31 @@ ANSWER_LINES = {
 }
 
 
+SCRIPT_ANSWER_LINE = (
+    '{"deliverable":{"artifact":"...","answer":"...","script":"...","output":"..."}} or '
+    '{"needs-direction":"<why>"}'
+)
+
+
+def script_run() -> bool:
+    """Whether the brief the worker mounts at SORTYARD_BRIEF is a script run's (`script`); a
+    brief named but not readable fails."""
+    path = os.environ.get(BRIEF_ENV)
+    if not path:
+        return False
+    try:
+        brief = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise AgentError(f"the brief at {BRIEF_ENV} cannot be read ({type(error).__name__})")
+    return isinstance(brief, Mapping) and brief.get("script") is True
+
+
 def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     """Run Codex on an ask (the spec stage, SY-DEC-045): it reads the repository at the base and
     answers with the item's spec of record, or why the ask needs a person; read-only, like a
     review (I74). The design workflow's two modes (SY-DEC-046) run the same way, each with its
-    own answer (`ANSWER_LINES`)."""
+    own answer (`ANSWER_LINES`). A script run's draft may also execute code (`script_run`)."""
+    script = mode == "draft" and script_run()
     head = git("rev-parse", "--verify", "HEAD^{commit}")
     tracked = git("status", "--porcelain", "--untracked-files=no")
     prompt = "\n".join(
@@ -1894,22 +1934,27 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
             brief.rstrip(),
             "",
             f"The clone is checked out, detached, at the base ({head}).",
-            "You may read any file and run the tests. Do not edit, create or delete files, "
+            "You may read any file, write new files in the clone or $TMPDIR, run code and use the "
+            "network. Do not change a tracked file, do not commit, and do not check out anything "
+            "else."
+            if script
+            else "You may read any file and run the tests. Do not edit, create or delete files, "
             "do not commit, and do not check out anything else.",
             "The LAST line of your answer must be exactly one JSON object on one line, with no "
-            f"code fence and nothing after it: {ANSWER_LINES[mode]}.",
+            "code fence and nothing after it: "
+            f"{SCRIPT_ANSWER_LINE if script else ANSWER_LINES[mode]}.",
             "",
         ]
     )
     keep_git()
-    answer = run_codex(prompt, auth, limit)
+    answer = run_codex(prompt, auth, limit, args=CODEX_SCRIPT_ARGS if script else CODEX_ARGS)
     seal_git()
     if (
         git("rev-parse", "--verify", "HEAD^{commit}") != head
         or git("status", "--porcelain", "--untracked-files=no") != tracked
     ):
         raise AgentError(f"the {mode} agent changed the repository; its answer is not used")
-    if reason := (spec_error(answer) if mode == "spec" else design_error(mode, answer)):
+    if reason := (spec_error(answer) if mode == "spec" else design_error(mode, answer, script)):
         print(answer, file=sys.stderr, flush=True)
         raise AgentError(reason)
     print(answer, flush=True)
@@ -1932,7 +1977,7 @@ def spec_error(answer: str) -> str:
     return ""
 
 
-def design_error(mode: str, answer: str) -> str:
+def design_error(mode: str, answer: str, script: bool = False) -> str:
     """Why the worker would not read a design (or design review) answer from `answer`; "" when
     it would (SY-DEC-046)."""
     lines = [line for line in answer.splitlines() if line.strip()]
@@ -1953,8 +1998,11 @@ def design_error(mode: str, answer: str) -> str:
     if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
         return ""
     if mode == "draft":
-        if isinstance(said.get("deliverable"), dict):
-            return ""
+        written = said.get("deliverable")
+        if isinstance(written, dict):
+            parts = ("answer", "script", "output") if script else ()
+            missing = [part for part in parts if not isinstance(written.get(part), str)]
+            return f"the deliverable has no {', '.join(missing)}" if missing else ""
         return 'the draft answer is neither {"deliverable": {..}} nor {"needs-direction": "<why>"}'
     if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():
         return ""

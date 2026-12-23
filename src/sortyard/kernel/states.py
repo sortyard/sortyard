@@ -1164,6 +1164,16 @@ def noncode(spec: Mapping[str, Any] | None) -> bool:
     return isinstance(spec, Mapping) and spec.get(NONCODE_KEY) == NONCODE
 
 
+#: The mode of a non-code item (sy-adhoc-script-runs): its deliverable is an answer, the script
+#: that gave it and that script's output.
+MODE_KEY, SCRIPT = "mode", "script"
+
+
+def script_run(spec: Mapping[str, Any] | None) -> bool:
+    """Whether a spec marks its item a script run (`"mode": "script"` on a non-code spec)."""
+    return isinstance(spec, Mapping) and noncode(spec) and spec.get(MODE_KEY) == SCRIPT
+
+
 def noncode_active(spec: Mapping[str, Any] | None, table: StateTable | None) -> bool:
     """The one activation of the non-code route (sy-noncode-route): the item's admitted spec
     marks it (`noncode`; the marker is fixed at admission, `amendItem` refuses to change it) and

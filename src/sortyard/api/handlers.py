@@ -4083,17 +4083,22 @@ _ADHOC_TITLE = 80
 def create_adhoc_job(req: Request) -> Reply:
     """A prompt admitted as a non-code item (sy-adhoc-job-endpoint): the spec is built here, on
     the lane's first repository and admitItem's default base, and admitted as admitItem's is,
-    so its refusals (an unknown lane, a table with no non-code stage) are admission's own.
+    so its refusals (an unknown lane, a table with no non-code stage, a declared doctrine hold)
+    are admission's own. With `mode` script the item is a script run (`states.script_run`).
 
     The caller names no id, so a start whose answer was lost is recovered by posting the same
     request again: it takes the id that admission left unfinished (`unfinished_job`)."""
     body = object_body(req)
-    closed(body, {"project_id", "lane", "prompt", "title"}, ["project_id", "lane", "prompt"])
+    closed(
+        body, {"project_id", "lane", "prompt", "title", "mode"}, ["project_id", "lane", "prompt"]
+    )
     for key in body:  # every field is text that is looked up or stored
         storable_string(body, key)
     prompt = body["prompt"]
     if not prompt.strip():
         raise unprocessable("prompt must not be blank")
+    if body.get("mode", states.SCRIPT) != states.SCRIPT:
+        raise unprocessable(f"mode must be {states.SCRIPT!r} when given")
     first_line = prompt.strip().splitlines()[0]
     text: dict[str, Any] = {
         **_ADMIT_OPTIONAL,
@@ -4112,6 +4117,8 @@ def create_adhoc_job(req: Request) -> Reply:
         "runner": admission.PLATFORM_RUNNER,
         "acceptance": [{"name": "a report that answers the prompt", "test": "artifact:report"}],
     }
+    if "mode" in body:  # a script run (sy-adhoc-script-runs): its draft Job executes code
+        spec[states.MODE_KEY] = states.SCRIPT
     lists: dict[str, list[str]] = {key: [] for key in _ADMIT_LISTS}
     unfinished = unfinished_job(req, text, lists, spec)
     if unfinished is not None:

@@ -44,6 +44,7 @@ from tests.api_harness import ITEM, OTHER_WS, WS, Api, FakeStarts, project, runn
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
+from tests.runtime_harness import Service, drive, world
 from tests.verify_table import verify_table
 from tests.worker_harness import LANE
 
@@ -2005,3 +2006,66 @@ def test_a_runner_refusal_commits_nothing_and_the_entry_admits_on_its_own_lane()
         assert starts.sent == [*before, "strand", "redo-v2"]
     finally:
         next(apis, None)
+
+
+# sy-adhoc-script-runs: an ad-hoc job marked as a script run.
+SCRIPT_JOB = {"project_id": "proj-a", "lane": "walwarden", "mode": "script"}
+COUNT = "for box in range(4000):\n    print('box', box)\nprint('total', 4000 * 10)\n"
+
+
+@requires_postgres
+def test_a_script_run_is_delivered_with_its_script_and_output_once_they_match(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1-3. A person posts an ad-hoc job with mode script. Its draft Job executes a script;
+    the delivery review, given the script and the output, sends the first answer back, which the
+    output contradicts, and accepts the revision. getItem then gives the answer, the exact script
+    and its output, cut at its bound with a marker, and no branch or pull request was made. The
+    same request declaring a credential hold is refused noncode-holds and no Job runs."""
+    drafts = [["box 9999", COUNT], ["box 12", COUNT]]
+    printed = "".join(f"box {box}\n" for box in range(4000)) + "total 40000\n"
+    assert len(printed) > admission.DESIGN_BYTES
+
+    async def scenario() -> None:
+        actions = {
+            "draft": "run-scripts:" + json.dumps(drafts),
+            "delivery-review": "review-script",
+        }
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            follow = {"follow": "noncode-stage", "project_id": "proj-a", "reason": "scripts"}
+            made = w.api.ws("POST", "/definitions/state-table/versions", "operator", follow)
+            assert made.status == 201, made.body
+            refs = dict(w.repo.refs)
+
+            held = {**SCRIPT_JOB, "prompt": "Pull the ad spend.\nHolds: R1"}
+            refused = w.api.ws("POST", "/adhoc-jobs", "operator", held)
+            assert refused.status == 422, refused.body
+            assert rules(refused) == ["noncode-holds"]
+            wrong = {**SCRIPT_JOB, "prompt": "How many?", "mode": "shell"}
+            assert w.api.ws("POST", "/adhoc-jobs", "operator", wrong).status == 422
+            assert w.states() == {}
+
+            job = {**SCRIPT_JOB, "prompt": "Name a box and count the widgets."}
+            admitted = w.api.ws("POST", "/adhoc-jobs", "operator", job)
+            assert admitted.status == 201, admitted.body
+            item = admitted.body["id"]
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get(item) == "delivered", "delivered")
+            finally:
+                await service.kill()
+
+            modes = ["draft", "delivery-review", "draft", "delivery-review"]
+            assert [b["mode"] for b in w.ran] == modes
+            assert {b["item"] for b in w.ran} == {item}  # the refused one ran no Job
+            for reviewed in (w.ran[1], w.ran[3]):
+                assert json.dumps(COUNT) in reviewed["text"]
+                assert "[output truncated: " in reviewed["text"]
+            report = w.api.ws("GET", f"/items/{item}", "viewer").body["spec"]["deliverable"]
+            assert (report["answer"], report["script"]) == ("box 12", COUNT)
+            marker = f"\n[output truncated: it was {len(printed)} bytes]"
+            kept = admission.DESIGN_BYTES - len(marker)
+            assert report["output"] == printed[:kept] + marker
+            assert not w.repo.pulls and dict(w.repo.refs) == refs
+
+    asyncio.run(scenario())
