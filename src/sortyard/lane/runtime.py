@@ -82,9 +82,9 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import admission, asks, drain
+from sortyard.kernel import admission, asks, drain, states
 from sortyard.kernel import policy as policies
-from sortyard.kernel.capabilities import REPOSITORY, Lane
+from sortyard.kernel.capabilities import REPOSITORY, SECRET, Lane
 from sortyard.kernel.item import (
     ENDED,
     JOB_ENDED,
@@ -425,7 +425,11 @@ def build(
 
     def needs(tenant: str, item: str) -> TaskNeeds:
         spec = items.spec(tenant, item)
-        return TaskNeeds(lane_of(tenant, item, spec), spec.needs)
+        lane, wanted = lane_of(tenant, item, spec), list(spec.needs)
+        if states.command(spec.spec):  # the secrets it names are probed before it runs
+            named = spec.spec[states.COMMAND].get("secrets") or ()
+            wanted += [n for n in (f"{SECRET}:{name}" for name in named) if n not in wanted]
+        return TaskNeeds(lane, tuple(wanted))
 
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
@@ -557,6 +561,7 @@ def build(
         write_design=write_design,
         write_deliverable=write_deliverable,
         pinned_table=pinned_table,
+        resolve_ref=lambda tenant, item: resolve_ref(tenant, item),
         layer_stack=layer_stack,
         compose=compose,
         # The fix brief's CI failures, read once per brief by the CI adapter made below
@@ -587,12 +592,37 @@ def build(
         reads its repository and writes no ref (sy-noncode-route)."""
         return noncode_active(items.spec(tenant, item).spec, pinned_table(tenant, item))
 
+    def unresolved(tenant: str, item: str) -> tuple[str, str] | None:
+        """A command item's repository and the ref it runs at (its base when it names none),
+        until the commit that names is recorded on its spec (sy-command-runs); else None."""
+        spec = items.spec(tenant, item)
+        asked = spec.spec.get(states.COMMAND) if states.command(spec.spec) else None
+        if not isinstance(asked, Mapping) or "commit" in asked:
+            return None
+        return spec.repository, str(asked.get("ref") or spec.base)
+
+    def record_commit(tenant: str, item: str, commit: str) -> None:
+        """Record the commit a command item's ref names, once, as its next input version."""
+        spec = items.spec(tenant, item).spec
+        asked = {**spec[states.COMMAND], "commit": commit}
+        by, why = {"stage": "planning"}, "the commit the command's ref names"
+        with connect() as conn:
+            admission.designed(conn, tenant, item, asked, spec, by, why, key=states.COMMAND)
+
+    repository = RepositoryProbe(github, marked=marked, command=unresolved, resolved=record_commit)
+
+    def resolve_ref(tenant: str, item: str) -> None:
+        """Before a command's launch: its ref again, if planning found it to name nothing."""
+        asked = unresolved(tenant, item)
+        if asked and (commit := repository.commit_of(*asked)):
+            record_commit(tenant, item, commit)
+
     # The planner (G3) is the preflight too: an item pinned to a table with preflight keeps it.
     preflight = Planner(
         prerequisites=prerequisites,
         lookup=needs,
         probes={
-            REPOSITORY: RepositoryProbe(github, marked=marked),
+            REPOSITORY: repository,
             **worker_probes(
                 jobs,
                 config,
@@ -814,6 +844,7 @@ def build(
         # The non-code workflow's Jobs (sy-noncode-delivery-jobs): observed as design Jobs are.
         AUTHOR_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DELIVERY_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        states.COMMAND_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         CI_OWNER: collecting(
             # The limit's probe too: a pushed head with no pull request is never left there.
             lambda stay: reopened(ci, stay)

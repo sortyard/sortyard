@@ -54,7 +54,14 @@ from tests.api_harness import WS, Api, Response, running_api
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 from tests.fake_jobs import FakeCluster
 from tests.verify_table import verify_table_text
-from tests.worker_harness import DIGEST, agent_command, make_remote, remote_head, run_worker
+from tests.worker_harness import (
+    DIGEST,
+    agent_command,
+    make_remote,
+    remote_head,
+    run_command_job,
+    run_worker,
+)
 
 REPO = "walwarden/app"
 OTHER_REPO = "walwarden/infra"  # declared by the lane; not on GitHub until a test puts it there
@@ -142,6 +149,8 @@ class World:
     # termination log, push was killed before it wrote, say): given the brief, push's message,
     # its exit status and the other containers' messages, the ones the pod ends with.
     ends: Any = None
+    # The seconds a command item's command has, in place of its spec's minutes.
+    command_seconds: float | None = None
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -218,6 +227,20 @@ class World:
             except (KeyError, StopIteration):
                 continue  # deleted meanwhile: a later dispatch of the item replaced it
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
+                continue
+            if brief["mode"] == "command":  # sy-command-runs: no agent, and no work branch
+                status, text = await asyncio.to_thread(
+                    run_command_job,
+                    self.root / "jobs" / name,
+                    brief,
+                    self.cluster.get("job", name),
+                    self.cluster.secret_value,
+                    token,
+                    forward=functools.partial(self._printed, name),
+                    seconds=self.command_seconds,
+                )
+                self.ran.append(brief)
+                self.cluster.finish(name, text, status)
                 continue
             status, text = await asyncio.to_thread(
                 run_worker,

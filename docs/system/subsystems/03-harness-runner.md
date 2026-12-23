@@ -272,6 +272,22 @@ verified**. The board column is the Plane board; the runner writes nothing there
 | Job not collectable at item end past 900 s | escalation Event `job_collection_pending` or `job_cleanup_refused` | none |
 | Token revocation fails at launch | the launch raises; the owner step is retried by the engine (docstring of [`lane/worker.py`](../../../src/sortyard/lane/worker.py#L1)) | none |
 
+## A command's Job
+
+A command item's Job (sy-command-runs, [`command_run`](../../../src/sortyard/services/command_run.py))
+is a worker Job with no agent: the same user, resource limits, network policy and masking, no
+brief in the command's container, and in its environment the secrets the spec names and no other.
+A secret read from a model credential makes no Job. `clone` checks out the recorded commit; the
+command is stopped at its limit (SIGTERM, then SIGKILL after a minute), and the Job's own deadline
+is 15 minutes later, for the clone and the push.
+
+`push` then commits the results folder, whatever the exit code, on top of the commit and pushes it
+to `results/<item>`, or to `results/<item>@<dispatch>` when an earlier try left that branch. A
+missing or empty folder makes no branch. At most 50 MB is pushed, the smallest files first. Links,
+files over that and files holding a credential are left out, and named in the commit's message and
+on the item. The log's first 1 MiB is printed as it comes and its last part at the end, so the
+kept log's cap never cuts the end off.
+
 ## Built vs designed
 
 **Built** (all code above): one Job per dispatch with four containers, attested answer, sealed

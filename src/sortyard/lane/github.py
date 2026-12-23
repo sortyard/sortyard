@@ -3227,8 +3227,13 @@ class RepositoryProbe:
         scratch_prefix: str = SCRATCH_PREFIX,
         unique: Callable[[], str] = lambda: secrets.token_hex(8),
         marked: Callable[[str, str], bool] | None = None,
+        command: Callable[[str, str], tuple[str, str] | None] | None = None,
+        resolved: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._port, self._prefix, self._unique = port, scratch_prefix, unique
+        # A command item's repository and ref while its commit is not recorded yet, and what
+        # records it (sy-command-runs): the item's planning, its first step, resolves it.
+        self._command, self._resolved = command, resolved
         # Whether an item (tenant, item) is planned read-only: a non-code item (sy-noncode-route)
         # is never pushed, so its planning reads the repository and writes no ref.
         self._marked = marked
@@ -3239,7 +3244,36 @@ class RepositoryProbe:
         """The needs of one item's planning (`preflight.MANY`): read-only for a marked item."""
         read = self._marked is not None and self._marked(key[0], key[1])
         probe = self.read if read else self
-        return {need: probe(need, lane) for need in needs}
+        found = {need: probe(need, lane) for need in needs}
+        asked = self._command(key[0], key[1]) if self._command is not None else None
+        if asked is not None and self._resolved is not None:
+            need = Need(REPOSITORY, asked[0])
+            if need in found and found[need].passed:
+                try:
+                    commit = self.commit_of(*asked)
+                except GitHubError as error:
+                    found[need] = ProbeResult(False, str(error))
+                else:  # a ref that names nothing is the spec's fault: its launch says so
+                    if commit is not None:
+                        self._resolved(key[0], key[1], commit)
+        return found
+
+    def commit_of(self, repository: str, ref: str) -> str | None:
+        """The commit `ref` names in `repository` now: a branch's head, or the full commit id
+        itself when the repository has it; None when it names neither."""
+        token = self._port.token(repository, {"contents": "read"})
+        for head in self._port.refs(token, repository, f"heads/{ref}"):  # by prefix
+            if head.name == f"refs/heads/{ref}":
+                return head.sha
+        if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", ref):
+            return None
+        try:
+            self._port.parents(token, repository, ref)
+        except GitHubError as error:
+            if error.status in (404, 422):
+                return None
+            raise
+        return ref
 
     def read(self, need: Need, lane: Lane) -> ProbeResult:
         """The repository read with a read-only token: no ref is created, moved or deleted."""

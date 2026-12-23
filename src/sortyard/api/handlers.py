@@ -3139,7 +3139,10 @@ def noncode_fits(
     `at`, which a request interrupts), and none that writes its inputs; `fits` itself for any
     other item."""
     table = pinned_table(table_record)
-    if not states.noncode_active(spec if isinstance(spec, Mapping) else None, table):
+    given = spec if isinstance(spec, Mapping) else None
+    if table is not None and states.command_active(given, table):  # sy-command-runs
+        return states.command_answers(table, tuple(fits), open_question(detail))
+    if not states.noncode_active(given, table):
         return tuple(fits)
     question = open_question(detail)
     return states.noncode_answers(table, tuple(fits), question, at if isinstance(at, str) else None)
@@ -3908,6 +3911,16 @@ def write_inputs(
         reasons := admission.reserved_reasons(asked["spec"])
     ):
         raise unprocessable("; ".join(reasons), "admission")
+    # A command item (sy-command-runs) runs what it was admitted with: its limit is its pinned
+    # table's and its commit is recorded. Another command is another item.
+    if isinstance(asked.get("spec"), Mapping) and (
+        states.command(admitted) or states.command(asked["spec"])
+    ):
+        raise unprocessable(
+            "command-fixed: a command's spec is given at admission only; withdraw the item and"
+            " admit another",
+            "admission",
+        )
     # A non-code item (sy-noncode-route) keeps its marker, and holds no doctrine rule.
     if isinstance(asked.get("spec"), Mapping):
         marked = states.noncode(admitted)
@@ -4326,6 +4339,7 @@ def pin_for(
         )
     lane = req.kernel.lanes.get(asked.lane)  # the lane file: a dependency set's only source
     table = checking_limit(req, asked, definitions.table_of(found[definitions.STATE_TABLE]), lane)
+    table = states.with_command_limit(table, asked.spec)  # a command's own (sy-command-runs)
     pinned = admission.Pinned(
         {kind: definition.ref() for kind, definition in found.items()},
         tuple(merged_states(table)),

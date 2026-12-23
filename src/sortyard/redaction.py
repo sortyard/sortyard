@@ -94,6 +94,12 @@ def masked(value: Any) -> Any:
     return value
 
 
+def holds_credential(text: str) -> bool:
+    """Whether `text` holds a credential by its own shape (a provider's token, a private key),
+    whatever name it is under."""
+    return _CREDENTIAL_TEXT.search(text) is not None
+
+
 def need_name(value: Any) -> bool:
     """Whether `value` is a need in the shape of a name (`capabilities.plain_need`) whose name
     no pattern above masks, which may be stored and served as it is (anything else is withheld).
