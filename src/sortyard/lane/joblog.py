@@ -192,6 +192,7 @@ class LogCollector:
         budget: float = PASS_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         audit: Callable[[str, str, str], None] | None = None,
+        tend: Callable[[str, str, str], Any] | None = None,
     ) -> None:
         self._jobs, self._logs, self._stays, self._mask = jobs, logs, stays, mask
         self._budget, self._clock = budget, clock
@@ -199,6 +200,9 @@ class LogCollector:
         # `Launcher.audit_ended`), asked before its log is marked read to its end: so a Job's
         # push, report and use are recorded whatever the item's state (R4). None: not asked.
         self._audit = audit
+        # Asked of each Job that runs on though its stay has closed (`Launcher.tend`): a
+        # command's push keeps a live token until it has saved the results.
+        self._tend = tend
 
     def run_pass(self) -> int:
         """One pass; how many lines were kept."""
@@ -267,6 +271,8 @@ class LogCollector:
             # prints on, whatever the Job's condition says.
             ended = status is None or (status.phase != RUNNING and status.final)
             running = running or not ended
+            if not ended and not stay_open and self._tend is not None:
+                self._tend(tenant, item, name)  # a command's push outlives its stay (R5)
             seen: dict[str, list[str]] = {}
             short: list[str] = []
             read = self._read(

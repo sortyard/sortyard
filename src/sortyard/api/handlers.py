@@ -34,7 +34,7 @@ from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
-from sortyard.engine import EngineUnavailable, WorkflowNotFound
+from sortyard.engine import EngineUnavailable, WorkflowFailed, WorkflowNotFound
 from sortyard.kernel import admission, asks, capabilities, ledger, scheduler, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
@@ -102,6 +102,10 @@ class Kernel:
     #: the engine cannot be read back, a retry sends its start again, and one the engine
     #: refuses as started already is refused (409 unreadable_start), nothing committed.
     started: Callable[[str, str], Mapping[str, Any] | None] | None = None
+    #: The commit a ref names in a repository now (repository, ref), as the kernel service reads
+    #: it, or None when it names none (`sortyard.kernel.command_ref`): what a command item is
+    #: admitted at (sy-command-runs). None here: no command item is admitted.
+    resolve_ref: Callable[[str, str], str | None] | None = None
 
 
 @dataclass
@@ -4560,6 +4564,33 @@ def admit_under(
         ) from None
 
 
+def command_commit(req: Request, asked: admission.Admission) -> str | None:
+    """The commit a command item is admitted at: what its ref names now, as the kernel service
+    reads it. None for any other item. A ref that names no branch or commit is refused (422);
+    one that cannot be read now is 503: the caller asks again, and nothing was admitted."""
+    assert req.kernel is not None
+    if not states.command(asked.spec):
+        return None
+    ref = admission.command_ref(asked.spec, asked.base)
+    try:
+        if req.kernel.resolve_ref is None or not inputs_ready(req.conn):  # 0022 records it
+            raise EngineUnavailable("this service has no kernel to read the ref with")
+        commit = req.kernel.resolve_ref(asked.repository, ref)
+    except (EngineUnavailable, WorkflowFailed, TimeoutError):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            f"the commit of the command's ref {ref!r} could not be read; nothing was admitted",
+            "engine",
+        ) from None
+    if commit is None:
+        reason = f"unknown-ref: {ref!r} names no branch or commit of {asked.repository}"
+        raise ApiError(
+            422, "Unprocessable Content", reason, "admission", {"reasons": [reason]}
+        ) from None
+    return commit
+
+
 def legacy_pinned() -> admission.Pinned:
     """What an item a start without a pin made runs on, as pinned: the image's definitions."""
     return admission.Pinned(
@@ -4786,6 +4817,9 @@ def admit(
     # lost), the item is admitted again as that attempt started it.
     req.conn.execute("SAVEPOINT admission")
     created = admit_under(req, asked, table, pinned)
+    # A command's commit (sy-command-runs), read once the spec has passed and before anything is
+    # committed or started: a ref that names nothing, or cannot be read, admits nothing.
+    commit = command_commit(req, asked) if created else None
 
     # Nothing is committed ahead of the item before the decision to start it is made: the
     # engine read, a confirmed start reconciled, the lane's runner policy of now applied. A
@@ -4859,6 +4893,8 @@ def admit(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"
         ) from None
     admitted = admitted_doc(asked)
+    if created and commit is not None:  # with the item, in its transaction
+        admission.record_command_commit(req.conn, asked, commit)
     if created:
         # Who admitted the item and for whom: the AuditLog entry and the ledger Event, with the
         # same two parties (SY-DEC-028 (4).4). Admitting is no hand (exit_report.hands_of).

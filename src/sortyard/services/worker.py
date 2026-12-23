@@ -252,9 +252,6 @@ FULL_MARKER = "sortyard-worker: full result "
 # them equal). `clone` hands it to `agent` as the sentinel's key, which the agent command cannot
 # read; the launcher, which holds it on the Job, accepts only a record sealed with it.
 START_KEY_ENV = "SORTYARD_START_KEY"
-# A command item's named secrets as its `push` holds them, to leave out any result that holds one
-# (sortyard.services.command_run, whose steps `main` runs for a brief of the mode `command`).
-WITHHOLD_ENV = "SORTYARD_WITHHOLD_"
 
 
 def canonical(result: Any) -> str:
@@ -365,9 +362,7 @@ def scrub(text: str, token: str) -> str:
 
 def _without_token() -> dict[str, str]:
     hidden = (TOKEN_ENV, TOKEN_FILE_ENV, SEAL_ENV, SEALED_ENV)
-    return {
-        k: v for k, v in os.environ.items() if k not in hidden and not k.startswith(WITHHOLD_ENV)
-    }
+    return {k: v for k, v in os.environ.items() if k not in hidden}
 
 
 def _check_seal() -> None:

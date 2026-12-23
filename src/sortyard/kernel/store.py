@@ -988,8 +988,9 @@ LOG_SELF = "sortyard"
 NOTE_CAP = 4096
 #: The most lines one read of a log (getItemLog) answers.
 LOG_PAGE = 1000
-#: The owners whose stays run worker Jobs (sortyard.lane.worker: the executor and reviewer).
-WORKER_OWNERS = ("executor", "reviewer")
+#: The owners whose stays run worker Jobs (sortyard.lane.worker: the executor and reviewer, and
+#: the command runner, sy-command-runs).
+WORKER_OWNERS = ("executor", "reviewer", "command-runner")
 
 #: The most pods one dispatch keeps whole results apart from its log for (`JobLogs.keep_result`):
 #: one per pod of its chain with room to spare; past it a further one is refused, so that Job is

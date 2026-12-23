@@ -277,16 +277,30 @@ verified**. The board column is the Plane board; the runner writes nothing there
 A command item's Job (sy-command-runs, [`command_run`](../../../src/sortyard/services/command_run.py))
 is a worker Job with no agent: the same user, resource limits, network policy and masking, no
 brief in the command's container, and in its environment the secrets the spec names and no other.
-A secret read from a model credential makes no Job. `clone` checks out the recorded commit; the
-command is stopped at its limit (SIGTERM, then SIGKILL after a minute), and the Job's own deadline
-is 15 minutes later, for the clone and the push.
+A secret that reads, or is named as, a model credential, a repository token or another credential
+of Sortyard's own makes no Job (`command_may_have`). `clone` checks out the recorded commit.
+
+The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
+SIGKILL; a tenth of the limit is kept for that, a minute at most), so it is gone by then. The pod
+has 15 minutes beyond the deadline to end in: `push` goes on through the notice to end, and its
+report counts though the Job has failed (its container killed whole, or its deadline passed). A
+command withdrawn while it runs goes on to its end or its limit, and its push keeps a live token
+until it has saved the results (`Launcher.tend`); the token is then revoked. How the command
+ended and its results branch are kept as a `report` on the item's history, whatever its state.
+
+The secrets' values never leave the container: they are replaced in the output before any of it
+is printed or kept, encoded forms too, and the command's container hands `push` the very values
+it was given, sealed, in memory. With no such record nothing is pushed.
 
 `push` then commits the results folder, whatever the exit code, on top of the commit and pushes it
-to `results/<item>`, or to `results/<item>@<dispatch>` when an earlier try left that branch. A
-missing or empty folder makes no branch. At most 50 MB is pushed, the smallest files first. Links,
-files over that and files holding a credential are left out, and named in the commit's message and
-on the item. The log's first 1 MiB is printed as it comes and its last part at the end, so the
-kept log's cap never cuts the end off.
+to `results/<item>`, or to `results/<item>@<dispatch>` when an earlier try left that branch. Git
+holds no branch below another (`results/A` and `results/A/b`), so two more names, this dispatch's
+alone (`results/<item, its / as ->@<dispatch>-<digest>`, then the same with `results-`), are there
+for when neither can be made. A missing or empty folder makes no branch. At most 50 MB is pushed,
+the smallest files first. Links, files over that and files holding a credential are left out: the
+commit's message names every one left out for its size, the item the first ones and their count.
+The log's first 768 KiB is printed as it comes and its last part at the end, counted as the text
+the kept log stores, so its cap never cuts the end off.
 
 ## Built vs designed
 

@@ -79,7 +79,7 @@ from sortyard.api.store import ApiError
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.auth import AuthConfigError
 from sortyard.engine.blocking import BlockingEngine
-from sortyard.kernel import capabilities
+from sortyard.kernel import capabilities, command_ref
 from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item, started_run
 from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import KubeJobs
@@ -343,6 +343,11 @@ class Server(ThreadingHTTPServer):
                     # The start the engine kept for an item, read from its history: what a
                     # retry of an ambiguous start reconciles with, instead of starting again.
                     lambda tenant, item: engine.call(lambda e: started_run(e, item, tenant=tenant)),
+                    # The commit of a command item's ref, read by the kernel service, which
+                    # alone holds the GitHub Apps' keys (sy-command-runs).
+                    lambda repository, ref: engine.call(
+                        lambda e: command_ref.ask(e, repository, ref)
+                    ),
                 )
         super().__init__((config.host, config.port), Handler)
 

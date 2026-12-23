@@ -1348,9 +1348,9 @@ COMPLETED, COMMAND_FAILED, COMMAND_LIMIT = "completed", "command-failed", "comma
 COMMAND_ANSWERS = ("restart", "withdraw", "wait")
 #: The bounds of a command's limit, in whole minutes.
 COMMAND_MINUTES = (1, 1440)
-#: The seconds a command's Job has beyond the command's own limit, for its pod to start, the clone
-#: before it and the push of its results after it; and those its stay has beyond its Job.
-COMMAND_JOB_MARGIN, COMMAND_STAY_MARGIN = 900, 300
+#: The seconds a command's pod has to end in once its Job's deadline, the command's own limit, has
+#: passed: the push of its results goes on in them. And those its stay has beyond that.
+COMMAND_PUSH_GRACE, COMMAND_STAY_MARGIN = 900, 300
 
 
 def command_stage_text(text: str | None = None) -> str:
@@ -1472,7 +1472,7 @@ def with_command_limit(table: StateTable, spec: Mapping[str, Any] | None) -> Sta
     minutes, state = command_minutes(spec), table.states.get(COMMAND_STATE)
     if minutes is None or state is None or state.owner != COMMAND_OWNER or state.limit is None:
         return table
-    seconds = minutes * 60 + COMMAND_JOB_MARGIN + COMMAND_STAY_MARGIN
+    seconds = minutes * 60 + COMMAND_PUSH_GRACE + COMMAND_STAY_MARGIN
     limit = replace(state.limit, text=f"{seconds}s", duration=timedelta(seconds=seconds))
     return replace(table, states={**table.states, COMMAND_STATE: replace(state, limit=limit)})
 

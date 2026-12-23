@@ -97,6 +97,22 @@ def experiment(w: World) -> str:
     return commit
 
 
+async def admit(w: World, item: str, spec: Mapping[str, Any]) -> Any:
+    """A person's admission of a command item, while the kernel service runs beside the API."""
+    return await asyncio.to_thread(w.admit, item, lane="lab", spec=dict(spec))
+
+
+def move(w: World) -> str:
+    """The branch the items run at moves on, to a script that fails; its new commit."""
+    seed = w.root / "seed"
+    (seed / "experiment.py").write_text("raise SystemExit(9)\n")
+    git("commit", "--quiet", "-am", "moved", cwd=seed)
+    git("push", "--quiet", w.bare.as_uri(), "experiment", cwd=seed)
+    commit = git("rev-parse", "HEAD", cwd=seed).strip()
+    w.fake.push(w.repo, "experiment", sha=commit)
+    return commit
+
+
 def on_branch(w: World, branch: str) -> dict[str, str]:
     """Every file of the results folder on a branch of the remote, with its text."""
     listed = git("ls-tree", "-r", "--name-only", branch, "out/", cwd=w.bare).splitlines()
@@ -126,18 +142,21 @@ def test_a_command_that_exits_0_is_delivered_with_its_results_on_a_branch(
             commit = experiment(w)
             pods: list[dict[str, Any]] = []
             spec = command("0", "a $(b) c", "extras")
-            admitted = w.admit("RUN-1", lane="lab", spec=spec)
-            assert admitted.status == 201, admitted.body
-            assert w.admit("PLAIN-1").status == 201
             w.held.add("RUN-1")
             service = Service(w)
             try:
+                admitted = await admit(w, "RUN-1", spec)
+                assert admitted.status == 201, admitted.body
+                # The commit is the item's the moment it is admitted: the branch moves on right
+                # then, to a script that fails, and changes nothing.
+                recorded = w.api.ws("GET", "/items/RUN-1", "viewer").body["spec"]["command"]
+                assert recorded["commit"] == commit and recorded["ref"] == "experiment"
+                moved = move(w)
+                assert moved != commit
+                assert w.admit("PLAIN-1").status == 201
                 await until(w, service, "RUN-1", "running")
                 await drive(w, service, lambda: bool(jobs(w)), "its Job")
                 pods += jobs(w)
-                # The commit the ref named is recorded; the branch moving on changes nothing.
-                recorded = w.api.ws("GET", "/items/RUN-1", "viewer").body["spec"]["command"]
-                assert recorded["commit"] == commit and recorded["ref"] == "experiment"
                 w.held.clear()
                 await until(w, service, "RUN-1", "delivered")
                 await until(w, service, "PLAIN-1", "merged")
@@ -189,7 +208,8 @@ def the_pod_is_confined(found: list[dict[str, Any]]) -> None:
     """CASE 4: the named secret in the command's container, and nothing else of the kind."""
     (job,) = found
     pod = job["spec"]["template"]["spec"]
-    assert job["spec"]["activeDeadlineSeconds"] > 360 * 60
+    assert job["spec"]["activeDeadlineSeconds"] == 360 * 60  # the spec's limit, no more
+    assert pod["terminationGracePeriodSeconds"] == 900  # what the push has beyond it
     assert job["spec"]["backoffLimit"] == 0
     containers = {c["name"]: c for c in [*pod["initContainers"], *pod["containers"]]}
     assert set(containers) == {"clone", "agent", "push"}
@@ -206,6 +226,9 @@ def the_pod_is_confined(found: list[dict[str, Any]]) -> None:
     assert not {"github", "state", "verify", "brief", "credential"} & mounted, mounted
     assert ran["securityContext"]["readOnlyRootFilesystem"] is True
     assert "MODEL" not in json.dumps(pod).upper()
+    # No other container reads the named secrets: push checks the values the command was given.
+    others = [e for n, c in containers.items() if n != "agent" for e in c["env"]]
+    assert not [e for e in others if "valueFrom" in e]
 
 
 @requires_postgres
@@ -220,11 +243,10 @@ def test_a_command_that_fails_or_reaches_its_limit_keeps_its_results_and_asks_a_
             follow(w)
             commit = experiment(w)
             asked = {"FAIL-1": command("3"), "SLOW-1": command("0", "hang", limit=1)}
-            for item, spec in asked.items():
-                assert w.admit(item, lane="lab", spec=spec).status == 201
-            w.command_seconds = 3
             service = Service(w)
             try:
+                for item, spec in asked.items():
+                    assert (await admit(w, item, spec)).status == 201
                 for item, outcome, code in (
                     ("FAIL-1", "command-failed", 3),
                     ("SLOW-1", "command-limit", 143),
@@ -238,6 +260,8 @@ def test_a_command_that_fails_or_reaches_its_limit_keeps_its_results_and_asks_a_
                     question = w.api.ws("GET", f"/items/{item}", "viewer").body["question"]
                     assert question["answers"] == ["restart", "withdraw", "wait"], question
                     assert w.path(item).count("running") == 1  # no retry by itself
+                    if item == "SLOW-1":  # the minute asked for, the Job's start to its end
+                        assert 30 < detail["seconds"] <= 60, detail
                 refused = answer(w, "FAIL-1", "continue")
                 assert refused.status == 422, refused.body
                 first = remote_head(w.bare, "results/FAIL-1")
@@ -287,41 +311,148 @@ def test_a_command_admission_cannot_run_is_refused(tmp_path: pathlib.Path) -> No
             for n, (spec, why) in enumerate(refused):
                 got = w.admit(f"BAD-{n}", lane="lab", spec=spec)
                 assert got.status == 422 and why in json.dumps(got.body), (spec, got.body)
+            # With no kernel to read the ref, nothing is admitted; a ref that names nothing is
+            # refused, and one that does is admitted at either end of the limit.
             assert w.states() == {}
-            for limit in (1, 1440):
-                assert (
-                    w.admit(f"OK-{limit}", lane="lab", spec=command("0", limit=limit)).status == 201
-                )
+            experiment(w)
+            service = Service(w)
+            try:
+                lost = await admit(w, "LOST-1", command("0", ref="nowhere"))
+                assert lost.status == 422 and "unknown-ref" in json.dumps(lost.body), lost.body
+                assert w.states() == {}
+                for limit in (1, 1440):
+                    made = await admit(w, f"OK-{limit}", command("0", limit=limit))
+                    assert made.status == 201, made.body
+                again = await admit(w, "OK-1", command("0", limit=1))
+                assert again.status == 200, again.body  # the same request again
+            finally:
+                await service.kill()
 
     asyncio.run(scenario())
 
 
 @requires_postgres
-def test_a_ref_that_names_nothing_is_not_run(tmp_path: pathlib.Path) -> None:
-    """A ref that names no branch or commit of the repository makes no Job: a person is asked, and
-    told why. Once the branch is there a restart runs it. A full commit id is a ref too."""
+def test_a_command_marked_an_ask_is_judged_as_a_command(tmp_path: pathlib.Path) -> None:
+    """CASE 3 on a project whose table takes asks: the runner `ask` is no way round it."""
 
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            body = {"follow": "spec-stage", "reason": "asks are written here"}
+            made = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
+            assert made.status == 201, made.body
+            wrong = {"secrets": ["NOBODYS_KEY"], "limit": 0}
+            got = w.admit("ASK-1", lane="lab", spec={**command("0", **wrong), "runner": "ask"})
+            said = json.dumps(got.body)
+            assert got.status == 422, got.body
+            for why in ("no-command-stage", "undeclared-secret", "bad-limit", "no ask"):
+                assert why in said, said
+            assert w.states() == {}
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_full_commit_id_is_a_ref(tmp_path: pathlib.Path) -> None:
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
             follow(w)
             commit = experiment(w)
-            assert w.admit("LOST-1", lane="lab", spec=command("0", ref="nowhere")).status == 201
-            assert w.admit("ID-1", lane="lab", spec=command("0", ref=commit)).status == 201
             service = Service(w)
             try:
+                assert (await admit(w, "ID-1", command("0", ref=commit))).status == 201
                 await until(w, service, "ID-1", "delivered")
-                await until(w, service, "LOST-1", "escalated")
-                question = w.api.ws("GET", "/items/LOST-1", "viewer").body["question"]
-                assert question["answers"] == ["restart", "withdraw", "wait"], question
-                assert "'nowhere' names no branch" in ended(w, "LOST-1")["not_run"]
-                assert [b["item"] for b in w.ran] == ["ID-1"]
-                w.fake.push(w.repo, "nowhere", sha=commit)
-                assert answer(w, "LOST-1", "restart").status in (200, 201, 202)
-                await until(w, service, "LOST-1", "delivered")
             finally:
                 await service.kill()
             assert ended(w, "ID-1")["commit"] == commit
-            assert ended(w, "LOST-1")["commit"] == commit
+
+    asyncio.run(scenario())
+
+
+def reports(w: World, item: str) -> list[dict[str, Any]]:
+    """What the item's history keeps of its Jobs' own reports."""
+    return [e["facts"] for e in w.timeline(item) if e["transition"]["name"] == "report"]
+
+
+@requires_postgres
+def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Path) -> None:
+    """The command's container killed whole, and one ended by the Job's own deadline: each Job
+    has failed, and its push's report is the item's all the same."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            shell = "mkdir out; echo part > out/part.txt; kill -{} $PPID; sleep 60"
+            w.overdue.add("LATE-1")
+            service = Service(w)
+            try:
+                for item, number in (("KILLED-1", "KILL"), ("LATE-1", "TERM")):
+                    spec = command("0", argv=["sh", "-c", shell.format(number)])
+                    assert (await admit(w, item, spec)).status == 201
+                for item, outcome, code in (
+                    ("KILLED-1", "command-failed", 137),
+                    ("LATE-1", "command-limit", 143),
+                ):
+                    await until(w, service, item, "escalated")
+                    detail, branch = ended(w, item), f"results/{item}"
+                    assert (detail["exit_code"], detail["results_branch"]) == (code, branch)
+                    assert "out/part.txt" in on_branch(w, branch)
+                    question = w.api.ws("GET", f"/items/{item}", "viewer").body["question"]
+                    assert question["answers"] == ["restart", "withdraw", "wait"], question
+                    (kept,) = reports(w, item)
+                    assert (kept["outcome"], kept["results_branch"]) == (outcome, branch)
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_command_withdrawn_while_it_runs_still_has_its_results_saved(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Its push keeps a live token until it has ended; the results branch is then on the item's
+    history, and the token is revoked."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            w.held.add("GONE-1")
+            service = Service(w)
+            try:
+                assert (await admit(w, "GONE-1", command("0"))).status == 201
+                await drive(w, service, lambda: bool(jobs(w)), "its Job")
+                (job,) = jobs(w)
+                name = job["metadata"]["name"]
+                await drive(w, service, lambda: not w.cluster.unstartable(name), "its Secret")
+                w.cluster.finish(name, "", running=["agent", "push"])  # its pod runs
+                first = w.cluster.secret_value(name, "token")
+                assert answer(w, "GONE-1", "withdraw").status in (200, 201, 202)
+                await until(w, service, "GONE-1", "withdrawn")
+                # An hour on, its token would be dead: another is put in its place.
+                secret = w.cluster.objects[("secret", name)]
+                for key in secret["metadata"]["annotations"]:
+                    secret["metadata"]["annotations"][key] = "1"
+
+                def replaced() -> bool:
+                    return bool(w.cluster.secret_value(name, "token") != first)
+
+                for _ in range(40):
+                    await service.collect_pass()
+                    if replaced():
+                        break
+                    await asyncio.sleep(0.25)
+                assert replaced()
+                w.held.clear()
+                await drive(w, service, lambda: not jobs(w), "its Job collected and gone")
+            finally:
+                await service.kill()
+            assert "out/runs/loss.log" in on_branch(w, "results/GONE-1")
+            (kept,) = reports(w, "GONE-1")
+            assert kept["results_branch"] == "results/GONE-1" and kept["exit_code"] == 0
+            assert name not in w.cluster.names("secret")
+            assert w.states()["GONE-1"] == "withdrawn"
 
     asyncio.run(scenario())
 
@@ -337,7 +468,8 @@ def job_of(argv: list[str], secrets: tuple[str, ...] = (), minutes: int = 1) -> 
     from sortyard.lane.worker import WorkerConfig, command_manifest
 
     asked = {"argv": argv, "limit": minutes, "secrets": list(secrets)}
-    return command_manifest("job-1", load(LAB), WorkerConfig(agents=AGENTS), asked)
+    config = WorkerConfig(agents=AGENTS)
+    return command_manifest("job-1", load(LAB), config, asked, clean=lambda secret, key: True)
 
 
 def brief_of(bare: pathlib.Path, commit: str) -> dict[str, Any]:
@@ -360,11 +492,13 @@ def seeded(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str]:
     return bare, str(remote_head(bare, "main"))
 
 
-def ran(tmp_path: pathlib.Path, script: str, **more: Any) -> tuple[dict[str, Any], pathlib.Path]:
+def ran(
+    tmp_path: pathlib.Path, script: str, value: str = KEY_VALUE, **more: Any
+) -> tuple[dict[str, Any], pathlib.Path]:
     bare, commit = seeded(tmp_path)
     job = job_of(["sh", "-c", script], ("WAREHOUSE_KEY",))
     status, text = run_command_job(
-        tmp_path / "job", brief_of(bare, commit), job, lambda name, key: KEY_VALUE, **more
+        tmp_path / "job", brief_of(bare, commit), job, lambda name, key: value, **more
     )
     assert status == 0, text
     result: dict[str, Any] = json.loads(text)
@@ -403,6 +537,82 @@ def test_a_long_log_keeps_its_start_and_its_last_part(tmp_path: pathlib.Path) ->
     assert any("log shortened" in line for line in kept)
 
 
+def test_a_log_that_is_no_text_keeps_its_last_part(tmp_path: pathlib.Path) -> None:
+    """Bytes that are no UTF-8 take three each in the kept log: they are counted as kept."""
+    from sortyard.kernel.store import LOG_CAP
+
+    lines: list[str] = []
+    script = "yes $(printf '\\377\\376\\375\\000') | head -c 9000000; echo; echo the last line"
+    ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    assert "the last line\n" in lines
+    assert sum(len(line.encode()) for line in lines) < LOG_CAP * 3 // 4
+
+
+def test_no_secret_value_is_printed_or_kept_on_disk(tmp_path: pathlib.Path) -> None:
+    """Whatever its shape: in one write or two, encoded, at the start of the log or in its end."""
+    lines: list[str] = []
+    script = (
+        'echo "one $WAREHOUSE_KEY"; echo "$WAREHOUSE_KEY" >&2;'
+        " printf 'two warehouse-'; sleep 0.3; echo key-4f2a;"
+        ' printf %s "user:$WAREHOUSE_KEY" | base64;'
+        ' seq 1 300000; echo "three $WAREHOUSE_KEY end"; printf warehouse-key-4f2'
+    )
+    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    said = "".join(lines)
+    assert result["exit_code"] == 0
+    assert "one ***\n" in said and "two ***\n" in said and "three *** end\n" in said
+    assert "warehouse-key" not in said and "FyZWhvdXNlLWtleS" not in said
+    disk = [p for p in (tmp_path / "job" / "work").rglob("*") if p.is_file()]
+    assert disk and not [p for p in disk if KEY_VALUE.encode() in p.read_bytes()]
+
+
+def test_the_results_are_checked_for_the_very_values_the_command_had(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A short value too, and the one the container started with, whatever the Secret holds now."""
+    bare, commit = seeded(tmp_path)
+    script = 'mkdir out; echo "v=$WAREHOUSE_KEY." > out/leak; echo fine > out/fine'
+    given = iter(["q7", "rotated-since"])
+    job = job_of(["sh", "-c", script], ("WAREHOUSE_KEY",))
+    _, text = run_command_job(
+        tmp_path / "job", brief_of(bare, commit), job, lambda name, key: next(given)
+    )
+    result = json.loads(text)
+    assert result["left_out"] == ["out/leak (it holds a credential)"]
+    assert git("ls-tree", "-r", "--name-only", "results/RUN-9", "out/", cwd=bare) == "out/fine"
+
+
+@pytest.mark.parametrize("act", ["rm", 'echo \'{"values": "[]", "digest": "0"}\' >'])
+def test_results_that_cannot_be_checked_are_not_pushed(tmp_path: pathlib.Path, act: str) -> None:
+    script = f'mkdir out; echo x > out/x; {act} "{tmp_path}/job/seal/command-values"'
+    result, bare = ran(tmp_path, script)
+    assert result["outcome"] == "command-failed" and "could not be checked" in result["reason"]
+    assert git("branch", "--list", "results*", cwd=bare) == ""
+
+
+def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:
+    script = (
+        "mkdir out; python3 -c 'for n in range(5100):"
+        ' open(f"out/big-{n:04}.bin", "wb").truncate(50_000_001)\''
+    )
+    lines: list[str] = []
+    result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    assert result["left_out_count"] == 5100 and len(result["left_out"]) == 5
+    message = git("log", "-1", "--format=%B", "results/RUN-9", cwd=bare)
+    assert all(f"- out/big-{n:04}.bin (size" in message for n in range(5100))
+    assert sum(len(line) for line in lines) < 100_000  # the log stays short
+
+
+def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
+    tmp_path: pathlib.Path,
+) -> None:
+    script = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; sleep 60"
+    result, bare = ran(tmp_path, script)
+    assert (result["outcome"], result["exit_code"]) == ("command-failed", 143)
+    assert result["stopped"] is True
+    assert git("show", "results/RUN-9:out/part.txt", cwd=bare) == "part"
+
+
 def test_a_container_killed_whole_still_has_its_results_pushed(tmp_path: pathlib.Path) -> None:
     """Out of memory, the kernel kills the entry point with the command: nothing is sealed."""
     lines: list[str] = []
@@ -417,15 +627,40 @@ def test_results_that_cannot_be_pushed_are_never_a_delivery(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bare, commit = seeded(tmp_path)
-    for name in ("results/RUN-9", "results/RUN-9@4"):
-        git("branch", name, "main", cwd=bare)
+    hook = bare / "hooks" / "pre-receive"  # the remote takes no push at all
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
     job = job_of(["sh", "-c", "mkdir out; echo x > out/x"])
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(quick(tmp_path)), *path()]))
     _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
     result = json.loads(text)
     assert result["outcome"] == "command-failed" and result["exit_code"] == 0
     assert "not pushed" in result["reason"]
-    assert remote_head(bare, "results/RUN-9") == commit  # what was there is still there
+    assert git("branch", "--list", "results*", cwd=bare) == ""
+
+
+@pytest.mark.parametrize(
+    "there", [["results/RUN-9", "results/RUN-9@4"], ["results/RUN-9/child"], ["results"]]
+)
+def test_results_have_a_branch_whatever_branches_are_there(
+    tmp_path: pathlib.Path, there: list[str]
+) -> None:
+    """Git holds no branch below another: whichever of the two is there first, and even a branch
+    `results`, the results are saved, and nothing there is replaced."""
+    bare, commit = seeded(tmp_path)
+    for name in there:
+        git("branch", name, "main", cwd=bare)
+    job = job_of(["sh", "-c", "mkdir out; echo x > out/x"])
+    for item in ("RUN-9", "RUN-9/child/x"):
+        brief = {**brief_of(bare, commit), "item": item, "results_branch": f"results/{item}"}
+        root = tmp_path / item.replace("/", "-")
+        _, text = run_command_job(root, brief, job, lambda n, k: "")
+        result = json.loads(text)
+        assert result["outcome"] == "completed", result
+        assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
+        assert result["results_branch"] not in there
+    for name in there:
+        assert remote_head(bare, name) == commit
 
 
 def path() -> list[str]:
@@ -442,15 +677,40 @@ def quick(tmp_path: pathlib.Path) -> pathlib.Path:
     return made
 
 
-def test_a_named_secret_read_from_a_model_credential_makes_no_job() -> None:
-    """R1: whatever the variable is called, a command gets no credential the agents run on."""
+@pytest.mark.parametrize(
+    "secrets",
+    [
+        {"OTHER_KEY": ("models", "value")},
+        {"OTHER_KEY": ("shared", "ANTHROPIC_API_KEY")},
+        {"OTHER_KEY": ("shared", "openai")},  # named for one, and mapped nowhere else
+        {"OTHER_KEY": ("shared", "one"), "MODEL_API_KEY": ("shared", "one")},
+        {"OTHER_KEY": ("shared", "one"), "CLAUDE_LOGIN": ("shared", "one")},
+        {"OTHER_KEY": ("github-app", "private-key.pem")},
+        {"OTHER_KEY": ("shared", "gh-token")},
+        {"OTHER_KEY": ("shared", "two"), "GITHUB_TOKEN": ("shared", "two")},
+        {"OTHER_KEY": ("a-job", "token")},  # a Secret Sortyard made: by its labels
+        {"OTHER_KEY": ("a-login", "value")},
+        {"OTHER_KEY": ("unreadable", "value")},
+    ],
+)
+def test_a_secret_of_sortyards_own_makes_no_job(secrets: dict[str, tuple[str, str]]) -> None:
+    """R1: whatever the variable is called, a command gets no credential the agents run on, and
+    no repository token."""
     from sortyard.kernel.capabilities import load
-    from sortyard.lane.worker import WorkerConfig, command_manifest
+    from sortyard.lane.worker import WorkerConfig, command_manifest, label_check
 
-    lane = load(LAB)
-    asked = {"argv": ["true"], "limit": 1}
-    config = WorkerConfig(agents=AGENTS, secrets={"OTHER_KEY": ("models", "ANTHROPIC_API_KEY")})
+    def labels(secret: str) -> dict[str, str] | None:
+        if secret == "unreadable":
+            raise OSError
+        ours = {"a-job": "sortyard.dev/job", "a-login": "sortyard.io/credential"}
+        return {ours[secret]: "x"} if secret in ours else {}
+
+    asked = {"argv": ["true"], "limit": 1, "secrets": ["OTHER_KEY"]}
+    clean = label_check(labels)
+    plain = WorkerConfig(agents=AGENTS, secrets={"OTHER_KEY": ("shared", "other")})
+    assert command_manifest("job-1", load(LAB), plain, asked, clean=clean)
     with pytest.raises(LookupError, match="OTHER_KEY"):
-        command_manifest("job-1", lane, config, {**asked, "secrets": ["OTHER_KEY"]})
+        config = WorkerConfig(agents=AGENTS, secrets=secrets)
+        command_manifest("job-1", load(LAB), config, asked, clean=clean)
     with pytest.raises(LookupError, match="NOBODYS_KEY"):
-        command_manifest("job-1", lane, config, {**asked, "secrets": ["NOBODYS_KEY"]})
+        command_manifest("job-1", load(LAB), plain, {**asked, "secrets": ["NOBODYS_KEY"]})

@@ -737,6 +737,21 @@ ARGV_BYTES, RESULTS_FOLDER = 64 * 1024, "out"
 MODEL_NAMES = frozenset({"MODEL_API_KEY", *providers.MODEL_CREDENTIAL_ENV})
 
 
+def command_ref(spec: Mapping[str, Any], base: str) -> str:
+    """The ref a command spec runs at: the one it names, else the item's base."""
+    return str(spec[states.COMMAND].get("ref") or base)
+
+
+def record_command_commit(conn: Conn, asked: Admission, commit: str) -> None:
+    """Record, in the admission's own transaction, the commit a new command item's ref named
+    (`command.commit` of its next input version): what its Job runs, wherever the ref moves."""
+    asks = {**asked.spec[states.COMMAND], "commit": commit}
+    why = "the commit the command's ref named at admission"
+    by = {"stage": "admission"}
+    if designed(conn, asked.tenant, asked.item, asks, asked.spec, by, why, states.COMMAND) is None:
+        raise Refused(["no-input-versions: the database cannot record the command's commit (0022)"])
+
+
 def results_folder(command: Mapping[str, Any]) -> str:
     """The one folder of the checkout a command leaves its results in."""
     return str(command.get("results", RESULTS_FOLDER)).rstrip("/")
@@ -773,6 +788,11 @@ def command_reasons(
         reasons.append(
             "no-command-stage: a command item (workflow command) is admitted only under a state"
             " table with the command workflow (follow command-stage)"
+        )
+    if spec.get("runner") == ASK_RUNNER:
+        reasons.append(
+            "bad-command: a command is no ask: its spec is whole, and nothing writes it"
+            " (name another runner than ask)"
         )
     asked = spec.get(states.COMMAND)
     if not isinstance(asked, Mapping):
@@ -1099,7 +1119,10 @@ def check(
             ).fetchone()
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
-    if asked.spec.get("runner") == ASK_RUNNER:  # an ask: the spec stage writes its spec
+    if states.command(asked.spec):  # accepted by its exit status, not by a test (sy-command-runs)
+        # First, whatever its runner: no other branch below admits a spec marked a command.
+        reasons.extend(command_reasons(asked.spec, table, lanes.get(asked.lane)))
+    elif asked.spec.get("runner") == ASK_RUNNER:  # an ask: the spec stage writes its spec
         if takes_asks(table):
             reasons.extend(ask_reasons(asked.spec))
         else:
@@ -1107,8 +1130,6 @@ def check(
                 "no-spec-stage: an ask (runner ask) is admitted only under a state table with a"
                 " spec stage; give a spec of record instead"
             )
-    elif states.command(asked.spec):  # accepted by its exit status, not by a test (sy-command-runs)
-        reasons.extend(command_reasons(asked.spec, table, lanes.get(asked.lane)))
     else:
         reasons.extend(admission_spec_reasons(asked.spec))
     reasons.extend(reserved_reasons(asked.spec))

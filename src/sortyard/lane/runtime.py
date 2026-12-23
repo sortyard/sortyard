@@ -82,7 +82,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import admission, asks, drain, states
+from sortyard.kernel import admission, asks, command_ref, drain, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, Lane
 from sortyard.kernel.item import (
@@ -316,11 +316,16 @@ class Runtime:
     watch: drain.Watch | None = None
     #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
     sweep: Callable[[], None] | None = None
+    #: The commit a ref names in a repository: what admission asks for a command item
+    #: (sy-command-runs), as the API holds no GitHub credential.
+    commit_of: command_ref.Resolve | None = None
 
     def register(self, registry: Registry) -> None:
         register(
             registry, owners=self.owners, decide=self.decide, record=self.record, table=self.table
         )
+        if self.commit_of is not None:
+            command_ref.register(registry, self.commit_of)
 
     def observer(self, engine: Engine) -> Observer:
         ticks: list[Callable[[], Any]] = []
@@ -561,7 +566,6 @@ def build(
         write_design=write_design,
         write_deliverable=write_deliverable,
         pinned_table=pinned_table,
-        resolve_ref=lambda tenant, item: resolve_ref(tenant, item),
         layer_stack=layer_stack,
         compose=compose,
         # The fix brief's CI failures, read once per brief by the CI adapter made below
@@ -592,30 +596,7 @@ def build(
         reads its repository and writes no ref (sy-noncode-route)."""
         return noncode_active(items.spec(tenant, item).spec, pinned_table(tenant, item))
 
-    def unresolved(tenant: str, item: str) -> tuple[str, str] | None:
-        """A command item's repository and the ref it runs at (its base when it names none),
-        until the commit that names is recorded on its spec (sy-command-runs); else None."""
-        spec = items.spec(tenant, item)
-        asked = spec.spec.get(states.COMMAND) if states.command(spec.spec) else None
-        if not isinstance(asked, Mapping) or "commit" in asked:
-            return None
-        return spec.repository, str(asked.get("ref") or spec.base)
-
-    def record_commit(tenant: str, item: str, commit: str) -> None:
-        """Record the commit a command item's ref names, once, as its next input version."""
-        spec = items.spec(tenant, item).spec
-        asked = {**spec[states.COMMAND], "commit": commit}
-        by, why = {"stage": "planning"}, "the commit the command's ref names"
-        with connect() as conn:
-            admission.designed(conn, tenant, item, asked, spec, by, why, key=states.COMMAND)
-
-    repository = RepositoryProbe(github, marked=marked, command=unresolved, resolved=record_commit)
-
-    def resolve_ref(tenant: str, item: str) -> None:
-        """Before a command's launch: its ref again, if planning found it to name nothing."""
-        asked = unresolved(tenant, item)
-        if asked and (commit := repository.commit_of(*asked)):
-            record_commit(tenant, item, commit)
+    repository = RepositoryProbe(github, marked=marked)
 
     # The planner (G3) is the preflight too: an item pinned to a table with preflight keeps it.
     preflight = Planner(
@@ -1103,6 +1084,7 @@ def build(
             stays=items.open_stays,
             mask=mask,
             audit=launcher.audit_ended,
+            tend=launcher.tend,
         )
     )
     exporter = None if tracer is None and meter is None else TraceExporter(tracer, connect, meter)
@@ -1210,6 +1192,7 @@ def build(
         closer,
         watch,
         scheduler.sweep,
+        repository.commit_of,
     )
 
 

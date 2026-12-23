@@ -42,6 +42,7 @@ from sortyard.api import handlers
 from sortyard.engine import Engine
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
+from sortyard.kernel import command_ref
 from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item, started_run
 from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Items
@@ -149,8 +150,8 @@ class World:
     # termination log, push was killed before it wrote, say): given the brief, push's message,
     # its exit status and the other containers' messages, the ones the pod ends with.
     ends: Any = None
-    # The seconds a command item's command has, in place of its spec's minutes.
-    command_seconds: float | None = None
+    # Command items whose Job ends by its own deadline (its condition says so).
+    overdue: set[str] = field(default_factory=set)
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -190,11 +191,12 @@ class World:
         return events
 
     def path(self, item: str) -> list[str]:
-        """The states the item entered, in order (its admission's `admit` Event enters none)."""
+        """The states the item entered, in order (its admission's `admit` Event enters none, nor
+        does a command Job's `report`)."""
         return [
             event["transition"]["to"]
             for event in self.timeline(item)
-            if event["transition"]["name"] != "admit"
+            if event["transition"]["name"] not in ("admit", "report")
         ]
 
     def _printed(self, job: str, step: str, line: str) -> None:
@@ -237,10 +239,15 @@ class World:
                     self.cluster.secret_value,
                     token,
                     forward=functools.partial(self._printed, name),
-                    seconds=self.command_seconds,
                 )
                 self.ran.append(brief)
-                self.cluster.finish(name, text, status)
+                code = self.root / "jobs" / name / "agent-exit"
+                exits = {"agent": int(code.read_text())} if code.exists() else {}
+                self.cluster.finish(name, text, status, exits=exits)
+                if brief["item"] in self.overdue:
+                    failed = {"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}
+                    status_of = self.cluster.objects[("job", name)]["status"]
+                    status_of.update({"failed": 1, "conditions": [failed]})
                 continue
             status, text = await asyncio.to_thread(
                 run_worker,
@@ -418,7 +425,14 @@ async def world(
         # As the API service builds it (sortyard.services.api): with a connection of its own,
         # so a new item's pin is kept before its start.
         conninfo: list[str] = []
-        door = handlers.Kernel(load_lanes(str(lanes)), start, lambda: psycopg.connect(conninfo[0]))
+        door = handlers.Kernel(
+            load_lanes(str(lanes)),
+            start,
+            lambda: psycopg.connect(conninfo[0]),
+            resolve_ref=lambda repository, ref: blocking.call(
+                lambda e: command_ref.ask(e, repository, ref)
+            ),
+        )
         if lost_starts:
             door = dataclasses.replace(
                 door,

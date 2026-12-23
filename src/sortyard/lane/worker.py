@@ -190,9 +190,9 @@ DRAFT, DELIVERY_REVIEW = "draft", "delivery-review"
 COMMAND = states.COMMAND
 #: What the command's container is told (its argv and its seconds, as JSON): it mounts no brief.
 COMMAND_ENV = "SORTYARD_COMMAND"
-#: The named secrets again, for push alone, which leaves out any result holding one's value (R5):
-#: under names of its own, so none is a variable git or the entry point reads.
-WITHHOLD_ENV = "SORTYARD_WITHHOLD_"
+#: The memory a command Job's `seal` volume may take: the command's container hands push, there and
+#: sealed, the very secret values it was given, and the last part of its log (R5, R10).
+COMMAND_SEAL_SIZE = "8Mi"
 NONCODE_OWNERS: Mapping[str, str] = {
     DRAFT: states.AUTHOR_OWNER,
     DELIVERY_REVIEW: states.DELIVERY_REVIEWER_OWNER,
@@ -1202,13 +1202,54 @@ def known_model_source(config: WorkerConfig, secret: str, key: str | None = None
 MODEL_WORDS = frozenset({"anthropic", "openai", "claude", "codex", "llm", "gpt", "apikey"})
 
 
+def _words(name: str) -> list[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    return [word for word in re.split(r"[^a-z0-9]+", spaced) if word]
+
+
+#: Words that name a repository host, and those that do beside a word for a credential.
+HOST_WORDS = frozenset({"github", "gitlab", "ghp", "ghs"})
+REPOSITORY_WORDS = frozenset({"gh", "git", "repo", "repository"})
+CREDENTIAL_WORDS = frozenset({"token", "pat", "key", "app", "credential", "credentials", "deploy"})
+
+
+def names_repository_token(*names: str) -> bool:
+    """Whether any of ``names`` (a variable, a Secret, a key) names a repository's credential: a
+    host's name, or a repository word beside a credential word (GH_TOKEN, git-credentials)."""
+    return any(
+        HOST_WORDS & words or (REPOSITORY_WORDS & words and CREDENTIAL_WORDS & words)
+        for words in map(set, map(_words, names))
+    )
+
+
+def command_may_have(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None) -> bool:
+    """Whether an `env` entry may reach a command (sy-command-runs, R1), by what it reads: the
+    agents' own allow-list (`may_pass`: no model credential source under any alias, and only a
+    Secret known to be none of Sortyard's own), and no repository token: neither what it is
+    called nor the Secret and key it reads name one, and no other name this deployment maps to
+    that Secret and key does. The lessons token's Secret, and a name of the worker's own
+    variables, which it would replace, never pass."""
+    name = str(entry.get("name", ""))
+    ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+    if ref is None:
+        return may_pass(config, entry, clean)
+    source = (str(ref.get("name", "")), str(ref.get("key", "")))
+    aliases = [n for n, read in config.secrets.items() if tuple(read) == source]
+    return (
+        may_pass(config, entry, clean)
+        and not names_model_credential(*aliases)
+        and not names_repository_token(name, *source, *aliases)
+        and not reads_lessons_secret(config, entry)
+        and not name.startswith("SORTYARD_")
+    )
+
+
 def names_model_credential(*names: str) -> bool:
     """Whether any of ``names`` (a variable, a Secret, a key) names a model credential: holds a
     word of `MODEL_WORDS`, or `api` followed by `key` (API_KEY, api-key, apiKey), whatever
     separates its words. `model` alone does not (model-trace-settings)."""
     for name in names:
-        spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
-        words = [w for w in re.split(r"[^a-z0-9]+", spaced) if w]
+        words = _words(name)
         if MODEL_WORDS & set(words):
             return True
         if any(a == "api" and b == "key" for a, b in pairwise(words)):
@@ -1242,7 +1283,8 @@ def label_check(read: SecretLabels) -> Clean:
                 unreadable.add(secret)
         if secret in unreadable:
             return False
-        return LABEL not in (cache[secret] or {})
+        # A Job's own Secret (its repository token, its credential's copy) is Sortyard's too.
+        return not {LABEL, JOB_LABEL} & set(cache[secret] or {})
 
     return clean
 
@@ -2241,31 +2283,33 @@ def command_manifest(
     """The Job of a command item (sy-command-runs): every worker Job's pod (`manifest`: the
     same user, mounts and network), made with none of the lane's secrets or settings, whose
     `agent` container runs the command instead. That container gets the secrets the spec names
-    and no brief. `LookupError`, no Job, for a named secret that reads a model credential of the
-    agents' (R1) or that the lane no longer declares."""
+    and no brief. `LookupError`, no Job, for a named secret the lane no longer declares, or one
+    that reads a credential Sortyard itself runs on (`command_may_have`, asked of the
+    container's final environment).
+
+    The Job's deadline is the spec's limit. What is running then is told to end, and has
+    `states.COMMAND_PUSH_GRACE` seconds to: the command is stopped at once, and push, which
+    goes on through that notice, uses them to push the results."""
     minutes = int(command["limit"])
     bare = replace(lane, secrets=(), env={})
-    job = manifest(name, bare, config, minutes * 60 + states.COMMAND_JOB_MARGIN, labels, {}, clean)
+    job = manifest(name, bare, config, minutes * 60, labels, {}, clean)
     named: list[dict[str, Any]] = []
     for variable in dict.fromkeys(command.get("secrets") or ()):
-        secret, key = config.secret_ref(variable)
-        ref = {"name": secret, "key": key}
-        entry = {"name": variable, "valueFrom": {"secretKeyRef": ref}}
         if variable not in lane.secrets:
             raise LookupError(f"lane {lane.name} declares no secret {variable}")
-        if (
-            variable in MODEL_NAMES
-            or known_model_source(config, secret, key)
-            or reads_credential_store(entry, clean)
-            or reads_lessons_secret(config, entry)
-        ):
-            raise LookupError(
-                f"the secret {variable} is read from a credential Sortyard itself runs on, which"
-                " no command is given: declare the command's own key from a Secret of its own"
-            )
-        named.append(entry)
-    told = json.dumps({"argv": list(command["argv"]), "seconds": minutes * 60})
-    containers = {c["name"]: c for c in job["spec"]["template"]["spec"]["containers"]}
+        secret, key = config.secret_ref(variable)
+        ref = {"name": secret, "key": key}
+        named.append({"name": variable, "valueFrom": {"secretKeyRef": ref}})
+    told = json.dumps(
+        {
+            "argv": list(command["argv"]),
+            "seconds": minutes * 60,
+            "secrets": [entry["name"] for entry in named],  # what is kept out of log and results
+        }
+    )
+    pod = job["spec"]["template"]["spec"]
+    pod["terminationGracePeriodSeconds"] = states.COMMAND_PUSH_GRACE
+    containers = {c["name"]: c for c in pod["containers"]}
     agent, push = containers[AGENT], containers[RESULT_CONTAINER]
     agent["command"] = [*config.command, COMMAND]
     agent["env"] = [
@@ -2274,9 +2318,38 @@ def command_manifest(
         {"name": COMMAND_ENV, "value": told.replace("$", "$$")},
         *named,
     ]
+    for entry in agent["env"]:
+        if "valueFrom" in entry and not command_may_have(config, entry, clean):
+            raise LookupError(
+                f"the secret {entry['name']} is, or is named as, a model credential, a repository"
+                " token or another credential Sortyard itself runs on, which no command is given:"
+                " declare the command's own key from a Secret and key of its own, named for"
+                " neither"
+            )
+    if agent.get("envFrom"):
+        raise LookupError("a command is given no whole Secret")
     agent["volumeMounts"] = [m for m in agent["volumeMounts"] if m["name"] != "brief"]
-    push["env"] += [{**entry, "name": f"{WITHHOLD_ENV}{n}"} for n, entry in enumerate(named)]
+    # Push reads there what the command's container sealed: the values it was given (R5).
+    push["env"].append({"name": SEAL_DIR_ENV, "value": SEAL_DIR})
+    push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
+    for volume in pod["volumes"]:
+        if volume["name"] == "seal":
+            volume["emptyDir"]["sizeLimit"] = COMMAND_SEAL_SIZE
     return job
+
+
+def command_report(message: str, status: JobStatus) -> str:
+    """Push's report of a command Job, `message`. A command that was told to end from outside
+    was stopped at its limit when the Job's own deadline is what told it: only the Job says so."""
+    result = _loaded(message)
+    if (
+        status.reason == "DeadlineExceeded"
+        and isinstance(result, dict)
+        and result.get("stopped") is True
+        and result.get("outcome") == states.COMMAND_FAILED
+    ):
+        return json.dumps({**result, "outcome": states.COMMAND_LIMIT})
+    return message
 
 
 def _command_outcome(result: Mapping[str, Any], commit: str) -> Payload:
@@ -2296,6 +2369,8 @@ def _command_outcome(result: Mapping[str, Any], commit: str) -> Payload:
     if type(result.get("left_out_count")) is int and isinstance(result.get("left_out"), list):
         detail["left_out_count"] = result["left_out_count"]
         detail["left_out"] = [str(entry)[:300] for entry in result["left_out"]]
+        if len(detail["left_out"]) < detail["left_out_count"] and "results_commit" in detail:
+            detail["left_out_all"] = "every one is named in the message of the results commit"
     return {"outcome": str(result["outcome"]), "detail": detail}
 
 
@@ -3117,7 +3192,11 @@ def worker_acts(message: str) -> dict[str, Any] | None:
         return None
     pushed, branch = result.get("pushed"), result.get("branch")
     head = pushed if isinstance(pushed, str) and _HEAD.fullmatch(pushed) else None
-    acts = {"report": result["outcome"][:40], "pushed": head}
+    acts: dict[str, Any] = {"report": result["outcome"][:40], "pushed": head}
+    ran = result.get("head")  # a command's report: how it ended, and where its results are
+    if type(result.get("exit_code")) is int and isinstance(ran, str) and _HEAD.fullmatch(ran):
+        said = _command_outcome(result, ran)["detail"]
+        acts["command"] = {k: v for k, v in said.items() if k != "reason"}
     if head is not None and isinstance(branch, str) and _BRANCH.fullmatch(branch):
         acts["branch"] = branch  # the branch it pushed to: the item keeps it (ItemSpec.pushed)
     return acts
@@ -3215,7 +3294,6 @@ class Launcher:
         write_design: DesignWriter | None = None,
         write_deliverable: DeliverableWriter | None = None,
         pinned_table: Callable[[str, str], StateTable | None] | None = None,
-        resolve_ref: Callable[[str, str], None] | None = None,
         note: Callable[[str, str, int, str], Any] | None = None,
         layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
         compose: Compose | None = None,
@@ -3239,8 +3317,6 @@ class Launcher:
         # (admitted before items were pinned). A refused review is forwarded as an outcome only
         # when this table routes it (`refusal_routed`). None: no pin is read, so no refusal is.
         self._pinned_table = pinned_table
-        # Records the commit a command's ref names, when planning found none (sy-command-runs).
-        self._resolve_ref = resolve_ref
         # Writes the spec of record the spec stage produced as the item's next input version
         # (tenant, item, spec), and gives that version. None: no spec stage runs here (a spec
         # Job's result then ends its stay as needs-spec: a person writes the spec).
@@ -3366,8 +3442,6 @@ class Launcher:
                 "outcome": states.CHANGE,
                 "detail": {k: v for k, v in given.items() if k != "outcomes"},
             }
-        if self._resolve_ref is not None:
-            self._resolve_ref(tenant, item)
         return self.launch(call)
 
     def author(self, call: Payload) -> Payload | None:
@@ -3905,8 +3979,7 @@ class Launcher:
         command = work.spec[COMMAND]
         commit = command.get("commit")
         if not isinstance(commit, str) or not _HEAD.fullmatch(commit):
-            ref = command.get("ref") or work.base
-            raise LookupError(f"the command's ref {ref!r} names no branch or commit to run at")
+            raise LookupError("no commit was recorded for the command at its admission")
         seconds = int(command["limit"]) * 60
         made = {
             "version": 1,
@@ -3919,7 +3992,7 @@ class Launcher:
             "commit": commit,
             "results": admissions.results_folder(command),
             "results_branch": f"results/{item}",
-            "limit_seconds": seconds + states.COMMAND_JOB_MARGIN,
+            "limit_seconds": seconds,
             "trace": {
                 "trace_id": trace_ids.trace_id(tenant, item),
                 "span_id": trace_ids.span_id(tenant, item, "job", dispatch, 1),
@@ -4361,6 +4434,10 @@ class Launcher:
                 # after this one is written, or before this check, which then finds it closed.
                 self._refresh(name, tenant, item, state, dispatch, str(now))
             return None
+        if MODES[state] == COMMAND and status is not None and not status.final:
+            # Past its deadline, its push may still be at work (`command_manifest`): its token
+            # stays, and its report is read once every container has ended.
+            return None
         # Ended: the Job's tokens are revoked before its secret goes (a pod in its grace period
         # pushes with none), then the secret is deleted.
         self._jobs.revoke_secret(name, self._revoke)
@@ -4377,11 +4454,16 @@ class Launcher:
         # status): a failed Job's report never moves the item on, whatever it says.
         pushed = status.exits.get(RESULT_CONTAINER)
         readable = status.phase == SUCCEEDED and pushed in (0, None)
+        message = status.message
+        if MODES[state] == COMMAND:
+            # Push is trusted, and reports on a command however that ended: a command killed
+            # whole, or stopped at the Job's deadline, fails the Job and not push's report (R4).
+            readable, message = readable or pushed == 0, command_report(message, status)
         given = stay.get("detail")
         reply = None
         recovered = False  # a review's findings read back whole from the kept log already
         if readable:
-            reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+            reply = outcome_of(state, message, self._clock(), stay.get("detail"))
             if reply is None:  # a review result too big even for its digest (R9)
                 unread = unreadable_result(state, status.message, stay, name)
                 if unread is not None:
@@ -4508,7 +4590,7 @@ class Launcher:
                 [(pod, pod.messages.get(RESULT_CONTAINER, "")) for pod in pods]
                 or [(None, status.message)]
             )
-            if (acts := worker_acts(result_line(text))) is not None
+            if (acts := worker_acts(command_report(result_line(text), status))) is not None
         ]
         if self._acted is not None:
             for acts in reports:
@@ -4630,11 +4712,14 @@ class Launcher:
         """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
         observation, the item's end): each one's tokens are revoked, then its secret deleted
         only as the version read (a refresh written after the read is read and revoked first),
-        so no token of an earlier Job is live; then each is put to R4's rule (`release`), which
-        deletes it only once its results are collected. Answers the names kept."""
+        so no token of an earlier Job is live (but a command's that is still to push its results,
+        `tend`: revoked by the sweep after it has ended); then each is put to R4's rule
+        (`release`), which deletes it only once its results are collected. Answers the names
+        kept."""
         earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
         for job in earlier:
-            self._jobs.revoke_secret(job, self._revoke)
+            if not self.tend(tenant, item, job):
+                self._jobs.revoke_secret(job, self._revoke)
         kept, refused = [], []
         for job in earlier:
             try:
@@ -4645,6 +4730,33 @@ class Launcher:
         if refused and not kept:  # every result collected: only the deletes are left
             raise DeleteRefused("; ".join(refused))
         return kept
+
+    def tend(self, tenant: str, item: str, job: str) -> bool:
+        """Whether `job` is a command's Job that started and has not ended, whatever its item's
+        state: its push is still to save the results (R5), so its token is kept, and replaced
+        here once it is old, as `observe` does while the stay is open. The push container alone
+        holds it, and pushes to new results branches only. False for any other Job, and for one
+        no container of which has started, which then never starts."""
+        labels = ((self._jobs.get(job) or {}).get("metadata") or {}).get("labels") or {}
+        if labels.get(STAGE_LABEL) != COMMAND:
+            return False
+        status = self._jobs.results(job)
+        if status is None or status.final or status.unstarted:
+            return False
+        if not (status.live or any(pod.messages for pod in status.pods)):
+            return False
+        minted, now = self._jobs.secret_minted(job), int(self._clock())
+        fresh = minted is not None and minted.isdigit()
+        if minted is None or (fresh and now - int(minted) < self._config.token_age):
+            return True
+        token = self._mint(tenant, item, states.COMMAND_STATE)[1]()
+        written = False
+        try:
+            written = self._write(job, token, str(now))
+        finally:
+            if not written:
+                self._withdraw(job, token)
+        return True
 
     def release(self, tenant: str, item: str, job: str) -> bool:
         """R4, collect before delete: the one rule, and the one place, by which a Job is

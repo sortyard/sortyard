@@ -96,6 +96,7 @@ from sortyard import principals as p
 from sortyard import providers
 from sortyard.api import store
 from sortyard.api.store import Conn
+from sortyard.kernel import states
 from sortyard.principals import ActingIdentity, Member, Resource, can
 from sortyard.secrets import CredentialStoreError
 from sortyard.secrets.revision import Slots as CredentialStore
@@ -1566,13 +1567,18 @@ def record_worker_acts(
         # exception (its pod never started), a resumed release and a pre-gate Job collected
         # whole. A model stage not bound has its resumed release recorded, as before. Each by
         # the worker's service account on behalf of the workspace's system principal.
-        kept = DELETIONS if stage not in MODEL_STAGES else ("released",)
+        kept: tuple[str, ...] = tuple(DELETIONS) if stage not in MODEL_STAGES else ("released",)
+        if stage == states.COMMAND:
+            # A command's report is the record of its results branch (sy-command-runs, R4): kept
+            # whatever its Job's phase and its item's state, as nothing else may be left of it.
+            kept = (*kept, "report", "command", "pod")
         acts = {act: acts.get(act) for act in kept}
-        if not any(acts.values()):
+        if not any(value for act, value in acts.items() if act != "pod"):
             return []
     _audit_lock(conn, run.id if run else f"{workspace_id}:{item_id}", job)
     done: list[str] = []
     pushed, reported = acts.get("pushed"), acts.get("report")
+    ran = acts["command"] if isinstance(acts.get("command"), Mapping) else {}
     branch = {"branch": acts["branch"]} if isinstance(acts.get("branch"), str) else {}
     # The pod of the Job that wrote it: each pod's push and report is its own evidence, kept by
     # pod (R4), so one pod's report never stands for another's push.
@@ -1581,7 +1587,10 @@ def record_worker_acts(
     for action, after in (
         # With the branch the result names (the item keeps it: `store.PUSHED_BRANCH`).
         ("push", {"head": pushed, **branch} if isinstance(pushed, str) and pushed else None),
-        ("report", {"outcome": reported} if isinstance(reported, str) and reported else None),
+        (
+            "report",
+            {"outcome": reported, **ran} if isinstance(reported, str) and reported else None,
+        ),
         # Each deletion `Launcher.release` records (`DELETIONS`), with its reason.
         *(
             ("delete", {"reason": reason} if acts.get(act) else None)

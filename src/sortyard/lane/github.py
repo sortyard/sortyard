@@ -3227,13 +3227,8 @@ class RepositoryProbe:
         scratch_prefix: str = SCRATCH_PREFIX,
         unique: Callable[[], str] = lambda: secrets.token_hex(8),
         marked: Callable[[str, str], bool] | None = None,
-        command: Callable[[str, str], tuple[str, str] | None] | None = None,
-        resolved: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._port, self._prefix, self._unique = port, scratch_prefix, unique
-        # A command item's repository and ref while its commit is not recorded yet, and what
-        # records it (sy-command-runs): the item's planning, its first step, resolves it.
-        self._command, self._resolved = command, resolved
         # Whether an item (tenant, item) is planned read-only: a non-code item (sy-noncode-route)
         # is never pushed, so its planning reads the repository and writes no ref.
         self._marked = marked
@@ -3244,19 +3239,7 @@ class RepositoryProbe:
         """The needs of one item's planning (`preflight.MANY`): read-only for a marked item."""
         read = self._marked is not None and self._marked(key[0], key[1])
         probe = self.read if read else self
-        found = {need: probe(need, lane) for need in needs}
-        asked = self._command(key[0], key[1]) if self._command is not None else None
-        if asked is not None and self._resolved is not None:
-            need = Need(REPOSITORY, asked[0])
-            if need in found and found[need].passed:
-                try:
-                    commit = self.commit_of(*asked)
-                except GitHubError as error:
-                    found[need] = ProbeResult(False, str(error))
-                else:  # a ref that names nothing is the spec's fault: its launch says so
-                    if commit is not None:
-                        self._resolved(key[0], key[1], commit)
-        return found
+        return {need: probe(need, lane) for need in needs}
 
     def commit_of(self, repository: str, ref: str) -> str | None:
         """The commit `ref` names in `repository` now: a branch's head, or the full commit id
