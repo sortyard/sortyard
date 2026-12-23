@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import pathlib
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -113,6 +114,16 @@ def move(w: World) -> str:
     return commit
 
 
+def results_branches(bare: pathlib.Path) -> list[str]:
+    said = git("branch", "--list", "sortyard-*", "--format=%(refname:short)", cwd=bare)
+    return sorted(said.split())
+
+
+def named_for(item: str, branch: str) -> bool:
+    """Whether `branch` is one a try of `item` made for its results."""
+    return re.fullmatch(f"sortyard-results-{item}-[0-9a-f]{{8}}", branch) is not None
+
+
 def on_branch(w: World, branch: str) -> dict[str, str]:
     """Every file of the results folder on a branch of the remote, with its text."""
     listed = git("ls-tree", "-r", "--name-only", branch, "out/", cwd=w.bare).splitlines()
@@ -167,15 +178,16 @@ def test_a_command_that_exits_0_is_delivered_with_its_results_on_a_branch(
             assert path[-2:] == ["running", "delivered"]
             detail = ended(w, "RUN-1")
             assert detail["exit_code"] == 0 and detail["commit"] == commit
-            assert detail["results_branch"] == "results/RUN-1"
+            branch = detail["results_branch"]
+            assert named_for("RUN-1", branch) and results_branches(w.bare) == [branch]
             assert isinstance(detail["seconds"], int)
             # The branch: the commit, and the folder alone on top of it.
-            head = remote_head(w.bare, "results/RUN-1")
+            head = remote_head(w.bare, branch)
             assert head == detail["results_commit"]
             assert git("rev-parse", f"{head}^", cwd=w.bare).strip() == commit
             changed = git("diff", "--name-only", commit, str(head), cwd=w.bare).split()
             assert changed == ["out/given.json", "out/runs/loss.log"]
-            files = on_branch(w, "results/RUN-1")
+            files = on_branch(w, branch)
             assert files["out/runs/loss.log"] == "0.5\n0.25"  # ignored by git, kept
             # What was left out is named, on the item and on the branch.
             message = git("log", "-1", "--format=%B", str(head), cwd=w.bare)
@@ -255,8 +267,8 @@ def test_a_command_that_fails_or_reaches_its_limit_keeps_its_results_and_asks_a_
                     detail = ended(w, item)
                     assert outcome in [e["facts"].get("outcome") for e in w.timeline(item)]
                     assert detail["exit_code"] == code and detail["commit"] == commit
-                    assert detail["results_branch"] == f"results/{item}"
-                    assert "out/runs/loss.log" in on_branch(w, f"results/{item}")
+                    assert named_for(item, detail["results_branch"])
+                    assert "out/runs/loss.log" in on_branch(w, detail["results_branch"])
                     question = w.api.ws("GET", f"/items/{item}", "viewer").body["question"]
                     assert question["answers"] == ["restart", "withdraw", "wait"], question
                     assert w.path(item).count("running") == 1  # no retry by itself
@@ -264,13 +276,14 @@ def test_a_command_that_fails_or_reaches_its_limit_keeps_its_results_and_asks_a_
                         assert 30 < detail["seconds"] <= 60, detail
                 refused = answer(w, "FAIL-1", "continue")
                 assert refused.status == 422, refused.body
-                first = remote_head(w.bare, "results/FAIL-1")
+                before = ended(w, "FAIL-1")["results_branch"]
+                first = remote_head(w.bare, before)
                 assert answer(w, "FAIL-1", "restart").status in (200, 201, 202)
                 await drive(w, service, lambda: w.path("FAIL-1").count("running") == 2, "again")
                 await until(w, service, "FAIL-1", "escalated")
                 again = ended(w, "FAIL-1")["results_branch"]
-                assert again != "results/FAIL-1" and again.startswith("results/FAIL-1@")
-                assert remote_head(w.bare, "results/FAIL-1") == first  # never replaced
+                assert again != before and named_for("FAIL-1", again)
+                assert remote_head(w.bare, before) == first  # never replaced
                 assert remote_head(w.bare, again) not in (None, first)
                 assert answer(w, "FAIL-1", "withdraw").status in (200, 201, 202)
                 await until(w, service, "FAIL-1", "withdrawn")
@@ -394,8 +407,9 @@ def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Pa
                     ("LATE-1", "command-limit", 143),
                 ):
                     await until(w, service, item, "escalated")
-                    detail, branch = ended(w, item), f"results/{item}"
-                    assert (detail["exit_code"], detail["results_branch"]) == (code, branch)
+                    detail = ended(w, item)
+                    branch = detail["results_branch"]
+                    assert detail["exit_code"] == code and named_for(item, branch)
                     assert "out/part.txt" in on_branch(w, branch)
                     question = w.api.ws("GET", f"/items/{item}", "viewer").body["question"]
                     assert question["answers"] == ["restart", "withdraw", "wait"], question
@@ -408,13 +422,9 @@ def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Pa
 
 
 @requires_postgres
-@pytest.mark.parametrize("seen", ["running", "bound", "begun"])
-def test_a_command_withdrawn_while_it_runs_still_has_its_results_saved(
-    tmp_path: pathlib.Path, seen: str
-) -> None:
-    """Its push keeps a live token until it has ended; the results branch is then on the item's
-    history, and the token is revoked. So too when its pod is on a node and its status names no
-    container yet, or only says that the pod runs."""
+@pytest.mark.parametrize("running", [False, True])
+def test_a_withdrawn_command_loses_its_token_at_once(tmp_path: pathlib.Path, running: bool) -> None:
+    """Its results are not wanted: whatever its pod does, nothing keeps its repository token."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
@@ -425,67 +435,20 @@ def test_a_command_withdrawn_while_it_runs_still_has_its_results_saved(
             try:
                 assert (await admit(w, "GONE-1", command("0"))).status == 201
                 await drive(w, service, lambda: bool(jobs(w)), "its Job")
-                (job,) = jobs(w)
-                name = job["metadata"]["name"]
-                await drive(w, service, lambda: not w.cluster.unstartable(name), "its Secret")
-                if seen == "running":
-                    w.cluster.finish(name, "", running=["agent", "push"])  # its pod runs
-                else:
-                    pod = w.cluster._pod_of(name)
-                    pod["spec"]["nodeName"] = "node-1"
-                    pod["status"] = {"phase": "Pending" if seen == "bound" else "Running"}
-                first = w.cluster.secret_value(name, "token")
-                assert answer(w, "GONE-1", "withdraw").status in (200, 201, 202)
-                await until(w, service, "GONE-1", "withdrawn")
-                # An hour on, its token would be dead: another is put in its place.
-                secret = w.cluster.objects[("secret", name)]
-                for key in secret["metadata"]["annotations"]:
-                    secret["metadata"]["annotations"][key] = "1"
-
-                def replaced() -> bool:
-                    return bool(w.cluster.secret_value(name, "token") != first)
-
-                for _ in range(40):
-                    await service.collect_pass()
-                    if replaced():
-                        break
-                    await asyncio.sleep(0.25)
-                assert replaced()
-                w.held.clear()
-                await drive(w, service, lambda: not jobs(w), "its Job collected and gone")
-            finally:
-                await service.kill()
-            assert "out/runs/loss.log" in on_branch(w, "results/GONE-1")
-            (kept,) = reports(w, "GONE-1")
-            assert kept["results_branch"] == "results/GONE-1" and kept["exit_code"] == 0
-            assert name not in w.cluster.names("secret")
-            assert w.states()["GONE-1"] == "withdrawn"
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_command_withdrawn_before_its_pod_has_a_node_never_runs(tmp_path: pathlib.Path) -> None:
-    """Nothing of it can have started: its token goes at once, and its Job with it."""
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
-            follow(w)
-            experiment(w)
-            w.held.add("EARLY-1")
-            service = Service(w)
-            try:
-                assert (await admit(w, "EARLY-1", command("0"))).status == 201
-                await drive(w, service, lambda: bool(jobs(w)), "its Job")
                 name = jobs(w)[0]["metadata"]["name"]
                 await drive(w, service, lambda: not w.cluster.unstartable(name), "its Secret")
-                assert answer(w, "EARLY-1", "withdraw").status in (200, 201, 202)
-                await until(w, service, "EARLY-1", "withdrawn")
+                if running:
+                    w.cluster.finish(name, "", running=["agent", "push"])
+                assert answer(w, "GONE-1", "withdraw").status in (200, 201, 202)
+                await until(w, service, "GONE-1", "withdrawn")
+                gone = lambda: name not in w.cluster.names("secret")  # noqa: E731
+                await drive(w, service, gone, "its token gone")
+                if running:
+                    w.cluster.finish(name, "", 1)
                 await drive(w, service, lambda: not jobs(w), "its Job gone")
             finally:
                 await service.kill()
-            assert name not in w.cluster.names("secret")
-            assert git("branch", "--list", "results*", cwd=w.bare) == ""
+            assert results_branches(w.bare) == []
 
     asyncio.run(scenario())
 
@@ -514,12 +477,11 @@ def test_a_command_whose_results_could_have_no_branch_is_not_run(tmp_path: pathl
     asyncio.run(scenario())
 
 
-def refuse_pushes(bare: pathlib.Path) -> pathlib.Path:
+def refuse_pushes(bare: pathlib.Path) -> None:
     hook = bare / "hooks" / "pre-receive"
     hook.parent.mkdir(exist_ok=True)
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)
-    return hook
 
 
 # --- the worker's steps, with no kernel ----------------------------------------------------------
@@ -546,7 +508,6 @@ def brief_of(bare: pathlib.Path, commit: str) -> dict[str, Any]:
         "clone_url": bare.as_uri(),
         "commit": commit,
         "results": "out",
-        "results_branch": "results/RUN-9",
     }
 
 
@@ -571,12 +532,13 @@ def ran(
 
 
 @pytest.mark.parametrize("script", ["mkdir out", "true"])
-def test_a_command_that_leaves_no_results_makes_no_branch(
+def test_a_command_that_leaves_no_results_leaves_its_branch_at_the_commit(
     tmp_path: pathlib.Path, script: str
 ) -> None:
     result, bare = ran(tmp_path, script)
     assert result["outcome"] == "completed" and "results_branch" not in result
-    assert git("branch", "--list", "results/*", cwd=bare) == ""
+    (branch,) = results_branches(bare)  # never deleted
+    assert remote_head(bare, branch) == remote_head(bare, "main")
 
 
 def test_a_program_that_is_not_there_is_a_failed_command(tmp_path: pathlib.Path) -> None:
@@ -695,7 +657,8 @@ def test_the_results_are_checked_for_the_very_values_the_command_had(
     )
     result = json.loads(text)
     assert result["left_out"] == ["out/leak (it holds a credential)"]
-    assert git("ls-tree", "-r", "--name-only", "results/RUN-9", "out/", cwd=bare) == "out/fine"
+    branch = result["results_branch"]
+    assert git("ls-tree", "-r", "--name-only", branch, "out/", cwd=bare) == "out/fine"
 
 
 @pytest.mark.parametrize("act", ["rm", 'echo \'{"values": "[]", "digest": "0"}\' >'])
@@ -703,7 +666,8 @@ def test_results_that_cannot_be_checked_are_not_pushed(tmp_path: pathlib.Path, a
     script = f'mkdir out; echo x > out/x; {act} "{tmp_path}/job/seal/command-values"'
     result, bare = ran(tmp_path, script)
     assert result["outcome"] == "command-failed" and "could not be checked" in result["reason"]
-    assert git("branch", "--list", "results*", cwd=bare) == ""
+    (branch,) = results_branches(bare)
+    assert remote_head(bare, branch) == remote_head(bare, "main")
 
 
 def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:
@@ -714,7 +678,7 @@ def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> No
     lines: list[str] = []
     result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
     assert result["left_out_count"] == 5100 and len(result["left_out"]) == 5
-    message = git("log", "-1", "--format=%B", "results/RUN-9", cwd=bare)
+    message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
     assert all(f"- out/big-{n:04}.bin (size" in message for n in range(5100))
     assert sum(len(line) for line in lines) < 100_000  # the log stays short
 
@@ -726,7 +690,7 @@ def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
     result, bare = ran(tmp_path, script)
     assert (result["outcome"], result["exit_code"]) == ("command-failed", 143)
     assert result["stopped"] is True
-    assert git("show", "results/RUN-9:out/part.txt", cwd=bare) == "part"
+    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
 
 
 def test_a_container_killed_whole_still_has_its_results_pushed(tmp_path: pathlib.Path) -> None:
@@ -735,92 +699,81 @@ def test_a_container_killed_whole_still_has_its_results_pushed(tmp_path: pathlib
     script = "mkdir out; echo part > out/part.txt; kill -9 $PPID; sleep 1"
     result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
     assert (result["outcome"], result["exit_code"]) == ("command-failed", 137)
-    assert git("show", "results/RUN-9:out/part.txt", cwd=bare) == "part"
+    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
     assert any("container was killed" in line for line in lines)
 
 
-def test_results_that_cannot_be_pushed_are_never_a_delivery(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+THEIRS = "$(git -c user.name=x -c user.email=x@x commit-tree -p main -m theirs main^{tree})"
+
+
+@pytest.mark.parametrize("beside", [True, False])
+def test_results_whose_branch_refuses_them_go_to_one_beside_it_or_to_a_person(
+    tmp_path: pathlib.Path, beside: bool
 ) -> None:
-    bare, commit = seeded(tmp_path)
-    hook = refuse_pushes(bare)  # while the command runs, the remote stops taking a push
-    ready = hook.rename(hook.with_name("later"))
-    job = job_of(["sh", "-c", f'mkdir out; echo x > out/x; mv "{ready}" "{hook}"'])
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(quick(tmp_path)), *path()]))
-    _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
-    result = json.loads(text)
-    assert result["outcome"] == "command-failed" and result["exit_code"] == 0
-    assert "not pushed" in result["reason"]
-    assert remote_head(bare, "results/RUN-9") == commit  # nor could the empty branch go
-
-
-def test_results_have_a_branch_from_before_the_command_starts(tmp_path: pathlib.Path) -> None:
-    """The branch is there, at the commit, while the command runs, so nothing made meanwhile can
-    take its place: neither a branch below it nor one that would be above it."""
+    """While the command runs, someone moves its branch, and may take the one beside it too:
+    nothing of theirs is replaced, and with both refused the item and the log say so."""
     bare, commit = seeded(tmp_path)
     script = (
-        f'cd "{bare}"; git rev-parse results/RUN-9 > "{tmp_path}/there";'
-        " git branch results main; git branch results/RUN-9/child main;"
-        ' cd "$OLDPWD"; mkdir out; echo x > out/x'
+        f'mkdir out; echo x > out/x; cd "{bare}"; mine=$(git branch --list "sortyard-*");'
+        f" git update-ref refs/heads/$(echo $mine) {THEIRS}"
     )
+    if not beside:
+        script += "; git branch $(echo $mine)-r main"
+    lines: list[str] = []
     job = job_of(["sh", "-c", script])
-    _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
-    result = json.loads(text)
-    assert (tmp_path / "there").read_text().strip() == commit
-    assert (result["outcome"], result["results_branch"]) == ("completed", "results/RUN-9")
-    listed = git("branch", "--list", "results*", "--format=%(refname:short)", cwd=bare)
-    assert listed.split() == ["results/RUN-9"]
-
-
-def test_a_results_branch_someone_moved_is_not_replaced(tmp_path: pathlib.Path) -> None:
-    bare, commit = seeded(tmp_path)
-    script = (
-        f'mkdir out; echo x > out/x; cd "{bare}"; git update-ref refs/heads/results/RUN-9'
-        " $(git -c user.name=x -c user.email=x@x commit-tree -p main -m theirs main^{tree})"
+    _, text = run_command_job(
+        tmp_path / "job",
+        brief_of(bare, commit),
+        job,
+        lambda n, k: "",
+        forward=lambda step, line: lines.append(line),
     )
-    job = job_of(["sh", "-c", script])
-    _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
-    result = json.loads(text)
-    assert (result["outcome"], result["results_branch"]) == ("completed", "results/RUN-9@4")
-    assert git("log", "-1", "--format=%s", "results/RUN-9", cwd=bare).strip() == "theirs"
+    result, (mine, other) = json.loads(text), results_branches(bare)
+    assert result["exit_code"] == 0 and other == f"{mine}-r"
+    assert git("log", "-1", "--format=%s", mine, cwd=bare) == "theirs"
+    if beside:
+        assert (result["outcome"], result["results_branch"]) == ("completed", other)
+        assert git("show", f"{other}:out/x", cwd=bare) == "x"
+    else:
+        assert result["outcome"] == "command-failed" and "results_branch" not in result
+        assert "the results were not kept" in result["reason"]
+        assert remote_head(bare, other) == commit
+        (said,) = [line for line in lines if line.startswith("sortyard-worker: the results were")]
+        assert f"{mine}: git push" in said and f"{other}: git push" in said
 
 
-@pytest.mark.parametrize(
-    "there", [["results/RUN-9", "results/RUN-9@4"], ["results/RUN-9/child"], ["results"]]
-)
-def test_results_have_a_branch_whatever_branches_are_there(
-    tmp_path: pathlib.Path, there: list[str]
+@pytest.mark.parametrize("same", [True, False])
+def test_a_command_never_starts_on_a_branch_its_job_did_not_create(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, same: bool
 ) -> None:
-    """Git holds no branch below another: whichever of the two is there first, and even a branch
-    `results`, the results are saved, and nothing there is replaced."""
+    """The very name is taken, at the command's own commit too, which git calls up to date."""
     bare, commit = seeded(tmp_path)
-    for name in there:
-        git("branch", name, "main", cwd=bare)
-    job = job_of(["sh", "-c", "mkdir out; echo x > out/x"])
-    for item in ("RUN-9", "RUN-9/child/x"):
-        brief = {**brief_of(bare, commit), "item": item, "results_branch": f"results/{item}"}
-        root = tmp_path / item.replace("/", "-")
-        _, text = run_command_job(root, brief, job, lambda n, k: "")
-        result = json.loads(text)
-        assert result["outcome"] == "completed", result
-        assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
-        assert result["results_branch"] not in there
-    for name in there:
-        assert remote_head(bare, name) == commit
-
-
-def path() -> list[str]:
-    return [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-
-
-def quick(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A directory whose `sitecustomize` makes the push's pauses short."""
-    made = tmp_path / "quick"
+    taken = "sortyard-results-RUN-9-0a0a0a0a"
+    at = commit if same else git("commit-tree", "-m", "theirs", f"{commit}^{{tree}}", cwd=bare)
+    git("branch", taken, at, cwd=bare)
+    made = tmp_path / "known"
     made.mkdir()
     (made / "sitecustomize.py").write_text(
-        "from sortyard.services import command_run\ncommand_run.RETRY = (0.1,)\n"
+        "import secrets\nsecrets.token_hex = lambda size=32: '0a' * size\n"
     )
-    return made
+    known = [str(made), *filter(None, [os.environ.get("PYTHONPATH")])]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(known))
+    job = job_of(["touch", str(tmp_path / "it-ran")])
+    status, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
+    assert status == 1 and json.loads(text)["outcome"] == "failed", text
+    assert ("git did not create the branch" if same else "git push exited") in text
+    assert not (tmp_path / "it-ran").exists()
+    assert remote_head(bare, taken) == at and results_branches(bare) == [taken]
+
+
+def test_an_item_id_with_slashes_has_a_flat_branch(tmp_path: pathlib.Path) -> None:
+    bare, commit = seeded(tmp_path)
+    brief = {**brief_of(bare, commit), "item": "RUN-9/child:a..b"}
+    job = job_of(["sh", "-c", "mkdir out; echo x > out/x"])
+    _, text = run_command_job(tmp_path / "job", brief, job, lambda n, k: "")
+    branch = json.loads(text)["results_branch"]
+    assert re.fullmatch("sortyard-results-RUN-9-child-a--b-[0-9a-f]{8}", branch)
+    assert git("show", f"{branch}:out/x", cwd=bare) == "x"
 
 
 @pytest.mark.parametrize(

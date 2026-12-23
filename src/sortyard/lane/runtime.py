@@ -1084,7 +1084,6 @@ def build(
             stays=items.open_stays,
             mask=mask,
             audit=launcher.audit_ended,
-            tend=launcher.tend,
         )
     )
     exporter = None if tracer is None and meter is None else TraceExporter(tracer, connect, meter)

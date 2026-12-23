@@ -3,16 +3,18 @@
 A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manifest`):
 
 - `clone` checks out the commit the item recorded, detached, in the workspace, and makes the
-  branch the results will go to, at that commit (`_reserve`): with none to be had the command is
-  never started, so no run ends with results that have nowhere to go.
+  branch the results will go to, at that commit (`_create`): when git does not say it created
+  it, the command is never started.
 - `command` runs the spec's argv there, with no shell, in place of the agent. Its container
   mounts no brief: it reads `SORTYARD_COMMAND` (the argv, the limit in seconds and the names of
   its secrets, as JSON) and hands the command its environment, the named secrets in it, less this
   worker's own variables.
 - `push` waits for that end, commits the results folder on top of the commit, and pushes it to
-  that branch, whatever the exit code: `results/<item>`, or the first of three other names when
-  that one cannot be had (`_names`). A branch already there (an earlier try's) is never replaced,
-  and one made for results that then do not come is deleted.
+  that branch, whatever the exit code, or, when that is refused, to one new branch, the same name
+  with `-r` added. With both refused a person decides, told that the results were not kept.
+
+The branch is this try's alone, `sortyard-results-<item>-<8 random hex digits>`, and is never
+deleted, also not after a run that left no results: it is then still at the commit.
 
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
 before it (SIGTERM to its process group, then SIGKILL) and is gone by then. The Job's deadline
@@ -54,6 +56,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -98,22 +101,17 @@ STAMP, PIECE, TAIL_FILE = 32, 8 * 1024, 2 * 1024 * 1024
 #: volume (`_sealed_dir`): its output's end, the values it was given, and when `clone` began.
 #: In the state volume, which the command's container does not mount: the branch `clone` made.
 LOCK, TAILS = "command-lock", ("command-log-0", "command-log-1")
-VALUES, BEGAN, RESERVED = "command-values", "command-began", "command-branch"
+VALUES, BEGAN, BRANCH = "command-values", "command-began", "command-branch"
 #: The seconds between two looks at the command, and the least bytes of an encoded or partial
 #: secret value that is one (a value itself counts whatever its length).
 LOOK_SECONDS, TELLING = 0.1, 8
 SHORTENED = "sortyard-worker: log shortened: the command's last output follows"
 #: Exit codes as a shell gives them: not found, not executable, killed (128 + the signal).
 NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
-#: How the results push is tried again, in seconds; the files left out the result names, and the
-#: bytes of each; the names the commit's message lists of files left out for another reason than
-#: their size (of those it lists every one).
-RETRY, NAMED, NAME_BYTES, LISTED = (2.0, 10.0, 30.0, 60.0, 120.0), 5, 240, 5000
+#: The files left out the result names, and the bytes of each; the names the commit's message
+#: lists of files left out for another reason than their size (of those it lists every one).
+NAMED, NAME_BYTES, LISTED = 5, 240, 5000
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
-
-
-class Ended(WorkerError):
-    """The Job was told to end before its command started: nothing is tried again."""
 
 
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -138,15 +136,10 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
     entry._put(_sealed_dir(work) / BEGAN, json.dumps(began))
     entry.hand_key(work, state, {"before": commit})
-    try:
-        branch = _to_branch(url, origin, _names(brief), commit, {}, RETRY[:2])
-    except Ended:
-        raise
-    except WorkerError as error:
-        raise WorkerError(
-            f"the command was not run: no branch could be made for its results: {error}"
-        ) from error
-    (state / RESERVED).write_text(branch)
+    item = re.sub(r"[^A-Za-z0-9_-]", "-", str(brief["item"]))
+    branch = f"sortyard-results-{item}-{secrets.token_hex(4)}"  # this try's alone
+    _create(url, origin, commit, branch)
+    (state / BRANCH).write_text(branch)
     return {"outcome": "cloned", "head": commit}
 
 
@@ -155,7 +148,7 @@ def _on_term(handler: Callable[[int, Any], Any]) -> None:
 
 
 def _end_clone(number: int, frame: Any) -> None:
-    raise Ended("the Job was ended before the command could start")
+    raise WorkerError("the Job was ended before the command could start")
 
 
 def _sealed_dir(work: pathlib.Path) -> pathlib.Path:
@@ -664,88 +657,28 @@ def _commit(
     return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), [*large, *left]
 
 
-def _names(brief: Mapping[str, Any]) -> tuple[str, ...]:
-    """The branches the results may go to, in order. Git holds no branch below another, so an
-    item `RUN-1/child` has no use of the first two once `results/RUN-1` is there, nor `RUN-1`
-    once the child's is. The last two are this dispatch's alone (its digest), with nothing of the
-    item's own `/`: the third fails only where a branch `results` is, and the last not even then."""
-    item, dispatch, first = str(brief["item"]), int(brief["dispatch"]), str(brief["results_branch"])
-    whose = "\0".join((str(brief.get("tenant", "")), item, str(dispatch)))
-    plain = re.sub(r"[^A-Za-z0-9_-]+", "-", item)[:80].strip("-") or "item"
-    own = f"{plain}@{dispatch}-{hashlib.sha256(whose.encode()).hexdigest()[:12]}"
-    return first, f"{first}@{dispatch}", f"results/{own}", f"results-{own}"
+def _create(url: str, origin: pathlib.Path, head: str, branch: str) -> None:
+    """Make `branch` on the remote at `head`. Git takes a branch already there at `head` for a
+    push that worked: only its word that the push created the branch (`*`) counts."""
+    ref = f"refs/heads/{branch}"
+    lease = f"--force-with-lease={ref}:"
+    said = git("push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    if not any(line.startswith("*\t") for line in said.splitlines()):
+        raise WorkerError(f"git did not create the branch {branch}")
 
 
-def _heads(url: str, origin: pathlib.Path, names: tuple[str, ...]) -> dict[str, str]:
-    """The remote's branches that are one of `names`, or above or below one: each one's tip."""
-    asked: dict[str, None] = {}
-    for name in names:
-        parts = name.split("/")
-        asked |= dict.fromkeys("/".join(parts[:n]) for n in range(1, len(parts) + 1))
-        asked[f"{name}/*"] = None
-    refs = [f"refs/heads/{each}" for each in asked]
-    lines = git("ls-remote", url, *refs, cwd=origin, url=url).splitlines()
-    pairs = (line.split("\t", 1) for line in lines)
-    return {ref.removeprefix("refs/heads/"): tip for tip, ref in pairs}
-
-
-def _free(name: str, heads: Mapping[str, str]) -> bool:
-    return not any(
-        name == other or name.startswith(f"{other}/") or other.startswith(f"{name}/")
-        for other in heads
-    )
-
-
-def _to_branch(
-    url: str,
-    origin: pathlib.Path,
-    names: tuple[str, ...],
-    head: str,
-    held: Mapping[str, str],
-    pauses: tuple[float, ...],
-) -> str:
-    """Push `head` to the first of the branches `names` that can be made, or that is this Job's
-    own and still at the commit it was made at (`held`), and never over any other; the branch it
-    is on. Tried again after each of `pauses`."""
-    asked: set[str] = set()
-    for pause in (*pauses, None):
-        try:
-            failed: WorkerError | None = None
-            for name in names:
-                heads = _heads(url, origin, names)
-                if on := [each for each in names if each in asked and heads.get(each) == head]:
-                    return on[0]  # a push before this one that did reach it
-                own = name in held and heads.get(name) == held[name]
-                if not own and not _free(name, heads):
-                    continue
-                ref = f"refs/heads/{name}"
-                lease = f"--force-with-lease={ref}:{held[name] if own else ''}"
-                asked.add(name)
-                try:
-                    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-                    return name
-                except Ended:
-                    raise
-                except WorkerError as error:  # refused by a rule for this name, say: the next
-                    failed = error
-            raise failed or WorkerError(f"none of the branches {', '.join(names)} can be made")
-        except Ended:
-            raise
-        except WorkerError:
-            if pause is None:
-                raise
-            time.sleep(pause)
-    raise AssertionError("unreachable")
-
-
-def _give_back(url: str, origin: pathlib.Path, name: str, commit: str) -> None:
-    """Delete the branch `clone` made, when it holds no results: only while it is at `commit`."""
-    ref = f"refs/heads/{name}"
-    lease = f"--force-with-lease={ref}:{commit}"
+def _publish(url: str, origin: pathlib.Path, head: str, branch: str) -> str:
+    """Push the results `head` to the `branch` that `clone` made or, when that is refused, to one
+    new branch beside it; the branch they are on."""
     try:
-        git("push", "--quiet", lease, url, f":{ref}", cwd=origin, url=url)
-    except WorkerError as error:
-        print(f"sortyard-worker: the empty branch {name} was not deleted: {error}", flush=True)
+        git("push", "--quiet", url, f"{head}:refs/heads/{branch}", cwd=origin, url=url)
+        return branch
+    except WorkerError as refused:
+        try:
+            _create(url, origin, head, f"{branch}-r")
+        except WorkerError as error:
+            raise WorkerError(f"{branch}: {refused}; {branch}-r: {error}") from error
+        return f"{branch}-r"
 
 
 def _print_left(left: list[str]) -> None:
@@ -763,21 +696,6 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     """Wait for the command to end, push its results whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
-    made: str | None = None
-    try:
-        result = _push(brief, work, state, told)
-        made = result.get("results_branch")
-        return result
-    finally:
-        reserved = (state / RESERVED).read_text()
-        if made != reserved:
-            url, commit = str(brief["clone_url"]), str(brief["commit"])
-            _give_back(url, state / entry.ORIGIN, reserved, commit)
-
-
-def _push(
-    brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path, told: list[int]
-) -> dict[str, Any]:
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
@@ -807,16 +725,14 @@ def _push(
             result["left_out"] = [_short(name) for name in left[:NAMED]]
             _print_left(left)
         if head is not None:
-            url = str(brief["clone_url"])
-            reserved = (state / RESERVED).read_text()
-            names = tuple(dict.fromkeys((reserved, *_names(brief))))
-            result["results_branch"] = _to_branch(
-                url, origin, names, head, {reserved: commit}, RETRY
-            )
+            branch = (state / BRANCH).read_text()
+            result["results_branch"] = _publish(str(brief["clone_url"]), origin, head, branch)
             result["results_commit"] = head
     except (WorkerError, OSError) as error:
         # Never a delivery without its results: a person decides, told why (R5).
         if outcome == "completed":
             result["outcome"] = "command-failed"
-        result["reason"] = f"the results were not pushed: {error}"[:500]
+        reason = " ".join(f"the results were not kept: {error}".split())  # one line of the log
+        print(f"sortyard-worker: {reason}", flush=True)
+        result["reason"] = reason[:500]
     return result

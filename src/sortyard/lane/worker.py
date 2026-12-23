@@ -2375,10 +2375,10 @@ def _command_outcome(result: Mapping[str, Any], commit: str) -> Payload:
         detail[key] = value if type(value) is kind else None
     if isinstance(result.get("results_commit"), str):
         detail["results_commit"] = result["results_commit"]
-    if isinstance(result.get("reason"), str):  # its results were not pushed, and why
+    if isinstance(result.get("reason"), str):  # its results were not kept, and why
         detail["reason"] = result["reason"].replace("\x00", "")[:500]
         # What an item read serves of it: git's own words are withheld there (`reason`).
-        detail["not_pushed"] = "the results were not pushed; the Job's kept log says why"
+        detail["not_pushed"] = "the results were not kept; the Job's kept log says why"
     if type(result.get("left_out_count")) is int and isinstance(result.get("left_out"), list):
         detail["left_out_count"] = result["left_out_count"]
         detail["left_out"] = [str(entry)[:300] for entry in result["left_out"]]
@@ -3987,7 +3987,7 @@ class Launcher:
 
     def _start_command(self, call: Payload, name: str, work: Work, mint: Callable[[], str]) -> None:
         """Create the Job of a command item (sy-command-runs). What it runs is the spec's alone;
-        clone and push are told the commit, the folder and the branch for the results."""
+        clone and push are told the commit and the results folder."""
         tenant, item, dispatch = str(call["tenant"]), str(call["item"]), int(call["dispatch"])
         command = work.spec[COMMAND]
         commit = command.get("commit")
@@ -4004,7 +4004,6 @@ class Launcher:
             "clone_url": self._config.git_url.format(repository=work.repository),
             "commit": commit,
             "results": admissions.results_folder(command),
-            "results_branch": f"results/{item}",
             "limit_seconds": seconds,
             "trace": {
                 "trace_id": trace_ids.trace_id(tenant, item),
@@ -4725,18 +4724,13 @@ class Launcher:
         """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
         observation, the item's end): each one's tokens are revoked, then its secret deleted
         only as the version read (a refresh written after the read is read and revoked first),
-        so no token of an earlier Job is live (but a command's that is still to push its results,
-        `tend`: such a Job is kept as it is, and revoked by the sweep after it has ended); then
-        each is put to R4's rule (`release`), which deletes it only once its results are
-        collected. Answers the names kept."""
-        kept, refused, swept = [], [], []
-        for job in self._jobs.earlier(item_label(tenant, item), dispatch):
-            if self.tend(tenant, item, job):
-                kept.append(job)
-            else:
-                self._jobs.revoke_secret(job, self._revoke)
-                swept.append(job)
-        for job in swept:
+        so no token of an earlier Job is live; then each is put to R4's rule (`release`), which
+        deletes it only once its results are collected. Answers the names kept."""
+        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
+        for job in earlier:
+            self._jobs.revoke_secret(job, self._revoke)
+        kept, refused = [], []
+        for job in earlier:
             try:
                 if not self.release(tenant, item, job):
                     kept.append(job)
@@ -4745,37 +4739,6 @@ class Launcher:
         if refused and not kept:  # every result collected: only the deletes are left
             raise DeleteRefused("; ".join(refused))
         return kept
-
-    def tend(self, tenant: str, item: str, job: str) -> bool:
-        """Whether `job` is a command's Job that may have started and has not ended, whatever its
-        item's state: its push is still to save the results (R5), so its token is kept, and
-        replaced here once it is old, as `observe` does while the stay is open. Clone and push
-        alone hold it, and push to new results branches only.
-
-        It may have started once a pod of it is bound to a node, or is past Pending: a status
-        that names no container yet is no evidence that none runs. False for any other Job, for
-        one whose every pod is final, and for one with no pod, or none bound, as read now. No
-        command of that last one ever runs once its token is revoked: its clone, which comes
-        first, needs a live one to read the repository and to make the results' branch."""
-        labels = ((self._jobs.get(job) or {}).get("metadata") or {}).get("labels") or {}
-        if labels.get(STAGE_LABEL) != COMMAND:
-            return False
-        status = self._jobs.results(job)
-        # A pod that is not final is one bound or begun (`jobs._never_starts` is final).
-        if status is None or status.final or all(pod.final for pod in status.pods):
-            return False
-        minted, now = self._jobs.secret_minted(job), int(self._clock())
-        fresh = minted is not None and minted.isdigit()
-        if minted is None or (fresh and now - int(minted) < self._config.token_age):
-            return True
-        token = self._mint(tenant, item, states.COMMAND_STATE)[1]()
-        written = False
-        try:
-            written = self._write(job, token, str(now))
-        finally:
-            if not written:
-                self._withdraw(job, token)
-        return True
 
     def release(self, tenant: str, item: str, job: str) -> bool:
         """R4, collect before delete: the one rule, and the one place, by which a Job is
