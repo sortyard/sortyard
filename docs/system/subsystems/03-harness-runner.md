@@ -265,6 +265,7 @@ verified**. The board column is the Plane board; the runner writes nothing there
 | Credential rewritten between choice and pod start, on a choice made by an earlier release (one that carries seal fields) | failed result "the stored credential this Job was chosen on was written again or removed" ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)); no `ran`, no use recorded. A current choice runs on its own immutable copy, so a rotation after selection does not fail it ([`manifest`](../../../src/sortyard/lane/worker.py#L1132)) | none |
 | Agent killed after its grace | failed result "its work is lost: the credential guard did not run"; `timeout: true` | none |
 | Sentinel forged or missing | failed result "the agent-ended sentinel was not written by the worker's entry point" ([`_sealed`](../../../src/sortyard/services/worker.py#L1562)) | none |
+| Agent's entry point killed (out of memory) after the launch | the witness leaves an unsealed sentinel, so push ends within seconds: failed result "the agent ended without a result, probably killed"; a build's or fix's work is lost; the use record stands | none |
 | Review whole result unreadable | `result-unreadable` (or `unanswered-after-fix` / `unrunnable` on older tables) with the cause; a person decides (the table routes it to a person; whether listProjectAsks lists it: **Not verified**) | none |
 | Pod gone before its log was read | getItemLog `incomplete: true` | none |
 | Job not collectable at item end past 900 s | escalation Event `job_collection_pending` or `job_cleanup_refused` | none |

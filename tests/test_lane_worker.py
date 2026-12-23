@@ -14,7 +14,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import pathlib
+import signal
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -97,6 +101,8 @@ from tests.worker_harness import (
     remote_head,
     run_worker,
     seen,
+    start_step,
+    worker_env,
 )
 from tests.worker_harness import git as worker_git
 
@@ -3962,3 +3968,156 @@ def test_model_bindings_counts_the_final_manifest_not_the_declarations() -> None
     agent["env"].pop()
     agent["envFrom"] = [{"secretRef": {"name": "anything"}}]
     assert len(model_bindings(job, config)) == 2
+
+
+# An agent that is killed ends its Job (sy-witness-says-agent-died): the Job's containers run as
+# their own processes, side by side, from the real entry point.
+
+KILLED = "the agent ended without a result, probably killed"
+START = "the-start-key-of-this-attempt"
+# An `agent` container slow to clear up what its command left: the time between the command's end
+# and the sentinel, up to 20 seconds in a real Job, made long enough to be seen.
+SLOW_AGENT = """
+import time
+from sortyard.services import worker
+kill = worker._kill_descendants
+def slow():
+    time.sleep(2)
+    return kill()
+worker._kill_descendants = slow
+raise SystemExit(worker.main(["agent"]))
+"""
+
+
+@dataclass
+class Pod:
+    root: pathlib.Path
+    bare: pathlib.Path
+    agent: subprocess.Popen[str]
+    push: subprocess.Popen[str]
+    witness: subprocess.Popen[str]
+
+    def result(self, step: str) -> dict[str, Any]:
+        said: dict[str, Any] = json.loads((self.root / f"{step}.json").read_text())
+        return said
+
+
+@contextmanager
+def running_pod(tmp_path: pathlib.Path, agent: list[str], slow: bool = False) -> Iterator[Pod]:
+    """A build Job on a stored credential after its `clone`: `agent`, `push` and `witness`."""
+    bare, root = make_remote(tmp_path), tmp_path / "job"
+    trusted, untrusted = worker_env(
+        root,
+        {
+            "version": 1,
+            "mode": "build",
+            "tenant": TENANT,
+            "item": "ITEM-1",
+            "dispatch": 1,
+            "repository": "walwarden/app",
+            "clone_url": bare.as_uri(),
+            "base": "main",
+            "branch": branch("ITEM-1", 1),
+            "spec": SPEC,
+            "agent": agent,
+            "text": "Build ITEM-1.",
+            "credential_use": {
+                "credential_id": "byok/anthropic/team",
+                "credential_scope": "team",
+                "run_id": "run-1",
+                "stage": "build",
+                "dispatch": 1,
+                "attempt": 1,
+                "job": "job-1",
+            },
+        },
+    )
+    trusted["SORTYARD_START_KEY"] = START
+    cloned = start_step("clone", trusted, root / "clone.json")
+    cloned.communicate(timeout=60)
+    assert cloned.returncode == 0
+    witness = start_step("witness", trusted, root / "witness.json")
+    push = start_step("push", trusted, root / "push.json")
+    entry = ["-c", SLOW_AGENT] if slow else ["-m", "sortyard.services.worker", "agent"]
+    running = subprocess.Popen(
+        [sys.executable, *entry],
+        env={**untrusted, "SORTYARD_RESULT": str(root / "agent.json")},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        yield Pod(root, bare, running, push, witness)
+    finally:
+        for step in (running, push, witness):
+            step.kill()
+            step.communicate(timeout=60)
+
+
+def _use_stands(pod: Pod) -> None:
+    from sortyard.services.worker import use_seal
+
+    used = pod.result("witness")["used"]
+    assert used["credential_id"] == "byok/anthropic/team"
+    assert used["seal"] == use_seal(START, used)
+
+
+def test_a_killed_agent_ends_its_job_as_failed_and_its_credential_use_stands(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 1: the agent's entry point is killed with SIGKILL while its command runs: `push` ends
+    within a few looks, failed, saying so; nothing is pushed and the use record is still there."""
+    up = tmp_path / "up"
+    command = f"import os, pathlib, time; pathlib.Path({str(up)!r}).write_text(str(os.getpid()))"
+    with running_pod(tmp_path, [sys.executable, "-c", f"{command}; time.sleep(20)"]) as pod:
+        until = time.monotonic() + 30
+        while not (up.exists() and up.read_text()):
+            assert time.monotonic() < until, "the agent command did not start"
+            time.sleep(0.02)
+        assert pod.push.poll() is None
+        pod.agent.send_signal(signal.SIGKILL)
+        os.kill(int(up.read_text()), signal.SIGKILL)  # its container's processes go with it
+        pod.push.communicate(timeout=10)
+        assert pod.push.returncode == 1
+        said = pod.result("push")
+        assert said["outcome"] == "failed"
+        assert KILLED in said["reason"] and "its work is lost" in said["reason"]
+        assert "ran" not in said  # nothing the entry point sealed says so
+        assert remote_head(pod.bare, branch("ITEM-1", 1)) is None
+        pod.witness.communicate(timeout=10)
+        _use_stands(pod)
+
+
+@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("code", [0, 3])
+def test_the_witness_never_replaces_the_result_of_an_agent_that_ended(
+    tmp_path: pathlib.Path, code: int, slow: bool
+) -> None:
+    """CASE 2: the command ends normally or by its own failure, its entry point quick or slow to
+    seal the sentinel after it: `push` reports that sentinel's result as before."""
+    with running_pod(tmp_path, [sys.executable, "-c", f"raise SystemExit({code})"], slow) as pod:
+        pod.push.communicate(timeout=60)
+        pod.witness.communicate(timeout=60)
+        said = pod.result("push")
+        assert said["ran"] is True
+        if code:
+            assert said["outcome"] == "failed"
+            assert "the agent command exited 3" in said["reason"]
+        else:
+            assert said["outcome"] == "no-change"
+        sealed = json.loads((pod.root / "work" / "agent-done").read_text())
+        assert sealed["status"] == str(code)
+        _use_stands(pod)
+
+
+def test_a_retracted_launch_is_reported_as_before(tmp_path: pathlib.Path) -> None:
+    """CASE 3: a command that could not be launched: the witness records no use and leaves the
+    entry point's own word that no agent ran."""
+    with running_pod(tmp_path, ["/nonexistent/agent"]) as pod:
+        pod.push.communicate(timeout=60)
+        pod.witness.communicate(timeout=60)
+        said = pod.result("push")
+        assert said["outcome"] == "failed" and "ran" not in said
+        assert "not written by the worker's entry point" in said["reason"]
+        assert pod.result("witness") == {"outcome": "no-use"}
+        assert (pod.root / "work" / "agent-done").read_text() == "no agent"

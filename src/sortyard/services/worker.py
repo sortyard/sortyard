@@ -298,6 +298,9 @@ APPROVAL_EVIDENCE = ("checked", "evidence")
 # In the workspace: the agent's clone, the sentinel the entry point seals once the agent ended
 # (exit status, a review's answer, their keyed digest), and the key until `agent` takes it.
 CLONE_DIR, SENTINEL, KEY = "clone", "agent-done", "agent-key"
+# What the witness leaves at the sentinel's path when the agent's entry point is gone after a
+# launch without having sealed one (`witness`): unsealed, so never a result, only the reason.
+NO_RESULT = "no agent: it ended without a result"
 # In the workspace too: the socket `push` listens on for the entry point's word that the agent's
 # program is about to be executed on the Job's credential (`_hand_over`, `_launched`, in the
 # instant before `exec`), and its retraction if that `exec` fails (`_aborted`): the entry point
@@ -1285,15 +1288,21 @@ def _base_adds(origin: pathlib.Path, base: str, head: str) -> str:
     )
 
 
+def _partial(path: pathlib.Path) -> tuple[int, str]:
+    """A new file of our own beside `path`, open, and its name; a directory of ours made
+    unwritable is made writable again."""
+    try:
+        return tempfile.mkstemp(dir=path.parent, prefix=".sortyard-")
+    except PermissionError:
+        os.chmod(path.parent, stat.S_IMODE(os.stat(path.parent).st_mode) | stat.S_IRWXU)
+        return tempfile.mkstemp(dir=path.parent, prefix=".sortyard-")
+
+
 def _put(path: pathlib.Path, text: str) -> None:
     """Write `text` to a new file of our own and move it to `path`, whatever is there: a link
     there is replaced, not followed; a directory there is moved aside, which needs no access to
     it; a directory of ours made unwritable is made writable again."""
-    try:
-        handle, partial = tempfile.mkstemp(dir=path.parent, prefix=".sortyard-")
-    except PermissionError:
-        os.chmod(path.parent, stat.S_IMODE(os.stat(path.parent).st_mode) | stat.S_IRWXU)
-        handle, partial = tempfile.mkstemp(dir=path.parent, prefix=".sortyard-")
+    handle, partial = _partial(path)
     with os.fdopen(handle, "w") as file:
         file.write(text)
     try:
@@ -1301,6 +1310,21 @@ def _put(path: pathlib.Path, text: str) -> None:
     except OSError:
         os.rename(path, f"{partial}.aside")
         os.replace(partial, path)
+
+
+def _put_new(path: pathlib.Path, text: str) -> bool:
+    """Write `text` to `path` only when nothing is there (a link or a directory counts), whole
+    from the first moment it can be seen; whether it did. What is there is never replaced."""
+    handle, partial = _partial(path)
+    try:
+        with os.fdopen(handle, "w") as file:
+            file.write(text)
+        os.link(partial, path)  # unlike a rename, fails when the path exists
+    except FileExistsError:
+        return False
+    finally:
+        os.unlink(partial)
+    return True
 
 
 def _write_durably(path: pathlib.Path, text: str) -> None:
@@ -1762,8 +1786,8 @@ def _aborted(handed: Handed | None, key: str, wait: float = CARRY_SECONDS) -> No
 
 
 def _unlaunched(handed: Handed | None) -> None:
-    """The agent's program was never reached (the entry point stopped before it could seal, or a
-    Job on no stored credential): the connection closes with no word, so push records no use."""
+    """The entry point is done with the connection: it closes with no further word, so what the
+    witness wrote stands. Nothing to close for a Job on no stored credential."""
     if handed is not None:
         handed.conn.close()
 
@@ -1866,7 +1890,10 @@ def witness(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any] | No
     about to be executed (in the instant before `exec`, so the record is durable before the
     credential is live), and then reads on to the end of that connection, so a failed `exec`'s
     keyed retraction overwrites the record with no use (SORTYARD-285). It ends when the
-    connection closes (a live `exec`: the record stands) or the retraction arrives; a connection
+    connection closes (a live `exec`: the record stands) or the retraction arrives. The entry
+    point closes it only after it wrote its sentinel, so a connection that ended after a launch
+    with no sentinel there is an entry point that was killed: nothing else can write one, and the
+    witness leaves an unsealed one (`NO_RESULT`) so that `push` stops waiting. A connection
     closed with no word, or an agent container that ended (its sentinel) without ever connecting,
     ends it with no use. None once a record stands (the message holds it alone); else the no-use
     result."""
@@ -1884,6 +1911,8 @@ def witness(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any] | No
             if held.get("conn") is None:
                 break
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
+    if _USED and held.get("done") and _put_new(work / SENTINEL, NO_RESULT):
+        print("the agent's entry point ended without a result", file=sys.stderr)
     return None if _USED else {"outcome": "no-use"}
 
 
@@ -1963,6 +1992,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
     # reports a failed result that does not say the agent ran (SY-DEC-028 (4).1).
     ran: list[bool] = []
     unrun: Exception | None = None
+    handed: Handed | None = None
     try:
         argv = [str(part) for part in brief["agent"]]
         deadline = _deadline(limit)
@@ -2000,10 +2030,6 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
                 # `exec` then failed (retract the seal, synchronously, so no false use survives),
                 # or `exec` was never reached (no seal was sent; `_aborted` then drops nothing).
                 _aborted(handed, key)
-            else:
-                # It ran, and the record stands: close the connection so the witness, which read on
-                # to catch a retraction, ends on this closed connection with the use kept.
-                _unlaunched(handed)
     except (OSError, WorkerError) as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
         unrun = error
@@ -2040,6 +2066,10 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
                 "digest": _digest(key, status, answer, stats, need, given),
             }
             _put(work / SENTINEL, json.dumps(sealed))
+            # It ran, and the record stands: the witness, which read on to catch a retraction, ends
+            # on this closed connection with the use kept. Only now, with the sentinel there: a
+            # connection that ends before it tells the witness this process was killed.
+            _unlaunched(handed)
         else:
             _put(work / SENTINEL, "no agent")
     if not ran:
@@ -2121,6 +2151,15 @@ def _own(need: str, sealed: Mapping[str, Any] | None, clone: pathlib.Path) -> st
     return _in_clone(need, clone)
 
 
+def _unfinished(brief: Mapping[str, Any]) -> str:
+    """The reason of a Job whose agent's entry point was killed. A build's or fix's commits are
+    lost with it, and the reason says so (R5): no credential check vouched for them."""
+    lost = "; its work is lost: the credential guard did not run"
+    return "the agent ended without a result, probably killed" + (
+        lost if brief.get("mode") in ("build", "fix") else ""
+    )
+
+
 def _sealed(
     brief: Mapping[str, Any], work: pathlib.Path, key: str
 ) -> tuple[str, str, dict[str, int], dict[str, Any] | None, str | None]:
@@ -2135,7 +2174,10 @@ def _sealed(
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise ValueError("not a file")
-            sealed = json.loads(file.read(SENTINEL_LIMIT))
+            raw = file.read(SENTINEL_LIMIT)
+        if raw == NO_RESULT.encode():  # the witness's; whoever wrote it, it is a failed result
+            raise WorkerError(_unfinished(brief))
+        sealed = json.loads(raw)
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
         stats, need, given = sealed.get("stats"), sealed.get("need"), sealed.get("brief")
         if not all(isinstance(part, str) for part in (status, answer, digest)):
