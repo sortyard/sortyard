@@ -263,8 +263,9 @@ SCRIPT_DRAFT_RULE = (
     "that exact text once more, in the clone as it was given to you, and delivers what it prints "
     "(standard output and error) as the output: you do not report the output. None of your files "
     "are there then, so the script itself installs, fetches or writes whatever it needs, reads "
-    "nothing you prepared, and is safe to run again. `answer` answers everything the outcome "
-    "asks, each value in it printed by the script. "
+    "nothing you prepared, writes files only in the clone or $TMPDIR (not /tmp), and is safe to "
+    "run again. `answer` answers everything the outcome asks, each value in it printed by the "
+    "script. "
     f"Past {OUTPUT_LIMIT} bytes the output is cut, with a marker saying so: print what the answer "
     "rests on first. Credential-shaped text, and a value given to a name such as token, password "
     "or api_key, is masked as *** in what is delivered: use no such name in the script. If the "
@@ -395,6 +396,9 @@ SEAL_DIR, SEAL_DIR_ENV = "/var/run/sortyard/seal", "SORTYARD_SEAL_DIR"
 # mounted in clone and push only (the agent's copy is removed once read).
 VERIFY_DIR, VERIFY_DIR_ENV = "/var/run/sortyard/verify", "SORTYARD_VERIFY_DIR"
 SCRATCH = (("tmp", "/tmp"), ("var-tmp", "/var/tmp"))
+# Where a script run's draft puts the script to run it (sy-adhoc-script-runs): its text may hold a
+# value the report masks, so it is in memory only, in a volume of the agent container alone.
+SCRIPT_DIR, SCRIPT_DIR_ENV = "/var/run/sortyard/script", "SORTYARD_SCRIPT_DIR"
 # The project agent layer (sy-project-agent-layer): when the item's pinned layer stack composes it
 # for the Job's mode, `clone` copies the listed paths of the repository at its base into this
 # volume, which the agent mounts read-only (R10); push and witness never mount it. The choice
@@ -2208,6 +2212,8 @@ def manifest(
 
     limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
     seal_env = {"name": SEAL_DIR_ENV, "value": SEAL_DIR}
+    runs = [{"name": "script", "mountPath": SCRIPT_DIR}] if script and stage == "draft" else []
+    runs_env = [{"name": SCRIPT_DIR_ENV, "value": SCRIPT_DIR} for _ in runs]
     verify_env = {"name": VERIFY_DIR_ENV, "value": VERIFY_DIR}
     clone = container(
         CLONE,
@@ -2215,7 +2221,9 @@ def manifest(
         [*trusted, seal, verify, *layer_write],
     )
     agent = container(
-        AGENT, [*lane_secrets, limit_env, seal_env], [*mounted, seal, *scratch, *layer_read]
+        AGENT,
+        [*lane_secrets, limit_env, seal_env, *runs_env],
+        [*mounted, seal, *runs, *scratch, *layer_read],
     )
     agent["securityContext"] = dict(AGENT_SECURITY)
     if env_from:  # listed before `env`, which wins on a name both give (the stored credential)
@@ -2241,6 +2249,10 @@ def manifest(
             *(
                 {"name": n, "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}
                 for n in ("seal", "verify")
+            ),
+            *(
+                {"name": v["name"], "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}}
+                for v in runs
             ),
             *({"name": n, "emptyDir": {}} for n, _ in SCRATCH),
             *credential_volume,

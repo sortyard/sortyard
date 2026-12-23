@@ -98,6 +98,7 @@ stay's recorded detail (findings, history), and the kept log.
 | `state` | emptyDir (disk) | clone, push | bare clone and `state.json`, out of the agent's reach |
 | `github` | Secret | clone, push | the Job's token |
 | `seal`, `verify` | emptyDir, `medium: Memory`, 1 Mi | clone and agent; clone and push | the sealing key, never on disk ([line 1232](../../../src/sortyard/lane/worker.py#L1232)) |
+| `script` | emptyDir, `medium: Memory`, 4 Mi | agent, for a script run's draft only | the script while it runs, never on disk (`SCRIPT_DIR`) |
 | `tmp`, `var-tmp` | emptyDir | agent | scratch on a read-only root ([`SCRATCH`](../../../src/sortyard/lane/worker.py#L176)) |
 | `credential` | Secret `<job>-credential` | agent | a file-kind credential, read-only, when the provider mounts one |
 

@@ -15,6 +15,7 @@ import pathlib
 import signal
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from typing import Any
 
@@ -954,6 +955,9 @@ def run_worker(
             env.pop("SORTYARD_SEAL_DIR", None)
             env.pop("SORTYARD_VERIFY_DIR", None)
     status, text = 0, ""
+    if brief.get("script"):  # the memory-backed volume of a script run's draft (`manifest`)
+        memory = tempfile.mkdtemp(dir="/dev/shm", prefix="sortyard-script-")
+        untrusted["SORTYARD_SCRIPT_DIR"] = memory
     # A Job on a stored credential runs `agent` and `witness` side by side, as its pod does: the
     # agent starts only once the witness listens, and the witness alone writes the sealed start
     # record, to its own message (`witness-result.json`), never push's (R2).
@@ -989,6 +993,8 @@ def run_worker(
         assert token not in done.stdout + done.stderr, f"{step} printed the token"
         if step == "agent":
             assert done.returncode == 0, "the agent container always exits 0"
+            if brief.get("script"):
+                os.rmdir(memory)  # the run left nothing there
             if not beside:  # the agent container's own termination message, kept beside it
                 (root / "agent-result.json").write_text((root / "result.json").read_text())
             if between is not None:

@@ -190,6 +190,9 @@ SEAL_DIR_ENV = "SORTYARD_SEAL_DIR"
 # Where `clone` leaves push its own copy of the key (memory-backed, clone and push only); a Job
 # from before keeps it in the state record, as it did.
 VERIFY_DIR_ENV = "SORTYARD_VERIFY_DIR"
+# Where a script run's draft puts the script to run it (sy-adhoc-script-runs): memory-backed, and
+# mounted in that Job's agent container only.
+SCRIPT_DIR_ENV = "SORTYARD_SCRIPT_DIR"
 # The project agent layer (sy-project-agent-layer): the directory `clone` writes the base's
 # conventions to (the agent mounts it read-only), the brief's key naming the layer's source, the
 # most bytes copied into it, and the log line its whole report is printed on.
@@ -701,7 +704,7 @@ def script_output(kept: bytes, total: int, more: bool) -> tuple[str, list[str]]:
     return cut + marker, [*why, "truncated"]
 
 
-def _masked_run(written: Mapping[str, Any]) -> dict[str, Any]:
+def masked_run(written: Mapping[str, Any]) -> dict[str, Any]:
     """A script run's deliverable with its texts masked, and each one that changed named in
     `altered`: a report that is not the exact answer, script or output says so."""
     out = dict(written)
@@ -743,7 +746,7 @@ def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
         )
     written = dict(said["deliverable"])
     if "run" in written:
-        written = _masked_run(written)
+        written = masked_run(written)
     whole: dict[str, Any] = masked({"outcome": "drafted", "head": head, "deliverable": written})
     if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
         return whole
@@ -1515,6 +1518,37 @@ def _start(
     return child
 
 
+def _erase(top: pathlib.Path, keep: Sequence[str] = ()) -> bool:
+    """Remove everything in the directory `top` but the names in `keep`; whether it is gone."""
+    for entry in top.iterdir():
+        if entry.name in keep:
+            continue
+        with contextlib.suppress(OSError):
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+                continue
+            entry.chmod(0o700)  # what is in a directory its maker closed is removed too
+            for at, names, _ in os.walk(entry):
+                for path in (pathlib.Path(at, name) for name in names):
+                    if not path.is_symlink():
+                        path.chmod(0o700)
+            shutil.rmtree(entry)
+    return all(entry.name in keep for entry in top.iterdir())
+
+
+def _erase_run(work: pathlib.Path) -> bool:
+    """Remove what a script run's draft and its script left, once their processes are gone and
+    however the agent command ended, killed too: the clone, the agent's homes and the script put
+    to be run. Any of them may hold the script as written, with a value its report masks. Nothing
+    reads them after: push takes the draft from the sentinel. Whether all of it is gone."""
+    placed = os.environ.get(SCRIPT_DIR_ENV)
+    try:
+        gone = _erase(work, (SENTINEL, USE_SOCKET))
+        return (not placed or _erase(pathlib.Path(placed))) and gone
+    except OSError:  # never in the way of sealing the result (R5)
+        return False
+
+
 class AttestedOutput:
     """The standard output of one child process, as only that process wrote it.
 
@@ -2113,6 +2147,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
             # where the agent's paths and links exist, and sealed with the answer: push, in its
             # own container, could not resolve them (sy-build-own-clone-need).
             need = _classified(brief, status, answer, work / CLONE_DIR)
+            if brief.get("script") and not _erase_run(work) and status == "0":
+                status = "with files of the script run that could not be removed"
             sealed = {
                 "status": status,
                 "answer": answer,

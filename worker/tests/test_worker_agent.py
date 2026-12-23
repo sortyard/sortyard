@@ -266,6 +266,10 @@ class Case(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         }
+        # The memory-backed volume a script run's Job mounts for its script.
+        self.memory = pathlib.Path(tempfile.mkdtemp(dir="/dev/shm", prefix="worker-agent-test-"))
+        self.addCleanup(shutil.rmtree, self.memory, ignore_errors=True)
+        self.env["SORTYARD_SCRIPT_DIR"] = str(self.memory)
         (self.tmp / "codex-requirements.toml").write_text(
             (WORKER / "codex-requirements.toml").read_text().replace("/work/", f"{self.work}/")
         )
@@ -976,15 +980,97 @@ class Design(Case):
             SORTYARD_BRIEF=str(brief),
             FAKE_CODEX_SCRIPT="1",
         )
+        self.assertEqual(list(self.memory.iterdir()), [])  # however the run ended
         lines = done.stdout.strip().splitlines()
         return done, json.loads(lines[-1])["deliverable"] if lines else None
+
+    def holding(self, value):
+        """The files of the workspace that hold `value`."""
+        files = [f for f in self.work.rglob("*") if f.is_file()]
+        return [str(f) for f in files if value.encode() in f.read_bytes()]
+
+    def test_a_script_is_run_from_memory_and_only_its_masked_text_is_said(self):
+        # R10: the script may hold a value the report masks. It is on no disk while it runs, and
+        # neither the answer (sealed on the workspace, copied to the log) nor the errors say it.
+        value = "hunter2-in-the-source"
+        script = (
+            f"#!/bin/bash\napi_key={value}\ncase $0 in {self.memory}/*) echo in memory;; esac\n"
+            f"grep -rl hunter2-in-the- {self.work} 2>/dev/null\necho ran\n"
+        )
+        done, made = self.draft_script(script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(made["output"], "in memory\nran\n")
+        self.assertEqual(made["script"], script.replace(value, "***"))
+        self.assertEqual(made["altered"], {"script": ["masked"]})
+        self.assertEqual(made["run"]["script_sha256"], hashlib.sha256(script.encode()).hexdigest())
+        self.assertNotIn(value, done.stdout + done.stderr)
+        self.assertEqual(self.holding(value), [])
+        done, made = self.draft_script(script, answer=" ")  # refused, and shown
+        self.assertEqual((done.returncode, made), (1, None))
+        self.assertIn("api_key=***", done.stderr)
+        self.assertNotIn(value, done.stderr)
+
+    def test_a_script_stopped_while_it_runs_is_gone(self):
+        brief = self.log / "script-brief.json"
+        brief.write_text(json.dumps({"mode": "draft", "script": True}))
+        self.checkout("draft")
+        script = "#!/bin/bash\ntouch began\nsleep 600\n"
+        written = {"artifact": "report", "answer": "10", "script": script}
+        env = self.agent_env(
+            "draft",
+            "answer",
+            FAKE_CLAUDE_MODE="review",
+            FAKE_CLAUDE_ANSWER=json.dumps({"deliverable": written}),
+            SORTYARD_BRIEF=str(brief),
+            FAKE_CODEX_SCRIPT="1",
+        )
+        with subprocess.Popen(
+            self.agent_argv("draft", "50"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=self.clone,
+            env=env,
+        ) as running:
+            running.stdin.write(brief_text("draft"))
+            running.stdin.close()
+            until = time.monotonic() + 30
+            while not (self.clone / "began").exists() and time.monotonic() < until:
+                time.sleep(0.02)
+            there = [f.read_text() for f in self.memory.iterdir()]
+            running.send_signal(signal.SIGTERM)
+            said, complained = running.stdout.read(), running.stderr.read()
+            status = running.wait(timeout=20)
+        self.assertEqual(there, [script])
+        self.assertEqual((status, said), (128 + signal.SIGTERM, ""), complained)
+        self.assertEqual(list(self.memory.iterdir()), [])
+
+    def test_a_script_run_needs_a_memory_backed_place_for_its_script(self):
+        for where in ("", str(self.tmp / "none"), "/proc"):
+            with self.subTest(where=where):
+                self.env["SORTYARD_SCRIPT_DIR"] = where
+                done, made = self.draft_script("#!/bin/bash\necho 10\n")
+                self.assertEqual((done.returncode, made), (1, None))
+                self.assertIn("no memory-backed directory for the script", done.stderr)
+                self.assertFalse(self.claude_ran())
+
+    @needs_sandbox
+    def test_a_script_writes_nothing_beside_the_workspace_on_disk(self):
+        name = f"left-by-{self.tmp.name}"
+        self.addCleanup(pathlib.Path("/var/tmp", name).unlink, missing_ok=True)
+        done, made = self.draft_script(
+            f"#!/bin/bash\necho x > /var/tmp/{name} || echo refused\nmktemp >/dev/null && echo ok\n"
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(made["output"].splitlines()[-2:], ["refused", "ok"])
 
     def test_a_script_runs_output_is_what_this_command_saw_the_script_print(self):
         # sortyard sy-adhoc-script-runs: the model gives the answer and the script; the output and
         # the record of the run are this command's, whatever the model claims.
         script = (
             "#!/bin/bash\necho 10; echo oops >&2; ls; echo $((6*7)) > made.txt; cat made.txt\n"
-            "env | grep -c -e ^CODEX_AUTH_JSON= -e ^CLAUDE_CODE_OAUTH_TOKEN=\nexit 3\n"
+            "env | grep -c -e ^CODEX_AUTH_JSON -e ^CLAUDE_CODE_OAUTH_TOKEN\nexit 3\n"
         )
         done, made = self.draft_script(
             script, "leave-answer", output="11", run={"exit": 0}, altered={}, note="x"

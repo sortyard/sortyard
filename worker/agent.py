@@ -47,7 +47,9 @@ delivery-review the brief at SORTYARD_BRIEF) executes code: its commands may wri
              {"deliverable":{"artifact":..,"answer":..,"script":..}}. The output is never the
              model's word: this command then runs that exact script once, in estate-sandbox and in
              the clone as it was, and adds what it printed (`output`, bounded as it is read), the
-             record of the run (`run`) and what of the parts is not verbatim (`altered`).
+             record of the run (`run`) and what of the parts is not verbatim (`altered`). The
+             script is on disk nowhere once this ends: it is run from memory-backed storage
+             (SORTYARD_SCRIPT_DIR), and the answer printed is masked as the report is.
 
 In build and fix Claude Code loads only its user settings (from the agent home), none from the
 repository, and no MCP server: those are programs Claude Code would start itself. Every command
@@ -140,7 +142,7 @@ import tempfile
 import time
 import tomllib
 import zoneinfo
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -152,9 +154,12 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.providers import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
+from sortyard.redaction import masked  # noqa: E402  (the path is checked first)
 from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
     SCRIPT_CAPTURE,
+    SCRIPT_DIR_ENV,
     AttestedOutput,
+    masked_run,
     script_output,
 )
 
@@ -222,6 +227,7 @@ CODEX_SCRIPT_ARGS = tuple(
 # The seconds of a script run's limit kept for this command's own run of the script (at most a
 # quarter of the limit), and of those the seconds left to report it (at most a twentieth).
 SCRIPT_RESERVE, SCRIPT_REPORT = 300.0, 15.0
+TMPFS_MAGIC = 0x01021994  # <linux/magic.h>: statfs(2)'s type of memory-backed storage
 # The worker Job's deadline is the limit of the state the item is in, and the shortest is 30
 # minutes (sortyard src/sortyard/kernel/item_states.toml: reviewing, and the lowest tier of
 # building and fixing). A limit given here (--limit, ESTATE_AGENT_LIMIT) is at most 1500 s: the
@@ -509,6 +515,8 @@ CLAUDE_ARGS = (
 SANDBOX = "/usr/local/bin/estate-sandbox"
 # Writable in the sandbox when they exist, beside the clone and the sandbox's own directories.
 SYSTEM_TMP = ("/tmp", "/var/tmp", "/dev/shm")
+# Of those, what a script run's script may write: the others are on disk and outlive its run.
+SCRIPT_TMP = ("/dev/shm",)
 # A fix round reproduces the failed checks by running the CI job's steps (sortyard/sortyard#95).
 # sortyard/sortyard's CI job `test` runs beside a Postgres 16 service and with helm, and those
 # tests skip without them; the image carries both, and estate-ci-services (ci_services.py) starts
@@ -1237,14 +1245,14 @@ def sandbox_program() -> str:
     return program
 
 
-def claude_env(home: pathlib.Path) -> dict[str, str]:
+def claude_env(home: pathlib.Path, shared_tmp: tuple[str, ...] = SYSTEM_TMP) -> dict[str, str]:
     # Claude Code (build, fix) never holds the review's Codex login.
     env = {k: v for k, v in os.environ.items() if k not in (*DROPPED_ENV, CODEX_AUTH_ENV)}
     runner, shared = sandbox_dirs(home)
     writable = [pathlib.Path.cwd(), runner, shared]
     writable += [
         pathlib.Path(path)
-        for path in SYSTEM_TMP
+        for path in shared_tmp
         if os.path.isdir(path) and not str(home).startswith(path.rstrip("/") + "/")
     ]
     env.update(
@@ -1947,7 +1955,8 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     own answer (`ANSWER_LINES`). A script run's draft may also execute code (`script_run`), and
     the script it delivers is run here, for its output (`with_run`)."""
     script, until = mode == "draft" and script_run(), time.monotonic() + limit
-    if script:  # before the model's time is spent: no sandbox, no run
+    if script:  # before the model's time is spent: no sandbox or no place for it, no run
+        script_dir()
         check_sandbox(script_env(agent_home()), "the scripts this command runs")
         reserve = min(SCRIPT_RESERVE, limit / 4)
         until, limit = until - min(SCRIPT_REPORT, limit / 20), limit - reserve
@@ -1980,7 +1989,7 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     ):
         raise AgentError(f"the {mode} agent changed the repository; its answer is not used")
     if reason := (spec_error(answer) if mode == "spec" else design_error(mode, answer, script)):
-        print(answer, file=sys.stderr, flush=True)
+        print(masked(answer) if script else answer, file=sys.stderr, flush=True)
         raise AgentError(reason)
     print(with_run(answer, head, until) if script else answer, flush=True)
     return 0
@@ -1989,15 +1998,17 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
 def with_run(answer: str, head: str, until: float) -> str:
     """A script run's `answer` (a valid one) with the evidence of its script, which this command
     runs: a deliverable of the model's artifact, answer and script, and of this command's own
-    `output`, `run` and `altered`. Whatever else the model put there is left out."""
-    lines = answer.rstrip().splitlines()
-    written = json.loads(lines[-1]).get("deliverable")
+    `output`, `run` and `altered`. Whatever else the model said is left out. The worker seals
+    what is printed here on the workspace's disk and copies it to the Job's log, so it is masked
+    first, as the report is (`masked_run`): the script as it ran is in neither."""
+    last = json.loads(answer.rstrip().splitlines()[-1])
+    written = last.get("deliverable")
     if not isinstance(written, dict):  # needs-direction: nothing to run
-        return answer
+        return json.dumps(masked({"needs-direction": last["needs-direction"]}))
     fresh_clone(head)
     said = {key: written.get(key) for key in ("artifact", "answer", "script")}
     evidence = run_script(written["script"], until - time.monotonic())
-    return "\n".join([*lines[:-1], json.dumps({"deliverable": {**said, **evidence}})])
+    return json.dumps(masked({"deliverable": masked_run({**said, **evidence})}))
 
 
 def fresh_clone(head: str) -> None:
@@ -2011,12 +2022,43 @@ def fresh_clone(head: str) -> None:
 
 def script_env(home: pathlib.Path) -> dict[str, str]:
     """The environment estate-sandbox runs a script in: that of the commands Claude Code starts,
-    with no model credential at all, and a home and shared directory made anew."""
+    with no model credential at all, a home and shared directory made anew, and none of the
+    system's temporary directories that are on disk (`SCRIPT_TMP`): what it writes is beneath
+    the workspace, which the worker clears when this command has ended."""
     for made in sandbox_dirs(home):
         shutil.rmtree(made)
-    env = claude_env(home)
+    env = claude_env(home, SCRIPT_TMP)
     env.pop(TOKEN_ENV, None)
     return env
+
+
+def script_dir() -> pathlib.Path:
+    """Where the script is put to be run: the memory-backed volume the Job mounts for it (R10).
+    A script may hold a value the report masks, so it is never put on a disk: with no such
+    directory, or one nothing can be run from, there is no run."""
+    where = os.environ.get(SCRIPT_DIR_ENV, "")
+    found = ctypes.create_string_buffer(256)  # struct statfs: its first word is the type
+    failed = not where or ctypes.CDLL(None).statfs(os.fsencode(where), found)
+    if failed or int.from_bytes(found.raw[:8], sys.byteorder) != TMPFS_MAGIC:
+        raise AgentError(f"{SCRIPT_DIR_ENV} names no memory-backed directory for the script")
+    if os.statvfs(where).f_flag & os.ST_NOEXEC:
+        raise AgentError(f"nothing can be run from the directory {SCRIPT_DIR_ENV} names")
+    return pathlib.Path(where)
+
+
+@contextlib.contextmanager
+def staged(source: bytes) -> Iterator[pathlib.Path]:
+    """`source` as a program in `script_dir`, gone again however the block ends."""
+    placed = script_dir() / "run"
+    placed.unlink(missing_ok=True)
+    try:
+        with os.fdopen(os.open(placed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb") as file:
+            file.write(source)
+        yield placed
+    except OSError as error:
+        raise AgentError(f"the script could not be run ({type(error).__name__})") from None
+    finally:
+        placed.unlink(missing_ok=True)
 
 
 def run_script(script: str, limit: float) -> dict[str, Any]:
@@ -2026,12 +2068,14 @@ def run_script(script: str, limit: float) -> dict[str, Any]:
     everything it printed, how many bytes that was, and its exit status, null when it was stopped
     at the limit) and `altered` (why the output is not verbatim). A script that fails is evidence
     too: the delivery review judges it."""
-    env = script_env(agent_home())
-    placed = pathlib.Path(env["ESTATE_RUNNER_HOME"]) / "script" / "run"
-    placed.parent.mkdir()
     source = script.encode("utf-8", "replace")
-    placed.write_bytes(source)
-    placed.chmod(0o700)
+    with staged(source) as placed:
+        return run_staged(placed, source, limit)
+
+
+def run_staged(placed: pathlib.Path, source: bytes, limit: float) -> dict[str, Any]:
+    """`run_script` for the program at `placed`, whose text is `source`."""
+    env = script_env(agent_home())
     adopt_orphans()
     child = subprocess.Popen(
         [env["CLAUDE_CODE_SHELL_PREFIX"], shlex.quote(str(placed))],
@@ -2261,7 +2305,9 @@ def main(argv: list[str] | None = None) -> int:
             return spec(brief, auth, args.limit, args.mode)
         return work(args.mode, brief, args.model, args.limit)
     except AgentError as error:
-        print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)
+        # Masked too: it may quote the end of what the model said, a script run's script in it.
+        said = masked(scrub(f"estate-agent: {args.mode} failed: {error}"))
+        print(said, file=sys.stderr, flush=True)
         if isinstance(error, Capacity):  # the worker reads this last line (SORTYARD-258)
             print(json.dumps({"capacity": {"reset": error.reset}}), flush=True)
         if isinstance(error, Refused) and args.mode == "review":  # the worker reads this line

@@ -2022,7 +2022,9 @@ for box in range(120000):
 """
 # It prints what its author left in a file, which is no evidence of anything.
 ENDS = ("delivered", "escalated")
-COPY = "#!/usr/bin/env python3\nprint(open('prepared.txt').read())\n"
+# It also holds a value that the report masks.
+VALUE = "hunter2-in-the-source"
+COPY = f"#!/usr/bin/env python3\napi_key = '{VALUE}'\nprint(open('prepared.txt').read())\n"
 
 
 @requires_postgres
@@ -2037,8 +2039,9 @@ def test_a_script_run_is_delivered_with_its_script_and_output_once_they_match(
     leaves out part of what was asked, and accepts the one that is complete: getItem then gives the
     report, and no branch or pull request was made. A second job, whose answer contradicts the
     output and whose revision is a script that only copies a file its author left, is never
-    delivered: a person decides. The request declaring a credential hold is refused noncode-holds
-    and no Job runs."""
+    delivered: a person decides. That script holds a value the report masks, and once its Job has
+    ended the value is in no file and no log of it. The request declaring a credential hold is
+    refused noncode-holds and no Job runs."""
     drafts = [
         ["The most are in box 12.", COUNT],
         ["The most are in box 12; there are 40000 widgets.", COUNT],
@@ -2114,6 +2117,13 @@ def test_a_script_run_is_delivered_with_its_script_and_output_once_they_match(
             assert undelivered["review"]["disposition"] == "unaccepted"
             assert undelivered["run"]["exit"] == 1
             assert "No such file or directory: 'prepared.txt'" in undelivered["output"]
+            assert undelivered["script"] == COPY.replace(f"'{VALUE}'", "***")
+            assert undelivered["altered"]["script"] == ["masked"]
+            left = [f for f in (tmp_path / "jobs").rglob("*") if f.is_file()]
+            assert [f for f in left if f.name == "agent-done"]
+            assert not [f for f in left if VALUE.encode() in f.read_bytes()]
+            lines = [line for kept in w.cluster.printed.values() for _, line in kept]
+            assert lines and not [line for line in lines if VALUE in line]
             assert not w.repo.pulls and dict(w.repo.refs) == refs
 
     asyncio.run(scenario())

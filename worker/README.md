@@ -398,6 +398,15 @@ execution requires bubblewrap"). What differs from build and fix:
   `output_bytes`, `exit`) and `altered` to the deliverable. Up to 300 s of the limit
   (`SCRIPT_RESERVE`) are kept for this; a script still running then is stopped, with `exit` null
   and what it printed kept. The kernel refuses a script run's report without this evidence.
+- **The script as written is on no disk once the run has ended.** It may hold a value the report
+  masks. It is run from `SORTYARD_SCRIPT_DIR`, a memory-backed volume (`medium: Memory`) that only
+  the agent container of a script run's draft mounts, and is removed however the run ends
+  (`staged`); with no such directory (it must be tmpfs, and not `noexec`) nothing is run, the model
+  neither. The answer, which the entry point seals on `/work` and copies to the log, is printed
+  masked (`masked_run`) with nothing else the model said, and errors are masked too. The script may
+  write the clone, its new home and `/dev/shm`, not `/tmp` or `/var/tmp`. When the agent command has
+  ended, killed too, the entry point removes all of `/work` but its own sentinel and socket
+  (`_erase_run`): the clone, and the homes the draft and the script wrote copies in.
 - **The process tree, the time limit, the attested output** (`AttestedOutput`) and the checks
   after the run (HEAD and tracked files unchanged, the clone's git configuration sealed) are the
   same as Claude Code's. The `codex` on PATH is the npm package's `bin/codex.js`, which execs the

@@ -1865,6 +1865,39 @@ def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: path
     assert not (repo / "work.txt").exists()
 
 
+@pytest.mark.parametrize("killed", [False, True])
+def test_nothing_a_script_runs_job_wrote_outlives_its_agent_command(
+    tmp_path: pathlib.Path, killed: bool
+) -> None:
+    """R10, sy-adhoc-script-runs: the draft and its script may leave a copy of the script as
+    written, unmasked. Once the agent command has ended, killed too, the clone, the agent's homes
+    and the script put to be run are gone; only the sealed answer is there."""
+    code = f"""
+import json, os, pathlib, signal
+work = pathlib.Path(os.environ["SORTYARD_WORKDIR"])
+shut = work / "runner-home" / "tmp" / "shut"
+shut.mkdir(parents=True)
+places = [pathlib.Path("tried.py"), pathlib.Path(".git/objects/tried"), shut / "copy"]
+for place in [*places, pathlib.Path(os.environ["SORTYARD_SCRIPT_DIR"]) / "run"]:
+    place.write_text("the-value")
+(work / "link").symlink_to({str(tmp_path / "outside")!r})
+shut.chmod(0)
+if {killed}:
+    os.kill(os.getpid(), signal.SIGKILL)
+print(json.dumps({{"needs-direction": "which?"}}))
+"""
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "kept").write_text("not the Job's")
+    bare = make_remote(tmp_path)
+    draft = brief(bare, "draft", [sys.executable, "-c", code], script=True)
+    status, text = run_worker(tmp_path / "job", draft)  # it holds the script's volume empty
+    assert (status, json.loads(text)["outcome"]) == (
+        (1, "failed") if killed else (0, "needs-direction")
+    )
+    assert [p.name for p in (tmp_path / "job" / "work").iterdir()] == [entry.SENTINEL]
+    assert (tmp_path / "outside" / "kept").exists()
+
+
 def test_the_agents_seconds_count_from_the_clone_and_its_grace_fits_the_margin(
     tmp_path: pathlib.Path,
 ) -> None:

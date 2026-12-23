@@ -3798,6 +3798,33 @@ def test_a_script_runs_jobs_get_no_secret_of_the_lane() -> None:
             assert read == {"CODEX_AUTH_JSON"} | wanted, (mode, script)
 
 
+def test_only_a_script_runs_draft_has_a_memory_backed_place_for_its_script() -> None:
+    """R10, sy-adhoc-script-runs: the script is put to be run in a volume that is in memory and
+    in the agent container alone, and that container is told where."""
+    from sortyard.lane.worker import SCRIPT_DIR, STAGE_LABEL, manifest
+    from sortyard.services import worker
+
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON"]}
+    config = WorkerConfig(agents=AGENTS)
+    for mode, script in (("draft", True), ("draft", False), ("delivery-review", True)):
+        job = manifest("j", LANE, config, 60, {STAGE_LABEL: mode}, chosen, script=script)
+        pod = job["spec"]["template"]["spec"]
+        mounted = {
+            c["name"]
+            for c in [*pod["initContainers"], *pod["containers"]]
+            if SCRIPT_DIR in {m["mountPath"] for m in c["volumeMounts"]}
+        }
+        told = {
+            c["name"]
+            for c in pod["containers"]
+            if {"name": worker.SCRIPT_DIR_ENV, "value": SCRIPT_DIR} in c["env"]
+        }
+        volumes = [v["emptyDir"]["medium"] for v in pod["volumes"] if v["name"] == "script"]
+        wanted = mode == "draft" and script
+        assert mounted == told == ({"agent"} if wanted else set()), (mode, script)
+        assert volumes == (["Memory"] if wanted else []), (mode, script)
+
+
 def test_a_script_runs_parts_are_kept_only_with_the_evidence_of_their_run() -> None:
     from sortyard.lane.worker import OUTPUT_LIMIT, deliverable_parts
     from sortyard.services.worker import SCRIPT_OUTPUT
