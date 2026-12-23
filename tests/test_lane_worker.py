@@ -3798,21 +3798,78 @@ def test_a_script_runs_jobs_get_no_secret_of_the_lane() -> None:
             assert read == {"CODEX_AUTH_JSON"} | wanted, (mode, script)
 
 
-def test_a_script_runs_parts_are_kept_exact_and_its_output_bounded() -> None:
-    from sortyard.lane.worker import OUTPUT_LIMIT, bounded_output, deliverable_parts
+def test_a_script_runs_parts_are_kept_only_with_the_evidence_of_their_run() -> None:
+    from sortyard.lane.worker import OUTPUT_LIMIT, deliverable_parts
+    from sortyard.services.worker import SCRIPT_OUTPUT
 
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    assert OUTPUT_LIMIT == SCRIPT_OUTPUT
     spec = {**NONCODE_SPEC, "mode": "script"}
-    parts = {"answer": "10", "script": "print(10)\n", "output": "10\n"}
+    texts = {"answer": "10", "script": "print(10)\n", "output": "10\n"}
+    digests = {"script_sha256": digest(texts["script"]), "output_sha256": digest("10\n")}
+    run = {**digests, "output_bytes": 3, "exit": 0}
+    parts: dict[str, Any] = {**texts, "run": run, "altered": {}}
     assert deliverable_parts(spec, {"artifact": "memo", **parts}) == parts
     assert deliverable_parts(NONCODE_SPEC, {"text": "x", **parts}) == {"text": "x"}
-    for bad in ({"script": " "}, {"script": "a\x00"}, {"answer": "\ud800"}, {"output": None}):
-        assert deliverable_parts(spec, {**parts, **bad}) is None, bad
-    assert bounded_output("a\x00\ud800") == "a\ufffd\ufffd"
-    assert bounded_output("x" * OUTPUT_LIMIT) == "x" * OUTPUT_LIMIT
-    cut = bounded_output("é" * OUTPUT_LIMIT)
-    assert OUTPUT_LIMIT - 1 <= len(cut.encode()) <= OUTPUT_LIMIT
-    assert cut.endswith(f"é\n[output truncated: it was {2 * OUTPUT_LIMIT} bytes]")
-    assert bounded_output(cut) == cut
+    masked = {**parts, "output": "***", "altered": {"output": ["masked"]}}
+    assert deliverable_parts(spec, masked) == masked
+    bad: list[dict[str, Any]] = [
+        {"script": " "},
+        {"script": "a\x00"},
+        {"answer": "\ud800"},
+        {"output": None},
+        {"output": "x" * (OUTPUT_LIMIT + 1), "altered": {"output": ["truncated"]}},
+        {"run": None},  # a model's own word for its output
+        {"run": {**run, "exit": "0"}},
+        {"script": "print(11)\n"},  # not the script that ran
+        {"output": "11\n"},  # not what it printed
+        {"output": "11\n", "altered": {"output": ["tidied"]}},
+        {"altered": None},
+    ]
+    for wrong in bad:
+        assert deliverable_parts(spec, {**parts, **wrong}) is None, wrong
+
+
+def test_a_scripts_output_says_how_it_differs_from_what_was_printed() -> None:
+    """Whatever changes a text of the report is named in `altered`, and the text delivered is one
+    no later masking (an item read's) changes again."""
+    from sortyard.redaction import masked
+    from sortyard.services.worker import SCRIPT_OUTPUT, _noncode_result, script_output
+
+    assert script_output(b"10\n", 3, False) == ("10\n", [])
+    assert script_output("\ufffd é".encode(), 6, False) == ("\ufffd é", [])
+    assert script_output(b"a\x00\xff", 3, False) == ("a\ufffd\ufffd", ["replaced"])
+    said = b"status: password = unavailable"
+    assert script_output(said, len(said), False) == ("status: password = ***", ["masked"])
+    assert script_output(b"x" * SCRIPT_OUTPUT, SCRIPT_OUTPUT, False)[1] == []
+    whole = "é".encode() * SCRIPT_OUTPUT
+    cut, why = script_output(whole[:-1], len(whole), True)  # kept to the middle of a character
+    counted = f"\n[output truncated: it was {len(whole)} bytes]"
+    assert why == ["truncated"] and cut.endswith("é" + counted)
+    assert SCRIPT_OUTPUT - 1 <= len(cut.encode()) <= SCRIPT_OUTPUT
+    marker = f"\n[output truncated: it was {SCRIPT_OUTPUT * 2} bytes]"
+    for tail in ("password =", "Authorization: Bearer abcdefgh1234 ", "ghp_" + "a" * 36):
+        # A credential, or its name, that the cut goes through or stops at.
+        for back in range(0, len(tail) + 1, 5):
+            start = "x " * SCRIPT_OUTPUT
+            text = start[: SCRIPT_OUTPUT - len(marker) - back] + " " + tail + start
+            data = text.encode()[: SCRIPT_OUTPUT * 2]
+            got, _ = script_output(data, SCRIPT_OUTPUT * 2, False)
+            assert got.endswith(marker) and masked(got) == got, (tail, back)
+            assert "ghp_" not in got, back
+
+    draft: dict[str, Any] = {
+        "artifact": "report",
+        "answer": "x",
+        "script": "token = 'abc'",
+        "output": "1",
+    }
+    draft |= {"run": {}, "altered": {"output": ["truncated"]}}
+    kept = _noncode_result("draft", json.dumps({"deliverable": draft}), "a" * 40)["deliverable"]
+    assert kept["script"] == "token = ***"
+    assert kept["altered"] == {"output": ["truncated"], "script": ["masked"]}
 
 
 def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:

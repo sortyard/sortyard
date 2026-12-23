@@ -54,7 +54,14 @@ from tests.api_harness import WS, Api, Response, running_api
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 from tests.fake_jobs import FakeCluster
 from tests.verify_table import verify_table_text
-from tests.worker_harness import DIGEST, agent_command, make_remote, remote_head, run_worker
+from tests.worker_harness import (
+    DIGEST,
+    agent_command,
+    estate_agent,
+    make_remote,
+    remote_head,
+    run_worker,
+)
 
 REPO = "walwarden/app"
 OTHER_REPO = "walwarden/infra"  # declared by the lane; not on GitHub until a test puts it there
@@ -437,6 +444,8 @@ async def world(
                     cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": "codex-login"})
                     for mode, act in acts.items():
                         (tmp_path / f"{mode}.action").write_text(act)
+                    if any(act.startswith("estate-agent:") for act in acts.values()):
+                        estate_agent(tmp_path)
                     script = agent_command(tmp_path, "", "x")[1]
                     run = 'exec "$1" "$2" "$3/$0.json" "$(cat "$3/$0.action")"'
                     argv = ["sh", "-c", run, "{stage}", sys.executable, script, str(tmp_path)]

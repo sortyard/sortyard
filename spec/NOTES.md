@@ -237,7 +237,8 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   it is stored) and the stored version the writer read, required to save over a stored view (409
   otherwise). Views have no §3 schema: they are `sortyard.console_view` rows (migration 0007).
 - `mode` (`createAdhocJob`): `script` for a script run, whose report is an answer, the script that
-  gave it and the script's output (sy-adhoc-script-runs). It is kept as the item spec's `mode`.
+  gave it and the script's output, with the worker's record of the run (`run`) and what of them is
+  not verbatim (`altered`) (sy-adhoc-script-runs). It is kept as the item spec's `mode`.
 - `prompt`, `base_view_id` (`createViewRequest`): a request for a console view, in words, and the
   view (stored or built-in) it changes, absent or null for a new view. View requests have no §3
   schema: they are `sortyard.console_view_request` rows (migration 0051), answered by the kernel's

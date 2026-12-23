@@ -150,6 +150,7 @@ result is written; the termination log unless set).
 from __future__ import annotations
 
 import base64
+import codecs
 import contextlib
 import ctypes
 import fcntl
@@ -662,11 +663,65 @@ def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
     )
 
 
+#: The bound of a script run's output as delivered, its truncation marker included (the lane's
+#: `OUTPUT_LIMIT`; a test holds them equal), and the bytes of it the agent command keeps while the
+#: script runs: more, so that a credential the cut goes through is seen whole and masked first.
+SCRIPT_OUTPUT, SCRIPT_CAPTURE = 32768, 32768 + 65536
+
+
+def _settled(text: str) -> str:
+    """`text` masked until masking it again changes nothing, so that no later reader's masking
+    (every item read's) alters it without a notice."""
+    for _ in range(5):
+        if (again := str(masked(text))) == text:
+            break
+        text = again
+    return text
+
+
+def script_output(kept: bytes, total: int, more: bool) -> tuple[str, list[str]]:
+    """What a script printed, as its report carries it, and why that is not verbatim: `replaced`
+    (bytes that are no text the database can store became U+FFFD), `masked` (credential-shaped
+    text became ***), `truncated` (cut at `SCRIPT_OUTPUT` bytes, with a marker). `kept` is the
+    start of the `total` bytes it printed, all of them unless `more`."""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text = decoder.decode(kept, final=not more).replace("\0", "\ufffd")
+    held = len(decoder.getstate()[0])  # of a character `kept` ends in the middle of
+    why = ["replaced"] if text.encode() != kept[: len(kept) - held] else []
+    if (safe := _settled(text)) != text:
+        why.append("masked")
+    if not more and len(safe.encode()) <= SCRIPT_OUTPUT:
+        return safe, why
+    marker = f"\n[output truncated: it was {total} bytes]"
+    cut = safe.encode()[: SCRIPT_OUTPUT - len(marker)].decode(errors="ignore")
+    # A name the cut leaves last (`password =`) would make the marker its value: cut before it.
+    while cut and masked(cut + marker) != cut + marker:
+        words = cut.rstrip().rsplit(None, 1)
+        cut = words[0] if len(words) == 2 else ""
+    return cut + marker, [*why, "truncated"]
+
+
+def _masked_run(written: Mapping[str, Any]) -> dict[str, Any]:
+    """A script run's deliverable with its texts masked, and each one that changed named in
+    `altered`: a report that is not the exact answer, script or output says so."""
+    out = dict(written)
+    given = written.get("altered")
+    altered = dict(given) if isinstance(given, Mapping) else {}
+    for part in ("answer", "script", "output"):
+        text = written.get(part)
+        if isinstance(text, str) and (safe := _settled(text)) != text:
+            out[part] = safe
+            said = altered.get(part)
+            altered[part] = [*(said if isinstance(said, list) else []), "masked"]
+    return {**out, "altered": altered}
+
+
 def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
     """The non-code workflow's result in the agent's answer (sy-noncode-delivery-jobs), or
     `WorkerError` when its last line is not one the mode answers. A draft:
     `{"deliverable": {"artifact": .., "text": ..}}` (printed whole to the Job's log, its digest in
-    the message, when too big for it) or `{"needs-direction": "<why>"}`. A delivery review:
+    the message, when too big for it) or `{"needs-direction": "<why>"}`. A script run's carries the
+    record of its run (`run`), and says which of its texts masking changed. A delivery review:
     `{"delivery-review": "accepted" | "revise" | "unaccepted", "reason": ..}`. The kernel judges
     what it says."""
     said = _last_json(answer)
@@ -686,9 +741,10 @@ def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
         raise WorkerError(
             'the draft answer is neither {"deliverable": ..} nor {"needs-direction": ..}'
         )
-    whole: dict[str, Any] = masked(
-        {"outcome": "drafted", "head": head, "deliverable": dict(said["deliverable"])}
-    )
+    written = dict(said["deliverable"])
+    if "run" in written:
+        written = _masked_run(written)
+    whole: dict[str, Any] = masked({"outcome": "drafted", "head": head, "deliverable": written})
     if len(json.dumps(whole).encode()) <= RESULT_BUDGET:
         return whole
     return Whole(

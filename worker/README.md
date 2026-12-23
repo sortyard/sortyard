@@ -384,10 +384,20 @@ execution requires bubblewrap"). What differs from build and fix:
   and ephemeral (in-memory) auth is set only through the app server, never by `codex exec`.
 - **A script run's draft executes code** (`draft` with `script` in the brief, sortyard
   sy-adhoc-script-runs): `-s workspace-write` with `sandbox_workspace_write.network_access=true`
-  (`CODEX_SCRIPT_ARGS`) in place of `-s read-only`, so its commands may write the clone and the
-  temporary directories and reach the network the Job may. It is the same sandbox otherwise, and
+  and `sandbox_workspace_write.exclude_slash_tmp=true` (`CODEX_SCRIPT_ARGS`) in place of
+  `-s read-only`, so its commands may write the clone and `$TMPDIR` (in the agent home) and reach
+  the network the Job may. It is the same sandbox otherwise, and
   the managed deny_read of the login applies to it as to every non-full-access mode. Every other
   mode, the delivery review of a script run included, stays read-only.
+- **A script run's output is this command's evidence, not the model's word** (`run_script`). The
+  model delivers an answer and a script. Once Codex has ended and everything it started is gone,
+  `estate-agent` puts the clone back as it was (`fresh_clone`: no file the draft left), makes a new
+  home, and runs that exact text once in `estate-sandbox`, with no model credential. It reads
+  standard output and error as one, keeping only the start (`SCRIPT_CAPTURE`) however much is
+  printed, and adds `output` (at most 32768 bytes), `run` (`script_sha256`, `output_sha256`,
+  `output_bytes`, `exit`) and `altered` to the deliverable. Up to 300 s of the limit
+  (`SCRIPT_RESERVE`) are kept for this; a script still running then is stopped, with `exit` null
+  and what it printed kept. The kernel refuses a script run's report without this evidence.
 - **The process tree, the time limit, the attested output** (`AttestedOutput`) and the checks
   after the run (HEAD and tracked files unchanged, the clone's git configuration sealed) are the
   same as Claude Code's. The `codex` on PATH is the npm package's `bin/codex.js`, which execs the

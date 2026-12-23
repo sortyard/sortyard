@@ -43,8 +43,11 @@ design-review gets the brief with the clone at the base. design answers with the
              HEAD or changed tracked file, exits non-zero. The kernel judges the answer.
 draft        The non-code workflow: Codex, as for design. The draft of a script run (`script` in
 delivery-review the brief at SORTYARD_BRIEF) executes code: its commands may write the clone and
-             the temporary directories and use the network (CODEX_SCRIPT_ARGS), and its answer is
-             {"deliverable":{"artifact":..,"answer":..,"script":..,"output":..}}.
+             $TMPDIR and use the network (CODEX_SCRIPT_ARGS), and its answer is
+             {"deliverable":{"artifact":..,"answer":..,"script":..}}. The output is never the
+             model's word: this command then runs that exact script once, in estate-sandbox and in
+             the clone as it was, and adds what it printed (`output`, bounded as it is read), the
+             record of the run (`run`) and what of the parts is not verbatim (`altered`).
 
 In build and fix Claude Code loads only its user settings (from the agent home), none from the
 repository, and no MCP server: those are programs Claude Code would start itself. Every command
@@ -121,11 +124,13 @@ import base64
 import contextlib
 import ctypes
 import fnmatch
+import hashlib
 import json
 import math
 import os
 import pathlib
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -147,7 +152,11 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.providers import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
-from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
+from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
+    SCRIPT_CAPTURE,
+    AttestedOutput,
+    script_output,
+)
 
 TOKEN_ENV = MODEL_CREDENTIAL_ENV[0]  # "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
@@ -192,17 +201,27 @@ CODEX_ARGS = (
     "-",
 )
 # A script run's draft (sortyard sy-adhoc-script-runs) executes code: the same command, but its
-# commands may write the clone and the temporary directories and reach the network. Still Codex's
-# own sandbox: the login stays unreadable to them (CODEX_REQUIREMENTS holds in this mode too).
+# commands may write the clone and $TMPDIR and reach the network. Not /tmp: the script this command
+# runs afterwards can read that, and nothing the draft wrote may reach it. Still Codex's own
+# sandbox: the login stays unreadable to them (CODEX_REQUIREMENTS holds in this mode too).
 CODEX_SCRIPT_ARGS = tuple(
     word
     for arg in CODEX_ARGS
     for word in (
-        ("workspace-write", "-c", "sandbox_workspace_write.network_access=true")
+        (
+            "workspace-write",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+        )
         if arg == "read-only"
         else (arg,)
     )
 )
+# The seconds of a script run's limit kept for this command's own run of the script (at most a
+# quarter of the limit), and of those the seconds left to report it (at most a twentieth).
+SCRIPT_RESERVE, SCRIPT_REPORT = 300.0, 15.0
 # The worker Job's deadline is the limit of the state the item is in, and the shortest is 30
 # minutes (sortyard src/sortyard/kernel/item_states.toml: reviewing, and the lowest tier of
 # building and fixing). A limit given here (--limit, ESTATE_AGENT_LIMIT) is at most 1500 s: the
@@ -1308,8 +1327,8 @@ def kill_tree(child: subprocess.Popen[bytes]) -> None:
         time.sleep(0.05)
 
 
-def check_sandbox(env: Mapping[str, str]) -> str:
-    """Claude Code is not started unless the sandbox for what it runs can be made here; the
+def check_sandbox(env: Mapping[str, str], what: str = "the commands Claude Code starts") -> str:
+    """Nothing is started unless the sandbox for `what` can be made here; the
     kind of sandbox it is (`estate-sandbox --check`)."""
     try:
         done = subprocess.run(
@@ -1324,9 +1343,9 @@ def check_sandbox(env: Mapping[str, str]) -> str:
     said = done.stdout.decode("utf-8", "replace").strip()
     if done.returncode != 0 or not said:
         reason = tail(done.stderr.decode("utf-8", "replace")) or f"exit {done.returncode}"
-        raise AgentError(f"no sandbox for the commands Claude Code would start: {reason}")
+        raise AgentError(f"no sandbox for {what}: {reason}")
     print(
-        f"estate-agent: the commands Claude Code starts run sandboxed: {scrub(said)}",
+        f"estate-agent: {what} run sandboxed: {scrub(said)}",
         file=sys.stderr,
         flush=True,
     )
@@ -1903,7 +1922,7 @@ ANSWER_LINES = {
 
 
 SCRIPT_ANSWER_LINE = (
-    '{"deliverable":{"artifact":"...","answer":"...","script":"...","output":"..."}} or '
+    '{"deliverable":{"artifact":"...","answer":"...","script":"..."}} or '
     '{"needs-direction":"<why>"}'
 )
 
@@ -1925,8 +1944,13 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     """Run Codex on an ask (the spec stage, SY-DEC-045): it reads the repository at the base and
     answers with the item's spec of record, or why the ask needs a person; read-only, like a
     review (I74). The design workflow's two modes (SY-DEC-046) run the same way, each with its
-    own answer (`ANSWER_LINES`). A script run's draft may also execute code (`script_run`)."""
-    script = mode == "draft" and script_run()
+    own answer (`ANSWER_LINES`). A script run's draft may also execute code (`script_run`), and
+    the script it delivers is run here, for its output (`with_run`)."""
+    script, until = mode == "draft" and script_run(), time.monotonic() + limit
+    if script:  # before the model's time is spent: no sandbox, no run
+        check_sandbox(script_env(agent_home()), "the scripts this command runs")
+        reserve = min(SCRIPT_RESERVE, limit / 4)
+        until, limit = until - min(SCRIPT_REPORT, limit / 20), limit - reserve
     head = git("rev-parse", "--verify", "HEAD^{commit}")
     tracked = git("status", "--porcelain", "--untracked-files=no")
     prompt = "\n".join(
@@ -1936,7 +1960,8 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
             f"The clone is checked out, detached, at the base ({head}).",
             "You may read any file, write new files in the clone or $TMPDIR, run code and use the "
             "network. Do not change a tracked file, do not commit, and do not check out anything "
-            "else."
+            f"else. You are stopped {reserve:g} s before the deadline above: that time is kept for "
+            "the run of your script."
             if script
             else "You may read any file and run the tests. Do not edit, create or delete files, "
             "do not commit, and do not check out anything else.",
@@ -1957,8 +1982,117 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
     if reason := (spec_error(answer) if mode == "spec" else design_error(mode, answer, script)):
         print(answer, file=sys.stderr, flush=True)
         raise AgentError(reason)
-    print(answer, flush=True)
+    print(with_run(answer, head, until) if script else answer, flush=True)
     return 0
+
+
+def with_run(answer: str, head: str, until: float) -> str:
+    """A script run's `answer` (a valid one) with the evidence of its script, which this command
+    runs: a deliverable of the model's artifact, answer and script, and of this command's own
+    `output`, `run` and `altered`. Whatever else the model put there is left out."""
+    lines = answer.rstrip().splitlines()
+    written = json.loads(lines[-1]).get("deliverable")
+    if not isinstance(written, dict):  # needs-direction: nothing to run
+        return answer
+    fresh_clone(head)
+    said = {key: written.get(key) for key in ("artifact", "answer", "script")}
+    evidence = run_script(written["script"], until - time.monotonic())
+    return "\n".join([*lines[:-1], json.dumps({"deliverable": {**said, **evidence}})])
+
+
+def fresh_clone(head: str) -> None:
+    """The clone as it was before the draft: every tracked file at `head`, written again whatever
+    the index says of it, and nothing else. So a script's output comes from the script delivered
+    and never from a file beside it that nobody is shown."""
+    git_dir().joinpath("index").unlink(missing_ok=True)
+    git("reset", "--quiet", "--hard", head)
+    git("clean", "--quiet", "-ffdx")
+
+
+def script_env(home: pathlib.Path) -> dict[str, str]:
+    """The environment estate-sandbox runs a script in: that of the commands Claude Code starts,
+    with no model credential at all, and a home and shared directory made anew."""
+    for made in sandbox_dirs(home):
+        shutil.rmtree(made)
+    env = claude_env(home)
+    env.pop(TOKEN_ENV, None)
+    return env
+
+
+def run_script(script: str, limit: float) -> dict[str, Any]:
+    """Run `script` once, as a program of its own in estate-sandbox and in the clone, for at most
+    `limit` seconds, and give the evidence of that one run: `output` (standard output and error
+    as one, bounded while it is read: `script_output`), `run` (the digests of the script and of
+    everything it printed, how many bytes that was, and its exit status, null when it was stopped
+    at the limit) and `altered` (why the output is not verbatim). A script that fails is evidence
+    too: the delivery review judges it."""
+    env = script_env(agent_home())
+    placed = pathlib.Path(env["ESTATE_RUNNER_HOME"]) / "script" / "run"
+    placed.parent.mkdir()
+    source = script.encode("utf-8", "replace")
+    placed.write_bytes(source)
+    placed.chmod(0o700)
+    adopt_orphans()
+    child = subprocess.Popen(
+        [env["CLAUDE_CODE_SHELL_PREFIX"], shlex.quote(str(placed))],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+    assert child.stdout is not None
+    pipe = child.stdout.fileno()
+    kept, total, digest = b"", 0, hashlib.sha256()
+
+    def read(wait: float) -> bool | None:
+        """Take what is there within `wait` seconds: None for nothing, False at the end."""
+        nonlocal kept, total
+        if not select.select([pipe], [], [], wait)[0]:
+            return None
+        piece = os.read(pipe, 65536)
+        digest.update(piece)
+        total += len(piece)
+        kept += piece[: SCRIPT_CAPTURE - len(kept)]
+        return bool(piece)
+
+    until, more, stopped = time.monotonic() + limit, True, False
+    try:
+        while child.poll() is None and not stopped:
+            if _STOPS["signum"]:
+                raise Stopped(_STOPS["signum"])
+            if not more:
+                time.sleep(0.02)
+            elif read(max(0.0, min(SLICE, until - time.monotonic()))) is False:
+                more = False  # it closed its output and runs on
+            stopped = time.monotonic() >= until and child.poll() is None
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        kill_tree(child)
+        if descendants():
+            raise Outlived("processes the script started outlived it; nothing is kept")
+    drained = time.monotonic() + REAP
+    while more and time.monotonic() < drained and read(0.0):  # what was queued when it ended
+        pass
+    child.stdout.close()
+    code = child.returncode
+    clean = kept
+    for form in _FORMS:  # before the output is cut
+        clean = clean.replace(form, b"***")
+    output, altered = script_output(clean, total, total > len(kept))
+    if clean != kept and "masked" not in altered:
+        altered = ["masked", *altered]
+    return {
+        "output": output,
+        "run": {
+            "script_sha256": hashlib.sha256(source).hexdigest(),
+            "output_sha256": digest.hexdigest(),
+            "output_bytes": total,
+            "exit": None if stopped else code if code >= 0 else 128 - code,
+        },
+        "altered": {"output": altered} if altered else {},
+    }
 
 
 def spec_error(answer: str) -> str:
@@ -2000,8 +2134,9 @@ def design_error(mode: str, answer: str, script: bool = False) -> str:
     if mode == "draft":
         written = said.get("deliverable")
         if isinstance(written, dict):
-            parts = ("answer", "script", "output") if script else ()
-            missing = [part for part in parts if not isinstance(written.get(part), str)]
+            parts = ("answer", "script") if script else ()
+            missing = [p for p in parts if not str(written.get(p) or "").strip()]
+            missing += [p for p in parts if p not in missing and not isinstance(written[p], str)]
             return f"the deliverable has no {', '.join(missing)}" if missing else ""
         return 'the draft answer is neither {"deliverable": {..}} nor {"needs-direction": "<why>"}'
     if isinstance(said.get("needs-direction"), str) and said["needs-direction"].strip():

@@ -75,6 +75,8 @@ if os.environ.get("FAKE_CODEX_SCRIPT"):  # a script run's draft: CODEX_SCRIPT_AR
         "workspace-write",
         "-c",
         "sandbox_workspace_write.network_access=true",
+        "-c",
+        "sandbox_workspace_write.exclude_slash_tmp=true",
     ]
 
 
@@ -626,6 +628,9 @@ def play_it():
         print(dump, file=sys.stderr)
         tail = os.environ.get("FAKE_CLAUDE_ANSWER", "")
         answer(dump + ("\n" + tail if tail else ""))
+    if play == "leave-answer":  # a script run's draft that leaves files, tracked by none
+        pathlib.Path("left.txt").write_text("left by the draft\n")
+        answer(os.environ["FAKE_CLAUDE_ANSWER"])
     if play == "answer":
         answer(os.environ["FAKE_CLAUDE_ANSWER"])
     if play == "tamper":

@@ -961,36 +961,126 @@ class Design(Case):
                 self.assertEqual(done.returncode, 1)
                 self.assertEqual(done.stdout, "")
 
-    def test_a_script_runs_draft_executes_code_and_answers_in_three_parts(self):
-        # sortyard sy-adhoc-script-runs: only a draft whose mounted brief says `script`.
-        written = {"artifact": "report", "answer": "10", "script": "print(10)", "output": "10"}
-        whole = json.dumps({"deliverable": written})
-        partial = json.dumps({"deliverable": {"artifact": "report", "text": "10"}})
+    def draft_script(self, script, play="answer", limit="20", **claimed):
+        """A script run's draft whose model delivers `script`: the finished command, and the
+        deliverable on its last line."""
+        written = {"artifact": "report", "answer": "10", "script": script, **claimed}
         brief = self.log / "script-brief.json"
         brief.write_text(json.dumps({"mode": "draft", "script": True}))
-        given = {"SORTYARD_BRIEF": str(brief), "FAKE_CODEX_SCRIPT": "1"}
         self.checkout("draft")
-        done = self.run_mode("draft", "answer", FAKE_CLAUDE_ANSWER=whole, **given)
+        done = self.run_mode(
+            "draft",
+            play,
+            limit=limit,
+            FAKE_CLAUDE_ANSWER="I ran it.\n" + json.dumps({"deliverable": written}),
+            SORTYARD_BRIEF=str(brief),
+            FAKE_CODEX_SCRIPT="1",
+        )
+        lines = done.stdout.strip().splitlines()
+        return done, json.loads(lines[-1])["deliverable"] if lines else None
+
+    def test_a_script_runs_output_is_what_this_command_saw_the_script_print(self):
+        # sortyard sy-adhoc-script-runs: the model gives the answer and the script; the output and
+        # the record of the run are this command's, whatever the model claims.
+        script = (
+            "#!/bin/bash\necho 10; echo oops >&2; ls; echo $((6*7)) > made.txt; cat made.txt\n"
+            "env | grep -c -e ^CODEX_AUTH_JSON= -e ^CLAUDE_CODE_OAUTH_TOKEN=\nexit 3\n"
+        )
+        done, made = self.draft_script(
+            script, "leave-answer", output="11", run={"exit": 0}, altered={}, note="x"
+        )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_fake_accepted()
         argv = json.loads((self.log / "argv.json").read_text())
         self.assertEqual(argv, list(agent.CODEX_SCRIPT_ARGS))
-        self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]), json.loads(whole))
-        done = self.run_mode("draft", "answer", FAKE_CLAUDE_ANSWER=partial, **given)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("the deliverable has no answer, script, output", done.stderr)
+        printed = "10\noops\nREADME.md\nhello.txt\nvendor\n42\n0\n"  # no left.txt
+        digest = lambda text: hashlib.sha256(text.encode()).hexdigest()  # noqa: E731
+        self.assertEqual(
+            made,
+            {
+                "artifact": "report",
+                "answer": "10",
+                "script": script,
+                "output": printed,
+                "run": {
+                    "script_sha256": digest(script),
+                    "output_sha256": digest(printed),
+                    "output_bytes": len(printed),
+                    "exit": 3,
+                },
+                "altered": {},
+            },
+        )
+
+    @needs_sandbox
+    def test_a_script_runs_in_the_sandbox_with_a_new_home(self):
+        kept = self.work / "agent-home"
+        script = f'#!/bin/bash\nls -A "$HOME/tmp"\nls {kept} >/dev/null 2>&1 || echo hidden\n'
+        done, made = self.draft_script(script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(made["output"], "hidden\n")
+
+    def test_a_scripts_output_is_bounded_as_it_is_read_and_its_credential_hidden(self):
+        script = (
+            f"#!{sys.executable}\nimport sys\nprint('{CODEX_TOKEN[:9]}' + '{CODEX_TOKEN[9:]}')\n"
+            "for _ in range(300): sys.stdout.write('é' * 32768)\n"
+        )
+        done, made = self.draft_script(script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn(CODEX_TOKEN, done.stdout)
+        self.assertLess(len(done.stdout), 1 << 20)
+        self.assertEqual(made["altered"]["output"][-1], "truncated")
+        self.assertLessEqual(len(made["output"].encode()), 32768)
+        self.assertIn(
+            f"[output truncated: it was {made['run']['output_bytes']} bytes]", made["output"]
+        )
+        self.assertGreater(made["run"]["output_bytes"], 300 * 65536)
+
+    def test_a_script_that_does_not_end_is_stopped_and_what_it_printed_is_kept(self):
+        for script in (
+            "#!/bin/bash\necho begun\nsleep 600\n",
+            "#!/bin/bash\necho begun\nexec >&- 2>&-\nsleep 600\n",
+        ):
+            with self.subTest(script=script):
+                began = time.monotonic()
+                done, made = self.draft_script(script, limit="8")
+                self.assertLess(time.monotonic() - began, 20)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((made["output"], made["run"]["exit"]), ("begun\n", None))
+
+    def test_a_script_run_needs_an_answer_a_script_and_a_sandbox(self):
+        for script, claimed in (("", {}), (["ls"], {}), ("ls", {"answer": " "})):
+            with self.subTest(script=script):
+                done, made = self.draft_script(script, **claimed)
+                self.assertEqual((done.returncode, made), (1, None))
+                self.assertIn("the deliverable has no ", done.stderr)
+        refusing = self.tmp / "bin" / "no-sandbox"
+        refusing.write_text("#!/bin/sh\nexit 1\n")
+        refusing.chmod(0o755)
+        self.env["ESTATE_AGENT_SANDBOX"] = str(refusing)
+        (self.log / "argv.json").unlink()
+        done, made = self.draft_script("ls")
+        self.assertEqual((done.returncode, made), (1, None))
+        self.assertIn("no sandbox for the scripts this command runs", done.stderr)
+        self.assertFalse(self.claude_ran())  # the model neither
+
+    def test_only_a_script_runs_draft_executes_code(self):
         # Its delivery review, and a draft of another brief, stay read-only.
+        brief = self.log / "script-brief.json"
+        partial = json.dumps({"deliverable": {"artifact": "report", "text": "10"}})
         for mode, answer in (
             ("delivery-review", json.dumps({"delivery-review": "accepted"})),
             ("draft", partial),
         ):
             with self.subTest(mode=mode):
+                self.checkout(mode)
                 brief.write_text(json.dumps({"mode": mode, "script": mode != "draft"}))
                 done = self.run_mode(
                     mode, "answer", FAKE_CLAUDE_ANSWER=answer, SORTYARD_BRIEF=str(brief)
                 )
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assert_fake_accepted()
+                self.assertEqual(done.stdout.strip(), answer)
 
     def test_a_design_given_a_model_is_refused_and_never_runs_codex(self):
         self.checkout("design")

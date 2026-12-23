@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import os
 import pathlib
@@ -2010,26 +2011,49 @@ def test_a_runner_refusal_commits_nothing_and_the_entry_admits_on_its_own_lane()
 
 # sy-adhoc-script-runs: an ad-hoc job marked as a script run.
 SCRIPT_JOB = {"project_id": "proj-a", "lane": "walwarden", "mode": "script"}
-COUNT = "for box in range(4000):\n    print('box', box)\nprint('total', 4000 * 10)\n"
+# Its output is over the 1 MiB of an agent's answer the worker keeps, and one line of it is
+# credential-shaped.
+COUNT = """#!/usr/bin/env python3
+print("most: box 12")
+print("widgets: 40000")
+print("status: pass" + "word = unavailable")
+for box in range(120000):
+    print("box", box)
+"""
+# It prints what its author left in a file, which is no evidence of anything.
+ENDS = ("delivered", "escalated")
+COPY = "#!/usr/bin/env python3\nprint(open('prepared.txt').read())\n"
 
 
 @requires_postgres
 def test_a_script_run_is_delivered_with_its_script_and_output_once_they_match(
     tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 1-3. A person posts an ad-hoc job with mode script. Its draft Job executes a script;
-    the delivery review, given the script and the output, sends the first answer back, which the
-    output contradicts, and accepts the revision. getItem then gives the answer, the exact script
-    and its output, cut at its bound with a marker, and no branch or pull request was made. The
-    same request declaring a credential hold is refused noncode-holds and no Job runs."""
-    drafts = [["box 9999", COUNT], ["box 12", COUNT]]
-    printed = "".join(f"box {box}\n" for box in range(4000)) + "total 40000\n"
-    assert len(printed) > admission.DESIGN_BYTES
+    """CASE 1-3. A person posts an ad-hoc job with mode script. The image's agent command
+    (worker/agent.py) drafts and reviews it, with only the model scripted: it runs the delivered
+    script itself, so the report's output is what that script printed, whatever the draft claims,
+    cut at its bound with a marker and naming what is not verbatim. The delivery review is given
+    the answer, the script, the output and the record of the run. It sends back an answer that
+    leaves out part of what was asked, and accepts the one that is complete: getItem then gives the
+    report, and no branch or pull request was made. A second job, whose answer contradicts the
+    output and whose revision is a script that only copies a file its author left, is never
+    delivered: a person decides. The request declaring a credential hold is refused noncode-holds
+    and no Job runs."""
+    drafts = [
+        ["The most are in box 12.", COUNT],
+        ["The most are in box 12; there are 40000 widgets.", COUNT],
+        ["The most are in box 12; there are 39999 widgets.", COUNT],
+        ["The most are in box 12; there are 40000 widgets.", COPY],
+    ]
+    head = "most: box 12\nwidgets: 40000\nstatus: password = "
+    rest = "".join(f"box {box}\n" for box in range(120000))
+    printed = f"{head}unavailable\n{rest}"
+    assert len(printed) > 1 << 20
 
     async def scenario() -> None:
         actions = {
-            "draft": "run-scripts:" + json.dumps(drafts),
-            "delivery-review": "review-script",
+            "draft": "estate-agent:draft:" + json.dumps(drafts),
+            "delivery-review": "estate-agent:delivery-review:",
         }
         async with world(tmp_path, adopted=None, actions=actions) as w:
             follow = {"follow": "noncode-stage", "project_id": "proj-a", "reason": "scripts"}
@@ -2045,27 +2069,51 @@ def test_a_script_run_is_delivered_with_its_script_and_output_once_they_match(
             assert w.api.ws("POST", "/adhoc-jobs", "operator", wrong).status == 422
             assert w.states() == {}
 
-            job = {**SCRIPT_JOB, "prompt": "Name a box and count the widgets."}
-            admitted = w.api.ws("POST", "/adhoc-jobs", "operator", job)
-            assert admitted.status == 201, admitted.body
-            item = admitted.body["id"]
+            job = {**SCRIPT_JOB, "prompt": "Which box has the most widgets, and how many are "}
+            job["prompt"] += "there in all? Report: most, widgets."
+            modes = ["draft", "delivery-review", "draft", "delivery-review"]
+
+            async def posted(service: Service, end: str) -> tuple[str, list[dict[str, Any]]]:
+                before = len(w.ran)
+                admitted = w.api.ws("POST", "/adhoc-jobs", "operator", job)
+                assert admitted.status == 201, admitted.body
+                item = admitted.body["id"]
+                await drive(w, service, lambda: w.states().get(item) in ENDS, end)
+                assert w.states()[item] == end
+                ran = w.ran[before:]
+                assert [b["mode"] for b in ran] == modes
+                assert {b["item"] for b in ran} == {item}  # the refused one ran no Job
+                return item, ran
+
             service = Service(w)
             try:
-                await drive(w, service, lambda: w.states().get(item) == "delivered", "delivered")
+                item, ran = await posted(service, "delivered")
+                other, reran = await posted(service, "escalated")
             finally:
                 await service.kill()
 
-            modes = ["draft", "delivery-review", "draft", "delivery-review"]
-            assert [b["mode"] for b in w.ran] == modes
-            assert {b["item"] for b in w.ran} == {item}  # the refused one ran no Job
-            for reviewed in (w.ran[1], w.ran[3]):
-                assert json.dumps(COUNT) in reviewed["text"]
-                assert "[output truncated: " in reviewed["text"]
             report = w.api.ws("GET", f"/items/{item}", "viewer").body["spec"]["deliverable"]
-            assert (report["answer"], report["script"]) == ("box 12", COUNT)
+            assert (report["answer"], report["script"]) == (drafts[1][0], COUNT)
             marker = f"\n[output truncated: it was {len(printed)} bytes]"
             kept = admission.DESIGN_BYTES - len(marker)
-            assert report["output"] == printed[:kept] + marker
+            assert report["output"] == f"{head}***\n{rest}"[:kept] + marker
+            assert report["altered"] == {"output": ["masked", "truncated"]}
+            assert report["run"] == {
+                "script_sha256": hashlib.sha256(COUNT.encode()).hexdigest(),
+                "output_sha256": hashlib.sha256(printed.encode()).hexdigest(),
+                "output_bytes": len(printed),
+                "exit": 0,
+            }
+            for reviewed in (ran[1], ran[3], reran[1]):  # the evidence the reviewer was given
+                for given in (COUNT, marker, report["run"]["output_sha256"]):
+                    assert json.dumps(given)[1:-1] in reviewed["text"]
+            assert "the answer does not give the widgets of the output" in ran[2]["text"]
+            assert "the answer does not give the widgets of the output" in reran[2]["text"]
+
+            undelivered = w.api.ws("GET", f"/items/{other}", "viewer").body["spec"]["deliverable"]
+            assert undelivered["review"]["disposition"] == "unaccepted"
+            assert undelivered["run"]["exit"] == 1
+            assert "No such file or directory: 'prepared.txt'" in undelivered["output"]
             assert not w.repo.pulls and dict(w.repo.refs) == refs
 
     asyncio.run(scenario())

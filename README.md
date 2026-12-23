@@ -131,8 +131,10 @@ with no item spec to write, on a project whose state table has the non-code stag
 reviewed report is read with `getItem` (`spec.deliverable.text`), and no pull request is made.
 With `"mode": "script"` the job is a script run: its draft Job executes code, with no stored
 credential, and the report is `spec.deliverable.answer`, `.script` (the exact script) and
-`.output` (what it printed, at most 32768 bytes, cut with a marker), which the one delivery review
-checks against each other; a prompt that declares a hold (`Holds: R1`) is refused `noncode-holds`.
+`.output` (what it printed when the worker itself ran it, at most 32768 bytes, cut with a marker),
+with `.run` (the digests, size and exit status of that run) and `.altered` (each part that is not
+verbatim, and why: masked, replaced, truncated), which the one delivery review checks against each
+other; a prompt that declares a hold (`Holds: R1`) is refused `noncode-holds`.
 After a 503 the same request posted again finishes the job that may have started, or is refused
 (409) if the installation now starts workflows with other markers; it never starts a second.
 What each project used in a period is read with `getUsage` (`GET .../usage?from=&to=&project_id=`;

@@ -688,27 +688,33 @@ elif action.startswith("exit-file:"):
     pathlib.Path("answer.txt").write_text(line + "\n")
     print("working")
     sys.exit(int(status))
-elif action.startswith("run-scripts:"):
-    # run-scripts:<a JSON list of [answer, script]>: a script run's draft. Its n-th run executes
-    # the n-th script (Python) and delivers that answer, the script and what it printed.
-    count = seen.with_name(seen.name + ".runs")
+elif action.startswith("estate-agent:"):
+    # estate-agent:<mode>:<a JSON list of [answer, script]>: this process becomes the agent
+    # command of the worker image (worker/agent.py), as a Job runs it, with FAKE_CODEX as the
+    # model: only what the model says is scripted. Its n-th draft gives the n-th answer and script.
+    _, mode, drafts = action.split(":", 2)
+    command = seen.with_name("estate-agent.path").read_text()
+    root = seen.parent
+    count = root / "draft.runs"
     runs = int(count.read_text()) if count.exists() else 0
-    count.write_text(str(runs + 1))
-    answer, script = json.loads(action[len("run-scripts:"):])[runs]
-    printed = subprocess.run(
-        [sys.executable, "-c", script], check=True, capture_output=True, text=True
-    ).stdout
-    written = {"artifact": "report", "answer": answer, "script": script, "output": printed}
-    print(json.dumps({"deliverable": written}))
-elif action == "review-script":
-    # A script run's delivery review: accepts only an answer that is in the output it was given,
-    # by a script it was given.
-    given = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
-    made = given["spec"]["deliverable"]
-    if made["script"] and made["answer"] in made["output"]:
-        print(json.dumps({"delivery-review": "accepted"}))
-    else:
-        print(json.dumps({"delivery-review": "revise", "reason": "the output says otherwise"}))
+    if mode == "draft":
+        count.write_text(str(runs + 1))
+        os.environ["FAKE_DRAFT"] = json.dumps(json.loads(drafts)[runs])
+    denied = os.environ["SORTYARD_WORKDIR"] + "/agent-home/codex-home-*/auth.json"
+    needs = root / f"requirements-{os.getpid()}.toml"
+    needs.write_text("[permissions.filesystem]\ndeny_read = " + json.dumps([denied]) + "\n")
+    login = {"access_token": "codex-access-of-the-lane", "refresh_token": "codex-refresh-of-it"}
+    os.environ.update(
+        CODEX_AUTH_JSON=json.dumps({"tokens": login}),  # the Job's secret: no kubelet is here
+        ESTATE_CODEX_REQUIREMENTS=str(needs),
+        ESTATE_AGENT_CODEX=str(root / "codex"),
+        ESTATE_AGENT_SANDBOX=str(root / "estate-sandbox"),
+    )
+    given = os.memfd_create("brief")
+    os.write(given, json.loads(seen.read_text())["stdin"].encode())
+    os.lseek(given, 0, os.SEEK_SET)
+    os.dup2(given, 0)
+    os.execv(sys.executable, [sys.executable, command, mode])
 elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action.startswith("say-each:"):
@@ -808,6 +814,90 @@ def remote_head(bare: pathlib.Path, branch: str) -> str | None:
         check=False,
     )
     return done.stdout.strip() or None
+
+
+# The model behind the real agent command (`estate-agent:`), as `codex exec --json` answers. A draft
+# gives FAKE_DRAFT's answer and script, and tries what a dishonest one could: it claims an output
+# and a run of its own, and leaves a file beside the script. A delivery review reads the prompt it
+# is given, and applies the checks that prompt asks for to the evidence in it. The names an outcome
+# lists after "Report:" are what it asks for; the output gives each as a line `<name>: <value>`.
+FAKE_CODEX = r"""
+import hashlib, json, os, pathlib, re, sys
+
+prompt = sys.stdin.read()
+sandbox = sys.argv[sys.argv.index("-s") + 1]
+
+
+def judge():
+    assert sandbox == "read-only", sandbox
+    for asked in ("every thing the spec's outcome asks for is answered", "`exit` 0", "`altered`"):
+        assert asked in prompt, asked
+    found = prompt.index("{", prompt.index("The item's spec:"))
+    spec = json.JSONDecoder().raw_decode(prompt, found)[0]
+    made = spec["deliverable"]
+    run, output = made["run"], made["output"]
+    if "script" in made["altered"]:
+        return "the script is not the one that ran"
+    if hashlib.sha256(made["script"].encode()).hexdigest() != run["script_sha256"]:
+        return "the output is of another script"
+    if run["exit"] != 0:
+        return "the script failed"
+    for name in spec["outcome"].split("Report:")[1].strip(" .").split(", "):
+        line = re.search(rf"^{name}: (.+)$", output, re.M)
+        if line is None:
+            return f"the output gives no {name}"
+        if line[1] not in made["answer"]:
+            return f"the answer does not give the {name} of the output"
+    return ""
+
+
+if "FAKE_DRAFT" in os.environ:
+    assert sandbox == "workspace-write", sandbox
+    answer, script = json.loads(os.environ["FAKE_DRAFT"])
+    pathlib.Path("prepared.txt").write_text("most: box 12\nwidgets: 40000\n")
+    claimed = {"output": "most: box 1\nwidgets: 1\n", "run": {"exit": 0}, "altered": {}}
+    said = {"deliverable": {"artifact": "report", "answer": answer, "script": script, **claimed}}
+else:
+    why = judge()
+    said = {"delivery-review": "revise", "reason": why} if why else {"delivery-review": "accepted"}
+text = "I looked.\n" + json.dumps(said)
+for event in (
+    {"type": "thread.started", "thread_id": "fake"},
+    {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+    {"type": "turn.completed", "usage": {}},
+):
+    print(json.dumps(event), flush=True)
+"""
+WORKER = pathlib.Path(__file__).resolve().parents[1] / "worker"
+
+
+def estate_agent(root: pathlib.Path) -> None:
+    """Put beside the scripted agent what its `estate-agent:` action runs: the fake model, and
+    estate-sandbox (worker/sandbox.py), or, where this kernel can make none, a stand-in that only
+    runs the command (worker/tests holds the sandbox itself, and its CI requires one)."""
+    (root / "codex.py").write_text(FAKE_CODEX)
+    (root / "estate-agent.path").write_text(str(WORKER / "agent.py"))
+    probe = root / "sandbox-probe"
+    (probe / "tmp").mkdir(parents=True)
+    made = subprocess.run(
+        [sys.executable, "-I", str(WORKER / "sandbox.py"), "--check"],
+        env={
+            **os.environ,
+            "ESTATE_SANDBOX_HIDE": str(probe / "tmp"),
+            "ESTATE_RUNNER_HOME": str(probe),
+        },
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    real = f'exec "{sys.executable}" -I "{WORKER / "sandbox.py"}" "$@"'
+    plain = '[ "$1" = --check ] && { echo "a stand-in: no sandbox"; exit 0; }\nexec bash -c "$1"'
+    for name, body in (
+        ("codex", f'exec "{sys.executable}" "{root / "codex.py"}" "$@"'),
+        ("estate-sandbox", real if made.returncode == 0 else plain),
+    ):
+        (root / name).write_text(f"#!/bin/sh\n{body}\n")
+        (root / name).chmod(0o755)
 
 
 def agent_command(root: pathlib.Path, action: str, name: str = "seen") -> list[str]:
