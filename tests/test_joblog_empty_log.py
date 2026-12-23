@@ -16,6 +16,14 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
+from sortyard.kernel.store import JobLogs
+from sortyard.lane.joblog import LogCollector
+from sortyard.lane.jobs import KubeJobs
+from sortyard.lane.runtime import kept_whole_result
+from sortyard.redaction import masked
+from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -71,12 +79,34 @@ class LostLog:
                 return self.w.cluster._status(500, "InternalError", "the kubelet did not answer")
         return self._log(pod, query)
 
-    def kept(self) -> list[Any]:
-        """What the item's record says of the Job's whole result."""
-        with self.w.connect() as conn:
-            rows = conn.execute("SELECT results FROM sortyard.job_log").fetchall()
-        source = f"{self.job}/{self.pod}"
-        return [row[0][source] for row in rows if source in (row[0] or {})]
+    @property
+    def dispatch(self) -> int:
+        """The dispatch the Job ran for (its name's last part)."""
+        return int(self.job.rsplit("-", 1)[1])
+
+    def refuse(self, *steps: str) -> None:
+        """The kubelet cannot give the logs of these containers of it, and can every other's."""
+        with self.w.cluster._lock:
+            self.w.cluster.unreadable = {(self.pod, step) for step in steps}
+
+    def unavailable(self) -> bool:
+        """Whether the item's record says the result the Job named is unavailable."""
+        return JobLogs(self.w.connect).unavailable(WS, ITEM, self.dispatch, self.job, DIGEST)
+
+    def result(self) -> str | None:
+        """The result the Job named, as the kernel's own reader of it answers (it raises when
+        the result cannot be told)."""
+        cluster, logs = self.w.cluster, JobLogs(self.w.connect)
+        jobs = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        reader = LogCollector(jobs=jobs, logs=logs, stays=lambda: [], mask=masked)
+        return kept_whole_result(self.w.connect, reader, WS, ITEM, self.dispatch, self.job, DIGEST)
+
+    def log(self) -> dict[str, Any]:
+        """The Job's dispatch's log, as the API answers it."""
+        reply = self.w.api.ws("GET", f"/items/{ITEM}/log?dispatch={self.dispatch}", "viewer")
+        assert reply.status == 200, reply.body
+        body: dict[str, Any] = reply.body
+        return body
 
 
 def run(
@@ -112,15 +142,15 @@ async def still_kept(w: World, service: Service, lost: LostLog) -> None:
         assert lost.reads > before
     assert w.states()[ITEM] != "merged"
     assert lost.job in w.cluster.names("job")
-    assert lost.kept() == []
+    assert not lost.unavailable()
 
 
 async def finishes(w: World, service: Service, lost: LostLog) -> None:
     """The item's end is recorded, its Job let go, its result recorded as unavailable."""
     await drive(w, service, lambda: w.states()[ITEM] == "merged", "the item's end recorded", 60)
     assert w.path(ITEM)[-1] == "merged"
-    assert lost.kept() == [{"sha256": DIGEST, "body": None}]
     assert lost.job not in w.cluster.names("job")
+    assert lost.unavailable() and lost.result() is None
 
 
 @requires_postgres
@@ -155,3 +185,35 @@ def test_a_refused_or_failed_read_is_not_an_empty_log(tmp_path: pathlib.Path) ->
         await finishes(w, service, lost)
 
     run(tmp_path, 60, check, refused=True)
+
+
+@requires_postgres
+@pytest.mark.parametrize("step", ["clone", "agent"])
+def test_an_empty_push_log_never_ends_the_log_of_a_container_not_read(
+    tmp_path: pathlib.Path, step: str
+) -> None:
+    """CASE 3, for the Job's other containers. The push log is empty and old, and the log of
+    another container is refused: the dispatch's log is not ended without it and the Job is
+    kept. Once it can be read its lines are in the item's log, and the item ends."""
+
+    async def check(w: World, service: Service, lost: LostLog) -> None:
+        await merges(w, service)
+        lost.refuse(step)
+        w.cluster.write(lost.job, step, "its last words\n")
+        lost.ended(60)
+        for _ in range(2):
+            await service.collect_pass()
+            await service.run_pass()
+        assert lost.unavailable()
+        read = lost.log()
+        assert not read["complete"] and not read["incomplete"]
+        assert not JobLogs(w.connect).collected(WS, ITEM, lost.dispatch, lost.job)
+        assert w.states()[ITEM] != "merged" and lost.job in w.cluster.names("job")
+        lost.refuse()
+        await service.collect_pass()
+        await finishes(w, service, lost)
+        read = lost.log()
+        assert read["complete"] and not read["incomplete"]
+        assert "its last words" in [line["text"] for line in read["lines"]]
+
+    run(tmp_path, 0, check)
