@@ -346,7 +346,7 @@ export function Shell({
             ) : noView ? null : target ? (
               // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
               // and its surface never reads with the new route's parameters.
-              <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} chooseProject={(v) => (
+              <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} chooseProject={(v, params) => (
                 <ChooseProject
                   title={v.title || v.id}
                   projects={projects}
@@ -356,8 +356,9 @@ export function Shell({
                     contentRef.current?.focus();
                   }}
                   onChosen={(id) => {
+                    // The project joins the parameters the address already gave (an item's id), in the route's order.
                     // Replaced, not pushed: Back leaves the view instead of returning to a choice already made.
-                    history.replaceState(null, "", viewPath(v, { project_id: id }) + window.location.search);
+                    history.replaceState(null, "", viewPath(v, { ...params, project_id: id }) + window.location.search);
                     setRoute(routeFromHash());
                   }}
                 />
