@@ -49,6 +49,8 @@ function fakeApi(role: string, broken = false) {
       });
     if (url.startsWith(`${WS}/usage?`)) {
       const query = new URL(url, "http://console").searchParams;
+      if ((query.get("to") ?? "") <= (query.get("from") ?? ""))
+        return Response.json({ type: "about:blank", title: "Bad Request", status: 400, detail: "to is after from" }, { status: 400 });
       return Response.json({
         from: query.get("from"),
         to: query.get("to"),
@@ -56,6 +58,8 @@ function fakeApi(role: string, broken = false) {
           stage("alpha", "building", 2, 30, 1000, 1),
           stage("beta", "building", 3, 80, 40000),
           stage("beta", "reviewing", 1, 15, 2000, 2),
+          stage("beta", "specifying", 0, 0, 0, 1),
+          stage("gamma", "building", 0, 0, 0, 1),
         ],
       });
     }
@@ -118,17 +122,38 @@ test("CASE 2: this week is asked from Monday 00:00, one row a project, which ope
   await usage.findByRole("table");
   expect(asked()).toEqual([new Date(2026, 11, 21).toISOString(), NOW.toISOString()]);
 
-  const beta = ["beta", "4", "1 h 35 min", (42000).toLocaleString()];
-  const alpha = ["alpha", "2", "30 min", (1000).toLocaleString()];
-  expect(rows(usage)).toEqual([beta, alpha]);
-  expect(usage.getByText("3 jobs kept no numbers")).toBeTruthy();
+  const beta = ["beta", "7", "1 h 35 min", (42000).toLocaleString()];
+  const alpha = ["alpha", "3", "30 min", (1000).toLocaleString()];
+  const gamma = ["gamma", "1", "—", "—"]; // its only job kept no numbers
+  expect(rows(usage)).toEqual([beta, alpha, gamma]);
+  expect(usage.getByText("5 jobs kept no numbers")).toBeTruthy();
   fireEvent.click(usage.getByRole("button", { name: "beta" }));
   expect(rows(usage)).toEqual([
     beta,
     ["building", "3", "1 h 20 min", (40000).toLocaleString()],
-    ["reviewing", "1", "15 min", (2000).toLocaleString()],
+    ["reviewing", "3", "15 min", (2000).toLocaleString()],
+    ["specifying", "1", "—", "—"],
     alpha,
+    gamma,
   ]);
+});
+
+test("CASE 2: at the midnight a period starts it is empty, not an error, and choosing it again reads it", async () => {
+  const monday = new Date(2026, 11, 21);
+  vi.setSystemTime(monday);
+  const fn = fakeApi("admin");
+  const asked = () => fn.mock.calls.filter(([u]) => u.startsWith(`${WS}/usage?`)).length;
+  const { usage } = await openUsage();
+  for (const name of ["This week", "Today"]) {
+    fireEvent.click(usage.getByRole("button", { name }));
+    expect(await usage.findByText("No job ended in this period.")).toBeTruthy();
+    expect(usage.queryByRole("alert")).toBeNull();
+  }
+  expect(asked()).toBe(0);
+  vi.setSystemTime(monday.getTime() + 1);
+  fireEvent.click(usage.getByRole("button", { name: "Today" }));
+  await usage.findByRole("table");
+  expect(asked()).toBe(1);
 });
 
 test("CASE 3: a viewer sees the same page", async () => {
@@ -136,7 +161,7 @@ test("CASE 3: a viewer sees the same page", async () => {
   const { accounts, usage } = await openUsage();
   expect(await accounts.findAllByRole("listitem")).toHaveLength(3);
   await usage.findByRole("table");
-  expect(rows(usage).map(([project]) => project)).toEqual(["beta", "alpha"]);
+  expect(rows(usage).map(([project]) => project)).toEqual(["beta", "alpha", "gamma"]);
   expect(fn.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
 });
 

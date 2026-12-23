@@ -18,6 +18,7 @@ const KINDS: Record<string, string> = {
   "byok/openai": "OpenAI API key",
 };
 
+/** getUsage's `jobs` are those that kept numbers; the others that ended are `stays_without_stats`. */
 interface StageUsage {
   project_id: string;
   stage: string;
@@ -26,7 +27,7 @@ interface StageUsage {
   output_tokens: number;
   stays_without_stats: number;
 }
-type Sums = Pick<StageUsage, "jobs" | "duration_ms" | "output_tokens">;
+type Sums = Pick<StageUsage, "jobs" | "duration_ms" | "output_tokens" | "stays_without_stats">;
 
 const PERIODS = [
   { id: "today", label: "Today" },
@@ -51,10 +52,12 @@ function startOf(period: PeriodId, now: Date): Date {
 const problem = (e: unknown) =>
   e instanceof ApiError ? (e.detail ?? `HTTP ${e.status}`) : e instanceof Error ? e.message : String(e);
 
-/** GET `path` when it is set or changes; a late answer to an earlier path is dropped. */
-function useRead<T>(path: string): { data: T | null; error: string | null } {
+/** GET `path` when it is set or changes, nothing when it is null; a late answer to an earlier
+ * path is dropped. */
+function useRead<T>(path: string | null): { data: T | null; error: string | null } {
   const [read, setRead] = useState<{ path: string; data: T | null; error: string | null } | null>(null);
   useEffect(() => {
+    if (path === null) return;
     let alive = true;
     apiGet<T>(path).then(
       (data) => alive && setRead({ path, data, error: null }),
@@ -120,10 +123,11 @@ function agentTime(ms: number): string {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
-/** The numbers of a row; time and tokens are unknown, not zero, when none of its Jobs kept any. */
+/** The numbers of a row: every Job that ended, with or without numbers of its own. Time and tokens
+ * are unknown, not zero, when none of its Jobs kept any. */
 const Numbers = ({ of }: { of: Sums }) => (
   <>
-    <TableCell className="text-right tabular-nums">{of.jobs.toLocaleString()}</TableCell>
+    <TableCell className="text-right tabular-nums">{(of.jobs + of.stays_without_stats).toLocaleString()}</TableCell>
     <TableCell className="text-right tabular-nums">{of.jobs ? agentTime(of.duration_ms) : "—"}</TableCell>
     <TableCell className="text-right tabular-nums">{of.jobs ? of.output_tokens.toLocaleString() : "—"}</TableCell>
   </>
@@ -133,10 +137,12 @@ const Numbers = ({ of }: { of: Sums }) => (
 function byProject(items: StageUsage[]): (Sums & { id: string; stages: StageUsage[] })[] {
   const projects = new Map<string, Sums & { id: string; stages: StageUsage[] }>();
   for (const s of items) {
-    const p = projects.get(s.project_id) ?? { id: s.project_id, jobs: 0, duration_ms: 0, output_tokens: 0, stages: [] };
+    const none = { jobs: 0, duration_ms: 0, output_tokens: 0, stays_without_stats: 0 };
+    const p = projects.get(s.project_id) ?? { id: s.project_id, ...none, stages: [] };
     p.jobs += s.jobs;
     p.duration_ms += s.duration_ms;
     p.output_tokens += s.output_tokens;
+    p.stays_without_stats += s.stays_without_stats;
     p.stages.push(s);
     projects.set(s.project_id, p);
   }
@@ -203,7 +209,11 @@ function ProjectUsage({ base }: { base: string }) {
   };
   const [period, setPeriod] = useState(() => choose("week"));
   const query = new URLSearchParams({ from: period.from.toISOString(), to: period.to.toISOString() });
-  const { data, error } = useRead<{ items: StageUsage[] }>(`${base}/usage?${query}`);
+  // At the midnight a period starts it holds no time yet: no job ended in it, and getUsage
+  // refuses equal bounds, so it is not asked.
+  const empty = period.from >= period.to;
+  const { data, error } = useRead<{ items: StageUsage[] }>(empty ? null : `${base}/usage?${query}`);
+  const items = empty ? [] : data?.items;
   return (
     <Card role="region" aria-label="Usage by project">
       <CardHeader>
@@ -227,8 +237,8 @@ function ProjectUsage({ base }: { base: string }) {
           </span>
         </div>
         {error && <Failed what="The usage" error={error} />}
-        {!data && !error && <Muted>Loading…</Muted>}
-        {data && <Projects items={data.items} />}
+        {!items && !error && <Muted>Loading…</Muted>}
+        {items && <Projects items={items} />}
       </CardContent>
     </Card>
   );
