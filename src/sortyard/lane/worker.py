@@ -3605,15 +3605,15 @@ class Launcher:
                 self._start_command(call, name, work, mint)
             else:
                 self._start(call, name, chosen, work, mint, fresh)
-        except LookupError as error:
-            if MODES[state] != COMMAND or isinstance(error, NoBinding):
-                raise
-            # Sortyard's own words, under a key an item read serves (a `finding` is withheld).
-            return {"outcome": UNRUNNABLE, "detail": {"not_run": str(error)}}
         except drain.Drained:  # a drain started since the look above: held all the same
             return drain.held()
         except NoBinding as unbound:  # R1: the final manifest binds none, or more than one
             return _noncode_person(call, None, str(unbound))
+        except LookupError as error:  # after `NoBinding`, which is one
+            if MODES[state] != COMMAND:
+                raise
+            # Sortyard's own words, under a key an item read serves (a `finding` is withheld).
+            return {"outcome": UNRUNNABLE, "detail": {"not_run": str(error)}}
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
 
