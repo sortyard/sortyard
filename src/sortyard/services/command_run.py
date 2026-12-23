@@ -168,7 +168,7 @@ class _Redactor:
     was cut into reads: an end that may be the start of a value is held until it is known."""
 
     def __init__(self, forms: list[bytes]) -> None:
-        self._forms, self._longest = forms, max(map(len, forms), default=0)
+        self._forms = forms
         self._held, self._covered = b"", 0  # its first `_covered` bytes are a value's already
 
     def feed(self, data: bytes, last: bool = False) -> bytes:
@@ -357,7 +357,8 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     handle, partial = entry._partial(work / LOCK)
     fcntl.flock(handle, fcntl.LOCK_EX)
     os.replace(partial, work / LOCK)
-    log, began, limited, code = _Log(work, _forms(values)), time.monotonic(), False, NOT_RUN
+    log, began, code = _Log(work, _forms(values)), time.monotonic(), NOT_RUN
+    limited = stopped = False
     sys.stdout.flush()
     try:
         child = subprocess.Popen(
@@ -384,7 +385,8 @@ def command(work: pathlib.Path) -> dict[str, Any]:
         relaying.start()
         while child.poll() is None:
             limited = time.monotonic() - began >= seconds
-            if limited or told:
+            stopped = bool(told) and not limited
+            if limited or stopped:
                 _signal(child, signal.SIGTERM)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     child.wait(timeout=grace)
@@ -397,7 +399,6 @@ def command(work: pathlib.Path) -> dict[str, Any]:
         relaying.join(timeout=entry.REAP_SECONDS)
         log.close()
     ran = round(time.monotonic() - began)
-    stopped = bool(told) and not limited
     ended = f"stopped at its limit of {limit / 60:g} minutes" if limited else "ended"
     ended = "stopped, as its pod was told to end" if stopped else ended
     print(f"sortyard-worker: the command {ended}: exit code {code}, {ran} s", flush=True)

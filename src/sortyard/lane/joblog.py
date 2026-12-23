@@ -272,7 +272,10 @@ class LogCollector:
             ended = status is None or (status.phase != RUNNING and status.final)
             running = running or not ended
             if not ended and not stay_open and self._tend is not None:
-                self._tend(tenant, item, name)  # a command's push outlives its stay (R5)
+                try:  # a command's push outlives its stay (R5)
+                    self._tend(tenant, item, name)
+                except Exception as error:  # its log is read all the same; asked again next pass
+                    log.warning("tending %s failed: %s: %s", name, type(error).__name__, error)
             seen: dict[str, list[str]] = {}
             short: list[str] = []
             read = self._read(
