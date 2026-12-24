@@ -65,7 +65,7 @@ print(json.dumps([view_fields.unbound_values(good), view_fields.unbound_values(b
 def test_case_7_the_field_check_runs_from_the_packaged_schemas(tmp_path: pathlib.Path) -> None:
     """With every read of the repository's spec/ refused, unbound_values still checks a view:
     the reader takes the response schemas from the packaged bundle (console/schemas.json)."""
-    good = views.builtin_views()["board"]["spec"]
+    good = views.builtin_views()["requests"]["spec"]
     bad = json.loads(json.dumps(good))
     table = next(
         c

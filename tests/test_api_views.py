@@ -643,6 +643,13 @@ def test_save_case_3_a_board_needs_its_card_and_grouping_fields(save_api: Api) -
         r = save_api.ws("PUT", f"/views/board-{group_by}", "admin", {"title": "B", "spec": good})
         assert r.status == 201, r.body
     assert view_fields.board_card_fields() == ["id", "title", "state"]
+    # A Board's further lists are held to the same fields, and to the owner its columns ask for.
+    several = copy.deepcopy(views.builtin_views()["board"]["spec"])
+    assert view_fields.unbound_values(several) == []
+    next(b for b in several["bindings"] if b["path"] == "/work")["operation"] = "listBacklog"
+    problems = view_fields.unbound_values(several)
+    for name in ("state_kind", "owner"):
+        assert any(p.startswith(f"items/more/1/{name}: ") for p in problems), (name, problems)
     projects = board_view("listItemProjects", "/items/items", "state_kind")
     projects["bindings"][0].pop("params")
     problems = view_fields.unbound_values(projects)
@@ -1375,7 +1382,7 @@ def test_case_1_the_chains_view_validates_and_binds_only_response_fields(
     assert permissions.OPERATIONS["listItems"].method == "GET"
     # Every bound value, at any depth, is a field of the read's 200 response schema.
     assert _unbound_values(view) == []
-    # No owner or age: they are not fields of listItems.
+    # No age: it is not a field of listItems.
     table = next(c for c in components(spec_) if c["component"] == "Table")
     assert [col["key"] for col in table["columns"]] == [
         "id",
@@ -1395,10 +1402,10 @@ def test_case_1_the_chains_view_validates_and_binds_only_response_fields(
         change(next(c for c in components(doc["spec"]) if c["component"] == "Table"), doc)
         return _unbound_values(doc)
 
-    assert broken(lambda t, _: t["columns"].append({"key": "owner", "header": "O", "kind": "text"}))
+    assert broken(lambda t, _: t["columns"].append({"key": "age", "header": "A", "kind": "text"}))
     assert broken(lambda t, _: t["columns"][1].update(header={"@path": "/work/missing"}))
-    assert broken(lambda t, _: t.update(empty={"@path": "/work/items/0/owner"}))
-    assert broken(lambda t, _: t["linkFields"][0].update(field="owner"))
+    assert broken(lambda t, _: t.update(empty={"@path": "/work/items/0/age"}))
+    assert broken(lambda t, _: t["linkFields"][0].update(field="age"))
     assert broken(lambda t, _: t.update(rows={"@path": "/work/next_cursor"}))
     assert broken(lambda t, _: t.update(rows={"@path": "/elsewhere/items"}))
     assert broken(
@@ -2161,7 +2168,7 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
     breaks("oldest_queue", lambda c: c.update(value={"@path": "/today/oldest_open/stale/item_id"}))
     breaks("oldest_work", lambda c: c.update(delta={"@path": "/today/oldest_open/work/owner"}))
     breaks("merged_today", lambda c: c.update(value={"@path": "/today/window/no_such_field"}))
-    breaks("need", lambda c: c["linkFields"].append({"name": "o", "field": "owner"}))
+    breaks("need", lambda c: c["linkFields"].append({"name": "o", "field": "no_such_field"}))
     breaks("decision", lambda c: c.update(empty={"@path": "/decision/no_such_field"}))
 
     # A later updateComponents message the catalog accepts is checked as the first is: one that
@@ -2177,8 +2184,8 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
     merged = {**by_id["merged_today"], "value": {"@path": "/today/window/nonexistent"}}
     breaks_later(merged, "merged_today.*nonexistent")
     need = copy.deepcopy(by_id["need"])
-    need["columns"].append({"key": "owner", "header": "O", "kind": "text"})
-    breaks_later(need, "need.*owner")
+    need["columns"].append({"key": "no_such_field", "header": "O", "kind": "text"})
+    breaks_later(need, "need.*no_such_field")
     age = {**by_id["oldest_work_age"], "value": {"@path": "/today/oldest_open/work/stale"}}
     breaks_later(age, "oldest_work_age.*stale")
 
