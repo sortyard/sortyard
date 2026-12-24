@@ -554,7 +554,8 @@ def _secret(data: bytes, hidden: list[bytes]) -> bool:
 
 def _message(head: str, large: _Left, left: _Left, hidden: list[bytes]) -> bytes:
     """The results commit's message: `head` and the files left out, each by a name no other has
-    (JSON's). It is checked whole, and names no file when it would hold a credential."""
+    (JSON's). It is checked whole: when it would hold a credential it names no file, and when
+    it still would, it is empty."""
 
     def named(path: tuple[str, ...], why: str) -> str:
         secret = _secret(os.fsencode("/".join(path)), hidden)
@@ -566,8 +567,8 @@ def _message(head: str, large: _Left, left: _Left, hidden: list[bytes]) -> bytes
     lines = [named(path, why) for path, why in [*large, *left[:LISTED]]]
     if len(left) > LISTED:
         lines.append(f"- and {len(left) - LISTED} more\n")
-    message = "".join([head, *lines]).encode("utf-8", "replace")
-    return head.encode("utf-8", "replace") if _secret(message, hidden) else message
+    texts = (text.encode("utf-8", "replace") for text in ("".join([head, *lines]), head))
+    return next((text for text in texts if not _secret(text, hidden)), b"")
 
 
 def _quoted(path: tuple[str, ...]) -> bytes:

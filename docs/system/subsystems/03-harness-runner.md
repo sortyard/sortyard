@@ -316,7 +316,8 @@ are left out. What `push` says and reports holds no file's name and no error's t
 sentences, the exit code, the time, the results branch and commit, and how many files were left out
 by why (size, credential, not a regular file, cannot be read). The results commit's message alone
 names them, every one left out for its size, each as a JSON string, so no two files share a name; a
-name that holds a credential is not given, and a message that would still hold one names no file.
+name that holds a credential is not given, and a message that would still hold one names no file, or is
+empty when it would hold one even so.
 The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
 the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
 cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its

@@ -870,8 +870,23 @@ def test_a_message_that_would_spell_a_secret_names_no_file(
     result, bare = ran(tmp_path, script, value, forward=lambda step, line: lines.append(line))
     assert result["left_out"] == ["2 (size)" if large else "2 (not a regular file)"]
     message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
-    assert value not in message and "out/" not in message and "Left out: 2" in message
+    assert value not in message and "out/" not in message
+    # Each line of a secret is one too: a heading of ours that is one leaves no text at all.
+    assert ("Left out: 2" in message) == ("Left out: 2" not in value) == bool(message)
     assert "out/" not in "".join(lines) + json.dumps(result)
+
+
+@pytest.mark.parametrize("value", ["Left out: 1", "Results of", "The command ended"])
+def test_a_message_whose_own_words_are_a_secret_is_empty(
+    tmp_path: pathlib.Path, value: str
+) -> None:
+    """Without the files' names it would hold the secret yet: the results are kept with no text."""
+    script = "mkdir out; echo x > out/x; ln -s /etc/passwd out/link"
+    result, bare = ran(tmp_path, script, value)
+    assert (result["outcome"], result["left_out"]) == ("completed", ["1 (not a regular file)"])
+    branch = result["results_branch"]
+    assert git("log", "-1", "--format=%B", branch, cwd=bare) == ""
+    assert git("show", f"{branch}:out/x", cwd=bare) == "x"
 
 
 def test_a_name_that_holds_a_secret_is_not_given(tmp_path: pathlib.Path) -> None:
