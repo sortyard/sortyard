@@ -2383,13 +2383,13 @@ def _command_outcome(result: Mapping[str, Any], commit: str) -> Payload:
         detail["results_commit"] = result["results_commit"]
     if isinstance(result.get("reason"), str):  # its results were not kept, and why
         detail["reason"] = result["reason"].replace("\x00", "")[:500]
-        # What an item read serves of it: git's own words are withheld there (`reason`).
+        # What an item read serves of it: `reason` is withheld there.
         detail["not_pushed"] = "the results were not kept; the Job's kept log says why"
     if type(result.get("left_out_count")) is int and isinstance(result.get("left_out"), list):
-        detail["left_out_count"] = result["left_out_count"]
+        detail["left_out_count"] = result["left_out_count"]  # and how many by why, with no name
         detail["left_out"] = [str(entry)[:300] for entry in result["left_out"]]
-        if len(detail["left_out"]) < detail["left_out_count"] and "results_commit" in detail:
-            detail["left_out_all"] = "every one is named in the message of the results commit"
+        if "results_commit" in detail:
+            detail["left_out_all"] = "named, where a name can be, in the results commit's message"
     return {"outcome": str(result["outcome"]), "detail": detail}
 
 

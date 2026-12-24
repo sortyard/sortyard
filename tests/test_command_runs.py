@@ -207,12 +207,22 @@ def test_a_command_that_exits_0_is_delivered_with_its_results_on_a_branch(
             assert changed == ["out/given.json", "out/runs/loss.log"]
             files = on_branch(w, branch)
             assert files["out/runs/loss.log"] == "0.5\n0.25"  # ignored by git, kept
-            # What was left out is named, on the item and on the branch.
+            # What was left out is counted on the item, by why, and named on the branch alone.
             message = git("log", "-1", "--format=%B", str(head), cwd=w.bare)
             assert detail["left_out_count"] == 3
-            for name in ("out/weights.bin (size", "out/config.txt (it holds", "out/passwd (not"):
-                assert any(said.startswith(name) for said in detail["left_out"]), detail
-                assert name in message
+            assert sorted(detail["left_out"]) == [
+                "1 (credential)",
+                "1 (not a regular file)",
+                "1 (size)",
+            ]
+            for line in (
+                '- "out/weights.bin" (size: 50000001 bytes, over the 50 MB in all)',
+                '- "out/config.txt" (credential)',
+                '- "out/passwd" (not a regular file)',
+            ):
+                assert line in message.splitlines(), message
+            said = json.dumps(w.api.ws("GET", "/items/RUN-1", "viewer").body)
+            assert not [n for n in ("weights.bin", "config.txt", "passwd") if n in said]
             # CASE 4, as the command saw it: its argv as written, its key, and no credential.
             given = json.loads(files["out/given.json"])
             assert given["argv"] == ["0", "a $(b) c", "extras"] and given["key"] is True
@@ -710,10 +720,7 @@ def test_a_short_secret_is_kept_out_of_the_log_and_the_results(tmp_path: pathlib
     )
     result, bare = ran(tmp_path, script, "q7x9", forward=lambda step, line: lines.append(line))
     assert "***\n" in lines and "cTd4OQ" not in "".join(lines)
-    assert sorted(result["left_out"]) == [
-        "out/encoded (it holds a credential)",
-        "out/plain (it holds a credential)",
-    ]
+    assert result["left_out"] == ["2 (credential)"]
     branch = result["results_branch"]
     assert git("ls-tree", "-r", "--name-only", branch, "out/", cwd=bare) == "out/fine"
 
@@ -769,10 +776,7 @@ def test_a_secrets_name_means_nothing_to_the_containers_of_ours(tmp_path: pathli
     result = json.loads(text)
     assert (status, result["outcome"]) == (0, "completed"), text
     assert started.read_text().split() == ["command"]  # it is loaded where it is given, alone
-    assert sorted(result["left_out"]) == [
-        "out/one (it holds a credential)",
-        "out/two (it holds a credential)",
-    ]
+    assert result["left_out"] == ["2 (credential)"]
     branch = result["results_branch"]
     assert git("ls-tree", "-r", "--name-only", branch, "out/", cwd=bare) == "out/x"
 
@@ -786,10 +790,13 @@ def test_results_that_cannot_be_checked_for_a_secret_are_not_kept(tmp_path: path
     _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: KEY_VALUE)
     result = json.loads(text)
     assert (result["outcome"], result["exit_code"]) == ("command-failed", 0), text
-    assert "the results were not kept" in result["reason"]
-    assert "SORTYARD_CHECK_SECRET_1" in result["reason"] and "results_branch" not in result
+    assert result["reason"] == f"{NOT_KEPT}: a secret to check them for was not given"
+    assert "results_branch" not in result
     (branch,) = results_branches(bare)
     assert_opened(bare, branch, commit)
+
+
+NOT_KEPT = "the results were not kept"
 
 
 def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:
@@ -799,9 +806,9 @@ def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> No
     )
     lines: list[str] = []
     result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
-    assert result["left_out_count"] == 5100 and len(result["left_out"]) == 5
+    assert result["left_out_count"] == 5100 and result["left_out"] == ["5100 (size)"]
     message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
-    assert all(f"- out/big-{n:04}.bin (size" in message for n in range(5100))
+    assert all(f'- "out/big-{n:04}.bin" (size' in message for n in range(5100))
     assert sum(len(line) for line in lines) < 100_000  # the log stays short
 
 
@@ -826,118 +833,114 @@ def test_files_left_out_for_their_size_have_names_of_their_own(tmp_path: pathlib
     result, bare = ran(tmp_path, f'python3 "{tmp_path}/make.py"')
     assert result["left_out_count"] == len(names)
     message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
-    listed = re.findall(r"^- out/(.*) \(size: 50000001 bytes", message, re.MULTILINE)
-
-    def read(shown: str) -> bytes:
-        found = re.findall(rb"\\x([0-9a-f]{2})|\\(\\)|([^\\])", shown.encode())
-        return b"".join(
-            bytes.fromhex(code.decode()) or slash or char for code, slash, char in found
-        )
-
-    assert sorted(map(read, listed)) == sorted(names), listed
-    assert "aé" in listed and "a?" in listed  # what can be read is left as it is
+    listed = re.findall(r'^- (".*") \(size: 50000001 bytes', message, re.MULTILINE)
+    assert sorted(os.fsencode(json.loads(name)) for name in listed) == sorted(
+        b"out/" + name for name in names
+    )
+    assert len(set(listed)) == len(names)
 
 
-#: Each: a secret, and the name of a file that does not hold it but would as it is written.
+#: Each: a secret, and the name of a file that does not hold it, but that the commit's message
+#: would spell it with: escaped, or with what is written around the name.
 SPELLED = {
-    "a control byte": (r"key\x01value", b"key\x01value"),
-    "a byte that is no UTF-8": (r"key\xffvalue", b"key\xffvalue"),
-    "a character not printable": (r"key\xe2\x80\x8bvalue", "key\u200bvalue".encode()),
+    "a control byte": (r"key\u0001value", b"key\x01value"),
+    "a byte that is no UTF-8": (r"key\udcffvalue", b"key\xffvalue"),
     "a doubled backslash": (r"key\\\\value", rb"key\\value"),
-    "a character JSON escapes": (r"key\u00e9value", "key\u00e9value".encode()),
-    "a quote JSON escapes": (r"key\"value", b'key"value'),
-    "the words after the name": ("keyvalue (", b"keyvalue"),
-    "the cut of a long name": ("..." + "k" * 60, b"k" * 250),
+    "a quote": (r"key\"value", b'key"value'),
+    "the words after the name": ('keyvalue" (', b"keyvalue"),
+    "the line before the name": ('Left out: 2\n- "out/a', b"a"),
+    "a line and the next one's name": (')\n- "out/key', b"key"),
 }
 
 
 @pytest.mark.parametrize("large", [True, False], ids=["size", "link"])
 @pytest.mark.parametrize("case", SPELLED)
-def test_no_name_of_a_file_left_out_spells_a_secret(
+def test_a_message_that_would_spell_a_secret_names_no_file(
     tmp_path: pathlib.Path, case: str, large: bool
 ) -> None:
-    """Whatever the reason it is left out for, and wherever it is named: the commit's message,
-    the log and the result. The file beside it keeps its name."""
+    """The commit's message is checked whole. The log and the report name no file at all."""
     value, name = SPELLED[case]
-    assert value.encode() not in name
+    make = "open(p, 'wb').truncate(50_000_001)" if large else "os.symlink('/etc/passwd', p)"
     (tmp_path / "make.py").write_text(
         f"import os\nos.mkdir('out')\nfor name in {[name, b'fine']!r}:\n"
-        + (
-            "    open(b'out/' + name, 'wb').truncate(50_000_001)\n"
-            if large
-            else "    os.symlink('/etc/passwd', b'out/' + name)\n"
-        )
+        f"    p = b'out/' + name\n    {make}\n"
     )
     lines: list[str] = []
     script = f'python3 "{tmp_path}/make.py"'
     result, bare = ran(tmp_path, script, value, forward=lambda step, line: lines.append(line))
-    assert result["left_out_count"] == 2 and len(result["left_out"]) == 2
+    assert result["left_out"] == ["2 (size)" if large else "2 (not a regular file)"]
     message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
-    told = {"message": message, "log": "".join(lines), "result": "\n".join(result["left_out"])}
-    told["result as JSON"] = json.dumps(result)
-    assert [where for where, text in told.items() if value in text] == []
-    assert "- out/fine (" in message and "- out/fine (" in told["log"]
+    assert value not in message and "out/" not in message and "Left out: 2" in message
+    assert "out/" not in "".join(lines) + json.dumps(result)
 
 
-#: Each: a secret that a name completes with what is written around it, `{why}` being the end of
-#: another file's line, and that name. No line of its own is long enough to be told alone.
-ACROSS = {
-    "the message's heading and its first name": ("Left out (3):\n- out/\\", b"\x01key"),
-    "the log's heading and its first name": ("the results:\n- out/\\", b"\x01key"),
-    "a line and the next one's name": ("{why})\n- out/\\", b"\xffkey"),
-    "the quote that opens a name in JSON": (r'"out/\\x01', b"\x01key"),
-    "the bracket before the first name in JSON": (r'["out/\\', b"\x01key"),
-    "a name and the next one in JSON": (r'{why})","out/\\', b"\xffkey"),
-}
-
-
-@pytest.mark.parametrize("large", [True, False], ids=["size", "link"])
-@pytest.mark.parametrize("case", ACROSS)
-def test_no_text_that_names_files_left_out_spells_a_secret_across_them(
-    tmp_path: pathlib.Path, case: str, large: bool
-) -> None:
-    """The message, the log and the result are each checked as the whole text they leave in. A
-    file no secret reaches keeps its name."""
-    value, name = ACROSS[case]
-    value = value.replace("{why}", "50 MB in all" if large else "a regular file")
-    make = (
-        "open(b'out/' + name, 'wb').truncate(50_000_001)"
-        if large
-        else "os.symlink('/etc/passwd', b'out/' + name)"
-    )
-    (tmp_path / "make.py").write_text(
-        f"import os\nos.mkdir('out')\nfor name in {[name, b'fine', b'last']!r}:\n    {make}\n"
-    )
+def test_a_name_that_holds_a_secret_is_not_given(tmp_path: pathlib.Path) -> None:
     lines: list[str] = []
-    script = f'python3 "{tmp_path}/make.py"'
-    result, bare = ran(tmp_path, script, value, forward=lambda step, line: lines.append(line))
-    assert result["left_out_count"] == 3 and len(result["left_out"]) == 3
+    script = 'mkdir out; echo x > "out/$WAREHOUSE_KEY"; ln -s /etc/passwd out/link'
+    result, bare = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
     message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
-    termination = (tmp_path / "job" / "result.json").read_text()
-    told = {"message": message, "log": "".join(lines), "termination message": termination}
-    assert [where for where, text in told.items() if value in text] == []
-    assert "- out/fine (" in message and message.count("\n- ") == 3
-
-
-def test_the_size_of_a_file_left_out_does_not_tell_a_secret(tmp_path: pathlib.Path) -> None:
-    """A size is the command's to choose, as a name is."""
-    lines: list[str] = []
-    script = "mkdir out; truncate -s $WAREHOUSE_KEY out/big; truncate -s 50000001 out/fine"
-    result, bare = ran(tmp_path, script, "73829104", forward=lambda step, at: lines.append(at))
-    message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
-    assert "73829104" not in message + "".join(lines) + json.dumps(result)
-    assert "- out/big (size: over the 50 MB in all)" in message
-    assert "- out/fine (size: 50000001 bytes, over the 50 MB in all)" in message
+    assert "- a file whose name holds a credential (credential)" in message.splitlines()
+    assert '- "out/link" (not a regular file)' in message.splitlines()
+    assert KEY_VALUE not in message + "".join(lines) + json.dumps(result)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
-def test_an_error_that_names_a_file_does_not_tell_its_name(tmp_path: pathlib.Path) -> None:
-    """A folder that can be listed and not entered: the system's error names the file in it."""
+def test_an_error_that_names_a_file_is_reported_in_a_fixed_sentence(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 3: a folder that can be listed and not entered. The system's error names the file."""
     lines: list[str] = []
     script = 'mkdir -p out/shut; echo x > "out/shut/$WAREHOUSE_KEY"; chmod 444 out/shut'
     result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
-    assert "the results were not kept" in result["reason"]
-    assert KEY_VALUE not in json.dumps(result) and KEY_VALUE not in "".join(lines)
+    assert result["reason"] == f"{NOT_KEPT}: they could not be read and committed"
+    said = json.dumps(result) + "".join(lines)
+    assert KEY_VALUE not in said and "shut" not in said
+
+
+def test_a_refused_push_is_reported_in_a_fixed_sentence(tmp_path: pathlib.Path) -> None:
+    """CASE 3: the remote refuses both branches, with words that name a file and hold the key."""
+    hook = tmp_path / "walwarden" / "app.git" / "hooks" / "update"
+    script = (
+        f'mkdir -p "{hook.parent}"; printf "#!/bin/sh\\necho out/x $WAREHOUSE_KEY >&2\\nexit 1\\n"'
+        f' > "{hook}"; chmod +x "{hook}"; mkdir out; echo x > out/x'
+    )
+    lines: list[str] = []
+    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    reason = f"{NOT_KEPT}: neither their branch nor the one beside it took the push"
+    assert (result["outcome"], result["reason"]) == ("command-failed", reason)
+    assert f"sortyard-worker: {reason}\n" in lines
+    said = json.dumps(result) + "".join(lines)
+    assert KEY_VALUE not in said and "out/x" not in said
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["seen-before", "not-seen"])
+def test_an_end_seen_before_the_notice_stands(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, seen: bool
+) -> None:
+    """The pod is told to end just after the worker saw the command end, or just before it."""
+    made = tmp_path / "timed"
+    made.mkdir()
+    notice = "os.kill(os.getpid(), signal.SIGTERM)"
+    (made / "sitecustomize.py").write_text(
+        "import os, signal, subprocess, sys\n"
+        "real = subprocess.Popen.poll\n"
+        "def poll(self):\n"
+        f"    if {not seen} and self.returncode is None:\n"
+        "        os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n"
+        f"        {notice}\n"
+        "    code = real(self)\n"
+        f"    if {seen} and code is not None:\n"
+        f"        {notice}\n"
+        "    return code\n"
+        "if sys.orig_argv[-1] == 'command':\n"
+        "    subprocess.Popen.poll = poll\n"
+    )
+    known = [str(made), *filter(None, [os.environ.get("PYTHONPATH")])]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(known))
+    result, _ = ran(tmp_path, "mkdir out; echo x > out/x")
+    assert result["exit_code"] == 0
+    expected = ("completed", None) if seen else ("command-failed", True)
+    assert (result["outcome"], result.get("stopped")) == expected
 
 
 def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(
@@ -1010,10 +1013,10 @@ def test_results_whose_branch_refuses_them_go_to_one_beside_it_or_to_a_person(
         assert git("show", f"{other}:out/x", cwd=bare) == "x"
     else:
         assert result["outcome"] == "command-failed" and "results_branch" not in result
-        assert "the results were not kept" in result["reason"]
+        why = f"{NOT_KEPT}: neither their branch nor the one beside it took the push"
+        assert result["reason"] == why
         assert remote_head(bare, other) == commit
-        (said,) = [line for line in lines if line.startswith("sortyard-worker: the results were")]
-        assert f"{mine}: git push" in said and f"{other}: git push" in said
+        assert f"sortyard-worker: {why}\n" in lines
 
 
 @requires_postgres
