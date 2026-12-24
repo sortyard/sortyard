@@ -58,6 +58,7 @@ const BoardItem = z
     owner: Text.nullable().optional(),
     state: Text.nullable(),
     state_kind: Text.nullable().optional(),
+    entered_at: Text.nullable().optional(),
     age_seconds: z.union([z.number().int().min(0), path]).nullable().optional(),
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), path]).nullable().optional(),
@@ -78,6 +79,12 @@ const Entry = z
   .strict();
 
 /** The full validators: every constraint of the schema, on the raw component as sent. */
+// Further items of a Board column: those of a value, of an owner, or of both.
+const ALSO = z
+  .object({ value: z.string().optional(), owner: z.string().optional() })
+  .strict()
+  .refine((a) => a.value !== undefined || a.owner !== undefined);
+
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
   Row: strict({ children: z.array(ChildId) }),
@@ -123,8 +130,12 @@ const VALID: Record<string, z.ZodTypeAny> = {
   }),
   Board: strict({
     items: z.union([z.array(BoardItem), path]),
+    more: z.array(path).optional(),
     group_by: z.enum(["state", "state_kind"]),
-    columns: z.array(z.object({ value: Text, title: Text.optional() }).strict()).optional(),
+    columns: z
+      .array(z.object({ value: Text, title: Text.optional(), also: z.array(ALSO).optional() }).strict())
+      .optional(),
+    empty: Text.optional(),
     route: Text.optional(),
     id_param: z.string().regex(PARAM_NAME).optional(),
   }),
@@ -255,18 +266,22 @@ export const BindingStates = createContext<readonly BindingState[]>([]);
 /**
  * What a list component shows when it has no rows: `children` (its empty text) only when the list
  * bound at `of` is known to be empty. Before its binding's answer it is Loading; when the binding
- * failed nothing is said here, as its error already stands above (Guarded).
+ * failed nothing is said here, as its error already stands above (Guarded). `of` may be several
+ * lists (a Board's): Loading while any of them is unanswered, empty only when all are known to be.
  */
 function NoRows({ of, children }: { of: unknown; children: ReactNode }) {
   const states = useContext(BindingStates);
   const failed = useContext(FailedBindings);
-  const p = asObject(of)["@path"];
-  if (typeof p !== "string") return children;
-  if (failed.some((f) => failedAt(f, p))) return null;
-  // The deepest binding at or above the list writes it; with none, those below it do.
-  const above = states.filter((b) => p === b.path || p.startsWith(b.path + "/")).sort((a, b) => b.path.length - a.path.length);
-  const writers = above.length ? above.slice(0, 1) : states.filter((b) => overlaps(p, b.path));
-  return writers.some((b) => !b.answered) ? <span role="status">Loading…</span> : children;
+  const paths = (Array.isArray(of) ? of : [of]).map((o) => asObject(o)["@path"]).filter((p): p is string => typeof p === "string");
+  const read = paths.filter((p) => !failed.some((f) => failedAt(f, p)));
+  const loading = read.some((p) => {
+    // The deepest binding at or above the list writes it; with none, those below it do.
+    const above = states.filter((b) => p === b.path || p.startsWith(b.path + "/")).sort((a, b) => b.path.length - a.path.length);
+    const writers = above.length ? above.slice(0, 1) : states.filter((b) => overlaps(p, b.path));
+    return writers.some((b) => !b.answered);
+  });
+  if (loading) return <span role="status">Loading…</span>;
+  return read.length < paths.length ? null : children;
 }
 
 const ids = (v: unknown) => (Array.isArray(v) ? (v as string[]) : []);
@@ -886,7 +901,10 @@ const strings = (v: unknown): string[] =>
 function BoardCard({ item, href, other }: { item: Resolved; href: string | null; other: string }) {
   const kind = literal(item[other]);
   const owner = literal(item.owner);
-  const age = formatAge(item.age_seconds);
+  // Without its age, the time since it entered its state (none before it, whatever this clock says);
+  // an `entered_at` that is no time is shown as it came.
+  const since = Date.parse(literal(item.entered_at));
+  const age = item.age_seconds != null ? formatAge(item.age_seconds) : Number.isNaN(since) ? literal(item.entered_at) : formatAge(Math.max(0, (Date.now() - since) / 1000));
   const reason = literal(item.reason);
   const blockers = strings(item.blocked_by);
   const body = (
@@ -945,6 +963,7 @@ const BOUND_ITEM = z
     owner: Text.nullable().optional(),
     state: Text.nullable().optional(),
     state_kind: Text.nullable().optional(),
+    entered_at: Text.nullable().optional(),
     age_seconds: z.unknown(),
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
@@ -955,8 +974,10 @@ export const Board = define(
   "Board",
   {
     items: z.union([z.array(BOUND_ITEM), path]),
+    more: z.array(Text).optional(),
     group_by: z.string().optional(),
-    columns: z.array(z.object({ value: Text, title: Text.optional() })).optional(),
+    columns: z.array(z.object({ value: Text, title: Text.optional(), also: z.unknown() })).optional(),
+    empty: Text.optional(),
     route: Text.optional(),
     id_param: z.string().optional(),
   },
@@ -974,16 +995,33 @@ export const Board = define(
   },
 );
 
+// The items of several lists, each once: one that moved between two reads is in both, and is shown
+// where it was entered last.
+function merged(lists: Resolved[][]): Resolved[] {
+  const at = (i: Resolved) => Date.parse(literal(i.entered_at)) || 0;
+  const byId = new Map<string, Resolved>();
+  for (const item of lists.flat()) {
+    const id = literal(item.id);
+    const had = byId.get(id);
+    if (!had || at(item) > at(had)) byId.set(id, item);
+  }
+  return [...byId.values()];
+}
+
 function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved): ReactNode {
   const field = p.group_by === "state_kind" ? "state_kind" : "state";
-  const items = records(p.items);
-  const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
+  const more: unknown[] = Array.isArray(raw.more) ? raw.more : [];
+  const items = more.length ? merged([p.items, ...(Array.isArray(p.more) ? p.more : [])].map(records)) : records(p.items);
+  const sources = [raw.items, ...more];
+  const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title), also: records(c.also) }));
   const columns = listed.map((c) => ({ ...c, items: [] as Resolved[] }));
   for (const item of items) {
     const key = literal(item[field]);
-    let col = columns.find((c) => c.key === key);
+    let col =
+      columns.find((c) => c.also.some((a) => (a.value === undefined || a.value === key) && (a.owner === undefined || a.owner === literal(item.owner)))) ??
+      columns.find((c) => c.key === key);
     if (!col) {
-      col = { key, title: "", items: [] };
+      col = { key, title: "", also: [], items: [] };
       columns.push(col);
     }
     col.items.push(item);
@@ -1010,9 +1048,10 @@ function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved
       Cards not linked: <InertText value={p.route} />
     </p>
   ) : null;
-  if (columns.length === 0) return (
+  const empty = literal(p.empty);
+  if (columns.length === 0 || (items.length === 0 && empty !== "")) return (
     <div className="flex flex-col gap-2">
-      <p className="text-sm text-slate-500"><NoRows of={raw.items}>No items</NoRows></p>
+      <p className="text-sm text-slate-500"><NoRows of={sources}>{empty !== "" ? <InertText value={empty} /> : "No items"}</NoRows></p>
       {note}
     </div>
   );
@@ -1035,7 +1074,9 @@ function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved
     <div className="flex flex-col gap-2">
       {note}
       {/* Listed columns that all count 0 say there is nothing, as an empty text does. */}
-      {items.length === 0 ? <NoRows of={raw.items}>{board}</NoRows> : board}
+      {items.length === 0 ? <NoRows of={sources}>{board}</NoRows> : board}
+      {/* While one of several lists is still being read, the cards shown are not all of them. */}
+      {items.length > 0 && more.length > 0 ? <NoRows of={sources}>{null}</NoRows> : null}
     </div>
   );
 }

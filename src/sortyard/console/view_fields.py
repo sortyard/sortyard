@@ -344,14 +344,28 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 (f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if isinstance(c.get(axis), str)
             ]
             check_list(f"{cid}/data", c["data"].get("@path"), sels)
-        elif c.get("component") == "Board" and isinstance(c.get("items"), dict):
+        elif c.get("component") == "Board":
             # A card is an item as the API lists it: the catalog's BoardItem requires id, title
             # and state, and the Board groups its cards by group_by's field.
             group = c.get("group_by")
             fields = board_card_fields()
             fields += [group] if isinstance(group, str) and group not in fields else []
-            sels = [(f"{cid}/items/{name}", name) for name in fields]
-            check_list(f"{cid}/items", c["items"].get("@path"), sels)
+            # An `also` that names an owner reads each card's owner.
+            also = [
+                entry
+                for column in _listed(c.get("columns"))
+                if isinstance(column, dict)
+                for entry in _listed(column.get("also"))
+                if isinstance(entry, dict)
+            ]
+            fields += ["owner"] if any("owner" in entry for entry in also) else []
+            # Each bound list on its own: `items` may be literal cards beside a bound `more`.
+            lists = [("items", c.get("items"))]
+            lists += [(f"more/{i}", more) for i, more in enumerate(_listed(c.get("more")))]
+            for where, bound in lists:
+                if isinstance(bound, dict):
+                    sels = [(f"{cid}/{where}/{name}", name) for name in fields]
+                    check_list(f"{cid}/{where}", bound.get("@path"), sels)
     return problems
 
 

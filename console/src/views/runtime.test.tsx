@@ -1565,7 +1565,7 @@ describe("the built-in overview view", () => {
     expect(cellsOf(projects, "Work")).toEqual(["2", "5"]);
     expect(cellsOf(projects, "Need")).toEqual(["1", "0"]);
     expect(cellsOf(projects, "Decision")).toEqual(["4", "0"]);
-    expect(within(projects).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/overview/p1", "#/overview/p2"]);
+    expect(within(projects).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["#/board/p1", "#/board/p2"]);
     // The tiles: today's merges, and each kind's oldest open item with its state and age, in one tile.
     expect(stat("Merged today (UTC)").textContent).toBe("Merged today (UTC)7");
     for (const [kind, id, state, age] of [

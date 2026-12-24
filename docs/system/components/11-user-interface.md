@@ -18,7 +18,7 @@ only through the API: the console has no back door to the database.
 
   | View | Route | Reads |
   |---|---|---|
-  | board | `/board` | `listItemProjects` |
+  | board | `/board/{project_id}` | `listItems` |
   | overview | `/overview/{project_id}` | `getItemThroughput`, `listItemProjects`, `listItems` |
   | project | `/projects/{project_id}` | `listItems`, `listProjectAsks` |
   | chains | `/chains/{project_id}` | `listItems` |

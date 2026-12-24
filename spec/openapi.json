@@ -16411,7 +16411,7 @@
             "name": "state_kind",
             "in": "query",
             "required": false,
-            "description": "Keep only the items whose state is of this kind; `terminal` keeps the items that ended.",
+            "description": "Keep only the items whose state is of this kind; `terminal` keeps the items that ended, and `queue` also those before their first transition.",
             "schema": {
               "type": "string",
               "enum": [
@@ -16455,6 +16455,7 @@
                           "repository",
                           "state",
                           "state_kind",
+                          "owner",
                           "entered_at"
                         ],
                         "properties": {
@@ -16493,6 +16494,13 @@
                           },
                           "state_kind": {
                             "description": "queue, work, need, decision or terminal; null before the item's first transition.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "owner": {
+                            "description": "The service that owns the item in this state, or `person` when it waits on one; null before the item's first transition.",
                             "type": [
                               "string",
                               "null"

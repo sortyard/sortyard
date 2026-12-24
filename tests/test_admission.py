@@ -546,6 +546,12 @@ def test_list_items_returns_every_item_of_the_project_with_its_state() -> None:
             assert [row["id"] for row in listed(api, "proj-a", query="&state_kind=work")] == [
                 "BUILDING"
             ]
+            # An item not started yet is in the queue, as listItemProjects counts it.
+            assert [row["id"] for row in listed(api, "proj-a", query="&state_kind=queue")] == [
+                ITEM,
+                "WAITING",
+            ]
+            assert by_id["BUILDING"]["owner"] and by_id["WAITING"]["owner"] is None
             # Every kind the state table has can be asked for; nothing else can.
             kinds = {state.kind for state in verify_table().states.values()}
             assert kinds <= set(handlers.STATE_KINDS)
