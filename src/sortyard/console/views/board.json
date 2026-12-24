@@ -19,7 +19,7 @@
               "more": [{"@path": "/need/items"}, {"@path": "/work/items"}, {"@path": "/queue/items"}],
               "group_by": "state_kind",
               "columns": [
-                {"value": "decision", "title": "Waiting on a person", "also": [{"value": "need", "owner": "person"}]},
+                {"value": "decision", "title": "Waiting on a person", "also": [{"owner": "person"}]},
                 {"value": "work", "title": "In work"},
                 {"value": "need", "title": "Waiting on something else"},
                 {"value": "queue", "title": "Queued", "also": [{"value": ""}]}

@@ -650,6 +650,20 @@ def test_save_case_3_a_board_needs_its_card_and_grouping_fields(save_api: Api) -
     problems = view_fields.unbound_values(several)
     for name in ("state_kind", "owner"):
         assert any(p.startswith(f"items/more/1/{name}: ") for p in problems), (name, problems)
+    # Each bound list is checked whatever form `items` has: literal cards beside it hide nothing.
+    literal = board_view("listItemProjects", "/items/items", "state_kind")
+    literal["bindings"][0].pop("params")
+    board = literal["a2ui"][1]["updateComponents"]["components"][1]
+    card = {"id": "a", "title": "A", "state": "building", "state_kind": "work"}
+    for cards in ([], [card]):
+        board.update(items=cards, more=[{"@path": "/items/items"}])
+        assert views.errors(literal) == []
+        problems = view_fields.unbound_values(literal)
+        for name in ("id", "title", "state", "state_kind"):
+            assert any(p.startswith(f"items/more/0/{name}: ") for p in problems), (name, problems)
+        r = save_api.ws("PUT", "/views/board-literal", "operator", {"title": "B", "spec": literal})
+        assert r.status == 422, r.body
+        assert stored_versions(save_api, "board-literal") == []
     projects = board_view("listItemProjects", "/items/items", "state_kind")
     projects["bindings"][0].pop("params")
     problems = view_fields.unbound_values(projects)

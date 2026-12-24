@@ -79,6 +79,12 @@ const Entry = z
   .strict();
 
 /** The full validators: every constraint of the schema, on the raw component as sent. */
+// Further items of a Board column: those of a value, of an owner, or of both.
+const ALSO = z
+  .object({ value: z.string().optional(), owner: z.string().optional() })
+  .strict()
+  .refine((a) => a.value !== undefined || a.owner !== undefined);
+
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
   Row: strict({ children: z.array(ChildId) }),
@@ -127,7 +133,7 @@ const VALID: Record<string, z.ZodTypeAny> = {
     more: z.array(path).optional(),
     group_by: z.enum(["state", "state_kind"]),
     columns: z
-      .array(z.object({ value: Text, title: Text.optional(), also: z.array(z.object({ value: z.string(), owner: z.string().optional() }).strict()).optional() }).strict())
+      .array(z.object({ value: Text, title: Text.optional(), also: z.array(ALSO).optional() }).strict())
       .optional(),
     empty: Text.optional(),
     route: Text.optional(),
@@ -1012,7 +1018,7 @@ function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved
   for (const item of items) {
     const key = literal(item[field]);
     let col =
-      columns.find((c) => c.also.some((a) => a.value === key && (a.owner === undefined || a.owner === literal(item.owner)))) ??
+      columns.find((c) => c.also.some((a) => (a.value === undefined || a.value === key) && (a.owner === undefined || a.owner === literal(item.owner)))) ??
       columns.find((c) => c.key === key);
     if (!col) {
       col = { key, title: "", also: [], items: [] };

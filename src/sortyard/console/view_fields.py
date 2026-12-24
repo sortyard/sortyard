@@ -344,7 +344,7 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 (f"{cid}/{axis}", c[axis]) for axis in ("x", "y") if isinstance(c.get(axis), str)
             ]
             check_list(f"{cid}/data", c["data"].get("@path"), sels)
-        elif c.get("component") == "Board" and isinstance(c.get("items"), dict):
+        elif c.get("component") == "Board":
             # A card is an item as the API lists it: the catalog's BoardItem requires id, title
             # and state, and the Board groups its cards by group_by's field.
             group = c.get("group_by")
@@ -359,7 +359,8 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
                 if isinstance(entry, dict)
             ]
             fields += ["owner"] if any("owner" in entry for entry in also) else []
-            lists = [("items", c["items"])]
+            # Each bound list on its own: `items` may be literal cards beside a bound `more`.
+            lists = [("items", c.get("items"))]
             lists += [(f"more/{i}", more) for i, more in enumerate(_listed(c.get("more")))]
             for where, bound in lists:
                 if isinstance(bound, dict):

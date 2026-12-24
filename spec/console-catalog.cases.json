@@ -795,6 +795,9 @@
         "owner": "person"
        },
        {
+        "owner": "person"
+       },
+       {
         "value": ""
        }
       ]
@@ -830,9 +833,7 @@
      {
       "value": "decision",
       "also": [
-       {
-        "owner": "person"
-       }
+       {}
       ]
      }
     ]

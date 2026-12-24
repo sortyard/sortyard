@@ -830,7 +830,7 @@
         },
         "columns": {
           "type": "array",
-          "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it. `also` puts further items in the column: those of another value (\"\" is an item without one) and, when given, of that owner; it is matched before any column's value.",
+          "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it. `also` puts further items in the column: those of another value (\"\" is an item without one), of an owner whatever their value, or of both; it is matched before any column's value.",
           "items": {
             "type": "object",
             "required": [
@@ -848,9 +848,7 @@
                 "type": "array",
                 "items": {
                   "type": "object",
-                  "required": [
-                    "value"
-                  ],
+                  "minProperties": 1,
                   "additionalProperties": false,
                   "properties": {
                     "value": {

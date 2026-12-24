@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import ITEM_FIXTURE from "./item-view.fixture.json";
 
 const BUILT_IN = Object.values(
   import.meta.glob("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }) as Record<string, { id: string; title: string; spec: { route: string } }>,
@@ -20,6 +21,9 @@ const ITEMS: Record<string, Item[]> = {
     item("gone", "Taken back", "withdrawn", "terminal", null, 9),
     item("ask", "Pick a design", "decision", "decision", "decision-service", 2),
     item("esc", "Answer the review", "escalated", "need", "person", 3),
+    // A person's in any state a table gives them, whatever its kind.
+    item("approve", "Approve the build", "approving", "work", "person", 4),
+    item("held", "Held for a person", "on-hold", "queue", "person", 6),
     item("build", "Being built", "building", "work", "executor", 1),
     item("ci", "Held by CI", "waiting-on-ci", "need", "need", 5),
     item("line", "Next in line", "admitted", "queue", "scheduler", 26),
@@ -50,6 +54,12 @@ function serve() {
       if (kind && kind === refuse) return Response.json({ detail: "no" }, { status: 500 });
       return Response.json({ items: ITEMS[project].filter((i) => kind === null || (i.state_kind ?? "queue") === kind), next_cursor: null });
     }
+    const [, id, part] = /^\/items\/([^/]+)(\/[a-z]+)?$/.exec(path) ?? [];
+    const opened = Object.values(ITEMS).flat().find((i) => i.id === id);
+    if (opened && !part) return Response.json({ ...ITEM_FIXTURE.getItem, ...opened });
+    if (opened && part === "/runs") return Response.json(ITEM_FIXTURE.listItemRuns);
+    if (opened && part === "/findings") return Response.json(ITEM_FIXTURE.getItemFindings);
+    if (path === "/eval-runs") return Response.json(ITEM_FIXTURE.listEvalRuns);
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
 }
@@ -65,7 +75,7 @@ const columns = () =>
     ]),
   );
 const BOARD_P1 = {
-  "Waiting on a person": [expect.stringMatching(/Pick a design.*decision.*2h 1m/), expect.stringMatching(/Answer the review.*escalated.*3h 1m/)],
+  "Waiting on a person": [expect.stringMatching(/Pick a design.*decision.*2h 1m/), expect.stringMatching(/Answer the review.*escalated.*3h 1m/), expect.stringMatching(/Approve the build.*approving.*4h 1m/), expect.stringMatching(/Held for a person.*on-hold.*6h 1m/)],
   "In work": [expect.stringMatching(/Being built.*building.*1h 1m/)],
   "Waiting on something else": [expect.stringMatching(/Held by CI.*waiting-on-ci.*5h 1m/)],
   Queued: [expect.stringMatching(/Next in line.*admitted.*1d 2h/), expect.stringMatching(/Just filed/)],
@@ -110,7 +120,13 @@ test("CASE 3: a click on a card opens that item", async () => {
   openConsole("/console/board/p1");
   fireEvent.click(await screen.findByText("Answer the review"));
   await waitFor(() => expect(window.location.hash).toBe("#/items/esc"));
-  await waitFor(() => expect(document.querySelector("#view-item")).toBeTruthy());
+  // The item's own page, with its data: its title as the heading, its id, and no error.
+  expect(await screen.findByRole("heading", { level: 2, name: "Answer the review" })).toBeTruthy();
+  const page = within(document.querySelector<HTMLElement>("#view-item")!);
+  expect(page.getByText("esc")).toBeTruthy();
+  expect(page.getByText("escalated")).toBeTruthy();
+  await waitFor(() => expect(page.queryByText("Loading…")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test("CASE 4: a project name on the Overview opens its board", async () => {
