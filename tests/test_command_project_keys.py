@@ -34,8 +34,8 @@ from tests.test_command_runs import (
     until,
 )
 
-#: The project's own model keys, each read from the Secret and key its name says. Each scenario marks
-#: one and leaves the other unmarked, and runs both ways: only the mark tells them apart.
+#: The project's own model keys, each read from the Secret and key its name says. Each scenario
+#: marks one and leaves the other unmarked, and runs both ways: only the mark tells them apart.
 KEYS = {
     "GEMINI_API_KEY": ("gemini-api-key", "GEMINI_API_KEY", "project-gemini-key-7c1e"),
     "OPENROUTER_API_KEY": ("openrouter-api-key", "OPENROUTER_API_KEY", "project-router-key-9d2b"),
