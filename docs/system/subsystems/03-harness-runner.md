@@ -289,7 +289,8 @@ proof), and without either the command never starts.
 The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
 SIGKILL; a tenth of the limit is kept for that, a minute at most). That time is counted from the
 start of `clone`, so when the pod waited long for a node or its images the deadline comes first: the
-command is then killed at once, with no grace, and has reached its limit whatever its exit code. The
+command is then killed at once, with no grace, and has reached its limit whatever its exit code, also
+when it ended by itself after the pod was told to end and before it could be killed. The
 pod has 15 minutes beyond the deadline to end in: `push` goes on through the notice to end, and its
 report counts though the Job has failed (its container killed whole, or its deadline passed).
 Nothing is promised for the results of a withdrawn command: its token is revoked at once, as any
@@ -313,7 +314,8 @@ folder it is still at "Run started", and the item names none. At most 50 MB is p
 the smallest files first. Links, files over that and files holding a credential are left out: the
 commit's message names every one left out for its size, the item the first ones and their count.
 In those names a backslash is doubled and each byte that is not printable UTF-8 text is `\xNN`, so
-no two files share one; a name that holds a credential is not shown.
+no two files share one; a name that holds a credential, as it is or as it would be written, is not
+shown.
 The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
 the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
 cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its

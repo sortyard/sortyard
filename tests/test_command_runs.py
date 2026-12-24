@@ -413,7 +413,8 @@ def reports(w: World, item: str) -> list[dict[str, Any]]:
 def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Path) -> None:
     """The command's container killed whole, and one ended by the Job's own deadline: each Job
     has failed, and its push's report is the item's all the same. A command that would exit 0
-    when told to stop has reached its limit too: it is no delivery."""
+    when told to stop has reached its limit too, and so has one that exits 0 by itself once
+    the pod is told to end: neither is a delivery."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
@@ -422,13 +423,15 @@ def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Pa
             shell = "mkdir out; echo part > out/part.txt; kill -{} $PPID; sleep 60"
             tidy = "trap 'exit 0' TERM; mkdir out; echo part > out/part.txt; kill -TERM $PPID;"
             tidy += " while :; do sleep 0.1; done"
-            w.overdue |= {"LATE-1", "TIDY-1"}
+            quick = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; exit 0"
+            w.overdue |= {"LATE-1", "TIDY-1", "QUICK-1"}
             service = Service(w)
             try:
                 for item, script in (
                     ("KILLED-1", shell.format("KILL")),
                     ("LATE-1", shell.format("TERM")),
                     ("TIDY-1", tidy),
+                    ("QUICK-1", quick),
                 ):
                     spec = command("0", argv=["sh", "-c", script])
                     assert (await admit(w, item, spec)).status == 201
@@ -436,11 +439,13 @@ def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Pa
                     ("KILLED-1", "command-failed", 137),
                     ("LATE-1", "command-limit", 137),
                     ("TIDY-1", "command-limit", 137),
+                    ("QUICK-1", "command-limit", None),  # 0, or 137 when it was killed first
                 ):
                     await until(w, service, item, "escalated")
                     detail = ended(w, item)
                     branch = detail["results_branch"]
-                    assert detail["exit_code"] == code and named_for(item, branch)
+                    assert detail["exit_code"] in ((0, 137) if code is None else (code,))
+                    assert named_for(item, branch)
                     assert "out/part.txt" in on_branch(w, branch)
                     question = w.api.ws("GET", f"/items/{item}", "viewer").body["question"]
                     assert question["answers"] == ["restart", "withdraw", "wait"], question
@@ -831,6 +836,67 @@ def test_files_left_out_for_their_size_have_names_of_their_own(tmp_path: pathlib
 
     assert sorted(map(read, listed)) == sorted(names), listed
     assert "aé" in listed and "a?" in listed  # what can be read is left as it is
+
+
+#: Each: a secret, and the name of a file that does not hold it but would as it is written.
+SPELLED = {
+    "a control byte": (r"key\x01value", b"key\x01value"),
+    "a byte that is no UTF-8": (r"key\xffvalue", b"key\xffvalue"),
+    "a character not printable": (r"key\xe2\x80\x8bvalue", "key\u200bvalue".encode()),
+    "a doubled backslash": (r"key\\\\value", rb"key\\value"),
+    "a character JSON escapes": (r"key\u00e9value", "key\u00e9value".encode()),
+    "a quote JSON escapes": (r"key\"value", b'key"value'),
+    "the words after the name": ("keyvalue (", b"keyvalue"),
+    "the cut of a long name": ("..." + "k" * 60, b"k" * 250),
+}
+
+
+@pytest.mark.parametrize("large", [True, False], ids=["size", "link"])
+@pytest.mark.parametrize("case", SPELLED)
+def test_no_name_of_a_file_left_out_spells_a_secret(
+    tmp_path: pathlib.Path, case: str, large: bool
+) -> None:
+    """Whatever the reason it is left out for, and wherever it is named: the commit's message,
+    the log and the result. The file beside it keeps its name."""
+    value, name = SPELLED[case]
+    assert value.encode() not in name
+    (tmp_path / "make.py").write_text(
+        f"import os\nos.mkdir('out')\nfor name in {[name, b'fine']!r}:\n"
+        + (
+            "    open(b'out/' + name, 'wb').truncate(50_000_001)\n"
+            if large
+            else "    os.symlink('/etc/passwd', b'out/' + name)\n"
+        )
+    )
+    lines: list[str] = []
+    script = f'python3 "{tmp_path}/make.py"'
+    result, bare = ran(tmp_path, script, value, forward=lambda step, line: lines.append(line))
+    assert result["left_out_count"] == 2 and len(result["left_out"]) == 2
+    message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
+    told = {"message": message, "log": "".join(lines), "result": "\n".join(result["left_out"])}
+    told["result as JSON"] = json.dumps(result)
+    assert [where for where, text in told.items() if value in text] == []
+    assert "- out/fine (" in message and "- out/fine (" in told["log"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_an_error_that_names_a_file_does_not_tell_its_name(tmp_path: pathlib.Path) -> None:
+    """A folder that can be listed and not entered: the system's error names the file in it."""
+    lines: list[str] = []
+    script = 'mkdir -p out/shut; echo x > "out/shut/$WAREHOUSE_KEY"; chmod 444 out/shut'
+    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    assert "the results were not kept" in result["reason"]
+    assert KEY_VALUE not in json.dumps(result) and KEY_VALUE not in "".join(lines)
+
+
+def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """It ends by itself after the notice, before the worker looks at it again."""
+    script = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; exit 0"
+    result, bare = ran(tmp_path, script)
+    assert (result["outcome"], result.get("stopped")) == ("command-failed", True)
+    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
 
 
 def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
