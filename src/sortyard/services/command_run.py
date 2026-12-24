@@ -417,6 +417,7 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     asked = json.loads(os.environ[COMMAND_ENV])
     argv, limit = [str(part) for part in asked["argv"]], float(asked["seconds"])
     told: list[int] = []  # the pod was told to end: the Job's deadline, or an eviction
+    over: list[int] = []  # the command ended, and the pod had not been told to
     _on_term(lambda number, frame: told.append(number))
     grace = min(float(entry.STOP_GRACE), limit / 10)
     seconds = max(0.0, limit - grace - _since_clone(work, limit))
@@ -456,9 +457,18 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     else:
 
         def tell(number: int, frame: Any) -> None:
-            if not _over(child):  # an end before the notice stands, looked at yet or not
+            if not over and child.returncode is None:  # an end before the notice stands
                 told.append(number)
 
+        def end(number: int, frame: Any) -> None:
+            if _over(child):
+                over.append(number)
+
+        # The end is noted as it comes, not at the next look. Of two signals that wait together
+        # the lower number, the notice, is handled first: an end that may have come after it
+        # never passes for one before it.
+        assert signal.SIGTERM < signal.SIGCHLD
+        signal.signal(signal.SIGCHLD, end)
         _on_term(tell)
 
         def relay() -> None:

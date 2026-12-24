@@ -951,6 +951,7 @@ NOTICES = {
     "after its end, before the worker looked": ("completed", None),
     "as the worker reads its end": ("completed", None),
     "before its end": ("command-failed", True),
+    "before its end, both heard at once": ("command-failed", True),
 }
 
 
@@ -970,10 +971,14 @@ def test_a_command_that_ended_before_the_notice_keeps_its_end(
         "    os.kill(os.getpid(), signal.SIGTERM)\n"
         "def poll(self):\n"
         "    if self.returncode is None:\n"
-        "        if when == 'before its end':\n"
+        "        both = {signal.SIGTERM, signal.SIGCHLD}\n"
+        "        if when.endswith('at once'):\n"
+        "            signal.pthread_sigmask(signal.SIG_BLOCK, both)\n"
+        "        if when.startswith('before its end'):\n"
         "            notice()\n"
         "        go.touch()\n"
         "        os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n"
+        "        signal.pthread_sigmask(signal.SIG_UNBLOCK, both)\n"
         "        if when == 'after its end, before the worker looked':\n"
         "            notice()\n"
         "        if when == 'as the worker reads its end':\n"
@@ -994,6 +999,16 @@ def test_a_command_that_ended_before_the_notice_keeps_its_end(
     assert result["exit_code"] == 0
     assert (result["outcome"], result.get("stopped")) == NOTICES[when]
     assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
+
+
+def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """It ends by itself after the notice, before the worker looks at it again."""
+    script = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; exit 0"
+    result, bare = ran(tmp_path, script)
+    assert (result["outcome"], result.get("stopped")) == ("command-failed", True)
+    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
 
 
 def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
