@@ -95,6 +95,13 @@ name = "EXAMPLE_DEPLOY_TOKEN"
 [[secrets]]
 name = "EXAMPLE_REGISTRY_PASSWORD"
 
+# commands = true: this key is the project's own (its program's model key, say). Only a command
+# item that names it is given it, never a build, fix or review, and its name may then say
+# "api key". It must read a Secret and key that nothing else of the deployment reads.
+[[secrets]]
+name = "EXAMPLE_GEMINI_API_KEY"
+commands = true
+
 # Services the lane calls.
 [[services]]
 name = "cluster-api"

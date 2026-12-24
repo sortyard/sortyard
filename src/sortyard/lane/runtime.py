@@ -75,7 +75,7 @@ import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -416,6 +416,9 @@ def build(
     `layer_stack` reads the record of the layer stack an item is pinned to (tenant, item; None:
     the image's), and `compose` gives a Job mode's layers from it: the launcher gives a Job the
     project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
+    # What the lanes give their agents, which no command is given under another name.
+    given = {n for lane in lanes.values() for n in lane.secrets if n not in lane.command_secrets}
+    config = replace(config, agent_secrets=frozenset(given))
     items, gaps = Items(connect), PgGapRegistry(connect)
     push = PushAdapter(github)  # the pull request of a pushed head (sy-branch-reuse-after-merge)
     # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.

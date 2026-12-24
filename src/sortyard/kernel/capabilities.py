@@ -100,7 +100,7 @@ _TOP_KEYS = frozenset(
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
     "repositories": frozenset({"name", "workflow-files", "checks", "proof", "local-checks"}),
-    "secrets": frozenset({"name", "optional"}),
+    "secrets": frozenset({"name", "optional", "commands"}),
     "services": frozenset({"name"}),
 }
 
@@ -297,6 +297,9 @@ class Lane:
     #: The runners whose backlog entries it takes (`runners`; sy-backlog-refuses-unpickable): an
     #: entry naming this lane whose spec.runner is not one of them is refused by the backlog.
     runners: tuple[str, ...] = DEFAULT_RUNNERS
+    #: Those of `secrets` marked `commands = true`: the project's own keys, given to the commands
+    #: that name them and to no agent's Job (sy-command-project-keys).
+    command_secrets: tuple[str, ...] = ()
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -380,6 +383,23 @@ def _entries(raw: Mapping[str, Any], section: str, lane: str) -> list[Mapping[st
     return entries
 
 
+def _secrets(raw: Mapping[str, Any], lane: str, what: str) -> tuple[tuple[str, ...], ...]:
+    """The names `[[secrets]]` declares, and those of them marked `commands = true`; `what` is
+    how a refusal calls the file."""
+    entries = _entries(raw, "secrets", lane)
+    for entry in entries:
+        for key in ("optional", "commands"):
+            if not isinstance(entry.get(key, False), bool):
+                raise _fail("malformed-file", lane, f"secret {entry['name']!r}: {key} is a boolean")
+        if entry.get("optional"):
+            why = f"is declared optional; {what} either reads a secret or does not declare it"
+            raise _fail("no-optional-credentials", lane, f"secret {entry['name']!r} {why}")
+    return (
+        tuple(entry["name"] for entry in entries),
+        tuple(entry["name"] for entry in entries if entry.get("commands")),
+    )
+
+
 def load(text: str) -> Lane:
     """Load a lane capability file from its TOML text, or raise `CapabilityError`."""
     try:
@@ -412,14 +432,7 @@ def load(text: str) -> Lane:
         digests = f"worker {worker.digest}, ci {ci.digest}"
         raise _fail("worker-image-is-ci-image", lane, f"the image digests differ: {digests}")
 
-    secrets = _entries(raw, "secrets", lane)
-    for secret in secrets:
-        optional = secret.get("optional", False)
-        if not isinstance(optional, bool):
-            raise _fail("malformed-file", lane, f"secret {secret['name']!r}: optional is a boolean")
-        if optional:
-            why = "is declared optional; a lane either reads a secret or does not declare it"
-            raise _fail("no-optional-credentials", lane, f"secret {secret['name']!r} {why}")
+    secrets, command_secrets = _secrets(raw, lane, "a lane")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", lane):
         repositories[entry["name"]] = _repository(entry, lane)
@@ -470,7 +483,7 @@ def load(text: str) -> Lane:
         ci_image=ci,
         runner_pool=_text(raw, "runner-pool", lane),
         repositories=repositories,
-        secrets=tuple(entry["name"] for entry in secrets),
+        secrets=secrets,
         services=tuple(entry["name"] for entry in _entries(raw, "services", lane)),
         defaults=(),
         gap_limit=gap_limit,
@@ -482,6 +495,7 @@ def load(text: str) -> Lane:
         bases=tuple(bases),
         env=dict(env),
         runners=tuple(runners),
+        command_secrets=command_secrets,
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):
@@ -520,6 +534,7 @@ class DependencySet:
     services: tuple[str, ...]
     defaults: tuple[Need, ...]
     check_limit: timedelta | None = None
+    command_secrets: tuple[str, ...] = ()  # those of `secrets` marked `commands = true`
 
 
 def set_record(text: str) -> dict[str, Any]:
@@ -540,19 +555,12 @@ def load_set(raw: Mapping[str, Any]) -> DependencySet:
     unknown = sorted(set(raw) - SET_KEYS)
     if unknown:
         raise _fail("unknown-key", _SET, f"unknown keys {unknown} (a set holds {sorted(SET_KEYS)})")
-    secrets = _entries(raw, "secrets", _SET)
-    for secret in secrets:
-        optional = secret.get("optional", False)
-        if not isinstance(optional, bool):
-            raise _fail("malformed-file", _SET, f"secret {secret['name']!r}: optional is a boolean")
-        if optional:
-            why = "is declared optional; a set either reads a secret or does not declare it"
-            raise _fail("no-optional-credentials", _SET, f"secret {secret['name']!r} {why}")
+    secrets, command_secrets = _secrets(raw, _SET, "a set")
     repositories: dict[str, Repository] = {}
     for entry in _entries(raw, "repositories", _SET):
         repositories[entry["name"]] = _repository(entry, _SET)
     services = tuple(entry["name"] for entry in _entries(raw, "services", _SET))
-    named = {REPOSITORY: repositories, SECRET: [s["name"] for s in secrets], SERVICE: services}
+    named = {REPOSITORY: repositories, SECRET: secrets, SERVICE: services}
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):
         raise _fail("malformed-file", _SET, "defaults must be a list of needs")
@@ -568,10 +576,11 @@ def load_set(raw: Mapping[str, Any]) -> DependencySet:
         needs.setdefault(need)
     return DependencySet(
         repositories=repositories,
-        secrets=tuple(entry["name"] for entry in secrets),
+        secrets=secrets,
         services=services,
         defaults=tuple(needs),
         check_limit=_limit(raw, "check-limit", _SET, strict=True),
+        command_secrets=command_secrets,
     )
 
 
@@ -585,6 +594,7 @@ def with_set(lane: Lane, record: Mapping[str, Any] | None) -> Lane:
         lane,
         repositories=dependencies.repositories,
         secrets=dependencies.secrets,
+        command_secrets=dependencies.command_secrets,
         services=dependencies.services,
         check_limit=dependencies.check_limit,
         defaults=(),
@@ -636,4 +646,6 @@ def set_text(lane: Lane) -> str:
     for section, names in (("secrets", lane.secrets), ("services", lane.services)):
         for name in names:
             lines += ["", f"[[{section}]]", f"name = {_quoted(name)}"]
+            if section == "secrets" and name in lane.command_secrets:
+                lines.append("commands = true")
     return "\n".join(lines) + "\n"
