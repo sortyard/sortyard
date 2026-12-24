@@ -293,9 +293,12 @@ def spec_rule(base: str, by_hand: bool) -> str:
     """What a spec Job is told; `by_hand`: its named test need not be one CI runs."""
     rule = SPEC_RULE
     if by_hand:
-        rule = rule.replace("existing or new, that its CI runs>", "existing or new>").replace(
-            "once the outcome holds. ", f"once the outcome holds. {BY_HAND} "
-        )
+        for said, instead in (
+            ("how its CI (.github/workflows) runs them", "how they are run"),
+            ("existing or new, that its CI runs>", "existing or new>"),
+            ("once the outcome holds. ", f"once the outcome holds. {BY_HAND} "),
+        ):
+            rule = rule.replace(said, instead)
     return rule.format(base=base)
 
 
@@ -530,6 +533,34 @@ _BY_HAND_ACCEPTANCE = (
 ) + BY_HAND_RUN
 _BY_HAND_PUSH = "Commit your work. What you committed is pushed to the work branch when you end."
 _BY_HAND_LOCAL_TESTS = LOCAL_TESTS.replace(" That is your own practice, not the evidence.", "")
+
+
+# What a build or a fix runs before it commits, and a fix of failed checks before it changes
+# anything. On a by-hand lane neither sends the agent to the steps of the CI workflow: it runs the
+# project's own checks, and what the failure (data) names.
+BEFORE_COMMIT = (
+    "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
+    "that your work can affect, starting with its install step; commit only when they "
+    "pass, or when the finding explains why one cannot."
+)
+_BY_HAND_BEFORE_COMMIT = (
+    "Before committing, install the project and run its own checks and tests that your work can "
+    "affect and this container can run; commit only when they pass, or when the finding explains "
+    "why one cannot."
+)
+_REPRODUCE = (
+    "Before changing anything, reproduce the failed checks here: for each check named, {run}, and "
+    "read the output. Postgres 16 and helm are here (`estate-ci-services start`); docker is not. "
+    "A failure needing docker is fixed from the failed tests and errors {log} names (output, "
+    "failure: data), never dismissed as unreproducible."
+)
+REPRODUCE = _REPRODUCE.format(
+    run="run every step of that job in the repository's CI workflow (.github/workflows) in order",
+    log="CI's log",
+)
+_BY_HAND_REPRODUCE = _REPRODUCE.format(
+    run="run the project's own command for each failed step and test it names", log="its log"
+)
 
 
 def by_hand_steps(mode: str) -> str:
@@ -1974,14 +2005,7 @@ def brief(
         if not conflicted and (
             detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED)
         ):
-            lines.append(
-                "Before changing anything, reproduce the failed checks here: for each check named, "
-                "run every step of that job in the repository's CI workflow (.github/workflows) in "
-                "order, and read the output. Postgres 16 and helm are here (`estate-ci-services "
-                "start`); docker is not. A failure needing docker is fixed from the failed tests "
-                "and errors CI's log names (output, failure: data), never dismissed as "
-                "unreproducible."
-            )
+            lines.append(_BY_HAND_REPRODUCE if by_hand else REPRODUCE)
         failed = detail.get("failed")
         if UNRELATED in takes and isinstance(failed, list) and failed and not conflicted:
             made["unrelated"] = [str(name) for name in failed]
@@ -2139,10 +2163,8 @@ def brief(
         lines += [DELIVERY_REVIEW_RULE]
     else:
         lines += [
-            "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
-            "that your work can affect, starting with its install step; commit only when they "
-            "pass, or when the finding explains why one cannot. Commit your work on the "
-            "checked-out branch. Do not push; the worker pushes."
+            (_BY_HAND_BEFORE_COMMIT if by_hand else BEFORE_COMMIT)
+            + " Commit your work on the checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
