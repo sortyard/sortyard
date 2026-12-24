@@ -95,7 +95,7 @@ _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
 _FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"runners"}
+    | {"runners", "acceptance"}
     | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit", "env"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
@@ -110,6 +110,9 @@ KNOWN_RUNNERS = ("platform", "local-agent", "ask")
 #: A lane file that names no `runners` takes these: asks only where the file lists `ask` (and
 #: its feeder entry says `take-asks`, `sortyard.services.feeder.load_fed`).
 DEFAULT_RUNNERS = ("platform", "local-agent")
+#: Who runs the acceptance test a spec names (`acceptance`): the repository's CI, the default, or
+#: a person before a release, by the project's own decision.
+ACCEPTANCE_CI, ACCEPTANCE_BY_HAND = "ci", "by-hand"
 
 
 class CapabilityError(ValueError):
@@ -300,6 +303,9 @@ class Lane:
     #: Those of `secrets` marked `commands = true`: the project's own keys, given to the commands
     #: that name them and to no agent's Job (sy-command-project-keys).
     command_secrets: tuple[str, ...] = ()
+    #: Who runs the test an item's spec names (`acceptance`): with `by-hand` the briefs ask for no
+    #: CI run of it (`sortyard.lane.worker.BY_HAND`).
+    acceptance: str = ACCEPTANCE_CI
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -472,6 +478,10 @@ def load(text: str) -> Lane:
             lane,
             f"runners must be distinct runners of {list(KNOWN_RUNNERS)}: {runners!r}",
         )
+    acceptance = raw.get("acceptance", ACCEPTANCE_CI)
+    if acceptance not in (ACCEPTANCE_CI, ACCEPTANCE_BY_HAND):
+        why = f'acceptance is "{ACCEPTANCE_CI}" or "{ACCEPTANCE_BY_HAND}", not {acceptance!r}'
+        raise _fail("malformed-file", lane, why)
     gap_limit_text = raw.get("gap-limit")
     gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
@@ -496,6 +506,7 @@ def load(text: str) -> Lane:
         env=dict(env),
         runners=tuple(runners),
         command_secrets=command_secrets,
+        acceptance=acceptance,
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):

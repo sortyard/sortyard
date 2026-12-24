@@ -16,9 +16,12 @@ const LINK = "self-start text-sm text-slate-600 underline dark:text-slate-400";
 // console is still asking whether one is.
 export function SignIn({
   onSubmit,
+  onProvider,
   error,
 }: {
   onSubmit: (token: string) => Promise<void>;
+  /** The identity provider's form is being sent: the browser is about to leave the console. */
+  onProvider: () => void;
   error: string | null;
 }) {
   const [info, setInfo] = useState<SignInInfo | null>(null);
@@ -50,7 +53,7 @@ export function SignIn({
           )}
           {info === null && <p className="text-sm text-slate-500">Loading…</p>}
           {provider && (
-            <form method="post" action="/v1/auth/start" className="flex flex-col gap-3">
+            <form method="post" action="/v1/auth/start" onSubmit={onProvider} className="flex flex-col gap-3">
               {claiming && (
                 <>
                   <label htmlFor="owner-claim">Owner claim code</label>
