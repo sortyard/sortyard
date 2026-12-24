@@ -85,8 +85,6 @@ from sortyard.redaction import MASK, holds_credential
 from sortyard.services import worker as entry
 from sortyard.services.worker import WorkerError, git
 
-#: The modes of a brief, and the steps of the command's container, that are done here.
-MODES = (states.COMMAND, states.COMMAND_KEPT)
 #: What the launcher tells the command's container (sortyard.lane.worker gives it the same name).
 COMMAND_ENV = "SORTYARD_COMMAND"
 #: What `push` reads the named secrets under, with 0, 1 and so on in their order added
@@ -152,9 +150,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     )
     git("remote", "set-url", "origin", url, cwd=workspace)
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
-    if (
-        brief["mode"] == states.COMMAND_KEPT
-    ):  # where the command's container mounts the item's volume
+    if brief["mode"] == states.COMMAND_KEPT:  # the command's container mounts the volume there
         kept = workspace / states.COMMAND_KEEP
         if kept.is_symlink() or (kept.exists() and not kept.is_dir()):
             raise WorkerError(f"{states.COMMAND_KEEP} is no folder at {commit}: nothing is kept")
