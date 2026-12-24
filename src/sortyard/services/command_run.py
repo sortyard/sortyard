@@ -19,10 +19,10 @@ The branch is this try's alone, `sortyard-results-<item>-<8 random hex digits>`,
 deleted, also not after a run that left no results: it is then still at "Run started".
 
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
-before it (SIGTERM to its process group, then SIGKILL) and is gone by then. The Job's deadline
-itself sends every container SIGTERM: `command` stops the command at once, and `push` goes on, in
-the time the pod has to end in. How the command ended is sealed in the sentinel as an agent's
-end is.
+before it (SIGTERM to its process group, then SIGKILL). The deadline comes first when the pod waited
+long to start: it sends every container SIGTERM, `command` kills the command at once, and `push`
+goes on, in the time the pod has to end in. A command whose end was not seen before that was stopped
+by it, whatever its exit code. How the command ended is sealed in the sentinel as an agent's end is.
 
 The secrets are kept out of what leaves the pod by their very values: `command` replaces them in
 the output before any of it is printed or kept (`_Redactor`). `push` is given the same secrets, by
@@ -32,8 +32,8 @@ so no program it starts has them, and no step writes them to a file. A result ho
 or text shaped like a credential, is left out (R5: the check runs in push, outside the command's
 reach, before anything is pushed). The folder is read as data, never through a link: regular files
 only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
-Every file left out for its size is named in the commit's message, and the first ones in the
-result.
+What `push` says and reports is fixed words of ours, numbers, the branch and the commit: no file's
+name and no error's text. The files left out are named in the results commit's message alone.
 
 The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
 stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
@@ -95,11 +95,10 @@ OWN_ENV = frozenset(
         entry.DEADLINE_ENV,
     }
 )
-#: The most bytes of results pushed in all (50 MB); of one command's output printed as it comes,
-#: of its end, and of the files left out as `push` prints them, each counted as `_cost` does.
-#: Together the last three stay well under the kept log's cap, which counts the text after the
-#: collector has masked it (a mask can be longer than what it hides).
-RESULTS_LIMIT, LOG_HEAD, LOG_TAIL, LOG_LEFT = 50_000_000, 768 * 1024, 512 * 1024, 64 * 1024
+#: The most bytes of results pushed in all (50 MB); of the output printed as it comes and of its
+#: end, as `_cost` counts them: together well under the kept log's cap, which counts the text after
+#: the collector has masked it (a mask can be longer than what it hides).
+RESULTS_LIMIT, LOG_HEAD, LOG_TAIL = 50_000_000, 768 * 1024, 512 * 1024
 #: What one line costs beside its text: the time Kubernetes gives before it (30 bytes), a space
 #: and what a line takes where it is kept. The pieces the end is dropped by, and the bytes after
 #: which the other of the two files holding it is written.
@@ -115,9 +114,15 @@ LOOK_SECONDS, TELLING = 0.1, 8
 SHORTENED = "sortyard-worker: log shortened: the command's last output follows"
 #: Exit codes as a shell gives them: not found, not executable, killed (128 + the signal).
 NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
-#: The files left out the result names, and the bytes of each; the names the commit's message
-#: lists of files left out for another reason than their size (of those it lists every one).
-NAMED, NAME_BYTES, LISTED = 5, 240, 5000
+#: Why a file is left out, and the names the commit's message lists of files left out for another
+#: reason than their size (of those it lists every one).
+SIZE, CREDENTIAL, LISTED = "size", "credential", 5000
+IRREGULAR, UNREADABLE = "not a regular file", "cannot be read"
+#: Why the results were not kept.
+UNCHECKED = "a secret to check them for was not given"
+UNCOMMITTED = "they could not be read and committed"
+REFUSED = "neither their branch nor the one beside it took the push"
+_Left = list[tuple[tuple[str, ...], str]]  # the files left out, each with why
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 
 
@@ -437,6 +442,12 @@ def command(work: pathlib.Path) -> dict[str, Any]:
         code = NOT_FOUND if isinstance(error, FileNotFoundError) else NOT_RUN
     else:
 
+        def tell(number: int, frame: Any) -> None:
+            if child.returncode is None:  # an end seen before the notice stands
+                told.append(number)
+
+        _on_term(tell)
+
         def relay() -> None:
             assert child.stdout is not None
             while data := os.read(child.stdout.fileno(), 65536):
@@ -445,16 +456,16 @@ def command(work: pathlib.Path) -> dict[str, Any]:
         relaying = threading.Thread(target=relay, daemon=True)
         relaying.start()
         while child.poll() is None:
-            limited = time.monotonic() - began >= seconds
-            stopped = bool(told) and not limited
-            if limited or stopped:
-                _signal(child, signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    child.wait(timeout=grace)
+            gone = time.monotonic() - began
+            if told or gone >= seconds + grace:
                 _signal(child, signal.SIGKILL)
                 child.wait()
                 break
+            if gone >= seconds and not limited:
+                limited = True
+                _signal(child, signal.SIGTERM)
             time.sleep(LOOK_SECONDS)
+        stopped = bool(told) and not limited
         code = child.returncode if child.returncode >= 0 else 128 - child.returncode
         entry._kill_descendants()  # what it left holds the results folder, and the pipe
         relaying.join(timeout=entry.REAP_SECONDS)
@@ -518,7 +529,7 @@ def _files(root: int, folder: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...]
         except FileNotFoundError:
             continue
         except OSError:
-            yield path, 0, "not a folder that can be read"
+            yield path, 0, UNREADABLE
             continue
         try:
             for name in sorted(os.listdir(at)):
@@ -526,13 +537,13 @@ def _files(root: int, folder: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...]
                 # What git, or a file system that folds names, takes for a repository's own.
                 plain = "".join(char for char in name if char.isascii()).lower().rstrip(". ")
                 if re.fullmatch(r"\.git|git~[0-9]+", plain):
-                    yield inner, 0, "a repository's own data"
+                    yield inner, 0, IRREGULAR
                 elif stat.S_ISDIR(seen.st_mode):
                     todo.append(inner)
                 elif stat.S_ISREG(seen.st_mode):
                     yield inner, seen.st_size, ""
                 else:
-                    yield inner, 0, "not a regular file"
+                    yield inner, 0, IRREGULAR
         finally:
             os.close(at)
 
@@ -541,18 +552,23 @@ def _secret(data: bytes, hidden: list[bytes]) -> bool:
     return any(value in data for value in hidden) or holds_credential(data.decode("latin-1"))
 
 
-def _shown(path: tuple[str, ...], hidden: list[bytes]) -> str:
-    raw = os.fsencode("/".join(path))
-    if _secret(raw, hidden):
-        return "a file whose name holds a credential"
-    text = raw.decode("utf-8", "replace")
-    return "".join(char if char.isprintable() else "?" for char in text)
+def _message(head: str, large: _Left, left: _Left, hidden: list[bytes]) -> bytes:
+    """The results commit's message: `head` and the files left out, each by a name no other has
+    (JSON's). It is checked whole: when it would hold a credential it names no file, and when
+    it still would, it is empty."""
 
+    def named(path: tuple[str, ...], why: str) -> str:
+        secret = _secret(os.fsencode("/".join(path)), hidden)
+        name = "a file whose name holds a credential" if secret else json.dumps("/".join(path))
+        return f"- {name} ({why})\n"
 
-def _short(text: str) -> str:
-    while len(json.dumps(text)) > NAME_BYTES:  # its end says which file it is
-        text = "..." + text[len(text) // 8 + 4 :]
-    return text
+    if large or left:
+        head += f"\nLeft out: {len(large) + len(left)}\n"
+    lines = [named(path, why) for path, why in [*large, *left[:LISTED]]]
+    if len(left) > LISTED:
+        lines.append(f"- and {len(left) - LISTED} more\n")
+    texts = (text.encode("utf-8", "replace") for text in ("".join([head, *lines]), head))
+    return next((text for text in texts if not _secret(text, hidden)), b"")
 
 
 def _quoted(path: tuple[str, ...]) -> bytes:
@@ -568,12 +584,12 @@ def _commit(
     item: str,
     said: str,
     hidden: list[bytes],
-) -> tuple[str | None, list[str]]:
+) -> tuple[str | None, dict[str, int]]:
     """Commit the results folder on top of `tip` in the bare clone: the new commit (None when
-    the folder is missing or empty) and every file left out, with why, those left out for their
-    size first. The folder in the commit is what the command left there and nothing else, ignored
-    files included. No file holding one of `hidden` (`_forms`) is in it."""
-    left, large, wanted = list[str](), list[str](), list[tuple[int, tuple[str, ...]]]()
+    the folder is missing or empty) and how many files were left out, by why.
+    The folder in the commit is what the command left there and nothing else, ignored files
+    included. No file holding one of `hidden` (`_forms`) is in it."""
+    left, large, wanted = _Left(), _Left(), list[tuple[int, tuple[str, ...]]]()
     parts = tuple(folder.split("/"))
     ref = "refs/sortyard/results"
     root = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -581,51 +597,43 @@ def _commit(
     try:
         for path, size, why in _files(root, parts):
             if why:
-                left.append(f"{_shown(path, hidden)} ({why})")
+                left.append((path, why))
             else:
                 wanted.append((size, path))
         if not wanted and not left:
-            return None, []
-        with (origin / "results-import.log").open("wb") as errors:
-            to_git = subprocess.Popen(
-                ["git", "fast-import", "--quiet", "--force"],
-                cwd=origin,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=errors,
-            )
+            return None, {}
+        to_git = subprocess.Popen(
+            ["git", "fast-import", "--quiet", "--force"],
+            cwd=origin,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         assert to_git.stdin is not None
         total, kept = 0, list[tuple[bytes, int, int]]()
         with contextlib.suppress(BrokenPipeError), to_git.stdin as stream:
             for size, path in sorted(wanted):
-                shown = _shown(path, hidden)
                 if total + size > RESULTS_LIMIT:
-                    large.append(f"{shown} (size: {size} bytes, over the 50 MB in all)")
+                    large.append((path, f"{SIZE}: {size} bytes, over the 50 MB in all"))
                     continue
                 try:
                     with os.fdopen(_below(root, path, os.O_RDONLY), "rb") as file:
                         mode = os.fstat(file.fileno()).st_mode
                         data = file.read(size)
                 except OSError:
-                    left.append(f"{shown} (it cannot be read)")
+                    left.append((path, UNREADABLE))
                     continue
                 if not stat.S_ISREG(mode):
-                    left.append(f"{shown} (not a regular file)")
+                    left.append((path, IRREGULAR))
                 elif _secret(data, hidden) or _secret(os.fsencode("/".join(path)), hidden):
-                    left.append(f"{shown} (it holds a credential)")
+                    left.append((path, CREDENTIAL))
                 else:
                     total += len(data)
                     kept.append((_quoted(path), 0o755 if mode & 0o100 else 0o644, len(kept) + 1))
                     stream.write(b"blob\nmark :%d\ndata %d\n" % (len(kept), len(data)))
                     stream.write(data + b"\n")
-            lines = [f"Results of {item}", "", said]
-            if large or left:
-                named = [*large, *left[:LISTED]]  # every one of a size too large (the spec)
-                lines += ["", f"Left out ({len(large) + len(left)}):", *(f"- {n}" for n in named)]
-                if len(left) > LISTED:
-                    lines.append(f"- and {len(left) - LISTED} more")
-            message = "\n".join(lines).encode("utf-8", "replace") + b"\n"
+            message = _message(f"Results of {item}\n\n{said}\n", large, left, hidden)
             stream.write(b"commit %s\n" % ref.encode())
             who = b"sortyard-worker <worker@sortyard.invalid> %d +0000\n" % int(time.time())
             stream.write(b"committer " + who + b"data %d\n" % len(message) + message)
@@ -634,11 +642,11 @@ def _commit(
                 stream.write(b"M 100%o :%d %s\n" % (mode, mark, name))
             stream.write(b"\ndone\n")
         if to_git.wait():
-            tail = (origin / "results-import.log").read_text(errors="replace").strip()[-300:]
-            raise WorkerError(f"the results could not be committed: {tail}")
+            raise WorkerError("the results could not be committed")
     finally:
         os.close(root)
-    return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), [*large, *left]
+    counts = collections.Counter([SIZE] * len(large) + [why for _, why in left])
+    return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), dict(counts)
 
 
 def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
@@ -671,23 +679,9 @@ def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -
     try:
         _pushed(url, origin, head, branch, tip)
         return branch
-    except WorkerError as refused:
-        try:
-            _pushed(url, origin, head, f"{branch}-r", "")
-        except WorkerError as error:
-            raise WorkerError(f"{branch}: {refused}; {branch}-r: {error}") from error
+    except WorkerError:
+        _pushed(url, origin, head, f"{branch}-r", "")
         return f"{branch}-r"
-
-
-def _print_left(left: list[str]) -> None:
-    lines, room = ["sortyard-worker: left out of the results:"], LOG_LEFT
-    for name in left:
-        room -= len(name.encode()) + 3 + STAMP
-        if room < 0:
-            lines.append(f"- and more, {len(left)} in all: the results commit's message names them")
-            break
-        lines.append(f"- {name}")
-    print(*lines, sep="\n", flush=True)
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -697,24 +691,25 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     asked = json.loads(os.environ[COMMAND_ENV])["secrets"]
     names = [f"{CHECK_ENV}{number}" for number in range(len(asked))]
     hidden: list[bytes] = []
-    unchecked: WorkerError | None = None  # a secret is missing: no result can be checked
+    why = UNCOMMITTED
     try:
         hidden = _forms(_given(names))
-    except WorkerError as error:
-        unchecked = error
+    except WorkerError:  # a secret is missing: no result can be checked
+        why = UNCHECKED
     for name in names:  # no program started from here on has them
         os.environ.pop(name, None)
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
     if _killed(work, told):
+        ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "stopped": bool(told)}
         print("sortyard-worker: the command's container was killed", flush=True)
         print_end(work, key)
-        ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "seconds": None}
     else:
         ended = json.loads(entry._sealed(brief, work, key)[1])
-    code, seconds = int(ended["exit_code"]), ended["seconds"]
-    outcome = "command-limit" if ended["limit"] else "command-failed" if code else "completed"
+    code, seconds = int(ended["exit_code"]), ended.get("seconds")
+    failed = code or ended.get("stopped")
+    outcome = "command-limit" if ended["limit"] else "command-failed" if failed else "completed"
     result: dict[str, Any] = {"outcome": outcome, "head": commit, "exit_code": code}
     if seconds is not None:
         result["seconds"] = seconds
@@ -724,25 +719,25 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     limit = " at its limit" if ended["limit"] else ""
     said = f"The command ended{limit} with exit code {code}{took}, run at {commit}."
     try:
-        if unchecked is not None:
-            raise unchecked
+        if why == UNCHECKED:
+            raise WorkerError(why)
         branch, tip = (state / BRANCH).read_text().split()
         head, left = _commit(
             origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden
         )
         if left:
-            result["left_out_count"] = len(left)
-            result["left_out"] = [_short(name) for name in left[:NAMED]]
-            _print_left(left)
+            each = [f"{number} ({reason})" for reason, number in left.items()]
+            result.update(left_out_count=sum(left.values()), left_out=each)
+            print(f"sortyard-worker: left out of the results: {', '.join(each)}", flush=True)
         if head is not None:
+            why = REFUSED
             url = str(brief["clone_url"])
             result["results_branch"] = _publish(url, origin, head, branch, tip)
             result["results_commit"] = head
-    except (WorkerError, OSError) as error:
+    except Exception:  # its text could name a file or hold a secret: only `why` is said
         # Never a delivery without its results: a person decides, told why (R5).
         if outcome == "completed":
             result["outcome"] = "command-failed"
-        reason = " ".join(f"the results were not kept: {error}".split())  # one line of the log
-        print(f"sortyard-worker: {reason}", flush=True)
-        result["reason"] = reason[:500]
+        result["reason"] = f"the results were not kept: {why}"
+        print(f"sortyard-worker: {result['reason']}", flush=True)
     return result

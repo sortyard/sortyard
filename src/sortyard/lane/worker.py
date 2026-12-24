@@ -2302,7 +2302,7 @@ def command_manifest(
     environment).
 
     The Job's deadline is the spec's limit. What is running then is told to end, and has
-    `states.COMMAND_PUSH_GRACE` seconds to: the command is stopped at once, and push, which
+    `states.COMMAND_PUSH_GRACE` seconds to: the command is killed at once, and push, which
     goes on through that notice, uses them to push the results."""
     minutes = int(command["limit"])
     bare = replace(lane, secrets=(), env={})
@@ -2359,13 +2359,13 @@ def command_manifest(
 
 def command_report(message: str, status: JobStatus) -> str:
     """Push's report of a command Job, `message`. A command that was told to end from outside
-    was stopped at its limit when the Job's own deadline is what told it: only the Job says so."""
+    was stopped at its limit when the Job's own deadline is what told it, whatever its exit code:
+    only the Job says so."""
     result = _loaded(message)
     if (
         status.reason == "DeadlineExceeded"
         and isinstance(result, dict)
         and result.get("stopped") is True
-        and result.get("outcome") == states.COMMAND_FAILED
     ):
         return json.dumps({**result, "outcome": states.COMMAND_LIMIT})
     return message
@@ -2383,13 +2383,13 @@ def _command_outcome(result: Mapping[str, Any], commit: str) -> Payload:
         detail["results_commit"] = result["results_commit"]
     if isinstance(result.get("reason"), str):  # its results were not kept, and why
         detail["reason"] = result["reason"].replace("\x00", "")[:500]
-        # What an item read serves of it: git's own words are withheld there (`reason`).
+        # What an item read serves of it: `reason` is withheld there.
         detail["not_pushed"] = "the results were not kept; the Job's kept log says why"
     if type(result.get("left_out_count")) is int and isinstance(result.get("left_out"), list):
-        detail["left_out_count"] = result["left_out_count"]
+        detail["left_out_count"] = result["left_out_count"]  # and how many by why, with no name
         detail["left_out"] = [str(entry)[:300] for entry in result["left_out"]]
-        if len(detail["left_out"]) < detail["left_out_count"] and "results_commit" in detail:
-            detail["left_out_all"] = "every one is named in the message of the results commit"
+        if "results_commit" in detail:
+            detail["left_out_all"] = "named, where a name can be, in the results commit's message"
     return {"outcome": str(result["outcome"]), "detail": detail}
 
 
