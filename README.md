@@ -568,7 +568,8 @@ When a Job reports `capacity`, its credential is out of quota until the reset, a
 stage runs again at once on the next usable credential. This is the same stay, with what is
 left of its limit, as Job `<job>-f1`, then `-f2`, and so on. The item waits only when every
 credential of those kinds is out of quota, until the first one is back. Writing one of them
-again ends that wait at once. Settings › API keys shows which keys are out of quota and until
+again ends that wait at once. A template that names no `credentials` never runs on a stored one:
+its Jobs run on its `secrets`, whoever asked for the item or changed it. Settings › API keys shows which keys are out of quota and until
 when. With no credential stored, Jobs run on the lane secrets as before.
 
 The agent is told how long it has. The Job's deadline (`limit_seconds` in the brief) is the

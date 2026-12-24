@@ -53,6 +53,13 @@ Steps 3 and 4 never reach another principal's personal credential or another wor
 reason is ``no_credential`` (nothing for the provider and kind) or ``not_permitted`` (the bound
 principal may not start a stage, so it may use nothing).
 
+**A provider that runs on no stored credential.** Where the deployment's template of the stage's
+provider lists no stored credential kind but declares secrets of its own
+(`sortyard.lane.worker.runs_on_declared`), steps 3 and 4 give the run none, and none is lacking:
+it resolves to no credential and no reason (`DECLARED_DETAIL`), and its Job runs on those
+declared secrets, as an item's with no run does. A pin still decides (it never falls through),
+and a principal who may not start the stage still stops it.
+
 **Binding.** Each stage run is bound once, when it is created, to (acting identity or none,
 principal) by the authorized action that made it (`bind_run`), or inherits the whole stored
 binding of the run it follows (`inherit_run`: review after build, fix after a failed check, a
@@ -84,7 +91,7 @@ import dataclasses
 import datetime as dt
 import hashlib
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -143,6 +150,11 @@ PIN_UNAUTHORIZED = "pin_unauthorized"
 NO_CREDENTIAL = "no_credential"
 NOT_PERMITTED = "not_permitted"
 AUDIT_KIND = "model_credential"
+#: What a run that starts on its provider's own declared secrets says instead of a credential.
+DECLARED_DETAIL = (
+    "the {stage} stage runs on the {provider} provider's declared secrets: its configuration"
+    " lists no stored credential kind"
+)
 
 
 # --- the model ----------------------------------------------------------------------------
@@ -1233,10 +1245,14 @@ def resolve_run(
     *,
     now: dt.datetime | None = None,
     secrets: CredentialStore | None = None,
+    declared: Collection[str] = (),
 ) -> Resolution:
     """Resolve a run by its own binding, its item's project and its stage's provider and
     settings, and record the credential's id and scope, the step and the reason on the run.
-    With ``secrets``, a registered credential the store holds no value for is not usable."""
+    With ``secrets``, a registered credential the store holds no value for is not usable.
+    ``declared``: the providers whose Jobs run on their own declared secrets and on no stored
+    credential; a run on one resolves to none, and starts, unless a pin or the bound
+    principal's rights decide otherwise."""
     run = get_run(conn, run_id)
     if run is None:
         raise store.not_found("run_binding", run_id)
@@ -1281,6 +1297,11 @@ def resolve_run(
         project_id=None if project is None else project[0],
         stored=held,
     )
+    if provider in declared and (
+        resolution.step in (PERSONAL_STEP, WORKSPACE_STEP) or resolution.reason == NO_CREDENTIAL
+    ):
+        said = DECLARED_DETAIL.format(stage=run.stage, provider=provider)
+        resolution = Resolution(NONE, detail=said)
     conn.execute(
         "UPDATE sortyard.run_binding SET provider = %s, credential_id = %s,"
         " credential_scope = %s, credential_step = %s, credential_reason = %s,"
@@ -1351,6 +1372,7 @@ def record_stage_run(
     dispatch: int,
     requested_by: Any = None,
     secrets: CredentialStore | None = None,
+    declared: Collection[str] = (),
 ) -> tuple[Run, Resolution] | None:
     """The run of a stay in a model stage, as the lane runtime records the transition into it:
     bound once, when first recorded, by the person's granted request that sent the item there
@@ -1396,7 +1418,7 @@ def record_stage_run(
                 action="start",
                 run_id=run_id,
             )
-    return run, resolve_run(conn, run.id, secrets=secrets)
+    return run, resolve_run(conn, run.id, secrets=secrets, declared=declared)
 
 
 def resolved_runs(
@@ -1641,16 +1663,20 @@ def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
         "credential_scope": resolution.scope,
         "credential_step": resolution.step,
         "credential_reason": resolution.reason,
-        # What the run lacks or why it stops (provider and stage named); none when it starts.
-        "credential_detail": None if resolution.starts else resolution.detail,
+        # What the run lacks or why it stops (provider and stage named), or that it starts on
+        # its provider's declared secrets; none when it starts on a credential.
+        "credential_detail": resolution.detail or None,
     }
 
 
 def stage_runs(
-    connect: Callable[[], Any], secrets: CredentialStore | None = None
+    connect: Callable[[], Any],
+    secrets: CredentialStore | None = None,
+    declared: Collection[str] = (),
 ) -> Callable[[str, str, str, int, Any], dict[str, Any] | None]:
     """The lane runtime's `stage_run` (sortyard.lane.runtime): `record_stage_run` in its own
-    transaction, answering `run_record`, or None when the run has no binding."""
+    transaction, answering `run_record`, or None when the run has no binding. ``declared``:
+    the providers that run on their own declared secrets alone (`resolve_run`)."""
 
     def stage_run(
         tenant: str, item: str, stage: str, dispatch: int, requested_by: Any
@@ -1664,6 +1690,7 @@ def stage_runs(
                 dispatch=dispatch,
                 requested_by=requested_by,
                 secrets=secrets,
+                declared=declared,
             )
         return None if got is None else run_record(*got)
 

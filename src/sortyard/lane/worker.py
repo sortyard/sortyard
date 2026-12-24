@@ -1018,6 +1018,14 @@ class Provider:
         return out, self.secrets
 
 
+def runs_on_declared(template: Provider | None) -> bool:
+    """Whether a provider's Jobs run on its own declared secrets and on no stored credential:
+    its template lists no credential kind, and declares a secret (or imports one)."""
+    if template is None or template.credentials:
+        return False
+    return bool(template.secrets or template.env_from)
+
+
 def _credential_path(path: str) -> str:
     """`path` when it may hold a mounted credential file; else ValueError. An allow-list: an
     absolute path in its one canonical spelling (no `.` or `..` part, no empty part, no
@@ -3891,10 +3899,11 @@ class Launcher:
         credential the Job cannot be given (not stored now or no longer the run's, of a kind
         the stage's provider template does not run on, or a deployment whose Jobs cannot read
         the credential store: no pool); one out of capacity waits for it (`Exhausted`), never
-        moving to another. The run is read before any pool choice: the pool's look at the
-        stage's other credentials (out of capacity, say) never decides a resolved run's Job.
-        A Job already made keeps its own record; a stay with no run (no principal took the
-        action) runs as before, on the pool's choice."""
+        moving to another. A run resolved to none with no reason (its provider lists no stored
+        kind) runs on that provider's declared secrets. The run is read before any pool choice:
+        the pool's look at the stage's other credentials (out of capacity, say) never decides a
+        resolved run's Job. A Job already made keeps its own record; a stay with no run (no
+        principal took the action) runs as before, on the pool's choice."""
         if self._resolved is None or MODES[state] == COMMAND or self._jobs.get(name):
             return self.chosen(tenant, state, name)
         stage = MODES[state]
@@ -3902,8 +3911,20 @@ class Launcher:
         if run is None:
             return self.chosen(tenant, state, name)
         slot = run.get("credential_id")
-        if not slot:
+        if not slot and run.get("credential_reason") is not None:
             raise Unresolved(stage, run)
+        if not slot:
+            # It starts on its provider's own declared secrets (`runs_on_declared`), as a stay
+            # with no run does. Checked against the provider this Job runs: one configured since
+            # may run on stored credentials, and none of those was resolved for the run.
+            made = self.chosen(tenant, state, name)
+            if not runs_on_declared(self._config.providers.get(str(made.get("provider", "")))):
+                raise LookupError(
+                    f"no {stage} Job: the {stage} stage run resolved to its provider's declared"
+                    f" secrets, and kernel.worker.providers.{made.get('provider') or '?'} does"
+                    " not run on those alone (the stage's provider changed since); retry"
+                )
+            return made
         if self._credentials is None:
             raise LookupError(
                 f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"

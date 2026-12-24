@@ -260,6 +260,11 @@ shared credential of the template's kinds, as before the registry
 ([`chosen`](../../../src/sortyard/lane/worker.py#L1747), [`usable`](../../../src/sortyard/services/credential_pool.py#L70)). The pool never offers a
 personal credential or another workspace's to such a Job.
 
+A run on a provider whose template lists no stored kind but declares secrets of its own
+(`runs_on_declared`) resolves to no credential and no reason, and its Job runs on those declared
+secrets, as a stay with no run binding does. A pin, or a principal who may not start the stage,
+still stops it.
+
 ### Claude sign-in
 
 ```mermaid

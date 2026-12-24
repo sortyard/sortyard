@@ -115,7 +115,7 @@ from sortyard.kernel.store import pins_ready
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import Lessons, Provider, WorkerConfig
+from sortyard.lane.worker import Lessons, Provider, WorkerConfig, runs_on_declared
 from sortyard.memory.fidemra import Fidemra
 from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
@@ -560,7 +560,12 @@ def assemble(
         mask=redaction.masked,
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
-        stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        # A provider configured with declared secrets and no stored kind runs on those alone.
+        stage_run=credential_precedence.stage_runs(
+            connect,
+            None if pool is None else pool.store,
+            [n for n, made in settings.worker.providers.items() if runs_on_declared(made)],
+        ),
         # ... and each worker Job runs on what its run resolved to, or is not made.
         resolved_run=credential_precedence.resolved_runs(connect),
         # SY-DEC-028 (4).1: each Job attempt's use of its stored credential, once its agent ran.

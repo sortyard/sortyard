@@ -709,6 +709,71 @@ def test_review_resolves_independently_of_build(conn: psycopg.Connection[Any]) -
 
 
 @requires_postgres
+def test_a_provider_with_declared_secrets_and_no_stored_kind_resolves_to_no_credential(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """sy-changed-item-is-reviewed: a run on a provider in `declared` starts on none, whether a
+    shared, a personal or no credential is stored; a pin, and a principal who may not start the
+    stage, decide as they did; a provider not in `declared` is resolved as ever."""
+    _, alice, bob = _seed(conn)
+
+    def review(who: Member) -> cp.Run:
+        return cp.bind_run(
+            conn,
+            workspace_id=WS,
+            item_id="it-1",
+            stage="review",
+            principal_id=who.principal_id,
+            action="review_start",
+        )
+
+    by_alice, by_bob = review(alice), review(bob)
+    for run_ in (by_alice, by_bob):  # the shared subscription; Bob's personal key
+        assert cp.resolve_run(conn, run_.id, declared=["claude"]).credential_id is not None
+        got = cp.resolve_run(conn, run_.id, declared=["codex"])
+        assert got.starts and got.credential_id is None
+        assert _recorded(conn, run_.id)[4:] == ("codex", None, None, "none", None)
+        assert "declared secrets" in cp.run_record(run_, got)["credential_detail"]
+    # Only a key will do, and Alice has none, nor has the workspace.
+    cp.put_setting(conn, WS, "item", "it-1", Setting(credential_kind="key"), actor=SYSTEM)
+    assert cp.resolve_run(conn, by_alice.id).reason == "no_credential"
+    assert cp.resolve_run(conn, by_alice.id, declared=["codex"]).starts
+    # A pin never falls through, to the declared secrets either.
+    cp.put_setting(conn, WS, "item", "it-1", Setting(credential_pin="byok/openai/x"), actor=SYSTEM)
+    assert cp.resolve_run(conn, by_alice.id, declared=["codex"]).reason == "pin_missing"
+    cp.put_setting(conn, WS, "item", "it-1", Setting(), actor=SYSTEM)
+    by_viewer = review(join(conn, "vera", "viewer"))
+    assert cp.resolve_run(conn, by_viewer.id, declared=["codex"]).reason == "not_permitted"
+
+
+def test_a_run_on_declared_secrets_makes_no_job_on_a_provider_that_runs_on_stored_ones() -> None:
+    """The stage's provider changed after its run resolved to declared secrets: no Job is made
+    on a stored credential the run was not resolved to; on the provider it was, one is."""
+    from unittest.mock import MagicMock
+
+    from sortyard.lane import worker
+
+    run_ = {"credential_id": None, "credential_step": "none", "credential_reason": None}
+    launcher = worker.Launcher.__new__(worker.Launcher)
+    launcher._resolved = lambda *stay: run_
+    launcher._jobs = {}  # type: ignore[assignment]
+    launcher._config = MagicMock(
+        providers={
+            "codex": worker.Provider(["codex"], ["CODEX_AUTH_JSON"]),
+            "claude": worker.Provider(["claude"], ["TOKEN"], credentials=["byos/claude"]),
+        }
+    )
+    for provider in ("codex", "claude"):
+        launcher._pinned = {"job": {"provider": provider}}
+        launcher._credentials = None
+        if provider == "codex":
+            assert launcher._on_run(WS, "it-1", "reviewing", 1, "job") == {"provider": "codex"}
+        else:
+            with pytest.raises(LookupError, match="provider changed since"):
+                launcher._on_run(WS, "it-1", "reviewing", 1, "job")
+
+
+@requires_postgres
 def test_automatic_transitions_inherit_the_stored_binding(conn: psycopg.Connection[Any]) -> None:
     _, alice, bob = _seed(conn)
     twin = p.create_identity(conn, alice, "twin", "twin", [p.START_STAGE, p.VIEW])
