@@ -560,11 +560,13 @@ def assemble(
         mask=redaction.masked,
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
-        # A provider configured with declared secrets and no stored kind runs on those alone.
+        # A provider configured with declared secrets and no stored kind runs on those alone,
+        # and a pin resolves only to a credential of a kind its provider's template lists.
         stage_run=credential_precedence.stage_runs(
             connect,
             None if pool is None else pool.store,
-            [n for n, made in settings.worker.providers.items() if runs_on_declared(made)],
+            [name for name in settings.worker.providers if runs_on_declared(settings.worker, name)],
+            {name: made.credentials for name, made in settings.worker.providers.items()},
         ),
         # ... and each worker Job runs on what its run resolved to, or is not made.
         resolved_run=credential_precedence.resolved_runs(connect),

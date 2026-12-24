@@ -14,6 +14,7 @@ fresh migrated Postgres (tests/pg.py).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import functools
 from collections.abc import Iterator
@@ -749,28 +750,125 @@ def test_a_provider_with_declared_secrets_and_no_stored_kind_resolves_to_no_cred
 def test_a_run_on_declared_secrets_makes_no_job_on_a_provider_that_runs_on_stored_ones() -> None:
     """The stage's provider changed after its run resolved to declared secrets: no Job is made
     on a stored credential the run was not resolved to; on the provider it was, one is."""
-    from unittest.mock import MagicMock
-
     from sortyard.lane import worker
 
     run_ = {"credential_id": None, "credential_step": "none", "credential_reason": None}
     launcher = worker.Launcher.__new__(worker.Launcher)
     launcher._resolved = lambda *stay: run_
     launcher._jobs = {}  # type: ignore[assignment]
-    launcher._config = MagicMock(
+    launcher._config = worker.WorkerConfig(
+        agents={},
         providers={
             "codex": worker.Provider(["codex"], ["CODEX_AUTH_JSON"]),
             "claude": worker.Provider(["claude"], ["TOKEN"], credentials=["byos/claude"]),
-        }
+        },
     )
     for provider in ("codex", "claude"):
-        launcher._pinned = {"job": {"provider": provider}}
+        made = {"provider": provider, "secrets": ["CODEX_AUTH_JSON"]}
+        launcher._pinned = {"job": made}
         launcher._credentials = None
         if provider == "codex":
-            assert launcher._on_run(WS, "it-1", "reviewing", 1, "job") == {"provider": "codex"}
+            got = launcher._on_run(WS, "it-1", "reviewing", 1, "job")
+            assert got == {**made, "declared": "CODEX_AUTH_JSON"}
         else:
             with pytest.raises(LookupError, match="provider changed since"):
                 launcher._on_run(WS, "it-1", "reviewing", 1, "job")
+
+
+@pytest.mark.parametrize(
+    ("provider", "secrets", "one"),
+    [
+        ("codex", ["OPENAI_API_KEY", "CODEX_AUTH_JSON"], "OPENAI_API_KEY"),  # the first listed
+        ("codex", ["ANTHROPIC_API_KEY", "CODEX_AUTH_JSON"], "CODEX_AUTH_JSON"),
+        ("codex", ["MODEL_API_KEY"], "MODEL_API_KEY"),
+        ("codex", ["TRACE", "LLM_KEY"], "LLM_KEY"),  # an alias, by what it reads
+        ("codex", ["ANTHROPIC_API_KEY", "CLAUDE_ALIAS"], None),  # another harness's alone
+        ("claude", ["CODEX_AUTH_JSON", "CODEX_ACCESS_TOKEN"], None),
+        ("codex", ["TRACE"], None),
+        ("codex", [], None),
+    ],
+)
+def test_the_one_declared_model_credential_of_a_template(
+    provider: str, secrets: list[str], one: str | None
+) -> None:
+    """R1: which of a template's secrets a run on its provider's declared secrets is given. A
+    template that declares none, or only imports a whole Secret, does not run on them."""
+    from sortyard.lane import worker
+
+    config = worker.WorkerConfig(
+        agents={},
+        providers={provider: worker.Provider(["agent"], secrets, env_from=["everything"])},
+        secrets={
+            "LLM_KEY": ("models", "api-key"),
+            "CLAUDE_ALIAS": ("shared", "ANTHROPIC_API_KEY"),
+            "TRACE": ("trace-settings", "level"),
+        },
+    )
+    assert worker.declared_credential(config, provider, secrets) == one
+    assert worker.runs_on_declared(config, provider) == (one is not None)
+
+
+@pytest.mark.parametrize("label", ["none", "credential", "unreadable"])
+def test_a_job_on_a_declared_credential_is_given_that_one_alone(label: str) -> None:
+    """R1: a Job on its provider's declared login: no other model credential, no endpoint
+    variable beside a subscription, and no value of the credential store under its name."""
+    from sortyard.lane import worker
+    from tests.worker_harness import LANE
+
+    config = worker.WorkerConfig(agents={}, providers={"codex": worker.Provider(["codex"])})
+
+    def labels(secret: str) -> dict[str, str]:
+        if secret == "codex-auth-json" and label == "unreadable":
+            raise OSError("no answer")
+        held = secret == "codex-auth-json" and label == "credential"
+        return {"sortyard.io/credential": "true"} if held else {}
+
+    chosen = {
+        "provider": "codex",
+        "agent": ["codex"],
+        "secrets": ["CODEX_AUTH_JSON", "OPENAI_API_KEY"],
+        "env_from": ["everything"],
+        "declared": "CODEX_AUTH_JSON",
+    }
+    lane = dataclasses.replace(LANE, env={"OPENAI_BASE_URL": "https://gateway.test"})
+    job = worker.manifest("job", lane, config, 600, {}, chosen, worker.label_check(labels))
+    agent = next(
+        c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == worker.AGENT
+    )
+    assert worker.model_bindings(job, config) == (["CODEX_AUTH_JSON"] if label == "none" else [])
+    assert "envFrom" not in agent
+    assert "OPENAI_BASE_URL" not in {e["name"] for e in agent["env"]}
+
+
+@requires_postgres
+def test_a_pin_of_a_kind_the_template_does_not_list_is_recorded_unresolved(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """sy-changed-item-is-reviewed: with the configured kinds known, a usable pin of another
+    kind stops the run with its reason; one of a listed kind is used; an unusable one keeps its
+    own reason."""
+    _, alice, _ = _seed(conn)
+    run_ = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-1",
+        stage="review",
+        principal_id=alice.principal_id,
+        action="review_start",
+    )
+    pin = cp.resolve_run(conn, run_.id).credential_id
+    assert pin is not None and pin.startswith("byos/codex/")
+    for target, key in (("item", "it-1"), ("stage", "review")):
+        cp.put_setting(conn, WS, target, key, Setting(credential_pin=pin), actor=SYSTEM)
+        for kinds in ({"codex": list[str]()}, {"codex": ["byok/openai"]}):
+            got = cp.resolve_run(conn, run_.id, declared=["codex"], kinds=kinds)
+            assert (got.credential_id, got.reason) == (None, "pin_unsupported")
+            assert _recorded(conn, run_.id)[5:] == (None, None, f"{target}_pin", "pin_unsupported")
+        # A listed kind; and a provider with no template, which there is nothing to judge by.
+        for kinds in ({"codex": ["byos/codex"]}, {}):
+            assert cp.resolve_run(conn, run_.id, kinds=kinds).credential_id == pin
+    cp.put_setting(conn, WS, "stage", "review", Setting(credential_pin="byos/x/y"), actor=SYSTEM)
+    assert cp.resolve_run(conn, run_.id, kinds={"codex": []}).reason == "pin_missing"
 
 
 @requires_postgres

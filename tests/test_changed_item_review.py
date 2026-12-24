@@ -27,6 +27,14 @@ from tests.pg import requires_postgres
 ITEM = "CHANGED-1"
 STORED = "byos/codex/default"
 DECLARED = 'secrets = ["CODEX_AUTH_JSON"]\n'
+#: A codex template that names more than its login: another harness's token, a second key of its
+#: own, an alias of the documented `models` Secret, and a whole-Secret import.
+CROWDED = (
+    'secrets = ["ANTHROPIC_API_KEY", "CODEX_AUTH_JSON", "OPENAI_API_KEY", "LLM_KEY", "TRACE"]\n'
+    'env-from = ["everything"]\n'
+    '[secrets]\nLLM_KEY = { secret = "models", key = "api-key" }\n'
+    'TRACE = { secret = "trace-settings", key = "level" }\n'
+)
 KINDS = (
     'credentials = ["byos/codex"]\n'
     'credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }\n'
@@ -38,24 +46,27 @@ def _changed(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     codex: str,
+    pin: str | None = None,
 ) -> dict[str, Any]:
     """An item admitted with a role's token, its spec changed by an acting identity while its
     build runs, driven until its review ended or it stopped for a person. ``codex``: what the
-    deployment's codex template says of secrets and stored kinds. Answers the review Job's
-    agent container (None: no review Job was made), its volumes, the review stay's stage run,
-    and the item's recorded runs."""
+    deployment's codex template says of secrets and stored kinds. ``pin``: where the stored
+    codex credential is pinned while the changed build runs ("stage": the review stage;
+    "item"). Answers the review Job and its agent container (None: no review Job was made), the
+    review stay's stage run, and the item's recorded runs."""
     from tests.runtime_harness import Service, drive, spec, world
     from tests.test_asks_acting import _issue
-    from tests.test_credential_precedence import WS, _as, _people, _shared
+    from tests.test_credential_precedence import WS, _as, _people, _setting, _shared
     from tests.test_two_party_audit_runs import _identity
     from tests.worker_harness import agent_command
 
-    seen: dict[str, Any] = {"agent": None, "volumes": []}
+    seen: dict[str, Any] = {"agent": None}
 
     async def run() -> None:
         async with world(tmp_path, adopted=None, stored=True) as w:
             w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
             w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": "the-declared-login"})
+            w.cluster.add_secret("trace-settings", {"level": "debug"})
             build = agent_command(w.root, "commit:feature.txt", "build")
             review = agent_command(w.root, "review", "review")
             config = w.root / "worker.toml"
@@ -77,7 +88,7 @@ def _changed(
                 if resource == "job" and body["metadata"]["labels"].get(STAGE_LABEL) == "review":
                     pod = body["spec"]["template"]["spec"]
                     (seen["agent"],) = [c for c in pod["containers"] if c["name"] == "agent"]
-                    seen["volumes"] = pod["volumes"]
+                    seen["job"] = body
                 return create(resource, body)
 
             monkeypatch.setattr(w.cluster, "_create", created)
@@ -94,6 +105,11 @@ def _changed(
                 )
                 assert got.status == 202, got.body
                 await drive(w, service, lambda: w.path(ITEM).count("building") > 1, "built again")
+                if pin is not None:
+                    on = {"stage": "/credential-settings/review"}.get(
+                        pin, f"/items/{ITEM}/credential-settings"
+                    )
+                    _setting(w, people["olivia"][1], on, STORED)
                 w.held.clear()
 
                 def over() -> bool:
@@ -125,6 +141,19 @@ def _changed(
     return seen
 
 
+def _models(seen: dict[str, Any]) -> list[str]:
+    """Every model credential the review Job's pod is given, in any container, by variable,
+    whole-Secret import or mounted file (R1). The lane declares MODEL_API_KEY as well."""
+    pod = seen["job"]["spec"]["template"]["spec"]
+    found = []
+    for one in (*pod["initContainers"], *pod["containers"]):
+        for name, secret in _reads(one).items():
+            if secret != "trace-settings":
+                found.append(f"{name}={secret}")
+        found += [f"import:{e['secretRef']['name']}" for e in one.get("envFrom", [])]
+    return found + ["file" for v in pod["volumes"] if v["name"] == "credential"]
+
+
 def _reads(agent: dict[str, Any]) -> dict[str, str]:
     """The Secret each of the agent's variables is read from."""
     return {
@@ -135,15 +164,21 @@ def _reads(agent: dict[str, Any]) -> dict[str, str]:
 
 
 @requires_postgres
+@pytest.mark.parametrize("codex", [DECLARED, CROWDED], ids=["its login", "more than its login"])
 def test_case_1_a_changed_items_review_runs_on_the_providers_declared_secret(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    codex: str,
 ) -> None:
     """CASE 1: codex configured without stored kinds, a byos/codex credential stored in the
-    workspace: the changed item's review Job runs on CODEX_AUTH_JSON, on no stored credential."""
-    seen = _changed(tmp_path, monkeypatch, capsys, DECLARED)
+    workspace: the changed item's review Job runs on CODEX_AUTH_JSON and is given no other
+    model credential: not the lane's MODEL_API_KEY, nor another the template names or imports."""
+    seen = _changed(tmp_path, monkeypatch, capsys, codex)
     assert seen["agent"] is not None, seen["left"]
-    assert _reads(seen["agent"])["CODEX_AUTH_JSON"] == "codex-auth-json"
-    assert "credential" not in {v["name"] for v in seen["volumes"]}
+    assert _models(seen) == ["CODEX_AUTH_JSON=codex-auth-json"]
+    # What is no model credential still reaches it.
+    assert ("TRACE" in _reads(seen["agent"])) == (codex == CROWDED)
     assert seen["left"]["state"] != "decision", seen["left"]
     # The run says what its Job ran on: no stored credential, and why none is lacking.
     run = seen["run"]
@@ -159,8 +194,7 @@ def test_case_2_a_provider_configured_for_the_stored_kind_uses_it(
     gets the stored credential and not the declared one."""
     seen = _changed(tmp_path, monkeypatch, capsys, DECLARED + KINDS)
     assert seen["agent"] is not None, seen["left"]
-    assert "CODEX_AUTH_JSON" not in _reads(seen["agent"])
-    assert "credential" in {v["name"] for v in seen["volumes"]}
+    assert _models(seen) == ["file"]
     assert seen["run"]["credential_id"] == STORED, seen["run"]
 
 
@@ -179,3 +213,23 @@ def test_case_3_a_provider_with_no_kind_and_no_declared_secret_stops_with_the_re
         " kernel.worker.providers.codex runs on none of that kind"
     )
     assert seen["run"]["credential_id"] == STORED, seen["run"]
+
+
+@requires_postgres
+@pytest.mark.parametrize("pin", ["stage", "item"])
+def test_a_pin_the_provider_is_not_configured_for_stops_with_its_reason(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pin: str,
+) -> None:
+    """The CASE 1 template with the stored credential pinned, for the stage or the item: a pin
+    never falls through to the declared secret, and the run records no credential and why."""
+    seen = _changed(tmp_path, monkeypatch, capsys, DECLARED, pin)
+    assert seen["agent"] is None
+    assert seen["left"]["state"] == "decision", seen["left"]
+    run = seen["run"]
+    assert run["credential_id"] is None and run["credential_scope"] is None, run
+    assert (run["credential_step"], run["credential_reason"]) == (f"{pin}_pin", "pin_unsupported")
+    assert "no stored credential kind" in run["credential_detail"], run
+    assert "pin_unsupported" in seen["stop"], seen["stop"]

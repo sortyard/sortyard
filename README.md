@@ -569,8 +569,12 @@ stage runs again at once on the next usable credential. This is the same stay, w
 left of its limit, as Job `<job>-f1`, then `-f2`, and so on. The item waits only when every
 credential of those kinds is out of quota, until the first one is back. Writing one of them
 again ends that wait at once. A template that names no `credentials` never runs on a stored one:
-its Jobs run on its `secrets`, whoever asked for the item or changed it. Settings › API keys shows which keys are out of quota and until
-when. With no credential stored, Jobs run on the lane secrets as before.
+its Jobs run on its `secrets`, whoever asked for the item or changed it. When a person or an
+acting identity asked, the Job gets one model credential, the first of those `secrets` that is
+its provider's, and no other from the lane or the template (nor any `envFrom` import). A
+credential pinned for a stage or an item must be of a kind the template names; otherwise the
+stage stops with `pin_unsupported`. Settings › API keys shows which keys are out of quota and
+until when. With no credential stored, Jobs run on the lane secrets as before.
 
 The agent is told how long it has. The Job's deadline (`limit_seconds` in the brief) is the
 limit of the stay the Job was launched for (a longer tier gives a longer figure), or the

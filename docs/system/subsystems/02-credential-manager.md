@@ -217,7 +217,8 @@ then `collect` each pass ([`credential_upkeep`](../../../src/sortyard/services/k
 `credential_kind` (stage's, else item's, else `prefer_subscription`) selects subscription or
 key in steps 3 and 4; among names the store's [`default_name`](../../../src/sortyard/secrets/slots.py#L114) rule picks.
 An unusable pin never falls through: it stops with `pin_missing`, `pin_revoked`,
-`pin_expired`, `pin_wrong_provider` or `pin_unauthorized` ([`_pin`](../../../src/sortyard/credential_precedence.py#L234)).
+`pin_expired`, `pin_wrong_provider`, `pin_unsupported` (a kind the provider's template does not
+list) or `pin_unauthorized` ([`_pin`](../../../src/sortyard/credential_precedence.py#L234)).
 Otherwise the reason is `no_credential` or `not_permitted`. The view stage uses none.
 
 ### Main path: a stored credential reaches one Job and its use is recorded
@@ -262,7 +263,8 @@ personal credential or another workspace's to such a Job.
 
 A run on a provider whose template lists no stored kind but declares secrets of its own
 (`runs_on_declared`) resolves to no credential and no reason, and its Job runs on those declared
-secrets, as a stay with no run binding does. A pin, or a principal who may not start the stage,
+secrets. Of the lane's and the template's entries that read a model credential source, `manifest`
+passes the provider's own one alone (`declared_credential`), and no whole-Secret import (R1). A pin, or a principal who may not start the stage,
 still stops it.
 
 ### Claude sign-in
