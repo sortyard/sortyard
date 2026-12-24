@@ -36,6 +36,14 @@ gap-limit = "2h"
 # Left out, the state table's own limit (10m) applies.
 # check-limit = "30m"
 
+# Optional: who runs the acceptance test an item's spec names. "ci": the repository's CI, and a
+# review files a finding when it does not. "by-hand": the project decided that its CI does not
+# run it and a person runs it before a release; the briefs then say so, a review still checks that
+# the test exists, goes through the user's flow and would fail without the change, and a build or
+# fix runs it when its container can, and the project's own checks instead of the CI workflow's
+# steps. Any other value is refused. Left out, "ci".
+# acceptance = "by-hand"
+
 runner-pool = "example-runners"
 
 # Optional: the only projects whose items the lane takes, by project id. Admission refuses an
