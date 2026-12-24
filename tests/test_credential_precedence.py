@@ -847,6 +847,24 @@ LOGIN = ("worker-login", "data")
         ("claude", "LLM_KEY", {"LLM_KEY": ("models", "k"), "CODEX_KEY": ("models", "k")}, False),
         # An endpoint is no credential, wherever it is read from.
         ("claude", "ANTHROPIC_BASE_URL", {"ANTHROPIC_BASE_URL": ("models", "url")}, False),
+        # A setting's variable gives no credential, whatever its Secret and key are called.
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("acme", "key")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("openai", "api-key")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("models", "token")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("shared", "OPENAI_API_KEY")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": LOGIN, "CODEX_AUTH_JSON": LOGIN}, False),
+        ("claude", "ANTHROPIC_MODEL", {"ANTHROPIC_MODEL": ("models", "key")}, False),
+        # Nor does another name of a setting's, by its Secret, its key or another alias; nor one
+        # that nothing says is a credential.
+        ("codex", "LLM", {"LLM": ("openai-org-id", "key")}, False),
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai-org-id", "key")}, False),
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai", "org-id")}, False),
+        ("codex", "LLM", {"LLM": ("models", "key"), "OPENAI_ORG_ID": ("models", "key")}, False),
+        ("codex", "OPENAI_SEAT", {"OPENAI_SEAT": ("openai", "key")}, False),
+        # A key in a Secret called for where it is kept still is one.
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai", "key")}, True),
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai-gateway", "key")}, True),
+        ("codex", "LLM", {"LLM": ("openai-project", "api-key")}, True),
         # This provider's own, under an alias; and a key the deployment gives both.
         ("codex", "LOGIN_DATA", {"CODEX_AUTH_JSON": LOGIN, "LOGIN_DATA": LOGIN}, True),
         ("claude", "LLM_KEY", {"LLM_KEY": ("models", "anthropic")}, True),

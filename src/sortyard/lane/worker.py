@@ -1647,20 +1647,37 @@ def says_credential(name: str) -> bool | None:
     return None
 
 
+#: What a Secret's key is called whatever it holds: such a name says nothing of the value.
+GENERIC_KEYS = frozenset({"key", "secret"})
+#: The setting words a Secret is as well called for where it is kept (`openai-gateway`,
+#: `model-config`): in a Secret's name they say nothing of the value either.
+PLACE_WORDS = frozenset(
+    {"gateway", "proxy", "host", "project", "model", "settings", "config", "name", "path"}
+)
+
+
 def known_credential(config: WorkerConfig, variable: str) -> bool:
-    """Whether what `variable` reads is known to be a credential, not only a provider's: a model
-    credential's own name is one of the names its Secret and key is read under (`source_names`);
-    else its key says so; else, where the key says neither, one of its names does and none says
-    a setting. The rule that leaves entries off a Job (`binds_model_credential`) is broader, and
-    no proof: it holds for every name with a provider's word in it (OPENAI_ORG_ID)."""
+    """Whether a Job given `variable` is known to be given a credential, not only something of a
+    provider's. The variable is what the agent reads the value as, so one that names a setting
+    (OPENAI_ORG_ID) never is, whatever Secret and key it is mapped to. Any other is by the names
+    of what it reads: a model credential's own name among them (`source_names`) says it is; else
+    its key, where that says which it holds (`api-key`, `org-id`); else (`key`, `data`) something
+    must say it is a credential, and nothing a setting, of its Secret and those names. The rule
+    that leaves entries off a Job (`binds_model_credential`) is broader, and no proof: it holds
+    for every name with a provider's word in it."""
+    if variable in providers.LANE_ENV or says_credential(variable) is False:
+        return False
     names = source_names(config, variable)
     if names & MODEL_NAMES:
         return True
     if names & providers.LANE_ENV:
         return False
-    if (said := says_credential(config.secret_ref(variable)[1])) is not None:
+    secret, key = config.secret_ref(variable)
+    generic = key.lower() in GENERIC_KEYS
+    if not generic and (said := says_credential(key)) is not None:
         return said
-    every = {says_credential(name) for name in names}
+    kept = "-".join(word for word in _words(secret) if word not in PLACE_WORDS)
+    every = {says_credential(name) for name in (kept, *(names - {key}))}
     return True in every and False not in every
 
 

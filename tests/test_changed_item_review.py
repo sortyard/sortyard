@@ -48,6 +48,15 @@ FOREIGN = ALIASED.replace("CODEX_AUTH_JSON", "CLAUDE_CODE_OAUTH_TOKEN")
 #: Ones that declare a provider setting and no credential, read from its default Secret.
 ENDPOINT = 'secrets = ["OPENAI_BASE_URL"]\n'
 ORGANIZATION = 'secrets = ["OPENAI_ORG_ID"]\n'
+#: The same setting mapped to a Secret whose key is called as a credential's is, or is one's.
+MAPPED = ORGANIZATION + '[secrets]\nOPENAI_ORG_ID = { secret = "%s", key = "%s" }\n'
+ORGANIZATION_KEY = MAPPED % ("openai-org-id", "key")
+ORGANIZATION_API_KEY = MAPPED % ("openai", "api-key")
+ORGANIZATION_LOGIN = MAPPED % ("codex-auth-json", "CODEX_AUTH_JSON")
+#: And read under a name that says nothing, from the Secret that is named for it.
+ORGANIZATION_ALIAS = (
+    'secrets = ["LLM"]\n[secrets]\nLLM = { secret = "openai-org-id", key = "key" }\n'
+)
 STORED_CLAUDE = 'credentials = ["byos/claude"]\n'
 KINDS = (
     'credentials = ["byos/codex"]\n'
@@ -86,7 +95,8 @@ def _changed(
             w.cluster.add_secret("trace-settings", {"level": "debug"})
             w.cluster.add_secret("worker-login", {"data": "a-login"})
             w.cluster.add_secret("claude-code-oauth-token", {"CLAUDE_CODE_OAUTH_TOKEN": "a-token"})
-            w.cluster.add_secret("openai-org-id", {"OPENAI_ORG_ID": "org-1"})
+            w.cluster.add_secret("openai-org-id", {"OPENAI_ORG_ID": "org-1", "key": "org-1"})
+            w.cluster.add_secret("openai", {"api-key": "org-1"})
             w.cluster.add_secret("openai-base-url", {"OPENAI_BASE_URL": "https://gateway.test"})
             build = agent_command(w.root, "commit:feature.txt", "build")
             review = agent_command(w.root, "review", "review")
@@ -317,14 +327,25 @@ def test_finding_0_a_review_never_runs_on_a_provider_its_run_was_not_resolved_on
 
 
 @requires_postgres
-@pytest.mark.parametrize("codex", [ENDPOINT, ORGANIZATION], ids=["endpoint", "organization"])
+@pytest.mark.parametrize(
+    "codex",
+    [
+        pytest.param(ENDPOINT, id="endpoint"),
+        pytest.param(ORGANIZATION, id="organization"),
+        pytest.param(ORGANIZATION_KEY, id="organization mapped to a key"),
+        pytest.param(ORGANIZATION_API_KEY, id="organization mapped to an api-key"),
+        pytest.param(ORGANIZATION_LOGIN, id="organization mapped to the login"),
+        pytest.param(ORGANIZATION_ALIAS, id="organization under an alias"),
+    ],
+)
 def test_finding_1_a_provider_setting_is_no_declared_credential(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     codex: str,
 ) -> None:
-    """All the codex template declares is a setting of its provider's: no review Job starts on
+    """All the codex template declares is a setting of its provider's, under its default Secret and
+    key or any the deployment maps it to: no review Job starts on
     it with no model credential, and the item stops for a person with the reason."""
     seen = _changed(tmp_path, monkeypatch, capsys, codex)
     assert seen["agent"] is None, _models(seen)
