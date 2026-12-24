@@ -28,6 +28,7 @@ OPERATIONS = {
     "/api/v1/namespaces/{namespace}/pods/{name}/log": ("get",),
     "/api/v1/namespaces/{namespace}/persistentvolumeclaims": ("get", "post"),
     "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}": ("get", "delete"),
+    "/apis/storage.k8s.io/v1/storageclasses/{name}": ("get",),
 }
 PREFIX = "#/definitions/"
 

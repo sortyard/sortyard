@@ -40,6 +40,7 @@ from typing import Any
 from jsonschema import Draft4Validator  # type: ignore[import-untyped]
 
 CONTRACT = pathlib.Path(__file__).parent / "contracts" / "kubernetes" / "openapi.json"
+PVC_PROTECTION = "kubernetes.io/pvc-protection"
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 STATUS = "io.k8s.apimachinery.pkg.apis.meta.v1.Status"
 PARTIAL = "PartialObjectMetadata"
@@ -146,6 +147,16 @@ class FakeCluster:
     refuse_once: dict[tuple[str, str, str], int] = field(default_factory=dict)
     # Scripted refusals of one object, every time: (method, resource, name) -> HTTP status.
     refuse_named: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    # The cluster's storage classes, by name. A claim gets a backing volume of its class: `backing`
+    # holds each one's reclaim policy, by its claim's uid, for as long as the volume is there.
+    storage_classes: dict[str, dict[str, Any]] = field(
+        default_factory=lambda: {
+            "fast": {"provisioner": "csi.example.com", "reclaimPolicy": "Delete"},
+            "retained": {"provisioner": "csi.example.com", "reclaimPolicy": "Retain"},
+            "by-hand": {"provisioner": "kubernetes.io/no-provisioner", "reclaimPolicy": "Delete"},
+        }
+    )
+    backing: dict[str, str] = field(default_factory=dict)
     # What each container of each pod printed, as the kubelet keeps it: (pod, container) ->
     # [(when, text)], a text ending in a newline unless it is a line not ended yet (the last).
     printed: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
@@ -294,6 +305,14 @@ class FakeCluster:
             if errors:
                 self.violations.append(f"{what}: request body: {errors}")
                 return self._status(422, "Invalid", "; ".join(errors))
+        if operation["operationId"] == "readStorageV1StorageClass":  # of the whole cluster
+            if (method, "storageclass") in self.refuse:
+                return self._status(self.refuse[(method, "storageclass")], "Forbidden", "refused")
+            held_class = self.storage_classes.get(where["name"])
+            if held_class is None:
+                return self._status(404, "NotFound", f"no storage class {where['name']}")
+            typed = {"kind": "StorageClass", "apiVersion": "storage.k8s.io/v1"}
+            return 200, {**typed, "metadata": {"name": where["name"]}, **held_class}
         if where["namespace"] != self.namespace:
             if where["namespace"] != self.credentials_namespace:
                 return self._status(404, "NotFound", "no such namespace")
@@ -613,6 +632,10 @@ class FakeCluster:
                 data[key] = base64.b64encode(value.encode()).decode()
             stored["data"] = data
         self.objects[(resource, name)] = stored
+        if resource == "persistentvolumeclaim":
+            stored["metadata"]["finalizers"] = [PVC_PROTECTION]
+            made_of = self.storage_classes[stored["spec"]["storageClassName"]]
+            self.backing[stored["metadata"]["uid"]] = made_of.get("reclaimPolicy", "Delete")
         if resource == "job":
             stored["status"] = {"active": 1}
             template = stored["spec"]["template"]
@@ -664,6 +687,7 @@ class FakeCluster:
             # As the API server does: an object with finalizers is only marked for deletion,
             # and goes once they are all taken off.
             held["metadata"].setdefault("deletionTimestamp", "2026-01-01T00:00:00Z")
+            self._unprotect()
             return
         gone = self.objects.pop((resource, name), None)
         if gone is None or not cascade:
@@ -672,6 +696,27 @@ class FakeCluster:
             owners = owned["metadata"].get("ownerReferences") or ()
             if any(owner["uid"] == gone["metadata"]["uid"] for owner in owners):
                 self._remove(kind, other)
+        if resource == "persistentvolumeclaim":
+            uid = gone["metadata"]["uid"]
+            if self.backing.get(uid) == "Delete":  # with Retain the volume stays
+                del self.backing[uid]
+        self._unprotect()
+
+    def _unprotect(self) -> None:
+        """The PVC protection controller: a claim being deleted goes only once no pod names it,
+        an ended one included."""
+        named = {
+            (volume.get("persistentVolumeClaim") or {}).get("claimName")
+            for (kind, _), pod in self.objects.items()
+            if kind == "pod"
+            for volume in pod["spec"].get("volumes") or ()
+        }
+        for (what, name), claim in list(self.objects.items()):
+            meta = claim["metadata"]
+            if what != "persistentvolumeclaim" or name in named or "deletionTimestamp" not in meta:
+                continue
+            if meta.pop("finalizers", None):
+                self._remove(what, name)
 
     # -- the test's hands ----------------------------------------------------------------
 

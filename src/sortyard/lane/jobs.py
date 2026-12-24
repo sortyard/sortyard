@@ -80,9 +80,14 @@ JSON_PATCH = "application/json-patch+json"
 # ended with no pod listed had none, or had it collected already: positive evidence.
 COLLECT_FINALIZER = "sortyard.dev/collect"
 # On the claim of a volume kept for one item (sy-command-runs-resume): the label every one has,
-# and the annotations naming whose it is. No Job owns it, so it outlives each of the item's.
+# and the annotations naming whose it is: the installation too, as another one in the namespace may
+# have an item of the same ids. No Job owns it, so it outlives each of the item's. The Secret of the
+# values the item's commands were given (`Jobs.keep_secrets`) has the label too.
 KEPT_LABEL = "sortyard.dev/kept-volume"
+KEPT_INSTALL = "sortyard.dev/installation"
 KEPT_TENANT, KEPT_ITEM = "sortyard.dev/tenant", "sortyard.dev/item-id"
+# The provisioner of a storage class whose volumes are all made by hand.
+NO_PROVISIONER = "kubernetes.io/no-provisioner"
 # On a worker Job: its release record, written by `KubeJobs._release` once its results were
 # collected and before the first pod is let go (`COLLECT_FINALIZER` taken off): the uids of the
 # pods collected, and whether they were let go as never starting. A release interrupted after
@@ -104,12 +109,29 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class KeptVolume:
-    """A volume kept for one item (`Jobs.keep_volume`): its claim's name and uid, and the item."""
+    """A volume kept for one item (`Jobs.keep_volume`): its claim's name and uid, the installation
+    and item it is of, and whether it is being deleted (the cluster waits for its last pod)."""
 
     name: str
     uid: str
+    install: str
     tenant: str
     item: str
+    deleting: bool = False
+
+
+@dataclass(frozen=True)
+class KeptSecrets:
+    """The Secret holding every value the item's commands were given while its volume lasts
+    (`Jobs.keep_secrets`): the keys of the ones given now, in the order asked, and of the others."""
+
+    name: str
+    current: tuple[str, ...]
+    earlier: tuple[str, ...] = ()
+
+
+class StorageRefused(JobsError):
+    """The install's storage class cannot hold a kept volume (`Jobs.storage_refusal`)."""
 
 
 class Uncollected(JobsError):
@@ -267,16 +289,42 @@ class Jobs(Protocol):
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
         (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
 
-    def keep_volume(self, claim: Mapping[str, Any]) -> None:
+    def storage_refusal(self, storage_class: str) -> str:
+        """Why the storage class cannot hold the volumes items keep; empty when it can: it must
+        delete a volume with its claim, or what an item kept would outlive its deletion."""
+
+    def keep_volume(self, claim: Mapping[str, Any]) -> KeptVolume:
         """Make the item's volume (a v1 PersistentVolumeClaim) unless it is there already. One of
-        the name that is another item's, or is being deleted, is an error: never mounted."""
+        the name that is another item's, or is being deleted, is an error: never mounted.
+        `StorageRefused` when it would be made of a storage class that cannot hold it."""
+
+    def keep_secrets(self, volume: KeptVolume, wanted: Sequence[tuple[str, str]]) -> KeptSecrets:
+        """Add the values that the `wanted` (Secret, key) pairs hold now to the volume's own
+        Secret, which keeps every one added before and goes with the volume. What a command wrote
+        to its volume may hold any of them, whatever the lane's Secret holds by now."""
 
     def kept_volumes(self) -> list[KeptVolume]:
-        """Every volume kept for an item that is not being deleted already."""
+        """Every volume kept for an item, those being deleted too."""
 
     def delete_volume(self, volume: KeptVolume) -> None:
         """Delete the volume, that very one (its uid) and none made since under its name; one
         gone already is not an error. The cluster holds it until no pod uses it."""
+
+
+def _kept_volume(claim: Mapping[str, Any]) -> KeptVolume | None:
+    """The kept volume of a claim; None for a claim that does not say whose it is."""
+    meta = claim.get("metadata") or {}
+    noted = meta.get("annotations") or {}
+    if not {KEPT_INSTALL, KEPT_TENANT, KEPT_ITEM} <= set(noted):
+        return None
+    return KeptVolume(
+        name=str(meta["name"]),
+        uid=str(meta["uid"]),
+        install=str(noted[KEPT_INSTALL]),
+        tenant=str(noted[KEPT_TENANT]),
+        item=str(noted[KEPT_ITEM]),
+        deleting=bool(meta.get("deletionTimestamp")),
+    )
 
 
 def _owned(found: Mapping[str, Any], name: str) -> bool:
@@ -1015,29 +1063,86 @@ class KubeJobs:
                 found[step] = raw.decode(errors="replace")
         return found
 
-    def keep_volume(self, claim: Mapping[str, Any]) -> None:
+    def storage_refusal(self, storage_class: str) -> str:
+        path = f"/apis/storage.k8s.io/v1/storageclasses/{storage_class}"
+        try:
+            found = self._call("GET", path, absent=404)
+        except JobsError as error:
+            return f"the storage class {storage_class} could not be read: {error}"
+        if found is None:
+            return f"the cluster has no storage class {storage_class}"
+        # The API server writes the default (Delete) where the class names no policy.
+        policy = found.get("reclaimPolicy") or "Delete"
+        if policy != "Delete":
+            return (
+                f"the storage class {storage_class} has the reclaim policy {policy}: a volume"
+                " would stay after its claim is deleted (Delete is required)"
+            )
+        if found.get("provisioner") == NO_PROVISIONER:
+            return (
+                f"the storage class {storage_class} provisions no volume: one made by hand has a"
+                " reclaim policy of its own"
+            )
+        return ""
+
+    def keep_volume(self, claim: Mapping[str, Any]) -> KeptVolume:
         path, name = f"{self._core}/persistentvolumeclaims", claim["metadata"]["name"]
-        if self._call("POST", path, claim, absent=409) is not None:
-            return
         found = self._call("GET", f"{path}/{name}", absent=404)
-        meta = (found or {}).get("metadata") or {}
-        noted, wanted = meta.get("annotations") or {}, claim["metadata"]["annotations"]
-        if found is None or meta.get("deletionTimestamp"):  # the launch is tried again
-            raise JobsError(f"POST {path} refused: the volume {name} is being deleted")
-        if any(noted.get(key) != wanted[key] for key in (KEPT_TENANT, KEPT_ITEM)):
+        if found is None:
+            if refused := self.storage_refusal(str(claim["spec"]["storageClassName"])):
+                raise StorageRefused(refused)
+            found = self._call("POST", path, claim, absent=409)
+        kept = _kept_volume(found or {})
+        if kept is None or kept.deleting:  # the launch is tried again
+            raise JobsError(f"POST {path} refused: the volume {name} is being made or deleted")
+        noted = claim["metadata"]["annotations"]
+        whose = (noted[KEPT_INSTALL], noted[KEPT_TENANT], noted[KEPT_ITEM])
+        if (kept.install, kept.tenant, kept.item) != whose:
             raise JobsError(f"POST {path} refused: the volume {name} is not this item's")
+        return kept
 
     def kept_volumes(self) -> list[KeptVolume]:
-        kept = []
-        for claim in self._labelled(f"{self._core}/persistentvolumeclaims", KEPT_LABEL, "true"):
-            meta = claim["metadata"]
-            noted = meta.get("annotations") or {}
-            if not meta.get("deletionTimestamp") and {KEPT_TENANT, KEPT_ITEM} <= set(noted):
-                whose = (str(noted[KEPT_TENANT]), str(noted[KEPT_ITEM]))
-                kept.append(KeptVolume(str(meta["name"]), str(meta["uid"]), *whose))
-        return kept
+        listed = self._labelled(f"{self._core}/persistentvolumeclaims", KEPT_LABEL, "true")
+        return [kept for claim in listed if (kept := _kept_volume(claim)) is not None]
 
     def delete_volume(self, volume: KeptVolume) -> None:
         path = f"{self._core}/persistentvolumeclaims/{volume.name}"
         options = {"preconditions": {"uid": volume.uid}}
         self._call("DELETE", path, options, absent=(404, 409))
+
+    def keep_secrets(self, volume: KeptVolume, wanted: Sequence[tuple[str, str]]) -> KeptSecrets:
+        values = []
+        for secret, key in wanted:
+            read = self._call("GET", f"{self._core}/secrets/{secret}", absent=404) or {}
+            value = (read.get("data") or {}).get(key)
+            if not isinstance(value, str):
+                raise JobsError(f"the Secret {secret} has no key {key}")
+            values.append(value)
+        name = f"{volume.name}-{volume.uid[:8]}"
+        path = f"{self._core}/secrets/{name}"
+        found = self._call("GET", path, absent=404)
+        held = dict((found or {}).get("data") or {})
+        added: dict[str, str] = {}
+        for value in values:
+            if value not in held.values():
+                added[f"value-{len(held)}"] = held[f"value-{len(held)}"] = value
+        if found is None:
+            made: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
+            owner = {"apiVersion": "v1", "kind": "PersistentVolumeClaim"}
+            made["metadata"] = {
+                "name": name,
+                "labels": {"app.kubernetes.io/managed-by": "sortyard", KEPT_LABEL: "true"},
+                "ownerReferences": [{**owner, "name": volume.name, "uid": volume.uid}],
+            }
+            self._call("POST", f"{self._core}/secrets", {**made, "data": added})
+        else:
+            meta = found.get("metadata") or {}
+            if not any(o.get("uid") == volume.uid for o in meta.get("ownerReferences") or ()):
+                raise JobsError(f"PATCH {path} refused: the Secret is not the volume's")
+            if added:  # as the version read: no value kept meanwhile is lost
+                version = {"resourceVersion": meta.get("resourceVersion")}
+                patch = {"metadata": version, "data": added}
+                self._call("PATCH", path, patch, accept=METADATA_ONLY, content=MERGE_PATCH)
+        keys = {value: key for key, value in held.items()}
+        current = tuple(keys[value] for value in values)
+        return KeptSecrets(name, current, tuple(sorted(set(held) - set(current))))

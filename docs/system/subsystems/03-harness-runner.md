@@ -319,12 +319,21 @@ and only the pieces there that `command` sealed.
 With `keep: true` (sy-command-runs-resume) the item has one volume of its own, of the storage
 class and size in `kernel.workers.keep`, mounted at the checkout's `.run` in the command's
 container and in no other: Sortyard reads nothing in it. The launch makes it (`kept_claim`), under
-a name derived from the item, so each restart of that item finds what the run before left there
+a name derived from the item and this installation's own id (`sortyard.installation_uid`, migration
+0060: item ids are unique in one database only), so each restart of that item finds what the run before left there
 and no other item can. Files the commit itself has in `.run` are hidden by it, and a commit where
 `.run` is a file or a link is not run. Restarting stays a person's answer; the program itself must
 write down what it has done and go on from there.
 [`KeptVolumes`](../../../src/sortyard/lane/kept.py), once per observer pass, deletes a volume when
 its item is delivered, or 14 days after its last run ended, which a withdrawal never comes before.
+It first releases the item's Jobs by R4's rule (`Launcher.collect_all`), as the cluster deletes no
+claim an ended pod still names, and leaves the volume while one is kept. The storage class must
+have the reclaim policy `Delete` and a provisioner (`Jobs.storage_refusal`), or the volume would
+outlive its claim: the kernel that runs answers for that, and for keeping volumes at all, at each
+admission of a `keep` ([`command_ref`](../../../src/sortyard/kernel/command_ref.py)).
+What a command wrote to its volume may hold a secret that was replaced since. So the values a
+command is given are first added to a Secret the claim owns (`Jobs.keep_secrets`), and read from
+there: later runs' `command` and `push` get all of them, and keep them out of log and results.
 A restart after that starts with an empty `.run`. The volume is not backed up.
 
 ## Built vs designed

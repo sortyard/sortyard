@@ -101,7 +101,7 @@ All are polls. The kernel service starts its loops in [`serve`](../../../src/sor
 | observer | `sortyard-kernel` | open stays; GitHub checks and pulls; Job status; githubstatus.com | outcome signals |
 | findings-filed | `sortyard-kernel` | merged items' stays | backlog entries + ledger Event |
 | withdrawn | `sortyard-kernel` | withdrawn items | closes their open pull request ([`PullCloser`](../../../src/sortyard/lane/withdrawn.py#L105)) |
-| kept volumes (in the observer pass) | `sortyard-kernel` | the volumes command items keep, and their last runs | deletes one once its item is delivered, or 14 days after its last run ([`KeptVolumes`](../../../src/sortyard/lane/kept.py)) |
+| kept volumes (in the observer pass) | `sortyard-kernel` | the volumes command items keep, and their last runs | releases the Jobs of an item that is delivered, or 14 days after its last run, and deletes its volume ([`KeptVolumes`](../../../src/sortyard/lane/kept.py)) |
 | job-logs, traces | `sortyard-kernel` | Job pods, trace rows | kept logs, spans ([infrastructure](14-infrastructure-integrations.md)) |
 | red-main | `sortyard-red-main` | default-branch workflow runs | `admitItem`, `requestItemChange` |
 | feeder | `sortyard-feeder` | a fed lane with a free slot (I127) | `admitBacklogEntry` |

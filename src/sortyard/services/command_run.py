@@ -37,7 +37,10 @@ result.
 
 An item that asks for `keep` has a volume of its own (sy-command-runs-resume): `clone` makes the
 folder `.run` in the checkout, and the command's container alone mounts the volume there. `clone`
-and `push` never see what is in it.
+and `push` never see what is in it. It may hold a secret of an earlier run, which the lane has
+replaced since, so both `command` and `push` are given the values of those runs too, under the
+`CHECK_ENV` names after the current ones: they are kept out of the log and the results alike, and
+the command itself is not given them again.
 
 The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
 stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
@@ -384,6 +387,12 @@ def _given(names: Iterable[str]) -> list[bytes]:
     return [value for value in held.values() if value]
 
 
+def _check_names(asked: Mapping[str, Any]) -> list[str]:
+    """The names push has every secret value under: the named ones', then the earlier runs'."""
+    count = len(asked["secrets"]) + int(asked.get("earlier", 0))
+    return [f"{CHECK_ENV}{number}" for number in range(count)]
+
+
 def _environment(deadline: str | None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in OWN_ENV}
     return {**env, **({entry.DEADLINE_ENV: deadline} if deadline else {})}
@@ -412,7 +421,10 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     _on_term(lambda number, frame: told.append(number))
     grace = min(float(entry.STOP_GRACE), limit / 10)
     seconds = max(0.0, limit - grace - _since_clone(work, limit))
-    values = _given(asked["secrets"])
+    before = _check_names(asked)[len(asked["secrets"]) :]
+    values = _given([*asked["secrets"], *before])
+    for name in before:
+        del os.environ[name]
     key = entry._key_path(work).read_text()
     entry._key_path(work).unlink()
     libc = ctypes.CDLL(None, use_errno=True)
@@ -704,8 +716,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     """Wait for the command to end, push its results whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
-    asked = json.loads(os.environ[COMMAND_ENV])["secrets"]
-    names = [f"{CHECK_ENV}{number}" for number in range(len(asked))]
+    names = _check_names(json.loads(os.environ[COMMAND_ENV]))
     hidden: list[bytes] = []
     unchecked: WorkerError | None = None  # a secret is missing: no result can be checked
     try:

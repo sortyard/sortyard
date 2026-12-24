@@ -321,7 +321,8 @@ spec with `workflow: command` and a `command` object: `argv` (a list, no shell),
 or full commit id, the item's base by default), `limit` (minutes, 1 to 1440, required), `secrets`
 (names the lane's file declares), `results` (one folder, `out` by default) and `keep` (true: the
 item keeps its checkout's `.run` across restarts; refused, 422 `no-keep`, where the install names
-no storage class). Admission records
+no storage class or one that does not delete its volumes, and 503 while the kernel that runs is
+from before it could). Admission records
 the commit `ref` names as `command.commit`, read by the kernel service through the engine
 ([`command_ref`](../../../src/sortyard/kernel/command_ref.py)), as the API holds no GitHub
 credential: a ref that names nothing is refused (422 `unknown-ref`), and one that cannot be read

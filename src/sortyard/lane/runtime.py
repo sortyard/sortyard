@@ -82,7 +82,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import admission, asks, command_ref, drain, states
+from sortyard.kernel import admission, asks, command_ref, drain, states, store
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, Lane
 from sortyard.kernel.item import (
@@ -322,13 +322,15 @@ class Runtime:
     commit_of: command_ref.Resolve | None = None
     #: Deletes the volumes of command items that are due (sy-command-runs-resume), once a pass.
     kept: KeptVolumes | None = None
+    #: Why this kernel cannot keep a command's files (sy-command-runs-resume); "": it can.
+    keeps: command_ref.Keeps | None = None
 
     def register(self, registry: Registry) -> None:
         register(
             registry, owners=self.owners, decide=self.decide, record=self.record, table=self.table
         )
         if self.commit_of is not None:
-            command_ref.register(registry, self.commit_of)
+            command_ref.register(registry, self.commit_of, self.keeps)
 
     def observer(self, engine: Engine) -> Observer:
         ticks: list[Callable[[], Any]] = []
@@ -530,6 +532,18 @@ def build(
             ).fetchone()
         return None if row is None or row[0] is None else from_record(row[0])
 
+    def installation() -> str | None:
+        with connect() as conn:
+            return store.installation(conn)
+
+    def keeps() -> str:
+        """Why a command's files cannot be kept here now ("": they can): asked at admission."""
+        if config.keep is None:
+            return "the kernel's worker configuration names no storage class for them"
+        if installation() is None:
+            return "this installation has no id yet (migration 0060)"
+        return jobs.storage_refusal(config.keep.storage_class)
+
     launcher = Launcher(
         choose=choose,
         jobs=jobs,
@@ -567,6 +581,7 @@ def build(
         ),
         collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
         gate=gate,
+        installation=installation,
         write_spec=write_spec,
         write_design=write_design,
         write_deliverable=write_deliverable,
@@ -1202,9 +1217,12 @@ def build(
             connect,
             items.serial,
             pinned_table,
+            launcher.collect_all,
+            installation,
             configured=config.keep is not None,
             clock=clock,
         ),
+        keeps,
     )
 
 

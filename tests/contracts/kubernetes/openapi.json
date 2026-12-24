@@ -3161,6 +3161,38 @@
    },
    "type": "object"
   },
+  "io.k8s.api.core.v1.TopologySelectorLabelRequirement": {
+   "properties": {
+    "key": {
+     "type": "string"
+    },
+    "values": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array",
+     "x-kubernetes-list-type": "atomic"
+    }
+   },
+   "required": [
+    "key",
+    "values"
+   ],
+   "type": "object"
+  },
+  "io.k8s.api.core.v1.TopologySelectorTerm": {
+   "properties": {
+    "matchLabelExpressions": {
+     "items": {
+      "$ref": "#/definitions/io.k8s.api.core.v1.TopologySelectorLabelRequirement"
+     },
+     "type": "array",
+     "x-kubernetes-list-type": "atomic"
+    }
+   },
+   "type": "object",
+   "x-kubernetes-map-type": "atomic"
+  },
   "io.k8s.api.core.v1.TopologySpreadConstraint": {
    "properties": {
     "labelSelector": {
@@ -3497,6 +3529,62 @@
     }
    },
    "type": "object"
+  },
+  "io.k8s.api.storage.v1.StorageClass": {
+   "properties": {
+    "allowVolumeExpansion": {
+     "type": "boolean"
+    },
+    "allowedTopologies": {
+     "items": {
+      "$ref": "#/definitions/io.k8s.api.core.v1.TopologySelectorTerm"
+     },
+     "type": "array",
+     "x-kubernetes-list-type": "atomic"
+    },
+    "apiVersion": {
+     "type": "string"
+    },
+    "kind": {
+     "type": "string"
+    },
+    "metadata": {
+     "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+    },
+    "mountOptions": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array",
+     "x-kubernetes-list-type": "atomic"
+    },
+    "parameters": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "type": "object"
+    },
+    "provisioner": {
+     "type": "string"
+    },
+    "reclaimPolicy": {
+     "type": "string"
+    },
+    "volumeBindingMode": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "provisioner"
+   ],
+   "type": "object",
+   "x-kubernetes-group-version-kind": [
+    {
+     "group": "storage.k8s.io",
+     "kind": "StorageClass",
+     "version": "v1"
+    }
+   ]
   },
   "io.k8s.apimachinery.pkg.api.resource.Quantity": {
    "type": "string"
@@ -5247,6 +5335,37 @@
      "201": {
       "schema": {
        "$ref": "#/definitions/io.k8s.api.batch.v1.Job"
+      }
+     }
+    }
+   }
+  },
+  "/apis/storage.k8s.io/v1/storageclasses/{name}": {
+   "get": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "readStorageV1StorageClass",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.storage.v1.StorageClass"
       }
      }
     }

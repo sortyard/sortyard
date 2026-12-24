@@ -35,7 +35,7 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowFailed, WorkflowNotFound
-from sortyard.kernel import admission, asks, capabilities, ledger, scheduler, states
+from sortyard.kernel import admission, asks, capabilities, command_ref, ledger, scheduler, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
@@ -103,11 +103,12 @@ class Kernel:
     #: refuses as started already is refused (409 unreadable_start), nothing committed.
     started: Callable[[str, str], Mapping[str, Any] | None] | None = None
     #: The commit a ref names in a repository now (repository, ref), as the kernel service reads
-    #: it, or None when it names none (`sortyard.kernel.command_ref`): what a command item is
-    #: admitted at (sy-command-runs). None here: no command item is admitted.
-    resolve_ref: Callable[[str, str], str | None] | None = None
+    #: it (`sortyard.kernel.command_ref`): what a command item is admitted at (sy-command-runs);
+    #: and, asked with True, whether that kernel keeps a command's files. None here: no command
+    #: item is admitted.
+    resolve_ref: Callable[[str, str, bool], command_ref.Found] | None = None
     #: Whether this install names a storage class for the volume a command item keeps
-    #: (sy-command-runs-resume). False: a spec with `keep` is refused.
+    #: (sy-command-runs-resume). False: a spec with `keep` is refused, the kernel not asked.
     keeps: bool = False
 
 
@@ -4570,15 +4571,18 @@ def admit_under(
 def command_commit(req: Request, asked: admission.Admission) -> str | None:
     """The commit a command item is admitted at: what its ref names now, as the kernel service
     reads it. None for any other item. A ref that names no branch or commit is refused (422);
-    one that cannot be read now is 503: the caller asks again, and nothing was admitted."""
+    one that cannot be read now is 503: the caller asks again, and nothing was admitted. So is a
+    command that keeps its files while the kernel that runs is from before it could; one the
+    kernel cannot keep them for is refused (422) with its reason."""
     assert req.kernel is not None
     if not states.command(asked.spec):
         return None
     ref = admission.command_ref(asked.spec, asked.base)
+    keep = asked.spec[states.COMMAND].get("keep") is True
     try:
         if req.kernel.resolve_ref is None or not inputs_ready(req.conn):  # 0022 records it
             raise EngineUnavailable("this service has no kernel to read the ref with")
-        commit = req.kernel.resolve_ref(asked.repository, ref)
+        found = req.kernel.resolve_ref(asked.repository, ref, keep)
     except (EngineUnavailable, WorkflowFailed, TimeoutError):
         raise ApiError(
             503,
@@ -4586,12 +4590,22 @@ def command_commit(req: Request, asked: admission.Admission) -> str | None:
             f"the commit of the command's ref {ref!r} could not be read; nothing was admitted",
             "engine",
         ) from None
-    if commit is None:
+    if keep and found.keep is None:
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "the kernel service that is running does not keep a command's files yet (it is older"
+            " than this API); nothing was admitted",
+            "engine",
+        )
+    reason = f"no-keep: {found.keep}" if keep and found.keep else None
+    if found.commit is None:
         reason = f"unknown-ref: {ref!r} names no branch or commit of {asked.repository}"
+    if reason is not None:
         raise ApiError(
             422, "Unprocessable Content", reason, "admission", {"reasons": [reason]}
         ) from None
-    return commit
+    return found.commit
 
 
 def legacy_pinned() -> admission.Pinned:

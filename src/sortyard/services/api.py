@@ -349,8 +349,8 @@ class Server(ThreadingHTTPServer):
                     lambda tenant, item: engine.call(lambda e: started_run(e, item, tenant=tenant)),
                     # The commit of a command item's ref, read by the kernel service, which
                     # alone holds the GitHub Apps' keys (sy-command-runs).
-                    lambda repository, ref: engine.call(
-                        lambda e: command_ref.ask(e, repository, ref)
+                    lambda repository, ref, keep: engine.call(
+                        lambda e: command_ref.ask(e, repository, ref, keep)
                     ),
                     keeps=config.command_keep,
                 )

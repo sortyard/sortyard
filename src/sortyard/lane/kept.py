@@ -10,8 +10,14 @@ A command spec with `keep: true` has one volume of its own, made at its first la
 - or `KEPT_FOR` after its last run ended. That covers a withdrawn item: a volume is made by a run
   alone, and a withdrawal ends the run it finds, so it never comes before the last run's end.
 
-A volume whose item is running, or that names an item this database does not hold (another
-install's, in a shared namespace), is left alone. Each decision is made under the item's lock, the
+The cluster deletes a claim only once no pod names it, an ended one included, and an item that
+waits for a person keeps its last Job and pod. So the item's Jobs are released first, by R4's one
+rule (`sortyard.lane.worker.Launcher.collect_all`): each once its results and log are collected.
+While one is kept, the volume is too, and the next pass looks again; so it does at a volume that
+is being deleted already, by anyone, until it is gone.
+
+A volume whose item is running, or that is another installation's (in a shared namespace, whose
+items may have the same ids), is left alone. Each decision is made under the item's lock, the
 one its launches take, so no volume is deleted under a run that is just starting. Nothing here, or
 anywhere in Sortyard, reads what a volume holds.
 """
@@ -42,9 +48,11 @@ _RUNS = (
 
 
 class KeptVolumes:
-    """`serial` holds an item's lock (`Items.serial`), `table` gives its pinned state table, and
-    `configured` says whether this install names a storage class: one that names none may still
-    hold volumes from when it did, but a cluster that refuses to list them is no fault there."""
+    """`serial` holds an item's lock (`Items.serial`) and `table` gives its pinned state table.
+    `release` puts every Job of an item to R4's rule and answers the ones kept. `installation`
+    gives this installation's id (None: it has none yet, and no volume). `configured` says whether
+    this install names a storage class: one that names none may still hold volumes from when it
+    did, but a cluster that refuses to list them is no fault there."""
 
     def __init__(
         self,
@@ -52,11 +60,14 @@ class KeptVolumes:
         connect: Callable[[], Any],
         serial: Callable[[str, str], AbstractContextManager[Any]],
         table: Callable[[str, str], StateTable | None],
+        release: Callable[[str, str], list[str]],
+        installation: Callable[[], str | None],
         *,
         configured: bool = True,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._jobs, self._connect, self._serial, self._table = jobs, connect, serial, table
+        self._release, self._installation = release, installation
         self._configured, self._clock = configured, clock
 
     def run_pass(self) -> list[str]:
@@ -71,11 +82,18 @@ class KeptVolumes:
                 error,
             )
             return []
-        gone = []
+        gone: list[str] = []
+        install = self._installation() if kept else None
         for volume in kept:
+            if install is None or volume.install != install:
+                continue
             try:
                 with self._serial(volume.tenant, volume.item):
-                    if self._due(volume):
+                    if not self._due(volume):
+                        continue
+                    if held := self._release(volume.tenant, volume.item):
+                        log.info("%s waits for %s to be collected", volume.name, held)
+                    elif not volume.deleting:
                         self._jobs.delete_volume(volume)
                         gone.append(volume.name)
                         log.info("deleted %s, the kept volume of %s", volume.name, volume.item)
@@ -86,7 +104,7 @@ class KeptVolumes:
     def _due(self, volume: KeptVolume) -> bool:
         with self._connect() as conn:
             row = conn.execute(_RUNS, (volume.tenant, volume.item, COMMAND_OWNER)).fetchone()
-        if row is None:  # no run recorded, or not an item of this database
+        if row is None:  # no run recorded
             return False
         state, running, ended = row
         if running or ended is None:

@@ -1492,7 +1492,7 @@ def test_a_named_storage_class_reaches_the_worker_configuration_and_admission(
     """sy-command-runs-resume: the kernel makes a kept volume of it, and the API then admits
     `keep`; by default no class is named, and neither does."""
 
-    def read(**keep: str) -> tuple[Keep | None, bool]:
+    def read(**keep: Any) -> tuple[Keep | None, bool]:
         docs = render(*kernel_values(tmp_path, workers={"keep": keep}))
         deploy = named(docs, "Deployment", "sy-sortyard-api")
         given = env_of(container_of(deploy, "api"))
@@ -1501,10 +1501,47 @@ def test_a_named_storage_class_reaches_the_worker_configuration_and_admission(
 
     assert read() == (None, False)
     assert read(storageClass="fast") == (Keep("fast", "10Gi"), True)
-    assert read(storageClass="fast", size="500Mi") == (Keep("fast", "500Mi"), True)
-    for size, why in (("", "size is required"), ("lots", "not a quantity")):
+    # Every way Kubernetes takes a quantity, and none it does not, in the chart and the kernel.
+    for size in ("500Mi", "1.5Gi", ".5Ti", "2.", "+1G", "2E", "0.1Ei", "900000m"):
+        assert read(storageClass="fast", size=size) == (Keep("fast", size), True)
+    for number in (10737418240, "1e10", "1.5E+3"):  # which YAML may read as a number
+        given = read(storageClass="fast", size=number)[0]
+        assert given is not None and float(given.size) == float(number)
+    assert "size is required" in render_fails(
+        *kernel_values(tmp_path, workers={"keep": {"storageClass": "fast", "size": ""}})
+    )
+    for size in ("lots", "0", "0.0Gi", "-1Gi", "1.5.1Gi", "1 Gi", "10GB", "10gi", ".", "e3", "1e"):
         keep = {"storageClass": "fast", "size": size}
-        assert why in render_fails(*kernel_values(tmp_path, workers={"keep": keep}))
+        assert "not a quantity" in render_fails(*kernel_values(tmp_path, workers={"keep": keep}))
+        with pytest.raises(ValueError, match="a quantity"):
+            Keep("fast", size)
+
+
+def test_the_kernel_may_read_the_storage_class_named_for_kept_volumes_and_nothing_else_cluster_wide(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-command-runs-resume: rendered only with a class, in the release's cluster; the README
+    gives the same rule for another one."""
+    keep = {"keep": {"storageClass": "fast"}}
+    docs = render(*kernel_values(tmp_path, workers=keep))
+    (role,), (binding,) = by_kind(docs, "ClusterRole"), by_kind(docs, "ClusterRoleBinding")
+    rule = {
+        "apiGroups": ["storage.k8s.io"],
+        "resources": ["storageclasses"],
+        "resourceNames": ["fast"],
+        "verbs": ["get"],
+    }
+    assert role["rules"] == [rule]
+    assert binding["roleRef"]["name"] == role["metadata"]["name"]
+    assert binding["subjects"] == [
+        {"kind": "ServiceAccount", "name": "sy-sortyard-kernel", "namespace": NAMESPACE}
+    ]
+    text = (ROOT / "README.md").read_text()
+    marked = "<!-- remote-worker-cluster-role -->\n```yaml\n"
+    documented = yaml.safe_load(text.split(marked, 1)[1].split("```", 1)[0])["rules"]
+    assert documented == [{**rule, "resourceNames": ["<kernel.workers.keep.storageClass>"]}]
+    other = {"sameCluster": False, "clusterSecret": "lane-cluster", **keep}
+    assert not by_kind(render(*kernel_values(tmp_path, workers=other)), "ClusterRole")
 
 
 def test_more_github_apps_that_overlap_or_lack_a_key_fail_the_render(
@@ -1575,6 +1612,10 @@ def test_kernel_enabled_false_renders_the_same_manifests_as_before(tmp_path: pat
         assert "kernel" not in rest.lower() and "lanes" not in rest.lower()
 
 
+#: The one object outside the worker namespace the jobs port reads.
+STORAGE_CLASS = "/apis/storage.k8s.io/v1/storageclasses/fast"
+
+
 def exercised_port() -> set[tuple[str, str, str]]:
     """Every call the jobs port makes, as (API group, resource, verb): the real client run
     through each of its methods against the fake API server, and its requests read back."""
@@ -1603,9 +1644,11 @@ def exercised_port() -> set[tuple[str, str, str]]:
         assert "a line" in (jobs.logs("sy-one-2", {}, 1024) or {})["agent"]
         jobs.delete_secret("sy-one-2")
         collect_delete(jobs, "sy-one-2")
-        claim = kept_claim("ws", "one", Keep("fast", "1Gi"))
-        jobs.keep_volume(claim)
-        jobs.keep_volume(claim)  # there already: read
+        claim = kept_claim("here", "ws", "one", Keep("fast", "1Gi"))
+        volume = jobs.keep_volume(claim)
+        assert jobs.keep_volume(claim) == volume  # there already: read
+        jobs.keep_secrets(volume, [("deploy-token", "DEPLOY_TOKEN")])
+        jobs.keep_secrets(volume, [("model-api-key", "MODEL_API_KEY")])
         for volume in jobs.kept_volumes():
             jobs.delete_volume(volume)
         assert cluster.violations == []
@@ -1620,6 +1663,9 @@ def exercised_port() -> set[tuple[str, str, str]]:
     verbs = {"POST": "create", "PATCH": "patch", "PUT": "update"}
     calls = set()
     for exchange in exchanges:
+        if exchange.path == STORAGE_CLASS:  # of the whole cluster: its own ClusterRole
+            assert exchange.method == "GET"
+            continue
         found = re.fullmatch(
             r"/(?:api/v1|apis/(?P<group>[^/]+)/v1)/namespaces/(?P<namespace>[^/]+)"
             r"/(?P<resource>[^/]+)(?P<name>/[^/]+)?(?P<sub>/.+)?",

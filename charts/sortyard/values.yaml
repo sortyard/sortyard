@@ -354,8 +354,12 @@ kernel:
     # its checkout's .run and kept across its restarts. It is deleted when the item is
     # delivered, or 14 days after the item last ran.
     keep:
-      # A storage class of the cluster the Jobs run in. Empty: `keep` is refused at admission.
+      # A storage class of the cluster the Jobs run in, which makes its volumes itself and whose
+      # reclaim policy is Delete: with Retain a volume would outlive its claim, and `keep` is
+      # refused at admission, as it is when this is empty. The kernel reads the class (a
+      # ClusterRole for that one alone). Have no volume made by hand in it.
       storageClass: ""
+      # Any Kubernetes quantity above zero (10Gi, 1.5Gi, 500M).
       size: 10Gi
   resources:
     requests:

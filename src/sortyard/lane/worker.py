@@ -144,6 +144,7 @@ from sortyard.lane.jobs import (
     DISPATCH_LABEL,
     ITEM_LABEL,
     JOB_LABEL,
+    KEPT_INSTALL,
     KEPT_ITEM,
     KEPT_LABEL,
     KEPT_TENANT,
@@ -155,6 +156,8 @@ from sortyard.lane.jobs import (
     Jobs,
     JobsError,
     JobStatus,
+    KeptSecrets,
+    StorageRefused,
     Uncollected,
     result_line,
 )
@@ -1127,6 +1130,14 @@ def with_lessons(made: Mapping[str, Any], block: str | None) -> dict[str, Any]:
     return given if fits else dict(made)
 
 
+#: A Kubernetes quantity (its serialization format: a decimal number, then a binary or decimal
+#: suffix or a decimal exponent), and not zero. The chart holds `kernel.workers.keep.size` to the
+#: same (templates/_helpers.tpl).
+_QUANTITY = re.compile(
+    r"\+?(?=[0-9.]*[1-9])([0-9]+(\.[0-9]*)?|\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]{1,9})?"
+)
+
+
 @dataclass(frozen=True)
 class Keep:
     """The volume a command item with `keep` gets: its storage class and size (a quantity)."""
@@ -1137,7 +1148,7 @@ class Keep:
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?", self.storage_class):
             raise ValueError("keep.storage-class is the name of a storage class")
-        if not re.fullmatch(r"[1-9][0-9]*([kMGTP]|[KMGTP]i)?", self.size):
+        if not _QUANTITY.fullmatch(self.size):
             raise ValueError("keep.size is a quantity of storage, 10Gi say")
 
 
@@ -1322,8 +1333,9 @@ def label_check(read: SecretLabels) -> Clean:
                 unreadable.add(secret)
         if secret in unreadable:
             return False
-        # A Job's own Secret (its repository token, its credential's copy) is Sortyard's too.
-        return not {LABEL, JOB_LABEL} & set(cache[secret] or {})
+        # A Job's own Secret (its repository token, its credential's copy) is Sortyard's too, and
+        # so is a kept volume's.
+        return not {LABEL, JOB_LABEL, KEPT_LABEL} & set(cache[secret] or {})
 
     return clean
 
@@ -1499,25 +1511,22 @@ def item_label(tenant: str, item: str) -> str:
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
 
 
-def kept_volume(tenant: str, item: str) -> str:
-    """The name of the volume an item keeps: its own alone, as an item's id is never used again."""
-    return f"sy-keep-{item_label(tenant, item)}"
+def kept_volume(install: str, tenant: str, item: str) -> str:
+    """The name of the volume an item keeps: its own alone, as an item's id is never used again in
+    one installation (`install`: its id, `store.installation`), and no two have the same id."""
+    return f"sy-keep-{item_label(f'{len(install)}:{install}:{tenant}', item)}"
 
 
-def kept_claim(tenant: str, item: str, keep: Keep) -> dict[str, Any]:
+def kept_claim(install: str, tenant: str, item: str, keep: Keep) -> dict[str, Any]:
     """The claim of the item's own volume. No Job owns it: it goes only by the rule of
     `sortyard.lane.kept`."""
     return {
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {
-            "name": kept_volume(tenant, item),
-            "labels": {
-                "app.kubernetes.io/managed-by": "sortyard",
-                KEPT_LABEL: "true",
-                ITEM_LABEL: item_label(tenant, item),
-            },
-            "annotations": {KEPT_TENANT: tenant, KEPT_ITEM: item},
+            "name": kept_volume(install, tenant, item),
+            "labels": {"app.kubernetes.io/managed-by": "sortyard", KEPT_LABEL: "true"},
+            "annotations": {KEPT_INSTALL: install, KEPT_TENANT: tenant, KEPT_ITEM: item},
         },
         "spec": {
             "accessModes": ["ReadWriteOnce"],
@@ -2339,6 +2348,19 @@ def manifest(
     }
 
 
+def command_secrets(
+    lane: Lane, config: WorkerConfig, command: Mapping[str, Any]
+) -> dict[str, tuple[str, str]]:
+    """The Secret and key of each secret the command names, by its variable. `LookupError` for one
+    the lane does not declare."""
+    found = {}
+    for variable in dict.fromkeys(command.get("secrets") or ()):
+        if variable not in lane.secrets:
+            raise LookupError(f"lane {lane.name} declares no secret {variable}")
+        found[variable] = config.secret_ref(variable)
+    return found
+
+
 def command_manifest(
     name: str,
     lane: Lane,
@@ -2347,6 +2369,7 @@ def command_manifest(
     labels: Mapping[str, str] | None = None,
     clean: Clean | None = None,
     volume: str | None = None,
+    held: KeptSecrets | None = None,
 ) -> dict[str, Any]:
     """The Job of a command item (sy-command-runs): every worker Job's pod (`manifest`: the
     same user, mounts and network), made with none of the lane's secrets or settings, whose
@@ -2362,22 +2385,25 @@ def command_manifest(
     goes on through that notice, uses them to push the results.
 
     `volume`: the claim of the volume the item keeps, mounted in the command's container alone
-    (`COMMAND_KEEP_DIR`): no step of ours can read it."""
+    (`COMMAND_KEEP_DIR`): no step of ours can read it. `held`: the Secret that keeps every value
+    the item's commands were given (`Jobs.keep_secrets`). The named secrets are read from it, so
+    that what the command gets is what was kept, whatever the lane's Secret holds as the pod
+    starts; and both the command's entry point and push get the values of earlier runs too, under
+    names of ours, as the volume may hold one: they are kept out of the log and the results."""
     minutes = int(command["limit"])
     bare = replace(lane, secrets=(), env={})
     job = manifest(name, bare, config, minutes * 60, labels, {}, clean)
-    named: list[dict[str, Any]] = []
-    for variable in dict.fromkeys(command.get("secrets") or ()):
-        if variable not in lane.secrets:
-            raise LookupError(f"lane {lane.name} declares no secret {variable}")
-        secret, key = config.secret_ref(variable)
-        ref = {"name": secret, "key": key}
-        named.append({"name": variable, "valueFrom": {"secretKeyRef": ref}})
+    named = [
+        {"name": variable, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+        for variable, (secret, key) in command_secrets(lane, config, command).items()
+    ]
+    earlier = held.earlier if held is not None else ()
     told = json.dumps(
         {
             "argv": list(command["argv"]),
             "seconds": minutes * 60,
             "secrets": [entry["name"] for entry in named],  # what is kept out of log and results
+            **({"earlier": len(earlier)} if earlier else {}),  # and so are these, earlier runs'
         }
     )
     pod = job["spec"]["template"]["spec"]
@@ -2404,10 +2430,16 @@ def command_manifest(
             )
     if agent.get("envFrom"):
         raise LookupError("a command is given no whole Secret")
+    before: list[dict[str, Any]] = []
+    if held is not None:  # the same values, checked above by where the lane has them
+        for entry, key in zip(named, held.current, strict=True):
+            entry["valueFrom"] = {"secretKeyRef": {"name": held.name, "key": key}}
+        before = [{"valueFrom": {"secretKeyRef": {"name": held.name, "key": k}}} for k in earlier]
     agent["volumeMounts"] = [m for m in agent["volumeMounts"] if m["name"] != "brief"]
     # Push checks the results for the secrets' values (R5), and reads there the log's last part,
     # which the command's container sealed.
-    checked = [{**e, "name": f"{COMMAND_CHECK_ENV}{n}"} for n, e in enumerate(named)]
+    checked = [{**e, "name": f"{COMMAND_CHECK_ENV}{n}"} for n, e in enumerate([*named, *before])]
+    agent["env"] += checked[len(named) :]
     push["env"] += [{"name": SEAL_DIR_ENV, "value": SEAL_DIR}, asked, *checked]
     push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
     for each in pod["volumes"]:
@@ -3376,6 +3408,7 @@ class Launcher:
         collected: Collected | None = None,
         gate: drain.Gate | None = None,
         write_spec: SpecWriter | None = None,
+        installation: Callable[[], str | None] | None = None,
         write_design: DesignWriter | None = None,
         write_deliverable: DeliverableWriter | None = None,
         pinned_table: Callable[[str, str], StateTable | None] | None = None,
@@ -3440,6 +3473,9 @@ class Launcher:
         # brought up to date first): where a review's whole result is read from. None: none
         # can be read, so a result that names a whole one is unreadable.
         self._full_log = full_log
+        # This installation's id (`store.installation`), which names what an item keeps in the
+        # cluster across its Jobs. None: no item keeps anything.
+        self._installation = installation
         # A dispatch's whole result as the collector stored it apart from the log, before its
         # cap (sy-whole-result-kept-apart): when given, every whole result is read from it, not
         # from the kept log; None (no collector): from `full_log`.
@@ -4073,7 +4109,10 @@ class Launcher:
                     "the item asks to keep its files (keep), and this install names no storage"
                     " class for them any more"
                 )
-            claim = kept_claim(tenant, item, self._config.keep)
+            install = self._installation() if self._installation is not None else None
+            if install is None:
+                raise LookupError("this installation has no id to keep the item's files under")
+            claim = kept_claim(install, tenant, item, self._config.keep)
         made = {
             "version": 1,
             "mode": COMMAND,
@@ -4097,11 +4136,17 @@ class Launcher:
             STAGE_LABEL: COMMAND,
         }
         clean = secret_check(self._config, self._jobs)
-        volume = None if claim is None else kept_volume(tenant, item)
-        job = command_manifest(name, work.lane, self._config, command, labels, clean, volume)
+        made_of = (name, work.lane, self._config, command, labels, clean)
+        job = command_manifest(*made_of)  # with every check of its secrets, before one is read
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)
             if claim is not None:
-                self._jobs.keep_volume(claim)
+                try:
+                    volume = self._jobs.keep_volume(claim)
+                except StorageRefused as refused:
+                    raise LookupError(f"the item's files cannot be kept: {refused}") from None
+                named = command_secrets(work.lane, self._config, command)
+                held = self._jobs.keep_secrets(volume, list(named.values())) if named else None
+                job = command_manifest(*made_of, volume.name, held)
             self._jobs.launch(
                 job,
                 brief=json.dumps(made, ensure_ascii=False),

@@ -252,7 +252,8 @@ credential-paths = { {{- $first := true }}{{ range $kind, $path := . }}{{ if not
 {{- with .Values.kernel.workers.keep | default dict }}
 {{- if .storageClass }}
 {{- $size := toString (required "kernel.workers.keep.size is required with kernel.workers.keep.storageClass" .size) }}
-{{- if not (regexMatch "^[1-9][0-9]*([kMGTP]|[KMGTP]i)?$" $size) }}
+{{- /* A Kubernetes quantity, and not zero, as sortyard.lane.worker.Keep holds it. */ -}}
+{{- if not (and (regexMatch "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]{1,9})?$" $size) (regexMatch "^[+]?[0-9.]*[1-9]" $size)) }}
 {{- fail (printf "kernel.workers.keep.size: %q is not a quantity of storage (10Gi, say)" $size) }}
 {{- end }}
 

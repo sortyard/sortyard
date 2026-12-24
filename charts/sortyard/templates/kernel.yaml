@@ -74,7 +74,9 @@ automountServiceAccountToken: false
 # this list to the requests the port really makes): a Job per dispatch with its brief
 # (ConfigMap) and its per-job token (Secret), the result read from the Job's pod, the logs of
 # that pod's containers (kept, masked, as the dispatch's log: owner intent I123), the
-# metadata of the Secrets a lane declares, and the volume a command item keeps. No access outside the namespace, no exec.
+# metadata of the Secrets a lane declares, and the volume a command item keeps with the values its
+# command was given. No exec, and no access outside the namespace but to read one storage class,
+# when one is named for those volumes (below).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -119,6 +121,39 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ .Release.Namespace }}
+{{- with ($k.workers.keep | default dict).storageClass }}
+---
+# A storage class is of the whole cluster: the kernel reads the one named, to refuse one that
+# would not delete a kept volume with its claim.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-%s-storage" $.Release.Namespace $name }}
+  labels:
+    {{- include "sortyard.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: kernel
+rules:
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    resourceNames: [{{ toString . | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-%s-storage" $.Release.Namespace $name }}
+  labels:
+    {{- include "sortyard.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: kernel
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-%s-storage" $.Release.Namespace $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1

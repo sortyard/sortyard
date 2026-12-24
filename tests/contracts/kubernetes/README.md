@@ -6,9 +6,9 @@
 
 - Source: <https://raw.githubusercontent.com/kubernetes/kubernetes/v1.31.4/api/openapi-spec/swagger.json>
 - Version: Kubernetes v1.31.4 (the version the local replica is tested with).
-- Contents: the nineteen operations the port uses (create, read, list, patch (its `spec.suspend`)
+- Contents: the twenty operations the port uses (create, read, list, patch (its `spec.suspend`)
   and delete a batch/v1 Job; create, read and delete a core/v1 ConfigMap; create, read, patch and delete a core/v1 Secret;
-  create, read, list and delete a core/v1 PersistentVolumeClaim;
+  create, read, list and delete a core/v1 PersistentVolumeClaim; read a storage.k8s.io/v1 StorageClass;
   list core/v1 Pods and patch one (its finalizers); read a core/v1 Pod's log, `readCoreV1NamespacedPodLog`) with their
   parameters and the media types they consume and produce, and every definition those
   operations reach.

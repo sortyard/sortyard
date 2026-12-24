@@ -1043,6 +1043,15 @@ def late_stats_ready(conn: Conn) -> bool:
     return _LATE_STATS_READY
 
 
+def installation(conn: Conn) -> str | None:
+    """The id of this installation, unlike any other's (migration 0060); None before it."""
+    row = conn.execute("SELECT to_regclass('sortyard.installation_uid') IS NOT NULL").fetchone()
+    if not row or not row[0]:
+        return None
+    held = conn.execute("SELECT id::text FROM sortyard.installation_uid").fetchone()
+    return str(held[0]) if held else None
+
+
 def traces_ready(conn: Conn) -> bool:
     """Whether the database keeps what traces are built from (migration 0027); once seen, kept."""
     global _TRACES_READY

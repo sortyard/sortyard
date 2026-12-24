@@ -209,16 +209,28 @@ class World:
         return bool(self.cluster.get("job", name)["status"].get("conditions"))
 
     def _volumes(self) -> pathlib.Path:
-        """What the kept volumes hold, a folder each: new for a new claim, gone with its claim."""
+        """The claims, each a link to the folder of its backing volume (`backing`), which is the
+        claim's own (its uid): one made again under the same name starts with an empty one."""
+        there = self.root / "claims"
+        shutil.rmtree(there, ignore_errors=True)
+        there.mkdir()
+        self.backing()
+        for name in self.cluster.names("persistentvolumeclaim"):
+            uid = self.cluster.get("persistentvolumeclaim", name)["metadata"]["uid"]
+            (there / name).symlink_to(self.root / "volumes" / uid)
+        return there
+
+    def backing(self) -> dict[str, pathlib.Path]:
+        """The backing volumes there are now, by their claim's uid: the storage, which goes only
+        when the cluster reclaims it."""
         there = self.root / "volumes"
         there.mkdir(exist_ok=True)
-        claims = self.cluster.names("persistentvolumeclaim")
         for old in there.iterdir():
-            if old.name not in claims:
+            if old.name not in self.cluster.backing:
                 shutil.rmtree(old)
-        for name in claims:
-            (there / name).mkdir(exist_ok=True)
-        return there
+        for uid in self.cluster.backing:
+            (there / uid).mkdir(exist_ok=True)
+        return {each.name: each for each in there.iterdir()}
 
     async def turn(self) -> None:
         """What the cluster, GitHub's hosting side and CI do between two looks."""
@@ -407,6 +419,7 @@ async def world(
     more_lanes: Mapping[str, str] | None = None,
     lost_starts: int = 0,
     keep: bool = False,
+    storage_class: str = "fast",
 ) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
@@ -416,7 +429,7 @@ async def world(
     credentials the API was given (SY-DEC-031); without it the two are separate fakes.
     `lost_starts`: the engine takes this many first starts and the API gets no answer to them (a
     timeout); the API then reads a start back from the engine, as a deployed one does. `keep`: the
-    install names a storage class for the volume a command item keeps."""
+    install names a storage class (`storage_class`) for the volume a command item keeps."""
     bare = make_remote(tmp_path)
     fake = FakeGitHub(APP_ID, KEY.public_key())
     lanes = tmp_path / "lanes"
@@ -445,8 +458,8 @@ async def world(
             load_lanes(str(lanes)),
             start,
             lambda: psycopg.connect(conninfo[0]),
-            resolve_ref=lambda repository, ref: blocking.call(
-                lambda e: command_ref.ask(e, repository, ref)
+            resolve_ref=lambda repository, ref, keep: blocking.call(
+                lambda e: command_ref.ask(e, repository, ref, keep)
             ),
             keeps=keep,
         )
@@ -501,7 +514,11 @@ async def world(
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
                     + 'own-secrets = ["sortyard-app"]\n'
-                    + ('keep = { storage-class = "fast", size = "2Gi" }\n' if keep else "")
+                    + (
+                        f'keep = {{ storage-class = "{storage_class}", size = "1.5Gi" }}\n'
+                        if keep
+                        else ""
+                    )
                     + (f"doctrine = {json.dumps(doctrine)}\n" if doctrine else "")
                     + f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
                     "[agents]\n"
