@@ -42,6 +42,12 @@ name = "WAREHOUSE_KEY"
 
 [[secrets]]
 name = "OTHER_KEY"
+
+[[secrets]]
+name = "PYTHONPATH"
+
+[[secrets]]
+name = "GIT_EXEC_PATH"
 """
 )
 #: The script the items name: what it was given goes to its results, with a file git ignores, a
@@ -250,9 +256,11 @@ def the_pod_is_confined(found: list[dict[str, Any]]) -> None:
     assert not {"github", "state", "verify", "brief", "credential"} & mounted, mounted
     assert ran["securityContext"]["readOnlyRootFilesystem"] is True
     assert "MODEL" not in json.dumps(pod).upper()
-    # Push, which keeps them out of the results, reads the same ones by the same references.
+    # Push, which keeps them out of the results, reads the same ones by the same references,
+    # under names of ours.
     push = containers["push"]["env"]
-    assert {e["name"]: e["valueFrom"] for e in push if "valueFrom" in e} == drawn
+    read = {e["name"]: e["valueFrom"] for e in push if "valueFrom" in e}
+    assert read == {"SORTYARD_CHECK_SECRET_0": drawn["WAREHOUSE_KEY"]}
     assert not [e for e in containers["clone"]["env"] if "valueFrom" in e]
     (sealed,) = [m for m in containers["push"]["volumeMounts"] if m["name"] == "seal"]
     assert sealed["readOnly"] is True
@@ -708,7 +716,67 @@ def test_push_starts_git_without_the_secrets(tmp_path: pathlib.Path) -> None:
     result, _ = ran(tmp_path, script)
     assert result["results_branch"]
     given = seen.read_text()
-    assert "PATH=" in given and "WAREHOUSE_KEY=" not in given and KEY_VALUE not in given
+    assert "PATH=" in given and "SORTYARD_CHECK_SECRET" not in given and KEY_VALUE not in given
+
+
+def test_a_secrets_name_means_nothing_to_the_containers_of_ours(tmp_path: pathlib.Path) -> None:
+    """R10: a lane may call a secret PYTHONPATH, which Python loads code by, or GIT_EXEC_PATH,
+    which git finds its programs by. Only the command's container has them under those names;
+    push starts with neither, and still keeps both values out of the results."""
+    theirs, started = tmp_path / "theirs", tmp_path / "started"
+    theirs.mkdir()
+    (theirs / "sitecustomize.py").write_text(
+        f"import sys\nopen({str(started)!r}, 'a').write(sys.orig_argv[-1] + '\\n')\n"
+    )
+    values = {"PYTHONPATH": str(theirs), "GIT_EXEC_PATH": "/nowhere/git-programs"}
+    script = (
+        'mkdir out; echo "$PYTHONPATH" > out/one; echo "$GIT_EXEC_PATH" > out/two; echo x > out/x'
+    )
+    job = job_of(["sh", "-c", script], ("PYTHONPATH", "GIT_EXEC_PATH"))
+    pod = job["spec"]["template"]["spec"]
+    drawn = {
+        c["name"]: [(e["name"], e["valueFrom"]) for e in c["env"] if "valueFrom" in e]
+        for c in (*pod["initContainers"], *pod["containers"])
+    }
+    sources = [source for _, source in drawn["agent"]]
+    assert [name for name, _ in drawn["agent"]] == list(values)
+    ours = ["SORTYARD_CHECK_SECRET_0", "SORTYARD_CHECK_SECRET_1"]
+    assert drawn == {
+        "clone": [],
+        "agent": drawn["agent"],
+        "push": list(zip(ours, sources, strict=True)),
+    }
+    for container in (*pod["initContainers"], *pod["containers"]):
+        assert container["name"] == "agent" or not {e["name"] for e in container["env"]} & {*values}
+
+    bare, commit = seeded(tmp_path)
+    status, text = run_command_job(
+        tmp_path / "job", brief_of(bare, commit), job, lambda name, key: values[key]
+    )
+    result = json.loads(text)
+    assert (status, result["outcome"]) == (0, "completed"), text
+    assert started.read_text().split() == ["command"]  # it is loaded where it is given, alone
+    assert sorted(result["left_out"]) == [
+        "out/one (it holds a credential)",
+        "out/two (it holds a credential)",
+    ]
+    branch = result["results_branch"]
+    assert git("ls-tree", "-r", "--name-only", branch, "out/", cwd=bare) == "out/x"
+
+
+def test_results_that_cannot_be_checked_for_a_secret_are_not_kept(tmp_path: pathlib.Path) -> None:
+    """Push is given one secret fewer than the spec names: it pushes nothing, and says so."""
+    bare, commit = seeded(tmp_path)
+    job = job_of(["sh", "-c", "mkdir out; echo x > out/x"], ("WAREHOUSE_KEY", "OTHER_KEY"))
+    (push,) = [c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "push"]
+    push["env"] = [e for e in push["env"] if e["name"] != "SORTYARD_CHECK_SECRET_1"]
+    _, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: KEY_VALUE)
+    result = json.loads(text)
+    assert (result["outcome"], result["exit_code"]) == ("command-failed", 0), text
+    assert "the results were not kept" in result["reason"]
+    assert "SORTYARD_CHECK_SECRET_1" in result["reason"] and "results_branch" not in result
+    (branch,) = results_branches(bare)
+    assert_opened(bare, branch, commit)
 
 
 def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:

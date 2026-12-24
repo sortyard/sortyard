@@ -26,9 +26,10 @@ end is.
 
 The secrets are kept out of what leaves the pod by their very values: `command` replaces them in
 the output before any of it is printed or kept (`_Redactor`). `push` is given the same secrets, by
-the same references, for this alone: it takes them out of its environment before anything else, so
-no program it starts has them, and no step writes them to a file. A result holding one of them, or
-text shaped like a credential, is left out (R5: the check runs in push, outside the command's
+the same references, for this alone, under fixed names of ours (`CHECK_ENV`), so that a lane's name
+(PYTHONPATH, say) changes nothing in it: it takes them out of its environment before anything else,
+so no program it starts has them, and no step writes them to a file. A result holding one of them,
+or text shaped like a credential, is left out (R5: the check runs in push, outside the command's
 reach, before anything is pushed). The folder is read as data, never through a link: regular files
 only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
 Every file left out for its size is named in the commit's message, and the first ones in the
@@ -77,6 +78,9 @@ from sortyard.services.worker import WorkerError, git
 MODE = "command"
 #: What the launcher tells the command's container (sortyard.lane.worker gives it the same name).
 COMMAND_ENV = "SORTYARD_COMMAND"
+#: What `push` reads the named secrets under, with 0, 1 and so on in their order added
+#: (sortyard.lane.worker gives them the same names).
+CHECK_ENV = "SORTYARD_CHECK_SECRET_"
 #: This worker's own variables, which the command is not given.
 OWN_ENV = frozenset(
     {
@@ -363,7 +367,7 @@ def print_end(work: pathlib.Path, key: str) -> None:
 
 
 def _given(names: Iterable[str]) -> list[bytes]:
-    """The values this container was given under the secrets' `names`."""
+    """The values this container was given under the variables `names`."""
     held = {name: os.environb.get(name.encode()) for name in names}
     if missing := sorted(name for name, value in held.items() if value is None):
         raise WorkerError(f"this container was not given {missing}")
@@ -690,8 +694,14 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     """Wait for the command to end, push its results whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
-    names = json.loads(os.environ[COMMAND_ENV])["secrets"]
-    hidden = _forms(_given(names))
+    asked = json.loads(os.environ[COMMAND_ENV])["secrets"]
+    names = [f"{CHECK_ENV}{number}" for number in range(len(asked))]
+    hidden: list[bytes] = []
+    unchecked: WorkerError | None = None  # a secret is missing: no result can be checked
+    try:
+        hidden = _forms(_given(names))
+    except WorkerError as error:
+        unchecked = error
     for name in names:  # no program started from here on has them
         os.environ.pop(name, None)
     origin = state / entry.ORIGIN
@@ -714,6 +724,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     limit = " at its limit" if ended["limit"] else ""
     said = f"The command ended{limit} with exit code {code}{took}, run at {commit}."
     try:
+        if unchecked is not None:
+            raise unchecked
         branch, tip = (state / BRANCH).read_text().split()
         head, left = _commit(
             origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden

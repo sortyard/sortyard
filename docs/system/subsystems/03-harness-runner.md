@@ -296,9 +296,12 @@ history.
 
 The secrets' values never leave the pod: they are replaced in the output before any of it is
 printed or kept, encoded forms too. `push`, which runs nothing of the repository, is given the same
-secrets by the same Secret references, only to keep them out of the results and the log: it passes
-them on to no program it starts, git included. No container writes them to a file. A secret changed
-while the pod starts may differ between the two containers.
+secrets by the same Secret references, only to keep them out of the results and the log. It reads
+them under fixed names, `SORTYARD_CHECK_SECRET_0`, `_1` and so on in the spec's order, never the
+lane's own, which could be one Python or git obeys (PYTHONPATH); with one missing, the results are
+not kept. It passes them on to no program it starts, git included. `clone` is given none. No
+container writes them to a file. A secret changed while the pod starts may differ between the two
+containers.
 
 `push` then commits the results folder, whatever the exit code, on top of "Run started" and
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one

@@ -191,6 +191,9 @@ COMMAND = states.COMMAND
 #: What the command's container is told (its argv, its seconds and its secrets' names, as JSON):
 #: it mounts no brief. Its push is told the same.
 COMMAND_ENV = "SORTYARD_COMMAND"
+#: What a command's push reads the spec's secrets under: this, and 0, 1 and so on in their order.
+#: Never a lane's own name, which could be one that Python, git or the loader obeys (R10).
+COMMAND_CHECK_ENV = "SORTYARD_CHECK_SECRET_"
 #: The memory a command Job's `seal` volume may take: the command's container hands push, there and
 #: sealed, the last part of its log (R10).
 COMMAND_SEAL_SIZE = "8Mi"
@@ -2292,7 +2295,8 @@ def command_manifest(
     """The Job of a command item (sy-command-runs): every worker Job's pod (`manifest`: the
     same user, mounts and network), made with none of the lane's secrets or settings, whose
     `agent` container runs the command instead. That container gets the secrets the spec names
-    and no brief; push gets the same ones, only to keep them out of the results and the log.
+    and no brief; push gets the same ones, only to keep them out of the results and the log, and
+    under names of ours (`COMMAND_CHECK_ENV`); no other container gets any.
     `LookupError`, no Job, for a named secret the lane no longer declares, or one that reads a
     credential Sortyard itself runs on (`command_may_have`, asked of the container's final
     environment).
@@ -2323,8 +2327,9 @@ def command_manifest(
     agent, push = containers[AGENT], containers[RESULT_CONTAINER]
     agent["command"] = [*config.command, COMMAND]
     # Kubernetes substitutes nothing into it: `$$` is a literal `$`.
-    given = [{"name": COMMAND_ENV, "value": told.replace("$", "$$")}, *named]
-    agent["env"] = [e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV)] + given
+    asked = {"name": COMMAND_ENV, "value": told.replace("$", "$$")}
+    kept = [e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV)]
+    agent["env"] = [*kept, asked, *named]
     if named and config.own_secrets is None:
         raise LookupError(
             "the worker configuration does not say which Secrets are Sortyard's own"
@@ -2343,7 +2348,8 @@ def command_manifest(
     agent["volumeMounts"] = [m for m in agent["volumeMounts"] if m["name"] != "brief"]
     # Push checks the results for the secrets' values (R5), and reads there the log's last part,
     # which the command's container sealed.
-    push["env"] += [{"name": SEAL_DIR_ENV, "value": SEAL_DIR}, *given]
+    checked = [{**e, "name": f"{COMMAND_CHECK_ENV}{n}"} for n, e in enumerate(named)]
+    push["env"] += [{"name": SEAL_DIR_ENV, "value": SEAL_DIR}, asked, *checked]
     push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
     for volume in pod["volumes"]:
         if volume["name"] == "seal":
