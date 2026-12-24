@@ -2342,9 +2342,10 @@ def command_manifest(
     if agent.get("envFrom"):
         raise LookupError("a command is given no whole Secret")
     agent["volumeMounts"] = [m for m in agent["volumeMounts"] if m["name"] != "brief"]
-    # Push reads there what the command's container sealed: the values it was given (R5).
+    # Push reads there what the command's container sealed, the values it was given (R5), and
+    # removes it: a command's push, and no other Job's, may write there (R10).
     push["env"].append({"name": SEAL_DIR_ENV, "value": SEAL_DIR})
-    push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
+    push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR})
     for volume in pod["volumes"]:
         if volume["name"] == "seal":
             volume["emptyDir"]["sizeLimit"] = COMMAND_SEAL_SIZE

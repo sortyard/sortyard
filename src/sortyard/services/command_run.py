@@ -4,7 +4,8 @@ A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manif
 
 - `clone` checks out the commit the item recorded, detached, in the workspace, and makes the
   branch the results will go to (`_start_branch`): created at that commit, then updated with one
-  empty commit, "Run started". With either refused, the command is never started.
+  empty commit, "Run started", of this try alone. Unless git reports that it did both, the
+  command is never started.
 - `command` runs the spec's argv there, with no shell, in place of the agent. Its container
   mounts no brief: it reads `SORTYARD_COMMAND` (the argv, the limit in seconds and the names of
   its secrets, as JSON) and hands the command its environment, the named secrets in it, less this
@@ -27,10 +28,12 @@ The secrets are kept out of what leaves the container by their very values: `com
 them in the output before any of it is printed or kept (`_Redactor`), and, before the command
 starts, seals the values it was given, in the memory-backed volume, for `push`. A result holding
 one of them, or text shaped like a credential, is left out (R5: the check runs in push, outside
-the command's reach, before anything is pushed). With no such record, or one that is not the
-entry point's, nothing is pushed. The folder is read as data, never through a link: regular files
-only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept. Every
-file left out for its size is named in the commit's message, and the first ones in the result.
+the command's reach, before anything is pushed). `push` removes that record as soon as it has read
+it, and however it ends. With no such record, one that is not the entry point's, or one that
+cannot be removed, nothing is pushed. The folder is read as data, never through a link: regular
+files only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
+Every file left out for its size is named in the commit's message, and the first ones in the
+result.
 
 The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
 stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
@@ -140,7 +143,8 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     entry.hand_key(work, state, {"before": commit})
     item = re.sub(r"[^A-Za-z0-9_-]", "-", str(brief["item"]))
     branch = f"sortyard-results-{item}-{secrets.token_hex(4)}"  # this try's alone
-    (state / BRANCH).write_text(f"{branch} {_start_branch(url, origin, commit, branch)}")
+    tip = _start_branch(url, origin, commit, branch, int(brief["dispatch"]))
+    (state / BRANCH).write_text(f"{branch} {tip}")
     return {"outcome": "cloned", "head": commit}
 
 
@@ -367,18 +371,34 @@ def _given(names: Iterable[str]) -> list[bytes]:
 
 def _seal_values(work: pathlib.Path, key: str, values: list[bytes]) -> None:
     """Leave push the very values the command is given, sealed: the command, which could write
-    there, cannot write a record push takes."""
+    there, cannot write a record push takes. Written in place, before the command runs: no
+    partial copy under another name can be left behind."""
     said = json.dumps([base64.b64encode(value).decode() for value in values])
     record = {"values": said, "digest": entry._digest(key, VALUES, said)}
-    entry._put(_sealed_dir(work) / VALUES, json.dumps(record))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(_sealed_dir(work) / VALUES, flags, 0o600), "w") as file:
+        file.write(json.dumps(record))
+
+
+def _drop_values(work: pathlib.Path) -> None:
+    """Remove the record of the values (R10)."""
+    try:
+        (_sealed_dir(work) / VALUES).unlink(missing_ok=True)
+    except OSError as error:
+        raise WorkerError(
+            f"the record of the command's secrets could not be removed: {error.strerror}"
+        ) from error
 
 
 def _sealed_values(work: pathlib.Path, key: str) -> list[bytes]:
-    """The values the command was given, as its container sealed them before it ran."""
+    """The values the command was given, as its container sealed them before it ran. Their record
+    is gone once it is read."""
     try:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(_sealed_dir(work) / VALUES, flags), "rb") as file:
-            record = json.loads(file.read())
+            raw = file.read()
+        _drop_values(work)
+        record = json.loads(raw)
         said, digest = record["values"], record["digest"]
         if not hmac.compare_digest(digest.encode(), entry._digest(key, VALUES, said).encode()):
             raise ValueError("another digest")
@@ -658,31 +678,27 @@ def _commit(
     return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), [*large, *left]
 
 
-def _create(url: str, origin: pathlib.Path, head: str, branch: str) -> None:
-    """Make `branch` on the remote at `head`. Git takes a branch already there at `head` for a
-    push that worked: only its word that the push created the branch (`*`) counts."""
-    ref = f"refs/heads/{branch}"
-    lease = f"--force-with-lease={ref}:"
-    said = git("push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    if not any(line.startswith("*\t") for line in said.splitlines()):
-        raise WorkerError(f"git did not create the branch {branch}")
-
-
-def _update(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
-    """Move `branch` on the remote from `tip`, and from nothing else, to `head`."""
+def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
+    """Move `branch` on the remote from `tip` (none: create it) to `head`. Git takes a branch
+    already at `head` for a push that worked, whatever the lease says (`=`): only its word that
+    this push created the branch (`*`), or moved it on (a space), counts."""
     ref = f"refs/heads/{branch}"
     lease = f"--force-with-lease={ref}:{tip}"
-    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    said = git("push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    done = f"{' ' if tip else '*'}\t{head}:{ref}\t"
+    if not any(line.startswith(done) for line in said.splitlines()):
+        raise WorkerError(f"git did not {'update' if tip else 'create'} the branch {branch}")
 
 
-def _start_branch(url: str, origin: pathlib.Path, commit: str, branch: str) -> str:
+def _start_branch(url: str, origin: pathlib.Path, commit: str, branch: str, dispatch: int) -> str:
     """Create `branch` at `commit`, then push one empty commit to it: both that the results need
-    are proven before the command starts. The branch's tip."""
-    _create(url, origin, commit, branch)
+    are proven before the command starts. The commit names this try and a random value, so no
+    other writer has it. The branch's tip."""
+    _pushed(url, origin, commit, branch, "")
     who = ("-c", "user.name=sortyard-worker", "-c", "user.email=worker@sortyard.invalid")
-    empty = ("commit-tree", "-p", commit, "-m", "Run started", f"{commit}^{{tree}}")
-    tip = git(*who, *empty, cwd=origin)
-    _update(url, origin, tip, branch, commit)
+    said = f"Run started\n\nTry: {branch}, dispatch {dispatch}\nNonce: {secrets.token_hex(16)}"
+    tip = git(*who, "commit-tree", "-p", commit, "-m", said, f"{commit}^{{tree}}", cwd=origin)
+    _pushed(url, origin, tip, branch, commit)
     return tip
 
 
@@ -690,11 +706,11 @@ def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -
     """Push the results `head` to the `branch` that `clone` left at `tip` or, when that is
     refused, to one new branch beside it; the branch they are on."""
     try:
-        _update(url, origin, head, branch, tip)
+        _pushed(url, origin, head, branch, tip)
         return branch
     except WorkerError as refused:
         try:
-            _create(url, origin, head, f"{branch}-r")
+            _pushed(url, origin, head, f"{branch}-r", "")
         except WorkerError as error:
             raise WorkerError(f"{branch}: {refused}; {branch}-r: {error}") from error
         return f"{branch}-r"
@@ -712,13 +728,29 @@ def _print_left(left: list[str]) -> None:
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the command to end, push its results whatever its exit code, and report."""
+    """Wait for the command to end, push its results whatever its exit code, and report. However
+    this ends, the record of the command's secrets is gone (R10)."""
+    try:
+        return _push(brief, work, state)
+    finally:
+        try:
+            _drop_values(work)
+        except WorkerError as error:  # nothing was pushed then: `_sealed_values` failed too
+            print(f"sortyard-worker: {error}", flush=True)
+
+
+def _push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
-    if _killed(work, told):
+    killed, values, unchecked = _killed(work, told), list[bytes](), None
+    try:
+        values = _sealed_values(work, key)  # first of all: its record is gone from here on
+    except WorkerError as error:
+        unchecked = error
+    if killed:
         print("sortyard-worker: the command's container was killed", flush=True)
         print_end(work, key)
         ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "seconds": None}
@@ -735,7 +767,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     limit = " at its limit" if ended["limit"] else ""
     said = f"The command ended{limit} with exit code {code}{took}, run at {commit}."
     try:
-        hidden = _forms(_sealed_values(work, key))
+        if unchecked is not None:
+            raise unchecked
+        hidden = _forms(values)
         branch, tip = (state / BRANCH).read_text().split()
         head, left = _commit(
             origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden

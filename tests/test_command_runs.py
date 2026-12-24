@@ -22,11 +22,13 @@ import json
 import os
 import pathlib
 import re
+import shutil
 from collections.abc import Mapping
 from typing import Any
 
 import pytest
 
+from sortyard.services.worker import SENTINEL
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE, Service, World, drive, world
 from tests.worker_harness import git, remote_head, run_command_job
@@ -128,6 +130,8 @@ def named_for(item: str, branch: str) -> bool:
 def assert_opened(bare: pathlib.Path, at: str, commit: str) -> None:
     """`at` is the one empty commit a results branch gets on `commit` before its command starts."""
     assert git("log", "-1", "--format=%P %s", at, cwd=bare).strip() == f"{commit} Run started"
+    body = git("log", "-1", "--format=%b", at, cwd=bare)  # this try's alone
+    assert re.search(r"^Try: sortyard-results-\S+, dispatch \d+\nNonce: [0-9a-f]{32}$", body), body
     assert git("diff", "--name-only", commit, at, cwd=bare).strip() == ""
 
 
@@ -246,7 +250,10 @@ def the_pod_is_confined(found: list[dict[str, Any]]) -> None:
     assert not {"github", "state", "verify", "brief", "credential"} & mounted, mounted
     assert ran["securityContext"]["readOnlyRootFilesystem"] is True
     assert "MODEL" not in json.dumps(pod).upper()
-    # No other container reads the named secrets: push checks the values the command was given.
+    # No other container reads the named secrets: push checks the values the command was given,
+    # and can remove their record.
+    (sealed,) = [m for m in containers["push"]["volumeMounts"] if m["name"] == "seal"]
+    assert not sealed.get("readOnly")
     others = [e for n, c in containers.items() if n != "agent" for e in c["env"]]
     assert not [e for e in others if "valueFrom" in e]
 
@@ -685,6 +692,60 @@ def test_results_that_cannot_be_checked_are_not_pushed(tmp_path: pathlib.Path, a
     assert_opened(bare, branch, str(remote_head(bare, "main")))
 
 
+@pytest.mark.parametrize(
+    "how, script",
+    [
+        ("completed", "true"),
+        ("failed", "exit 3"),
+        ("killed", "kill -9 $PPID; sleep 1"),
+        ("not pushed", """printf '#!/bin/sh\\nexit 1\\n' > "$H"; chmod +x "$H\""""),
+        ("forged", 'echo "{}" > "$V"'),
+        ("no end", 'echo no agent > "$S"; chmod a-w "$S"; kill -9 $PPID; sleep 1'),
+    ],
+)
+def test_the_record_of_the_secrets_is_gone_however_the_run_ends(
+    tmp_path: pathlib.Path, how: str, script: str
+) -> None:
+    """R10: it is there while the command runs, and gone once push has read it or has failed; it
+    is gone before anything else push does (its first line, for a killed command)."""
+    bare, commit = seeded(tmp_path)
+    (bare / "hooks").mkdir(exist_ok=True)
+    record = tmp_path / "job" / "seal" / "command-values"
+    sentinel = tmp_path / "job" / "work" / SENTINEL
+    names = f'V="{record}"; H="{bare}/hooks/update"; S="{sentinel}"'
+    script = f'{names}; test -s "$V" && : > "{tmp_path}/held"; mkdir out; echo x > out/x; {script}'
+    seen: list[tuple[str, str, bool]] = []
+    status, text = run_command_job(
+        tmp_path / "job",
+        brief_of(bare, commit),
+        job_of(["sh", "-c", script], ("WAREHOUSE_KEY",)),
+        lambda name, key: KEY_VALUE,
+        forward=lambda step, line: seen.append((step, line, record.exists())),
+    )
+    assert (tmp_path / "held").exists()
+    result = json.loads(text)
+    assert not os.path.lexists(record), text
+    assert not [line for step, line, there in seen if step == "push" and there]
+    assert (status == 0) == (how != "no end"), text
+    assert ("results_branch" in result) == (how in ("completed", "failed", "killed")), text
+    assert not [p for p in (tmp_path / "job" / "seal").iterdir() if p.name.startswith(".")]
+
+
+def test_results_are_not_pushed_while_the_record_of_the_secrets_stays(
+    tmp_path: pathlib.Path,
+) -> None:
+    seal = tmp_path / "job" / "seal"
+    try:
+        result, bare = ran(tmp_path, f'mkdir out; echo x > out/x; chmod a-w "{seal}"')
+    finally:
+        seal.chmod(0o700)
+    assert result["outcome"] == "command-failed" and "results_branch" not in result
+    assert "the results were not kept" in result["reason"]
+    assert "could not be removed" in result["reason"]
+    (branch,) = results_branches(bare)
+    assert_opened(bare, branch, str(remote_head(bare, "main")))
+
+
 def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:
     script = (
         "mkdir out; python3 -c 'for n in range(5100):"
@@ -806,6 +867,35 @@ def test_a_command_never_starts_on_a_branch_its_job_did_not_create(
     assert ("git did not create the branch" if same else "git push exited") in text
     assert not (tmp_path / "it-ran").exists()
     assert remote_head(bare, taken) == at and results_branches(bare) == [taken]
+
+
+@pytest.mark.parametrize("which", ["create", "update"])
+def test_a_command_never_starts_on_an_up_to_date_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """Another writer has the branch at the very commit clone pushes just before it does: git
+    calls that up to date and exits 0, whatever the lease says."""
+    bare, commit = seeded(tmp_path)
+    real, tools = shutil.which("git"), tmp_path / "tools"
+    tools.mkdir()
+    lease = "--force-with-lease=*:" + ("" if which == "create" else "?*")
+    (tools / "git").write_text(
+        f"""#!/bin/sh
+hit=; for each; do last=$each; case $each in {lease}) hit=1;; esac; done
+[ "$1$hit" = push1 ] || exec "{real}" "$@"
+"{real}" push --quiet "{bare}" "$last" || exit 1
+"{real}" "$@"; code=$?
+echo "$code" > "{tmp_path}/answered"
+exit $code
+"""
+    )
+    (tools / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    job = job_of(["touch", str(tmp_path / "it-ran")])
+    status, text = run_command_job(tmp_path / "job", brief_of(bare, commit), job, lambda n, k: "")
+    assert (tmp_path / "answered").read_text() == "0\n"
+    assert status == 1 and f"git did not {which} the branch" in text, text
+    assert not (tmp_path / "it-ran").exists()
 
 
 def test_an_item_id_with_slashes_has_a_flat_branch(tmp_path: pathlib.Path) -> None:

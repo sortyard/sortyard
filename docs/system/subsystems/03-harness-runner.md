@@ -282,8 +282,9 @@ of Sortyard's own makes no Job (`command_may_have`): the chart names every Secre
 itself reads, the GitHub Apps' keys first, in the worker configuration (`own-secrets`), and with no
 such list a command is given no Secret. `clone` checks out the recorded commit, then makes this
 try's own branch for the results, `sortyard-results-<item>-<8 random hex digits>`, at that commit,
-and pushes one empty commit, "Run started", to it: both creating and updating it are proven, and
-with either refused the command never starts.
+and pushes one empty commit, "Run started", to it, which names the try and a random value: both
+creating and updating it are proven by git's own report that the push did so (up to date is no
+proof), and without either the command never starts.
 
 The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
 SIGKILL; a tenth of the limit is kept for that, a minute at most), so it is gone by then. The pod
@@ -295,7 +296,8 @@ history.
 
 The secrets' values never leave the container: they are replaced in the output before any of it
 is printed or kept, encoded forms too, and the command's container hands `push` the very values
-it was given, sealed, in memory. With no such record nothing is pushed.
+it was given, sealed, in memory. `push` removes that record as soon as it has read it, and however
+it ends. With no such record, or one it cannot remove, nothing is pushed.
 
 `push` then commits the results folder, whatever the exit code, on top of "Run started" and
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
