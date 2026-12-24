@@ -1153,7 +1153,7 @@ class WorkerConfig:
     # None: this deployment does not say, and then no command is given a Secret at all.
     own_secrets: frozenset[str] | None = None
     # The secret names some lane of this deployment gives its agents: every one declared without
-    # `commands = true` (`runtime.build` reads them from the lane files). No command is given a
+    # `commands = true` (the kernel service reads them from the lane files). No command is given a
     # marked key that reads the Secret and key of one (`agents_read`).
     agent_secrets: frozenset[str] = frozenset()
 

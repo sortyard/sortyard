@@ -229,6 +229,13 @@ def with_lookup(config: WorkerConfig, env: Mapping[str, str]) -> WorkerConfig:
     return dataclasses.replace(config, lessons=dataclasses.replace(lessons, lookup=lookup))
 
 
+def with_agent_secrets(config: WorkerConfig, lanes: Mapping[str, Lane]) -> WorkerConfig:
+    """`config` with the secret names the lanes give their agents (`WorkerConfig.agent_secrets`):
+    what these read is given to no command under another name (sy-command-project-keys)."""
+    given = {n for lane in lanes.values() for n in lane.secrets if n not in lane.command_secrets}
+    return dataclasses.replace(config, agent_secrets=frozenset(given))
+
+
 def worker_config(text: str) -> WorkerConfig:
     """The worker configuration from its TOML text."""
     try:
@@ -571,7 +578,7 @@ def assemble(
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
-        config=settings.worker,
+        config=with_agent_secrets(settings.worker, settings.lanes),
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         choose=chosen(settings.conninfo),
         policy=settings.decisions,
