@@ -350,8 +350,21 @@ def unbound_values(spec: dict[str, Any]) -> list[str]:
             group = c.get("group_by")
             fields = board_card_fields()
             fields += [group] if isinstance(group, str) and group not in fields else []
-            sels = [(f"{cid}/items/{name}", name) for name in fields]
-            check_list(f"{cid}/items", c["items"].get("@path"), sels)
+            # An `also` that names an owner reads each card's owner.
+            also = [
+                entry
+                for column in _listed(c.get("columns"))
+                if isinstance(column, dict)
+                for entry in _listed(column.get("also"))
+                if isinstance(entry, dict)
+            ]
+            fields += ["owner"] if any("owner" in entry for entry in also) else []
+            lists = [("items", c["items"])]
+            lists += [(f"more/{i}", more) for i, more in enumerate(_listed(c.get("more")))]
+            for where, bound in lists:
+                if isinstance(bound, dict):
+                    sels = [(f"{cid}/{where}/{name}", name) for name in fields]
+                    check_list(f"{cid}/{where}", bound.get("@path"), sels)
     return problems
 
 

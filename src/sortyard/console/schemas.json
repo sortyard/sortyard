@@ -1338,13 +1338,31 @@
     },
     "Board": {
      "additionalProperties": false,
-     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
+     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age (age_seconds, else the time since entered_at), and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
      "properties": {
       "columns": {
-       "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it.",
+       "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it. `also` puts further items in the column: those of another value (\"\" is an item without one) and, when given, of that owner; it is matched before any column's value.",
        "items": {
         "additionalProperties": false,
         "properties": {
+         "also": {
+          "items": {
+           "additionalProperties": false,
+           "properties": {
+            "owner": {
+             "type": "string"
+            },
+            "value": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "value"
+           ],
+           "type": "object"
+          },
+          "type": "array"
+         },
          "title": {
           "$ref": "#/$defs/TextValue"
          },
@@ -1361,6 +1379,10 @@
       },
       "component": {
        "const": "Board"
+      },
+      "empty": {
+       "$ref": "#/$defs/TextValue",
+       "description": "Shown in place of the columns when there are no items at all."
       },
       "group_by": {
        "enum": [
@@ -1387,6 +1409,13 @@
          "$ref": "#/$defs/PathBinding"
         }
        ]
+      },
+      "more": {
+       "description": "Further lists of items shown on the same board, each a data-model path. An item in several lists (it moved between two reads) is shown once, as last entered.",
+       "items": {
+        "$ref": "#/$defs/PathBinding"
+       },
+       "type": "array"
       },
       "route": {
        "$ref": "#/$defs/RouteValue"
@@ -1428,6 +1457,16 @@
         },
         {
          "$ref": "#/$defs/PathBinding"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "entered_at": {
+       "oneOf": [
+        {
+         "$ref": "#/$defs/TextValue"
         },
         {
          "type": "null"
@@ -1732,8 +1771,8 @@
      "type": "object"
     },
     "RowRoute": {
-     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, or the item destination /items/{name}; each placeholder is filled from a row field (linkFields) as one percent-encoded path segment.",
-     "pattern": "^/((overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|items/\\{[A-Za-z][A-Za-z0-9_]*\\})$",
+     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, a project's board /board/{name}, or the item destination /items/{name}; each placeholder is filled from a row field (linkFields) as one percent-encoded path segment.",
+     "pattern": "^/((overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|(board|items)/\\{[A-Za-z][A-Za-z0-9_]*\\})$",
      "type": "string"
     },
     "Stat": {
@@ -11170,6 +11209,13 @@
                  "null"
                 ]
                },
+               "owner": {
+                "description": "The service that owns the item in this state, or `person` when it waits on one; null before the item's first transition.",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
                "repository": {
                 "description": "The item's one repository, owner/name.",
                 "type": [
@@ -11203,6 +11249,7 @@
                "repository",
                "state",
                "state_kind",
+               "owner",
                "entered_at"
               ],
               "type": "object"
@@ -16165,13 +16212,31 @@
     },
     "Board": {
      "additionalProperties": false,
-     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
+     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age (age_seconds, else the time since entered_at), and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
      "properties": {
       "columns": {
-       "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it.",
+       "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it. `also` puts further items in the column: those of another value (\"\" is an item without one) and, when given, of that owner; it is matched before any column's value.",
        "items": {
         "additionalProperties": false,
         "properties": {
+         "also": {
+          "items": {
+           "additionalProperties": false,
+           "properties": {
+            "owner": {
+             "type": "string"
+            },
+            "value": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "value"
+           ],
+           "type": "object"
+          },
+          "type": "array"
+         },
          "title": {
           "$ref": "#/$defs/TextValue"
          },
@@ -16188,6 +16253,10 @@
       },
       "component": {
        "const": "Board"
+      },
+      "empty": {
+       "$ref": "#/$defs/TextValue",
+       "description": "Shown in place of the columns when there are no items at all."
       },
       "group_by": {
        "enum": [
@@ -16214,6 +16283,13 @@
          "$ref": "#/$defs/PathBinding"
         }
        ]
+      },
+      "more": {
+       "description": "Further lists of items shown on the same board, each a data-model path. An item in several lists (it moved between two reads) is shown once, as last entered.",
+       "items": {
+        "$ref": "#/$defs/PathBinding"
+       },
+       "type": "array"
       },
       "route": {
        "$ref": "#/$defs/RouteValue"
@@ -16255,6 +16331,16 @@
         },
         {
          "$ref": "#/$defs/PathBinding"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "entered_at": {
+       "oneOf": [
+        {
+         "$ref": "#/$defs/TextValue"
         },
         {
          "type": "null"
@@ -16559,8 +16645,8 @@
      "type": "object"
     },
     "RowRoute": {
-     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, or the item destination /items/{name}; each placeholder is filled from a row field (linkFields) as one percent-encoded path segment.",
-     "pattern": "^/((overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|items/\\{[A-Za-z][A-Za-z0-9_]*\\})$",
+     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, a project's board /board/{name}, or the item destination /items/{name}; each placeholder is filled from a row field (linkFields) as one percent-encoded path segment.",
+     "pattern": "^/((overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|(board|items)/\\{[A-Za-z][A-Za-z0-9_]*\\})$",
      "type": "string"
     },
     "Stat": {

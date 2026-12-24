@@ -2110,7 +2110,7 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
     updates = [m for m in spec_["a2ui"] if "updateComponents" in m]
     assert updates
     _check_bound_fields(spec_)
-    # The projects table: each project's open items by state kind, rows linking to its overview.
+    # The projects table: each project's open items by state kind, rows linking to its board.
     by_id = {c["id"]: c for c in every_component(spec_)}
     projects = by_id["projects"]
     assert projects["rows"] == {"@path": "/projects/items"}
@@ -2121,7 +2121,7 @@ def test_overview_case_1_the_view_validates_and_binds_only_response_fields(
         "counts/need",
         "counts/decision",
     ]
-    assert projects["route"] == "/overview/{project_id}"
+    assert projects["route"] == "/board/{project_id}"
     assert projects["linkFields"] == [{"name": "project_id", "field": "project_id"}]
     # The tiles: merges today, and the oldest open item of each state kind.
     assert by_id["merged_today"]["value"] == {"@path": "/today/window/merged"}

@@ -2,7 +2,7 @@
   "id": "board",
   "title": "Board",
   "spec": {
-    "route": "/board",
+    "route": "/board/{project_id}",
     "a2ui": [
       {"version": "1.0", "createSurface": {"surfaceId": "board", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
       {
@@ -10,19 +10,32 @@
         "updateComponents": {
           "surfaceId": "board",
           "components": [
-            {"id": "root", "component": "Column", "children": ["title", "projects"]},
+            {"id": "root", "component": "Column", "children": ["title", "items"]},
             {"id": "title", "component": "Heading", "text": "Board", "level": 1},
             {
-              "id": "projects",
-              "component": "Table",
-              "rows": {"@path": "/projects/items"},
-              "columns": [{"key": "project_id", "header": "Project", "kind": "text"}],
-              "empty": "No items yet"
+              "id": "items",
+              "component": "Board",
+              "items": {"@path": "/decision/items"},
+              "more": [{"@path": "/need/items"}, {"@path": "/work/items"}, {"@path": "/queue/items"}],
+              "group_by": "state_kind",
+              "columns": [
+                {"value": "decision", "title": "Waiting on a person", "also": [{"value": "need", "owner": "person"}]},
+                {"value": "work", "title": "In work"},
+                {"value": "need", "title": "Waiting on something else"},
+                {"value": "queue", "title": "Queued", "also": [{"value": ""}]}
+              ],
+              "route": "/items/{id}",
+              "empty": "No open work in this project"
             }
           ]
         }
       }
     ],
-    "bindings": [{"path": "/projects", "operation": "listItemProjects", "refresh_seconds": 30}]
+    "bindings": [
+      {"path": "/decision", "operation": "listItems", "params": {"project_id": "{project_id}", "state_kind": "decision"}, "refresh_seconds": 30},
+      {"path": "/need", "operation": "listItems", "params": {"project_id": "{project_id}", "state_kind": "need"}, "refresh_seconds": 30},
+      {"path": "/work", "operation": "listItems", "params": {"project_id": "{project_id}", "state_kind": "work"}, "refresh_seconds": 30},
+      {"path": "/queue", "operation": "listItems", "params": {"project_id": "{project_id}", "state_kind": "queue"}, "refresh_seconds": 30}
+    ]
   }
 }

@@ -81,7 +81,7 @@ Files in [`src/sortyard/console/views/`](../../../src/sortyard/console/views/boa
 
 | View | Route | Reads (refresh seconds) |
 |---|---|---|
-| board | `/board` | `listItemProjects` (30) |
+| board | `/board/{project_id}` | `listItems` by `state_kind`, open kinds only (30): waiting on a person (`decision`, or `need` owned by `person`), in work, waiting on something else, queued |
 | overview | `/overview/{project_id}` | `getItemThroughput`, `listItemProjects`, `listItems` (30 to 60) |
 | project | `/projects/{project_id}` | `listItems`, `listProjectAsks` (30): the "Open asks" table with item, title, state, question, answers, asked |
 | chains | `/chains/{project_id}` | `listItems` (30) |

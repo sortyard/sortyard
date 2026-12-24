@@ -1591,11 +1591,11 @@ STATE_KINDS = ("queue", "work", "need", "decision", "terminal")
 
 _ITEMS = (
     "SELECT i.id, i.title, i.milestone_id, s.lane, s.repository, i.state, i.state_kind,"
-    "       i.entered_at"
+    "       i.owner, i.entered_at"
     " FROM sortyard.item AS i"
     " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
     " WHERE i.workspace_id = %s AND i.project_id = %s"
-    "   AND (%s::text IS NULL OR i.state_kind = %s::text)"
+    "   AND (%s::text IS NULL OR COALESCE(i.state_kind, 'queue') = %s::text)"
     " ORDER BY i.position LIMIT %s OFFSET %s"
 )
 
@@ -1603,7 +1603,8 @@ _ITEMS = (
 @handles("listItems")
 def list_items(req: Request) -> Reply:
     """Every item of a project, ended ones included, in creation order and a page at a time:
-    the read that finds a withdrawn item, which the queue no longer lists."""
+    the read that finds a withdrawn item, which the queue no longer lists. An item not started
+    yet is of the kind `queue`, as listItemProjects counts it."""
     project_id = req.params["project_id"]
     in_project_scope(req.principal, project_id)
     kind = req.query.get("state_kind")
