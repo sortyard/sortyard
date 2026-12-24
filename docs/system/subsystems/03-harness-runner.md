@@ -308,17 +308,16 @@ containers.
 
 `push` then commits the results folder, whatever the exit code, on top of "Run started" and
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
-new branch, the same name with `-r` added. With both refused the item stops at a decision that
-says the results were not kept, and the log says why. Sortyard never deletes a results branch: after
-a run that left a missing or empty folder, and had none saved or handed on before, it is still at
-"Run started", and the item names none. At
-most 50 MB is pushed, the smallest files first. Links, files over that and files holding a credential
-are left out. What `push` says and reports holds no file's name and no error's text: only fixed
-sentences, the exit code, the time, the results branch and commit, and how many files were left out
-by why (size, credential, not a regular file, cannot be read). The results commit's message alone
-names them, every one left out for its size, each as a JSON string, so no two files share a name; a
-name that holds a credential is not given, and a message that would still hold one names no file, or is
-empty when it would hold one even so.
+new branch, the same name with `-r` added. With both refused the item stops at a decision that says
+the results were not kept, and the log says why. Sortyard never deletes a results branch: after a
+run that left a missing or empty folder, and had none saved or handed on before, it is still at "Run
+started", and the item names none. At most 50 MB is pushed, the smallest files first. Links, files
+over that and files holding a credential are left out. What `push` says and reports holds no file's
+name and no error's text: only fixed sentences, the exit code, the time, the results branch and
+commit, and how many files were left out by why (size, credential, not a regular file, cannot be
+read). The results commit's message alone names them, every one left out for its size, each as a
+JSON string, so no two files share a name; a name that holds a credential is not given, and a
+message that would still hold one names no file, or is empty when it would hold one even so.
 The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
 the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
 cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its

@@ -20,6 +20,7 @@ import json
 import os
 import pathlib
 import subprocess
+import time
 from typing import Any
 
 import pytest
@@ -143,9 +144,12 @@ def test_a_try_whose_pod_is_lost_hands_on_its_last_snapshot(
             experiment(w)
             tries = tmp_path / "tries"
 
+            late = time.monotonic() + 40  # with no snapshot by then the pod is lost all the same
+
             def saved() -> bool:
                 found = results_branches(w.bare)
-                return bool(found) and steps(w, found[0]) == FIRST_THREE
+                known = bool(found) and steps(w, found[0]) == FIRST_THREE
+                return known or time.monotonic() > late
 
             w.lost["LOST-1"] = [saved, lambda: tried(tries) == 2]
             service = Service(w)
