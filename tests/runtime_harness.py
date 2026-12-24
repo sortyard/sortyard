@@ -461,7 +461,7 @@ async def world(
             resolve_ref=lambda repository, ref, keep: blocking.call(
                 lambda e: command_ref.ask(e, repository, ref, keep)
             ),
-            keeps=keep,
+            **({"keeps": True} if keep else {}),  # only a test of it needs the API to know it
         )
         if lost_starts:
             door = dataclasses.replace(

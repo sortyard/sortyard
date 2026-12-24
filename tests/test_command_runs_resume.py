@@ -23,8 +23,6 @@ from typing import Any
 import pytest
 
 from sortyard.kernel import command_ref
-from sortyard.lane.jobs import KubeJobs
-from sortyard.lane.worker import Keep, kept_claim
 from tests.api_harness import WS
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
@@ -86,6 +84,9 @@ def storage(w: World, claim: str) -> pathlib.Path:
 def another_installs(w: World, item: str) -> str:
     """The volume another installation in the namespace keeps for its own item of the same
     workspace and id, all its work done; its claim's name."""
+    from sortyard.lane.jobs import KubeJobs
+    from sortyard.lane.worker import Keep, kept_claim
+
     port = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
     made = port.keep_volume(kept_claim("elsewhere", WS, item, Keep("fast", "1Gi")))
     (storage(w, made.name) / "done").write_text("1\n2\n3\n4\n")
@@ -291,6 +292,11 @@ def test_a_replaced_secret_a_program_kept_reaches_neither_log_nor_results(
                 await until(w, service, "KEY-1", "escalated")
                 (volume,) = volumes(w)
                 assert (storage(w, volume) / "key").read_text() == KEY_VALUE
+                # Taken away, nothing is run, and a person is told; put back with another value.
+                w.cluster.add_secret("warehouse-key", {})
+                assert answer(w, "KEY-1", "restart").status in (200, 201, 202)
+                await drive(w, service, lambda: "not_run" in ended(w, "KEY-1"), "told")
+                assert "has no key WAREHOUSE_KEY" in ended(w, "KEY-1")["not_run"]
                 w.cluster.add_secret("warehouse-key", {"WAREHOUSE_KEY": "another-key-77b1"})
                 assert answer(w, "KEY-1", "restart").status in (200, 201, 202)
                 await until(w, service, "KEY-1", "delivered")

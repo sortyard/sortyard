@@ -156,8 +156,8 @@ from sortyard.lane.jobs import (
     Jobs,
     JobsError,
     JobStatus,
+    KeepRefused,
     KeptSecrets,
-    StorageRefused,
     Uncollected,
     result_line,
 )
@@ -4142,10 +4142,10 @@ class Launcher:
             if claim is not None:
                 try:
                     volume = self._jobs.keep_volume(claim)
-                except StorageRefused as refused:
+                    named = command_secrets(work.lane, self._config, command)
+                    held = self._jobs.keep_secrets(volume, list(named.values())) if named else None
+                except KeepRefused as refused:
                     raise LookupError(f"the item's files cannot be kept: {refused}") from None
-                named = command_secrets(work.lane, self._config, command)
-                held = self._jobs.keep_secrets(volume, list(named.values())) if named else None
                 job = command_manifest(*made_of, volume.name, held)
             self._jobs.launch(
                 job,

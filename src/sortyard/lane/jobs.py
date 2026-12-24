@@ -130,8 +130,9 @@ class KeptSecrets:
     earlier: tuple[str, ...] = ()
 
 
-class StorageRefused(JobsError):
-    """The install's storage class cannot hold a kept volume (`Jobs.storage_refusal`)."""
+class KeepRefused(JobsError):
+    """An item's files cannot be kept until a person changes something: the install's storage class
+    cannot hold its volume (`Jobs.storage_refusal`), or a secret its command names is not there."""
 
 
 class Uncollected(JobsError):
@@ -296,12 +297,13 @@ class Jobs(Protocol):
     def keep_volume(self, claim: Mapping[str, Any]) -> KeptVolume:
         """Make the item's volume (a v1 PersistentVolumeClaim) unless it is there already. One of
         the name that is another item's, or is being deleted, is an error: never mounted.
-        `StorageRefused` when it would be made of a storage class that cannot hold it."""
+        `KeepRefused` when it would be made of a storage class that cannot hold it."""
 
     def keep_secrets(self, volume: KeptVolume, wanted: Sequence[tuple[str, str]]) -> KeptSecrets:
         """Add the values that the `wanted` (Secret, key) pairs hold now to the volume's own
         Secret, which keeps every one added before and goes with the volume. What a command wrote
-        to its volume may hold any of them, whatever the lane's Secret holds by now."""
+        to its volume may hold any of them, whatever the lane's Secret holds by now.
+        `KeepRefused` when a wanted key is not there."""
 
     def kept_volumes(self) -> list[KeptVolume]:
         """Every volume kept for an item, those being deleted too."""
@@ -1090,7 +1092,7 @@ class KubeJobs:
         found = self._call("GET", f"{path}/{name}", absent=404)
         if found is None:
             if refused := self.storage_refusal(str(claim["spec"]["storageClassName"])):
-                raise StorageRefused(refused)
+                raise KeepRefused(refused)
             found = self._call("POST", path, claim, absent=409)
         kept = _kept_volume(found or {})
         if kept is None or kept.deleting:  # the launch is tried again
@@ -1116,7 +1118,7 @@ class KubeJobs:
             read = self._call("GET", f"{self._core}/secrets/{secret}", absent=404) or {}
             value = (read.get("data") or {}).get(key)
             if not isinstance(value, str):
-                raise JobsError(f"the Secret {secret} has no key {key}")
+                raise KeepRefused(f"the Secret {secret} has no key {key}")
             values.append(value)
         name = f"{volume.name}-{volume.uid[:8]}"
         path = f"{self._core}/secrets/{name}"
