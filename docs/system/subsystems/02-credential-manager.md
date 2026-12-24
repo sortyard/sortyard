@@ -267,7 +267,11 @@ secrets. Of the lane's and the template's entries that read a model credential s
 passes the provider's own one alone (`declared_credential`), and no whole-Secret import (R1).
 What a declared secret is, is judged by every name its Secret and key is read under
 (`source_names`): another harness's credential is never chosen (`of_another_harness`), and the
-endpoint variables stay only with one known to be an API key (`may_use_endpoints`).
+endpoint variables stay only with one known to be an API key (`may_use_endpoints`). A provider
+setting (an endpoint, an organization id) is no credential, though its name holds the provider's
+(`known_credential`), whatever Secret and key it is mapped to: a template that declares only settings does not run on declared secrets.
+The run records the provider it was resolved on, and a stage configured on another one since makes
+no Job: the item stops with the reason, and a retry resolves again.
 A pin, or a principal who may not start the stage, still stops it.
 
 ### Claude sign-in

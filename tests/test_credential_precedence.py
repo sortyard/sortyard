@@ -753,6 +753,7 @@ def test_a_run_on_declared_secrets_makes_no_job_on_a_provider_that_runs_on_store
     from sortyard.lane import worker
 
     run_ = {"credential_id": None, "credential_step": "none", "credential_reason": None}
+    run_["provider"] = "codex"
     launcher = worker.Launcher.__new__(worker.Launcher)
     launcher._resolved = lambda *stay: run_
     launcher._jobs = {}  # type: ignore[assignment]
@@ -773,6 +774,10 @@ def test_a_run_on_declared_secrets_makes_no_job_on_a_provider_that_runs_on_store
         else:
             with pytest.raises(LookupError, match="provider changed since"):
                 launcher._on_run(WS, "it-1", "reviewing", 1, "job")
+    # Its own provider, configured since to run on stored credentials: none was resolved.
+    run_["provider"] = "claude"
+    with pytest.raises(LookupError, match="configuration changed since"):
+        launcher._on_run(WS, "it-1", "reviewing", 1, "job")
 
 
 @pytest.mark.parametrize(
@@ -786,6 +791,16 @@ def test_a_run_on_declared_secrets_makes_no_job_on_a_provider_that_runs_on_store
         ("claude", ["CODEX_AUTH_JSON", "CODEX_ACCESS_TOKEN"], None),
         ("codex", ["TRACE"], None),
         ("codex", [], None),
+        # A setting is no credential, whatever provider it names, nor one an alias reads.
+        ("codex", ["OPENAI_BASE_URL"], None),
+        ("codex", ["OPENAI_ORG_ID"], None),
+        ("codex", ["GATEWAY"], None),
+        ("codex", ["LLM_REGION"], None),
+        ("claude", ["ANTHROPIC_TRACE_LEVEL", "ANTHROPIC_MODEL"], None),
+        ("claude", ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], None),
+        ("claude", ["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"], None),
+        ("codex", ["OPENAI_ORG_ID", "LLM_KEY"], "LLM_KEY"),  # and never hides the credential
+        ("codex", ["OPENAI_PROJECT_KEY"], "OPENAI_PROJECT_KEY"),
     ],
 )
 def test_the_one_declared_model_credential_of_a_template(
@@ -802,6 +817,8 @@ def test_the_one_declared_model_credential_of_a_template(
             "LLM_KEY": ("models", "api-key"),
             "CLAUDE_ALIAS": ("shared", "ANTHROPIC_API_KEY"),
             "TRACE": ("trace-settings", "level"),
+            "GATEWAY": ("openai-base-url", "OPENAI_BASE_URL"),
+            "LLM_REGION": ("models", "region"),
         },
     )
     assert worker.declared_credential(config, provider, secrets) == one
@@ -830,6 +847,24 @@ LOGIN = ("worker-login", "data")
         ("claude", "LLM_KEY", {"LLM_KEY": ("models", "k"), "CODEX_KEY": ("models", "k")}, False),
         # An endpoint is no credential, wherever it is read from.
         ("claude", "ANTHROPIC_BASE_URL", {"ANTHROPIC_BASE_URL": ("models", "url")}, False),
+        # A setting's variable gives no credential, whatever its Secret and key are called.
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("acme", "key")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("openai", "api-key")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("models", "token")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("shared", "OPENAI_API_KEY")}, False),
+        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": LOGIN, "CODEX_AUTH_JSON": LOGIN}, False),
+        ("claude", "ANTHROPIC_MODEL", {"ANTHROPIC_MODEL": ("models", "key")}, False),
+        # Nor does another name of a setting's, by its Secret, its key or another alias; nor one
+        # that nothing says is a credential.
+        ("codex", "LLM", {"LLM": ("openai-org-id", "key")}, False),
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai-org-id", "key")}, False),
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai", "org-id")}, False),
+        ("codex", "LLM", {"LLM": ("models", "key"), "OPENAI_ORG_ID": ("models", "key")}, False),
+        ("codex", "OPENAI_SEAT", {"OPENAI_SEAT": ("openai", "key")}, False),
+        # A key in a Secret called for where it is kept still is one.
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai", "key")}, True),
+        ("codex", "LLM_KEY", {"LLM_KEY": ("openai-gateway", "key")}, True),
+        ("codex", "LLM", {"LLM": ("openai-project", "api-key")}, True),
         # This provider's own, under an alias; and a key the deployment gives both.
         ("codex", "LOGIN_DATA", {"CODEX_AUTH_JSON": LOGIN, "LOGIN_DATA": LOGIN}, True),
         ("claude", "LLM_KEY", {"LLM_KEY": ("models", "anthropic")}, True),
