@@ -1533,6 +1533,11 @@ def may_pass(
     return clean is not None and clean(secret, key)
 
 
+class NotOneCredential(LookupError):
+    """The final manifest of a Job on its provider's declared credential does not give exactly
+    that one model credential: no Job is made, and the item says why (R1)."""
+
+
 class NoBinding(LookupError):
     """A draft or delivery review Job's provider template binds no model credential for its
     provider, or more than one: no Job is made, and a person decides (R1)."""
@@ -1552,13 +1557,110 @@ def noncode_binding(chosen: Mapping[str, Any] | None) -> list[str]:
     return [variable for variable in named if variable in own]
 
 
+def binds_model_credential(config: WorkerConfig, name: str, secret: str, key: str) -> bool:
+    """Whether the variable `name`, read from `secret`'s `key`, gives a model credential: by its
+    own name (`MODEL_NAMES`), or by what it reads (`names_model_credential`,
+    `known_model_source`), under any alias."""
+    return (
+        name in MODEL_NAMES
+        or names_model_credential(secret, key)
+        or known_model_source(config, secret, key)
+    )
+
+
+def source_names(config: WorkerConfig, variable: str) -> frozenset[str]:
+    """Every name this deployment knows the Secret and key `variable` is read from by: the
+    variable, the key, and each other name (a mapping's, or a model credential's by default)
+    read from that same Secret and key. What a credential is, is judged by all of them (R1: by
+    Secret reference), never by the one name a template happens to declare."""
+    source = tuple(config.secret_ref(variable))
+    known = {n for n in {*MODEL_NAMES, *config.secrets} if tuple(config.secret_ref(n)) == source}
+    return frozenset({variable, source[1], *known})
+
+
+#: The words of `MODEL_WORDS` that name one harness's vendor (`of_another_harness`).
+HARNESS_WORDS: Mapping[str, frozenset[str]] = {
+    "claude": frozenset({"claude", "anthropic"}),
+    "codex": frozenset({"codex", "openai", "gpt"}),
+}
+
+
+def of_another_harness(config: WorkerConfig, provider: str, variable: str) -> bool:
+    """Whether `variable` is read from a model credential of another harness than `provider`'s,
+    under any alias (`source_names`). Another harness's subscription login always is, whatever
+    else reads it. An API key the deployment maps one of this provider's own model credential
+    names to is this provider's (a gateway key both use). Any other is the harness's its key
+    names; else its Secret; else its aliases. A provider of no known harness has no other."""
+    if provider not in HARNESS_WORDS:
+        return False
+    own = HARNESS_WORDS[provider]
+    others = frozenset[str]().union(*(w for h, w in HARNESS_WORDS.items() if h != provider))
+    names = source_names(config, variable)
+    if any(others & set(_words(n)) for n in names & providers.SUBSCRIPTION_ENV):
+        return True
+    if variable in MODEL_NAMES and others & set(_words(variable)):
+        return True
+    if any(own & set(_words(n)) for n in names & MODEL_NAMES):
+        return False
+    secret, key = config.secret_ref(variable)
+    for said in ({key}, {secret}, names):
+        words = {word for name in said for word in _words(name)}
+        if words & (own | others):
+            return not words & own
+    return False
+
+
+def may_use_endpoints(config: WorkerConfig, variable: str) -> bool:
+    """Whether a Job on the declared credential `variable` may keep the endpoint variables
+    (`providers.ENDPOINTS`): only on what is known to be an API key, by any name its Secret and
+    key is read under (`source_names`) or its Secret's, and is no subscription's login under
+    any. One nothing names an API key may be a login: it never goes through a gateway."""
+    names = source_names(config, variable)
+    if names & providers.SUBSCRIPTION_ENV:
+        return False
+    if names & MODEL_NAMES:
+        return True
+    words = [_words(n) for n in (*names, config.secret_ref(variable)[0])]
+    return any("apikey" in w or ("api", "key") in pairwise(w) for w in words)
+
+
+def declared_credential(config: WorkerConfig, provider: str, secrets: Sequence[str]) -> str | None:
+    """The one variable of a provider template's `secrets` that is its model credential (R1),
+    given to a Job whose stage run runs on its provider's declared secrets: the first listed, as
+    a template's `credentials` are in order of preference, of those the provider's harness reads
+    its credential from (`noncode_binding`); else of those that give a model credential under
+    another name (MODEL_API_KEY, an alias). Never one read from another harness's credential,
+    under any name (`of_another_harness`), nor an endpoint. None: it declares none."""
+    usable = [
+        v
+        for v in secrets
+        if v not in providers.ENDPOINTS and not of_another_harness(config, provider, v)
+    ]
+    if own := noncode_binding({"provider": provider, "secrets": usable}):
+        return own[0]
+    return next(
+        (v for v in usable if binds_model_credential(config, v, *config.secret_ref(v))), None
+    )
+
+
+def runs_on_declared(config: WorkerConfig, provider: str) -> bool:
+    """Whether a provider's stage runs run on its own declared secrets and on no stored
+    credential: its template lists no credential kind, and declares a model credential by name
+    (`declared_credential`). A whole-Secret import is none: nobody sees which keys it gives."""
+    template = config.providers.get(provider)
+    if template is None or template.credentials:
+        return False
+    return declared_credential(config, provider, template.secrets) is not None
+
+
 def model_bindings(job: Mapping[str, Any], config: WorkerConfig) -> list[str]:
     """The model credential bindings the final, filtered Job manifest `job` gives its pod (R1):
-    what a draft or delivery review Job is counted by, right before it is made (`Launcher._start`:
-    exactly one, or no Job). Each `env` entry of any container that is a model credential, by
-    its variable's name (`MODEL_NAMES`) or by the Secret and key it reads (`known_model_source`,
-    `names_model_credential`); each whole-Secret import (its keys are unknown here, so it may
-    hold one); and each stored credential the pod mounts. Never the template's declarations."""
+    what a draft or delivery review Job, and one on its provider's declared credential, is counted
+    by, right before it is made (`Launcher._start`: exactly one, or no Job). Each `env` entry of any
+    container that is a model credential, by its variable's name (`MODEL_NAMES`) or by the Secret
+    and key it reads (`known_model_source`, `names_model_credential`); each whole-Secret import (its
+    keys are unknown here, so it may hold one); and each stored credential the pod mounts. Never the
+    template's declarations."""
     pod = job["spec"]["template"]["spec"]
     found: list[str] = []
     for container in (*pod.get("initContainers", ()), *pod.get("containers", ())):
@@ -1567,11 +1669,7 @@ def model_bindings(job: Mapping[str, Any], config: WorkerConfig) -> list[str]:
             ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
             if isinstance(ref, Mapping):
                 secret, key = str(ref.get("name", "")), str(ref.get("key", ""))
-                if (
-                    name in MODEL_NAMES
-                    or names_model_credential(secret, key)
-                    or known_model_source(config, secret, key)
-                ):
+                if binds_model_credential(config, name, secret, key):
                     found.append(name)
             elif name in MODEL_NAMES:  # a literal value under a model credential's name
                 found.append(name)
@@ -2297,11 +2395,15 @@ def manifest(
     # credential chosen (the stage run's resolved one, or the pool's: every stored kind is
     # one), every lane or template entry (env or envFrom) that reads a model credential source
     # is dropped (`may_pass`: by Secret reference, aliases and imports too), and the chosen one
-    # is added after. Without one, every entry is given as declared, but the variable a stored
-    # credential of no model kind is given as.
+    # is added after. The same rule holds for a stage run on its provider's declared credential
+    # (`declared`, the one variable `declared_credential` chose): it alone passes of the entries
+    # that read a model credential source, and never from a Secret of the credential store.
+    # With neither, every entry is given as declared, but the variable a stored credential of
+    # no model kind is given as.
+    own = str((chosen or {}).get("declared") or "")
     kinds = (chosen or {}).get("kinds") or [str(resolved.get("slot", "")).rpartition("/")[0]]
-    model = bool(resolved) and (
-        bool((chosen or {}).get("resolved")) or bool(model_variables(kinds))
+    model = bool(own) or (
+        bool(resolved) and (bool((chosen or {}).get("resolved")) or bool(model_variables(kinds)))
     )
     declared = [
         {"name": variable, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
@@ -2325,10 +2427,18 @@ def manifest(
     ]
     # The kind of the slot the attempt runs on, from `resolved`: a credential withheld
     # (`delivered`) keeps its slot there, and still keeps the endpoints off a subscription.
+    # A declared credential not known to be an API key is taken for a subscription too, by every
+    # name its Secret and key is read under here (`may_use_endpoints`).
     slot_kind = str(resolved.get("slot", "")).rpartition("/")[0]
+    if own and not may_use_endpoints(config, own):
+        slot_kind = providers.SUBSCRIPTION_STORE
     passes = functools.partial(may_pass, config, clean=clean, store_kind=slot_kind)
     lane_secrets: list[dict[str, Any]] = [
-        e for e in [*literals, *declared] if not model or passes(e)
+        e
+        for e in [*literals, *declared]
+        if not model
+        or passes(e)
+        or (own and e["name"] == own and e in declared and not reads_credential_store(e, clean))
     ] + stored
     env_from = [e for e in imports if not model or passes(e)]
     # A Job of a mode that takes no stored credential (`UNBOUND`: the spec stage's, the design
@@ -3875,7 +3985,9 @@ class Launcher:
             return drain.held()
         except NoBinding as unbound:  # R1: the final manifest binds none, or more than one
             return _noncode_person(call, None, str(unbound))
-        except LookupError as error:  # after `NoBinding`, which is one
+        except NotOneCredential as error:  # R1: said on the item, as any launch refusal
+            return {"outcome": UNRUNNABLE, "detail": {"finding": str(error)}}
+        except LookupError as error:  # after those two, which are one
             if MODES[state] != COMMAND:
                 raise
             # Sortyard's own words, under a key an item read serves (a `finding` is withheld).
@@ -3933,10 +4045,12 @@ class Launcher:
         credential the Job cannot be given (not stored now or no longer the run's, of a kind
         the stage's provider template does not run on, or a deployment whose Jobs cannot read
         the credential store: no pool); one out of capacity waits for it (`Exhausted`), never
-        moving to another. The run is read before any pool choice: the pool's look at the
-        stage's other credentials (out of capacity, say) never decides a resolved run's Job.
-        A Job already made keeps its own record; a stay with no run (no principal took the
-        action) runs as before, on the pool's choice."""
+        moving to another. A run resolved to none with no reason (its provider lists no stored
+        kind) runs on that provider's declared secrets, of which `declared` names the one model
+        credential the Job is given (R1, `manifest`). The run is read before any pool choice:
+        the pool's look at the stage's other credentials (out of capacity, say) never decides a
+        resolved run's Job. A Job already made keeps its own record; a stay with no run (no
+        principal took the action) runs as before, on the pool's choice."""
         if self._resolved is None or MODES[state] == COMMAND or self._jobs.get(name):
             return self.chosen(tenant, state, name)
         stage = MODES[state]
@@ -3944,8 +4058,23 @@ class Launcher:
         if run is None:
             return self.chosen(tenant, state, name)
         slot = run.get("credential_id")
-        if not slot:
+        if not slot and run.get("credential_reason") is not None:
             raise Unresolved(stage, run)
+        if not slot:
+            # It starts on its provider's own declared secrets (`runs_on_declared`), and on no
+            # other model credential of the lane or the template. Checked against the provider this
+            # Job runs: one configured since may run on stored credentials, and none of those was
+            # resolved for the run.
+            made = self.chosen(tenant, state, name)
+            provider = str(made.get("provider", ""))
+            if not runs_on_declared(self._config, provider):
+                raise LookupError(
+                    f"no {stage} Job: the {stage} stage run resolved to its provider's declared"
+                    f" secrets, and kernel.worker.providers.{provider or '?'} does"
+                    " not run on those alone (the stage's provider changed since); retry"
+                )
+            one_of = declared_credential(self._config, provider, made["secrets"])
+            return {**made, "declared": one_of}
         if self._credentials is None:
             raise LookupError(
                 f"no {stage} Job: the {stage} stage run resolved to a stored credential, and"
@@ -4146,6 +4275,15 @@ class Launcher:
             raise NoBinding(
                 f"the {MODES[state]} Job would be given {len(bound)} model credentials, not one"
                 f" ({', '.join(bound) or 'none'}): a person decides"
+            )
+        # The same count for a stage run on its provider's declared credential: that one alone.
+        own = chosen.get("declared")
+        if own and (bound := model_bindings(job, self._config)) != [own]:
+            raise NotOneCredential(
+                f"no {MODES[state]} Job: it would be given {len(bound)} model credentials"
+                f" ({', '.join(bound) or 'none'}), not its provider's declared {own} alone (one"
+                " read from a credential Secret, or from one whose labels cannot be read, is"
+                " left off)"
             )
         if made.get("brief") == PLAIN and fresh and self._briefed is not None:  # before its Job
             self._briefed(tenant, item, dispatch, PLAIN)

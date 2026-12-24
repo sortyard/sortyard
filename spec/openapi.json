@@ -24646,7 +24646,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, as the stage's provider configuration is. `credential_pin` (a credential id) and `credential_kind` (`subscription`, `key` or `prefer_subscription`), each null to unset (SY-DEC-028 (3)). A run resolves the stage pin, else the item pin (never merged), else the bound principal's personal credential, else the workspace's shared one; the kind is the stage's if set, else the item's, else `prefer_subscription`. A pin is stored whatever it names: a run that may not use it stops with the reason (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unauthorized`) and never falls through.",
+        "description": "Admin only, as the stage's provider configuration is. `credential_pin` (a credential id) and `credential_kind` (`subscription`, `key` or `prefer_subscription`), each null to unset (SY-DEC-028 (3)). A run resolves the stage pin, else the item pin (never merged), else the bound principal's personal credential, else the workspace's shared one; the kind is the stage's if set, else the item's, else `prefer_subscription`. A pin is stored whatever it names: a run that may not use it stops with the reason (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unsupported`, `pin_unauthorized`) and never falls through.",
         "requestBody": {
           "required": true,
           "content": {
@@ -24772,7 +24772,7 @@
         "tags": [
           "Work"
         ],
-        "description": "`credential_pin` (a credential id) and `credential_kind` (`subscription`, `key` or `prefer_subscription`), each null to unset (SY-DEC-028 (3)). A run resolves the stage pin, else the item pin (never merged), else the bound principal's personal credential, else the workspace's shared one; the kind is the stage's if set, else the item's, else `prefer_subscription`. A pin is stored whatever it names: a run that may not use it stops with the reason (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unauthorized`) and never falls through.",
+        "description": "`credential_pin` (a credential id) and `credential_kind` (`subscription`, `key` or `prefer_subscription`), each null to unset (SY-DEC-028 (3)). A run resolves the stage pin, else the item pin (never merged), else the bound principal's personal credential, else the workspace's shared one; the kind is the stage's if set, else the item's, else `prefer_subscription`. A pin is stored whatever it names: a run that may not use it stops with the reason (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unsupported`, `pin_unauthorized`) and never falls through.",
         "requestBody": {
           "required": true,
           "content": {
