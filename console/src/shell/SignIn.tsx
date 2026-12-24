@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
-import { fetchSignInInfo, type SignInInfo } from "./session";
+import { fetchSignInInfo, rememberPlace, type SignInInfo } from "./session";
 
 const FIELD =
   "rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100";
@@ -50,7 +50,7 @@ export function SignIn({
           )}
           {info === null && <p className="text-sm text-slate-500">Loading…</p>}
           {provider && (
-            <form method="post" action="/v1/auth/start" className="flex flex-col gap-3">
+            <form method="post" action="/v1/auth/start" onSubmit={rememberPlace} className="flex flex-col gap-3">
               {claiming && (
                 <>
                   <label htmlFor="owner-claim">Owner claim code</label>

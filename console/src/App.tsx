@@ -13,8 +13,10 @@ import {
   fetchSession,
   getEpoch,
   getToken,
+  leavePlace,
   onSessionRejected,
   readSignInError,
+  returnToPlace,
   setSessionPrincipal,
   setToken,
   type Session,
@@ -22,7 +24,7 @@ import {
 
 type Phase = "checking" | "unavailable" | "in" | "out";
 
-const EXPIRED = "Your session is no longer valid. Sign in again.";
+const EXPIRED = "You were signed out. Sign in and you will be back where you were.";
 
 // The frame: sign-in (a fixed, hand-built screen), then the shell around the Overview, an A2UI surface.
 // A person signs in through the identity provider: the API holds the session as an HttpOnly
@@ -37,6 +39,8 @@ export function App() {
   const [attempt, setAttempt] = useState(0);
   // True while the stored token is a fresh sign-in that GET /v1/session has not yet accepted.
   const fresh = useRef(false);
+  // True while a sign-out on purpose is on its way: a read refused meanwhile is no ended session.
+  const leaving = useRef(false);
   // What the identity provider's sign-in reported, when it came back refused.
   const [error, setError] = useState<string | null>(readSignInError);
   useEffect(() => clearSignInError(), []);
@@ -49,6 +53,7 @@ export function App() {
   }, []);
 
   const signOut = useCallback(() => {
+    leavePlace();
     const done = () => {
       clearSession();
       resetProviders();
@@ -64,14 +69,19 @@ export function App() {
     }
     // An identity-provider session ends only when the API confirms it: until then the cookie
     // may still be live, so the console does not claim to be signed out (Retry, Sign out).
-    void endCookieSession().then((ended) => (ended ? done() : setPhase("unavailable")));
+    leaving.current = true;
+    void endCookieSession().then((ended) => {
+      leaving.current = false;
+      if (ended) done();
+      else setPhase("unavailable");
+    });
   }, []);
   // Called only when apiGet cleared the current token after a 401 for it.
   const rejected = useCallback(() => {
     resetProviders();
     resetCredentials();
     setSession(null);
-    setError(fresh.current ? "That token was not accepted." : EXPIRED);
+    setError(leaving.current ? null : fresh.current ? "That token was not accepted." : EXPIRED);
     fresh.current = false;
     setPhase("out");
   }, []);
@@ -93,6 +103,7 @@ export function App() {
         if (!current()) return;
         if (probe) setSessionPrincipal(s.actor?.id ?? null);
         fresh.current = false;
+        returnToPlace(); // before the shell mounts and reads the address
         setSession(s);
         setPhase("in");
       },
