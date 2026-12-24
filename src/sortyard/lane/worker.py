@@ -2410,7 +2410,8 @@ def command_manifest(
     pod["terminationGracePeriodSeconds"] = states.COMMAND_PUSH_GRACE
     containers = {c["name"]: c for c in pod["containers"]}
     agent, push = containers[AGENT], containers[RESULT_CONTAINER]
-    agent["command"] = [*config.command, COMMAND]
+    # With files kept, a step that a worker image from before them does not know, and refuses.
+    agent["command"] = [*config.command, COMMAND if volume is None else states.COMMAND_KEPT]
     # Kubernetes substitutes nothing into it: `$$` is a literal `$`.
     asked = {"name": COMMAND_ENV, "value": told.replace("$", "$$")}
     kept = [e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV)]
@@ -2844,6 +2845,18 @@ def _failed_reason(message: str) -> str:
     if not isinstance(reason, str) or not reason.strip():
         return ""
     return ": " + reason.strip()[:300]
+
+
+def _clone_failed(mode: str, status: JobStatus) -> str:
+    """Why a command's Job ended before its command could start, as its `clone` said, which no
+    report of push's follows; and what to do about a worker image that does not know its work."""
+    if mode != COMMAND:
+        return ""
+    for pod in getattr(status, "pods", ()) or ():
+        if why := _failed_reason(result_line(pod.messages.get(CLONE, ""))):
+            old = "names no work this worker does" in why
+            return why + (": the lane's worker image is older than this kernel" if old else "")
+    return ""
 
 
 def _result_stats(status: JobStatus) -> dict[str, int]:
@@ -4115,7 +4128,7 @@ class Launcher:
             claim = kept_claim(install, tenant, item, self._config.keep)
         made = {
             "version": 1,
-            "mode": COMMAND,
+            "mode": COMMAND if claim is None else states.COMMAND_KEPT,
             "tenant": tenant,
             "item": item,
             "dispatch": dispatch,
@@ -4124,7 +4137,6 @@ class Launcher:
             "commit": commit,
             "results": admissions.results_folder(command),
             "limit_seconds": seconds,
-            "keep": claim is not None,
             "trace": {
                 "trace_id": trace_ids.trace_id(tenant, item),
                 "span_id": trace_ids.span_id(tenant, item, "job", dispatch, 1),
@@ -4633,7 +4645,7 @@ class Launcher:
             why = (
                 f"the Job {name} ended {status.phase} (exit statuses {exits})"
                 f" with no result {state} can use ({size} bytes{said})"
-                + _failed_reason(status.message)
+                + (_failed_reason(status.message) or _clone_failed(MODES[state], status))
             )
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
@@ -4849,13 +4861,14 @@ class Launcher:
         collected = {"report": None, "pushed": None, "collected": True}
         self._acted(tenant, item, str(stage), number, attempt, name, collected)
 
-    def sweep(self, tenant: str, item: str, dispatch: int) -> list[str]:
+    def sweep(self, tenant: str, item: str, dispatch: int, claim: str | None = None) -> list[str]:
         """Every Job of the item's dispatches before `dispatch` (a later dispatch's launch and
         observation, the item's end): each one's tokens are revoked, then its secret deleted
         only as the version read (a refresh written after the read is read and revoked first),
         so no token of an earlier Job is live; then each is put to R4's rule (`release`), which
-        deletes it only once its results are collected. Answers the names kept."""
-        earlier = self._jobs.earlier(item_label(tenant, item), dispatch)
+        deletes it only once its results are collected. Answers the names kept. With `claim`,
+        only the Jobs that mount that claim: no other is touched."""
+        earlier = self._jobs.earlier(item_label(tenant, item), dispatch, claim)
         for job in earlier:
             self._jobs.revoke_secret(job, self._revoke)
         kept, refused = [], []
@@ -4962,10 +4975,11 @@ class Launcher:
         while it brings a review's log up to date through the collector (`full_log`)."""
         self._collect(tenant, item, job)
 
-    def collect_all(self, tenant: str, item: str) -> list[str]:
+    def collect_all(self, tenant: str, item: str, claim: str | None = None) -> list[str]:
         """The item's end: every Job of the item swept (`sweep`); the names kept, which the
-        item's end looks at again before it is done."""
-        return self.sweep(tenant, item, 2**31)
+        item's end looks at again before it is done. With `claim`, the end of that kept volume:
+        those of its Jobs that mount it."""
+        return self.sweep(tenant, item, 2**31, claim)
 
     def _refresh(
         self, name: str, tenant: str, item: str, state: str, dispatch: int, stamp: str

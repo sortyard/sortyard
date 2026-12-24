@@ -36,6 +36,7 @@ from tests.test_command_runs import (
     follow,
     jobs,
     on_branch,
+    results_branches,
     until,
 )
 
@@ -313,6 +314,61 @@ def test_a_replaced_secret_a_program_kept_reaches_neither_log_nor_results(
                 # What was kept to check with goes with the volume.
                 await drive(w, service, lambda: not volumes(w), "its volume gone")
                 assert not [n for n in w.cluster.names("secret") if n.startswith("sy-keep-")]
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())
+
+
+#: The entry point of a worker image from before commands kept files: it knows `command` alone.
+OLDER_WORKER = """
+import sys
+from sortyard.services import worker
+worker.COMMANDS = ("command",)
+worker.STEPS = ("clone", "agent", "command", "push", "probe", "witness")
+sys.exit(worker.main())
+"""
+
+
+@requires_postgres
+def test_a_worker_image_from_before_kept_files_runs_no_command_that_keeps_them(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The lane pins its worker image apart from the kernel. An older one would hand the program
+    the values of earlier runs' secrets, and check the results for the current ones alone."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}, keep=True) as w:
+            follow(w)
+            experiment(w)
+            service = Service(w)
+            ours = w.worker
+            try:
+                spec = keeps(argv=["sh", "-c", KEEPS_A_KEY], secrets=["WAREHOUSE_KEY"])
+                assert (await admit(w, "KEY-1", spec)).status == 201
+                await until(w, service, "KEY-1", "escalated")
+                (volume,) = volumes(w)
+                w.cluster.add_secret("warehouse-key", {"WAREHOUSE_KEY": "another-key-77b1"})
+                branches, ran = results_branches(w.bare), len(w.ran)
+
+                w.worker = ("-c", OLDER_WORKER)
+                assert answer(w, "KEY-1", "restart").status in (200, 201, 202)
+                await drive(w, service, lambda: len(w.ran) > ran, "its second Job")
+                await until(w, service, "KEY-1", "escalated")
+                said = json.dumps(ended(w, "KEY-1"))
+                assert "worker image is older than this kernel" in said, said
+                # The program was not started, and nothing was pushed.
+                assert [p.name for p in storage(w, volume).iterdir()] == ["key"]
+                assert results_branches(w.bare) == branches
+                # A command that keeps nothing runs on that image as before.
+                assert (await admit(w, "PLAIN-1", keeps(keep=False, argv=["true"]))).status == 201
+                await until(w, service, "PLAIN-1", "delivered")
+
+                w.worker = ours  # the lane's image is brought up to date
+                assert answer(w, "KEY-1", "restart").status in (200, 201, 202)
+                await until(w, service, "KEY-1", "delivered")
+                kept = on_branch(w, ended(w, "KEY-1")["results_branch"])
+                assert kept == {"out/given": "0"}
             finally:
                 await service.kill()
 

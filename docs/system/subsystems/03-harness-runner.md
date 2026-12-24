@@ -130,6 +130,9 @@ The harness runner writes:
 - audit entries for push, report and use, through the recorders above.
 
 Nothing else is kept in the kernel's memory. A restarted kernel finds Jobs by name and label.
+Both come from workspace and item ids, which another installation in the namespace may use too. So
+each Job is also marked with this installation's id (`KubeJobs.of`), and one marked with another's
+is never listed, read, revoked or deleted, nor taken for a launch of the same name.
 
 ### Main path
 
@@ -326,14 +329,18 @@ and no other item can. Files the commit itself has in `.run` are hidden by it, a
 write down what it has done and go on from there.
 [`KeptVolumes`](../../../src/sortyard/lane/kept.py), once per observer pass, deletes a volume when
 its item is delivered, or 14 days after its last run ended, which a withdrawal never comes before.
-It first releases the item's Jobs by R4's rule (`Launcher.collect_all`), as the cluster deletes no
-claim an ended pod still names, and leaves the volume while one is kept. The storage class must
+It first releases the item's Jobs that mount this very claim, by R4's rule
+(`Launcher.collect_all`), as the cluster deletes no claim an ended pod still names, and leaves the
+volume while one is kept. The storage class must
 have the reclaim policy `Delete` and a provisioner (`Jobs.storage_refusal`), or the volume would
 outlive its claim: the kernel that runs answers for that, and for keeping volumes at all, at each
 admission of a `keep` ([`command_ref`](../../../src/sortyard/kernel/command_ref.py)).
 What a command wrote to its volume may hold a secret that was replaced since. So the values a
 command is given are first added to a Secret the claim owns (`Jobs.keep_secrets`), and read from
 there: later runs' `command` and `push` get all of them, and keep them out of log and results.
+A lane pins its worker image apart from the kernel, so such a Job asks for a mode and a step of
+their own, `command-kept`: an image from before kept files refuses them in `clone`, before the
+command starts, and the item says that the image is older than the kernel.
 A restart after that starts with an empty `.run`. The volume is not backed up.
 
 ## Built vs designed

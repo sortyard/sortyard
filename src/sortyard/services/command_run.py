@@ -35,7 +35,9 @@ only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files
 Every file left out for its size is named in the commit's message, and the first ones in the
 result.
 
-An item that asks for `keep` has a volume of its own (sy-command-runs-resume): `clone` makes the
+An item that asks for `keep` has a volume of its own (sy-command-runs-resume). Its Job asks for the
+mode and the step `states.COMMAND_KEPT`, which a worker image from before them refuses, so that no
+such image runs it with what follows undone. `clone` makes the
 folder `.run` in the checkout, and the command's container alone mounts the volume there. `clone`
 and `push` never see what is in it. It may hold a secret of an earlier run, which the lane has
 replaced since, so both `command` and `push` are given the values of those runs too, under the
@@ -83,7 +85,8 @@ from sortyard.redaction import MASK, holds_credential
 from sortyard.services import worker as entry
 from sortyard.services.worker import WorkerError, git
 
-MODE = "command"
+#: The modes of a brief, and the steps of the command's container, that are done here.
+MODES = (states.COMMAND, states.COMMAND_KEPT)
 #: What the launcher tells the command's container (sortyard.lane.worker gives it the same name).
 COMMAND_ENV = "SORTYARD_COMMAND"
 #: What `push` reads the named secrets under, with 0, 1 and so on in their order added
@@ -149,7 +152,9 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     )
     git("remote", "set-url", "origin", url, cwd=workspace)
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
-    if brief.get("keep"):  # where the command's container mounts the item's volume
+    if (
+        brief["mode"] == states.COMMAND_KEPT
+    ):  # where the command's container mounts the item's volume
         kept = workspace / states.COMMAND_KEEP
         if kept.is_symlink() or (kept.exists() and not kept.is_dir()):
             raise WorkerError(f"{states.COMMAND_KEEP} is no folder at {commit}: nothing is kept")

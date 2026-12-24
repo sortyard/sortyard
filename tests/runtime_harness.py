@@ -153,6 +153,8 @@ class World:
     ends: Any = None
     # Command items whose Job ends by its own deadline (its condition says so).
     overdue: set[str] = field(default_factory=set)
+    # What Python runs as the `sortyard-worker` of the lane's worker image, for command items.
+    worker: tuple[str, ...] = ("-m", "sortyard.services.worker")
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -255,7 +257,10 @@ class World:
                 continue  # deleted meanwhile: a later dispatch of the item replaced it
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
                 continue
-            if brief["mode"] == "command":  # sy-command-runs: no agent, and no work branch
+            if brief["mode"] in (
+                "command",
+                "command-kept",
+            ):  # sy-command-runs: no agent, and no work branch
                 status, text = await asyncio.to_thread(
                     run_command_job,
                     self.root / "jobs" / name,
@@ -265,9 +270,13 @@ class World:
                     token,
                     forward=functools.partial(self._printed, name),
                     volumes=self._volumes(),
+                    worker=self.worker,
                 )
                 self.ran.append(brief)
                 code = self.root / "jobs" / name / "agent-exit"
+                if status and not code.exists():  # `clone` failed: its message, and none of push's
+                    self.cluster.finish(name, text, status, container="clone")
+                    continue
                 exits = {"agent": int(code.read_text())} if code.exists() else {}
                 self.cluster.finish(name, text, status, exits=exits)
                 if brief["item"] in self.overdue:

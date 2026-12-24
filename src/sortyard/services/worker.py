@@ -3052,6 +3052,12 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return final, _fit(final)
 
 
+#: The two a command item's Job asks for (`command_run`, `states.COMMAND_KEPT`): as the brief's mode
+#: and as the step of the command's container. And every step there is.
+COMMANDS = ("command", "command-kept")
+STEPS = ("clone", "agent", *COMMANDS, "push", "probe", "witness")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -3066,9 +3072,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     result: dict[str, Any]
     to: object = None  # the brief's branch: a result naming a pushed head names it too
     try:
-        if step not in (["clone"], ["agent"], ["command"], ["push"], ["probe"], ["witness"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|command|push|probe|witness")
-        if step == ["command"]:  # a command item's container (sy-command-runs): it has no brief
+        if step not in ([known] for known in STEPS):
+            raise WorkerError(f"usage: sortyard-worker {'|'.join(STEPS)}")
+        if step[0] in COMMANDS:  # a command item's container (sy-command-runs): it has no brief
             from sortyard.services import command_run
 
             print(json.dumps(command_run.command(pathlib.Path(os.environ[WORK_ENV]))), flush=True)
@@ -3085,7 +3091,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if brief.get("mode") != "probe":
                 raise WorkerError("the brief names no probe")
             result = probe(brief)
-        elif brief.get("mode") == "command" and step in (["clone"], ["push"]):
+        elif brief.get("mode") in COMMANDS and step in (["clone"], ["push"]):
             from sortyard.services import command_run
 
             if step == ["clone"] and (traced := _trace(brief)):
@@ -3114,7 +3120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError:
             token = ""
         reason = scrub(f"{type(error).__name__}: {error}", token)[:500]
-        if step in (["agent"], ["command"]) and WORK_ENV in os.environ:
+        if step and step[0] in ("agent", *COMMANDS) and WORK_ENV in os.environ:
             # The agent never ran: leave an unsealed sentinel, so that `push` does not wait
             # for it and reports a failed result.
             with contextlib.suppress(OSError):  # then the Job's deadline ends the wait

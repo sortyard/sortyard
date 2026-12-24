@@ -825,8 +825,9 @@ class FakeCluster:
                 f"the pod cannot start: {self.unstartable(job)}"
             )
             names = [made["name"] for made in pod["spec"]["containers"]]
-            assert container in names, f"the pod has no container {container}: {names}"
-            count = len(pod["spec"].get("initContainers", ())) + len(names)
+            inits = [made["name"] for made in pod["spec"].get("initContainers", ())]
+            assert container in [*names, *inits], f"the pod has no container {container}: {names}"
+            count = len(inits) + len(names)
             cut = message.encode()[: min(4096, 12288 // count)].decode(errors="ignore")
             others = dict(exits or {})
             said = {name: text for name, text in (messages or {}).items() if name != container}
@@ -865,7 +866,10 @@ class FakeCluster:
                 "initContainerStatuses": [
                     ended(made) for made in pod["spec"].get("initContainers", ())
                 ],
-                "containerStatuses": [ended(made) for made in pod["spec"]["containers"]],
+                # After an init container that failed no other one starts.
+                "containerStatuses": []
+                if container in inits and exit_code
+                else [ended(made) for made in pod["spec"]["containers"]],
             }
             if running:
                 pod["status"]["phase"] = "Running"

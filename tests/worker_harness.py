@@ -16,7 +16,7 @@ import pathlib
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from sortyard.kernel.capabilities import Lane, load
@@ -908,6 +908,7 @@ def run_command_job(
     *,
     forward: Callable[[str, str], None] | None = None,
     volumes: pathlib.Path | None = None,
+    worker: Sequence[str] = ("-m", "sortyard.services.worker"),
 ) -> tuple[int, str]:
     """Run a command item's Job (sy-command-runs) as its pod would, through the real entry point:
     the steps its manifest `job` names, each with the variables the manifest gives that container
@@ -915,7 +916,8 @@ def run_command_job(
     nothing of ours. As `run_worker` returns; the command's container's own exit status is left
     in `root`/agent-exit. A volume the manifest claims is the folder of the claim's name in
     `volumes`, where it is mounted only while a container that mounts it runs: over a folder that
-    is there, as a kubelet mounts one."""
+    is there, as a kubelet mounts one. `worker`: what Python runs as
+    the image's `sortyard-worker`."""
     trusted, untrusted = worker_env(root, brief, token)
     del untrusted["MODEL_API_KEY"], untrusted["SORTYARD_BRIEF"], untrusted["SORTYARD_RESULT"]
     pod = job["spec"]["template"]["spec"]
@@ -929,7 +931,7 @@ def run_command_job(
                 env[entry["name"]] = secret(source["name"], source["key"])
             elif entry["name"] == "SORTYARD_COMMAND":
                 env[entry["name"]] = entry["value"].replace("$$", "$")
-        argv = [sys.executable, "-m", "sortyard.services.worker", step]
+        argv = [sys.executable, *worker, step]
         each = functools.partial(forward or _unread, container["name"])
         with _mounted(root, pod, container, volumes):
             done = _streamed(argv, env, None, each)

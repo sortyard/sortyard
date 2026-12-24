@@ -154,7 +154,7 @@ from sortyard.lane.github import (
     refused,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
-from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
+from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError, KubeJobs
 from sortyard.lane.kept import KeptVolumes
 from sortyard.lane.traces import JobTraces, Metrics, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
@@ -544,6 +544,10 @@ def build(
             return "this installation has no id yet (migration 0060)"
         return jobs.storage_refusal(config.keep.storage_class)
 
+    if isinstance(jobs, KubeJobs):  # the namespace may be another installation's too
+        jobs = jobs.of(installation)
+    if isinstance(log_jobs, KubeJobs):
+        log_jobs = log_jobs.of(installation)
     launcher = Launcher(
         choose=choose,
         jobs=jobs,

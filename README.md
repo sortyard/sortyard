@@ -450,7 +450,9 @@ A command item may keep files across its restarts (`keep: true` in its spec): na
 class of the worker cluster in `kernel.workers.keep.storageClass` and the size of each item's
 volume in `kernel.workers.keep.size`. The class must delete a volume with its claim (reclaim policy
 `Delete`, and a provisioner of its own). With no storage class, or one that does not, admission
-refuses `keep`; while the kernel service that runs is older than the API, it answers 503. In another
+refuses `keep`; while the kernel service that runs is older than the API, it answers 503. The lane's
+worker image must be of this release or later: an older one runs no command that keeps files, and
+the item says so. In another
 cluster, first add the rule on `persistentvolumeclaims` above to the Role, and bind the token's
 account to a ClusterRole that lets it read that one class:
 

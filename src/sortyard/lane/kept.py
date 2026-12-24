@@ -13,6 +13,8 @@ A command spec with `keep: true` has one volume of its own, made at its first la
 The cluster deletes a claim only once no pod names it, an ended one included, and an item that
 waits for a person keeps its last Job and pod. So the item's Jobs are released first, by R4's one
 rule (`sortyard.lane.worker.Launcher.collect_all`): each once its results and log are collected.
+Only the Jobs that mount this very claim are: another installation's Jobs in the namespace may
+have the same workspace and item ids, and nothing of theirs is revoked, read or released here.
 While one is kept, the volume is too, and the next pass looks again; so it does at a volume that
 is being deleted already, by anyone, until it is gone.
 
@@ -49,7 +51,8 @@ _RUNS = (
 
 class KeptVolumes:
     """`serial` holds an item's lock (`Items.serial`) and `table` gives its pinned state table.
-    `release` puts every Job of an item to R4's rule and answers the ones kept. `installation`
+    `release` puts every Job of an item that mounts the claim named to R4's rule and answers the
+    ones kept. `installation`
     gives this installation's id (None: it has none yet, and no volume). `configured` says whether
     this install names a storage class: one that names none may still hold volumes from when it
     did, but a cluster that refuses to list them is no fault there."""
@@ -60,7 +63,7 @@ class KeptVolumes:
         connect: Callable[[], Any],
         serial: Callable[[str, str], AbstractContextManager[Any]],
         table: Callable[[str, str], StateTable | None],
-        release: Callable[[str, str], list[str]],
+        release: Callable[[str, str, str], list[str]],
         installation: Callable[[], str | None],
         *,
         configured: bool = True,
@@ -91,7 +94,7 @@ class KeptVolumes:
                 with self._serial(volume.tenant, volume.item):
                     if not self._due(volume):
                         continue
-                    if held := self._release(volume.tenant, volume.item):
+                    if held := self._release(volume.tenant, volume.item, volume.name):
                         log.info("%s waits for %s to be collected", volume.name, held)
                     elif not volume.deleting:
                         self._jobs.delete_volume(volume)

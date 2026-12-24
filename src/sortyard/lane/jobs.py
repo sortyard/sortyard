@@ -82,7 +82,8 @@ COLLECT_FINALIZER = "sortyard.dev/collect"
 # On the claim of a volume kept for one item (sy-command-runs-resume): the label every one has,
 # and the annotations naming whose it is: the installation too, as another one in the namespace may
 # have an item of the same ids. No Job owns it, so it outlives each of the item's. The Secret of the
-# values the item's commands were given (`Jobs.keep_secrets`) has the label too.
+# values the item's commands were given (`Jobs.keep_secrets`) has the label too. `KEPT_INSTALL` is
+# on every worker Job and what is made with it as well (`KubeJobs.of`).
 KEPT_LABEL = "sortyard.dev/kept-volume"
 KEPT_INSTALL = "sortyard.dev/installation"
 KEPT_TENANT, KEPT_ITEM = "sortyard.dev/tenant", "sortyard.dev/item-id"
@@ -258,8 +259,9 @@ class Jobs(Protocol):
         Whether this call deleted the Job (False: gone already, or deleted by another sweep in
         between), so a release is recorded by the one sweep that made it."""
 
-    def earlier(self, item: str, dispatch: int) -> list[str]:
-        """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
+    def earlier(self, item: str, dispatch: int, claim: str | None = None) -> list[str]:
+        """The names of the Jobs labelled with the item whose dispatch is below `dispatch`; with
+        `claim`, only of those whose pod mounts that volume claim."""
 
     def secret_tokens(self, name: str) -> list[str]:
         """The tokens the Job's own per-job secret holds: its token and the ones a refresh
@@ -327,6 +329,13 @@ def _kept_volume(claim: Mapping[str, Any]) -> KeptVolume | None:
         item=str(noted[KEPT_ITEM]),
         deleting=bool(meta.get("deletionTimestamp")),
     )
+
+
+def _claims(job: Mapping[str, Any]) -> set[str]:
+    """The names of the volume claims the Job's pod mounts."""
+    pod = ((job.get("spec") or {}).get("template") or {}).get("spec") or {}
+    claims = [v.get("persistentVolumeClaim") for v in pod.get("volumes") or ()]
+    return {str(claim.get("claimName")) for claim in claims if claim}
 
 
 def _owned(found: Mapping[str, Any], name: str) -> bool:
@@ -455,6 +464,47 @@ class KubeJobs:
         self.token, self.context, self._timeout = token, context, timeout
         self._core = f"/api/v1/namespaces/{namespace}"
         self._batch = f"/apis/batch/v1/namespaces/{namespace}"
+        self._installation: Callable[[], str | None] | None = None
+        self._install: str | None = None
+
+    def of(self, installation: Callable[[], str | None]) -> KubeJobs:
+        """The same client as this installation's own (its id; None while it has none). A Job's
+        name and labels come from its workspace and item ids, which another installation in the
+        namespace may use too. So each Job made is marked with the id (`KEPT_INSTALL`), as are
+        its Secrets and brief, and one marked with another is not there for this client: not
+        listed, read, revoked or deleted, and a launch under its name is refused. One with no
+        mark (made before there was an id) is taken by its name alone, as before."""
+        made = self.in_namespace(self.namespace)
+        made._installation = installation
+        return made
+
+    def _own_id(self) -> str | None:
+        """This installation's id, which never changes: read until there is one."""
+        if self._install is None and self._installation is not None:
+            try:
+                self._install = self._installation()
+            except Exception as error:
+                raise JobsError(
+                    f"this installation's id not read: {type(error).__name__}"
+                ) from None
+        return self._install
+
+    def _marked(self) -> dict[str, str]:
+        """The annotation that marks what this client makes."""
+        own = self._own_id()
+        return {} if own is None else {KEPT_INSTALL: own}
+
+    def _anothers(self, found: Mapping[str, Any]) -> bool:
+        """Whether the object is marked as another installation's."""
+        if self._installation is None:
+            return False
+        noted = (found.get("metadata") or {}).get("annotations") or {}
+        return KEPT_INSTALL in noted and noted[KEPT_INSTALL] != self._own_id()
+
+    def _mine(self, path: str, accept: str = "application/json") -> dict[str, Any] | None:
+        """The object at `path`; None when there is none, or it is another installation's."""
+        found = self._call("GET", path, absent=404, accept=accept)
+        return None if found is None or self._anothers(found) else found
 
     def in_namespace(self, namespace: str) -> KubeJobs:
         """The same client (server, credentials, TLS) on another namespace."""
@@ -553,15 +603,21 @@ class KubeJobs:
         credential: Callable[[Mapping[str, Any]], Mapping[str, bytes] | None] | None = None,
         history: str | None = None,
     ) -> bool:
-        name = job["metadata"]["name"]
+        name, marked = job["metadata"]["name"], self._marked()
+        noted = {**(job["metadata"].get("annotations") or {}), **marked}
+        job = {**job, "metadata": {**job["metadata"], "annotations": noted}}
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
-        current = created or self.get(name)
+        current = created or self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        if current is not None and (self._anothers(current) or _claims(current) != _claims(job)):
+            # Not this launch made before: nothing is written for it.
+            raise JobsError(f"POST {self._batch}/jobs refused: the Job {name} there is another's")
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
         labels = dict(job["metadata"].get("labels") or {})
-        metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
+        metadata: dict[str, Any] = {"name": name, "labels": labels, "ownerReferences": [owner]}
+        metadata |= {"annotations": marked} if marked else {}
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
         # A brief already written (a launch called again after a later step failed) is not
         # made again: a `brief` that is a function is called only for a brief still to write
@@ -576,7 +632,7 @@ class KubeJobs:
             )
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
-            secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
+            secret["metadata"] = {**metadata, "annotations": {MINTED: stamp, **marked}}
             secret["stringData"] = {TOKEN_KEY: token()}
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
         files = credential(current) if credential is not None else None
@@ -607,10 +663,10 @@ class KubeJobs:
         return created is not None
 
     def get(self, name: str) -> Mapping[str, Any] | None:
-        return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        return self._mine(f"{self._batch}/jobs/{name}")
 
     def history(self, name: str) -> str | None:
-        found = self._call("GET", f"{self._core}/secrets/{name}-history", absent=404)
+        found = self._mine(f"{self._core}/secrets/{name}-history")
         if found is not None:
             if not _owned(found, name):
                 return None
@@ -618,7 +674,7 @@ class KubeJobs:
         # No Secret: its write failed after the Job was made (a launch writes it last). The
         # brief the Job runs on was made with the same rounds, and its ConfigMap is written
         # before it: they are read back from there.
-        config = self._call("GET", f"{self._core}/configmaps/{name}", absent=404)
+        config = self._mine(f"{self._core}/configmaps/{name}")
         if config is None or not _owned(config, name):
             return None
         try:
@@ -803,7 +859,7 @@ class KubeJobs:
         # for a Job that made none, as a probe's) is left. Its uid is the delete's precondition,
         # so a Secret made again under the name in between is not deleted either.
         path = f"{self._core}/secrets/{name}"
-        found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
+        found = self._mine(path, METADATA_ONLY)
         if found is None:
             return
         owners = found["metadata"].get("ownerReferences") or ()
@@ -936,9 +992,11 @@ class KubeJobs:
             self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
         return job
 
-    def earlier(self, item: str, dispatch: int) -> list[str]:
+    def earlier(self, item: str, dispatch: int, claim: str | None = None) -> list[str]:
         names = []
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
+            if self._anothers(job) or (claim is not None and claim not in _claims(job)):
+                continue
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
                 names.append(str(job["metadata"]["name"]))
@@ -946,7 +1004,7 @@ class KubeJobs:
 
     def _own_secret(self, name: str) -> dict[str, Any] | None:
         """The Job's own per-job secret with its data; None when gone or not the Job's."""
-        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404)
+        found = self._mine(f"{self._core}/secrets/{name}")
         if found is None:
             return None
         owners = found["metadata"].get("ownerReferences") or ()
@@ -988,7 +1046,7 @@ class KubeJobs:
         self._call("PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH)
 
     def secret_minted(self, name: str) -> str | None:
-        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)
+        found = self._mine(f"{self._core}/secrets/{name}", METADATA_ONLY)
         if found is None:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))

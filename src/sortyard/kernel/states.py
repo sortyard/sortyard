@@ -1345,6 +1345,12 @@ COMMAND, COMMAND_OWNER, COMMAND_STATE = "command", "command-runner", "running"
 #: The folder of the checkout that is an item's own volume when its command asks for `keep`
 #: (sy-command-runs-resume): what it writes there, its next run finds.
 COMMAND_KEEP = ".run"
+#: What the worker's steps are asked for in place of `COMMAND` where the command keeps files: the
+#: mode of the brief `clone` and `push` read, and the step the command's container runs. A worker
+#: image is pinned by its lane, apart from the kernel, and one from before kept files knows neither:
+#: it runs nothing, where it would have handed the program the values of earlier runs' secrets and
+#: not checked the results for them.
+COMMAND_KEPT = "command-kept"
 #: Its outcomes: the command exited 0; exited otherwise (or was killed); was stopped at its limit.
 COMPLETED, COMMAND_FAILED, COMMAND_LIMIT = "completed", "command-failed", "command-limit"
 #: What a person may answer a command that did not complete.

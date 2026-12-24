@@ -5,15 +5,25 @@ of them is in tests/test_command_runs_resume.py."""
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
-from sortyard.lane.jobs import JobsError, KubeJobs
+from sortyard.lane.jobs import (
+    COLLECT_FINALIZER,
+    DISPATCH_LABEL,
+    ITEM_LABEL,
+    JOB_LABEL,
+    KEPT_INSTALL,
+    JobsError,
+    KubeJobs,
+)
 from sortyard.lane.kept import KEPT_FOR
 from sortyard.lane.worker import Keep, kept_claim, label_check
+from tests.api_harness import WS
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
@@ -72,6 +82,134 @@ def test_a_volume_goes_14_days_after_its_items_last_run(
                 await service.kill()
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+@pytest.mark.parametrize("marked", [True, False])
+def test_another_installations_jobs_of_the_same_ids_are_left_alone(
+    tmp_path: pathlib.Path, marked: bool
+) -> None:
+    """Another installation in the namespace has an item of the same workspace and id. When this
+    one's volume is due, its own Job is let go, and the other's keeps its token, results and Job:
+    also one with no mark of whose it is (`marked` false), as an earlier release makes them."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}, keep=True) as w:
+            follow(w)
+            experiment(w)
+            service = Service(w)
+            try:
+                assert (await admit(w, "OLD-1", keeps())).status == 201
+                await until(w, service, "OLD-1", "escalated")
+                (own,) = jobs(w)
+                theirs = {
+                    another_installs_job(w, own, 90, marked, keep=False): "running",
+                    another_installs_job(w, own, 91, marked, keep=True): "ended",
+                }
+                for name, how in theirs.items():
+                    if how == "ended":
+                        w.cluster.finish(name, "{}")
+                before = {n: w.cluster.get("job", n) for n in theirs}
+                pods = w.cluster.names("pod")
+                with w.connect() as conn:
+                    acts = conn.execute("SELECT count(*) FROM sortyard.event").fetchone()
+
+                aged(w, KEPT_FOR * 2)
+                await drive(w, service, lambda: len(volumes(w)) == 1, "its volume gone")
+                await passes(w, service)
+                (left,) = volumes(w)
+                assert w.cluster.get(CLAIM, left)["metadata"]["annotations"][KEPT_INSTALL] == THERE
+                assert {j["metadata"]["name"] for j in jobs(w)} == set(theirs)
+                assert {n: w.cluster.get("job", n) for n in theirs} == before
+                assert len(w.cluster.names("pod")) == len(pods) - 1  # this one's alone
+                for name in theirs:
+                    assert w.cluster.secret_value(name, "token") == f"token-of-{name}"
+                with w.connect() as conn:  # nothing of theirs recorded as the item's
+                    assert conn.execute("SELECT count(*) FROM sortyard.event").fetchone() == acts
+                if marked:  # nor at a later run's launch, its looks, and the item's end
+                    assert answer(w, "OLD-1", "restart").status in (200, 201, 202)
+                    await drive(w, service, lambda: len(volumes(w)) == 2, "its next run")
+                    await until(w, service, "OLD-1", "escalated")
+                    assert answer(w, "OLD-1", "withdraw").status in (200, 201, 202)
+                    await until(w, service, "OLD-1", "withdrawn")
+                    await passes(w, service)
+                    assert {n: w.cluster.get("job", n) for n in theirs} == before
+                    for name in theirs:
+                        assert w.cluster.secret_value(name, "token") == f"token-of-{name}"
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())
+
+
+THERE = "another-installation"
+
+
+def another_installs_job(
+    w: World, own: dict[str, Any], dispatch: int, marked: bool, *, keep: bool
+) -> str:
+    """The Job another installation has for its item of the ids of this one's Job `own`: with
+    `keep`, one that mounts the volume kept there. The kubelet has not run it. Its name."""
+    port = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+    if marked:
+        port = port.of(lambda: THERE)
+    labels = {**own["metadata"]["labels"], DISPATCH_LABEL: str(dispatch)}
+    name = f"{own['metadata']['name'].rpartition('-')[0]}-{dispatch}"
+    labels[JOB_LABEL] = name
+    text = json.dumps(own["spec"]["template"]["spec"]).replace(own["metadata"]["name"], name)
+    pod = json.loads(text)
+    pod["volumes"] = [v for v in pod["volumes"] if v["name"] != "keep"]
+    for container in pod["containers"]:
+        mounted = container["volumeMounts"]
+        container["volumeMounts"] = [m for m in mounted if m["name"] != "keep"]
+    if keep:
+        claim = port.keep_volume(kept_claim(THERE, WS, "OLD-1", Keep("fast", "1Gi")))
+        pod["volumes"].append(mounts(claim.name))
+    template = {
+        "metadata": {"labels": labels, "finalizers": [COLLECT_FINALIZER]},
+        "spec": pod,
+    }
+    job = {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": name, "labels": labels},
+        "spec": {"backoffLimit": 0, "template": template},
+    }
+    brief = json.dumps({"item": "THEIRS", "mode": "command"})
+    w.held.add("THEIRS")
+    port.launch(job, brief=brief, token=lambda: f"token-of-{name}", stamp="1")
+    return name
+
+
+def test_a_job_under_the_name_of_another_installations_is_refused_and_never_read() -> None:
+    """Two installations' items of the same ids give their Jobs the same names."""
+    with FakeCluster() as cluster:
+        port = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+        here, there = port.of(lambda: "here"), port.of(lambda: "there")
+        labels = {ITEM_LABEL: "one", DISPATCH_LABEL: "1"}
+        pod = {"restartPolicy": "Never", "containers": [{"name": "push", "image": "x"}]}
+
+        def job(*claims: str) -> dict[str, Any]:
+            spec = {**pod, "volumes": [mounts(claim) for claim in claims]}
+            made = {"apiVersion": "batch/v1", "kind": "Job"}
+            template = {"metadata": {"labels": labels}, "spec": spec}
+            meta = {"name": "sy-one-1", "labels": labels}
+            return {**made, "metadata": meta, "spec": {"template": template}}
+
+        def launch(by: KubeJobs, *claims: str) -> bool:
+            return by.launch(job(*claims), brief="{}", token=lambda: "live", stamp="1")
+
+        assert launch(there) and not launch(there)  # called again, it is the same launch
+        with pytest.raises(JobsError, match="is another's"):
+            launch(here)
+        assert here.get("sy-one-1") is None and here.results("sy-one-1") is None
+        assert here.earlier("one", 9) == [] and here.secret_minted("sy-one-1") is None
+        here.revoke_secret("sy-one-1", lambda token: pytest.fail("their token was revoked"))
+        here.delete_secret("sy-one-1")
+        assert there.earlier("one", 9) == ["sy-one-1"] and there.secret_tokens("sy-one-1")
+        with pytest.raises(JobsError, match="is another's"):  # nor one that mounts another volume
+            launch(there, "sy-keep-one")
+        assert cluster.violations == []
 
 
 async def passes(w: World, service: Service) -> None:
