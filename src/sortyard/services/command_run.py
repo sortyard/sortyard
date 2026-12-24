@@ -21,8 +21,9 @@ deleted, also not after a run that left no results: it is then still at "Run sta
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
 before it (SIGTERM to its process group, then SIGKILL). The deadline comes first when the pod waited
 long to start: it sends every container SIGTERM, `command` kills the command at once, and `push`
-goes on, in the time the pod has to end in. A command whose end was not seen before that was stopped
-by it, whatever its exit code. How the command ended is sealed in the sentinel as an agent's end is.
+goes on, in the time the pod has to end in. A command that had not ended when `command` got that
+notice was stopped by it, whatever its exit code; one that had keeps its own end. How
+the command ended is sealed in the sentinel as an agent's end is.
 
 The secrets are kept out of what leaves the pod by their very values: `command` replaces them in
 the output before any of it is printed or kept (`_Redactor`). `push` is given the same secrets, by
@@ -389,6 +390,18 @@ def _signal(child: subprocess.Popen[bytes], number: int) -> None:
         os.killpg(child.pid, number)
 
 
+def _over(child: subprocess.Popen[bytes]) -> bool:
+    """Whether `child` has ended, asked of the system and leaving its exit code to be read: a
+    signal handler may ask it at any point of a `poll`."""
+    if child.returncode is not None:
+        return True
+    try:
+        how = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        return os.waitid(os.P_PID, child.pid, how) is not None
+    except ChildProcessError:  # the `poll` interrupted has just read it
+        return True
+
+
 def _since_clone(work: pathlib.Path, limit: float) -> float:
     """The seconds of the limit gone since the Job's `clone` began, as near as its pod can tell
     to the Job's start; the Job's own deadline ends the rest (`told`)."""
@@ -443,7 +456,7 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     else:
 
         def tell(number: int, frame: Any) -> None:
-            if child.returncode is None:  # an end seen before the notice stands
+            if not _over(child):  # an end before the notice stands, looked at yet or not
                 told.append(number)
 
         _on_term(tell)

@@ -928,44 +928,72 @@ def test_a_refused_push_is_reported_in_a_fixed_sentence(tmp_path: pathlib.Path) 
     assert KEY_VALUE not in said and "out/x" not in said
 
 
-@pytest.mark.parametrize("seen", [True, False], ids=["seen-before", "not-seen"])
-def test_an_end_seen_before_the_notice_stands(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, seen: bool
+def test_a_name_that_holds_a_secret_hides_no_reason_and_no_count(tmp_path: pathlib.Path) -> None:
+    """The report and the log say why the push failed, and how many files were left out by why,
+    whatever one file's name holds."""
+    hook = tmp_path / "walwarden" / "app.git" / "hooks" / "update"
+    script = (
+        f'mkdir -p "{hook.parent}"; printf "#!/bin/sh\\nexit 1\\n" > "{hook}"; chmod +x "{hook}";'
+        ' mkdir out; echo x > "out/$WAREHOUSE_KEY"; ln -s /etc/passwd out/link'
+    )
+    lines: list[str] = []
+    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    reason = f"{NOT_KEPT}: neither their branch nor the one beside it took the push"
+    assert result["reason"] == reason and f"sortyard-worker: {reason}\n" in lines
+    assert result["left_out_count"] == 2
+    assert sorted(result["left_out"]) == ["1 (credential)", "1 (not a regular file)"]
+    assert KEY_VALUE not in json.dumps(result) + "".join(lines)
+
+
+#: When the pod is told to end, against the command's own exit 0, and what is said of the run.
+NOTICES = {
+    "after its end was seen": ("completed", None),
+    "after its end, before the worker looked": ("completed", None),
+    "as the worker reads its end": ("completed", None),
+    "before its end": ("command-failed", True),
+}
+
+
+@pytest.mark.parametrize("when", NOTICES)
+def test_a_command_that_ended_before_the_notice_keeps_its_end(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
-    """The pod is told to end just after the worker saw the command end, or just before it."""
-    made = tmp_path / "timed"
+    """One that exits 0 before its pod is told to end is delivered, whether or not the worker had
+    looked at it; one that exits 0 after that, before the worker looks again, is not."""
+    made, go = tmp_path / "timed", tmp_path / "go"
     made.mkdir()
-    notice = "os.kill(os.getpid(), signal.SIGTERM)"
     (made / "sitecustomize.py").write_text(
-        "import os, signal, subprocess, sys\n"
+        "import os, pathlib, signal, subprocess, sys\n"
+        f"when, go = {when!r}, pathlib.Path({str(go)!r})\n"
         "real = subprocess.Popen.poll\n"
+        "def notice():\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
         "def poll(self):\n"
-        f"    if {not seen} and self.returncode is None:\n"
+        "    if self.returncode is None:\n"
+        "        if when == 'before its end':\n"
+        "            notice()\n"
+        "        go.touch()\n"
         "        os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n"
-        f"        {notice}\n"
+        "        if when == 'after its end, before the worker looked':\n"
+        "            notice()\n"
+        "        if when == 'as the worker reads its end':\n"
+        "            _, status = os.waitpid(self.pid, 0)\n"
+        "            notice()\n"
+        "            self.returncode = os.waitstatus_to_exitcode(status)\n"
         "    code = real(self)\n"
-        f"    if {seen} and code is not None:\n"
-        f"        {notice}\n"
+        "    if when == 'after its end was seen':\n"
+        "        notice()\n"
         "    return code\n"
         "if sys.orig_argv[-1] == 'command':\n"
         "    subprocess.Popen.poll = poll\n"
     )
     known = [str(made), *filter(None, [os.environ.get("PYTHONPATH")])]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(known))
-    result, _ = ran(tmp_path, "mkdir out; echo x > out/x")
-    assert result["exit_code"] == 0
-    expected = ("completed", None) if seen else ("command-failed", True)
-    assert (result["outcome"], result.get("stopped")) == expected
-
-
-def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(
-    tmp_path: pathlib.Path,
-) -> None:
-    """It ends by itself after the notice, before the worker looks at it again."""
-    script = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; exit 0"
+    script = f'mkdir out; echo x > out/x; while ! [ -e "{go}" ]; do sleep 0.01; done'
     result, bare = ran(tmp_path, script)
-    assert (result["outcome"], result.get("stopped")) == ("command-failed", True)
-    assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
+    assert result["exit_code"] == 0
+    assert (result["outcome"], result.get("stopped")) == NOTICES[when]
+    assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
 
 
 def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
