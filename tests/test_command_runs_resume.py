@@ -154,6 +154,7 @@ def test_a_command_whose_earlier_results_cannot_be_read_waits_for_a_person(
                 f'echo x >> "{tries}"; test -e out/kept && exit 0; mkdir -p out; echo x > out/kept;'
                 f' test "$(wc -l < "{tries}")" -gt 1 || exit 3'
             )
+            over = ("escalated", "delivered")
             service = Service(w)
             try:
                 spec = command(argv=["sh", "-c", script])
@@ -164,7 +165,6 @@ def test_a_command_whose_earlier_results_cannot_be_read_waits_for_a_person(
                 subprocess.run(["git", *refs], cwd=w.bare, check=True)
                 for _ in range(2):  # not once forgotten: restarted again, it still says so
                     await restarted(w, service, "GONE-1")
-                    over = ("escalated", "delivered")
                     await drive(w, service, lambda: w.states()["GONE-1"] in over, "its end")
                     assert w.states()["GONE-1"] == "escalated"
                     why = ended(w, "GONE-1")["not_run"]
