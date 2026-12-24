@@ -3377,7 +3377,8 @@ def _asked_row(req: Request, item_id: str) -> dict[str, Any]:
 def request_item_change(req: Request) -> Reply:
     item_id = load_item(req)
     body = req.body
-    if not isinstance(body, dict) or set(body) - {"answer", "reason", *ANSWER_INPUTS.values()}:
+    known = {"answer", "reason", policies.FRESH, *ANSWER_INPUTS.values()}
+    if not isinstance(body, dict) or set(body) - known:
         raise unprocessable("the body is {answer, reason}, and the input an answer brings")
     answer, reason = body.get("answer"), body.get("reason")
     if not isinstance(answer, str) or not answer.strip():
@@ -3410,6 +3411,13 @@ def request_item_change(req: Request) -> Reply:
     brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
+    if policies.FRESH in body:  # a command's restart without the results of the try before
+        if type(body[policies.FRESH]) is not bool:
+            raise unprocessable("fresh is true or false")
+        if answer != policies.RESTART or not states.command(row["spec"]):
+            raise unprocessable("only a restart of a command item takes fresh")
+        if body[policies.FRESH]:
+            request[policies.FRESH] = True
     # D3: the item's table lists the answers its questions take; and a recheck of a held review
     # is checked by where the decision it is put to sends it, whether the table lists any or not.
     if offered_by or asks_recheck(row, answer):

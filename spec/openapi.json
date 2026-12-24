@@ -20212,6 +20212,11 @@
                     "items": {
                       "$ref": "common.schema.json#/$defs/id"
                     }
+                  },
+                  "fresh": {
+                    "x-sortyard-api-defined": true,
+                    "description": "With restart of a command item: true runs it without the results of the try before it. Left out or false, the command finds those in its results folder, and is not started when they cannot be read.",
+                    "type": "boolean"
                   }
                 }
               }

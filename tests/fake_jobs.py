@@ -753,11 +753,13 @@ class FakeCluster:
         messages: Mapping[str, str] | None = None,
         condition: bool = True,
         running: Sequence[str] = (),
+        waiting: Sequence[str] = (),
     ) -> None:
         """The Job's pod ran: `container` ended with this exit status and termination message
         (but those named in `running`, which still run, and the Job reads as running), the
         others with the status `exits` gives them (success by default) and the message
-        `messages` gives them (none by default). With `condition` false the pod's containers
+        `messages` gives them (none by default). Those named in `waiting` never started, as after
+        a failed init container. With `condition` false the pod's containers
         have ended but the Job controller has not yet set the Job's condition: it still reads
         as running.
 
@@ -779,9 +781,19 @@ class FakeCluster:
             cut = message.encode()[: min(4096, 12288 // count)].decode(errors="ignore")
             others = dict(exits or {})
             said = {name: text for name, text in (messages or {}).items() if name != container}
-            assert set(said) <= set(names), f"the pod has no container of {sorted(said)}"
+            inits = [made["name"] for made in pod["spec"].get("initContainers", ())]
+            assert set(said) <= {*names, *inits}, f"the pod has no container of {sorted(said)}"
 
             def ended(made: dict[str, Any]) -> dict[str, Any]:
+                if made["name"] in waiting:
+                    return {
+                        "name": made["name"],
+                        "image": made["image"],
+                        "imageID": "",
+                        "ready": False,
+                        "restartCount": 0,
+                        "state": {"waiting": {"reason": "PodInitializing"}},
+                    }
                 if made["name"] in running:
                     return {
                         "name": made["name"],

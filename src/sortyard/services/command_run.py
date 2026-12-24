@@ -15,6 +15,11 @@ A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manif
   it, to one new branch, the same name with `-r` added. With both refused a person decides, told
   that the results were not kept.
 
+A restarted item's try goes on from the one before it (sy-command-restart-from-results): the brief
+names that try's results branch and commit (`earlier`), and `clone` puts the results folder it finds
+there into the checkout and into this try's own "Run started" commit, so a try that dies without
+pushing hands on what it was given. When they cannot be read the command never starts.
+
 The branch is this try's alone, `sortyard-results-<item>-<8 random hex digits>`, and is never
 deleted, also not after a run that left no results: it is then still at "Run started".
 
@@ -63,6 +68,7 @@ import pathlib
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -127,6 +133,16 @@ UNCOMMITTED = "they could not be read and committed"
 REFUSED = "neither their branch nor the one beside it took the push"
 _Left = list[tuple[tuple[str, ...], str]]  # the files left out, each with why
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+_RESULTS_BRANCH = re.compile(r"sortyard-results-[A-Za-z0-9_-]+")
+#: What git may do to a file's bytes as it writes a checkout, all of it off: results are data.
+_AS_IS = "* -text -eol -ident -filter -working-tree-encoding\n"
+
+
+class EarlierUnread(WorkerError):
+    """The results this try was to go on from cannot be read: the command is not started, and
+    the launcher tells a person so (`entry.main` marks the report)."""
+
+    earlier_unread = True
 
 
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -151,11 +167,71 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
     entry._put(_sealed_dir(work) / BEGAN, json.dumps(began))
     entry.hand_key(work, state, {"before": commit})
+    tree, since = f"{commit}^{{tree}}", ""
+    if (earlier := brief.get("earlier")) is not None:
+        try:
+            found = _earlier(url, origin, earlier)
+            tree = _restore(origin, workspace, commit, found, str(brief["results"])) or tree
+        except (WorkerError, OSError, KeyError, TypeError) as error:
+            print(f"sortyard-worker: {type(error).__name__}: {error}", flush=True)
+            raise EarlierUnread(
+                "the results of the try before this one could not be read"
+            ) from None
+        since = f"{earlier['branch']} {found}"
+        print("sortyard-worker: the command goes on from the results of the try before it")
     item = re.sub(r"[^A-Za-z0-9_-]", "-", str(brief["item"]))
     branch = f"sortyard-results-{item}-{secrets.token_hex(4)}"  # this try's alone
-    tip = _start_branch(url, origin, commit, branch, int(brief["dispatch"]))
+    tip = _start_branch(url, origin, commit, branch, int(brief["dispatch"]), tree, since)
     (state / BRANCH).write_text(f"{branch} {tip}")
-    return {"outcome": "cloned", "head": commit}
+    # Its termination message: how the launcher finds the branch of a try that never reports.
+    return {"outcome": "cloned", "head": commit, "results_branch": branch, "results_commit": tip}
+
+
+def _earlier(url: str, origin: pathlib.Path, earlier: Mapping[str, Any]) -> str:
+    """The commit whose results this try goes on from: the one the try before it reported or,
+    when it never did (`tip`), the last on the branch its `clone` made. Read from that branch on
+    the remote now, which must still hold the commit recorded."""
+    branch, commit = str(earlier["branch"]), str(earlier["commit"])
+    if not _RESULTS_BRANCH.fullmatch(branch) or not _COMMIT.fullmatch(commit):
+        raise WorkerError("the brief names no results branch and commit")
+    ref = "refs/sortyard/earlier"
+    git("fetch", "--quiet", "--no-tags", url, f"+refs/heads/{branch}:{ref}", cwd=origin, url=url)
+    git("merge-base", "--is-ancestor", commit, ref, cwd=origin)
+    return (
+        git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin) if earlier["tip"] else commit
+    )
+
+
+def _restore(
+    origin: pathlib.Path, workspace: pathlib.Path, commit: str, found: str, folder: str
+) -> str | None:
+    """Put the results folder of the commit `found` into the workspace, in place of the one the
+    checkout has, each file byte for byte; the tree of `commit` with that folder in it. None, and
+    nothing done, when `found` has no such folder."""
+    parts = tuple(folder.split("/"))
+    listed = git("--literal-pathspecs", "ls-tree", "-d", found, "--", folder, cwd=origin)
+    if not listed:
+        return None
+    (origin / "info").mkdir(exist_ok=True)
+    (origin / "info" / "attributes").write_text(_AS_IS)
+    root = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:  # what the checkout has there, never through a link; git replaces a link or file above
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            os.close(_below(root, parts, os.O_RDONLY | os.O_DIRECTORY))
+            shutil.rmtree(workspace.joinpath(*parts))
+    finally:
+        os.close(root)
+    # In the bare clone's own index, which nothing else uses, with the workspace as its work tree.
+    here = (f"--git-dir={origin}", f"--work-tree={workspace}", "--literal-pathspecs")
+    given = ("read-tree", f"--prefix={folder}/", f"{found}:{folder}")
+    gone = ("rm", "-r", "--quiet", "--cached", "--force", "--ignore-unmatch", "--", folder)
+    git(*here, "read-tree", "--empty", cwd=workspace)
+    git(*here, *given, cwd=workspace)
+    git(*here, "checkout-index", "--all", "--force", "--quiet", cwd=workspace)
+    git(*here, "read-tree", commit, cwd=workspace)
+    git(*here, *gone, cwd=workspace)
+    git(*here, *given, cwd=workspace)
+    return git(*here, "write-tree", cwd=workspace)
 
 
 def _on_term(handler: Callable[[int, Any], Any]) -> None:
@@ -594,6 +670,16 @@ def _secret(data: bytes, hidden: list[bytes]) -> bool:
     return any(value in data for value in hidden) or holds_credential(data.decode("latin-1"))
 
 
+def _handed_on(origin: pathlib.Path, tip: str, folder: str) -> bool:
+    """Whether "Run started" (`tip`) has a results folder from the try before, another than that
+    of the commit the command runs at (its parent)."""
+    was, now = (
+        git("--literal-pathspecs", "ls-tree", at, "--", folder, cwd=origin)
+        for at in (f"{tip}^", tip)
+    )
+    return was != now
+
+
 def _message(head: str, large: _Left, left: _Left, hidden: list[bytes]) -> bytes:
     """The results commit's message: `head` and the files left out, each by a name no other has
     (JSON's). It is checked whole: when it would hold a credential it names no file, and when
@@ -628,7 +714,8 @@ def _commit(
     hidden: list[bytes],
 ) -> tuple[str | None, dict[str, int]]:
     """Commit the results folder on top of `tip` in the bare clone: the new commit (None when
-    the folder is missing or empty) and how many files were left out, by why.
+    the folder is missing or empty, and none was handed on to this try) and how many files were
+    left out, by why.
     The folder in the commit is what the command left there and nothing else, ignored files
     included. No file holding one of `hidden` (`_forms`) is in it."""
     left, large, wanted = _Left(), _Left(), list[tuple[int, tuple[str, ...]]]()
@@ -642,7 +729,7 @@ def _commit(
                 left.append((path, why))
             else:
                 wanted.append((size, path))
-        if not wanted and not left:
+        if not wanted and not left and not _handed_on(origin, tip, folder):
             return None, {}
         to_git = subprocess.Popen(
             ["git", "fast-import", "--quiet", "--force"],
@@ -703,14 +790,18 @@ def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) ->
         raise WorkerError(f"git did not {'update' if tip else 'create'} the branch {branch}")
 
 
-def _start_branch(url: str, origin: pathlib.Path, commit: str, branch: str, dispatch: int) -> str:
-    """Create `branch` at `commit`, then push one empty commit to it: both that the results need
-    are proven before the command starts. The commit names this try and a random value, so no
-    other writer has it. The branch's tip."""
+def _start_branch(
+    url: str, origin: pathlib.Path, commit: str, branch: str, dispatch: int, tree: str, since: str
+) -> str:
+    """Create `branch` at `commit`, then push one commit to it: both that the results need are
+    proven before the command starts. Its `tree` is that of `commit`, with the results folder this
+    try goes on from, if any, whose branch and commit `since` names. The commit names this try and
+    a random value, so no other writer has it. The branch's tip."""
     _pushed(url, origin, commit, branch, "")
     who = ("-c", "user.name=sortyard-worker", "-c", "user.email=worker@sortyard.invalid")
     said = f"Run started\n\nTry: {branch}, dispatch {dispatch}\nNonce: {secrets.token_hex(16)}"
-    tip = git(*who, "commit-tree", "-p", commit, "-m", said, f"{commit}^{{tree}}", cwd=origin)
+    said += f"\nGoes on from: {since}" if since else ""
+    tip = git(*who, "commit-tree", "-p", commit, "-m", said, tree, cwd=origin)
     _pushed(url, origin, tip, branch, commit)
     return tip
 

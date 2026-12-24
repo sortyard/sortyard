@@ -538,6 +538,7 @@ def build(
         refused_head=getattr(items, "refused_head", None),
         briefed=getattr(items, "briefed", None),
         late_stats=getattr(items, "late_stats", None),
+        command_tries=getattr(items, "command_tries", None),
         revoke=github.revoke,
         current=items.stay_open,
         holding=items.holding_open,

@@ -102,6 +102,11 @@ PERSON_ONLY = ("result-unreadable",)
 PERSON_ONLY_MARK = "person_only"
 
 
+#: The key a restart of a command carries when a person asks for it to start without the results of
+#: the try before (sy-command-restart-from-results): on the request, and on the stay it leads to.
+FRESH = "fresh"
+
+
 def person_only(question: Mapping[str, Any]) -> bool:
     """Whether a decision's question is one no policy, item default or table answers: a
     PERSON_ONLY outcome, or any outcome the lane marked PERSON_ONLY_MARK (R9)."""
@@ -233,7 +238,12 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     if not isinstance(request, Mapping) or request.get("via") != CHECKED:
         return None
     if answer == RESTART:  # a build from the base: the branch's work is discarded
-        return {"answered": {"answer": answer, "request": request.get("id")}, "restart": True}
+        fresh = {FRESH: True} if request.get(FRESH) is True else {}
+        return {
+            "answered": {"answer": answer, "request": request.get("id")},
+            "restart": True,
+            **fresh,
+        }
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held
     was: Mapping[str, Any] = _mapping(asked.get("detail"))

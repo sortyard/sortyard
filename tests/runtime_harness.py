@@ -152,6 +152,8 @@ class World:
     ends: Any = None
     # Command items whose Job ends by its own deadline (its condition says so).
     overdue: set[str] = field(default_factory=set)
+    # Command items whose pod is lost before it reports.
+    lost: set[str] = field(default_factory=set)
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -239,11 +241,19 @@ class World:
                     self.cluster.secret_value,
                     token,
                     forward=functools.partial(self._printed, name),
+                    lost=brief["item"] in self.lost,
                 )
                 self.ran.append(brief)
                 code = self.root / "jobs" / name / "agent-exit"
-                exits = {"agent": int(code.read_text())} if code.exists() else {}
-                self.cluster.finish(name, text, status, exits=exits)
+                cloned = {"clone": (self.root / "jobs" / name / "clone-result.json").read_text()}
+                if code.exists():
+                    exits = {"agent": int(code.read_text())}
+                    self.cluster.finish(name, text, status, exits=exits, messages=cloned)
+                else:  # `clone` failed: no other container started
+                    never = ("agent", "push")
+                    self.cluster.finish(
+                        name, "", 0, exits={"clone": status}, messages=cloned, waiting=never
+                    )
                 if brief["item"] in self.overdue:
                     failed = {"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}
                     status_of = self.cluster.objects[("job", name)]["status"]

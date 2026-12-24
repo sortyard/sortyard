@@ -906,17 +906,21 @@ def run_command_job(
     token: str = TOKEN,
     *,
     forward: Callable[[str, str], None] | None = None,
+    lost: bool = False,
 ) -> tuple[int, str]:
     """Run a command item's Job (sy-command-runs) as its pod would, through the real entry point:
     the steps its manifest `job` names, each with the variables the manifest gives that container
     beyond the pod's directories (a Secret's read with `secret`, as that container starts), and
     nothing of ours. As `run_worker` returns; the command's container's own exit status is left
-    in `root`/agent-exit."""
+    in `root`/agent-exit, and `clone`'s termination message in `root`/clone-result.json. With
+    `lost` the pod is lost before push reports: nothing the command did is kept."""
     trusted, untrusted = worker_env(root, brief, token)
     del untrusted["MODEL_API_KEY"], untrusted["SORTYARD_BRIEF"], untrusted["SORTYARD_RESULT"]
     pod = job["spec"]["template"]["spec"]
     status, text = 0, ""
     for container in (*pod["initContainers"], *pod["containers"]):
+        if container["name"] == "push" and lost:
+            return 137, ""
         step, env = container["command"][-1], dict(trusted)
         if container["name"] == "agent":
             env = dict(untrusted)
@@ -933,6 +937,8 @@ def run_command_job(
             (root / "agent-exit").write_text(str(code if code >= 0 else 128 - code))
             continue
         status, text = done.returncode, (root / "result.json").read_text()
+        if container["name"] == "clone":
+            (root / "clone-result.json").write_text(text)
         if status != 0:
             break
     return status, text

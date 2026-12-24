@@ -157,6 +157,9 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   one of the answers of the kernel state table's decision state (`resume`, `rebuild`, `wait`,
   `withdraw` in the shipped table), not a field of a §3 object: items are the workflow kernel's projection
   (HARNESS-V3 section 3.2) and have no §3 schema.
+- `fresh` (`requestItemChange`): with the answer `restart` on a command item, true runs the
+  command without the results of the try before it, which it otherwise finds in its results
+  folder (sy-command-restart-from-results). On any other request it is refused.
 - `reason` (`requestItemChange`): why the change is asked for. It is recorded with the request
   on the item's timeline.
 - `project_id`, `title`, `risk_tier`, `milestone_id`, `lane`, `repository`, `base`, `needs`,
