@@ -32,8 +32,8 @@ so no program it starts has them, and no step writes them to a file. A result ho
 or text shaped like a credential, is left out (R5: the check runs in push, outside the command's
 reach, before anything is pushed). The folder is read as data, never through a link: regular files
 only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
-What `push` prints and reports is fixed words of ours, numbers, the branch and the commit: no
-file's name and no error's text. The files left out are named in the results commit's message alone.
+What `push` says and reports is fixed words of ours, numbers, the branch and the commit: no file's
+name and no error's text. The files left out are named in the results commit's message alone.
 
 The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
 stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
