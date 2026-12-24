@@ -19,7 +19,8 @@ that engine. Without both settings admission is answered 503.
 
 Browser sign-in (owner intent I111): ``/v1/auth``, ``/v1/auth/start``, ``/v1/auth/callback`` and
 ``/v1/auth/sign-out`` sign people in through the configured auth adapter and keep the session as a
-cookie (sortyard.api.signin, on with SORTYARD_AUTH_PUBLIC_URL). ``sortyard-api --declare-owner
+cookie, which ``/v1/session/extend`` keeps alive while a console is open (sortyard.api.signin, on
+with SORTYARD_AUTH_PUBLIC_URL). ``sortyard-api --declare-owner
 <workspace> --issuer URL --email ADDRESS`` (or ``--subject``) declares a workspace's first owner,
 who claims it by signing in; it prints an optional single-use claim code too.
 
@@ -471,13 +472,14 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(
                 signin.start(self.server.sign_in, self.server.connect, self._headers(), raw)
             )
-        elif path == signin.SIGN_OUT_PATH:
+        elif path in (signin.SIGN_OUT_PATH, signin.EXTEND_PATH):
             length = int(self.headers.get("Content-Length") or 0)
             if 0 < length <= signin.MAX_FORM:
                 self.rfile.read(length)
             elif length:
                 self.close_connection = True
-            self._reply(signin.sign_out(self.server.sign_in, self.server.connect, self._headers()))
+            answer = signin.sign_out if path == signin.SIGN_OUT_PATH else signin.extend
+            self._reply(answer(self.server.sign_in, self.server.connect, self._headers()))
         else:
             self._operation("POST")
 

@@ -6,10 +6,12 @@ import { Shell, initialTheme } from "./shell/Shell";
 import { SignIn } from "./shell/SignIn";
 import { Unavailable } from "./shell/Unavailable";
 import {
+  EXTEND_EVERY_MS,
   Unauthorized,
   clearSession,
   clearSignInError,
   endCookieSession,
+  extendCookieSession,
   fetchSession,
   getEpoch,
   getToken,
@@ -111,6 +113,16 @@ export function App() {
       live = false;
     };
   }, [phase, attempt]);
+
+  // While the console is open, hidden or not, the person stays signed in: their cookie session is
+  // extended once the startup check has found it and every 30 minutes after. A break-glass token
+  // is never extended.
+  useEffect(() => {
+    if (phase !== "in" || getToken() !== null) return;
+    void extendCookieSession();
+    const timer = setInterval(() => void extendCookieSession(), EXTEND_EVERY_MS);
+    return () => clearInterval(timer);
+  }, [phase]);
 
   const retry = () => {
     setAttempt((n) => n + 1);
