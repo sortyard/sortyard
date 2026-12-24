@@ -3,8 +3,8 @@
 A lane's `[[secrets]]` entry marked `commands = true` is the project's own key. Through the API and
 the kernel service, on the runtime harness, as tests/test_command_runs.py:
 
-- CASE 1. A command naming a marked GEMINI_API_KEY gets it; the same kind of key unmarked is
-  refused.
+- CASE 1. A command naming a marked GEMINI_API_KEY gets it; the same key unmarked (the same name,
+  Secret and key, and a lane file without the mark alone) is refused before a Job runs.
 - CASE 2. A marked entry that reads a Secret and key Sortyard itself runs on, under any name, is
   refused, and the reason names the entry and no value.
 - CASE 3. A marked entry is never in the environment of a build, fix or review Job.
@@ -34,7 +34,15 @@ from tests.test_command_runs import (
     until,
 )
 
-KEY = "project-gemini-key-7c1e"
+#: The project's own model keys, each read from the Secret and key its name says. Each scenario marks
+#: one and leaves the other unmarked, and runs both ways: only the mark tells them apart.
+KEYS = {
+    "GEMINI_API_KEY": ("gemini-api-key", "GEMINI_API_KEY", "project-gemini-key-7c1e"),
+    "OPENROUTER_API_KEY": ("openrouter-api-key", "OPENROUTER_API_KEY", "project-router-key-9d2b"),
+}
+either_marked = pytest.mark.parametrize(
+    ("marked", "unmarked"), [tuple(KEYS), tuple(reversed(KEYS))], ids=lambda name: name
+)
 #: Marked entries that read what Sortyard or an agent of it runs on: where each is read from.
 TAKEN = {
     "OWN_KEY": ("sortyard-app", "private-key"),  # Sortyard's own Secret (own-secrets)
@@ -44,15 +52,20 @@ TAKEN = {
     "ELSEWHERE_KEY": ("elsewhere-token", "ELSEWHERE_TOKEN"),  # another lane's agents'
     "STORED_KEY": ("sortyard-credential-byok-openai-default", "OPENAI_API_KEY"),  # a stored one
 }
-MARKED = ("GEMINI_API_KEY", *TAKEN)
-LAB = LANE.replace('lane = "walwarden"', 'lane = "lab"') + "".join(
-    f'\n[[secrets]]\nname = "{name}"\n{mark}'
-    for name, mark in [*((n, "commands = true\n") for n in MARKED), ("OPENROUTER_API_KEY", "")]
-)
 OTHER = (
     LANE.replace('lane = "walwarden"', 'lane = "other"')
     + '\n[[secrets]]\nname = "ELSEWHERE_TOKEN"\n'
 )
+
+
+def lab(marked: str) -> str:
+    """The lane, with `marked` and every TAKEN entry marked, and the other of KEYS not."""
+    return LANE.replace('lane = "walwarden"', 'lane = "lab"') + "".join(
+        f'\n[[secrets]]\nname = "{name}"\n' + "commands = true\n" * (name in {marked, *TAKEN})
+        for name in (*KEYS, *TAKEN)
+    )
+
+
 WORKER = """
 [providers.spare]
 argv = ["spare"]
@@ -65,9 +78,9 @@ SPARE = { secret = "spare", key = "value" }
 )
 #: Uses its key as an experiment does, and is careless with it: prints it and writes it down.
 PROGRAM = """
-import hashlib, os, pathlib
-key = os.environ["GEMINI_API_KEY"]
-print("calling Gemini with " + key, flush=True)
+import hashlib, os, pathlib, sys
+key = os.environ[sys.argv[1]]
+print("calling the model with " + key, flush=True)
 out = pathlib.Path("out")
 out.mkdir()
 (out / "digest.txt").write_text(hashlib.sha256(key.encode()).hexdigest())
@@ -76,15 +89,14 @@ out.mkdir()
 
 
 def asks(secret: str) -> dict[str, Any]:
-    return command("0", argv=["python3", "-c", PROGRAM], secrets=[secret])
+    return command("0", argv=["python3", "-c", PROGRAM, secret], secrets=[secret])
 
 
 def configured(w: World) -> None:
     """The deployment's worker configuration and the Secrets its entries read."""
     config = w.root / "worker.toml"
     config.write_text(config.read_text() + WORKER)
-    held = {"gemini-api-key": {"GEMINI_API_KEY": KEY}}
-    held["openrouter-api-key"] = {"OPENROUTER_API_KEY": "unmarked-key-value"}
+    held = {secret: {key: value} for secret, key, value in KEYS.values()}
     for secret, key in TAKEN.values():
         if secret != "model-api-key":  # the harness's own
             held[secret] = {key: f"value-of-{secret}"}
@@ -93,20 +105,24 @@ def configured(w: World) -> None:
 
 
 @requires_postgres
-def test_a_command_gets_the_projects_own_key_and_none_of_sortyards(tmp_path: pathlib.Path) -> None:
+@either_marked
+def test_a_command_gets_the_projects_own_key_and_none_of_sortyards(
+    tmp_path: pathlib.Path, marked: str, unmarked: str
+) -> None:
     """CASES 1, 2 and 4."""
 
     async def scenario() -> None:
-        lanes = {"lab": LAB, "other": OTHER}
+        lanes = {"lab": lab(marked), "other": OTHER}
         async with world(tmp_path, adopted=None, more_lanes=lanes) as w:
             follow(w)
             experiment(w)
             configured(w)
             service = Service(w)
-            refused = [*TAKEN, "OPENROUTER_API_KEY"]
+            value = KEYS[marked][2]
+            refused = [unmarked, *TAKEN]
             try:
-                assert (await admit(w, "GEMINI-1", asks("GEMINI_API_KEY"))).status == 201
-                await until(w, service, "GEMINI-1", "delivered")
+                assert (await admit(w, "MARKED-1", asks(marked))).status == 201
+                await until(w, service, "MARKED-1", "delivered")
                 for name in refused:
                     item = f"NO-{name.replace('_', '-')}"
                     assert (await admit(w, item, asks(name))).status == 201
@@ -115,28 +131,33 @@ def test_a_command_gets_the_projects_own_key_and_none_of_sortyards(tmp_path: pat
                     reason = ended(w, item)["not_run"]
                     assert f"the secret {name} is" in reason, reason
                     assert ("is marked commands = true" in reason) == (name in TAKEN), reason
-                    assert "value-of-" not in json.dumps(said) and "key-value" not in reason
+                    for held in ("value-of-", *(v for _, _, v in KEYS.values())):
+                        assert held not in json.dumps(said)
             finally:
                 await service.kill()
-            assert [b["item"] for b in w.ran] == ["GEMINI-1"]  # no refused one had a Job run
-            detail = ended(w, "GEMINI-1")
+            assert [b["item"] for b in w.ran] == ["MARKED-1"]  # no refused one had a Job run
+            detail = ended(w, "MARKED-1")
             files = on_branch(w, detail["results_branch"])
-            digest = hashlib.sha256(KEY.encode()).hexdigest()
+            digest = hashlib.sha256(value.encode()).hexdigest()
             assert files == {"out/digest.txt": digest}  # it had the key; what held it is left out
             assert detail["left_out"] == ["1 (credential)"]
-            log = w.api.ws("GET", "/items/GEMINI-1/log", "viewer")
-            assert "calling Gemini with " in json.dumps(log.body), log.body
-            assert KEY not in json.dumps(log.body)
+            log = w.api.ws("GET", "/items/MARKED-1/log", "viewer")
+            assert "calling the model with " in json.dumps(log.body), log.body
+            assert value not in json.dumps(log.body)
 
     asyncio.run(scenario())
 
 
 @requires_postgres
-def test_a_marked_key_is_in_no_agents_job(tmp_path: pathlib.Path) -> None:
-    """CASE 3: an ordinary item of the same lane is built, fixed and reviewed without it."""
+@either_marked
+def test_a_marked_key_is_in_no_agents_job(
+    tmp_path: pathlib.Path, marked: str, unmarked: str
+) -> None:
+    """CASE 3: an ordinary item of the same lane is built, fixed and reviewed without it, and with
+    the unmarked one, as today."""
 
     async def scenario() -> None:
-        lanes = {"lab": LAB, "other": OTHER}
+        lanes = {"lab": lab(marked), "other": OTHER}
         async with world(tmp_path, more_lanes=lanes) as w:
             configured(w)
             w.red_once.add("PLAIN-1")
@@ -162,8 +183,8 @@ def test_a_marked_key_is_in_no_agents_job(tmp_path: pathlib.Path) -> None:
                 await service.kill()
             assert {"build", "fix", "review"} <= set(drawn), drawn
             for stage, names in drawn.items():
-                assert not names & set(MARKED), (stage, names)
-                assert {"MODEL_API_KEY", "OPENROUTER_API_KEY"} <= names, (stage, names)
+                assert not names & {marked, *TAKEN}, (stage, names)
+                assert {"MODEL_API_KEY", unmarked} <= names, (stage, names)
 
     asyncio.run(scenario())
 
@@ -174,7 +195,7 @@ def test_what_a_marked_entry_may_read() -> None:
     from sortyard.kernel.capabilities import load
     from sortyard.lane.worker import Provider, WorkerConfig, command_manifest, manifest
 
-    lane = load(LAB)
+    lane = load(lab("GEMINI_API_KEY"))
     asked = {"argv": ["true"], "limit": 1, "secrets": ["GEMINI_API_KEY"]}
 
     def given(source: tuple[str, str], clean: bool = True, **more: Any) -> dict[str, Any]:
