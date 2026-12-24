@@ -412,22 +412,30 @@ def reports(w: World, item: str) -> list[dict[str, Any]]:
 @requires_postgres
 def test_a_failed_job_whose_push_reported_keeps_its_results(tmp_path: pathlib.Path) -> None:
     """The command's container killed whole, and one ended by the Job's own deadline: each Job
-    has failed, and its push's report is the item's all the same."""
+    has failed, and its push's report is the item's all the same. A command that would exit 0
+    when told to stop has reached its limit too: it is no delivery."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
             follow(w)
             experiment(w)
             shell = "mkdir out; echo part > out/part.txt; kill -{} $PPID; sleep 60"
-            w.overdue.add("LATE-1")
+            tidy = "trap 'exit 0' TERM; mkdir out; echo part > out/part.txt; kill -TERM $PPID;"
+            tidy += " while :; do sleep 0.1; done"
+            w.overdue |= {"LATE-1", "TIDY-1"}
             service = Service(w)
             try:
-                for item, number in (("KILLED-1", "KILL"), ("LATE-1", "TERM")):
-                    spec = command("0", argv=["sh", "-c", shell.format(number)])
+                for item, script in (
+                    ("KILLED-1", shell.format("KILL")),
+                    ("LATE-1", shell.format("TERM")),
+                    ("TIDY-1", tidy),
+                ):
+                    spec = command("0", argv=["sh", "-c", script])
                     assert (await admit(w, item, spec)).status == 201
                 for item, outcome, code in (
                     ("KILLED-1", "command-failed", 137),
-                    ("LATE-1", "command-limit", 143),
+                    ("LATE-1", "command-limit", 137),
+                    ("TIDY-1", "command-limit", 137),
                 ):
                     await until(w, service, item, "escalated")
                     detail = ended(w, item)
@@ -792,12 +800,52 @@ def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> No
     assert sum(len(line) for line in lines) < 100_000  # the log stays short
 
 
+def test_files_left_out_for_their_size_have_names_of_their_own(tmp_path: pathlib.Path) -> None:
+    """Names that are not UTF-8, not printable, or spelled as another's escape: each is told
+    from the others, and gives back the file's very name."""
+    names = [
+        b"a\xff",
+        b"a\xfe",
+        b"a\x01",
+        b"a\n",
+        b"a?",
+        b"a\\x01",
+        b"a\xe2\x80\x8b",
+        "aé".encode(),
+    ]
+    names.append("a\ufffd".encode())
+    (tmp_path / "make.py").write_text(
+        f"import os\nos.mkdir('out')\nfor name in {names!r}:\n"
+        "    open(b'out/' + name, 'wb').truncate(50_000_001)\n"
+    )
+    result, bare = ran(tmp_path, f'python3 "{tmp_path}/make.py"')
+    assert result["left_out_count"] == len(names)
+    message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
+    listed = re.findall(r"^- out/(.*) \(size: 50000001 bytes", message, re.MULTILINE)
+
+    def read(shown: str) -> bytes:
+        found = re.findall(rb"\\x([0-9a-f]{2})|\\(\\)|([^\\])", shown.encode())
+        return b"".join(
+            bytes.fromhex(code.decode()) or slash or char for code, slash, char in found
+        )
+
+    assert sorted(map(read, listed)) == sorted(names), listed
+    assert "aé" in listed and "a?" in listed  # what can be read is left as it is
+
+
 def test_a_pod_told_to_end_stops_its_command_and_pushes_its_results(
     tmp_path: pathlib.Path,
 ) -> None:
-    script = "mkdir out; echo part > out/part.txt; kill -TERM $PPID; sleep 60"
+    """At once: a command that takes its time to stop gets none past the notice."""
+    script = (
+        "trap 'sleep 1; echo late > out/late.txt; exit 0' TERM; mkdir out;"
+        " echo part > out/part.txt; kill -TERM $PPID; while :; do sleep 0.1; done"
+    )
     result, bare = ran(tmp_path, script)
-    assert (result["outcome"], result["exit_code"]) == ("command-failed", 143)
+    assert (result["outcome"], result["exit_code"]) == ("command-failed", 137)
+    assert git("ls-tree", "-r", "--name-only", result["results_branch"], "out/", cwd=bare) == (
+        "out/part.txt"
+    )
     assert result["stopped"] is True
     assert git("show", f"{result['results_branch']}:out/part.txt", cwd=bare) == "part"
 

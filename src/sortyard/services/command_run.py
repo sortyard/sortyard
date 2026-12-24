@@ -19,9 +19,11 @@ The branch is this try's alone, `sortyard-results-<item>-<8 random hex digits>`,
 deleted, also not after a run that left no results: it is then still at "Run started".
 
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
-before it (SIGTERM to its process group, then SIGKILL) and is gone by then. The Job's deadline
-itself sends every container SIGTERM: `command` stops the command at once, and `push` goes on, in
-the time the pod has to end in. How the command ended is sealed in the sentinel as an agent's
+before it (SIGTERM to its process group, then SIGKILL). The time is counted from `clone`: the pod
+cannot tell how long it waited for a node and its images, so the Job's deadline can come first.
+That sends every container SIGTERM: `command` kills the command at once, with no grace beyond the
+limit, and `push` goes on, in the time the pod has to end in. A command stopped so has not
+completed, whatever its exit code. How the command ended is sealed in the sentinel as an agent's
 end is.
 
 The secrets are kept out of what leaves the pod by their very values: `command` replaces them in
@@ -448,9 +450,11 @@ def command(work: pathlib.Path) -> dict[str, Any]:
             limited = time.monotonic() - began >= seconds
             stopped = bool(told) and not limited
             if limited or stopped:
-                _signal(child, signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    child.wait(timeout=grace)
+                if limited:  # its grace is within the limit, and ends with it (`told`)
+                    _signal(child, signal.SIGTERM)
+                    until = time.monotonic() + grace
+                    while child.poll() is None and not told and time.monotonic() < until:
+                        time.sleep(LOOK_SECONDS)
                 _signal(child, signal.SIGKILL)
                 child.wait()
                 break
@@ -542,11 +546,17 @@ def _secret(data: bytes, hidden: list[bytes]) -> bool:
 
 
 def _shown(path: tuple[str, ...], hidden: list[bytes]) -> str:
+    """`path` as text no other path has: a backslash is doubled, and each byte of what is not
+    printable, or not UTF-8, is `\\xNN`. One that holds a credential is not shown."""
     raw = os.fsencode("/".join(path))
     if _secret(raw, hidden):
         return "a file whose name holds a credential"
-    text = raw.decode("utf-8", "replace")
-    return "".join(char if char.isprintable() else "?" for char in text)
+    text = raw.decode("utf-8", "surrogateescape").replace("\\", "\\\\")
+    return "".join(char if char.isprintable() else _escaped(char) for char in text)
+
+
+def _escaped(char: str) -> str:
+    return "".join(f"\\x{byte:02x}" for byte in char.encode("utf-8", "surrogateescape"))
 
 
 def _short(text: str) -> str:
@@ -714,7 +724,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     else:
         ended = json.loads(entry._sealed(brief, work, key)[1])
     code, seconds = int(ended["exit_code"]), ended["seconds"]
-    outcome = "command-limit" if ended["limit"] else "command-failed" if code else "completed"
+    failed = code or ended.get("stopped")  # stopped, it did not complete, whatever its code
+    outcome = "command-limit" if ended["limit"] else "command-failed" if failed else "completed"
     result: dict[str, Any] = {"outcome": outcome, "head": commit, "exit_code": code}
     if seconds is not None:
         result["seconds"] = seconds

@@ -2302,7 +2302,7 @@ def command_manifest(
     environment).
 
     The Job's deadline is the spec's limit. What is running then is told to end, and has
-    `states.COMMAND_PUSH_GRACE` seconds to: the command is stopped at once, and push, which
+    `states.COMMAND_PUSH_GRACE` seconds to: the command is killed at once, and push, which
     goes on through that notice, uses them to push the results."""
     minutes = int(command["limit"])
     bare = replace(lane, secrets=(), env={})
@@ -2359,13 +2359,13 @@ def command_manifest(
 
 def command_report(message: str, status: JobStatus) -> str:
     """Push's report of a command Job, `message`. A command that was told to end from outside
-    was stopped at its limit when the Job's own deadline is what told it: only the Job says so."""
+    was stopped at its limit when the Job's own deadline is what told it, whatever its exit code:
+    only the Job says so."""
     result = _loaded(message)
     if (
         status.reason == "DeadlineExceeded"
         and isinstance(result, dict)
         and result.get("stopped") is True
-        and result.get("outcome") == states.COMMAND_FAILED
     ):
         return json.dumps({**result, "outcome": states.COMMAND_LIMIT})
     return message
