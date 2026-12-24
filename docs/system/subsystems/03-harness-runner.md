@@ -289,8 +289,9 @@ proof), and without either the command never starts.
 The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
 SIGKILL; a tenth of the limit is kept for that, a minute at most). That time is counted from the
 start of `clone`, so when the pod waited long for a node or its images the deadline comes first: the
-command is then killed at once, and has reached its limit whatever its exit code, unless its end was
-seen before the pod was told to end. The
+command is then killed at once, and has reached its limit whatever its exit code, unless it had
+ended by itself before its container was told to end. Which came first is the kernel's own order of
+the two, however late the worker looks. The
 pod has 15 minutes beyond the deadline to end in: `push` goes on through the notice to end, and its
 report counts though the Job has failed (its container killed whole, or its deadline passed).
 Nothing is promised for the results of a withdrawn command: its token is revoked at once, as any

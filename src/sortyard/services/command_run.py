@@ -21,8 +21,9 @@ deleted, also not after a run that left no results: it is then still at "Run sta
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
 before it (SIGTERM to its process group, then SIGKILL). The deadline comes first when the pod waited
 long to start: it sends every container SIGTERM, `command` kills the command at once, and `push`
-goes on, in the time the pod has to end in. A command whose end was not seen before that was stopped
-by it, whatever its exit code. How the command ended is sealed in the sentinel as an agent's end is.
+goes on, in the time the pod has to end in. A command that had not ended when that notice came was
+stopped by it, whatever its exit code; one that had keeps its own end (`_Ends` tells which came
+first). How the command ended is sealed in the sentinel as an agent's end is.
 
 The secrets are kept out of what leaves the pod by their very values: `command` replaces them in
 the output before any of it is printed or kept (`_Redactor`). `push` is given the same secrets, by
@@ -61,7 +62,9 @@ import os
 import pathlib
 import re
 import secrets
+import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -108,9 +111,9 @@ STAMP, PIECE, TAIL_FILE = 32, 8 * 1024, 2 * 1024 * 1024
 #: which the command's container does not mount: the branch `clone` made and its tip.
 LOCK, TAILS = "command-lock", ("command-log-0", "command-log-1")
 BEGAN, BRANCH = "command-began", "command-branch"
-#: The seconds between two looks at the command, and the least bytes of a part of a secret
-#: value that is one (a whole value, encoded or not, counts whatever its length).
-LOOK_SECONDS, TELLING = 0.1, 8
+#: The least bytes of a part of a secret value that is one (a whole value, encoded or not,
+#: counts whatever its length).
+TELLING = 8
 SHORTENED = "sortyard-worker: log shortened: the command's last output follows"
 #: Exit codes as a shell gives them: not found, not executable, killed (128 + the signal).
 NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
@@ -389,9 +392,49 @@ def _signal(child: subprocess.Popen[bytes], number: int) -> None:
         os.killpg(child.pid, number)
 
 
+class _Ends:
+    """What ends the wait for the command, in the order it happened: the pod's notice to end
+    (SIGTERM) or the command's own end.
+
+    The kernel keeps that order: an epoll lists what it watches as each becomes ready, however
+    long this process takes to look. Signal handlers cannot tell it, as of two signals that wait
+    together the lower number comes first. So the notice is blocked from here on, for good, and
+    read as a file (signalfd(2)), and the command's end is its pidfd's. The command's process
+    watches that itself before it becomes the command (`watched`), so none of it is missed.
+
+    Any signal this process takes up lists the signalfd for a moment, so SIGCHLD keeps its
+    default, which the kernel drops at once: a handler for it would blur the order. A pod is
+    sent no other signal but the SIGKILL that ends all."""
+
+    def __init__(self, libc: ctypes.CDLL) -> None:
+        self._mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        only = (ctypes.c_ulong * 16)(1 << (signal.SIGTERM - 1))  # a sigset_t
+        self._notice = libc.signalfd(-1, only, os.O_CLOEXEC)
+        if self._notice < 0:
+            raise WorkerError(f"signalfd failed: {os.strerror(ctypes.get_errno())}")
+        self._epoll = select.epoll()
+        self._epoll.register(self._notice, select.EPOLLIN)
+        self._held, self._hand = socket.socketpair()
+
+    def watched(self) -> None:
+        """In the command's process, before its program: watch its end, and give it the signals
+        this process blocks. An epoll drops a file nobody has open, and the program's start
+        closes this one, so it is sent to the worker, whose socket holds it unread."""
+        own = os.pidfd_open(os.getpid())
+        socket.send_fds(self._hand, [b"."], [own])
+        self._epoll.register(own, select.EPOLLIN)
+        signal.pthread_sigmask(signal.SIG_SETMASK, self._mask)
+
+    def first(self, seconds: float) -> str | None:
+        """Which came first, "notice" or "end"; None when neither has in `seconds`."""
+        for file, _ in self._epoll.poll(max(0.0, seconds), 1):
+            return "notice" if file == self._notice else "end"
+        return None
+
+
 def _since_clone(work: pathlib.Path, limit: float) -> float:
     """The seconds of the limit gone since the Job's `clone` began, as near as its pod can tell
-    to the Job's start; the Job's own deadline ends the rest (`told`)."""
+    to the Job's start; the Job's own deadline ends the rest (`_Ends`)."""
     began = float(json.loads((_sealed_dir(work) / BEGAN).read_text()))
     return min(max(0.0, time.time() - began), limit)
 
@@ -403,14 +446,13 @@ def command(work: pathlib.Path) -> dict[str, Any]:
         raise WorkerError(f"the command's container holds {unsafe}: its end could not be sealed")
     asked = json.loads(os.environ[COMMAND_ENV])
     argv, limit = [str(part) for part in asked["argv"]], float(asked["seconds"])
-    told: list[int] = []  # the pod was told to end: the Job's deadline, or an eviction
-    _on_term(lambda number, frame: told.append(number))
+    libc = ctypes.CDLL(None, use_errno=True)
+    ends = _Ends(libc)  # first: a notice from here on is known
     grace = min(float(entry.STOP_GRACE), limit / 10)
     seconds = max(0.0, limit - grace - _since_clone(work, limit))
     values = _given(asked["secrets"])
     key = entry._key_path(work).read_text()
     entry._key_path(work).unlink()
-    libc = ctypes.CDLL(None, use_errno=True)
     for option in (
         entry.PR_SET_DUMPABLE,
         entry.PR_SET_NO_NEW_PRIVS,
@@ -435,18 +477,13 @@ def command(work: pathlib.Path) -> dict[str, Any]:
             cwd=work / entry.CLONE_DIR,
             env=_environment(entry._deadline(seconds)),
             start_new_session=True,
+            preexec_fn=ends.watched,  # safe: this process has no other thread yet
         )
     except (OSError, ValueError) as error:
         log.write(f"sortyard-worker: the command could not be run: {error}\n".encode())
         log.close()
         code = NOT_FOUND if isinstance(error, FileNotFoundError) else NOT_RUN
     else:
-
-        def tell(number: int, frame: Any) -> None:
-            if child.returncode is None:  # an end seen before the notice stands
-                told.append(number)
-
-        _on_term(tell)
 
         def relay() -> None:
             assert child.stdout is not None
@@ -455,17 +492,14 @@ def command(work: pathlib.Path) -> dict[str, Any]:
 
         relaying = threading.Thread(target=relay, daemon=True)
         relaying.start()
-        while child.poll() is None:
-            gone = time.monotonic() - began
-            if told or gone >= seconds + grace:
-                _signal(child, signal.SIGKILL)
-                child.wait()
-                break
-            if gone >= seconds and not limited:
-                limited = True
-                _signal(child, signal.SIGTERM)
-            time.sleep(LOOK_SECONDS)
-        stopped = bool(told) and not limited
+        until = began + seconds
+        while (first := ends.first(until - time.monotonic())) is None and not limited:
+            limited, until = True, until + grace  # it was still running past its limit
+            _signal(child, signal.SIGTERM)
+        if first != "end":
+            _signal(child, signal.SIGKILL)
+        child.wait()
+        stopped = first == "notice" and not limited
         code = child.returncode if child.returncode >= 0 else 128 - child.returncode
         entry._kill_descendants()  # what it left holds the results folder, and the pipe
         relaying.join(timeout=entry.REAP_SECONDS)
@@ -482,21 +516,29 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     return {"outcome": "command-ended", "exit_code": code}
 
 
+def _let_go(work: pathlib.Path) -> bool:
+    """Whether the command's container is gone with nothing said: its lock is let go and nothing
+    is sealed. The lock is only shared here, so two may ask at once (`push`'s signal handler)."""
+    try:
+        handle = os.open(work / LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:  # no lock yet
+        return False
+    try:
+        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return not os.path.lexists(work / entry.SENTINEL)  # sealed before it is let go
+    except OSError:  # one still held
+        return False
+    finally:
+        os.close(handle)
+
+
 def _killed(work: pathlib.Path, told: list[int]) -> bool:
     """Wait until the command's container has said how the command ended, or is gone; whether it
     is gone with nothing said. `told`: this pod was told to end."""
-    sentinel, lock = work / entry.SENTINEL, work / LOCK
-    while not os.path.lexists(sentinel):
-        with contextlib.suppress(OSError):  # no lock yet, or one still held
-            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-            handle = os.open(lock, flags)
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if not os.path.lexists(sentinel):  # sealed before it is let go
-                    return True
-            finally:
-                os.close(handle)
-        if told and not os.path.lexists(lock):
+    while not os.path.lexists(work / entry.SENTINEL):
+        if _let_go(work):
+            return True
+        if told and not os.path.lexists(work / LOCK):
             raise WorkerError("the Job was ended before the command started")
         time.sleep(entry.POLL_SECONDS)  # the Job's deadline bounds this wait
     return False
@@ -687,7 +729,12 @@ def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Wait for the command to end, push its results whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
-    _on_term(lambda number, frame: told.append(number))
+
+    def tell(number: int, frame: Any) -> None:
+        if not _let_go(work):  # a container killed before the notice was not stopped by it
+            told.append(number)
+
+    _on_term(tell)
     asked = json.loads(os.environ[COMMAND_ENV])["secrets"]
     names = [f"{CHECK_ENV}{number}" for number in range(len(asked))]
     hidden: list[bytes] = []
