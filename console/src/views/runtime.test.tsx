@@ -1267,7 +1267,7 @@ describe("the built-in delivery view", () => {
   });
 
   // main's settled() returned on the answers alone: with the same delayed read, the open stays'
-  // table still shows its placeholder once it resolves, so the assertion above fails with it.
+  // table still shows Loading once it resolves, so the assertion above fails with it.
   test("main's settled() resolved before the delayed read was shown", async () => {
     const { settled, settledAsOnMain } = mockDelivery(STAYS, daily({}), openLater);
     history.replaceState(null, "", "/console/delivery/p1");
@@ -1275,7 +1275,7 @@ describe("the built-in delivery view", () => {
     expect(await screen.findByText("Merged items")).toBeTruthy();
     await settledAsOnMain();
     const [, open] = screen.getAllByRole("table");
-    expect(within(open).queryByText("No open stays in this project")).not.toBeNull();
+    expect(within(open).queryByText("Loading…")).not.toBeNull();
     expect(() => expect(cellsOf(open, "Item")).toEqual(["BUILD-7", "SHIP-1", "SHIP-2"])).toThrow();
     await settled();
   });

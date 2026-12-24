@@ -245,6 +245,30 @@ function Guarded({ raw, children }: { raw: Resolved; children: ReactNode }) {
   );
 }
 
+/** A view's binding, and whether its whole answer is in the data model. */
+export interface BindingState {
+  path: string;
+  answered: boolean;
+}
+export const BindingStates = createContext<readonly BindingState[]>([]);
+
+/**
+ * What a list component shows when it has no rows: `children` (its empty text) only when the list
+ * bound at `of` is known to be empty. Before its binding's answer it is Loading; when the binding
+ * failed nothing is said here, as its error already stands above (Guarded).
+ */
+function NoRows({ of, children }: { of: unknown; children: ReactNode }) {
+  const states = useContext(BindingStates);
+  const failed = useContext(FailedBindings);
+  const p = asObject(of)["@path"];
+  if (typeof p !== "string") return children;
+  if (failed.some((f) => failedAt(f, p))) return null;
+  // The deepest binding at or above the list writes it; with none, those below it do.
+  const above = states.filter((b) => p === b.path || p.startsWith(b.path + "/")).sort((a, b) => b.path.length - a.path.length);
+  const writers = above.length ? above.slice(0, 1) : states.filter((b) => overlaps(p, b.path));
+  return writers.some((b) => !b.answered) ? <span role="status">Loading…</span> : children;
+}
+
 const ids = (v: unknown) => (Array.isArray(v) ? (v as string[]) : []);
 
 export const Column = define("Column", { children: z.array(z.string()) }, (p, build) => (
@@ -632,7 +656,7 @@ export const Timeline = define(
     repository: Text.optional(),
     empty: Text.optional(),
   },
-  (p) => {
+  (p, _build, raw) => {
     // A component that names its row fields is bound: one entry per row of `rows`, in row order.
     const bound = typeof p.row === "object" && p.row !== null && !Array.isArray(p.row);
     const entries = bound
@@ -653,7 +677,9 @@ export const Timeline = define(
       return (
         <>
           {repository}
-          <p className="text-sm text-slate-500 dark:text-slate-400">{literal(p.empty) !== "" ? <InertText value={p.empty} /> : "No entries"}</p>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            <NoRows of={raw.rows}>{literal(p.empty) !== "" ? <InertText value={p.empty} /> : "No entries"}</NoRows>
+          </p>
         </>
       );
     return (
@@ -672,7 +698,7 @@ export const Timeline = define(
 export const Chart = define(
   "Chart",
   { kind: z.string(), data: z.union([z.array(z.unknown()), path]), x: z.string(), y: z.string(), label: Text.optional(), xLabel: Text.optional() },
-  (p) => <ChartBody {...p} />,
+  (p, _build, raw) => <ChartBody {...p} empty={<NoRows of={raw.data}>No data</NoRows>} />,
 );
 
 // ---- Table: rows from a data-model list, every cell a text node (or an in-console link) ----
@@ -719,7 +745,7 @@ function compare(a: unknown, b: unknown, kind: string, now: number): number {
   return literal(a).localeCompare(literal(b));
 }
 
-function TableView({ p }: { p: Resolved }) {
+function TableView({ p, rowsFrom }: { p: Resolved; rowsFrom: unknown }) {
   const cols = (Array.isArray(p.columns) ? p.columns : []).filter(
     (c: unknown): c is Col => typeof c === "object" && c !== null && typeof (c as Col).key === "string",
   );
@@ -794,7 +820,7 @@ function TableView({ p }: { p: Resolved }) {
         {shown.length === 0 ? (
           <TableRow>
             <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500 dark:text-slate-400">
-              {literal(p.empty) !== "" ? <InertText value={p.empty} /> : "no rows"}
+              <NoRows of={rowsFrom}>{literal(p.empty) !== "" ? <InertText value={p.empty} /> : "no rows"}</NoRows>
             </TableCell>
           </TableRow>
         ) : (
@@ -832,7 +858,7 @@ export const Table = define(
     route: z.string().optional(),
     linkFields: z.unknown().optional(),
   },
-  (p) => <TableView p={p} />,
+  (p, _build, raw) => <TableView p={p} rowsFrom={raw.rows} />,
 );
 
 // "3d 4h", "5m 2s": whole seconds as a short age. Anything that is not a non-negative number shows nothing.
@@ -986,13 +1012,11 @@ function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved
   ) : null;
   if (columns.length === 0) return (
     <div className="flex flex-col gap-2">
-      <p className="text-sm text-slate-500">No items</p>
+      <p className="text-sm text-slate-500"><NoRows of={raw.items}>No items</NoRows></p>
       {note}
     </div>
   );
-  return (
-    <div className="flex flex-col gap-2">
-    {note}
+  const board = (
     <div className="flex flex-row items-start gap-3 overflow-x-auto">
       {columns.map((c, i) => (
         <section key={i} className="flex w-64 min-w-0 shrink-0 flex-col gap-2">
@@ -1006,6 +1030,12 @@ function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved
         </section>
       ))}
     </div>
+  );
+  return (
+    <div className="flex flex-col gap-2">
+      {note}
+      {/* Listed columns that all count 0 say there is nothing, as an empty text does. */}
+      {items.length === 0 ? <NoRows of={raw.items}>{board}</NoRows> : board}
     </div>
   );
 }
