@@ -242,8 +242,15 @@ def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def header(headers: Mapping[str, str], name: str) -> str | None:
+    """A request header by name, in any casing (HTTP header names are case-insensitive). Every
+    read of a request's headers goes through here: they are kept as the client spelled them."""
+    wanted = name.lower()
+    return next((value for key, value in headers.items() if key.lower() == wanted), None)
+
+
 def cookies(headers: Mapping[str, str]) -> dict[str, str]:
-    raw = headers.get("Cookie") or headers.get("cookie") or ""
+    raw = header(headers, "Cookie") or ""
     jar: SimpleCookie = SimpleCookie()
     try:
         jar.load(raw)
@@ -262,7 +269,7 @@ def console_header(headers: Mapping[str, str]) -> str:
     """The console header's value: ``1`` before the console knows whose session it holds, then
     the principal id `GET /v1/session` named, so a tab whose cookie now holds another person's
     session is refused rather than acting as them (`sortyard.api.routing`)."""
-    return (headers.get(CSRF_HEADER) or headers.get(CSRF_HEADER.lower()) or "").strip()
+    return (header(headers, CSRF_HEADER) or "").strip()
 
 
 def info(signin: SignIn | None) -> Reply:
@@ -280,7 +287,7 @@ def start(
     """Begin a sign-in and send the browser to the issuer."""
     if signin is None:
         return _to_console("sign_in_off")
-    media = (headers.get("Content-Type") or headers.get("content-type") or "").split(";")[0]
+    media = (header(headers, "Content-Type") or "").split(";")[0]
     if raw and media.strip().lower() != "application/x-www-form-urlencoded":
         return _problem(ApiError(400, "Bad Request", "a form post is expected", "malformed"))
     try:
@@ -518,7 +525,7 @@ def sign_out(
     if token is not None and not console_header(headers):
         return _problem(ApiError(403, "Forbidden", f"the {CSRF_HEADER} header is required", "csrf"))
     if token is None:
-        value = headers.get("Authorization") or headers.get("authorization") or ""
+        value = header(headers, "Authorization") or ""
         scheme, _, bearer = value.partition(" ")
         if scheme.lower() == "bearer" and bearer.strip().startswith(principals.SESSION_PREFIX):
             token = bearer.strip()
@@ -539,7 +546,7 @@ def sign_out(
 def extend(signin: SignIn | None, connect: Callable[[], Conn], headers: Mapping[str, str]) -> Reply:
     """Move the end of the cookie's live session to a full session length from now, and send
     its cookie again. Any refusal leaves the session, and the browser's cookie, as they were."""
-    value = headers.get("Authorization") or headers.get("authorization") or ""
+    value = header(headers, "Authorization") or ""
     if value.partition(" ")[0].lower() == "bearer":
         return _problem(
             ApiError(403, "Forbidden", "only a console's session cookie is extended", "cookie_only")

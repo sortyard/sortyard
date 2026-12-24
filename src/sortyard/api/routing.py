@@ -69,14 +69,8 @@ def problem(error: ApiError) -> Answer:
     return Answer(error.status, error.problem(), PROBLEM)
 
 
-def header(headers: Mapping[str, str], name: str) -> str | None:
-    """A request header by name, in any casing (HTTP header names are case-insensitive)."""
-    wanted = name.lower()
-    return next((value for key, value in headers.items() if key.lower() == wanted), None)
-
-
 def bearer(headers: Mapping[str, str]) -> str | None:
-    value = headers.get("Authorization") or headers.get("authorization") or ""
+    value = signin.header(headers, "Authorization") or ""
     scheme, _, token = value.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         return None
@@ -189,7 +183,7 @@ def _caller(
                 "the session cookie is not the session this console checked",
                 "session_changed",
             )
-    identity_id = header(headers, auth.ACTING_IDENTITY_HEADER)
+    identity_id = signin.header(headers, auth.ACTING_IDENTITY_HEADER)
     if identity_id:
         principal = auth.act_as(conn, principal, identity_id)
     if principal.role not in op.roles:
@@ -228,7 +222,7 @@ def _authorized(
         return problem(error)
     workspace_id = params.pop("workspace_id", principal.workspace_id)
     try:
-        body = parse_body(raw_body, headers.get("Content-Type") or headers.get("content-type"))
+        body = parse_body(raw_body, signin.header(headers, "Content-Type"))
         request = handlers.Request(
             conn=conn,
             principal=principal,

@@ -1270,7 +1270,7 @@ def start_session(
     """A session in ``workspace_id`` for the human ``assertion`` names: only from an assertion
     core accepts (second factor asserted, or waived by the deployer's evidence rule, which the
     session records; ``waiver`` is the configured adapter's, I114) and still unexpired, by the
-    wall clock, once the session may be written, and only for a member. It lasts ``ttl``,
+    wall clock, as the session is written, and only for a member. It lasts ``ttl`` from then,
     whenever the assertion itself ends."""
     _accepted(assertion, now, waiver)
     who = assertion.principal
@@ -1279,13 +1279,6 @@ def start_session(
     # revokes it), lands first and the principal is no longer found, or, begun before this
     # commits, fails to serialize rather than miss the session (`_issuing`).
     found = _issuing(conn, Member(principal_id, workspace_id, VIEWER))
-    # Judged again by the wall clock after those waits: an assertion that expired during one
-    # starts nothing (the session would outlive it).
-    live = conn.execute("SELECT %s > clock_timestamp()", [assertion.expires_at]).fetchone()
-    assert live is not None
-    if not live[0]:
-        raise ApiError(401, "Unauthorized", "the assertion has expired", "expired")
-    expires = _now(conn) + ttl
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"{SESSION_ID_PREFIX}{uuid.uuid4().hex}"
     factor = assertion.second_factor
@@ -1296,29 +1289,38 @@ def start_session(
     # The issuer's factor time is kept as it is. One later than the database's clock (by any
     # amount, no skew) is recorded without a source: future-dated evidence never makes a
     # session pass a step-up check (it would become fresh later and stay so past its window).
+    # The assertion is judged again by the write itself, by the wall clock, after every wait
+    # (the row locks above, the table's own): one that expired during a wait starts nothing.
+    # The session's end counts from that same moment. The workspace's row is locked first, as
+    # the insert's foreign key would lock it only after that judgement.
+    conn.execute("SELECT 1 FROM sortyard.workspace WHERE id = %s FOR KEY SHARE", [workspace_id])
     stored = conn.execute(
         "INSERT INTO sortyard.principal_session"
         " (id, workspace_id, principal_id, token_sha256, expires_at,"
         " second_factor_asserted, second_factor_waiver, second_factor_at,"
         " second_factor_at_source)"
-        " VALUES (%(id)s, %(workspace)s, %(principal)s, %(token)s, %(expires)s, %(asserted)s,"
-        " %(waiver)s, %(at)s, CASE WHEN %(at)s::timestamptz IS NULL"
-        "  OR %(at)s::timestamptz <= clock_timestamp() THEN %(source)s END)"
-        " RETURNING second_factor_at, second_factor_at_source",
+        " SELECT %(id)s::text, %(workspace)s::text, %(principal)s::text, %(token)s::text,"
+        " clock_timestamp() + %(ttl)s::interval, %(asserted)s::boolean, %(waiver)s::text,"
+        " %(at)s::timestamptz, CASE WHEN %(at)s::timestamptz IS NULL"
+        "  OR %(at)s::timestamptz <= clock_timestamp() THEN %(source)s::text END"
+        " WHERE %(until)s::timestamptz > clock_timestamp()"
+        " RETURNING second_factor_at, second_factor_at_source, expires_at",
         {
             "id": session_id,
             "workspace": workspace_id,
             "principal": principal_id,
             "token": _sha256(token),
-            "expires": expires,
+            "ttl": ttl,
+            "until": assertion.expires_at,
             "asserted": asserted,
             "waiver": None if asserted else factor.waived,
             "at": at,
             "source": source,
         },
     ).fetchone()
-    assert stored is not None
-    return Session(session_id, found, expires, token, stored[0], stored[1])
+    if stored is None:
+        raise ApiError(401, "Unauthorized", "the assertion has expired", "expired")
+    return Session(session_id, found, stored[2], token, stored[0], stored[1])
 
 
 # A session's factor evidence as read: none unless its second factor was asserted (a waived
@@ -1460,17 +1462,19 @@ def extend_session(
     """The live session of ``token``, now ending ``ttl`` from now: the same session and token,
     its second-factor record as it was. None, and nothing written, when the session is not live
     (`live_session`: one that ended or was revoked is never revived) or is not
-    ``principal_id``'s. It never shortens a session."""
+    ``principal_id``'s. It never shortens a session. The write judges the end again, by the wall
+    clock: it may itself have waited (for a lock on the table) past the end read before it."""
     found = live_session(conn, token, lock="UPDATE")
     if found is None or found.member.principal_id != principal_id:
         return None
     row = conn.execute(
         "UPDATE sortyard.principal_session"
         " SET expires_at = greatest(expires_at, clock_timestamp() + %s)"
-        " WHERE id = %s RETURNING expires_at",
+        " WHERE id = %s AND expires_at > clock_timestamp() RETURNING expires_at",
         [ttl, found.id],
     ).fetchone()
-    assert row is not None
+    if row is None:
+        return None
     return replace(found, expires_at=row[0], token=token)
 
 
