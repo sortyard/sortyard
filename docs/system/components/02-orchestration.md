@@ -23,7 +23,7 @@ polls every open stay for its outcome.
 - **Config:** `SORTYARD_ENGINE_TARGET`, `SORTYARD_ENGINE_NAMESPACE`, `SORTYARD_LANES_DIR`,
   `SORTYARD_OBSERVER_INTERVAL_SECONDS` (default 15); chart `engine.enabled`, `kernel.enabled`,
   `kernel.lanes`, `kernel.observerIntervalSeconds`. Lane file keys `slots` (default 1),
-  `check-limit`, `bases`, `projects` ([`kernel/lane_example.toml`](../../../src/sortyard/kernel/lane_example.toml)).
+  `check-limit`, `bases`, `projects`, `acceptance` ([`kernel/lane_example.toml`](../../../src/sortyard/kernel/lane_example.toml)).
 
 ## How it works today
 
