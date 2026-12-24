@@ -100,6 +100,11 @@ def holds_credential(text: str) -> bool:
     return _CREDENTIAL_TEXT.search(text) is not None
 
 
+def credential_spans(text: str) -> list[tuple[int, int]]:
+    """Where `text` holds each credential `holds_credential` finds: its start and its end."""
+    return [match.span() for match in _CREDENTIAL_TEXT.finditer(text)]
+
+
 def need_name(value: Any) -> bool:
     """Whether `value` is a need in the shape of a name (`capabilities.plain_need`) whose name
     no pattern above masks, which may be stored and served as it is (anything else is withheld).

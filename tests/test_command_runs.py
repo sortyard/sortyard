@@ -879,6 +879,57 @@ def test_no_name_of_a_file_left_out_spells_a_secret(
     assert "- out/fine (" in message and "- out/fine (" in told["log"]
 
 
+#: Each: a secret that a name completes with what is written around it, `{why}` being the end of
+#: another file's line, and that name. No line of its own is long enough to be told alone.
+ACROSS = {
+    "the message's heading and its first name": ("Left out (3):\n- out/\\", b"\x01key"),
+    "the log's heading and its first name": ("the results:\n- out/\\", b"\x01key"),
+    "a line and the next one's name": ("{why})\n- out/\\", b"\xffkey"),
+    "the quote that opens a name in JSON": (r'"out/\\x01', b"\x01key"),
+    "the bracket before the first name in JSON": (r'["out/\\', b"\x01key"),
+    "a name and the next one in JSON": (r'{why})","out/\\', b"\xffkey"),
+}
+
+
+@pytest.mark.parametrize("large", [True, False], ids=["size", "link"])
+@pytest.mark.parametrize("case", ACROSS)
+def test_no_text_that_names_files_left_out_spells_a_secret_across_them(
+    tmp_path: pathlib.Path, case: str, large: bool
+) -> None:
+    """The message, the log and the result are each checked as the whole text they leave in. A
+    file no secret reaches keeps its name."""
+    value, name = ACROSS[case]
+    value = value.replace("{why}", "50 MB in all" if large else "a regular file")
+    make = (
+        "open(b'out/' + name, 'wb').truncate(50_000_001)"
+        if large
+        else "os.symlink('/etc/passwd', b'out/' + name)"
+    )
+    (tmp_path / "make.py").write_text(
+        f"import os\nos.mkdir('out')\nfor name in {[name, b'fine', b'last']!r}:\n    {make}\n"
+    )
+    lines: list[str] = []
+    script = f'python3 "{tmp_path}/make.py"'
+    result, bare = ran(tmp_path, script, value, forward=lambda step, line: lines.append(line))
+    assert result["left_out_count"] == 3 and len(result["left_out"]) == 3
+    message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
+    termination = (tmp_path / "job" / "result.json").read_text()
+    told = {"message": message, "log": "".join(lines), "termination message": termination}
+    assert [where for where, text in told.items() if value in text] == []
+    assert "- out/fine (" in message and message.count("\n- ") == 3
+
+
+def test_the_size_of_a_file_left_out_does_not_tell_a_secret(tmp_path: pathlib.Path) -> None:
+    """A size is the command's to choose, as a name is."""
+    lines: list[str] = []
+    script = "mkdir out; truncate -s $WAREHOUSE_KEY out/big; truncate -s 50000001 out/fine"
+    result, bare = ran(tmp_path, script, "73829104", forward=lambda step, at: lines.append(at))
+    message = git("log", "-1", "--format=%B", result["results_branch"], cwd=bare)
+    assert "73829104" not in message + "".join(lines) + json.dumps(result)
+    assert "- out/big (size: over the 50 MB in all)" in message
+    assert "- out/fine (size: 50000001 bytes, over the 50 MB in all)" in message
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
 def test_an_error_that_names_a_file_does_not_tell_its_name(tmp_path: pathlib.Path) -> None:
     """A folder that can be listed and not entered: the system's error names the file in it."""

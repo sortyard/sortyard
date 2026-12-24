@@ -315,7 +315,8 @@ the smallest files first. Links, files over that and files holding a credential 
 commit's message names every one left out for its size, the item the first ones and their count.
 In those names a backslash is doubled and each byte that is not printable UTF-8 text is `\xNN`, so
 no two files share one; a name that holds a credential, as it is or as it would be written, is not
-shown.
+shown. The commit's message, the log and the result are each also checked as the whole text they leave
+in: a name that completes a credential with the lines, quotes or words around it is not shown there.
 The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
 the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
 cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its

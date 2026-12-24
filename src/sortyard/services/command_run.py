@@ -35,7 +35,9 @@ or text shaped like a credential, is left out (R5: the check runs in push, outsi
 reach, before anything is pushed). The folder is read as data, never through a link: regular files
 only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
 Every file left out for its size is named in the commit's message, and the first ones in the
-result.
+result. Those names are the command's words: each text they leave in (the message, the log, the
+result) is checked whole, as it is written, and a name that has a part in a credential there is
+said in ours (`_cleared`).
 
 The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
 stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
@@ -51,6 +53,7 @@ so each piece in them is sealed, already less its secrets, and `push` prints no 
 from __future__ import annotations
 
 import base64
+import bisect
 import codecs
 import collections
 import contextlib
@@ -58,6 +61,7 @@ import ctypes
 import fcntl
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import pathlib
@@ -73,7 +77,7 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 
-from sortyard.redaction import MASK, holds_credential
+from sortyard.redaction import MASK, credential_spans, holds_credential
 from sortyard.services import worker as entry
 from sortyard.services.worker import WorkerError, git
 
@@ -122,6 +126,12 @@ NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
 NAMED, NAME_BYTES, LISTED = 5, 240, 5000
 #: What is said for the name of a file left out that cannot be shown.
 WITHHELD = "a file whose name holds a credential"
+#: What this worker's own lines in the log start with; why the results were not kept, and what is
+#: said when that cannot be.
+OURS, NOT_KEPT = "sortyard-worker: ", "the results were not kept: "
+UNSAID = f"{NOT_KEPT}why holds a credential"
+#: How often a text is looked through for credentials before every name in it is withheld.
+PASSES = 3
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 
 
@@ -275,13 +285,14 @@ class _Tail:
             while self._size > LOG_TAIL:
                 self._size -= _cost(self._pieces.popleft())
 
-    def show(self) -> None:
-        """Print it, when there is any, from the start of a line."""
+    def show(self) -> str:
+        """Print it, when there is any, from the start of a line; what was printed."""
         if not (data := b"".join(self._pieces)):
-            return
+            return ""
         text = (data.partition(b"\n")[2] or data).decode("utf-8", "ignore").rstrip("\n")
         sys.stdout.buffer.write(f"\n{SHORTENED}\n{text}\n".encode())
         sys.stdout.buffer.flush()
+        return text
 
 
 class _Log:
@@ -345,10 +356,10 @@ def _piece_seal(key: str, number: int, said: bytes) -> bytes:
     return hmac.new(own, b"%d %s" % (number, said), hashlib.sha256).hexdigest().encode()
 
 
-def print_end(work: pathlib.Path, key: str) -> None:
+def print_end(work: pathlib.Path, key: str) -> str:
     """Print the end of the output of a command whose container was killed, from the pieces its
     entry point sealed: anything else in those files, which the command could write, is passed
-    over."""
+    over. What was printed."""
     pieces: dict[int, bytes] = {}
     for name in TAILS:
         with contextlib.suppress(OSError):
@@ -367,7 +378,7 @@ def print_end(work: pathlib.Path, key: str) -> None:
     tail = _Tail()
     for number in sorted(pieces):
         tail.add(pieces[number])
-    tail.show()
+    return tail.show()
 
 
 def _given(names: Iterable[str]) -> list[bytes]:
@@ -549,49 +560,95 @@ def _secret(data: bytes, hidden: list[bytes]) -> bool:
     return any(value in data for value in hidden) or holds_credential(data.decode("latin-1"))
 
 
-def _tells(text: str, hidden: list[bytes], ours: str = "") -> bool:
-    """Whether `text` holds a credential as it leaves the pod: as it is (the log, the commit's
-    message) or as the JSON of the result. A value that is in our own words, `ours`, is not told
-    by them."""
-    others = [value for value in hidden if value not in ours.encode()]
-    said = (text, *(json.dumps(text, ensure_ascii=each)[1:-1] for each in (True, False)))
-    return any(_secret(each.encode("utf-8", "replace"), others) for each in said)
+def _tells(texts: Iterable[str], ours: Iterable[str], hidden: list[bytes]) -> bool:
+    """Whether one of `texts`, each as it leaves the pod, holds a credential. A value that is in
+    `ours`, the same texts in our own words alone, is not told by them."""
+    plain = [text.encode("utf-8", "replace") for text in ours]
+    others = [value for value in hidden if not any(value in text for text in plain)]
+    return any(_secret(text.encode("utf-8", "replace"), others) for text in texts)
 
 
-def _left(path: tuple[str, ...], why: str, hidden: list[bytes]) -> str:
-    """The file `path` left out, and why, as every place names it. Its name is text no other path
-    has: a backslash is doubled, and each byte of what is not printable, or not UTF-8, is `\\xNN`.
-    One that holds a credential is not shown, nor one that would as it is written: escaping, or
-    the words around it, can spell a value the name itself does not hold."""
+def _written(text: str, before: str = "- ") -> tuple[str, ...]:
+    """`text` as a line of the log or of the commit's message, after `before`, and as the
+    result's JSON writes it, its quotes included."""
+    return (before + text, *(json.dumps(text, ensure_ascii=each) for each in (True, False)))
+
+
+def _spans(data: bytes, values: list[bytes]) -> Iterator[tuple[int, int]]:
+    """Where `data` holds a credential, as `_secret` finds one."""
+    yield from credential_spans(data.decode("latin-1"))
+    for value in values:
+        at = data.find(value)
+        while at >= 0:
+            yield at, at + len(value)
+            at = data.find(value, at + 1)
+
+
+def _cleared(lines: list[str], plain: list[str], hidden: list[bytes]) -> list[str]:
+    """`lines`, which leave the pod as one text, less the credentials that text holds: each line
+    a value reaches into, itself clean or not, is said as `plain` says it. `plain` is the same
+    lines in our own words alone, so a value in that text is not told by it."""
+
+    def encoded(each: list[str]) -> list[bytes]:
+        return [line.encode("utf-8", "replace") + b"\n" for line in each]
+
+    ours = b"".join(encoded(plain))
+    others = [value for value in hidden if value not in ours]
+    for _ in range(PASSES):  # our words can complete a value in their turn
+        data = encoded(lines)
+        starts = [0, *itertools.accumulate(map(len, data))]
+        told = {
+            n
+            for start, end in _spans(b"".join(data), others)
+            for n in range(bisect.bisect_right(starts, start) - 1, bisect.bisect_left(starts, end))
+            if lines[n] != plain[n]
+        }
+        if not told:
+            return lines
+        lines = [plain[n] if n in told else line for n, line in enumerate(lines)]
+    return plain
+
+
+def _left(path: tuple[str, ...], why: str, hidden: list[bytes], size: str = "") -> tuple[str, str]:
+    """The file `path` left out, and why (after its `size`, when that is why), as every place
+    names it; and the same in our own words alone, for a place where the first would complete a
+    credential with what is around it (`_cleared`). Its name is text no other path has: a
+    backslash is doubled, and each byte of what is not printable, or not UTF-8, is `\\xNN`. One
+    that holds a credential is not shown, nor one that would as it is written: escaping, quotes
+    or the words around it can spell a value the name itself does not hold. Nor is such a size,
+    which is the command's too."""
     raw = os.fsencode("/".join(path))
     text = raw.decode("utf-8", "surrogateescape").replace("\\", "\\\\")
     shown = "".join(char if char.isprintable() else _escaped(char) for char in text)
-    ours = f" ({why})"
-    if _secret(raw, hidden) or _tells(shown, hidden) or _tells(f"- {shown}{ours}", hidden, ours):
-        shown = WITHHELD
-    return shown + ours
+    names = [WITHHELD] if _secret(raw + b"\n" + shown.encode(), hidden) else [shown, WITHHELD]
+    plain = f"{WITHHELD} ({why})"
+    sized = why.replace("size: ", f"size: {size}, ", 1) if size else why
+    for said in (f"{name} ({reason})" for name in names for reason in (sized, why)):
+        if not _tells(_written(said), _written(plain), hidden):
+            return said, plain
+    return plain, plain
 
 
 def _escaped(char: str) -> str:
     return "".join(f"\\x{byte:02x}" for byte in char.encode("utf-8", "surrogateescape"))
 
 
-def _short(name: str, hidden: list[bytes]) -> str:
+def _short(name: str, plain: str, hidden: list[bytes]) -> str:
     """`name`, one of `_left`, cut to what the result has room for."""
     text = name
     while len(json.dumps(text)) > NAME_BYTES:  # its end says which file it is
         text = "..." + text[len(text) // 8 + 4 :]
-    # The cut can spell a value too; one in the whole name is in our own words there.
-    return WITHHELD if text != name and _tells(text, hidden, name) else text
+    # The cut can spell a value too.
+    return plain if _tells(_written(text), _written(plain), hidden) else text
 
 
 def _why(error: Exception, hidden: list[bytes]) -> str:
     """Why the results were not kept, on one line. An `OSError` names a file by its raw or
     escaped name, so only what went wrong is said of it."""
     said = (error.strerror or type(error).__name__) if isinstance(error, OSError) else str(error)
-    ours = "the results were not kept: "
-    reason = " ".join(f"{ours}{said}".split())
-    return f"{ours}why holds a credential" if _tells(reason, hidden, ours) else reason
+    reason = " ".join(f"{NOT_KEPT}{said}".split())
+    told = _tells(_written(reason, OURS), _written(NOT_KEPT, OURS), hidden)
+    return UNSAID if told else reason
 
 
 def _quoted(path: tuple[str, ...]) -> bytes:
@@ -607,12 +664,13 @@ def _commit(
     item: str,
     said: str,
     hidden: list[bytes],
-) -> tuple[str | None, list[str]]:
+) -> tuple[str | None, list[tuple[str, str]]]:
     """Commit the results folder on top of `tip` in the bare clone: the new commit (None when
-    the folder is missing or empty) and every file left out, with why, those left out for their
-    size first. The folder in the commit is what the command left there and nothing else, ignored
-    files included. No file holding one of `hidden` (`_forms`) is in it."""
-    left, large, wanted = list[str](), list[str](), list[tuple[int, tuple[str, ...]]]()
+    the folder is missing or empty) and every file left out, with why (`_left`), those left out
+    for their size first. The folder in the commit is what the command left there and nothing
+    else, ignored files included. No file holding one of `hidden` (`_forms`) is in it."""
+    left, large = list[tuple[str, str]](), list[tuple[str, str]]()
+    wanted = list[tuple[int, tuple[str, ...]]]()
     parts = tuple(folder.split("/"))
     ref = "refs/sortyard/results"
     root = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -639,8 +697,8 @@ def _commit(
         with contextlib.suppress(BrokenPipeError), to_git.stdin as stream:
             for size, path in sorted(wanted):
                 if total + size > RESULTS_LIMIT:
-                    why = f"size: {size} bytes, over the 50 MB in all"
-                    large.append(_left(path, why, hidden))
+                    why = "size: over the 50 MB in all"
+                    large.append(_left(path, why, hidden, f"{size} bytes"))
                     continue
                 try:
                     with os.fdopen(_below(root, path, os.O_RDONLY), "rb") as file:
@@ -658,13 +716,14 @@ def _commit(
                     kept.append((_quoted(path), 0o755 if mode & 0o100 else 0o644, len(kept) + 1))
                     stream.write(b"blob\nmark :%d\ndata %d\n" % (len(kept), len(data)))
                     stream.write(data + b"\n")
-            lines = [f"Results of {item}", "", said]
+            lines = plain = [f"Results of {item}", "", said]
             if large or left:
                 named = [*large, *left[:LISTED]]  # every one of a size too large (the spec)
-                lines += ["", f"Left out ({len(large) + len(left)}):", *(f"- {n}" for n in named)]
-                if len(left) > LISTED:
-                    lines.append(f"- and {len(left) - LISTED} more")
-            message = "\n".join(lines).encode("utf-8", "replace") + b"\n"
+                more = [f"- and {len(left) - LISTED} more"] if len(left) > LISTED else []
+                head = [*lines, "", f"Left out ({len(large) + len(left)}):"]
+                lines = [*head, *(f"- {name}" for name, _ in named), *more]
+                plain = [*head, *(f"- {name}" for _, name in named), *more]
+            message = "\n".join(_cleared(lines, plain, hidden)).encode("utf-8", "replace") + b"\n"
             stream.write(b"commit %s\n" % ref.encode())
             who = b"sortyard-worker <worker@sortyard.invalid> %d +0000\n" % int(time.time())
             stream.write(b"committer " + who + b"data %d\n" % len(message) + message)
@@ -718,15 +777,46 @@ def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -
         return f"{branch}-r"
 
 
-def _print_left(left: list[str]) -> None:
-    lines, room = ["sortyard-worker: left out of the results:"], LOG_LEFT
-    for name in left:
-        room -= len(name.encode()) + 3 + STAMP
+def _reported(
+    result: dict[str, Any], left: list[tuple[str, str]], before: list[str], hidden: list[bytes]
+) -> dict[str, Any]:
+    """Print what was `left` out and why the results were not kept, and give the `result` to
+    report: each clean as the whole text it leaves the pod in. The log is one text with what this
+    container printed `before`, and with the result, which is printed after it."""
+    plain = dict(result)
+    if left:
+        named = left[:NAMED]
+        result = {**result, "left_out": [_short(*each, hidden) for each in named]}
+        plain["left_out"] = [own for _, own in named]
+    if "reason" in result:
+        plain["reason"] = UNSAID
+
+    def said(each: dict[str, Any]) -> list[str]:
+        forms = itertools.product((True, False), ((",", ":"), (", ", ": ")))
+        return [json.dumps(each, ensure_ascii=ascii, separators=apart) for ascii, apart in forms]
+
+    if _tells(said(result), said(plain), hidden):
+        result = plain
+    lines, own, room = list(before), list(before), LOG_LEFT
+    if left:
+        lines.append(f"{OURS}left out of the results:")
+        own.append(lines[-1])
+    for name, other in left:
+        room -= max(len(name.encode()), len(other)) + 3 + STAMP
         if room < 0:
             lines.append(f"- and more, {len(left)} in all: the results commit's message names them")
+            own.append(lines[-1])
             break
         lines.append(f"- {name}")
-    print(*lines, sep="\n", flush=True)
+        own.append(f"- {other}")
+    if "reason" in result:
+        lines.append(OURS + result["reason"])
+        own.append(OURS + UNSAID)
+    last = said(result)[0]  # as the entry point prints it
+    *shown, end = _cleared([*lines, last], [*own, said(plain)[0]], hidden)
+    if shown := shown[len(before) :]:
+        print(*shown, sep="\n", flush=True)
+    return result if end == last else plain
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -746,9 +836,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
+    before, left = list[str](), list[tuple[str, str]]()
     if _killed(work, told):
         print("sortyard-worker: the command's container was killed", flush=True)
-        print_end(work, key)
+        before.append(print_end(work, key))
         ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "seconds": None}
     else:
         ended = json.loads(entry._sealed(brief, work, key)[1])
@@ -772,8 +863,6 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         )
         if left:
             result["left_out_count"] = len(left)
-            result["left_out"] = [_short(name, hidden) for name in left[:NAMED]]
-            _print_left(left)
         if head is not None:
             url = str(brief["clone_url"])
             result["results_branch"] = _publish(url, origin, head, branch, tip)
@@ -782,7 +871,5 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         # Never a delivery without its results: a person decides, told why (R5).
         if outcome == "completed":
             result["outcome"] = "command-failed"
-        reason = _why(error, hidden)
-        print(f"sortyard-worker: {reason}", flush=True)
-        result["reason"] = reason[:500]
-    return result
+        result["reason"] = _why(error, hidden)[:500]
+    return _reported(result, left, before, hidden)
