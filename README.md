@@ -266,7 +266,8 @@ People sign in through the installation's identity provider (`src/sortyard/api/s
 SY-DEC-028 (1)): the console's "Sign in with <provider>" posts to `/v1/auth/start`, the API
 runs the authorization-code flow with PKCE through the configured auth adapter, requires a
 second factor asserted for that sign-in, and keeps the session as an HttpOnly, SameSite=Strict
-cookie. A session ends 24 hours after a console window was last open. The person must be a member of the workspace (`sortyard.principals`); an owner or admin
+cookie. A session ends 24 hours after a console window was last open. The person must be a
+member of the workspace (`sortyard.principals`); an owner or admin
 acts as `admin`, `role=member` as `operator`, a viewer as `viewer`. Pasting an operator token
 stays, behind the console's break-glass link, for machines and break-glass.
 
