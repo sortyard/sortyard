@@ -24,6 +24,8 @@ import os
 import pathlib
 import re
 import shutil
+import sys
+import textwrap
 from collections.abc import Mapping
 from typing import Any
 
@@ -945,60 +947,123 @@ def test_a_name_that_holds_a_secret_hides_no_reason_and_no_count(tmp_path: pathl
     assert KEY_VALUE not in json.dumps(result) + "".join(lines)
 
 
-#: When the pod is told to end, against the command's own exit 0, and what is said of the run.
-NOTICES = {
-    "after its end was seen": ("completed", None),
-    "after its end, before the worker looked": ("completed", None),
-    "as the worker reads its end": ("completed", None),
-    "before its end": ("command-failed", True),
-    "before its end, both heard at once": ("command-failed", True),
-}
-
-
-@pytest.mark.parametrize("when", NOTICES)
-def test_a_command_that_ended_before_the_notice_keeps_its_end(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, when: str
-) -> None:
-    """One that exits 0 before its pod is told to end is delivered, whether or not the worker had
-    looked at it; one that exits 0 after that, before the worker looks again, is not."""
-    made, go = tmp_path / "timed", tmp_path / "go"
+def patched(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, step: str, code: str) -> None:
+    """Have the container's `step` run `code` as its Python starts."""
+    made = tmp_path / "timed"
     made.mkdir()
     (made / "sitecustomize.py").write_text(
-        "import os, pathlib, signal, subprocess, sys\n"
-        f"when, go = {when!r}, pathlib.Path({str(go)!r})\n"
-        "real = subprocess.Popen.poll\n"
-        "def notice():\n"
-        "    os.kill(os.getpid(), signal.SIGTERM)\n"
-        "def poll(self):\n"
-        "    if self.returncode is None:\n"
-        "        both = {signal.SIGTERM, signal.SIGCHLD}\n"
-        "        if when.endswith('at once'):\n"
-        "            signal.pthread_sigmask(signal.SIG_BLOCK, both)\n"
-        "        if when.startswith('before its end'):\n"
-        "            notice()\n"
-        "        go.touch()\n"
-        "        os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n"
-        "        signal.pthread_sigmask(signal.SIG_UNBLOCK, both)\n"
-        "        if when == 'after its end, before the worker looked':\n"
-        "            notice()\n"
-        "        if when == 'as the worker reads its end':\n"
-        "            _, status = os.waitpid(self.pid, 0)\n"
-        "            notice()\n"
-        "            self.returncode = os.waitstatus_to_exitcode(status)\n"
-        "    code = real(self)\n"
-        "    if when == 'after its end was seen':\n"
-        "        notice()\n"
-        "    return code\n"
-        "if sys.orig_argv[-1] == 'command':\n"
-        "    subprocess.Popen.poll = poll\n"
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        f"go = pathlib.Path({str(tmp_path / 'go')!r})\n"
+        "def ended(child):\n"
+        "    go.touch()\n"
+        "    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)\n"
+        f"if sys.orig_argv[-1] == {step!r}:\n" + textwrap.indent(code, "    ")
     )
     known = [str(made), *filter(None, [os.environ.get("PYTHONPATH")])]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(known))
-    script = f'mkdir out; echo x > out/x; while ! [ -e "{go}" ]; do sleep 0.01; done'
-    result, bare = ran(tmp_path, script)
+
+
+def past_deadline(result: dict[str, Any]) -> str:
+    """The outcome the launcher records of push's `result` when the Job's deadline passed."""
+    from sortyard.lane.jobs import FAILED, JobStatus
+    from sortyard.lane.worker import command_report
+
+    status = JobStatus(FAILED, reason="DeadlineExceeded")
+    return str(json.loads(command_report(json.dumps(result), status))["outcome"])
+
+
+#: Its results, then its end by itself, exit 0, once it is let go on.
+WAITS = "mkdir out; echo x > out/x; while ! [ -e '{go}' ]; do sleep 0.01; done"
+#: Run by the command, beside it: holds the worker still while the command's end and the notice
+#: both come, in the order asked, so that the worker finds the two together.
+HOLDS = """
+import os, pathlib, select, signal, sys, time
+worker, command, go = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
+end = os.pidfd_open(command)
+time.sleep(0.5)  # the worker is waiting for the command by now
+os.kill(worker, signal.SIGSTOP)
+for what in sys.argv[4:]:
+    if what == "end":
+        go.touch()
+        select.select([end], [], [])
+    else:
+        os.kill(worker, signal.SIGTERM)
+os.kill(worker, signal.SIGCONT)
+"""
+
+
+@pytest.mark.parametrize("order", ["end notice", "notice end"])
+def test_a_command_keeps_its_end_only_when_it_came_before_the_notice(
+    tmp_path: pathlib.Path, order: str
+) -> None:
+    """Both wait when the worker looks: which came first is told all the same."""
+    (tmp_path / "holds.py").write_text(HOLDS)
+    go = tmp_path / "go"
+    held = f"'{sys.executable}' '{tmp_path}/holds.py' $PPID $$ '{go}' {order} >&- 2>&- &"
+    result, bare = ran(tmp_path, f"{held} {WAITS.format(go=go)}")
+    kept = order == "end notice"
     assert result["exit_code"] == 0
-    assert (result["outcome"], result.get("stopped")) == NOTICES[when]
+    assert result["outcome"] == ("completed" if kept else "command-failed")
+    assert past_deadline(result) == ("completed" if kept else "command-limit")
     assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
+
+
+@pytest.mark.parametrize("order", ["end notice", "notice end"])
+def test_an_end_and_a_notice_as_the_command_starts_are_told_apart(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Both come before the worker has done anything more than start the command."""
+    what = {"end": "ended(self)", "notice": "os.kill(os.getpid(), signal.SIGTERM)"}
+    first, second = (what[name] for name in order.split())
+    code = (
+        "real = subprocess.Popen.__init__\n"
+        "def init(self, *args, **more):\n"
+        f"    real(self, *args, **more)\n    {first}\n    {second}\n"
+        "subprocess.Popen.__init__ = init\n"
+    )
+    patched(tmp_path, monkeypatch, "command", code)
+    result, _ = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
+    kept = order == "end notice"
+    assert result["exit_code"] == 0
+    assert past_deadline(result) == ("completed" if kept else "command-limit")
+
+
+def test_a_command_that_ended_as_its_limit_came_keeps_its_end(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker finds the limit past, and the command, which nothing stopped, ended."""
+    code = (
+        "real, start, past = time.monotonic, subprocess.Popen.__init__, []\n"
+        "def init(self, *args, **more):\n"
+        "    start(self, *args, **more)\n"
+        "    def late():\n"
+        "        if not past:\n"
+        "            past.append(ended(self))\n"
+        "        return real() + 55  # of 60: the grace after SIGTERM is not over\n"
+        "    time.monotonic = late\n"
+        "subprocess.Popen.__init__ = init\n"
+    )
+    # The first look at the clock once the command runs is the one that finds the limit past.
+    patched(tmp_path, monkeypatch, "command", code)
+    result, _ = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
+    assert (result["outcome"], result["exit_code"]) == ("completed", 0)
+
+
+def test_a_container_killed_before_the_notice_was_not_stopped_by_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`push` is told to end once the command's container is gone, before it has seen that."""
+    code = (
+        "real = signal.signal\n"
+        "def handle(number, handler):\n"
+        "    real(number, handler)\n"
+        "    if number == signal.SIGTERM:\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "signal.signal = handle\n"
+    )
+    patched(tmp_path, monkeypatch, "push", code)
+    result, _ = ran(tmp_path, "mkdir out; echo x > out/x; kill -9 $PPID; sleep 1")
+    assert (result["exit_code"], past_deadline(result)) == (137, "command-failed")
 
 
 def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(
