@@ -164,7 +164,9 @@ def test_a_command_whose_earlier_results_cannot_be_read_waits_for_a_person(
                 subprocess.run(["git", *refs], cwd=w.bare, check=True)
                 for _ in range(2):  # not once forgotten: restarted again, it still says so
                     await restarted(w, service, "GONE-1")
-                    await until(w, service, "GONE-1", "escalated")
+                    over = ("escalated", "delivered")
+                    await drive(w, service, lambda: w.states()["GONE-1"] in over, "its end")
+                    assert w.states()["GONE-1"] == "escalated"
                     why = ended(w, "GONE-1")["not_run"]
                     assert first in why and "could not be read" in why and "fresh: true" in why
                     question = w.api.ws("GET", "/items/GONE-1", "viewer").body["question"]
