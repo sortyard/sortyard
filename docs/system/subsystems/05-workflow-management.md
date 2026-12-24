@@ -325,7 +325,8 @@ the commit `ref` names as `command.commit`, read by the kernel service through t
 credential: a ref that names nothing is refused (422 `unknown-ref`), and one that cannot be read
 admits nothing (503). The branch may move after that. The grant leads to
 `running`, whose one Job runs the command; exit 0 is `delivered`, and any other exit, or the
-limit, is a decision for a person with `restart`, `withdraw` and `wait`. There is no review, pull
+limit, is a decision for a person with `restart`, `withdraw` and `wait`. A restarted command finds
+the results of the try before it in its folder, unless the answer brings `fresh: true`. There is no review, pull
 request, CI or retry by itself. Any other item passes `running` at once, with no Job. How the Job
 runs is in [03](03-harness-runner.md#a-commands-job).
 

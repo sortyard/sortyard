@@ -13,10 +13,18 @@ A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manif
 - `push` waits for that end, commits the results folder on top of "Run started", and pushes it to
   that branch, whatever the exit code, or, when the branch is not there any more as `clone` left
   it, to one new branch, the same name with `-r` added. With both refused a person decides, told
-  that the results were not kept.
+  that the results were not kept. While it waits it saves the folder to the same branch every
+  `SNAPSHOT_SECONDS`, by the same code (`_Results`): a snapshot that fails or finds nothing new is
+  skipped, and never touches the command.
+
+A restarted item's try goes on from the one before it (sy-command-restart-from-results): the brief
+names that try's results branch and commit (`earlier`), and `clone` puts the results folder it finds
+there into the checkout and into this try's own "Run started" commit, so a try that dies before
+its first snapshot hands on what it was given. When they cannot be read the command never starts.
 
 The branch is this try's alone, `sortyard-results-<item>-<8 random hex digits>`, and is never
-deleted, also not after a run that left no results: it is then still at "Run started".
+deleted, also not after a run that left no results: it is then still at "Run started", or at its
+last snapshot with the folder taken out.
 
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
 before it (SIGTERM to its process group, then SIGKILL). The deadline comes first when the pod waited
@@ -61,6 +69,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -111,6 +120,9 @@ BEGAN, BRANCH = "command-began", "command-branch"
 #: The seconds between two looks at the command, and the least bytes of a part of a secret
 #: value that is one (a whole value, encoded or not, counts whatever its length).
 LOOK_SECONDS, TELLING = 0.1, 8
+#: The seconds between two snapshots of the results folder, and those a snapshot's push may go on
+#: with next to nothing sent before it is given up.
+SNAPSHOT_SECONDS, STALLED_SECONDS = 900, 120
 SHORTENED = "sortyard-worker: log shortened: the command's last output follows"
 #: Exit codes as a shell gives them: not found, not executable, killed (128 + the signal).
 NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
@@ -124,6 +136,16 @@ UNCOMMITTED = "they could not be read and committed"
 REFUSED = "neither their branch nor the one beside it took the push"
 _Left = list[tuple[tuple[str, ...], str]]  # the files left out, each with why
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+_RESULTS_BRANCH = re.compile(r"sortyard-results-[A-Za-z0-9_-]+")
+#: What git may do to a file's bytes as it writes a checkout, all of it off: results are data.
+_AS_IS = "* -text -eol -ident -filter -working-tree-encoding\n"
+
+
+class EarlierUnread(WorkerError):
+    """The results this try was to go on from cannot be read: the command is not started, and
+    the launcher tells a person so (`entry.main` marks the report)."""
+
+    earlier_unread = True
 
 
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -148,11 +170,71 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
     entry._put(_sealed_dir(work) / BEGAN, json.dumps(began))
     entry.hand_key(work, state, {"before": commit})
+    tree, since = f"{commit}^{{tree}}", ""
+    if (earlier := brief.get("earlier")) is not None:
+        try:
+            found = _earlier(url, origin, earlier)
+            tree = _restore(origin, workspace, commit, found, str(brief["results"])) or tree
+        except (WorkerError, OSError, KeyError, TypeError) as error:
+            print(f"sortyard-worker: {type(error).__name__}: {error}", flush=True)
+            raise EarlierUnread(
+                "the results of the try before this one could not be read"
+            ) from None
+        since = f"{earlier['branch']} {found}"
+        print("sortyard-worker: the command goes on from the results of the try before it")
     item = re.sub(r"[^A-Za-z0-9_-]", "-", str(brief["item"]))
     branch = f"sortyard-results-{item}-{secrets.token_hex(4)}"  # this try's alone
-    tip = _start_branch(url, origin, commit, branch, int(brief["dispatch"]))
+    tip = _start_branch(url, origin, commit, branch, int(brief["dispatch"]), tree, since)
     (state / BRANCH).write_text(f"{branch} {tip}")
-    return {"outcome": "cloned", "head": commit}
+    # Its termination message: how the launcher finds the branch of a try that never reports.
+    return {"outcome": "cloned", "head": commit, "results_branch": branch, "results_commit": tip}
+
+
+def _earlier(url: str, origin: pathlib.Path, earlier: Mapping[str, Any]) -> str:
+    """The commit whose results this try goes on from: the one the try before it reported or,
+    when it never did (`tip`), the last on the branch its `clone` made. Read from that branch on
+    the remote now, which must still hold the commit recorded."""
+    branch, commit = str(earlier["branch"]), str(earlier["commit"])
+    if not _RESULTS_BRANCH.fullmatch(branch) or not _COMMIT.fullmatch(commit):
+        raise WorkerError("the brief names no results branch and commit")
+    ref = "refs/sortyard/earlier"
+    git("fetch", "--quiet", "--no-tags", url, f"+refs/heads/{branch}:{ref}", cwd=origin, url=url)
+    git("merge-base", "--is-ancestor", commit, ref, cwd=origin)
+    return (
+        git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin) if earlier["tip"] else commit
+    )
+
+
+def _restore(
+    origin: pathlib.Path, workspace: pathlib.Path, commit: str, found: str, folder: str
+) -> str | None:
+    """Put the results folder of the commit `found` into the workspace, in place of the one the
+    checkout has, each file byte for byte; the tree of `commit` with that folder in it. None, and
+    nothing done, when `found` has no such folder."""
+    parts = tuple(folder.split("/"))
+    listed = git("--literal-pathspecs", "ls-tree", "-d", found, "--", folder, cwd=origin)
+    if not listed:
+        return None
+    (origin / "info").mkdir(exist_ok=True)
+    (origin / "info" / "attributes").write_text(_AS_IS)
+    root = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:  # what the checkout has there, never through a link; git replaces a link or file above
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            os.close(_below(root, parts, os.O_RDONLY | os.O_DIRECTORY))
+            shutil.rmtree(workspace.joinpath(*parts))
+    finally:
+        os.close(root)
+    # In the bare clone's own index, which nothing else uses, with the workspace as its work tree.
+    here = (f"--git-dir={origin}", f"--work-tree={workspace}", "--literal-pathspecs")
+    given = ("read-tree", f"--prefix={folder}/", f"{found}:{folder}")
+    gone = ("rm", "-r", "--quiet", "--cached", "--force", "--ignore-unmatch", "--", folder)
+    git(*here, "read-tree", "--empty", cwd=workspace)
+    git(*here, *given, cwd=workspace)
+    git(*here, "checkout-index", "--all", "--force", "--quiet", cwd=workspace)
+    git(*here, "read-tree", commit, cwd=workspace)
+    git(*here, *gone, cwd=workspace)
+    git(*here, *given, cwd=workspace)
+    return git(*here, "write-tree", cwd=workspace)
 
 
 def _on_term(handler: Callable[[int, Any], Any]) -> None:
@@ -482,9 +564,10 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     return {"outcome": "command-ended", "exit_code": code}
 
 
-def _killed(work: pathlib.Path, told: list[int]) -> bool:
+def _killed(work: pathlib.Path, told: list[int], look: Callable[[], None]) -> bool:
     """Wait until the command's container has said how the command ended, or is gone; whether it
-    is gone with nothing said. `told`: this pod was told to end."""
+    is gone with nothing said. `told`: this pod was told to end; until it is, `look` is called
+    between two looks."""
     sentinel, lock = work / entry.SENTINEL, work / LOCK
     while not os.path.lexists(sentinel):
         with contextlib.suppress(OSError):  # no lock yet, or one still held
@@ -498,6 +581,8 @@ def _killed(work: pathlib.Path, told: list[int]) -> bool:
                 os.close(handle)
         if told and not os.path.lexists(lock):
             raise WorkerError("the Job was ended before the command started")
+        if not told:
+            look()
         time.sleep(entry.POLL_SECONDS)  # the Job's deadline bounds this wait
     return False
 
@@ -533,7 +618,10 @@ def _files(root: int, folder: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...]
             continue
         try:
             for name in sorted(os.listdir(at)):
-                seen, inner = os.stat(name, dir_fd=at, follow_symlinks=False), (*path, name)
+                try:
+                    seen, inner = os.stat(name, dir_fd=at, follow_symlinks=False), (*path, name)
+                except FileNotFoundError:  # the command, still running, took it away
+                    continue
                 # What git, or a file system that folds names, takes for a repository's own.
                 plain = "".join(char for char in name if char.isascii()).lower().rstrip(". ")
                 if re.fullmatch(r"\.git|git~[0-9]+", plain):
@@ -550,6 +638,23 @@ def _files(root: int, folder: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...]
 
 def _secret(data: bytes, hidden: list[bytes]) -> bool:
     return any(value in data for value in hidden) or holds_credential(data.decode("latin-1"))
+
+
+def _cut_short(data: bytes, hidden: list[bytes]) -> bool:
+    """Whether `data`, perhaps a file half written, ends in the first part of a secret, as long
+    as the log would hide (`_Redactor.feed`)."""
+    return len(data) - _Redactor(hidden)._open(data) >= TELLING // 2
+
+
+def _saved(origin: pathlib.Path, tip: str, folder: str) -> bool:
+    """Whether the results folder at `tip` is another than the one of the commit the command
+    runs at: a snapshot's, or one handed on by the try before."""
+    base = git("rev-list", "--first-parent", "--grep=^Run started$", "-1", tip, cwd=origin)
+    trees = [
+        git("--literal-pathspecs", "ls-tree", at, "--", folder, cwd=origin)
+        for at in (tip, f"{base}^")
+    ]
+    return trees[0] != trees[1]
 
 
 def _message(head: str, large: _Left, left: _Left, hidden: list[bytes]) -> bytes:
@@ -584,9 +689,12 @@ def _commit(
     item: str,
     said: str,
     hidden: list[bytes],
+    live: bool = False,
 ) -> tuple[str | None, dict[str, int]]:
     """Commit the results folder on top of `tip` in the bare clone: the new commit (None when
-    the folder is missing or empty) and how many files were left out, by why.
+    the folder is missing or empty, and `tip` has none that was saved or handed on) and how many
+    files were left out, by why. `live`: the command still runs. No file to keep is then no
+    commit, and a file that ends in the first part of a secret is left out as one that holds it.
     The folder in the commit is what the command left there and nothing else, ignored files
     included. No file holding one of `hidden` (`_forms`) is in it."""
     left, large, wanted = _Left(), _Left(), list[tuple[int, tuple[str, ...]]]()
@@ -600,7 +708,7 @@ def _commit(
                 left.append((path, why))
             else:
                 wanted.append((size, path))
-        if not wanted and not left:
+        if not wanted and (live or (not left and not _saved(origin, tip, folder))):
             return None, {}
         to_git = subprocess.Popen(
             ["git", "fast-import", "--quiet", "--force"],
@@ -626,7 +734,11 @@ def _commit(
                     continue
                 if not stat.S_ISREG(mode):
                     left.append((path, IRREGULAR))
-                elif _secret(data, hidden) or _secret(os.fsencode("/".join(path)), hidden):
+                elif (
+                    _secret(data, hidden)
+                    or _secret(os.fsencode("/".join(path)), hidden)
+                    or (live and _cut_short(data, hidden))
+                ):
                     left.append((path, CREDENTIAL))
                 else:
                     total += len(data)
@@ -643,32 +755,39 @@ def _commit(
             stream.write(b"\ndone\n")
         if to_git.wait():
             raise WorkerError("the results could not be committed")
+        if live and not kept:
+            return None, {}
     finally:
         os.close(root)
     counts = collections.Counter([SIZE] * len(large) + [why for _, why in left])
     return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), dict(counts)
 
 
-def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
+def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str, *bounds: str) -> None:
     """Move `branch` on the remote from `tip` (none: create it) to `head`. Git takes a branch
     already at `head` for a push that worked, whatever the lease says (`=`): only its word that
-    this push created the branch (`*`), or moved it on (a space), counts."""
+    this push created the branch (`*`), or moved it on (a space), counts. `bounds`: options of
+    git's own."""
     ref = f"refs/heads/{branch}"
     lease = f"--force-with-lease={ref}:{tip}"
-    said = git("push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    said = git(*bounds, "push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
     done = f"{' ' if tip else '*'}\t{head}:{ref}\t"
     if not any(line.startswith(done) for line in said.splitlines()):
         raise WorkerError(f"git did not {'update' if tip else 'create'} the branch {branch}")
 
 
-def _start_branch(url: str, origin: pathlib.Path, commit: str, branch: str, dispatch: int) -> str:
-    """Create `branch` at `commit`, then push one empty commit to it: both that the results need
-    are proven before the command starts. The commit names this try and a random value, so no
-    other writer has it. The branch's tip."""
+def _start_branch(
+    url: str, origin: pathlib.Path, commit: str, branch: str, dispatch: int, tree: str, since: str
+) -> str:
+    """Create `branch` at `commit`, then push one commit to it: both that the results need are
+    proven before the command starts. Its `tree` is that of `commit`, with the results folder this
+    try goes on from, if any, whose branch and commit `since` names. The commit names this try and
+    a random value, so no other writer has it. The branch's tip."""
     _pushed(url, origin, commit, branch, "")
     who = ("-c", "user.name=sortyard-worker", "-c", "user.email=worker@sortyard.invalid")
     said = f"Run started\n\nTry: {branch}, dispatch {dispatch}\nNonce: {secrets.token_hex(16)}"
-    tip = git(*who, "commit-tree", "-p", commit, "-m", said, f"{commit}^{{tree}}", cwd=origin)
+    said += f"\nGoes on from: {since}" if since else ""
+    tip = git(*who, "commit-tree", "-p", commit, "-m", said, tree, cwd=origin)
     _pushed(url, origin, tip, branch, commit)
     return tip
 
@@ -684,8 +803,77 @@ def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -
         return f"{branch}-r"
 
 
+class _Results:
+    """This try's results branch as `push` moves it on: by a snapshot every `SNAPSHOT_SECONDS`
+    while the command runs (`look`), and once more at its end (`keep`)."""
+
+    def __init__(
+        self, brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path, hidden: list[bytes]
+    ) -> None:
+        self._origin, self._workspace = state / entry.ORIGIN, work / entry.CLONE_DIR
+        self._url, self._item = str(brief["clone_url"]), str(brief["item"])
+        self._commit, self._folder = str(brief["commit"]), str(brief["results"])
+        self._hidden = hidden
+        self.branch, self._tip = (state / BRANCH).read_text().split()
+        self._unsure: list[str] = []  # pushed, with no word from git that they arrived
+        self._due = time.monotonic() + SNAPSHOT_SECONDS
+
+    def _made(self, said: str, live: bool = False) -> tuple[str | None, dict[str, int]]:
+        if self._unsure:  # one of those may be the branch's tip all the same
+            ref = f"refs/heads/{self.branch}"
+            with contextlib.suppress(WorkerError):
+                now = git("ls-remote", self._url, ref, cwd=self._origin, url=self._url).split()
+                self._tip = now[0] if now and now[0] in self._unsure else self._tip
+                self._unsure.clear()
+        return _commit(
+            self._origin,
+            self._workspace,
+            self._tip,
+            self._folder,
+            self._item,
+            said,
+            self._hidden,
+            live,
+        )
+
+    def look(self) -> None:
+        """Save the folder when a snapshot is due. Nothing that goes wrong in it is more than a
+        line in the log: the next one, or the end, saves what this one did not."""
+        if time.monotonic() < self._due:
+            return
+        try:
+            said = self._snapshot()
+        except Exception:  # its text could name a file or hold a secret
+            said = "a snapshot of the results failed and was skipped"
+        print(f"sortyard-worker: {said}", flush=True)
+        self._due = time.monotonic() + SNAPSHOT_SECONDS
+
+    def _snapshot(self) -> str:
+        head, left = self._made(f"The command was running, at {self._commit}.", live=True)
+        trees = {
+            git("rev-parse", f"{at}^{{tree}}", cwd=self._origin) for at in (head, self._tip) if at
+        }
+        if head is None or len(trees) == 1:
+            return "a snapshot of the results found nothing new and was skipped"
+        slow = (f"http.lowSpeedTime={STALLED_SECONDS}", "http.lowSpeedLimit=1000")
+        self._unsure.append(head)
+        _pushed(self._url, self._origin, head, self.branch, self._tip, "-c", slow[0], "-c", slow[1])
+        self._tip = head
+        self._unsure.clear()
+        said = ", ".join(f"{number} ({why})" for why, number in left.items())
+        return "a snapshot of the results was saved" + (f"; left out: {said}" if said else "")
+
+    def keep(self, said: str) -> tuple[str | None, dict[str, int]]:
+        """The commit of the folder as the command left it, and the files left out by why."""
+        return self._made(said)
+
+    def publish(self, head: str) -> str:
+        return _publish(self._url, self._origin, head, self.branch, self._tip)
+
+
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the command to end, push its results whatever its exit code, and report."""
+    """Wait for the command to end, saving its results as it runs, push them whatever its exit
+    code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
     asked = json.loads(os.environ[COMMAND_ENV])["secrets"]
@@ -698,10 +886,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         why = UNCHECKED
     for name in names:  # no program started from here on has them
         os.environ.pop(name, None)
-    origin = state / entry.ORIGIN
-    commit, item = str(brief["commit"]), str(brief["item"])
+    commit, results = str(brief["commit"]), _Results(brief, work, state, hidden)
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
-    if _killed(work, told):
+    # Nothing that cannot be checked is saved, while the command runs or after.
+    if _killed(work, told, results.look if why != UNCHECKED else lambda: None):
         ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "stopped": bool(told)}
         print("sortyard-worker: the command's container was killed", flush=True)
         print_end(work, key)
@@ -721,18 +909,14 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     try:
         if why == UNCHECKED:
             raise WorkerError(why)
-        branch, tip = (state / BRANCH).read_text().split()
-        head, left = _commit(
-            origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden
-        )
+        head, left = results.keep(said)
         if left:
             each = [f"{number} ({reason})" for reason, number in left.items()]
             result.update(left_out_count=sum(left.values()), left_out=each)
             print(f"sortyard-worker: left out of the results: {', '.join(each)}", flush=True)
         if head is not None:
             why = REFUSED
-            url = str(brief["clone_url"])
-            result["results_branch"] = _publish(url, origin, head, branch, tip)
+            result["results_branch"] = results.publish(head)
             result["results_commit"] = head
     except Exception:  # its text could name a file or hold a secret: only `why` is said
         # Never a delivery without its results: a person decides, told why (R5).

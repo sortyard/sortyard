@@ -310,7 +310,8 @@ containers.
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
 new branch, the same name with `-r` added. With both refused the item stops at a decision that
 says the results were not kept, and the log says why. Sortyard never deletes a results branch: after
-a run that left a missing or empty folder it is still at "Run started", and the item names none. At
+a run that left a missing or empty folder, and had none saved or handed on before, it is still at
+"Run started", and the item names none. At
 most 50 MB is pushed, the smallest files first. Links, files over that and files holding a credential
 are left out. What `push` says and reports holds no file's name and no error's text: only fixed
 sentences, the exit code, the time, the results branch and commit, and how many files were left out
@@ -323,6 +324,28 @@ the kept log stores and with the time Kubernetes gives before each line, so neit
 cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its
 own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
 and only the pieces there that `command` sealed.
+
+**Results while it runs, and a restart** (sy-command-restart-from-results). Every 15 minutes while
+the command runs, `push` saves the results folder to the try's branch, with the same code, checks
+and limits as at the end. A snapshot that fails, or finds nothing new, is skipped, which the log
+says, and the command is never touched. A file that is being written may be saved half written: a
+program that wants to go on after a restart writes line by line and passes over a last line that is
+cut, or writes a file aside and renames it. A file that ends in the first part of a secret is left
+out of a snapshot like one that holds the whole.
+
+A person's `restart` goes on from the results of the try before it. The kernel puts that try's
+results branch and commit in the brief: the ones its report names or, for a try that died without
+one, the branch its `clone` named in its termination message, at its last snapshot. `clone` puts
+the results folder found there into the checkout, byte for byte (modes too, times not), before the
+command starts, and into the "Run started" commit of the new try's own branch, so nothing is lost
+when that try dies before its first snapshot. A try that made no branch is passed over for the one
+before it. What the files mean is the program's: Sortyard reads nothing in them, and a program that
+finds nothing in its folder starts from the beginning.
+
+When that branch cannot be read (deleted, moved, or no answer), or the Job before it is still there
+with nothing known of its results, the command does not start, and the item stops at a decision that
+says so. `restart` tries again; `restart` with `fresh: true` (requestItemChange) starts without
+earlier results, and later restarts do not go back past it.
 
 ## Built vs designed
 

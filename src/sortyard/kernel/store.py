@@ -28,6 +28,7 @@ from sortyard.kernel import scope as scopes
 from sortyard.kernel import trace_ids
 from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
+from sortyard.kernel.states import COMMAND, COMMAND_STATE
 
 Conn = psycopg.Connection[Any]
 Connect = Callable[[], Conn]
@@ -447,6 +448,35 @@ class Items:
                 yield
             finally:
                 conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+
+    def command_tries(self, tenant: str, item: str, dispatch: int) -> list[dict[str, Any]]:
+        """The tries of a command item before `dispatch`, the latest first
+        (sy-command-restart-from-results): each one's dispatch, what its Job's report says of it
+        (of a Job with several pods, one that names its results first; None: none is recorded),
+        and whether a person asked it to start `fresh`."""
+        with self._connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
+            return cursor.execute(
+                "SELECT r.dispatch, r.detail -> 'fresh' = 'true'::jsonb AS fresh, ("
+                "  SELECT a.doc -> 'after' FROM sortyard.audit_log AS a"
+                "   WHERE a.workspace_id = r.workspace_id AND a.action = 'report'"
+                "     AND a.doc -> 'object' ->> 'id' = r.item_id"
+                "     AND a.doc -> 'after' ->> 'stage' = %(stage)s"
+                # A Job is named for its dispatch (sortyard.lane.worker.job_name).
+                "     AND a.doc -> 'after' ->> 'job' LIKE '%%-' || r.dispatch"
+                "   ORDER BY a.doc -> 'after' ->> 'results_commit' IS NULL,"
+                "     a.doc -> 'after' ->> 'opened_commit' IS NULL, a.recorded_at DESC LIMIT 1"
+                "  ) AS report"
+                " FROM sortyard.item_run AS r"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.state = %(state)s"
+                "   AND r.dispatch < %(d)s ORDER BY r.sequence DESC",
+                {
+                    "w": tenant,
+                    "i": item,
+                    "d": dispatch,
+                    "stage": COMMAND,
+                    "state": COMMAND_STATE,
+                },
+            ).fetchall()
 
     def record_durations(self, repository: str, base: str, head: str, runs: Sequence[Any]) -> None:
         """Keep what the completed check runs `runs` (each with `id`, `name`, `seconds` and `at`,
