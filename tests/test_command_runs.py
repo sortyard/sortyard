@@ -24,7 +24,6 @@ import os
 import pathlib
 import re
 import shutil
-import sys
 import textwrap
 from collections.abc import Mapping
 from typing import Any
@@ -974,58 +973,43 @@ def past_deadline(result: dict[str, Any]) -> str:
 
 #: Its results, then its end by itself, exit 0, once it is let go on.
 WAITS = "mkdir out; echo x > out/x; while ! [ -e '{go}' ]; do sleep 0.01; done"
-#: Run by the command, beside it: holds the worker still while the command's end and the notice
-#: both come, in the order asked, so that the worker finds the two together.
-HOLDS = """
-import os, pathlib, select, signal, sys, time
-worker, command, go = int(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
-end = os.pidfd_open(command)
-time.sleep(0.5)  # the worker is waiting for the command by now
-os.kill(worker, signal.SIGSTOP)
-for what in sys.argv[4:]:
-    if what == "end":
-        go.touch()
-        select.select([end], [], [])
-    else:
-        os.kill(worker, signal.SIGTERM)
-os.kill(worker, signal.SIGCONT)
-"""
 
 
+@pytest.mark.parametrize("when", ["as it starts", "as the worker waits"])
 @pytest.mark.parametrize("order", ["end notice", "notice end"])
 def test_a_command_keeps_its_end_only_when_it_came_before_the_notice(
-    tmp_path: pathlib.Path, order: str
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str, when: str
 ) -> None:
-    """Both wait when the worker looks: which came first is told all the same."""
-    (tmp_path / "holds.py").write_text(HOLDS)
-    go = tmp_path / "go"
-    held = f"'{sys.executable}' '{tmp_path}/holds.py' $PPID $$ '{go}' {order} >&- 2>&- &"
-    result, bare = ran(tmp_path, f"{held} {WAITS.format(go=go)}")
+    """The worker finds the two together, whether it has done no more than start the command or
+    is about to look at the clock and wait: which came first is told all the same."""
+    what = {"end": "ended(child)", "notice": "os.kill(os.getpid(), signal.SIGTERM)"}
+    first, second = (what[name] for name in order.split())
+    code = (
+        "start, real, done = subprocess.Popen.__init__, time.monotonic, []\n"
+        "def both(child):\n"
+        "    done.append(child)\n"
+        "    two = {signal.SIGTERM, signal.SIGCHLD}\n"
+        "    mask = signal.pthread_sigmask(signal.SIG_BLOCK, two)\n"
+        f"    {first}\n"
+        f"    {second}\n"
+        "    signal.pthread_sigmask(signal.SIG_SETMASK, mask)\n"
+        "def init(self, *args, **more):\n"
+        "    start(self, *args, **more)\n"
+        "    def look():\n"
+        "        done or both(self)\n"
+        "        return real()\n"
+        f"    if {when == 'as it starts'}:\n"
+        "        both(self)\n"
+        "    time.monotonic = look\n"
+        "subprocess.Popen.__init__ = init\n"
+    )
+    patched(tmp_path, monkeypatch, "command", code)
+    result, bare = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
     kept = order == "end notice"
     assert result["exit_code"] == 0
     assert result["outcome"] == ("completed" if kept else "command-failed")
     assert past_deadline(result) == ("completed" if kept else "command-limit")
     assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
-
-
-@pytest.mark.parametrize("order", ["end notice", "notice end"])
-def test_an_end_and_a_notice_as_the_command_starts_are_told_apart(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str
-) -> None:
-    """Both come before the worker has done anything more than start the command."""
-    what = {"end": "ended(self)", "notice": "os.kill(os.getpid(), signal.SIGTERM)"}
-    first, second = (what[name] for name in order.split())
-    code = (
-        "real = subprocess.Popen.__init__\n"
-        "def init(self, *args, **more):\n"
-        f"    real(self, *args, **more)\n    {first}\n    {second}\n"
-        "subprocess.Popen.__init__ = init\n"
-    )
-    patched(tmp_path, monkeypatch, "command", code)
-    result, _ = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
-    kept = order == "end notice"
-    assert result["exit_code"] == 0
-    assert past_deadline(result) == ("completed" if kept else "command-limit")
 
 
 def test_a_command_that_ended_as_its_limit_came_keeps_its_end(

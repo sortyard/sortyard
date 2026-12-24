@@ -403,7 +403,8 @@ class _Ends:
     watches that itself before it becomes the command (`watched`), so none of it is missed.
 
     Any signal this process takes up lists the signalfd for a moment, so SIGCHLD keeps its
-    default, which the kernel drops at once: a handler for it would blur the order."""
+    default, which the kernel drops at once: a handler for it would blur the order. A pod is
+    sent no other signal but the SIGKILL that ends all."""
 
     def __init__(self, libc: ctypes.CDLL) -> None:
         self._mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
