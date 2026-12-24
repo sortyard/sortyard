@@ -1535,26 +1535,79 @@ def binds_model_credential(config: WorkerConfig, name: str, secret: str, key: st
     )
 
 
+def source_names(config: WorkerConfig, variable: str) -> frozenset[str]:
+    """Every name this deployment knows the Secret and key `variable` is read from by: the
+    variable, the key, and each other name (a mapping's, or a model credential's by default)
+    read from that same Secret and key. What a credential is, is judged by all of them (R1: by
+    Secret reference), never by the one name a template happens to declare."""
+    source = tuple(config.secret_ref(variable))
+    known = {n for n in {*MODEL_NAMES, *config.secrets} if tuple(config.secret_ref(n)) == source}
+    return frozenset({variable, source[1], *known})
+
+
+#: The words of `MODEL_WORDS` that name one harness's vendor (`of_another_harness`).
+HARNESS_WORDS: Mapping[str, frozenset[str]] = {
+    "claude": frozenset({"claude", "anthropic"}),
+    "codex": frozenset({"codex", "openai", "gpt"}),
+}
+
+
+def of_another_harness(config: WorkerConfig, provider: str, variable: str) -> bool:
+    """Whether `variable` is read from a model credential of another harness than `provider`'s,
+    under any alias (`source_names`). Another harness's subscription login always is, whatever
+    else reads it. An API key the deployment maps one of this provider's own model credential
+    names to is this provider's (a gateway key both use). Any other is the harness's its key
+    names; else its Secret; else its aliases. A provider of no known harness has no other."""
+    if provider not in HARNESS_WORDS:
+        return False
+    own = HARNESS_WORDS[provider]
+    others = frozenset[str]().union(*(w for h, w in HARNESS_WORDS.items() if h != provider))
+    names = source_names(config, variable)
+    if any(others & set(_words(n)) for n in names & providers.SUBSCRIPTION_ENV):
+        return True
+    if variable in MODEL_NAMES and others & set(_words(variable)):
+        return True
+    if any(own & set(_words(n)) for n in names & MODEL_NAMES):
+        return False
+    secret, key = config.secret_ref(variable)
+    for said in ({key}, {secret}, names):
+        words = {word for name in said for word in _words(name)}
+        if words & (own | others):
+            return not words & own
+    return False
+
+
+def may_use_endpoints(config: WorkerConfig, variable: str) -> bool:
+    """Whether a Job on the declared credential `variable` may keep the endpoint variables
+    (`providers.ENDPOINTS`): only on what is known to be an API key, by any name its Secret and
+    key is read under (`source_names`) or its Secret's, and is no subscription's login under
+    any. One nothing names an API key may be a login: it never goes through a gateway."""
+    names = source_names(config, variable)
+    if names & providers.SUBSCRIPTION_ENV:
+        return False
+    if names & MODEL_NAMES:
+        return True
+    words = [_words(n) for n in (*names, config.secret_ref(variable)[0])]
+    return any("apikey" in w or ("api", "key") in pairwise(w) for w in words)
+
+
 def declared_credential(config: WorkerConfig, provider: str, secrets: Sequence[str]) -> str | None:
     """The one variable of a provider template's `secrets` that is its model credential (R1),
     given to a Job whose stage run runs on its provider's declared secrets: the first listed, as
     a template's `credentials` are in order of preference, of those the provider's harness reads
     its credential from (`noncode_binding`); else of those that give a model credential under
-    another name (MODEL_API_KEY, an alias) and not another harness's. None: it declares none."""
-    if own := noncode_binding({"provider": provider, "secrets": secrets}):
+    another name (MODEL_API_KEY, an alias). Never one read from another harness's credential,
+    under any name (`of_another_harness`), nor an endpoint. None: it declares none."""
+    usable = [
+        v
+        for v in secrets
+        if v not in providers.ENDPOINTS and not of_another_harness(config, provider, v)
+    ]
+    if own := noncode_binding({"provider": provider, "secrets": usable}):
         return own[0]
-    foreign: set[str] = set()
-    if provider in providers.KINDS:
-        for harness in providers.HARNESSES:
-            if harness != provider:
-                foreign |= model_variables(providers.store_kinds(harness))
-        if provider != "codex":
-            foreign |= {CODEX_LOGIN, "CODEX_ACCESS_TOKEN"}
-    for variable in secrets:
-        secret, key = config.secret_ref(variable)
-        if not {variable, key} & foreign and binds_model_credential(config, variable, secret, key):
-            return variable
-    return None
+    return next(
+        (v for v in usable if binds_model_credential(config, v, *config.secret_ref(v))), None
+    )
 
 
 def runs_on_declared(config: WorkerConfig, provider: str) -> bool:
@@ -2339,9 +2392,10 @@ def manifest(
     ]
     # The kind of the slot the attempt runs on, from `resolved`: a credential withheld
     # (`delivered`) keeps its slot there, and still keeps the endpoints off a subscription.
-    # A declared subscription login is a subscription too, by its name or the key it reads.
+    # A declared credential not known to be an API key is taken for a subscription too, by every
+    # name its Secret and key is read under here (`may_use_endpoints`).
     slot_kind = str(resolved.get("slot", "")).rpartition("/")[0]
-    if own and {own, config.secret_ref(own)[1]} & providers.SUBSCRIPTION_ENV:
+    if own and not may_use_endpoints(config, own):
         slot_kind = providers.SUBSCRIPTION_STORE
     passes = functools.partial(may_pass, config, clean=clean, store_kind=slot_kind)
     lane_secrets: list[dict[str, Any]] = [

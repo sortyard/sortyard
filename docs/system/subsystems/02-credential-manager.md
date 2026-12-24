@@ -265,6 +265,9 @@ A run on a provider whose template lists no stored kind but declares secrets of 
 (`runs_on_declared`) resolves to no credential and no reason, and its Job runs on those declared
 secrets. Of the lane's and the template's entries that read a model credential source, `manifest`
 passes the provider's own one alone (`declared_credential`), and no whole-Secret import (R1).
+What a declared secret is, is judged by every name its Secret and key is read under
+(`source_names`): another harness's credential is never chosen (`of_another_harness`), and the
+endpoint variables stay only with one known to be an API key (`may_use_endpoints`).
 A pin, or a principal who may not start the stage, still stops it.
 
 ### Claude sign-in

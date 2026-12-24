@@ -571,7 +571,10 @@ credential of those kinds is out of quota, until the first one is back. Writing 
 again ends that wait at once. A template that names no `credentials` never runs on a stored one:
 its Jobs run on its `secrets`, whoever asked for the item or changed it. When a person or an
 acting identity asked, the Job gets one model credential, the first of those `secrets` that is
-its provider's, and no other from the lane or the template (nor any `envFrom` import). A
+its provider's, and no other from the lane or the template (nor any `envFrom` import). A secret
+read from the same Secret and key as another provider's login is that provider's, under any name.
+The endpoint variables (`ANTHROPIC_BASE_URL` and the like) stay with that credential only when a
+name, its Secret or its key says it is an API key; with a subscription's login they never do. A
 credential pinned for a stage or an item must be of a kind the template names; otherwise the
 stage stops with `pin_unsupported`. Settings › API keys shows which keys are out of quota and
 until when. With no credential stored, Jobs run on the lane secrets as before.

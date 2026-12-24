@@ -35,6 +35,15 @@ CROWDED = (
     '[secrets]\nLLM_KEY = { secret = "models", key = "api-key" }\n'
     'TRACE = { secret = "trace-settings", key = "level" }\n'
 )
+#: A codex template whose login is declared under an alias, beside a gateway's endpoint.
+ALIASED = (
+    'secrets = ["LOGIN_DATA", "OPENAI_BASE_URL"]\n'
+    '[secrets]\nLOGIN_DATA = { secret = "worker-login", key = "data" }\n'
+    'CODEX_AUTH_JSON = { secret = "worker-login", key = "data" }\n'
+    'OPENAI_BASE_URL = { secret = "trace-settings", key = "level" }\n'
+)
+#: One that declares, under the same alias, what is the deployment's Claude login.
+FOREIGN = ALIASED.replace("CODEX_AUTH_JSON", "CLAUDE_CODE_OAUTH_TOKEN")
 KINDS = (
     'credentials = ["byos/codex"]\n'
     'credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }\n'
@@ -67,6 +76,7 @@ def _changed(
             w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
             w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": "the-declared-login"})
             w.cluster.add_secret("trace-settings", {"level": "debug"})
+            w.cluster.add_secret("worker-login", {"data": "a-login"})
             build = agent_command(w.root, "commit:feature.txt", "build")
             review = agent_command(w.root, "review", "review")
             config = w.root / "worker.toml"
@@ -187,6 +197,18 @@ def test_case_1_a_changed_items_review_runs_on_the_providers_declared_secret(
 
 
 @requires_postgres
+def test_case_1_a_login_declared_under_an_alias_never_goes_through_a_gateway(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CASE 1 with the Codex login declared as LOGIN_DATA: the review Job runs on it alone, and
+    the endpoint variable the template configures is left off, as beside CODEX_AUTH_JSON."""
+    seen = _changed(tmp_path, monkeypatch, capsys, ALIASED)
+    assert seen["agent"] is not None, seen["left"]
+    assert _models(seen) == ["LOGIN_DATA=worker-login"]
+    assert "OPENAI_BASE_URL" not in {e["name"] for e in seen["agent"]["env"]}
+
+
+@requires_postgres
 def test_case_2_a_provider_configured_for_the_stored_kind_uses_it(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -213,6 +235,18 @@ def test_case_3_a_provider_with_no_kind_and_no_declared_secret_stops_with_the_re
         " kernel.worker.providers.codex runs on none of that kind"
     )
     assert seen["run"]["credential_id"] == STORED, seen["run"]
+
+
+@requires_postgres
+def test_case_3_another_providers_login_under_an_alias_is_no_declared_secret(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CASE 3: all the codex template declares is read where the deployment keeps its Claude
+    login: no review Job is given it, and the item stops for a person with the reason."""
+    seen = _changed(tmp_path, monkeypatch, capsys, FOREIGN)
+    assert seen["agent"] is None
+    assert seen["left"]["state"] == "decision", seen["left"]
+    assert "kernel.worker.providers.codex runs on none of that kind" in seen["stop"]
 
 
 @requires_postgres

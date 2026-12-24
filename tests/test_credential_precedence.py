@@ -808,6 +808,95 @@ def test_the_one_declared_model_credential_of_a_template(
     assert worker.runs_on_declared(config, provider) == (one is not None)
 
 
+LOGIN = ("worker-login", "data")
+
+
+@pytest.mark.parametrize(
+    ("provider", "declares", "mapped", "one"),
+    [
+        # Another provider's login under a neutral alias, and under this provider's own name.
+        ("claude", "LOGIN_DATA", {"CODEX_AUTH_JSON": LOGIN, "LOGIN_DATA": LOGIN}, False),
+        ("claude", "LOGIN_DATA", {"CODEX_ACCESS_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
+        ("claude", "LOGIN_DATA", {"OPENAI_API_KEY": LOGIN, "LOGIN_DATA": LOGIN}, False),
+        ("codex", "LOGIN_DATA", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
+        ("codex", "LOGIN_DATA", {"ANTHROPIC_AUTH_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
+        ("claude", "ANTHROPIC_API_KEY", {"CODEX_AUTH_JSON": LOGIN, "ANTHROPIC_API_KEY": LOGIN}, 0),
+        ("claude", "MODEL_API_KEY", {"MODEL_API_KEY": ("codex-auth-json", "CODEX_AUTH_JSON")}, 0),
+        # The default place of another provider's credential, mapped by nothing but the alias.
+        ("claude", "LOGIN_DATA", {"LOGIN_DATA": ("codex-auth-json", "CODEX_AUTH_JSON")}, False),
+        # Named for the other provider by its Secret, its key or another alias only.
+        ("claude", "LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, False),
+        ("claude", "LLM_KEY", {"LLM_KEY": ("models", "codex")}, False),
+        ("claude", "LLM_KEY", {"LLM_KEY": ("models", "k"), "CODEX_KEY": ("models", "k")}, False),
+        # An endpoint is no credential, wherever it is read from.
+        ("claude", "ANTHROPIC_BASE_URL", {"ANTHROPIC_BASE_URL": ("models", "url")}, False),
+        # This provider's own, under an alias; and a key the deployment gives both.
+        ("codex", "LOGIN_DATA", {"CODEX_AUTH_JSON": LOGIN, "LOGIN_DATA": LOGIN}, True),
+        ("claude", "LLM_KEY", {"LLM_KEY": ("models", "anthropic")}, True),
+        (
+            "claude",
+            "ANTHROPIC_API_KEY",
+            {"ANTHROPIC_API_KEY": ("models", "k"), "OPENAI_API_KEY": ("models", "k")},
+            True,
+        ),
+    ],
+)
+def test_a_declared_secret_is_judged_by_what_it_reads_not_by_its_name(
+    provider: str, declares: str, mapped: dict[str, tuple[str, str]], one: bool
+) -> None:
+    """R1: a template never runs on another provider's credential, whatever alias it declares."""
+    from sortyard.lane import worker
+
+    config = worker.WorkerConfig(
+        agents={}, providers={provider: worker.Provider(["agent"], [declares])}, secrets=mapped
+    )
+    assert worker.declared_credential(config, provider, [declares]) == (declares if one else None)
+    assert worker.runs_on_declared(config, provider) == bool(one)
+
+
+@pytest.mark.parametrize(
+    ("declares", "mapped", "kept"),
+    [
+        ("LOGIN_DATA", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
+        ("MODEL_API_KEY", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "MODEL_API_KEY": LOGIN}, False),
+        ("ANTHROPIC_API_KEY", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "ANTHROPIC_API_KEY": LOGIN}, 0),
+        ("LOGIN_DATA", {"LOGIN_DATA": ("shared", "CLAUDE_CODE_OAUTH_TOKEN")}, False),
+        ("CLAUDE_CODE_OAUTH_TOKEN", {}, False),
+        ("LOGIN_DATA", {"LOGIN_DATA": ("claude-login", "data")}, False),  # not known to be a key
+        ("ANTHROPIC_API_KEY", {}, True),
+        ("LLM", {"LLM": ("models", "api-key")}, True),
+        ("LLM", {"LLM": ("models", "k"), "MODEL_API_KEY": ("models", "k")}, True),
+    ],
+)
+def test_a_declared_subscription_never_goes_through_the_lanes_gateway(
+    declares: str, mapped: dict[str, tuple[str, str]], kept: bool
+) -> None:
+    """R1: the endpoint variables, the lane's plain one and the template's Secret-backed one,
+    stay only beside an API key; a subscription's login under any alias gets neither."""
+    from sortyard.lane import worker
+    from tests.worker_harness import LANE
+
+    secrets = [declares, "ANTHROPIC_BEDROCK_BASE_URL"]
+    config = worker.WorkerConfig(
+        agents={},
+        providers={"claude": worker.Provider(["claude"], secrets)},
+        secrets={**mapped, "ANTHROPIC_BEDROCK_BASE_URL": ("gateway-settings", "url")},
+    )
+    one = worker.declared_credential(config, "claude", secrets)
+    assert one == declares
+    chosen = {"provider": "claude", "agent": ["claude"], "secrets": secrets, "declared": one}
+    lane = dataclasses.replace(LANE, env={"ANTHROPIC_BASE_URL": "https://gateway.test"})
+    clean = worker.label_check(lambda secret: {})
+    job = worker.manifest("job", lane, config, 600, {}, chosen, clean)
+    (agent,) = [
+        c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == worker.AGENT
+    ]
+    given = {e["name"] for e in agent["env"]}
+    assert worker.model_bindings(job, config) == [declares]
+    ends = {"ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL"}
+    assert given & ends == (ends if kept else set())
+
+
 @pytest.mark.parametrize("label", ["none", "credential", "unreadable"])
 def test_a_job_on_a_declared_credential_is_given_that_one_alone(label: str) -> None:
     """R1: a Job on its provider's declared login: no other model credential, no endpoint
