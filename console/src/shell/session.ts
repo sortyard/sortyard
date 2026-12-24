@@ -1,3 +1,5 @@
+import { consoleSegments, isBindLink } from "../views/runtime";
+
 // A person signed in through the identity provider holds the session as an HttpOnly cookie the
 // console never sees (sortyard.api.signin). A break-glass API token lives in sessionStorage only:
 // never a URL, localStorage or a log.
@@ -257,4 +259,49 @@ export async function fetchProjects(workspaceId: string): Promise<ItemProject[]>
     `/v1/workspaces/${encodeURIComponent(workspaceId)}/item-projects`,
   );
   return body.items;
+}
+
+// Where the person was when they went to the identity provider: its callback always lands on
+// /console/, so the address waits here, for one sign-in in this tab.
+const PLACE_KEY = "sortyard.place";
+
+// The console's root names no page: it is where the callback lands.
+const atFrontPage = (): boolean =>
+  /^\/console\/?$/.test(window.location.pathname) && consoleSegments()?.length === 0;
+
+/** An address's path and fragment when it may be kept: only under /console/, and never the secret
+ * id of a bind link (its fragment, or `notify/<id>`), else null. */
+function placeOf(url: URL): string | null {
+  if (url.origin !== window.location.origin || !url.pathname.startsWith("/console/")) return null;
+  if (isBindLink(url)) return url.pathname;
+  // The path is checked too when the fragment is the route: an internal link followed from
+  // `notify/<id>` leaves the id in the path.
+  for (const segments of [consoleSegments(url), consoleSegments({ pathname: url.pathname, hash: "" })])
+    if (segments === null || (segments[0] === "notify" && segments.length > 1)) return null;
+  return url.pathname + url.hash;
+}
+
+/** Called as the identity provider's sign-in form is sent. On the front page an earlier place is
+ * kept: a refused sign-in comes back there, and the next try still leads to it. */
+export function rememberPlace(): void {
+  if (atFrontPage()) return;
+  const place = placeOf(new URL(window.location.href));
+  if (place === null) sessionStorage.removeItem(PLACE_KEY);
+  else sessionStorage.setItem(PLACE_KEY, place);
+}
+
+/** After a successful startup check: back to the remembered place, once. An address other than the
+ * front page was opened on purpose and stays. */
+export function returnToPlace(): void {
+  const stored = sessionStorage.getItem(PLACE_KEY);
+  sessionStorage.removeItem(PLACE_KEY);
+  if (stored === null || !atFrontPage() || !URL.canParse(stored, window.location.origin)) return;
+  const place = placeOf(new URL(stored, window.location.origin));
+  if (place !== null) window.history.replaceState(null, "", place);
+}
+
+/** Signing out on purpose: the next sign-in opens the front page. */
+export function leavePlace(): void {
+  sessionStorage.removeItem(PLACE_KEY);
+  if (window.location.pathname.startsWith("/console/")) window.history.replaceState(null, "", "/console/");
 }

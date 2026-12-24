@@ -280,7 +280,7 @@ open (SORTYARD-307).
 | Failure | API | Console | Board |
 |---|---|---|---|
 | No bundle in the install | `/console/` answers `console_not_built` | no console | no |
-| Not signed in, or session expired | 401 on `GET /v1/session` | sign-in screen; "Your session is no longer valid" after expiry | no |
+| Not signed in, or session expired | 401 on `GET /v1/session` | sign-in screen; "You were signed out. Sign in and you will be back where you were." after expiry; the sign-in returns to the page that was open | no |
 | API or database unreachable | network error, timeout or 5xx | "unavailable" with Retry and Sign out; the token is kept | no |
 | Cookie changed to another person's session | 401 `session_changed` | signs out | no |
 | `listViews` fails | its status | only Overview and Settings in the navigation | no |

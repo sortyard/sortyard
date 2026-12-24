@@ -294,7 +294,7 @@ its bound principal (`run_id`).
 | Failure | API | Console | Board |
 |---|---|---|---|
 | No token or cookie | 401 `unauthenticated` | sign-in screen | no |
-| Unknown, expired or revoked token; member removed | 401 `unauthenticated` | "Your session is no longer valid" and the sign-in screen | no |
+| Unknown, expired or revoked token; member removed | 401 `unauthenticated` | "You were signed out. Sign in and you will be back where you were." and the sign-in screen | no |
 | Cookie write without the console header | 403 `csrf` | no (the console always sends it) | no |
 | Cookie now holds another person's session | 401 `session_changed` | signs out | no |
 | Role not in the operation's roles | 403 `role`, naming the permitted roles | the read fails in its view | no |
