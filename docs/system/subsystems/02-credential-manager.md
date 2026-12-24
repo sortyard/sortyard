@@ -264,8 +264,8 @@ personal credential or another workspace's to such a Job.
 A run on a provider whose template lists no stored kind but declares secrets of its own
 (`runs_on_declared`) resolves to no credential and no reason, and its Job runs on those declared
 secrets. Of the lane's and the template's entries that read a model credential source, `manifest`
-passes the provider's own one alone (`declared_credential`), and no whole-Secret import (R1). A pin, or a principal who may not start the stage,
-still stops it.
+passes the provider's own one alone (`declared_credential`), and no whole-Secret import (R1).
+A pin, or a principal who may not start the stage, still stops it.
 
 ### Claude sign-in
 
