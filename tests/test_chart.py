@@ -23,11 +23,11 @@ from sortyard import secrets
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import policy
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
-from sortyard.lane.worker import WorkerConfig, manifest
+from sortyard.lane.worker import Keep, WorkerConfig, kept_claim, manifest
 from sortyard.secrets.kubernetes import KubernetesCredentialStore, namespace_of
 from sortyard.secrets.slots import secret_names
 from sortyard.services import feeder, kernel, red_main
-from sortyard.services.api import load_lanes
+from sortyard.services.api import Config, load_lanes
 from tests import pg
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import PEM
@@ -796,6 +796,7 @@ NAMED_RESOURCES = {
     ("", "pods"),
     ("", "pods/log"),
     ("", "configmaps"),
+    ("", "persistentvolumeclaims"),
     ("", "secrets"),
 }
 
@@ -1485,6 +1486,27 @@ def test_the_worker_configuration_names_every_secret_the_release_itself_reads(
     assert least == frozenset({"github-app", "sy-sortyard-postgres"})
 
 
+def test_a_named_storage_class_reaches_the_worker_configuration_and_admission(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-command-runs-resume: the kernel makes a kept volume of it, and the API then admits
+    `keep`; by default no class is named, and neither does."""
+
+    def read(**keep: str) -> tuple[Keep | None, bool]:
+        docs = render(*kernel_values(tmp_path, workers={"keep": keep}))
+        deploy = named(docs, "Deployment", "sy-sortyard-api")
+        given = env_of(container_of(deploy, "api"))
+        env = {name: entry["value"] for name, entry in given.items() if "value" in entry}
+        return kernel.worker_config(worker_toml(docs)).keep, Config.from_env(env).command_keep
+
+    assert read() == (None, False)
+    assert read(storageClass="fast") == (Keep("fast", "10Gi"), True)
+    assert read(storageClass="fast", size="500Mi") == (Keep("fast", "500Mi"), True)
+    for size, why in (("", "size is required"), ("lots", "not a quantity")):
+        keep = {"storageClass": "fast", "size": size}
+        assert why in render_fails(*kernel_values(tmp_path, workers={"keep": keep}))
+
+
 def test_more_github_apps_that_overlap_or_lack_a_key_fail_the_render(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1581,6 +1603,11 @@ def exercised_port() -> set[tuple[str, str, str]]:
         assert "a line" in (jobs.logs("sy-one-2", {}, 1024) or {})["agent"]
         jobs.delete_secret("sy-one-2")
         collect_delete(jobs, "sy-one-2")
+        claim = kept_claim("ws", "one", Keep("fast", "1Gi"))
+        jobs.keep_volume(claim)
+        jobs.keep_volume(claim)  # there already: read
+        for volume in jobs.kept_volumes():
+            jobs.delete_volume(volume)
         assert cluster.violations == []
         exchanges = list(cluster.exchanges)
     # That was the whole port: every operation its contract fragment holds was made.

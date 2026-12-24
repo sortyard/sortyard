@@ -8,6 +8,7 @@ first argument says, so a test can assert on what the real entry point handed it
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -15,7 +16,7 @@ import pathlib
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from sortyard.kernel.capabilities import Lane, load
@@ -906,12 +907,15 @@ def run_command_job(
     token: str = TOKEN,
     *,
     forward: Callable[[str, str], None] | None = None,
+    volumes: pathlib.Path | None = None,
 ) -> tuple[int, str]:
     """Run a command item's Job (sy-command-runs) as its pod would, through the real entry point:
     the steps its manifest `job` names, each with the variables the manifest gives that container
     beyond the pod's directories (a Secret's read with `secret`, as that container starts), and
     nothing of ours. As `run_worker` returns; the command's container's own exit status is left
-    in `root`/agent-exit."""
+    in `root`/agent-exit. A volume the manifest claims is the folder of the claim's name in
+    `volumes`, where it is mounted only while a container that mounts it runs: over a folder that
+    is there, as a kubelet mounts one."""
     trusted, untrusted = worker_env(root, brief, token)
     del untrusted["MODEL_API_KEY"], untrusted["SORTYARD_BRIEF"], untrusted["SORTYARD_RESULT"]
     pod = job["spec"]["template"]["spec"]
@@ -926,7 +930,9 @@ def run_command_job(
             elif entry["name"] == "SORTYARD_COMMAND":
                 env[entry["name"]] = entry["value"].replace("$$", "$")
         argv = [sys.executable, "-m", "sortyard.services.worker", step]
-        done = _streamed(argv, env, None, functools.partial(forward or _unread, container["name"]))
+        each = functools.partial(forward or _unread, container["name"])
+        with _mounted(root, pod, container, volumes):
+            done = _streamed(argv, env, None, each)
         assert token not in done.stdout, f"{step} printed the token"
         if container["name"] == "agent":
             code = done.returncode
@@ -936,6 +942,32 @@ def run_command_job(
         if status != 0:
             break
     return status, text
+
+
+@contextlib.contextmanager
+def _mounted(
+    root: pathlib.Path,
+    pod: Mapping[str, Any],
+    container: Mapping[str, Any],
+    volumes: pathlib.Path | None,
+) -> Iterator[None]:
+    """The claimed volumes `container` mounts, each at its path below the pod's /work."""
+    claims = {v["name"]: v.get("persistentVolumeClaim") for v in pod["volumes"]}
+    at: list[pathlib.Path] = []
+    for mount in container["volumeMounts"]:
+        if claim := claims[mount["name"]]:
+            assert volumes is not None, "the test gives no volumes"
+            path = root / pathlib.Path(mount["mountPath"]).relative_to("/")
+            assert path.is_dir() and not path.is_symlink(), f"{path}: no folder to mount on"
+            path.rename(path.with_name(f"{path.name}-hidden"))
+            path.symlink_to(volumes / claim["claimName"])
+            at.append(path)
+    try:
+        yield
+    finally:
+        for path in at:
+            path.unlink()
+            path.with_name(f"{path.name}-hidden").rename(path)
 
 
 def _unread(step: str, line: str) -> None:

@@ -319,7 +319,9 @@ State table and ledger from SORTYARD-159 **Done** and SORTYARD-160 **Done**.
 **Built: the command workflow** (sy-command-runs). A project that follows `command-stage` admits a
 spec with `workflow: command` and a `command` object: `argv` (a list, no shell), `ref` (a branch
 or full commit id, the item's base by default), `limit` (minutes, 1 to 1440, required), `secrets`
-(names the lane's file declares) and `results` (one folder, `out` by default). Admission records
+(names the lane's file declares), `results` (one folder, `out` by default) and `keep` (true: the
+item keeps its checkout's `.run` across restarts; refused, 422 `no-keep`, where the install names
+no storage class). Admission records
 the commit `ref` names as `command.commit`, read by the kernel service through the engine
 ([`command_ref`](../../../src/sortyard/kernel/command_ref.py)), as the API holds no GitHub
 credential: a ref that names nothing is refused (422 `unknown-ref`), and one that cannot be read

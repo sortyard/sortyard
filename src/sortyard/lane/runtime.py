@@ -155,6 +155,7 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
+from sortyard.lane.kept import KeptVolumes
 from sortyard.lane.traces import JobTraces, Metrics, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
@@ -319,6 +320,8 @@ class Runtime:
     #: The commit a ref names in a repository: what admission asks for a command item
     #: (sy-command-runs), as the API holds no GitHub credential.
     commit_of: command_ref.Resolve | None = None
+    #: Deletes the volumes of command items that are due (sy-command-runs-resume), once a pass.
+    kept: KeptVolumes | None = None
 
     def register(self, registry: Registry) -> None:
         register(
@@ -333,6 +336,8 @@ class Runtime:
             ticks.append(self.sweep)
         if self.watch is not None:
             ticks.append(self.watch.run_pass)
+        if self.kept is not None:
+            ticks.append(self.kept.run_pass)
 
         def tick() -> None:
             failed: Exception | None = None
@@ -1192,6 +1197,14 @@ def build(
         watch,
         scheduler.sweep,
         repository.commit_of,
+        KeptVolumes(
+            jobs,
+            connect,
+            items.serial,
+            pinned_table,
+            configured=config.keep is not None,
+            clock=clock,
+        ),
     )
 
 

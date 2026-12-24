@@ -352,6 +352,8 @@ class FakeCluster:
                     )
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
+            if resource == "persistentvolumeclaim":  # answered with the claim, as documented
+                return 200, copy.deepcopy(current)
             return self._status(200, "", "")
         if method == "PATCH" and json_patch:
             # A JSON patch (RFC 6902) of a Secret's labels, annotations and data, as the API
@@ -651,8 +653,9 @@ class FakeCluster:
             if kind == resource
             and all((found["metadata"].get("labels") or {}).get(k) == v for k, v in wanted.items())
         ]
-        kind = {"pod": "PodList", "job": "JobList"}[resource]
-        version = "v1" if resource == "pod" else "batch/v1"
+        claims = {"persistentvolumeclaim": "PersistentVolumeClaimList"}
+        kind = {"pod": "PodList", "job": "JobList", **claims}[resource]
+        version = "batch/v1" if resource == "job" else "v1"
         return {"kind": kind, "apiVersion": version, "metadata": {}, "items": items}
 
     def _remove(self, resource: str, name: str, *, cascade: bool = True) -> None:
@@ -730,6 +733,9 @@ class FakeCluster:
                             missing.append(
                                 f"secret {volume['secret']['secretName']} key {item['key']}"
                             )
+                claim = (volume.get("persistentVolumeClaim") or {}).get("claimName")
+                if claim and ("persistentvolumeclaim", claim) not in self.objects:
+                    missing.append(f"persistentvolumeclaim {claim}")
             for container in [*spec.get("initContainers", ()), *spec["containers"]]:
                 for variable in container.get("env") or ():
                     ref = (variable.get("valueFrom") or {}).get("secretKeyRef")

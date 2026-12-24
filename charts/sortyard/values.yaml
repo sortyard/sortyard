@@ -350,6 +350,13 @@ kernel:
     # false: the server's certificate is verified against the image's trust store, and the
     # Secret needs no `ca.crt`.
     clusterCA: true
+    # The volume of a command item whose spec asks for `keep: true`: one per item, mounted at
+    # its checkout's .run and kept across its restarts. It is deleted when the item is
+    # delivered, or 14 days after the item last ran.
+    keep:
+      # A storage class of the cluster the Jobs run in. Empty: `keep` is refused at admission.
+      storageClass: ""
+      size: 10Gi
   resources:
     requests:
       cpu: 50m

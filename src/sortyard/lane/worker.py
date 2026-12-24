@@ -144,6 +144,9 @@ from sortyard.lane.jobs import (
     DISPATCH_LABEL,
     ITEM_LABEL,
     JOB_LABEL,
+    KEPT_ITEM,
+    KEPT_LABEL,
+    KEPT_TENANT,
     RESULT_CONTAINER,
     RUNNING,
     SUCCEEDED,
@@ -197,6 +200,13 @@ COMMAND_CHECK_ENV = "SORTYARD_CHECK_SECRET_"
 #: The memory a command Job's `seal` volume may take: the command's container hands push, there and
 #: sealed, the last part of its log (R10).
 COMMAND_SEAL_SIZE = "8Mi"
+#: Where a command item that asks for `keep` finds its own volume (sy-command-runs-resume): the
+#: folder `states.COMMAND_KEEP` of the checkout, which `clone` makes. Only the command's container
+#: mounts it.
+COMMAND_KEEP_DIR = f"/work/clone/{states.COMMAND_KEEP}"
+#: The group that owns the volume, as the pod's `fsGroup`: a new volume is root's, and the
+#: command runs as a user who is not.
+COMMAND_KEEP_GROUP = 10001
 NONCODE_OWNERS: Mapping[str, str] = {
     DRAFT: states.AUTHOR_OWNER,
     DELIVERY_REVIEW: states.DELIVERY_REVIEWER_OWNER,
@@ -1118,6 +1128,20 @@ def with_lessons(made: Mapping[str, Any], block: str | None) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class Keep:
+    """The volume a command item with `keep` gets: its storage class and size (a quantity)."""
+
+    storage_class: str
+    size: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?", self.storage_class):
+            raise ValueError("keep.storage-class is the name of a storage class")
+        if not re.fullmatch(r"[1-9][0-9]*([kMGTP]|[KMGTP]i)?", self.size):
+            raise ValueError("keep.size is a quantity of storage, 10Gi say")
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
 
@@ -1152,6 +1176,9 @@ class WorkerConfig:
     # passwords and the like, as the chart renders them. No command is given any key of one (R1).
     # None: this deployment does not say, and then no command is given a Secret at all.
     own_secrets: frozenset[str] | None = None
+    # The volume of a command item that asks for `keep` (sy-command-runs-resume). None: this
+    # install names no storage class, and no such item is run (admission refuses it first).
+    keep: Keep | None = None
 
     def __post_init__(self) -> None:
         have = {m for m, a in self.agents.items() if a}
@@ -1470,6 +1497,34 @@ def job_name(tenant: str, item: str, dispatch: int) -> str:
 def item_label(tenant: str, item: str) -> str:
     """What every Job of one item of one tenant is labelled with."""
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
+
+
+def kept_volume(tenant: str, item: str) -> str:
+    """The name of the volume an item keeps: its own alone, as an item's id is never used again."""
+    return f"sy-keep-{item_label(tenant, item)}"
+
+
+def kept_claim(tenant: str, item: str, keep: Keep) -> dict[str, Any]:
+    """The claim of the item's own volume. No Job owns it: it goes only by the rule of
+    `sortyard.lane.kept`."""
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": kept_volume(tenant, item),
+            "labels": {
+                "app.kubernetes.io/managed-by": "sortyard",
+                KEPT_LABEL: "true",
+                ITEM_LABEL: item_label(tenant, item),
+            },
+            "annotations": {KEPT_TENANT: tenant, KEPT_ITEM: item},
+        },
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "storageClassName": keep.storage_class,
+            "resources": {"requests": {"storage": keep.size}},
+        },
+    }
 
 
 def agent_seconds(deadline: int) -> int:
@@ -2291,6 +2346,7 @@ def command_manifest(
     command: Mapping[str, Any],
     labels: Mapping[str, str] | None = None,
     clean: Clean | None = None,
+    volume: str | None = None,
 ) -> dict[str, Any]:
     """The Job of a command item (sy-command-runs): every worker Job's pod (`manifest`: the
     same user, mounts and network), made with none of the lane's secrets or settings, whose
@@ -2303,7 +2359,10 @@ def command_manifest(
 
     The Job's deadline is the spec's limit. What is running then is told to end, and has
     `states.COMMAND_PUSH_GRACE` seconds to: the command is stopped at once, and push, which
-    goes on through that notice, uses them to push the results."""
+    goes on through that notice, uses them to push the results.
+
+    `volume`: the claim of the volume the item keeps, mounted in the command's container alone
+    (`COMMAND_KEEP_DIR`): no step of ours can read it."""
     minutes = int(command["limit"])
     bare = replace(lane, secrets=(), env={})
     job = manifest(name, bare, config, minutes * 60, labels, {}, clean)
@@ -2351,9 +2410,16 @@ def command_manifest(
     checked = [{**e, "name": f"{COMMAND_CHECK_ENV}{n}"} for n, e in enumerate(named)]
     push["env"] += [{"name": SEAL_DIR_ENV, "value": SEAL_DIR}, asked, *checked]
     push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
-    for volume in pod["volumes"]:
-        if volume["name"] == "seal":
-            volume["emptyDir"]["sizeLimit"] = COMMAND_SEAL_SIZE
+    for each in pod["volumes"]:
+        if each["name"] == "seal":
+            each["emptyDir"]["sizeLimit"] = COMMAND_SEAL_SIZE
+    if volume is not None:
+        agent["volumeMounts"].append({"name": "keep", "mountPath": COMMAND_KEEP_DIR})
+        pod["volumes"].append({"name": "keep", "persistentVolumeClaim": {"claimName": volume}})
+        pod["securityContext"] = {
+            "fsGroup": COMMAND_KEEP_GROUP,
+            "fsGroupChangePolicy": "OnRootMismatch",  # not every file again at each start
+        }
     return job
 
 
@@ -4000,6 +4066,14 @@ class Launcher:
         if not isinstance(commit, str) or not _HEAD.fullmatch(commit):
             raise LookupError("no commit was recorded for the command at its admission")
         seconds = int(command["limit"]) * 60
+        claim = None
+        if command.get("keep") is True:
+            if self._config.keep is None:  # it named one when the item was admitted
+                raise LookupError(
+                    "the item asks to keep its files (keep), and this install names no storage"
+                    " class for them any more"
+                )
+            claim = kept_claim(tenant, item, self._config.keep)
         made = {
             "version": 1,
             "mode": COMMAND,
@@ -4011,6 +4085,7 @@ class Launcher:
             "commit": commit,
             "results": admissions.results_folder(command),
             "limit_seconds": seconds,
+            "keep": claim is not None,
             "trace": {
                 "trace_id": trace_ids.trace_id(tenant, item),
                 "span_id": trace_ids.span_id(tenant, item, "job", dispatch, 1),
@@ -4022,8 +4097,11 @@ class Launcher:
             STAGE_LABEL: COMMAND,
         }
         clean = secret_check(self._config, self._jobs)
-        job = command_manifest(name, work.lane, self._config, command, labels, clean)
+        volume = None if claim is None else kept_volume(tenant, item)
+        job = command_manifest(name, work.lane, self._config, command, labels, clean, volume)
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)
+            if claim is not None:
+                self._jobs.keep_volume(claim)
             self._jobs.launch(
                 job,
                 brief=json.dumps(made, ensure_ascii=False),

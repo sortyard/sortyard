@@ -35,6 +35,10 @@ only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files
 Every file left out for its size is named in the commit's message, and the first ones in the
 result.
 
+An item that asks for `keep` has a volume of its own (sy-command-runs-resume): `clone` makes the
+folder `.run` in the checkout, and the command's container alone mounts the volume there. `clone`
+and `push` never see what is in it.
+
 The kept log stops at a cap (sortyard.kernel.store.LOG_CAP), and one read of a container's log
 stops at another (sortyard.lane.joblog.READ_CAP), which counts the time Kubernetes puts before
 every line: a command that prints more would lose its end. Its output is turned into the text the
@@ -71,6 +75,7 @@ import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 
+from sortyard.kernel import states
 from sortyard.redaction import MASK, holds_credential
 from sortyard.services import worker as entry
 from sortyard.services.worker import WorkerError, git
@@ -141,6 +146,11 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     )
     git("remote", "set-url", "origin", url, cwd=workspace)
     git("checkout", "--quiet", "--detach", commit, cwd=workspace)
+    if brief.get("keep"):  # where the command's container mounts the item's volume
+        kept = workspace / states.COMMAND_KEEP
+        if kept.is_symlink() or (kept.exists() and not kept.is_dir()):
+            raise WorkerError(f"{states.COMMAND_KEEP} is no folder at {commit}: nothing is kept")
+        kept.mkdir(exist_ok=True)
     entry._put(_sealed_dir(work) / BEGAN, json.dumps(began))
     entry.hand_key(work, state, {"before": commit})
     item = re.sub(r"[^A-Za-z0-9_-]", "-", str(brief["item"]))

@@ -731,7 +731,7 @@ def noncode_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[s
 
 #: What a command spec's `command` object may hold (sy-command-runs), the most bytes of its argv
 #: (it reaches the container in one variable, which the system bounds), and its default folder.
-COMMAND_KEYS = frozenset({"argv", "ref", "limit", "secrets", "results"})
+COMMAND_KEYS = frozenset({"argv", "ref", "limit", "secrets", "results", "keep"})
 ARGV_BYTES, RESULTS_FOLDER = 64 * 1024, "out"
 #: The variables the agents' own model credentials are declared under (R1): never a command's.
 MODEL_NAMES = frozenset({"MODEL_API_KEY", *providers.MODEL_CREDENTIAL_ENV})
@@ -777,10 +777,11 @@ def _text(value: Any) -> bool:
 
 
 def command_reasons(
-    spec: Mapping[str, Any], table: StateTable | None, lane: Lane | None
+    spec: Mapping[str, Any], table: StateTable | None, lane: Lane | None, keeps: bool = False
 ) -> list[str]:
     """Every reason a spec marked as a command (`"workflow": "command"`, sy-command-runs) is not
-    admitted on `lane` under `table`. An unmarked spec gives none."""
+    admitted on `lane` under `table`. An unmarked spec gives none. `keeps`: whether this install
+    names a storage class for the volume of a command that asks for `keep`."""
     if not states.command(spec):
         return []
     reasons: list[str] = []
@@ -813,6 +814,18 @@ def command_reasons(
         reasons.append(f"bad-limit: limit is required, in whole minutes from {low} to {high}")
     if "results" in asked and not _folder(asked["results"]):
         reasons.append("bad-command: results is one folder inside the checkout")
+    keep = asked.get("keep", False)
+    if not isinstance(keep, bool):
+        reasons.append("bad-command: keep is true or false")
+    elif keep and not keeps:
+        reasons.append(
+            "no-keep: this install names no storage class for the files a command keeps"
+            " (kernel.workers.keep.storageClass)"
+        )
+    elif keep and str(asked.get("results", "")).split("/")[0] == states.COMMAND_KEEP:
+        reasons.append(
+            f"bad-command: results is not in {states.COMMAND_KEEP}, which Sortyard never reads"
+        )
     named = asked.get("secrets", [])
     if not isinstance(named, list) or not all(isinstance(name, str) for name in named):
         reasons.append("bad-command: secrets is a list of names")
@@ -1099,6 +1112,7 @@ def check(
     asked: Admission,
     table: StateTable | None = None,
     known: Known | None = None,
+    keeps: bool = False,
 ) -> list[str]:
     """Every reason the item cannot be admitted; empty when it can. What only warns (`warnings`)
     is not among them. A spec naming no runner is checked as admitted, on its lane's default
@@ -1121,7 +1135,7 @@ def check(
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
     if states.command(asked.spec):  # accepted by its exit status, not by a test (sy-command-runs)
         # First, whatever its runner: no other branch below admits a spec marked a command.
-        reasons.extend(command_reasons(asked.spec, table, lanes.get(asked.lane)))
+        reasons.extend(command_reasons(asked.spec, table, lanes.get(asked.lane), keeps))
     elif asked.spec.get("runner") == ASK_RUNNER:  # an ask: the spec stage writes its spec
         if takes_asks(table):
             reasons.extend(ask_reasons(asked.spec))
@@ -1197,6 +1211,7 @@ def admit(
     table: StateTable | None = None,
     pinned: Pinned | None = None,
     known: Known | None = None,
+    keeps: bool = False,
 ) -> bool:
     """Create the item, its links and its spec; true when created, false when the same item
     was admitted before. `Refused` when it fails the check, `Different` when it differs from
@@ -1205,7 +1220,7 @@ def admit(
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
     exercises it. `pinned` is written with the spec: the definitions the item runs under.
     `known` is what the spec's `feasibility` references are resolved against: by default
-    the shipped catalogs (`shipped_known`).
+    the shipped catalogs (`shipped_known`). `keeps`: as `command_reasons` takes it.
     """
     asked = _on_lane_runner(asked, lanes)
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
@@ -1254,7 +1269,7 @@ def admit(
             )
         return False
     # A new item is checked against what it is admitted with now: the table it will run on.
-    reasons = check(conn, lanes, asked, table, known)
+    reasons = check(conn, lanes, asked, table, known, keeps)
     if reasons:
         raise Refused(reasons)
     if asked.scope is not None and not scoped:  # a scope it cannot record is not dropped

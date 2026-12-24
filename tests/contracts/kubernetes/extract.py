@@ -26,6 +26,8 @@ OPERATIONS = {
     "/api/v1/namespaces/{namespace}/pods": ("get",),
     "/api/v1/namespaces/{namespace}/pods/{name}": ("patch",),
     "/api/v1/namespaces/{namespace}/pods/{name}/log": ("get",),
+    "/api/v1/namespaces/{namespace}/persistentvolumeclaims": ("get", "post"),
+    "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}": ("get", "delete"),
 }
 PREFIX = "#/definitions/"
 

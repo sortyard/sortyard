@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sys
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -207,6 +208,18 @@ class World:
     def _job_ended(self, name: str) -> bool:
         return bool(self.cluster.get("job", name)["status"].get("conditions"))
 
+    def _volumes(self) -> pathlib.Path:
+        """What the kept volumes hold, a folder each: new for a new claim, gone with its claim."""
+        there = self.root / "volumes"
+        there.mkdir(exist_ok=True)
+        claims = self.cluster.names("persistentvolumeclaim")
+        for old in there.iterdir():
+            if old.name not in claims:
+                shutil.rmtree(old)
+        for name in claims:
+            (there / name).mkdir(exist_ok=True)
+        return there
+
     async def turn(self) -> None:
         """What the cluster, GitHub's hosting side and CI do between two looks."""
         for name in self.cluster.names("job"):
@@ -239,6 +252,7 @@ class World:
                     self.cluster.secret_value,
                     token,
                     forward=functools.partial(self._printed, name),
+                    volumes=self._volumes(),
                 )
                 self.ran.append(brief)
                 code = self.root / "jobs" / name / "agent-exit"
@@ -392,6 +406,7 @@ async def world(
     doctrine: str = "",
     more_lanes: Mapping[str, str] | None = None,
     lost_starts: int = 0,
+    keep: bool = False,
 ) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
@@ -400,7 +415,8 @@ async def world(
     credential Secrets in the worker namespace), so the kernel's Jobs run on the stored
     credentials the API was given (SY-DEC-031); without it the two are separate fakes.
     `lost_starts`: the engine takes this many first starts and the API gets no answer to them (a
-    timeout); the API then reads a start back from the engine, as a deployed one does."""
+    timeout); the API then reads a start back from the engine, as a deployed one does. `keep`: the
+    install names a storage class for the volume a command item keeps."""
     bare = make_remote(tmp_path)
     fake = FakeGitHub(APP_ID, KEY.public_key())
     lanes = tmp_path / "lanes"
@@ -432,6 +448,7 @@ async def world(
             resolve_ref=lambda repository, ref: blocking.call(
                 lambda e: command_ref.ask(e, repository, ref)
             ),
+            keeps=keep,
         )
         if lost_starts:
             door = dataclasses.replace(
@@ -484,6 +501,7 @@ async def world(
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
                     + 'own-secrets = ["sortyard-app"]\n'
+                    + ('keep = { storage-class = "fast", size = "2Gi" }\n' if keep else "")
                     + (f"doctrine = {json.dumps(doctrine)}\n" if doctrine else "")
                     + f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
                     "[agents]\n"

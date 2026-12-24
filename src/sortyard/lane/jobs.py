@@ -79,6 +79,10 @@ JSON_PATCH = "application/json-patch+json"
 # results unread (the Job's deadline, an eviction, the garbage collector), and a Job that has
 # ended with no pod listed had none, or had it collected already: positive evidence.
 COLLECT_FINALIZER = "sortyard.dev/collect"
+# On the claim of a volume kept for one item (sy-command-runs-resume): the label every one has,
+# and the annotations naming whose it is. No Job owns it, so it outlives each of the item's.
+KEPT_LABEL = "sortyard.dev/kept-volume"
+KEPT_TENANT, KEPT_ITEM = "sortyard.dev/tenant", "sortyard.dev/item-id"
 # On a worker Job: its release record, written by `KubeJobs._release` once its results were
 # collected and before the first pod is let go (`COLLECT_FINALIZER` taken off): the uids of the
 # pods collected, and whether they were let go as never starting. A release interrupted after
@@ -96,6 +100,16 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
+
+
+@dataclass(frozen=True)
+class KeptVolume:
+    """A volume kept for one item (`Jobs.keep_volume`): its claim's name and uid, and the item."""
+
+    name: str
+    uid: str
+    tenant: str
+    item: str
 
 
 class Uncollected(JobsError):
@@ -252,6 +266,17 @@ class Jobs(Protocol):
         each line led by the RFC 3339 time it was printed and a space, from `since[container]`
         seconds ago (all of it when the container is not named), at most `limit` bytes of it
         (the first ones). None when the Job has no pod (it is gone, or its pod is)."""
+
+    def keep_volume(self, claim: Mapping[str, Any]) -> None:
+        """Make the item's volume (a v1 PersistentVolumeClaim) unless it is there already. One of
+        the name that is another item's, or is being deleted, is an error: never mounted."""
+
+    def kept_volumes(self) -> list[KeptVolume]:
+        """Every volume kept for an item that is not being deleted already."""
+
+    def delete_volume(self, volume: KeptVolume) -> None:
+        """Delete the volume, that very one (its uid) and none made since under its name; one
+        gone already is not an error. The cluster holds it until no pod uses it."""
 
 
 def _owned(found: Mapping[str, Any], name: str) -> bool:
@@ -989,3 +1014,30 @@ class KubeJobs:
             if raw is not None:
                 found[step] = raw.decode(errors="replace")
         return found
+
+    def keep_volume(self, claim: Mapping[str, Any]) -> None:
+        path, name = f"{self._core}/persistentvolumeclaims", claim["metadata"]["name"]
+        if self._call("POST", path, claim, absent=409) is not None:
+            return
+        found = self._call("GET", f"{path}/{name}", absent=404)
+        meta = (found or {}).get("metadata") or {}
+        noted, wanted = meta.get("annotations") or {}, claim["metadata"]["annotations"]
+        if found is None or meta.get("deletionTimestamp"):  # the launch is tried again
+            raise JobsError(f"POST {path} refused: the volume {name} is being deleted")
+        if any(noted.get(key) != wanted[key] for key in (KEPT_TENANT, KEPT_ITEM)):
+            raise JobsError(f"POST {path} refused: the volume {name} is not this item's")
+
+    def kept_volumes(self) -> list[KeptVolume]:
+        kept = []
+        for claim in self._labelled(f"{self._core}/persistentvolumeclaims", KEPT_LABEL, "true"):
+            meta = claim["metadata"]
+            noted = meta.get("annotations") or {}
+            if not meta.get("deletionTimestamp") and {KEPT_TENANT, KEPT_ITEM} <= set(noted):
+                whose = (str(noted[KEPT_TENANT]), str(noted[KEPT_ITEM]))
+                kept.append(KeptVolume(str(meta["name"]), str(meta["uid"]), *whose))
+        return kept
+
+    def delete_volume(self, volume: KeptVolume) -> None:
+        path = f"{self._core}/persistentvolumeclaims/{volume.name}"
+        options = {"preconditions": {"uid": volume.uid}}
+        self._call("DELETE", path, options, absent=(404, 409))

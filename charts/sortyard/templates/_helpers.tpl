@@ -249,6 +249,18 @@ credential-paths = { {{- $first := true }}{{ range $kind, $path := . }}{{ if not
 {{- range $name, $url := $w.services }}
 {{ toJson $name }} = {{ toJson $url }}
 {{- end }}
+{{- with .Values.kernel.workers.keep | default dict }}
+{{- if .storageClass }}
+{{- $size := toString (required "kernel.workers.keep.size is required with kernel.workers.keep.storageClass" .size) }}
+{{- if not (regexMatch "^[1-9][0-9]*([kMGTP]|[KMGTP]i)?$" $size) }}
+{{- fail (printf "kernel.workers.keep.size: %q is not a quantity of storage (10Gi, say)" $size) }}
+{{- end }}
+
+[keep]
+storage-class = {{ toJson (toString .storageClass) }}
+size = {{ toJson $size }}
+{{- end }}
+{{- end }}
 {{- with $w.lessons }}
 
 [lessons]

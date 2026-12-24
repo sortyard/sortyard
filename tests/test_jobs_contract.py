@@ -32,7 +32,7 @@ from sortyard.lane.jobs import (
     JobStatus,
     KubeJobs,
 )
-from sortyard.lane.worker import WorkerConfig, job_name, manifest
+from sortyard.lane.worker import Keep, WorkerConfig, job_name, kept_claim, manifest
 from tests.fake_jobs import (
     CONTRACT,
     PARTIAL,
@@ -142,6 +142,13 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         assert held is not None and held.final and held.message == '{"outcome":"built"}'
         collect_delete(jobs, "sy-two-2")
         assert not [n for n in cluster.names("pod") if n.startswith("sy-two-2-")]
+        # A volume kept for an item: made once, listed, deleted, and gone.
+        claim = kept_claim("ws", "one", Keep("fast", "1Gi"))
+        jobs.keep_volume(claim)
+        jobs.keep_volume(claim)
+        (volume,) = jobs.kept_volumes()
+        jobs.delete_volume(volume)
+        jobs.delete_volume(volume)
         exchanges = list(cluster.exchanges)
         # The fake itself found nothing out of contract, and no Secret's data was read but a
         # Job's own per-job secret (its tokens).
@@ -196,6 +203,8 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         "Secret",
         "PodList",
         "Pod",
+        "PersistentVolumeClaim",
+        "PersistentVolumeClaimList",
         "Status",
         PARTIAL,
         "log",

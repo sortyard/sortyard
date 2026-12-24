@@ -142,6 +142,12 @@ spec:
             - name: SORTYARD_DECISION_POLICY
               value: /etc/sortyard/kernel/decision-policy.toml
             {{- end }}
+            {{- if (.Values.kernel.workers.keep | default dict).storageClass }}
+            # A command item may keep its files across restarts: a storage class is named for them
+            # (without one, admission refuses `keep`).
+            - name: SORTYARD_COMMAND_KEEP
+              value: "true"
+            {{- end }}
             {{- with .Values.kernel.worker.providers }}
             # The providers with a worker template: getProviderConfig reports them applied.
             - name: SORTYARD_WORKER_PROVIDERS

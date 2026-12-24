@@ -72,6 +72,9 @@ The worker configuration file says how workers run in this deployment
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
   cluster-api = "https://cluster.example/healthz"
+  [keep]                                             # optional: the volume of a command item
+  storage-class = "standard"                         # that asks for `keep`; none: refused
+  size = "10Gi"                                      # (sy-command-runs-resume)
   [lessons]                                          # optional: approved Fidemra Team Memory
   url = "https://fidemra.example"                    # lessons in build, fix and review briefs
   team = "noncelogic"                                # (sy-brief-fidemra-lessons); the token is
@@ -115,7 +118,7 @@ from sortyard.kernel.store import pins_ready
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import Lessons, Provider, WorkerConfig
+from sortyard.lane.worker import Keep, Lessons, Provider, WorkerConfig
 from sortyard.memory.fidemra import Fidemra
 from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
@@ -159,7 +162,7 @@ _WORKER_KEYS = {
     "providers",
     "doctrine",
 }
-_WORKER_KEYS |= {"services", "lessons", "own-secrets"}
+_WORKER_KEYS |= {"services", "lessons", "own-secrets", "keep"}
 _LESSONS_KEYS = {"url", "team", "secret", "projects", "budgets"}
 _LESSON_MODES = ("build", "fix", "review")
 # The variable the kernel's container gets the Fidemra memory:read token in (chart: from the
@@ -256,6 +259,11 @@ def worker_config(text: str) -> WorkerConfig:
             if not isinstance(own, list) or not all(isinstance(n, str) and n for n in own):
                 raise ValueError("own-secrets is a list of Secret names")
             options["own_secrets"] = frozenset(own)
+        if "keep" in raw:
+            keep = raw["keep"]
+            if not isinstance(keep, dict) or set(keep) != {"storage-class", "size"}:
+                raise ValueError("keep is { storage-class = <name>, size = <quantity> }")
+            options["keep"] = Keep(str(keep["storage-class"]), str(keep["size"]))
         if "lessons" in raw:
             options["lessons"] = lessons_config(raw["lessons"])
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}

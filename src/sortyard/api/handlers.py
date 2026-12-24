@@ -106,6 +106,9 @@ class Kernel:
     #: it, or None when it names none (`sortyard.kernel.command_ref`): what a command item is
     #: admitted at (sy-command-runs). None here: no command item is admitted.
     resolve_ref: Callable[[str, str], str | None] | None = None
+    #: Whether this install names a storage class for the volume a command item keeps
+    #: (sy-command-runs-resume). False: a spec with `keep` is refused.
+    keeps: bool = False
 
 
 @dataclass
@@ -4551,7 +4554,7 @@ def admit_under(
     assert req.kernel is not None
     lanes: Mapping[str, Lane] = req.kernel.lanes
     try:
-        return admission.admit(req.conn, lanes, asked, table, pinned)
+        return admission.admit(req.conn, lanes, asked, table, pinned, keeps=req.kernel.keeps)
     except admission.Different as different:
         raise conflict(str(different), "different_item") from None
     except admission.Refused as refused:

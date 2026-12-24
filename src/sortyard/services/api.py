@@ -142,6 +142,9 @@ class Config:
     #: The workspace the installation's credentials belong to (the credential operations answer
     #: only there, 404 elsewhere). Unset: every credential operation answers 503.
     credential_workspace: str | None = None
+    #: Whether the kernel's worker configuration names a storage class for the volume a command
+    #: item keeps (the chart sets it with that class). Unset: `keep` is refused at admission.
+    command_keep: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -157,6 +160,7 @@ class Config:
             engine_target=env.get("SORTYARD_ENGINE_TARGET") or None,
             lanes_dir=env.get("SORTYARD_LANES_DIR") or None,
             credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
+            command_keep=env.get("SORTYARD_COMMAND_KEEP") == "true",
         )
 
     def conninfo(self) -> str:
@@ -348,6 +352,7 @@ class Server(ThreadingHTTPServer):
                     lambda repository, ref: engine.call(
                         lambda e: command_ref.ask(e, repository, ref)
                     ),
+                    keeps=config.command_keep,
                 )
         super().__init__((config.host, config.port), Handler)
 

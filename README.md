@@ -435,6 +435,9 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "get", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "get", "list", "delete"]
 ```
 
 Before upgrading to a release that reads a Job's rounds back from its brief, add `get` on
@@ -442,6 +445,11 @@ Before upgrading to a release that reads a Job's rounds back from its brief, add
 the kernel reads the Job's brief ConfigMap when the Job has no `<job>-history` Secret, as every
 Job made before rounds were kept has none. Without `get` that read is refused (403) and no
 replacement is launched for the item until the Role grants it.
+
+A command item may keep files across its restarts (`keep: true` in its spec): name a storage
+class of the worker cluster in `kernel.workers.keep.storageClass` and the size of each item's
+volume in `kernel.workers.keep.size`. With no storage class, admission refuses `keep`. In another
+cluster, first add the rule on `persistentvolumeclaims` above to the Role.
 
 ### Red-main observer
 

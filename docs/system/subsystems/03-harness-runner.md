@@ -316,6 +316,17 @@ cap nor the cap of one read of a container's log cuts the end off. `command` kee
 own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
 and only the pieces there that `command` sealed.
 
+With `keep: true` (sy-command-runs-resume) the item has one volume of its own, of the storage
+class and size in `kernel.workers.keep`, mounted at the checkout's `.run` in the command's
+container and in no other: Sortyard reads nothing in it. The launch makes it (`kept_claim`), under
+a name derived from the item, so each restart of that item finds what the run before left there
+and no other item can. Files the commit itself has in `.run` are hidden by it, and a commit where
+`.run` is a file or a link is not run. Restarting stays a person's answer; the program itself must
+write down what it has done and go on from there.
+[`KeptVolumes`](../../../src/sortyard/lane/kept.py), once per observer pass, deletes a volume when
+its item is delivered, or 14 days after its last run ended, which a withdrawal never comes before.
+A restart after that starts with an empty `.run`. The volume is not backed up.
+
 ## Built vs designed
 
 **Built** (all code above): one Job per dispatch with four containers, attested answer, sealed

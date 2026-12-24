@@ -1589,6 +1589,20 @@
    "type": "object",
    "x-kubernetes-map-type": "atomic"
   },
+  "io.k8s.api.core.v1.ModifyVolumeStatus": {
+   "properties": {
+    "status": {
+     "type": "string"
+    },
+    "targetVolumeAttributesClassName": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "status"
+   ],
+   "type": "object"
+  },
   "io.k8s.api.core.v1.NFSVolumeSource": {
    "properties": {
     "path": {
@@ -1695,6 +1709,90 @@
    "type": "object",
    "x-kubernetes-map-type": "atomic"
   },
+  "io.k8s.api.core.v1.PersistentVolumeClaim": {
+   "properties": {
+    "apiVersion": {
+     "type": "string"
+    },
+    "kind": {
+     "type": "string"
+    },
+    "metadata": {
+     "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+    },
+    "spec": {
+     "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaimSpec"
+    },
+    "status": {
+     "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaimStatus"
+    }
+   },
+   "type": "object",
+   "x-kubernetes-group-version-kind": [
+    {
+     "group": "",
+     "kind": "PersistentVolumeClaim",
+     "version": "v1"
+    }
+   ]
+  },
+  "io.k8s.api.core.v1.PersistentVolumeClaimCondition": {
+   "properties": {
+    "lastProbeTime": {
+     "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Time"
+    },
+    "lastTransitionTime": {
+     "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.Time"
+    },
+    "message": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    },
+    "status": {
+     "type": "string"
+    },
+    "type": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "type",
+    "status"
+   ],
+   "type": "object"
+  },
+  "io.k8s.api.core.v1.PersistentVolumeClaimList": {
+   "properties": {
+    "apiVersion": {
+     "type": "string"
+    },
+    "items": {
+     "items": {
+      "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+     },
+     "type": "array"
+    },
+    "kind": {
+     "type": "string"
+    },
+    "metadata": {
+     "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta"
+    }
+   },
+   "required": [
+    "items"
+   ],
+   "type": "object",
+   "x-kubernetes-group-version-kind": [
+    {
+     "group": "",
+     "kind": "PersistentVolumeClaimList",
+     "version": "v1"
+    }
+   ]
+  },
   "io.k8s.api.core.v1.PersistentVolumeClaimSpec": {
    "properties": {
     "accessModes": {
@@ -1726,6 +1824,58 @@
      "type": "string"
     },
     "volumeName": {
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "io.k8s.api.core.v1.PersistentVolumeClaimStatus": {
+   "properties": {
+    "accessModes": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array",
+     "x-kubernetes-list-type": "atomic"
+    },
+    "allocatedResourceStatuses": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "type": "object",
+     "x-kubernetes-map-type": "granular"
+    },
+    "allocatedResources": {
+     "additionalProperties": {
+      "$ref": "#/definitions/io.k8s.apimachinery.pkg.api.resource.Quantity"
+     },
+     "type": "object"
+    },
+    "capacity": {
+     "additionalProperties": {
+      "$ref": "#/definitions/io.k8s.apimachinery.pkg.api.resource.Quantity"
+     },
+     "type": "object"
+    },
+    "conditions": {
+     "items": {
+      "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaimCondition"
+     },
+     "type": "array",
+     "x-kubernetes-list-map-keys": [
+      "type"
+     ],
+     "x-kubernetes-list-type": "map",
+     "x-kubernetes-patch-merge-key": "type",
+     "x-kubernetes-patch-strategy": "merge"
+    },
+    "currentVolumeAttributesClassName": {
+     "type": "string"
+    },
+    "modifyVolumeStatus": {
+     "$ref": "#/definitions/io.k8s.api.core.v1.ModifyVolumeStatus"
+    },
+    "phase": {
      "type": "string"
     }
    },
@@ -4136,6 +4286,236 @@
      "200": {
       "schema": {
        "$ref": "#/definitions/io.k8s.api.core.v1.ConfigMap"
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/namespaces/{namespace}/persistentvolumeclaims": {
+   "get": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "listCoreV1NamespacedPersistentVolumeClaim",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "query",
+      "name": "allowWatchBookmarks"
+     },
+     {
+      "in": "query",
+      "name": "continue"
+     },
+     {
+      "in": "query",
+      "name": "fieldSelector"
+     },
+     {
+      "in": "query",
+      "name": "labelSelector"
+     },
+     {
+      "in": "query",
+      "name": "limit"
+     },
+     {
+      "in": "query",
+      "name": "resourceVersion"
+     },
+     {
+      "in": "query",
+      "name": "resourceVersionMatch"
+     },
+     {
+      "in": "query",
+      "name": "sendInitialEvents"
+     },
+     {
+      "in": "query",
+      "name": "timeoutSeconds"
+     },
+     {
+      "in": "query",
+      "name": "watch"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf",
+     "application/json;stream=watch",
+     "application/vnd.kubernetes.protobuf;stream=watch"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaimList"
+      }
+     }
+    }
+   },
+   "post": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "createCoreV1NamespacedPersistentVolumeClaim",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "body",
+      "name": "body",
+      "required": true,
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+      }
+     },
+     {
+      "in": "query",
+      "name": "dryRun"
+     },
+     {
+      "in": "query",
+      "name": "fieldManager"
+     },
+     {
+      "in": "query",
+      "name": "fieldValidation"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+      }
+     },
+     "201": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+      }
+     },
+     "202": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}": {
+   "delete": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "deleteCoreV1NamespacedPersistentVolumeClaim",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "body",
+      "name": "body",
+      "schema": {
+       "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions"
+      }
+     },
+     {
+      "in": "query",
+      "name": "dryRun"
+     },
+     {
+      "in": "query",
+      "name": "gracePeriodSeconds"
+     },
+     {
+      "in": "query",
+      "name": "orphanDependents"
+     },
+     {
+      "in": "query",
+      "name": "propagationPolicy"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+      }
+     },
+     "202": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
+      }
+     }
+    }
+   },
+   "get": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "readCoreV1NamespacedPersistentVolumeClaim",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true
+     },
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     }
+    ],
+    "produces": [
+     "application/json",
+     "application/yaml",
+     "application/vnd.kubernetes.protobuf"
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.PersistentVolumeClaim"
       }
      }
     }

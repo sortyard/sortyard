@@ -1342,6 +1342,9 @@ lifecycle = "delivered"
 #: The spec marker of a command item (under `NONCODE_KEY`), which is also the key of the object
 #: that says what to run; the owner of its one state, and that state's name.
 COMMAND, COMMAND_OWNER, COMMAND_STATE = "command", "command-runner", "running"
+#: The folder of the checkout that is an item's own volume when its command asks for `keep`
+#: (sy-command-runs-resume): what it writes there, its next run finds.
+COMMAND_KEEP = ".run"
 #: Its outcomes: the command exited 0; exited otherwise (or was killed); was stopped at its limit.
 COMPLETED, COMMAND_FAILED, COMMAND_LIMIT = "completed", "command-failed", "command-limit"
 #: What a person may answer a command that did not complete.
