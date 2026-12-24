@@ -281,8 +281,9 @@ A secret that reads, or is named as, a model credential, a repository token or a
 of Sortyard's own makes no Job (`command_may_have`): the chart names every Secret the release
 itself reads, the GitHub Apps' keys first, in the worker configuration (`own-secrets`), and with no
 such list a command is given no Secret. `clone` checks out the recorded commit, then makes this
-try's own branch for the results, `sortyard-results-<item>-<8 random hex digits>`, at that commit:
-unless git says it created it, the command never starts.
+try's own branch for the results, `sortyard-results-<item>-<8 random hex digits>`, at that commit,
+and pushes one empty commit, "Run started", to it: both creating and updating it are proven, and
+with either refused the command never starts.
 
 The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
 SIGKILL; a tenth of the limit is kept for that, a minute at most), so it is gone by then. The pod
@@ -296,11 +297,11 @@ The secrets' values never leave the container: they are replaced in the output b
 is printed or kept, encoded forms too, and the command's container hands `push` the very values
 it was given, sealed, in memory. With no such record nothing is pushed.
 
-`push` then commits the results folder, whatever the exit code, on top of the commit and pushes it
-to the branch `clone` made or, when that is refused, to one new branch, the same name with `-r`
-added. With both refused the item stops at a decision that says the results were not kept, and the
+`push` then commits the results folder, whatever the exit code, on top of "Run started" and
+pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
+new branch, the same name with `-r` added. With both refused the item stops at a decision that says the results were not kept, and the
 log says why. Sortyard never deletes a results branch: after a run that left a missing or empty
-folder it is still at the commit, and the item names none. At most 50 MB is pushed,
+folder it is still at "Run started", and the item names none. At most 50 MB is pushed,
 the smallest files first. Links, files over that and files holding a credential are left out: the
 commit's message names every one left out for its size, the item the first ones and their count.
 The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text

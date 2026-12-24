@@ -3,18 +3,19 @@
 A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manifest`):
 
 - `clone` checks out the commit the item recorded, detached, in the workspace, and makes the
-  branch the results will go to, at that commit (`_create`): when git does not say it created
-  it, the command is never started.
+  branch the results will go to (`_start_branch`): created at that commit, then updated with one
+  empty commit, "Run started". With either refused, the command is never started.
 - `command` runs the spec's argv there, with no shell, in place of the agent. Its container
   mounts no brief: it reads `SORTYARD_COMMAND` (the argv, the limit in seconds and the names of
   its secrets, as JSON) and hands the command its environment, the named secrets in it, less this
   worker's own variables.
-- `push` waits for that end, commits the results folder on top of the commit, and pushes it to
-  that branch, whatever the exit code, or, when that is refused, to one new branch, the same name
-  with `-r` added. With both refused a person decides, told that the results were not kept.
+- `push` waits for that end, commits the results folder on top of "Run started", and pushes it to
+  that branch, whatever the exit code, or, when the branch is not there any more as `clone` left
+  it, to one new branch, the same name with `-r` added. With both refused a person decides, told
+  that the results were not kept.
 
 The branch is this try's alone, `sortyard-results-<item>-<8 random hex digits>`, and is never
-deleted, also not after a run that left no results: it is then still at the commit.
+deleted, also not after a run that left no results: it is then still at "Run started".
 
 The limit is the Job's own deadline, counted from its start, so the command is stopped a little
 before it (SIGTERM to its process group, then SIGKILL) and is gone by then. The Job's deadline
@@ -99,7 +100,8 @@ RESULTS_LIMIT, LOG_HEAD, LOG_TAIL, LOG_LEFT = 50_000_000, 768 * 1024, 512 * 1024
 STAMP, PIECE, TAIL_FILE = 32, 8 * 1024, 2 * 1024 * 1024
 #: In the workspace: the file `command` holds a lock on while it lives. In the memory-backed
 #: volume (`_sealed_dir`): its output's end, the values it was given, and when `clone` began.
-#: In the state volume, which the command's container does not mount: the branch `clone` made.
+#: In the state volume, which the command's container does not mount: the branch `clone` made and
+#: its tip.
 LOCK, TAILS = "command-lock", ("command-log-0", "command-log-1")
 VALUES, BEGAN, BRANCH = "command-values", "command-began", "command-branch"
 #: The seconds between two looks at the command, and the least bytes of an encoded or partial
@@ -138,8 +140,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     entry.hand_key(work, state, {"before": commit})
     item = re.sub(r"[^A-Za-z0-9_-]", "-", str(brief["item"]))
     branch = f"sortyard-results-{item}-{secrets.token_hex(4)}"  # this try's alone
-    _create(url, origin, commit, branch)
-    (state / BRANCH).write_text(branch)
+    (state / BRANCH).write_text(f"{branch} {_start_branch(url, origin, commit, branch)}")
     return {"outcome": "cloned", "head": commit}
 
 
@@ -579,13 +580,13 @@ def _quoted(path: tuple[str, ...]) -> bytes:
 def _commit(
     origin: pathlib.Path,
     workspace: pathlib.Path,
-    commit: str,
+    tip: str,
     folder: str,
     item: str,
     said: str,
     hidden: list[bytes],
 ) -> tuple[str | None, list[str]]:
-    """Commit the results folder on top of `commit` in the bare clone: the new commit (None when
+    """Commit the results folder on top of `tip` in the bare clone: the new commit (None when
     the folder is missing or empty) and every file left out, with why, those left out for their
     size first. The folder in the commit is what the command left there and nothing else, ignored
     files included. No file holding one of `hidden` (`_forms`) is in it."""
@@ -645,7 +646,7 @@ def _commit(
             stream.write(b"commit %s\n" % ref.encode())
             who = b"sortyard-worker <worker@sortyard.invalid> %d +0000\n" % int(time.time())
             stream.write(b"committer " + who + b"data %d\n" % len(message) + message)
-            stream.write(b"from %s\nD %s\n" % (commit.encode(), _quoted(parts)))
+            stream.write(b"from %s\nD %s\n" % (tip.encode(), _quoted(parts)))
             for name, mode, mark in kept:
                 stream.write(b"M 100%o :%d %s\n" % (mode, mark, name))
             stream.write(b"\ndone\n")
@@ -667,11 +668,29 @@ def _create(url: str, origin: pathlib.Path, head: str, branch: str) -> None:
         raise WorkerError(f"git did not create the branch {branch}")
 
 
-def _publish(url: str, origin: pathlib.Path, head: str, branch: str) -> str:
-    """Push the results `head` to the `branch` that `clone` made or, when that is refused, to one
-    new branch beside it; the branch they are on."""
+def _update(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
+    """Move `branch` on the remote from `tip`, and from nothing else, to `head`."""
+    ref = f"refs/heads/{branch}"
+    lease = f"--force-with-lease={ref}:{tip}"
+    git("push", "--quiet", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+
+
+def _start_branch(url: str, origin: pathlib.Path, commit: str, branch: str) -> str:
+    """Create `branch` at `commit`, then push one empty commit to it: both that the results need
+    are proven before the command starts. The branch's tip."""
+    _create(url, origin, commit, branch)
+    who = ("-c", "user.name=sortyard-worker", "-c", "user.email=worker@sortyard.invalid")
+    empty = ("commit-tree", "-p", commit, "-m", "Run started", f"{commit}^{{tree}}")
+    tip = git(*who, *empty, cwd=origin)
+    _update(url, origin, tip, branch, commit)
+    return tip
+
+
+def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> str:
+    """Push the results `head` to the `branch` that `clone` left at `tip` or, when that is
+    refused, to one new branch beside it; the branch they are on."""
     try:
-        git("push", "--quiet", url, f"{head}:refs/heads/{branch}", cwd=origin, url=url)
+        _update(url, origin, head, branch, tip)
         return branch
     except WorkerError as refused:
         try:
@@ -717,16 +736,17 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     said = f"The command ended{limit} with exit code {code}{took}, run at {commit}."
     try:
         hidden = _forms(_sealed_values(work, key))
+        branch, tip = (state / BRANCH).read_text().split()
         head, left = _commit(
-            origin, work / entry.CLONE_DIR, commit, str(brief["results"]), item, said, hidden
+            origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden
         )
         if left:
             result["left_out_count"] = len(left)
             result["left_out"] = [_short(name) for name in left[:NAMED]]
             _print_left(left)
         if head is not None:
-            branch = (state / BRANCH).read_text()
-            result["results_branch"] = _publish(str(brief["clone_url"]), origin, head, branch)
+            url = str(brief["clone_url"])
+            result["results_branch"] = _publish(url, origin, head, branch, tip)
             result["results_commit"] = head
     except (WorkerError, OSError) as error:
         # Never a delivery without its results: a person decides, told why (R5).

@@ -12,6 +12,7 @@ runs it through the worker's real entry point against a git remote on disk.
   command-stage is refused at admission.
 - CASE 4. The Job's pod has the named lane secrets and no model credential and no repository token
   in the command's container.
+- CASE 5. When the results branch cannot be created or updated, the command never starts.
 """
 
 from __future__ import annotations
@@ -124,6 +125,12 @@ def named_for(item: str, branch: str) -> bool:
     return re.fullmatch(f"sortyard-results-{item}-[0-9a-f]{{8}}", branch) is not None
 
 
+def assert_opened(bare: pathlib.Path, at: str, commit: str) -> None:
+    """`at` is the one empty commit a results branch gets on `commit` before its command starts."""
+    assert git("log", "-1", "--format=%P %s", at, cwd=bare).strip() == f"{commit} Run started"
+    assert git("diff", "--name-only", commit, at, cwd=bare).strip() == ""
+
+
 def on_branch(w: World, branch: str) -> dict[str, str]:
     """Every file of the results folder on a branch of the remote, with its text."""
     listed = git("ls-tree", "-r", "--name-only", branch, "out/", cwd=w.bare).splitlines()
@@ -181,10 +188,11 @@ def test_a_command_that_exits_0_is_delivered_with_its_results_on_a_branch(
             branch = detail["results_branch"]
             assert named_for("RUN-1", branch) and results_branches(w.bare) == [branch]
             assert isinstance(detail["seconds"], int)
-            # The branch: the commit, and the folder alone on top of it.
+            # The branch: the commit, the empty one that opened it, and the folder alone on top.
             head = remote_head(w.bare, branch)
             assert head == detail["results_commit"]
-            assert git("rev-parse", f"{head}^", cwd=w.bare).strip() == commit
+            assert git("rev-parse", f"{head}~2", cwd=w.bare).strip() == commit
+            assert_opened(w.bare, f"{head}^", commit)
             changed = git("diff", "--name-only", commit, str(head), cwd=w.bare).split()
             assert changed == ["out/given.json", "out/runs/loss.log"]
             files = on_branch(w, branch)
@@ -454,14 +462,18 @@ def test_a_withdrawn_command_loses_its_token_at_once(tmp_path: pathlib.Path, run
 
 
 @requires_postgres
-def test_a_command_whose_results_could_have_no_branch_is_not_run(tmp_path: pathlib.Path) -> None:
-    """The repository takes no new branch: known before the command starts, and a person's."""
+@pytest.mark.parametrize("refused", ["create", "update"])
+def test_a_command_whose_results_branch_cannot_be_written_is_not_run(
+    tmp_path: pathlib.Path, refused: str
+) -> None:
+    """CASE 5: the repository takes no new branch, or no push to one that is there: known before
+    the command starts, and a person's."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
             follow(w)
             experiment(w)
-            refuse_pushes(w.bare)
+            refuse_pushes(w.bare, refused)
             marker = tmp_path / "it-ran"
             service = Service(w)
             try:
@@ -473,14 +485,17 @@ def test_a_command_whose_results_could_have_no_branch_is_not_run(tmp_path: pathl
             finally:
                 await service.kill()
             assert not marker.exists()
+            assert len(results_branches(w.bare)) == (refused == "update")
 
     asyncio.run(scenario())
 
 
-def refuse_pushes(bare: pathlib.Path) -> None:
-    hook = bare / "hooks" / "pre-receive"
+def refuse_pushes(bare: pathlib.Path, refused: str) -> None:
+    """The remote refuses every push that creates a branch, or every one that updates one."""
+    hook = bare / "hooks" / "update"
     hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\nexit 1\n")
+    test = "=" if refused == "create" else "!="
+    hook.write_text(f'#!/bin/sh\n[ -z "$(echo "$2" | tr -d 0)" ] && new=1\n! [ "$new" {test} 1 ]\n')
     hook.chmod(0o755)
 
 
@@ -532,13 +547,13 @@ def ran(
 
 
 @pytest.mark.parametrize("script", ["mkdir out", "true"])
-def test_a_command_that_leaves_no_results_leaves_its_branch_at_the_commit(
+def test_a_command_that_leaves_no_results_leaves_its_branch_as_it_was_opened(
     tmp_path: pathlib.Path, script: str
 ) -> None:
     result, bare = ran(tmp_path, script)
     assert result["outcome"] == "completed" and "results_branch" not in result
     (branch,) = results_branches(bare)  # never deleted
-    assert remote_head(bare, branch) == remote_head(bare, "main")
+    assert_opened(bare, branch, str(remote_head(bare, "main")))
 
 
 def test_a_program_that_is_not_there_is_a_failed_command(tmp_path: pathlib.Path) -> None:
@@ -667,7 +682,7 @@ def test_results_that_cannot_be_checked_are_not_pushed(tmp_path: pathlib.Path, a
     result, bare = ran(tmp_path, script)
     assert result["outcome"] == "command-failed" and "could not be checked" in result["reason"]
     (branch,) = results_branches(bare)
-    assert remote_head(bare, branch) == remote_head(bare, "main")
+    assert_opened(bare, branch, str(remote_head(bare, "main")))
 
 
 def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:
@@ -740,6 +755,33 @@ def test_results_whose_branch_refuses_them_go_to_one_beside_it_or_to_a_person(
         assert remote_head(bare, other) == commit
         (said,) = [line for line in lines if line.startswith("sortyard-worker: the results were")]
         assert f"{mine}: git push" in said and f"{other}: git push" in said
+
+
+@requires_postgres
+def test_a_person_is_told_that_a_commands_results_were_not_kept(tmp_path: pathlib.Path) -> None:
+    """Both branches refused, the command's exit 0 is no delivery: the question says why."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            hook = w.bare / "hooks" / "update"
+            shut = f"mkdir out; echo x > out/x; printf '#!/bin/sh\nexit 1\n' > '{hook}'"
+            spec = command("0", argv=["sh", "-c", f"{shut}; chmod +x '{hook}'"])
+            hook.parent.mkdir(exist_ok=True)
+            service = Service(w)
+            try:
+                assert (await admit(w, "LOST-1", spec)).status == 201
+                await until(w, service, "LOST-1", "escalated")
+            finally:
+                await service.kill()
+            detail = ended(w, "LOST-1")
+            assert detail["exit_code"] == 0 and detail["results_branch"] is None
+            assert "the results were not kept" in detail["not_pushed"]
+            question = w.api.ws("GET", "/items/LOST-1", "viewer").body["question"]
+            assert question["answers"] == ["restart", "withdraw", "wait"], question
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("same", [True, False])
