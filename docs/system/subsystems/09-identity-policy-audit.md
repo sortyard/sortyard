@@ -39,7 +39,7 @@ declaration.
 
 | Credential | Shape | Where | Promise |
 |---|---|---|---|
-| Session | `sys_` token, cookie `sortyard_session` (HttpOnly, Secure, SameSite=Strict) | [`principals.start_session`](../../../src/sortyard/principals.py#L1150), [`live_session`](../../../src/sortyard/principals.py#L1199) | at most 8 hours ([`SESSION_TTL`](../../../src/sortyard/principals.py#L107)) and never past the assertion; role read from the membership at each request; a removed member's session stops at once |
+| Session | `sys_` token, cookie `sortyard_session` (HttpOnly, Secure, SameSite=Strict) | [`principals.start_session`](../../../src/sortyard/principals.py#L1150), [`live_session`](../../../src/sortyard/principals.py#L1199) | ends 24 hours after a console window was last open: 24 hours from sign-in ([`SESSION_TTL`](../../../src/sortyard/principals.py#L113)), whenever the assertion itself ends, and an open console moves the end to 24 hours from now at its start and every 30 minutes (`POST /v1/session/extend`, [`extend_session`](../../../src/sortyard/principals.py)), with no longest total time; sign-out and revocation end it at once; role read from the membership at each request; a removed member's session stops at once |
 | Operator token | `sy_` token, role admin, operator, viewer or filer | [`issue_operator_token`](../../../src/sortyard/api/auth.py#L187) (CLI), or an admin through issueOperatorToken (`issue_operator_token_by_api`; the value is in the response only, the issue audited without it) | break-glass: refused without `--on-behalf-of` (`on_behalf_of` over the API); default 12 h; role is the binding's current role; refused while the operator is disabled |
 | Filer token | as operator, role `filer` | [`renew_filer_token`](../../../src/sortyard/api/auth.py#L235) | renews itself through [renewSession](../../../spec/openapi.json#L377); the old token stays valid to its own expiry (SY-DEC-035) |
 | Service-account token | `sy_` token, role conductor, build-worker, sensor or grooming-agent | [`issue_service_account_token`](../../../src/sortyard/api/auth.py#L340) via [issueServiceAccountToken](../../../spec/openapi.json#L15627) | a build-worker token is confined to one stage run, a sensor token to one project; no account may hold both `task.create` and `task.claim` (422 `create_and_claim`, [`check_combination`](../../../src/sortyard/api/auth.py#L108); also a table constraint) |
@@ -51,7 +51,7 @@ with the sign-in issuer and subject for a session (used to declare a first owner
 ### 2. Browser sign-in with a required second factor
 
 Routes outside the spec: `GET /v1/auth`, `POST /v1/auth/start`, `GET /v1/auth/callback`,
-`POST /v1/auth/sign-out` ([`api/signin.py`](../../../src/sortyard/api/signin.py#L79)).
+`POST /v1/auth/sign-out`, `POST /v1/session/extend` ([`api/signin.py`](../../../src/sortyard/api/signin.py#L79)).
 Authorization-code flow with PKCE; the begun sign-in is kept server side
 (`browser_sign_in`) and used once. Adapters are plugins: the entry point group
 `sortyard.auth_providers` ([pyproject.toml](../../../pyproject.toml#L71)) names

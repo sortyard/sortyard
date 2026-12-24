@@ -37,6 +37,12 @@ none):
   from the factor itself), ``other_principal`` (the sign-in names someone else).
 - ``POST /v1/auth/sign-out``: ends the session (cookie or ``sys_`` bearer) and clears the
   cookie.
+- ``POST /v1/session/extend``: an open console keeps its person signed in. The cookie's live
+  session then ends `principals.SESSION_TTL` from now (`sortyard.principals.extend_session`: the
+  same session and token, its second-factor time unchanged) and its cookie is sent again with
+  the new Max-Age; answers ``{"expires_at": ...}``. For the cookie alone: a request with a
+  bearer token (an API token, or a ``sys_`` session token) is refused, as is one without
+  the console header, one naming another person, and one whose session has ended.
 
 The API authenticates the session cookie as it does a bearer token (`session_token`; the
 person's workspace role maps to a §7 role, `sortyard.api.auth.SESSION_ROLES`). A request that
@@ -93,7 +99,8 @@ INFO_PATH = "/v1/auth"
 START_PATH = "/v1/auth/start"
 CALLBACK_PATH = "/v1/auth/callback"
 SIGN_OUT_PATH = "/v1/auth/sign-out"
-PATHS = frozenset({INFO_PATH, START_PATH, CALLBACK_PATH, SIGN_OUT_PATH})
+EXTEND_PATH = "/v1/session/extend"
+PATHS = frozenset({INFO_PATH, START_PATH, CALLBACK_PATH, SIGN_OUT_PATH, EXTEND_PATH})
 CONSOLE_PATH = "/console/"
 
 SESSION_COOKIE = "sortyard_session"
@@ -213,6 +220,14 @@ def _cookie(name: str, value: str, *, path: str, max_age: int, same_site: str, s
     return "; ".join(parts)
 
 
+def _session_cookie(session: principals.Session, now: dt.datetime, *, secure: bool) -> str:
+    """The cookie that holds ``session`` in the browser until it ends."""
+    seconds = max(1, int((session.expires_at - now).total_seconds()))
+    return _cookie(
+        SESSION_COOKIE, session.token, path="/", max_age=seconds, same_site="Strict", secure=secure
+    )
+
+
 def _to_console(reason: str | None, *cookies: str) -> Reply:
     location = CONSOLE_PATH
     if reason is not None:
@@ -227,8 +242,15 @@ def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def header(headers: Mapping[str, str], name: str) -> str | None:
+    """A request header by name, in any casing (HTTP header names are case-insensitive). Every
+    read of a request's headers goes through here: they are kept as the client spelled them."""
+    wanted = name.lower()
+    return next((value for key, value in headers.items() if key.lower() == wanted), None)
+
+
 def cookies(headers: Mapping[str, str]) -> dict[str, str]:
-    raw = headers.get("Cookie") or headers.get("cookie") or ""
+    raw = header(headers, "Cookie") or ""
     jar: SimpleCookie = SimpleCookie()
     try:
         jar.load(raw)
@@ -247,7 +269,7 @@ def console_header(headers: Mapping[str, str]) -> str:
     """The console header's value: ``1`` before the console knows whose session it holds, then
     the principal id `GET /v1/session` named, so a tab whose cookie now holds another person's
     session is refused rather than acting as them (`sortyard.api.routing`)."""
-    return (headers.get(CSRF_HEADER) or headers.get(CSRF_HEADER.lower()) or "").strip()
+    return (header(headers, CSRF_HEADER) or "").strip()
 
 
 def info(signin: SignIn | None) -> Reply:
@@ -265,7 +287,7 @@ def start(
     """Begin a sign-in and send the browser to the issuer."""
     if signin is None:
         return _to_console("sign_in_off")
-    media = (headers.get("Content-Type") or headers.get("content-type") or "").split(";")[0]
+    media = (header(headers, "Content-Type") or "").split(";")[0]
     if raw and media.strip().lower() != "application/x-www-form-urlencoded":
         return _problem(ApiError(400, "Bad Request", "a form post is expected", "malformed"))
     try:
@@ -446,11 +468,7 @@ def callback(
     except psycopg.Error as error:
         log.warning("session could not be started: %s", type(error).__name__)
         return _to_console("unavailable", unbind)
-    seconds = max(1, int((session.expires_at - signin.clock()).total_seconds()))
-    held = _cookie(
-        SESSION_COOKIE, session.token, path="/", max_age=seconds, same_site="Strict", secure=secure
-    )
-    return _to_console(None, unbind, held)
+    return _to_console(None, unbind, _session_cookie(session, signin.clock(), secure=secure))
 
 
 def _step_up(
@@ -507,7 +525,7 @@ def sign_out(
     if token is not None and not console_header(headers):
         return _problem(ApiError(403, "Forbidden", f"the {CSRF_HEADER} header is required", "csrf"))
     if token is None:
-        value = headers.get("Authorization") or headers.get("authorization") or ""
+        value = header(headers, "Authorization") or ""
         scheme, _, bearer = value.partition(" ")
         if scheme.lower() == "bearer" and bearer.strip().startswith(principals.SESSION_PREFIX):
             token = bearer.strip()
@@ -523,3 +541,45 @@ def sign_out(
     secure = signin.config.secure if signin is not None else True
     cleared = _cookie(SESSION_COOKIE, "", path="/", max_age=0, same_site="Strict", secure=secure)
     return Reply(204, (("Set-Cookie", cleared), ("Cache-Control", "no-store")))
+
+
+def extend(signin: SignIn | None, connect: Callable[[], Conn], headers: Mapping[str, str]) -> Reply:
+    """Move the end of the cookie's live session to a full session length from now, and send
+    its cookie again. Any refusal leaves the session, and the browser's cookie, as they were."""
+    value = header(headers, "Authorization") or ""
+    if value.partition(" ")[0].lower() == "bearer":
+        return _problem(
+            ApiError(403, "Forbidden", "only a console's session cookie is extended", "cookie_only")
+        )
+    token = session_token(headers)
+    if token is None:
+        return _problem(
+            ApiError(401, "Unauthorized", "a session cookie is required", "unauthenticated")
+        )
+    console = console_header(headers)
+    if not console:
+        return _problem(ApiError(403, "Forbidden", f"the {CSRF_HEADER} header is required", "csrf"))
+    try:
+        with connect() as conn:
+            # The header names whose session the tab checked, as for every write by the cookie
+            # (`sortyard.api.routing`).
+            session = principals.extend_session(conn, token, console)
+            if session is None:
+                changed = principals.live_session(conn, token) is not None
+    except psycopg.Error as error:
+        log.warning("session could not be extended: %s", type(error).__name__)
+        return _problem(ApiError(503, "Service Unavailable", "database unavailable", "database"))
+    if session is None:
+        if changed:
+            detail = "the session cookie is not the session this console checked"
+            return _problem(ApiError(401, "Unauthorized", detail, "session_changed"))
+        return _problem(
+            ApiError(401, "Unauthorized", "unknown or expired session", "unauthenticated")
+        )
+    now = signin.clock() if signin is not None else dt.datetime.now(dt.UTC)
+    secure = signin.config.secure if signin is not None else True
+    ends = session.expires_at.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+    reply = _json(200, {"expires_at": ends})
+    held = _session_cookie(session, now, secure=secure)
+    kept = (("Cache-Control", "no-store"), ("Set-Cookie", held))
+    return Reply(reply.status, reply.headers + kept, reply.body)

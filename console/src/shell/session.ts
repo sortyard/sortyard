@@ -159,6 +159,19 @@ async function settle<T>(res: Response, epoch: number, token: string | null, pro
 export const fetchSession = (token: string | null, probe = false): Promise<Session> =>
   apiGet<Session>("/v1/session", token, probe);
 
+// How often an open console extends its session (it ends 24 hours after the last time).
+export const EXTEND_EVERY_MS = 30 * 60_000;
+
+/** Keep the signed-in person's cookie session alive (the API moves its end and sends the cookie
+ * again). A failure shows nothing and signs nothing out: the next turn tries again. */
+export async function extendCookieSession(): Promise<void> {
+  try {
+    await apiRequest<unknown>("POST", "/v1/session/extend", undefined, null, true);
+  } catch {
+    // Tried again at the next turn.
+  }
+}
+
 /** Whether this installation signs people in through an identity provider, and its name. */
 export interface SignInInfo {
   enabled: boolean;

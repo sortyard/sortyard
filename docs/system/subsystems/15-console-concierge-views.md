@@ -105,6 +105,9 @@ holds the registry and the schema equal.
   `GET /v1/session`; a 401 with no token shows the sign-in screen (identity provider button, or
   paste a break-glass token, kept in `sessionStorage` only,
   [`getToken`](../../../console/src/shell/session.ts#L49)).
+- **An open console keeps its person signed in:** once the startup check finds the cookie
+  session, and every 30 minutes after, it calls `POST /v1/session/extend`; a failure shows
+  nothing and is tried again at the next turn.
 - **Calls** are same-origin `fetch`. Every call carries `X-Sortyard-Console`
   ([session.ts](../../../console/src/shell/session.ts#L94)), naming whose session the tab
   believes it holds.
