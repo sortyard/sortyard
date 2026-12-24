@@ -1,6 +1,7 @@
 """An item whose instructions are changed while it is built still gets its review
 (sy-changed-item-is-reviewed; 2026-12-24: sy-console-sign-in-keeps-place stopped twice with no
-review Job).
+review Job), and only on the provider and credential its run was resolved to (the findings of
+its review run 12).
 
 An item admitted with a role's token has no stage run, and its Jobs run on their provider's
 declared secrets. A change-spec asked by an acting identity binds the item's next run to that
@@ -44,6 +45,10 @@ ALIASED = (
 )
 #: One that declares, under the same alias, what is the deployment's Claude login.
 FOREIGN = ALIASED.replace("CODEX_AUTH_JSON", "CLAUDE_CODE_OAUTH_TOKEN")
+#: Ones that declare a provider setting and no credential, read from its default Secret.
+ENDPOINT = 'secrets = ["OPENAI_BASE_URL"]\n'
+ORGANIZATION = 'secrets = ["OPENAI_ORG_ID"]\n'
+STORED_CLAUDE = 'credentials = ["byos/claude"]\n'
 KINDS = (
     'credentials = ["byos/codex"]\n'
     'credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }\n'
@@ -56,13 +61,16 @@ def _changed(
     capsys: pytest.CaptureFixture[str],
     codex: str,
     pin: str | None = None,
+    switched: bool = False,
 ) -> dict[str, Any]:
     """An item admitted with a role's token, its spec changed by an acting identity while its
     build runs, driven until its review ended or it stopped for a person. ``codex``: what the
     deployment's codex template says of secrets and stored kinds. ``pin``: where the stored
     codex credential is pinned while the changed build runs ("stage": the review stage;
-    "item"). Answers the review Job and its agent container (None: no review Job was made), the
-    review stay's stage run, and the item's recorded runs."""
+    "item"). ``switched``: claude runs on a declared secret too, and an owner configures the
+    review stage on it right after the review's run was resolved on codex. Answers the review
+    Job and its agent container (None: no review Job was made), the review stay's stage run, and
+    the item's recorded runs."""
     from tests.runtime_harness import Service, drive, spec, world
     from tests.test_asks_acting import _issue
     from tests.test_credential_precedence import WS, _as, _people, _setting, _shared
@@ -77,13 +85,16 @@ def _changed(
             w.cluster.add_secret("codex-auth-json", {"CODEX_AUTH_JSON": "the-declared-login"})
             w.cluster.add_secret("trace-settings", {"level": "debug"})
             w.cluster.add_secret("worker-login", {"data": "a-login"})
+            w.cluster.add_secret("claude-code-oauth-token", {"CLAUDE_CODE_OAUTH_TOKEN": "a-token"})
+            w.cluster.add_secret("openai-org-id", {"OPENAI_ORG_ID": "org-1"})
+            w.cluster.add_secret("openai-base-url", {"OPENAI_BASE_URL": "https://gateway.test"})
             build = agent_command(w.root, "commit:feature.txt", "build")
             review = agent_command(w.root, "review", "review")
             config = w.root / "worker.toml"
             config.write_text(
                 f"{config.read_text()}[providers.claude]\nargv = {json.dumps(build)}\n"
-                'credentials = ["byos/claude"]\n'
-                f"[providers.codex]\nargv = {json.dumps(review)}\n{codex}"
+                + ('secrets = ["CLAUDE_CODE_OAUTH_TOKEN"]\n' if switched else STORED_CLAUDE)
+                + f"[providers.codex]\nargv = {json.dumps(review)}\n{codex}"
             )
             people = _people(w, ("olivia", "owner"), ("alice", "member"))
             assert _shared(w, people["olivia"][1], "codex", "subscription", "default") == STORED
@@ -102,6 +113,24 @@ def _changed(
                 return create(resource, body)
 
             monkeypatch.setattr(w.cluster, "_create", created)
+            if switched:
+                stage_runs = credential_precedence.stage_runs
+
+                def then_switched(*given: Any) -> Any:
+                    record = stage_runs(*given)
+
+                    def stage_run(tenant: str, item: str, stage: str, *rest: Any) -> Any:
+                        run = record(tenant, item, stage, *rest)
+                        if stage == "review":
+                            to = {"provider": "claude", "model": "opus"}
+                            path = "/provider-config/review"
+                            put = _as(w, people["olivia"][1], "PUT", path, to)
+                            assert put.status == 200, put.body
+                        return run
+
+                    return stage_run
+
+                monkeypatch.setattr(credential_precedence, "stage_runs", then_switched)
             service = Service(w)
             try:
                 await drive(w, service, lambda: "building" in w.path(ITEM), "its build started")
@@ -143,6 +172,7 @@ def _changed(
                 ).fetchone() or (None,)
             seen["left"] = next(r for r in runs if r.get("from_state") == "reviewing")
 
+    from sortyard import credential_precedence
     from sortyard.lane.worker import STAGE_LABEL
 
     asyncio.run(run())
@@ -267,3 +297,36 @@ def test_a_pin_the_provider_is_not_configured_for_stops_with_its_reason(
     assert (run["credential_step"], run["credential_reason"]) == (f"{pin}_pin", "pin_unsupported")
     assert "no stored credential kind" in run["credential_detail"], run
     assert "pin_unsupported" in seen["stop"], seen["stop"]
+
+
+@requires_postgres
+def test_finding_0_a_review_never_runs_on_a_provider_its_run_was_not_resolved_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The review stage is configured on claude after the review's run was resolved on codex,
+    both on declared secrets: no Job is given the Claude token, and the item stops for a person
+    with the reason."""
+    seen = _changed(tmp_path, monkeypatch, capsys, DECLARED, switched=True)
+    assert seen["run"]["provider"] == "codex", seen["run"]
+    assert seen["agent"] is None, _models(seen)
+    assert seen["left"]["state"] == "decision", seen["left"]
+    assert seen["stop"] == (
+        "no review Job: the review stage run resolved to the declared secrets of codex, and the"
+        " stage now runs on claude (the stage's provider changed since); retry"
+    )
+
+
+@requires_postgres
+@pytest.mark.parametrize("codex", [ENDPOINT, ORGANIZATION], ids=["endpoint", "organization"])
+def test_finding_1_a_provider_setting_is_no_declared_credential(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    codex: str,
+) -> None:
+    """All the codex template declares is a setting of its provider's: no review Job starts on
+    it with no model credential, and the item stops for a person with the reason."""
+    seen = _changed(tmp_path, monkeypatch, capsys, codex)
+    assert seen["agent"] is None, _models(seen)
+    assert seen["left"]["state"] == "decision", seen["left"]
+    assert "kernel.worker.providers.codex runs on none of that kind" in seen["stop"]

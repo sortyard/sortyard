@@ -1624,13 +1624,54 @@ def may_use_endpoints(config: WorkerConfig, variable: str) -> bool:
     return any("apikey" in w or ("api", "key") in pairwise(w) for w in words)
 
 
+#: The words that say a name holds a credential, and those that say it holds a setting: of the
+#: two in one name, the last decides (OPENAI_PROJECT_KEY is a key, OPENAI_KEY_ID an id).
+SECRET_WORDS = frozenset(
+    {"key", "apikey", "token", "oauth", "auth", "login", "credential", "credentials", "secret"}
+    | {"password", "bearer", "jwt"}
+)
+SETTING_WORDS = frozenset(
+    {"url", "uri", "endpoint", "host", "proxy", "gateway", "region", "version", "level", "id"}
+    | {"org", "organization", "project", "model", "effort", "header", "headers", "timeout"}
+    | {"ttl", "ms", "helper", "name", "path", "settings", "config"}
+)
+
+
+def says_credential(name: str) -> bool | None:
+    """Whether `name` says it holds a credential (True) or a setting (False); None: neither."""
+    for word in reversed(_words(name)):
+        if word in SECRET_WORDS:
+            return True
+        if word in SETTING_WORDS:
+            return False
+    return None
+
+
+def known_credential(config: WorkerConfig, variable: str) -> bool:
+    """Whether what `variable` reads is known to be a credential, not only a provider's: a model
+    credential's own name is one of the names its Secret and key is read under (`source_names`);
+    else its key says so; else, where the key says neither, one of its names does and none says
+    a setting. The rule that leaves entries off a Job (`binds_model_credential`) is broader, and
+    no proof: it holds for every name with a provider's word in it (OPENAI_ORG_ID)."""
+    names = source_names(config, variable)
+    if names & MODEL_NAMES:
+        return True
+    if names & providers.LANE_ENV:
+        return False
+    if (said := says_credential(config.secret_ref(variable)[1])) is not None:
+        return said
+    every = {says_credential(name) for name in names}
+    return True in every and False not in every
+
+
 def declared_credential(config: WorkerConfig, provider: str, secrets: Sequence[str]) -> str | None:
     """The one variable of a provider template's `secrets` that is its model credential (R1),
     given to a Job whose stage run runs on its provider's declared secrets: the first listed, as
     a template's `credentials` are in order of preference, of those the provider's harness reads
     its credential from (`noncode_binding`); else of those that give a model credential under
-    another name (MODEL_API_KEY, an alias). Never one read from another harness's credential,
-    under any name (`of_another_harness`), nor an endpoint. None: it declares none."""
+    another name (MODEL_API_KEY, an alias) and are known to be a credential
+    (`known_credential`). Never one read from another harness's credential, under any name
+    (`of_another_harness`), nor an endpoint or another setting. None: it declares none."""
     usable = [
         v
         for v in secrets
@@ -1639,7 +1680,13 @@ def declared_credential(config: WorkerConfig, provider: str, secrets: Sequence[s
     if own := noncode_binding({"provider": provider, "secrets": usable}):
         return own[0]
     return next(
-        (v for v in usable if binds_model_credential(config, v, *config.secret_ref(v))), None
+        (
+            v
+            for v in usable
+            if binds_model_credential(config, v, *config.secret_ref(v))
+            and known_credential(config, v)
+        ),
+        None,
     )
 
 
@@ -4046,7 +4093,8 @@ class Launcher:
         the stage's provider template does not run on, or a deployment whose Jobs cannot read
         the credential store: no pool); one out of capacity waits for it (`Exhausted`), never
         moving to another. A run resolved to none with no reason (its provider lists no stored
-        kind) runs on that provider's declared secrets, of which `declared` names the one model
+        kind) runs on that provider's declared secrets, and on no other provider's (one the stage
+        was configured on since makes no Job), of which `declared` names the one model
         credential the Job is given (R1, `manifest`). The run is read before any pool choice:
         the pool's look at the stage's other credentials (out of capacity, say) never decides a
         resolved run's Job. A Job already made keeps its own record; a stay with no run (no
@@ -4062,16 +4110,22 @@ class Launcher:
             raise Unresolved(stage, run)
         if not slot:
             # It starts on its provider's own declared secrets (`runs_on_declared`), and on no
-            # other model credential of the lane or the template. Checked against the provider this
-            # Job runs: one configured since may run on stored credentials, and none of those was
-            # resolved for the run.
+            # other model credential of the lane or the template. Only on the provider the run
+            # recorded: one configured since has other declared secrets, or runs on stored
+            # credentials, and the run was resolved to neither.
             made = self.chosen(tenant, state, name)
-            provider = str(made.get("provider", ""))
+            provider, on = str(made.get("provider", "")), str(run.get("provider") or "")
+            if provider != on:
+                raise LookupError(
+                    f"no {stage} Job: the {stage} stage run resolved to the declared secrets of"
+                    f" {on or 'no recorded provider'}, and the stage now runs on"
+                    f" {provider or 'none'} (the stage's provider changed since); retry"
+                )
             if not runs_on_declared(self._config, provider):
                 raise LookupError(
                     f"no {stage} Job: the {stage} stage run resolved to its provider's declared"
                     f" secrets, and kernel.worker.providers.{provider or '?'} does"
-                    " not run on those alone (the stage's provider changed since); retry"
+                    " not run on those alone (its configuration changed since); retry"
                 )
             one_of = declared_credential(self._config, provider, made["secrets"])
             return {**made, "declared": one_of}

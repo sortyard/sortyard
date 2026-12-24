@@ -1444,15 +1444,15 @@ def resolved_runs(
 ) -> Callable[[str, str, str, int], dict[str, Any] | None]:
     """The launcher's `resolved` (sortyard.lane.worker): what the run of a stay (tenant, item,
     stage, dispatch) resolved to when its transition was recorded (`record_stage_run`): its
-    `credential_id`, `credential_scope`, `credential_step`, `credential_reason` and the bound
-    `principal_id`; None when
-    the stay has no run, or it was never resolved."""
+    `credential_id`, `credential_scope`, `credential_step`, `credential_reason`, the bound
+    `principal_id` and the `provider` it was resolved on; None when the stay has no run, or it
+    was never resolved."""
 
     def resolved(tenant: str, item: str, stage: str, dispatch: int) -> dict[str, Any] | None:
         with connect() as conn:
             row = conn.execute(
                 "SELECT credential_id, credential_scope, credential_step, credential_reason,"
-                " principal_id FROM sortyard.run_binding WHERE id = %s"
+                " principal_id, provider FROM sortyard.run_binding WHERE id = %s"
                 " AND resolved_at IS NOT NULL",
                 [run_id_of(tenant, item, stage, dispatch)],
             ).fetchone()
@@ -1464,6 +1464,7 @@ def resolved_runs(
             "credential_step",
             "credential_reason",
             "principal_id",
+            "provider",
         )
         return dict(zip(keys, row, strict=True))
 
