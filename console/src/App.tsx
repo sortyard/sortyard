@@ -39,7 +39,8 @@ export function App() {
   const [attempt, setAttempt] = useState(0);
   // True while the stored token is a fresh sign-in that GET /v1/session has not yet accepted.
   const fresh = useRef(false);
-  // True while a sign-out on purpose is on its way: a read refused meanwhile is no ended session.
+  // True from a sign-out on purpose until the next sign-in (or the sign-out failing): a read the page
+  // sends before it is gone, and is refused, is no ended session.
   const leaving = useRef(false);
   // What the identity provider's sign-in reported, when it came back refused.
   const [error, setError] = useState<string | null>(readSignInError);
@@ -54,6 +55,7 @@ export function App() {
 
   const signOut = useCallback(() => {
     leavePlace();
+    leaving.current = true;
     const done = () => {
       clearSession();
       resetProviders();
@@ -69,11 +71,10 @@ export function App() {
     }
     // An identity-provider session ends only when the API confirms it: until then the cookie
     // may still be live, so the console does not claim to be signed out (Retry, Sign out).
-    leaving.current = true;
     void endCookieSession().then((ended) => {
+      if (ended) return done();
       leaving.current = false;
-      if (ended) done();
-      else setPhase("unavailable");
+      setPhase("unavailable");
     });
   }, []);
   // Called only when apiGet cleared the current token after a 401 for it.
@@ -130,6 +131,7 @@ export function App() {
 
   async function signIn(token: string) {
     setError(null);
+    leaving.current = false;
     fresh.current = true;
     setToken(token); // kept in sessionStorage at once, so a reload during an outage keeps it
     setAttempt((n) => n + 1);
