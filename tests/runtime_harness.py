@@ -152,9 +152,8 @@ class World:
     ends: Any = None
     # Command items whose Job ends by its own deadline (its condition says so).
     overdue: set[str] = field(default_factory=set)
-    #: Command items whose pod is lost, its containers killed whole, the first time what they are
-    #: given here is true: each condition is used once, by one try, in order.
-    lost: dict[str, list[Callable[[], bool]]] = field(default_factory=dict)
+    # Command items whose pod is lost before it reports.
+    lost: set[str] = field(default_factory=set)
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -234,7 +233,6 @@ class World:
             if {brief["item"], f"{brief['item']}:{brief['mode']}"} & self.held:
                 continue
             if brief["mode"] == "command":  # sy-command-runs: no agent, and no work branch
-                losses = self.lost.get(brief["item"])
                 status, text = await asyncio.to_thread(
                     run_command_job,
                     self.root / "jobs" / name,
@@ -243,7 +241,7 @@ class World:
                     self.cluster.secret_value,
                     token,
                     forward=functools.partial(self._printed, name),
-                    lost=losses.pop(0) if losses else None,
+                    lost=brief["item"] in self.lost,
                 )
                 self.ran.append(brief)
                 code = self.root / "jobs" / name / "agent-exit"

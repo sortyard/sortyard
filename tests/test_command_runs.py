@@ -24,6 +24,7 @@ import os
 import pathlib
 import re
 import shutil
+import textwrap
 from collections.abc import Mapping
 from typing import Any
 
@@ -928,34 +929,125 @@ def test_a_refused_push_is_reported_in_a_fixed_sentence(tmp_path: pathlib.Path) 
     assert KEY_VALUE not in said and "out/x" not in said
 
 
-@pytest.mark.parametrize("seen", [True, False], ids=["seen-before", "not-seen"])
-def test_an_end_seen_before_the_notice_stands(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, seen: bool
-) -> None:
-    """The pod is told to end just after the worker saw the command end, or just before it."""
+def test_a_name_that_holds_a_secret_hides_no_reason_and_no_count(tmp_path: pathlib.Path) -> None:
+    """The report and the log say why the push failed, and how many files were left out by why,
+    whatever one file's name holds."""
+    hook = tmp_path / "walwarden" / "app.git" / "hooks" / "update"
+    script = (
+        f'mkdir -p "{hook.parent}"; printf "#!/bin/sh\\nexit 1\\n" > "{hook}"; chmod +x "{hook}";'
+        ' mkdir out; echo x > "out/$WAREHOUSE_KEY"; ln -s /etc/passwd out/link'
+    )
+    lines: list[str] = []
+    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    reason = f"{NOT_KEPT}: neither their branch nor the one beside it took the push"
+    assert result["reason"] == reason and f"sortyard-worker: {reason}\n" in lines
+    assert result["left_out_count"] == 2
+    assert sorted(result["left_out"]) == ["1 (credential)", "1 (not a regular file)"]
+    assert KEY_VALUE not in json.dumps(result) + "".join(lines)
+
+
+def patched(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, step: str, code: str) -> None:
+    """Have the container's `step` run `code` as its Python starts."""
     made = tmp_path / "timed"
     made.mkdir()
-    notice = "os.kill(os.getpid(), signal.SIGTERM)"
     (made / "sitecustomize.py").write_text(
-        "import os, signal, subprocess, sys\n"
-        "real = subprocess.Popen.poll\n"
-        "def poll(self):\n"
-        f"    if {not seen} and self.returncode is None:\n"
-        "        os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n"
-        f"        {notice}\n"
-        "    code = real(self)\n"
-        f"    if {seen} and code is not None:\n"
-        f"        {notice}\n"
-        "    return code\n"
-        "if sys.orig_argv[-1] == 'command':\n"
-        "    subprocess.Popen.poll = poll\n"
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        f"go = pathlib.Path({str(tmp_path / 'go')!r})\n"
+        "def ended(child):\n"
+        "    go.touch()\n"
+        "    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)\n"
+        f"if sys.orig_argv[-1] == {step!r}:\n" + textwrap.indent(code, "    ")
     )
     known = [str(made), *filter(None, [os.environ.get("PYTHONPATH")])]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(known))
-    result, _ = ran(tmp_path, "mkdir out; echo x > out/x")
+
+
+def past_deadline(result: dict[str, Any]) -> str:
+    """The outcome the launcher records of push's `result` when the Job's deadline passed."""
+    from sortyard.lane.jobs import FAILED, JobStatus
+    from sortyard.lane.worker import command_report
+
+    status = JobStatus(FAILED, reason="DeadlineExceeded")
+    return str(json.loads(command_report(json.dumps(result), status))["outcome"])
+
+
+#: Its results, then its end by itself, exit 0, once it is let go on.
+WAITS = "mkdir out; echo x > out/x; while ! [ -e '{go}' ]; do sleep 0.01; done"
+
+
+@pytest.mark.parametrize("when", ["as it starts", "as the worker waits"])
+@pytest.mark.parametrize("order", ["end notice", "notice end"])
+def test_a_command_keeps_its_end_only_when_it_came_before_the_notice(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, order: str, when: str
+) -> None:
+    """The worker finds the two together, whether it has done no more than start the command or
+    is about to look at the clock and wait: which came first is told all the same."""
+    what = {"end": "ended(child)", "notice": "os.kill(os.getpid(), signal.SIGTERM)"}
+    first, second = (what[name] for name in order.split())
+    code = (
+        "start, real, done = subprocess.Popen.__init__, time.monotonic, []\n"
+        "def both(child):\n"
+        "    done.append(child)\n"
+        "    two = {signal.SIGTERM, signal.SIGCHLD}\n"
+        "    mask = signal.pthread_sigmask(signal.SIG_BLOCK, two)\n"
+        f"    {first}\n"
+        f"    {second}\n"
+        "    signal.pthread_sigmask(signal.SIG_SETMASK, mask)\n"
+        "def init(self, *args, **more):\n"
+        "    start(self, *args, **more)\n"
+        "    def look():\n"
+        "        done or both(self)\n"
+        "        return real()\n"
+        f"    if {when == 'as it starts'}:\n"
+        "        both(self)\n"
+        "    time.monotonic = look\n"
+        "subprocess.Popen.__init__ = init\n"
+    )
+    patched(tmp_path, monkeypatch, "command", code)
+    result, bare = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
+    kept = order == "end notice"
     assert result["exit_code"] == 0
-    expected = ("completed", None) if seen else ("command-failed", True)
-    assert (result["outcome"], result.get("stopped")) == expected
+    assert result["outcome"] == ("completed" if kept else "command-failed")
+    assert past_deadline(result) == ("completed" if kept else "command-limit")
+    assert git("show", f"{result['results_branch']}:out/x", cwd=bare) == "x"
+
+
+def test_a_command_that_ended_as_its_limit_came_keeps_its_end(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker finds the limit past, and the command, which nothing stopped, ended."""
+    code = (
+        "real, start, past = time.monotonic, subprocess.Popen.__init__, []\n"
+        "def init(self, *args, **more):\n"
+        "    start(self, *args, **more)\n"
+        "    def late():\n"
+        "        if not past:\n"
+        "            past.append(ended(self))\n"
+        "        return real() + 55  # of 60: the grace after SIGTERM is not over\n"
+        "    time.monotonic = late\n"
+        "subprocess.Popen.__init__ = init\n"
+    )
+    # The first look at the clock once the command runs is the one that finds the limit past.
+    patched(tmp_path, monkeypatch, "command", code)
+    result, _ = ran(tmp_path, WAITS.format(go=tmp_path / "go"))
+    assert (result["outcome"], result["exit_code"]) == ("completed", 0)
+
+
+def test_a_container_killed_before_the_notice_was_not_stopped_by_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`push` is told to end once the command's container is gone, before it has seen that."""
+    code = (
+        "real = signal.signal\n"
+        "def handle(number, handler):\n"
+        "    real(number, handler)\n"
+        "    if number == signal.SIGTERM:\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "signal.signal = handle\n"
+    )
+    patched(tmp_path, monkeypatch, "push", code)
+    result, _ = ran(tmp_path, "mkdir out; echo x > out/x; kill -9 $PPID; sleep 1")
+    assert (result["exit_code"], past_deadline(result)) == (137, "command-failed")
 
 
 def test_a_command_that_exits_0_as_its_pod_is_told_to_end_has_not_completed(

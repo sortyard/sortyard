@@ -8,7 +8,6 @@ first argument says, so a test can assert on what the real entry point handed it
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import json
 import os
@@ -16,8 +15,6 @@ import pathlib
 import signal
 import subprocess
 import sys
-import threading
-import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -909,49 +906,31 @@ def run_command_job(
     token: str = TOKEN,
     *,
     forward: Callable[[str, str], None] | None = None,
-    beside: bool = False,
-    lost: Callable[[], bool] | None = None,
+    lost: bool = False,
 ) -> tuple[int, str]:
     """Run a command item's Job (sy-command-runs) as its pod would, through the real entry point:
     the steps its manifest `job` names, each with the variables the manifest gives that container
     beyond the pod's directories (a Secret's read with `secret`, as that container starts), and
     nothing of ours. As `run_worker` returns; the command's container's own exit status is left
     in `root`/agent-exit, and `clone`'s termination message in `root`/clone-result.json. With
-    `beside`, push runs beside the command, as in a pod, and not after it. With `lost`, it does
-    too, and once that is true the pod is lost: its every process is killed, and none reports."""
+    `lost` the pod is lost before push reports: nothing the command did is kept."""
     trusted, untrusted = worker_env(root, brief, token)
     del untrusted["MODEL_API_KEY"], untrusted["SORTYARD_BRIEF"], untrusted["SORTYARD_RESULT"]
-    beside = beside or lost is not None
-    pushing: list[subprocess.CompletedProcess[str]] = []
-    started: list[int] = []
-    thread: threading.Thread | None = None
-    envs = {"clone": trusted, "agent": untrusted, "push": trusted}
     pod = job["spec"]["template"]["spec"]
     status, text = 0, ""
     for container in (*pod["initContainers"], *pod["containers"]):
-        step = container["command"][-1]
+        if container["name"] == "push" and lost:
+            return 137, ""
+        step, env = container["command"][-1], dict(trusted)
+        if container["name"] == "agent":
+            env = dict(untrusted)
+        for entry in container["env"]:
+            if source := (entry.get("valueFrom") or {}).get("secretKeyRef"):
+                env[entry["name"]] = secret(source["name"], source["key"])
+            elif entry["name"] == "SORTYARD_COMMAND":
+                env[entry["name"]] = entry["value"].replace("$$", "$")
         argv = [sys.executable, "-m", "sortyard.services.worker", step]
-        each = functools.partial(forward or _unread, container["name"])
-        if container["name"] == "agent" and beside:
-            (push,) = [c for c in pod["containers"] if c["name"] == "push"]
-            given = _given_env(push, envs["push"], secret)
-            thread = threading.Thread(
-                target=lambda argv, env, each: pushing.append(
-                    _streamed(argv, env, None, each, started)
-                ),
-                args=([*argv[:-1], "push"], given, functools.partial(forward or _unread, "push")),
-            )
-            thread.start()
-            if lost is not None:
-                threading.Thread(target=_lose, args=(started, lost), daemon=True).start()
-        if container["name"] == "push" and thread is not None:
-            thread.join()
-            done = pushing[0]
-            if lost is not None and done.returncode < 0:
-                return 137, ""
-        else:
-            env = _given_env(container, envs[container["name"]], secret)
-            done = _streamed(argv, env, None, each, started if thread is not None else None)
+        done = _streamed(argv, env, None, functools.partial(forward or _unread, container["name"]))
         assert token not in done.stdout, f"{step} printed the token"
         if container["name"] == "agent":
             code = done.returncode
@@ -965,49 +944,14 @@ def run_command_job(
     return status, text
 
 
-def _given_env(
-    container: Mapping[str, Any], base: Mapping[str, str], secret: Callable[[str, str], str]
-) -> dict[str, str]:
-    """`base` with the variables the manifest gives `container` beyond the pod's directories."""
-    env = dict(base)
-    for entry in container["env"]:
-        if source := (entry.get("valueFrom") or {}).get("secretKeyRef"):
-            env[entry["name"]] = secret(source["name"], source["key"])
-        elif entry["name"] == "SORTYARD_COMMAND":
-            env[entry["name"]] = entry["value"].replace("$$", "$")
-    return env
-
-
-def _lose(started: list[int], when: Callable[[], bool]) -> None:
-    """Kill the pod's containers, the processes `started`, whole once `when` is true: each with
-    every process below it, whatever session or name it has."""
-    while not when():
-        time.sleep(0.05)
-    parents: dict[int, int] = {}
-    for each in pathlib.Path("/proc").glob("[0-9]*/stat"):
-        with contextlib.suppress(OSError):  # ended meanwhile
-            parents[int(each.parent.name)] = int(each.read_text().rpartition(")")[2].split()[1])
-    doomed = list(started)
-    for pid in doomed:
-        doomed += [child for child, parent in parents.items() if parent == pid]
-    for pid in doomed:  # the containers first: neither sees the other, nor its command, end
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
-
-
 def _unread(step: str, line: str) -> None:
     """A container's line nobody reads."""
 
 
 def _streamed(
-    argv: list[str],
-    env: dict[str, str],
-    preexec: Any,
-    each: Callable[[str], None],
-    started: list[int] | None = None,
+    argv: list[str], env: dict[str, str], preexec: Any, each: Callable[[str], None]
 ) -> subprocess.CompletedProcess[str]:
-    """Run `argv`, handing each line it prints to `each` as it comes (both streams as one). Its
-    process id is added to `started`."""
+    """Run `argv`, handing each line it prints to `each` as it comes (both streams as one)."""
     with subprocess.Popen(
         argv,
         env=env,
@@ -1018,8 +962,6 @@ def _streamed(
         bufsize=1,
     ) as child:
         assert child.stdout is not None
-        if started is not None:
-            started.append(child.pid)
         printed = []
         for line in child.stdout:
             printed.append(line)

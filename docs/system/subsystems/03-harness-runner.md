@@ -289,8 +289,9 @@ proof), and without either the command never starts.
 The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
 SIGKILL; a tenth of the limit is kept for that, a minute at most). That time is counted from the
 start of `clone`, so when the pod waited long for a node or its images the deadline comes first: the
-command is then killed at once, and has reached its limit whatever its exit code, unless its end was
-seen before the pod was told to end. The
+command is then killed at once, and has reached its limit whatever its exit code, unless it had
+ended by itself before its container was told to end. Which came first is the kernel's own order of
+the two, however late the worker looks. The
 pod has 15 minutes beyond the deadline to end in: `push` goes on through the notice to end, and its
 report counts though the Job has failed (its container killed whole, or its deadline passed).
 Nothing is promised for the results of a withdrawn command: its token is revoked at once, as any
@@ -310,7 +311,7 @@ containers.
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
 new branch, the same name with `-r` added. With both refused the item stops at a decision that says
 the results were not kept, and the log says why. Sortyard never deletes a results branch: after a
-run that left a missing or empty folder, and had none saved or handed on before, it is still at "Run
+run that left a missing or empty folder, and had none handed on, it is still at "Run
 started", and the item names none. At most 50 MB is pushed, the smallest files first. Links, files
 over that and files holding a credential are left out. What `push` says and reports holds no file's
 name and no error's text: only fixed sentences, the exit code, the time, the results branch and
@@ -324,22 +325,15 @@ cap nor the cap of one read of a container's log cuts the end off. `command` kee
 own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
 and only the pieces there that `command` sealed.
 
-**Results while it runs, and a restart** (sy-command-restart-from-results). Every 15 minutes while
-the command runs, `push` saves the results folder to the try's branch, with the same code, checks
-and limits as at the end. A snapshot that fails, or finds nothing new, is skipped, which the log
-says, and the command is never touched. A file that is being written may be saved half written: a
-program that wants to go on after a restart writes line by line and passes over a last line that is
-cut, or writes a file aside and renames it. A file that ends in the first part of a secret is left
-out of a snapshot like one that holds the whole.
-
-A person's `restart` goes on from the results of the try before it. The kernel puts that try's
-results branch and commit in the brief: the ones its report names or, for a try that died without
-one, the branch its `clone` named in its termination message, at its last snapshot. `clone` puts
-the results folder found there into the checkout, byte for byte (modes too, times not), before the
-command starts, and into the "Run started" commit of the new try's own branch, so nothing is lost
-when that try dies before its first snapshot. A try that made no branch is passed over for the one
-before it. What the files mean is the program's: Sortyard reads nothing in them, and a program that
-finds nothing in its folder starts from the beginning.
+**A restart goes on from the results** (sy-command-restart-from-results). A person's `restart` goes
+on from the results of the try before it. The kernel puts that try's results branch and commit in
+the brief: the ones its report names or, for a try that died without one, the branch its `clone`
+named in its termination message, as it is now. `clone` puts the results folder found there into the
+checkout, byte for byte (modes too, times not), before the command starts, and into the "Run
+started" commit of the new try's own branch, so nothing is lost when that try dies before it pushes.
+A try that made no branch is passed over for the one before it. Nothing is saved while the command
+runs: what a try did is lost when its pod is lost. What the files mean is the program's: Sortyard
+reads nothing in them, and a program that finds nothing in its folder starts from the beginning.
 
 When that branch cannot be read (deleted, moved, or no answer), or the Job before it is still there
 with nothing known of its results, the command does not start, and the item stops at a decision that
