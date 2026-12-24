@@ -38,7 +38,7 @@ export function toPoints(data: unknown, x: unknown, y: unknown): { points: Point
   return { points: out, total };
 }
 
-export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, unknown>) {
+export function ChartBody({ kind, data, x, y, label, xLabel, empty = "No data" }: Record<string, unknown> & { empty?: ReactNode }) {
   const { points, total } = toPoints(data, x, y);
   const k = kind === "line" || kind === "area" ? kind : "bar";
   return (
@@ -52,7 +52,7 @@ export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, un
         </figcaption>
       ) : null}
       {points.length === 0 ? (
-        <p className="text-sm text-slate-500 dark:text-slate-400">No data</p>
+        <p className="text-sm text-slate-500 dark:text-slate-400">{empty}</p>
       ) : (
         <ChartLoadBoundary>
           <Suspense fallback={<div className="h-60" />}>

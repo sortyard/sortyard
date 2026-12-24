@@ -2,9 +2,11 @@
 // catalog, the surface, then each binding read with the session token and the route parameters and
 // written at its data-model path (updateDataModel), read again every refresh_seconds (minimum 5)
 // while the page is visible. A binding that fails shows its error in place of its data; the others
-// still render. A list answer is read through all its pages (next_cursor). Only GET reads a binding names are made, through apiGet: nothing is ever written.
+// still render. A list answer is read through all its pages (next_cursor): the first read shows its
+// rows page by page, a refresh replaces the shown rows only once its whole answer is in. Until a
+// binding's first answer its list components show Loading, never their empty text. Only GET reads a binding names are made, through apiGet: nothing is ever written.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { boundPaths, failedAt, type FailedBinding } from "../catalog/components";
+import { boundPaths, failedAt, type BindingState, type FailedBinding } from "../catalog/components";
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
@@ -67,8 +69,9 @@ export function ViewPage({ workspaceId, target, chooseProject }: {
 }
 
 // A list's answer carries how many of its pages were read, so the page count shown and the count a
-// refresh reads again are always those of the answer on screen.
-type Answer = { ok: true; value: unknown; pages: number } | { ok: false; error: string };
+// refresh reads again are always those of the answer on screen. A `partial` one holds the first
+// pages of a list whose first read is still under way.
+type Answer = { ok: true; value: unknown; pages: number; partial?: boolean } | { ok: false; error: string };
 // The component every surface renders from (A2UI v1.0).
 const ROOT = "root";
 type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefined>;
@@ -87,9 +90,8 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
   // Reads the next MAX_PAGES pages of a binding's list from the cursor its answer kept.
   const more = useRef<(i: number) => void>(() => {});
   const [reading, setReading] = useState<Record<number, boolean>>({});
-  // The answers on screen, for reading on from the cursor the shown answer kept.
-  const shownRef = useRef(answers);
-  shownRef.current = answers;
+  // The answer last applied to each binding (settle), for reading on from the cursor it kept.
+  const kept = useRef<Record<number, Answer | undefined>>({});
 
   useEffect(() => {
     let live = true;
@@ -98,14 +100,26 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     // than the refresh period still land as they settle.
     const latest = bindings.map(() => 0);
     const applied = bindings.map(() => 0);
+    // The read whose pages are shown as they arrive, by binding: the first to bring one. Reads
+    // older than it are stale from then on, as they are once a later answer was applied.
+    const growing = bindings.map(() => 0);
     // Every answer, from every path (a read, a refresh, a 'load more', their failures), is applied
     // here and only here: a stale one changes nothing, neither the screen nor the page count. A
     // failure keeps the page count the viewer reached.
     const settle = (i: number, n: number, a: Answer) => {
-      if (!live || n <= applied[i]) return;
+      if (!live || n <= applied[i] || n < growing[i]) return;
       applied[i] = n;
+      kept.current[i] = a;
       if (a.ok) pages.current[i] = a.pages;
       setAnswers((all) => ({ ...all, [i]: a }));
+    };
+    // The first pages of a list, shown while the rest is read, only until any read of the binding
+    // has settled: from then on the rows (or the error) on screen stay until a whole answer. Pages
+    // of one read only, so an overlapping refresh never takes back rows the first read showed.
+    const grow = (i: number, n: number, value: unknown, read: number) => {
+      if (!live || applied[i] !== 0 || (growing[i] !== 0 && growing[i] !== n)) return;
+      growing[i] = n;
+      setAnswers((all) => ({ ...all, [i]: { ok: true, value, pages: read, partial: true } }));
     };
     const read = (b: Binding, i: number) => {
       const n = ++latest[i];
@@ -117,17 +131,19 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       }
       // A list's every page is read (next_cursor), so no row is left out unseen.
       const count = { pages: 0 };
-      readAllPages(url, (u) => apiGet<unknown>(u), limit(i), count).then(
+      readAllPages(url, (u) => apiGet<unknown>(u), limit(i), count, (soFar) => grow(i, n, soFar, count.pages)).then(
         (value) => settle(i, n, { ok: true, value, pages: count.pages }),
         (e) => !(e instanceof Unauthorized) && settle(i, n, { ok: false, error: describe(e) }),
       );
     };
     // Reading on: the same GET read from the answer's retained next_cursor, its rows added to the
     // answer's; it is numbered like any read, so a refresh that lands later still wins, and the
-    // refreshes after it read as many pages as the viewer has reached.
+    // refreshes after it read as many pages as the viewer has reached. When a refresh already under
+    // way replaced the answer it reads on from, its rows are older than those on screen: it reads
+    // on again from the answer that did, so no row that answer brought is taken back.
     more.current = (i: number) => {
       const b = bindings[i];
-      const a = shownRef.current[i];
+      const a = kept.current[i];
       if (!b || !a?.ok) return;
       const n = ++latest[i];
       let url: string;
@@ -150,6 +166,12 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       readMorePages(url, (u) => apiGet<unknown>(u), a.value, MAX_PAGES, count).then(
         (value) => {
           done();
+          const now = kept.current[i];
+          if (live && n > applied[i] && now !== a && now?.ok) {
+            // One that already holds the pages asked for, or the whole list, needs nothing more.
+            if (now.pages < asked.asked && truncated(now.value)) more.current(i);
+            return;
+          }
           settle(i, n, { ok: true, value, pages: a.pages + count.pages });
         },
         (e) => {
@@ -253,6 +275,15 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       }),
     [answers, bindings],
   );
+  // Which bindings have their whole answer: only a list of one of these can be said to be empty.
+  const states = useMemo<BindingState[]>(
+    () =>
+      bindings.map((b, i) => {
+        const a = answers[i];
+        return { path: b.path, answered: !!a?.ok && !a.partial };
+      }),
+    [answers, bindings],
+  );
   const notices = useMemo(() => {
     const out: Record<string, ReactNode> = {};
     const first = [...surfaces.keys()][0];
@@ -261,7 +292,7 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     // A list longer than the pages the console reads says so: its rows are never cut silently.
     const partial = bindings.flatMap((b, i) => {
       const a = answers[i];
-      return a?.ok && truncated(a.value)
+      return a?.ok && !a.partial && truncated(a.value)
         ? [<BindingPartial key={`partial ${b.path}`} binding={b} pages={a.pages} reading={!!reading[i]} onMore={() => more.current(i)} />]
         : [];
     });
@@ -275,7 +306,7 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     return out;
   }, [answers, bindings, failed, reading, surfaces]);
 
-  return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} failed={failed} />;
+  return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} failed={failed} bindings={states} />;
 }
 
 function BindingAlert({ binding, error }: { binding: Binding; error: string }) {
