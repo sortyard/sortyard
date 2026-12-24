@@ -11,13 +11,14 @@ runs it through the worker's real entry point against a git remote on disk.
 - CASE 3. A secret the lane does not declare, a limit outside 1 to 1440, or a project without
   command-stage is refused at admission.
 - CASE 4. The Job's pod has the named lane secrets and no model credential and no repository token
-  in the command's container.
+  in the command's container; no container writes a secret's value to a file.
 - CASE 5. When the results branch cannot be created or updated, the command never starts.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import pathlib
@@ -28,7 +29,6 @@ from typing import Any
 
 import pytest
 
-from sortyard.services.worker import SENTINEL
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE, Service, World, drive, world
 from tests.worker_harness import git, remote_head, run_command_job
@@ -250,12 +250,12 @@ def the_pod_is_confined(found: list[dict[str, Any]]) -> None:
     assert not {"github", "state", "verify", "brief", "credential"} & mounted, mounted
     assert ran["securityContext"]["readOnlyRootFilesystem"] is True
     assert "MODEL" not in json.dumps(pod).upper()
-    # No other container reads the named secrets: push checks the values the command was given,
-    # and can remove their record.
+    # Push, which keeps them out of the results, reads the same ones by the same references.
+    push = containers["push"]["env"]
+    assert {e["name"]: e["valueFrom"] for e in push if "valueFrom" in e} == drawn
+    assert not [e for e in containers["clone"]["env"] if "valueFrom" in e]
     (sealed,) = [m for m in containers["push"]["volumeMounts"] if m["name"] == "seal"]
-    assert not sealed.get("readOnly")
-    others = [e for n, c in containers.items() if n != "agent" for e in c["env"]]
-    assert not [e for e in others if "valueFrom" in e]
+    assert sealed["readOnly"] is True
 
 
 @requires_postgres
@@ -648,102 +648,67 @@ def test_the_commands_own_writes_to_the_kept_end_are_never_printed(
     assert "the last line\n" in lines and "300000\n" in lines
 
 
+def holding(root: pathlib.Path) -> list[pathlib.Path]:
+    """The files below `root` that hold the key, as it is or in base64."""
+    key = KEY_VALUE.encode()
+    files = [p for p in root.rglob("*") if p.is_file()]
+    assert files
+    return [p for p in files if any(k in p.read_bytes() for k in (key, base64.b64encode(key)))]
+
+
 def test_no_secret_value_is_printed_or_kept_on_disk(tmp_path: pathlib.Path) -> None:
     """Whatever its shape: in one write or two, encoded, at the start of the log or in its end."""
     lines: list[str] = []
+    held: list[pathlib.Path] = []
+
+    def forward(step: str, line: str) -> None:
+        lines.append(line)
+        if line.startswith("one "):  # while the command runs
+            held.extend(holding(tmp_path / "job"))
+
     script = (
         'echo "one $WAREHOUSE_KEY"; echo "$WAREHOUSE_KEY" >&2;'
         " printf 'two warehouse-'; sleep 0.3; echo key-4f2a;"
         ' printf %s "user:$WAREHOUSE_KEY" | base64;'
         ' seq 1 300000; echo "three $WAREHOUSE_KEY end"; printf warehouse-key-4f2'
     )
-    result, _ = ran(tmp_path, script, forward=lambda step, line: lines.append(line))
+    result, _ = ran(tmp_path, script, forward=forward)
     said = "".join(lines)
     assert result["exit_code"] == 0
     assert "one ***\n" in said and "two ***\n" in said and "three *** end\n" in said
     assert "warehouse-key" not in said and "FyZWhvdXNlLWtleS" not in said
-    disk = [p for p in (tmp_path / "job" / "work").rglob("*") if p.is_file()]
-    assert disk and not [p for p in disk if KEY_VALUE.encode() in p.read_bytes()]
+    assert not held and not holding(tmp_path / "job")
 
 
-def test_the_results_are_checked_for_the_very_values_the_command_had(
-    tmp_path: pathlib.Path,
-) -> None:
-    """A short value too, and the one the container started with, whatever the Secret holds now."""
-    bare, commit = seeded(tmp_path)
-    script = 'mkdir out; echo "v=$WAREHOUSE_KEY." > out/leak; echo fine > out/fine'
-    given = iter(["q7", "rotated-since"])
-    job = job_of(["sh", "-c", script], ("WAREHOUSE_KEY",))
-    _, text = run_command_job(
-        tmp_path / "job", brief_of(bare, commit), job, lambda name, key: next(given)
+def test_a_short_secret_is_kept_out_of_the_log_and_the_results(tmp_path: pathlib.Path) -> None:
+    """A value of four bytes, as it is and in full base64."""
+    lines: list[str] = []
+    script = (
+        'mkdir out; echo "v=$WAREHOUSE_KEY." > out/plain; echo fine > out/fine;'
+        ' printf %s "$WAREHOUSE_KEY" | base64 | tee out/encoded'
     )
-    result = json.loads(text)
-    assert result["left_out"] == ["out/leak (it holds a credential)"]
+    result, bare = ran(tmp_path, script, "q7x9", forward=lambda step, line: lines.append(line))
+    assert "***\n" in lines and "cTd4OQ" not in "".join(lines)
+    assert sorted(result["left_out"]) == [
+        "out/encoded (it holds a credential)",
+        "out/plain (it holds a credential)",
+    ]
     branch = result["results_branch"]
     assert git("ls-tree", "-r", "--name-only", branch, "out/", cwd=bare) == "out/fine"
 
 
-@pytest.mark.parametrize("act", ["rm", 'echo \'{"values": "[]", "digest": "0"}\' >'])
-def test_results_that_cannot_be_checked_are_not_pushed(tmp_path: pathlib.Path, act: str) -> None:
-    script = f'mkdir out; echo x > out/x; {act} "{tmp_path}/job/seal/command-values"'
-    result, bare = ran(tmp_path, script)
-    assert result["outcome"] == "command-failed" and "could not be checked" in result["reason"]
-    (branch,) = results_branches(bare)
-    assert_opened(bare, branch, str(remote_head(bare, "main")))
-
-
-@pytest.mark.parametrize(
-    "how, script",
-    [
-        ("completed", "true"),
-        ("failed", "exit 3"),
-        ("killed", "kill -9 $PPID; sleep 1"),
-        ("not pushed", """printf '#!/bin/sh\\nexit 1\\n' > "$H"; chmod +x "$H\""""),
-        ("forged", 'echo "{}" > "$V"'),
-        ("no end", 'echo no agent > "$S"; chmod a-w "$S"; kill -9 $PPID; sleep 1'),
-    ],
-)
-def test_the_record_of_the_secrets_is_gone_however_the_run_ends(
-    tmp_path: pathlib.Path, how: str, script: str
-) -> None:
-    """R10: it is there while the command runs, and gone once push has read it or has failed; it
-    is gone before anything else push does (its first line, for a killed command)."""
-    bare, commit = seeded(tmp_path)
-    (bare / "hooks").mkdir(exist_ok=True)
-    record = tmp_path / "job" / "seal" / "command-values"
-    sentinel = tmp_path / "job" / "work" / SENTINEL
-    names = f'V="{record}"; H="{bare}/hooks/update"; S="{sentinel}"'
-    script = f'{names}; test -s "$V" && : > "{tmp_path}/held"; mkdir out; echo x > out/x; {script}'
-    seen: list[tuple[str, str, bool]] = []
-    status, text = run_command_job(
-        tmp_path / "job",
-        brief_of(bare, commit),
-        job_of(["sh", "-c", script], ("WAREHOUSE_KEY",)),
-        lambda name, key: KEY_VALUE,
-        forward=lambda step, line: seen.append((step, line, record.exists())),
+def test_push_starts_git_without_the_secrets(tmp_path: pathlib.Path) -> None:
+    """Git hands its environment to the remote's hook here: the results' push has no secret."""
+    seen, hook = tmp_path / "seen", tmp_path / "walwarden" / "app.git" / "hooks" / "update"
+    script = (
+        f'mkdir -p "{hook.parent}"; echo "#!/bin/sh" > "{hook}";'
+        f' echo \'env > "{seen}"\' >> "{hook}"; chmod +x "{hook}";'
+        " mkdir out; echo x > out/x"
     )
-    assert (tmp_path / "held").exists()
-    result = json.loads(text)
-    assert not os.path.lexists(record), text
-    assert not [line for step, line, there in seen if step == "push" and there]
-    assert (status == 0) == (how != "no end"), text
-    assert ("results_branch" in result) == (how in ("completed", "failed", "killed")), text
-    assert not [p for p in (tmp_path / "job" / "seal").iterdir() if p.name.startswith(".")]
-
-
-def test_results_are_not_pushed_while_the_record_of_the_secrets_stays(
-    tmp_path: pathlib.Path,
-) -> None:
-    seal = tmp_path / "job" / "seal"
-    try:
-        result, bare = ran(tmp_path, f'mkdir out; echo x > out/x; chmod a-w "{seal}"')
-    finally:
-        seal.chmod(0o700)
-    assert result["outcome"] == "command-failed" and "results_branch" not in result
-    assert "the results were not kept" in result["reason"]
-    assert "could not be removed" in result["reason"]
-    (branch,) = results_branches(bare)
-    assert_opened(bare, branch, str(remote_head(bare, "main")))
+    result, _ = ran(tmp_path, script)
+    assert result["results_branch"]
+    given = seen.read_text()
+    assert "PATH=" in given and "WAREHOUSE_KEY=" not in given and KEY_VALUE not in given
 
 
 def test_every_file_left_out_for_its_size_is_named(tmp_path: pathlib.Path) -> None:

@@ -24,14 +24,13 @@ itself sends every container SIGTERM: `command` stops the command at once, and `
 the time the pod has to end in. How the command ended is sealed in the sentinel as an agent's
 end is.
 
-The secrets are kept out of what leaves the container by their very values: `command` replaces
-them in the output before any of it is printed or kept (`_Redactor`), and, before the command
-starts, seals the values it was given, in the memory-backed volume, for `push`. A result holding
-one of them, or text shaped like a credential, is left out (R5: the check runs in push, outside
-the command's reach, before anything is pushed). `push` removes that record as soon as it has read
-it, and however it ends. With no such record, one that is not the entry point's, or one that
-cannot be removed, nothing is pushed. The folder is read as data, never through a link: regular
-files only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
+The secrets are kept out of what leaves the pod by their very values: `command` replaces them in
+the output before any of it is printed or kept (`_Redactor`). `push` is given the same secrets, by
+the same references, for this alone: it takes them out of its environment before anything else, so
+no program it starts has them, and no step writes them to a file. A result holding one of them, or
+text shaped like a credential, is left out (R5: the check runs in push, outside the command's
+reach, before anything is pushed). The folder is read as data, never through a link: regular files
+only, at most `RESULTS_LIMIT` bytes in all, the smallest first so the most files are kept.
 Every file left out for its size is named in the commit's message, and the first ones in the
 result.
 
@@ -102,13 +101,12 @@ RESULTS_LIMIT, LOG_HEAD, LOG_TAIL, LOG_LEFT = 50_000_000, 768 * 1024, 512 * 1024
 #: which the other of the two files holding it is written.
 STAMP, PIECE, TAIL_FILE = 32, 8 * 1024, 2 * 1024 * 1024
 #: In the workspace: the file `command` holds a lock on while it lives. In the memory-backed
-#: volume (`_sealed_dir`): its output's end, the values it was given, and when `clone` began.
-#: In the state volume, which the command's container does not mount: the branch `clone` made and
-#: its tip.
+#: volume (`_sealed_dir`): its output's end, and when `clone` began. In the state volume,
+#: which the command's container does not mount: the branch `clone` made and its tip.
 LOCK, TAILS = "command-lock", ("command-log-0", "command-log-1")
-VALUES, BEGAN, BRANCH = "command-values", "command-began", "command-branch"
-#: The seconds between two looks at the command, and the least bytes of an encoded or partial
-#: secret value that is one (a value itself counts whatever its length).
+BEGAN, BRANCH = "command-began", "command-branch"
+#: The seconds between two looks at the command, and the least bytes of a part of a secret
+#: value that is one (a whole value, encoded or not, counts whatever its length).
 LOOK_SECONDS, TELLING = 0.1, 8
 SHORTENED = "sortyard-worker: log shortened: the command's last output follows"
 #: Exit codes as a shell gives them: not found, not executable, killed (128 + the signal).
@@ -162,28 +160,31 @@ def _sealed_dir(work: pathlib.Path) -> pathlib.Path:
 
 
 def _forms(values: Iterable[bytes]) -> list[bytes]:
-    """The secret `values` as a text could hold them: as they are, whatever their length; and,
-    where that is long enough to tell, encoded (base64 at any offset, hex, URL, JSON) and, for a
-    value of several lines, each line."""
+    """The secret `values` as a text could hold them: whole, as they are or encoded (base64, hex,
+    URL, JSON), whatever their length; and, where that is long enough to tell, in part: what
+    base64 of a longer text shows of a value, at any offset, and each line of several."""
     found: set[bytes] = set()
     for value in values:
         for raw in {value, value.strip()} - {b""}:
             found.add(raw)
             text = raw.decode("utf-8", "surrogateescape")
-            encoded = {raw.hex().encode(), raw.hex().upper().encode()}
+            found |= {raw.hex().encode(), raw.hex().upper().encode()}
+            for whole in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+                found |= {whole, whole.rstrip(b"=")}
             for safe in ("/", ""):
-                encoded.add(urllib.parse.quote_from_bytes(raw, safe=safe).encode())
+                found.add(urllib.parse.quote_from_bytes(raw, safe=safe).encode())
             for ascii_only in (True, False):
                 said = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
-                encoded.add(said.encode("utf-8", "surrogateescape"))
+                found.add(said.encode("utf-8", "surrogateescape"))
+            parts: set[bytes] = set()
             for offset in range(3):  # the characters every encoding around it shares
                 whole = base64.b64encode(b"\0" * offset + raw)
                 bits = 8 * (offset + len(raw))
                 part = whole[(8 * offset + 5) // 6 : bits // 6]
-                encoded |= {part, part.replace(b"+", b"-").replace(b"/", b"_")}
+                parts |= {part, part.replace(b"+", b"-").replace(b"/", b"_")}
             lines = raw.splitlines()
-            encoded |= {line.strip() for line in lines if len(lines) > 1}
-            found |= {each for each in encoded if len(each) >= TELLING}
+            parts |= {line.strip() for line in lines if len(lines) > 1}
+            found |= {each for each in parts if len(each) >= TELLING}
     return sorted(found, key=len, reverse=True)
 
 
@@ -365,49 +366,8 @@ def _given(names: Iterable[str]) -> list[bytes]:
     """The values this container was given under the secrets' `names`."""
     held = {name: os.environb.get(name.encode()) for name in names}
     if missing := sorted(name for name, value in held.items() if value is None):
-        raise WorkerError(f"the command's container was not given {missing}")
+        raise WorkerError(f"this container was not given {missing}")
     return [value for value in held.values() if value]
-
-
-def _seal_values(work: pathlib.Path, key: str, values: list[bytes]) -> None:
-    """Leave push the very values the command is given, sealed: the command, which could write
-    there, cannot write a record push takes. Written in place, before the command runs: no
-    partial copy under another name can be left behind."""
-    said = json.dumps([base64.b64encode(value).decode() for value in values])
-    record = {"values": said, "digest": entry._digest(key, VALUES, said)}
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with os.fdopen(os.open(_sealed_dir(work) / VALUES, flags, 0o600), "w") as file:
-        file.write(json.dumps(record))
-
-
-def _drop_values(work: pathlib.Path) -> None:
-    """Remove the record of the values (R10)."""
-    try:
-        (_sealed_dir(work) / VALUES).unlink(missing_ok=True)
-    except OSError as error:
-        raise WorkerError(
-            f"the record of the command's secrets could not be removed: {error.strerror}"
-        ) from error
-
-
-def _sealed_values(work: pathlib.Path, key: str) -> list[bytes]:
-    """The values the command was given, as its container sealed them before it ran. Their record
-    is gone once it is read."""
-    try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(_sealed_dir(work) / VALUES, flags), "rb") as file:
-            raw = file.read()
-        _drop_values(work)
-        record = json.loads(raw)
-        said, digest = record["values"], record["digest"]
-        if not hmac.compare_digest(digest.encode(), entry._digest(key, VALUES, said).encode()):
-            raise ValueError("another digest")
-        return [base64.b64decode(value) for value in json.loads(said)]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise WorkerError(
-            "the results could not be checked for the command's secrets: the values it was given"
-            " are not on record"
-        ) from error
 
 
 def _environment(deadline: str | None) -> dict[str, str]:
@@ -440,7 +400,6 @@ def command(work: pathlib.Path) -> dict[str, Any]:
     seconds = max(0.0, limit - grace - _since_clone(work, limit))
     values = _given(asked["secrets"])
     key = entry._key_path(work).read_text()
-    _seal_values(work, key, values)
     entry._key_path(work).unlink()
     libc = ctypes.CDLL(None, use_errno=True)
     for option in (
@@ -728,29 +687,17 @@ def _print_left(left: list[str]) -> None:
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the command to end, push its results whatever its exit code, and report. However
-    this ends, the record of the command's secrets is gone (R10)."""
-    try:
-        return _push(brief, work, state)
-    finally:
-        try:
-            _drop_values(work)
-        except WorkerError as error:  # nothing was pushed then: `_sealed_values` failed too
-            print(f"sortyard-worker: {error}", flush=True)
-
-
-def _push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
+    """Wait for the command to end, push its results whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
     _on_term(lambda number, frame: told.append(number))
+    names = json.loads(os.environ[COMMAND_ENV])["secrets"]
+    hidden = _forms(_given(names))
+    for name in names:  # no program started from here on has them
+        os.environ.pop(name, None)
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
-    killed, values, unchecked = _killed(work, told), list[bytes](), None
-    try:
-        values = _sealed_values(work, key)  # first of all: its record is gone from here on
-    except WorkerError as error:
-        unchecked = error
-    if killed:
+    if _killed(work, told):
         print("sortyard-worker: the command's container was killed", flush=True)
         print_end(work, key)
         ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "seconds": None}
@@ -767,9 +714,6 @@ def _push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     limit = " at its limit" if ended["limit"] else ""
     said = f"The command ended{limit} with exit code {code}{took}, run at {commit}."
     try:
-        if unchecked is not None:
-            raise unchecked
-        hidden = _forms(values)
         branch, tip = (state / BRANCH).read_text().split()
         head, left = _commit(
             origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden

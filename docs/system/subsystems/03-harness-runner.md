@@ -294,10 +294,11 @@ Nothing is promised for the results of a withdrawn command: its token is revoked
 worker Job's. How a command ended and its results branch are kept as a `report` on the item's
 history.
 
-The secrets' values never leave the container: they are replaced in the output before any of it
-is printed or kept, encoded forms too, and the command's container hands `push` the very values
-it was given, sealed, in memory. `push` removes that record as soon as it has read it, and however
-it ends. With no such record, or one it cannot remove, nothing is pushed.
+The secrets' values never leave the pod: they are replaced in the output before any of it is
+printed or kept, encoded forms too. `push`, which runs nothing of the repository, is given the same
+secrets by the same Secret references, only to keep them out of the results and the log: it passes
+them on to no program it starts, git included. No container writes them to a file. A secret changed
+while the pod starts may differ between the two containers.
 
 `push` then commits the results folder, whatever the exit code, on top of "Run started" and
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one

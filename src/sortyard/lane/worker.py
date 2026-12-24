@@ -188,10 +188,11 @@ DRAFT, DELIVERY_REVIEW = "draft", "delivery-review"
 # The command workflow (sy-command-runs): its one Job runs the spec's argv, with no agent, no brief
 # text and no model credential, and pushes the folder of results the command left.
 COMMAND = states.COMMAND
-#: What the command's container is told (its argv and its seconds, as JSON): it mounts no brief.
+#: What the command's container is told (its argv, its seconds and its secrets' names, as JSON):
+#: it mounts no brief. Its push is told the same.
 COMMAND_ENV = "SORTYARD_COMMAND"
 #: The memory a command Job's `seal` volume may take: the command's container hands push, there and
-#: sealed, the very secret values it was given, and the last part of its log (R5, R10).
+#: sealed, the last part of its log (R10).
 COMMAND_SEAL_SIZE = "8Mi"
 NONCODE_OWNERS: Mapping[str, str] = {
     DRAFT: states.AUTHOR_OWNER,
@@ -2291,9 +2292,10 @@ def command_manifest(
     """The Job of a command item (sy-command-runs): every worker Job's pod (`manifest`: the
     same user, mounts and network), made with none of the lane's secrets or settings, whose
     `agent` container runs the command instead. That container gets the secrets the spec names
-    and no brief. `LookupError`, no Job, for a named secret the lane no longer declares, or one
-    that reads a credential Sortyard itself runs on (`command_may_have`, asked of the
-    container's final environment).
+    and no brief; push gets the same ones, only to keep them out of the results and the log.
+    `LookupError`, no Job, for a named secret the lane no longer declares, or one that reads a
+    credential Sortyard itself runs on (`command_may_have`, asked of the container's final
+    environment).
 
     The Job's deadline is the spec's limit. What is running then is told to end, and has
     `states.COMMAND_PUSH_GRACE` seconds to: the command is stopped at once, and push, which
@@ -2320,12 +2322,9 @@ def command_manifest(
     containers = {c["name"]: c for c in pod["containers"]}
     agent, push = containers[AGENT], containers[RESULT_CONTAINER]
     agent["command"] = [*config.command, COMMAND]
-    agent["env"] = [
-        *(e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV)),
-        # Kubernetes substitutes nothing into it: `$$` is a literal `$`.
-        {"name": COMMAND_ENV, "value": told.replace("$", "$$")},
-        *named,
-    ]
+    # Kubernetes substitutes nothing into it: `$$` is a literal `$`.
+    given = [{"name": COMMAND_ENV, "value": told.replace("$", "$$")}, *named]
+    agent["env"] = [e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV)] + given
     if named and config.own_secrets is None:
         raise LookupError(
             "the worker configuration does not say which Secrets are Sortyard's own"
@@ -2342,10 +2341,10 @@ def command_manifest(
     if agent.get("envFrom"):
         raise LookupError("a command is given no whole Secret")
     agent["volumeMounts"] = [m for m in agent["volumeMounts"] if m["name"] != "brief"]
-    # Push reads there what the command's container sealed, the values it was given (R5), and
-    # removes it: a command's push, and no other Job's, may write there (R10).
-    push["env"].append({"name": SEAL_DIR_ENV, "value": SEAL_DIR})
-    push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR})
+    # Push checks the results for the secrets' values (R5), and reads there the log's last part,
+    # which the command's container sealed.
+    push["env"] += [{"name": SEAL_DIR_ENV, "value": SEAL_DIR}, *given]
+    push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
     for volume in pod["volumes"]:
         if volume["name"] == "seal":
             volume["emptyDir"]["sizeLimit"] = COMMAND_SEAL_SIZE
