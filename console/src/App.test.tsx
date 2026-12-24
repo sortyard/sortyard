@@ -1,5 +1,5 @@
 // A person who opens the console with All projects chosen can press any menu entry and get somewhere.
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 import ITEM from "../../src/sortyard/console/views/item.json";
@@ -234,6 +234,64 @@ test("CASE 3: signing out on purpose, then in, opens the front page", async () =
   expect(address()).toBe("/console/");
 });
 
+// The shell stays usable while the sign-out is on its way: a view opened then writes its address.
+const enterToken = async () => {
+  fireEvent.click(await screen.findByRole("button", { name: "Break-glass: sign in with an API token" }));
+  fireEvent.change(screen.getByLabelText("API token"), { target: { value: "sy_secret" } });
+  session = "live";
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  await menu();
+};
+const providerSignIn = async () => {
+  await sendSignIn();
+  expect(sessionStorage.getItem("sortyard.place")).toBeNull();
+  await comeBack();
+};
+const back = async () => {
+  history.go(-2); // past the Overview, to the page open before it
+  await waitFor(() => expect(address()).toBe("/console/v/runs/p2"));
+};
+type Answer = "confirmed" | "lost";
+test.each<[string, Answer, () => Promise<void>, () => Promise<void>]>([
+  ["the sign-out is confirmed", "confirmed", async () => {}, providerSignIn],
+  ["the sign-out is confirmed, and Back pressed after it", "confirmed", back, providerSignIn],
+  ["the sign-out is done but its answer is lost", "lost", async () => void fireEvent.click(await screen.findByRole("button", { name: "Retry" })), providerSignIn],
+  ["a read is refused first", "confirmed", async () => {}, providerSignIn],
+  ["a token is used to sign in", "confirmed", async () => {}, enterToken],
+  ["a token is used to sign in after Back", "confirmed", back, enterToken],
+])("CASE 3: a view opened while the sign-out is on its way is not come back to: %s", async (how, answer, then, signInAgain) => {
+  provider();
+  const api = fetch;
+  let settle = () => {};
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url !== "/v1/auth/sign-out") return api(url, init);
+    await new Promise<void>((r) => (settle = r));
+    const res = await api(url, init);
+    if (answer === "lost") throw new TypeError("network");
+    return res;
+  });
+  load("/console/v/runs/p2", "live");
+  const nav = within(await menu());
+  await screen.findAllByRole("link", { name: "item-of-p2" });
+  fireEvent.change(await screen.findByLabelText("Project"), { target: { value: "p2" } });
+  fireEvent.click(nav.getByRole("button", { name: "Overview" }));
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  const refused = how === "a read is refused first";
+  if (refused) session = "none";
+  fireEvent.click(await nav.findByRole("button", { name: "Runs" }));
+  expect(address()).toBe("/console/v/runs/p2");
+  if (!refused) settle();
+  if (answer === "lost") await screen.findByRole("button", { name: "Retry" });
+  else await screen.findByRole("button", { name: "Sign in with Google" });
+  expect(address()).toBe("/console/");
+  await then();
+  await screen.findByRole("button", { name: "Sign in with Google" });
+  expect(screen.queryByRole("alert")).toBeNull();
+  await signInAgain();
+  expect(address()).toBe("/console/");
+  settle();
+});
+
 test("CASE 3: a read refused while the sign-out is on its way does not say the session ended", async () => {
   provider();
   const api = fetch;
@@ -250,5 +308,31 @@ test("CASE 3: a read refused while the sign-out is on its way does not say the s
   fireEvent.click(nav.getByRole("button", { name: "Settings" })); // reads, refused
   await screen.findByRole("button", { name: "Sign in with Google" });
   expect(screen.queryByRole("alert")).toBeNull();
+  // A token entered before the sign-out is answered is another session: the answer does not end it.
+  await enterToken();
   confirm();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByRole("button", { name: "Sign in with Google" })).toBeNull();
+  await menu();
+});
+
+test("CASE 1: a sign-out that failed and left the session alive does not cost a later ended session its place", async () => {
+  provider();
+  const api = fetch;
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) =>
+    url === "/v1/auth/sign-out" ? new Response("{}", { status: 503 }) : api(url, init),
+  );
+  load("/console/v/runs/p2", "live");
+  await menu();
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  const nav = within(await menu());
+  fireEvent.change(await screen.findByLabelText("Project"), { target: { value: "p2" } });
+  const runs = await nav.findByRole("button", { name: "Runs" });
+  session = "none";
+  fireEvent.click(runs);
+  expect((await screen.findByRole("alert")).textContent).toBe(ENDED);
+  await sendSignIn();
+  await comeBack();
+  expect(address()).toBe("/console/v/runs/p2");
 });

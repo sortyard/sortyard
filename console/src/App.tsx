@@ -16,6 +16,7 @@ import {
   leavePlace,
   onSessionRejected,
   readSignInError,
+  rememberPlace,
   returnToPlace,
   setSessionPrincipal,
   setToken,
@@ -39,9 +40,10 @@ export function App() {
   const [attempt, setAttempt] = useState(0);
   // True while the stored token is a fresh sign-in that GET /v1/session has not yet accepted.
   const fresh = useRef(false);
-  // True from a sign-out on purpose until the next sign-in (or the sign-out failing): a read the page
-  // sends before it is gone, and is refused, is no ended session.
-  const leaving = useRef(false);
+  // Set by a sign-out on purpose (a new object each time) until a startup check begun after it finds
+  // a session. While it is set a refused read is no ended session, and no address is a place to
+  // come back to, whatever the shell or the browser's Back wrote there since.
+  const leaving = useRef<object | null>(null);
   // What the identity provider's sign-in reported, when it came back refused.
   const [error, setError] = useState<string | null>(readSignInError);
   useEffect(() => clearSignInError(), []);
@@ -53,10 +55,17 @@ export function App() {
     document.documentElement.classList.toggle("dark", initialTheme() === "dark");
   }, []);
 
+  // The shell stays usable until the sign-out is answered and may write an address meanwhile, so
+  // the place is left again once the shell is gone, however it went (confirmed, refused, failed).
+  useLayoutEffect(() => {
+    if (phase !== "in" && leaving.current) leavePlace();
+  }, [phase]);
+
   const signOut = useCallback(() => {
     leavePlace();
-    leaving.current = true;
+    leaving.current = {};
     const done = () => {
+      leaving.current ??= {};
       clearSession();
       resetProviders();
       resetCredentials();
@@ -72,8 +81,9 @@ export function App() {
     // An identity-provider session ends only when the API confirms it: until then the cookie
     // may still be live, so the console does not claim to be signed out (Retry, Sign out).
     void endCookieSession().then((ended) => {
+      // A token entered since (a refused read already showed the sign-in screen) is another session.
+      if (getToken() !== null) return;
       if (ended) return done();
-      leaving.current = false;
       setPhase("unavailable");
     });
   }, []);
@@ -82,7 +92,7 @@ export function App() {
     resetProviders();
     resetCredentials();
     setSession(null);
-    setError(leaving.current ? null : fresh.current ? "That token was not accepted." : EXPIRED);
+    setError(fresh.current ? "That token was not accepted." : leaving.current ? null : EXPIRED);
     fresh.current = false;
     setPhase("out");
   }, []);
@@ -94,6 +104,7 @@ export function App() {
   useEffect(() => {
     if (phase !== "checking") return;
     const token = getToken();
+    const left = leaving.current;
     // No token: look for the identity provider's session cookie.
     const probe = token === null;
     let live = true;
@@ -104,6 +115,7 @@ export function App() {
         if (!current()) return;
         if (probe) setSessionPrincipal(s.actor?.id ?? null);
         fresh.current = false;
+        if (leaving.current === left) leaving.current = null; // not a sign-out sent during this check
         returnToPlace(); // before the shell mounts and reads the address
         setSession(s);
         setPhase("in");
@@ -131,7 +143,6 @@ export function App() {
 
   async function signIn(token: string) {
     setError(null);
-    leaving.current = false;
     fresh.current = true;
     setToken(token); // kept in sessionStorage at once, so a reload during an outage keeps it
     setAttempt((n) => n + 1);
@@ -140,7 +151,7 @@ export function App() {
 
   if (phase === "checking") return <Unavailable key={attempt} loading onRetry={retry} onSignOut={signOut} />;
   if (phase === "unavailable") return <Unavailable key={attempt} onRetry={retry} onSignOut={signOut} />;
-  if (phase === "out" || !session) return <SignIn onSubmit={signIn} error={error} />;
+  if (phase === "out" || !session) return <SignIn onSubmit={signIn} onProvider={() => (leaving.current ? leavePlace() : rememberPlace())} error={error} />;
   return (
     <Shell session={session} onSignOut={signOut}>
       <Overview session={session} />
