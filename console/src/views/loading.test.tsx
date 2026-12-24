@@ -233,4 +233,70 @@ describe("CASE 4: during a refresh", () => {
     await act(async () => third(Response.json(page(3, null))));
     await waitFor(() => expect(rows()).toEqual(["row 1", "row 2", "row 3"]));
   });
+
+  // older-read-replaces-visible-refresh-rows: the refresh's pages are on screen first; the older
+  // first read then lands, whole or failed or with one more page, and none of it is shown.
+  test.each([
+    ["whole", page(1, null), 200],
+    ["failed", { detail: "down" }, 503],
+    ["with more to read", page(1, "c2"), 200],
+  ])("an older read that lands %s takes back none of a refresh's rows", async (_, body, status) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const api = held();
+    serve(TABLE, api.read);
+    open(TABLE);
+    await waitFor(() => expect(api.waiting).toHaveLength(1));
+    await act(async () => void vi.advanceTimersByTime(30_000));
+    expect(api.waiting).toHaveLength(2);
+    const older = api.waiting.shift()!;
+    await api.give(page(2, "c3"));
+    await waitFor(() => expect(rows()).toEqual(["row 2"]));
+    const refresh = api.waiting.shift()!; // its second page
+    const seen = watch(["row 1", "HTTP 503"]);
+    await act(async () => older(Response.json(body, { status })));
+    expect(rows()).toEqual(["row 2"]);
+    if (status === 200 && "next_cursor" in body && body.next_cursor) {
+      await waitFor(() => expect(api.waiting).toHaveLength(1));
+      await api.give(page(1, null)); // the older read's last page
+      expect(rows()).toEqual(["row 2"]);
+    }
+    await act(async () => refresh(Response.json(page(3, null))));
+    await waitFor(() => expect(rows()).toEqual(["row 2", "row 3"]));
+    expect(seen).toEqual([]);
+  });
+
+  test("a 'load more' that lands after a refresh changed the rows it reads on from takes back none of them", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    // 21 pages of one row each; `version` names the rows of each read of page 1.
+    let version = "old";
+    const stopped: (() => void)[] = [];
+    let stop = (_p: number) => false;
+    serve(TABLE, async (u) => {
+      const p = Number(u.searchParams.get("cursor") ?? 1);
+      const title = p === 1 ? `row ${version}` : `row ${p}`;
+      if (stop(p)) await new Promise<void>((r) => void stopped.push(r));
+      return Response.json({ items: [{ id: `i${p}`, title }], next_cursor: p < 21 ? `${p + 1}` : null });
+    });
+    open(TABLE);
+    const more = () => screen.findByRole("button", { name: /Load more \(/ });
+    await more();
+    expect(rows()).toHaveLength(20);
+    // A refresh is under way, then the viewer asks for more, then the refresh lands.
+    version = "new";
+    stop = (p) => p === 20 || p === 21;
+    await act(async () => void vi.advanceTimersByTime(30_000));
+    await waitFor(() => expect(stopped).toHaveLength(1));
+    await act(async () => (await more()).click());
+    await waitFor(() => expect(stopped).toHaveLength(2));
+    stop = () => false;
+    await act(async () => stopped[0]());
+    await waitFor(() => expect(rows()).toContain("row new"));
+    const seen = watch(["row old"]);
+    await act(async () => stopped[1]());
+    await waitFor(() => expect(rows()).toHaveLength(21));
+    expect(rows()).toContain("row new");
+    expect(rows()).toContain("row 21");
+    expect(seen).toEqual([]);
+    expect(screen.queryByRole("button", { name: /Load/ })).toBeNull();
+  });
 });

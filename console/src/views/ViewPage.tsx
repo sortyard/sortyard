@@ -90,9 +90,8 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
   // Reads the next MAX_PAGES pages of a binding's list from the cursor its answer kept.
   const more = useRef<(i: number) => void>(() => {});
   const [reading, setReading] = useState<Record<number, boolean>>({});
-  // The answers on screen, for reading on from the cursor the shown answer kept.
-  const shownRef = useRef(answers);
-  shownRef.current = answers;
+  // The answer last applied to each binding (settle), for reading on from the cursor it kept.
+  const kept = useRef<Record<number, Answer | undefined>>({});
 
   useEffect(() => {
     let live = true;
@@ -101,14 +100,16 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     // than the refresh period still land as they settle.
     const latest = bindings.map(() => 0);
     const applied = bindings.map(() => 0);
-    // The read whose pages are shown as they arrive, by binding: the first to bring one.
+    // The read whose pages are shown as they arrive, by binding: the first to bring one. Reads
+    // older than it are stale from then on, as they are once a later answer was applied.
     const growing = bindings.map(() => 0);
     // Every answer, from every path (a read, a refresh, a 'load more', their failures), is applied
     // here and only here: a stale one changes nothing, neither the screen nor the page count. A
     // failure keeps the page count the viewer reached.
     const settle = (i: number, n: number, a: Answer) => {
-      if (!live || n <= applied[i]) return;
+      if (!live || n <= applied[i] || n < growing[i]) return;
       applied[i] = n;
+      kept.current[i] = a;
       if (a.ok) pages.current[i] = a.pages;
       setAnswers((all) => ({ ...all, [i]: a }));
     };
@@ -137,10 +138,12 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     };
     // Reading on: the same GET read from the answer's retained next_cursor, its rows added to the
     // answer's; it is numbered like any read, so a refresh that lands later still wins, and the
-    // refreshes after it read as many pages as the viewer has reached.
+    // refreshes after it read as many pages as the viewer has reached. When a refresh already under
+    // way replaced the answer it reads on from, its rows are older than those on screen: it reads
+    // on again from the answer that did, so no row that answer brought is taken back.
     more.current = (i: number) => {
       const b = bindings[i];
-      const a = shownRef.current[i];
+      const a = kept.current[i];
       if (!b || !a?.ok) return;
       const n = ++latest[i];
       let url: string;
@@ -163,6 +166,12 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       readMorePages(url, (u) => apiGet<unknown>(u), a.value, MAX_PAGES, count).then(
         (value) => {
           done();
+          const now = kept.current[i];
+          if (live && n > applied[i] && now !== a && now?.ok) {
+            // One that already holds the pages asked for, or the whole list, needs nothing more.
+            if (now.pages < asked.asked && truncated(now.value)) more.current(i);
+            return;
+          }
           settle(i, n, { ok: true, value, pages: a.pages + count.pages });
         },
         (e) => {
