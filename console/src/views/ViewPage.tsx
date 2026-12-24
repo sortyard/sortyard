@@ -8,7 +8,7 @@ import { boundPaths, failedAt, type FailedBinding } from "../catalog/components"
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
-import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, readMorePages, refreshMs, truncated, viewErrors, type ViewTarget } from "./runtime";
+import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, readMorePages, refreshMs, routeParamNames, truncated, viewErrors, type ViewTarget } from "./runtime";
 
 type Load = { state: "loading" } | { state: "failed"; message: string } | { state: "refused"; errors: string[] } | { state: "ready"; view: ConsoleView };
 
@@ -19,7 +19,12 @@ const describe = (e: unknown): string =>
       ? `HTTP ${e.status}${e.detail ? `: ${e.detail}` : ""}`
       : "Sortyard is unavailable.";
 
-export function ViewPage({ workspaceId, target }: { workspaceId: string; target: ViewTarget }) {
+export function ViewPage({ workspaceId, target, chooseProject }: {
+  workspaceId: string;
+  target: ViewTarget;
+  /** Shown in place of a view whose only missing route parameter is its project; `params` are those its address gave. */
+  chooseProject?: (view: ConsoleView, params: Record<string, string>) => ReactNode;
+}) {
   const { viewId } = target;
   const [load, setLoad] = useState<Load>({ state: "loading" });
   useEffect(() => {
@@ -55,6 +60,8 @@ export function ViewPage({ workspaceId, target }: { workspaceId: string; target:
       </div>
     );
   const params = target.params ?? paramsFromPositional(load.view.spec.route, target.positional ?? []);
+  const missing = routeParamNames(load.view.spec.route).filter((n) => !Object.hasOwn(params, n));
+  if (chooseProject && missing.length === 1 && missing[0] === "project_id") return chooseProject(load.view, params);
   // A new set of route parameters starts a new surface: nothing read for the old ones stays on screen.
   return <ViewSurface key={`${load.view.id} ${JSON.stringify(params)}`} view={load.view} workspaceId={workspaceId} params={params} />;
 }

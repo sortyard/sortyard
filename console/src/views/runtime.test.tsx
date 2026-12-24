@@ -206,13 +206,13 @@ describe("a view's bindings", () => {
     history.replaceState(null, "", "/console/");
     render(<App />);
     const nav = await screen.findByRole("navigation", { name: "Main" });
-    const entry = await within(nav).findByText("Project");
-    expect((entry as HTMLButtonElement).disabled).toBe(true); // no project picked: no project_id
+    fireEvent.click(await within(nav).findByText("Project"));
+    expect(await screen.findByText("Choose a project to see this.")).toBeTruthy(); // no project picked: no project_id
+    expect(itemReads(fn)).toBe(0);
     sessionStorage.setItem("sortyard.project", "p 1");
     cleanup();
     render(<App />);
     const again = await within(await screen.findByRole("navigation", { name: "Main" })).findByText("Project");
-    await waitFor(() => expect((again as HTMLButtonElement).disabled).toBe(false));
     await act(async () => void (again as HTMLButtonElement).click());
     expect(window.location.pathname).toBe("/console/v/project/p%201");
     expect(await screen.findByText("answer 1")).toBeTruthy();
@@ -2073,11 +2073,9 @@ describe("the built-in decisions views", () => {
     history.replaceState(null, "", "/console/");
     render(<App />);
     const entry = await navEntry("Project decisions");
-    expect(entry.disabled).toBe(true);
-    expect(entry.title).toBe("Pick a project to open this view");
+    expect(entry.disabled).toBe(false);
     await screen.findByRole("option", { name: "proj-a" });
     fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
-    await waitFor(() => expect(entry.disabled).toBe(false));
     fireEvent.click(entry);
     expect(await screen.findByRole("heading", { name: "Decisions in this project" })).toBeTruthy();
     expect(window.location.pathname).toBe("/console/v/project-decisions/proj-a");
@@ -2086,19 +2084,21 @@ describe("the built-in decisions views", () => {
     expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?project_id=proj-a");
   });
 
-  test("CASE 2: on an item's page the navigation opens that item's decisions", async () => {
+  // The links above an item's page to the other views of that item.
+  const itemLink = async (name: string) =>
+    (await within(await screen.findByRole("navigation", { name: "This item" })).findByRole("button", { name })) as HTMLButtonElement;
+
+  test("CASE 2: an item's page opens that item's decisions", async () => {
     const fn = mockDecisions();
     history.replaceState(null, "", "/console/");
     render(<App />);
-    const idle = await navEntry("Item decisions");
-    expect(idle.disabled).toBe(true);
-    expect(idle.title).toBe("Open an item to open this view");
+    await navEntry("Project decisions");
+    expect(screen.queryByRole("button", { name: "Item decisions" })).toBeNull();
     cleanup();
     history.replaceState(null, "", "/console/items/item-x");
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Item item-x" })).toBeTruthy();
-    const entry = await navEntry("Item decisions");
-    await waitFor(() => expect(entry.disabled).toBe(false));
+    const entry = await itemLink("Item decisions");
     fireEvent.click(entry);
     expect(await screen.findByRole("heading", { name: "Decisions about this item" })).toBeTruthy();
     expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
@@ -2114,41 +2114,32 @@ describe("the built-in decisions views", () => {
     expect(hrefs()).toEqual([]);
   });
 
-  test("CASE 1: on an item's page Item decisions opens that item's decisions; away from an item it is unavailable", async () => {
+  test("CASE 1: on an item's page Item decisions opens that item's decisions; away from an item it is not offered", async () => {
     // As deployed: the built-in Item view takes /items/<item>, so the item page is a view.
     VIEWS.push(served({ ...ITEM, builtin: true }));
     try {
       const fn = mockDecisions();
-      // Away from an item: unavailable, asking for an item, never for a project.
+      // Away from an item: not offered.
       history.replaceState(null, "", "/console/decisions");
       render(<App />);
       await waitFor(() => expect(cells()).toHaveLength(6));
-      const away = await navEntry("Item decisions");
-      expect(away.disabled).toBe(true);
-      expect(away.title).toBe("Open an item to open this view");
-      expect(away.title).not.toMatch(/project/i);
-      // From the list, follow an item link: the item's page, where the entry is enabled.
+      expect(screen.queryByRole("button", { name: "Item decisions" })).toBeNull();
+      // From the list, follow an item link: the item's page, which offers it.
       fireEvent.click(within(screen.getByRole("table")).getAllByRole("link")[0]);
       await waitFor(() => expect(window.location.hash).toBe("#/items/item-x"));
-      const entry = await navEntry("Item decisions");
-      await waitFor(() => expect(entry.disabled).toBe(false));
+      const entry = await itemLink("Item decisions");
       // One click: that item's decisions, narrowed to it.
       fireEvent.click(entry);
       expect(await screen.findByRole("heading", { name: "Decisions about this item" })).toBeTruthy();
       expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
       await waitFor(() => expect(cells()).toEqual([ROWS.open, ROWS.old]));
       expect(urls(fn)).toContain("/v1/workspaces/ws-1/decisions?task_id=item-x");
-      // There, at the view's canonical path, the item is still the one open: its entries stay enabled.
-      const here = await navEntry("Item decisions");
-      expect(here.disabled).toBe(false);
-      expect(here.getAttribute("aria-current")).toBe("page");
-      const item = await navEntry("Item");
-      expect(item.disabled).toBe(false);
+      // There, at the view's canonical path, the item is still the one open: its page is one click away.
+      const item = await itemLink("Item");
       fireEvent.click(item);
       expect(window.location.pathname).toBe("/console/v/item/item-x");
-      // On the Item view opened from the navigation, Item decisions still opens this item's decisions.
-      const back = await navEntry("Item decisions");
-      await waitFor(() => expect(back.disabled).toBe(false));
+      // On the Item view opened from there, Item decisions still opens this item's decisions.
+      const back = await itemLink("Item decisions");
       fireEvent.click(back);
       expect(window.location.pathname).toBe("/console/v/item-decisions/item-x");
       await waitFor(() => expect(cells()).toEqual([ROWS.open, ROWS.old]));

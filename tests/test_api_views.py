@@ -3302,8 +3302,8 @@ def test_decisions_case_2_narrowed_to_a_project_or_an_item_and_none_is_the_empty
     decisions_api: Api, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """CASE 2: at /projects/<p>/decisions and /items/<i>/decisions only that project's or item's
-    decisions show; the navigation narrows to the picked project or the open item; a project or
-    item with none shows the plain empty state."""
+    decisions show; the navigation narrows to the picked project, and an item's page opens that
+    item's; a project or item with none shows the plain empty state."""
     fixture = _the_api_serves_the_fixture(
         decisions_api,
         "listDecisions:project:proj-a",
@@ -3325,7 +3325,7 @@ def test_decisions_case_2_narrowed_to_a_project_or_an_item_and_none_is_the_empty
     _the_console_shows_decisions(
         tmp_path_factory,
         "CASE 2: picking a project narrows the navigation's entry to that project's decisions",
-        "CASE 2: on an item's page the navigation opens that item's decisions",
+        "CASE 2: an item's page opens that item's decisions",
         "CASE 2: a project with no decisions shows the empty state, not an error",
     )
 

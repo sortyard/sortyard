@@ -111,8 +111,10 @@ holds the registry and the schema equal.
 - **Navigation** lists the fixed screens Overview and Settings
   ([`NAV_ITEMS`](../../../console/src/shell/nav-items.ts#L6)) and the views from `listViews`.
   A view's entry fills `{project_id}` from the project picker, which is filled by
-  `listItemProjects` ([`fetchProjects`](../../../console/src/shell/session.ts#L227)); a view whose
-  route needs any other parameter gets no entry ([Shell.tsx](../../../console/src/shell/Shell.tsx#L174)).
+  `listItemProjects` ([`fetchProjects`](../../../console/src/shell/session.ts#L227)); with
+  no project picked, the entry opens the view's title, "Choose a project to see this." and a
+  button per project (`ChooseProject`). A view whose route needs any other parameter gets no
+  entry; those that need an item are linked above the open item's page ([Shell.tsx](../../../console/src/shell/Shell.tsx#L174)).
   This settles the "Not verified" on [component 11](../components/11-user-interface.md).
 - **Routes:** `/console/v/<view_id>/<params…>` names a view outright; otherwise the path is
   matched against view routes, a literal segment beating a parameter
@@ -283,7 +285,7 @@ open (SORTYARD-307).
 | View spec breaks the client catalog | 200 | "This view cannot be shown: it breaks the console's catalog." with each error | no |
 | One binding fails (403 role, 404, 5xx) | that read's problem | the error in place of that binding's data; the rest render | no |
 | A list longer than 20 pages | `next_cursor` still set | a "Load more (the next 20 pages)" control | no |
-| No project picked, or the project has no items | `listItemProjects` lacks it | project views have no navigation entry | no |
+| No project picked, or the project has no items | `listItemProjects` lacks it | a project view asks for one, with a button for each project listed | no |
 | Stored view row that breaks the rules | served as stored (no server check at read) | refused by the client check | no |
 | Item detail asked for (`#/items/<id>`) | none | a heading and a back link only | no |
 
