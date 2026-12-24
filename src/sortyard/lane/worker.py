@@ -1289,6 +1289,10 @@ class WorkerConfig:
     # passwords and the like, as the chart renders them. No command is given any key of one (R1).
     # None: this deployment does not say, and then no command is given a Secret at all.
     own_secrets: frozenset[str] | None = None
+    # The secret names some lane of this deployment gives its agents: every one declared without
+    # `commands = true` (the kernel service reads them from the lane files). No command is given a
+    # marked key that reads the Secret and key of one (`agents_read`).
+    agent_secrets: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         have = {m for m, a in self.agents.items() if a}
@@ -1367,7 +1371,24 @@ def names_repository_token(*names: str) -> bool:
     )
 
 
-def command_may_have(config: WorkerConfig, entry: Mapping[str, Any], clean: Clean | None) -> bool:
+def agents_read(config: WorkerConfig, lane: Lane, secret: str, key: str) -> bool:
+    """Whether a stage, a provider or a stored credential of this deployment reads `secret`'s
+    `key`, by Secret and key, whatever either is called: a Secret of the credential store or the
+    `models` Secret; one a provider template imports whole; and what any model credential name,
+    any provider template's secret or any secret a lane gives its agents is read from here."""
+    if secret.startswith(CREDENTIAL_SECRET_PREFIX) or secret == MODELS_SECRET:
+        return True
+    templates = config.providers.values()
+    if any(secret in template.env_from for template in templates):
+        return True
+    names = {*MODEL_NAMES, *config.agent_secrets, *(set(lane.secrets) - set(lane.command_secrets))}
+    names.update(*(template.secrets for template in templates))
+    return any(tuple(config.secret_ref(name)) == (secret, key) for name in names)
+
+
+def command_may_have(
+    config: WorkerConfig, lane: Lane, entry: Mapping[str, Any], clean: Clean | None
+) -> bool:
     """Whether an `env` entry may reach a command (sy-command-runs, R1), by what it reads: the
     agents' own allow-list (`may_pass`: no model credential source under any alias, and only a
     Secret known to be none of Sortyard's own), and no repository token: neither what it is
@@ -1375,18 +1396,30 @@ def command_may_have(config: WorkerConfig, entry: Mapping[str, Any], clean: Clea
     that Secret and key does. No key of a Secret Sortyard itself runs on (`own_secrets`: the
     GitHub Apps' keys, whatever a deployment calls them) passes, by reference, and none at all
     where the deployment does not say which those are. The lessons token's Secret, and a name of
-    the worker's own variables, which it would replace, never pass."""
+    the worker's own variables, which it would replace, never pass.
+
+    An entry the lane marks `commands = true` (`Lane.command_secrets`: the project's own key) is
+    not judged by whether its names say model credential. In place of that, it may read no Secret
+    and key the deployment's agents do (`agents_read`); every other rule holds for it too."""
     name = str(entry.get("name", ""))
     ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
     if ref is None:
         return may_pass(config, entry, clean)
     source = (str(ref.get("name", "")), str(ref.get("key", "")))
     aliases = [n for n, read in config.secrets.items() if tuple(read) == source]
+    if name in lane.command_secrets:
+        no_model = (
+            name not in MODEL_NAMES
+            and not agents_read(config, lane, *source)
+            and clean is not None
+            and clean(*source)
+        )
+    else:
+        no_model = may_pass(config, entry, clean) and not names_model_credential(*aliases)
     return (
-        may_pass(config, entry, clean)
+        no_model
         and config.own_secrets is not None
         and source[0] not in config.own_secrets
-        and not names_model_credential(*aliases)
         and not names_repository_token(name, *source, *aliases)
         and not reads_lessons_secret(config, entry)
         and not name.startswith("SORTYARD_")
@@ -2194,7 +2227,8 @@ def manifest(
     Three containers of the lane's worker image share the workspace. `clone` (an init
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
     holds neither, and alone gets the lane's declared secrets and its seconds (`LIMIT_ENV`:
-    `agent_seconds` of the deadline).
+    `agent_seconds` of the deadline). A secret the lane marks `commands = true` is given to no
+    container, whoever names it: it is a command's alone (`command_manifest`).
     """
     chosen = delivered(config, name, chosen)  # the annotation names only what the pod gets
     note = {CHOSEN: json.dumps(chosen)}
@@ -2272,7 +2306,8 @@ def manifest(
     declared = [
         {"name": variable, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for variable in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
-        if not (resolved and variable == resolved.get("file"))
+        if variable not in lane.command_secrets
+        and not (resolved and variable == resolved.get("file"))
         for secret, key in [config.secret_ref(variable)]
     ]
     imports = [
@@ -2467,12 +2502,19 @@ def command_manifest(
             " (own-secrets), so no command is given one"
         )
     for entry in agent["env"]:
-        if "valueFrom" in entry and not command_may_have(config, entry, clean):
+        if "valueFrom" in entry and not command_may_have(config, lane, entry, clean):
+            if entry["name"] in lane.command_secrets:
+                raise LookupError(
+                    f"the secret {entry['name']} is marked commands = true, but it reads a Secret"
+                    " and key Sortyard or its agents run on, or is named as a repository token or"
+                    " a variable of theirs, which no command is given: keep the project's own key"
+                    " in a Secret of its own"
+                )
             raise LookupError(
                 f"the secret {entry['name']} is, or is named as, a model credential, a repository"
                 " token or another credential Sortyard itself runs on, which no command is given:"
                 " declare the command's own key from a Secret and key of its own, named for"
-                " neither"
+                " neither, or mark the project's own model key commands = true in the lane file"
             )
     if agent.get("envFrom"):
         raise LookupError("a command is given no whole Secret")
