@@ -703,7 +703,8 @@ def load(text: str) -> StateTable:
                     )
 
     # The non-code workflow's delivery (sy-noncode-route): a state that records `delivered` is a
-    # terminal no item starts in, entered only by `accepted` from the delivery reviewer.
+    # terminal no item starts in, entered only by `accepted` from the delivery reviewer, or by
+    # `completed` from the command runner (sy-command-runs).
     for state in states.values():
         if state.lifecycle != DELIVERED:
             continue
@@ -713,13 +714,14 @@ def load(text: str) -> StateTable:
             fallen = other.default.to if other.default is not None else None
             if fallen == state.name or any(
                 target == state.name
-                and (outcome != ACCEPTED or other.owner != DELIVERY_REVIEWER_OWNER)
+                and (outcome, other.owner)
+                not in ((ACCEPTED, DELIVERY_REVIEWER_OWNER), (COMPLETED, COMMAND_OWNER))
                 for outcome, target in other.next.items()
             ):
                 raise _fail(
                     state.name,
                     f"is entered by {other.name!r} other than by {ACCEPTED} from the"
-                    f" {DELIVERY_REVIEWER_OWNER}",
+                    f" {DELIVERY_REVIEWER_OWNER} (or {COMPLETED} from the {COMMAND_OWNER})",
                 )
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
@@ -1302,14 +1304,177 @@ def noncode_route(table: StateTable | None, adopting: bool = False) -> State | N
 
 
 def noncode_person_stop(table: StateTable, question: Mapping[str, Any]) -> bool:
-    """Whether a decision's question is one of a delivery stop's mandatory person stops
-    (sy-noncode-route), which come before any policy, item default or table answer: the stop
+    """Whether a decision's question is a command's that did not complete (sy-command-runs), or
+    one of a delivery stop's mandatory person stops (sy-noncode-route), which come before any
+    policy, item default or table answer: the stop
     left by its limit with its retries spent, or by an outcome no one read, or a delivery
     review's second revise (marked person-only by the workflow)."""
     asked = table.states.get(str(question.get("state")))
+    if asked is not None and asked.owner == COMMAND_OWNER:
+        # A command that did not complete is never run again by itself (sy-command-runs): every
+        # way it leaves its state for a decision is a person's.
+        return question.get("cause") != "request"
     if asked is None or asked.owner not in (AUTHOR_OWNER, DELIVERY_REVIEWER_OWNER):
         return False
     return question.get("cause") not in ("outcome", "request")
+
+
+# The command workflow (sy-command-runs): a project that adopts the table `command_stage_text`
+# gives sends every granted item to the command runner first. An item whose spec does not say
+# `workflow: command` goes on at once (`change`) to where the grant led before; a marked one is one
+# Job that runs the spec's argv and ends `delivered`, or stops for a person. The state's limit is
+# replaced at admission by the spec's own (`with_command_limit`).
+COMMAND_STAGE = """
+[states.running]
+owner = "command-runner"
+limit = "24h"
+default = { to = "decision" }
+reason = "command-in-progress"
+next = { completed = "delivered", command-failed = "decision", command-limit = "decision", \
+change = "{change}", unrunnable = "decision" }
+"""
+COMMAND_DELIVERED = """
+[states.delivered]
+terminal = true
+reason = "delivered"
+lifecycle = "delivered"
+"""
+#: The spec marker of a command item (under `NONCODE_KEY`), which is also the key of the object
+#: that says what to run; the owner of its one state, and that state's name.
+COMMAND, COMMAND_OWNER, COMMAND_STATE = "command", "command-runner", "running"
+#: Its outcomes: the command exited 0; exited otherwise (or was killed); was stopped at its limit.
+COMPLETED, COMMAND_FAILED, COMMAND_LIMIT = "completed", "command-failed", "command-limit"
+#: What a person may answer a command that did not complete.
+COMMAND_ANSWERS = ("restart", "withdraw", "wait")
+#: The bounds of a command's limit, in whole minutes.
+COMMAND_MINUTES = (1, 1440)
+#: The seconds a command's pod has to end in once its Job's deadline, the command's own limit, has
+#: passed: the push of its results goes on in them. And those its stay has beyond that.
+COMMAND_PUSH_GRACE, COMMAND_STAY_MARGIN = 900, 300
+
+
+def command_stage_text(text: str | None = None) -> str:
+    """`text` (the shipped table when None) with the command workflow: the scheduler's grant
+    leads to `running`, whose `change` leads where the grant led before and whose `completed`
+    alone enters the terminal `delivered`. A `restart` goes through `running` too, so a command
+    is run again and any other item goes on to its build. `ValueError` when the table is not one
+    this can extend."""
+    text = shipped_text() if text is None else text
+    grant = re.findall(r'next = \{ dispatched = "([a-z-]+)" \}', text)
+    person = re.findall(r"(?m)^not-by-table = \{ outcomes = \[[^\]]*\]", text)
+    restart = 'restart = "building"'
+    answers, reasons = "[states.decision.answers]\n", "\n[reasons]\n"
+    if (
+        [len(grant), len(person)] != [1, 1]
+        or any(text.count(each) != 1 for each in (restart, answers, reasons))
+        or "[states.running]" in text
+        or "[states.delivered]" in text
+    ):
+        raise ValueError("the table has no single grant and restart to put a command stage before")
+    text = text.replace(
+        f'next = {{ dispatched = "{grant[0]}" }}', f'next = {{ dispatched = "{COMMAND_STATE}" }}'
+    )
+    text = text.replace(restart, f'restart = "{COMMAND_STATE}"')
+    causes = (COMMAND_FAILED, COMMAND_LIMIT)
+    listed = "".join(f', "{cause}"' for cause in causes)
+    text = text.replace(person[0], f"{person[0][:-1]}{listed}]")
+    offered = ", ".join(f'"{answer}"' for answer in COMMAND_ANSWERS)
+    text = text.replace(answers, answers + "".join(f"{c} = [{offered}]\n" for c in causes))
+    said = (
+        'command-in-progress = "The item\'s command is running."\n'
+        'delivered = "The command completed. Terminal for the item."\n'
+    )
+    text = text.replace(reasons, reasons + said)
+    stage = COMMAND_STAGE.replace("{change}", grant[0]) + COMMAND_DELIVERED
+    return text.replace(f"\n[states.{grant[0]}]\n", stage + f"\n[states.{grant[0]}]\n", 1)
+
+
+def command(spec: Mapping[str, Any] | None) -> bool:
+    """Whether a spec marks its item a command (`"workflow": "command"`)."""
+    return isinstance(spec, Mapping) and spec.get(NONCODE_KEY) == COMMAND
+
+
+def command_minutes(spec: Mapping[str, Any] | None) -> int | None:
+    """A command spec's limit in minutes; None when it is not one admission takes."""
+    asked = spec.get(COMMAND) if command(spec) and spec is not None else None
+    limit = asked.get("limit") if isinstance(asked, Mapping) else None
+    low, high = COMMAND_MINUTES
+    return limit if type(limit) is int and low <= limit <= high else None
+
+
+def command_route_errors(table: StateTable) -> list[str]:
+    """Why `table`'s command route is not one a command item may be pinned to; empty when it is:
+    every queue grant enters the runner's one state, its `completed` alone enters the
+    `delivered` terminal, whatever else ends it leads to a decision (`change`, any other item's
+    way on, aside), and that decision restarts it there and offers a person `COMMAND_ANSWERS`."""
+    queued = [s for s in table.states.values() if s.queue]
+    running = table.states.get(COMMAND_STATE)
+    if not queued or {t for s in queued for t in s.next.values()} != {COMMAND_STATE}:
+        return [f"the queue grant does not lead to {COMMAND_STATE}"]
+    if running is None or running.owner != COMMAND_OWNER:
+        return [f"{COMMAND_STATE} is not owned by the {COMMAND_OWNER}"]
+    errors: list[str] = []
+    if any(s.owner == COMMAND_OWNER and s is not running for s in table.states.values()):
+        errors.append(f"the {COMMAND_OWNER} owns a second state")
+    if running.limit is None or running.limit.kind != "duration":
+        errors.append(f"{COMMAND_STATE}'s limit is not a duration (a command's own replaces it)")
+    if running.default is None or running.default.kind != "to":
+        errors.append(f"{COMMAND_STATE}'s default is not a decision: a command is not retried")
+    end = table.states.get(running.next.get(COMPLETED, ""))
+    if end is None or not end.terminal or end.lifecycle != DELIVERED:
+        errors.append(f"{COMPLETED} does not lead to the delivered terminal")
+    if CHANGE not in running.next:
+        errors.append(f"{COMMAND_STATE} has no {CHANGE} for an item that is not a command")
+    for needed in (COMMAND_FAILED, COMMAND_LIMIT, "unrunnable"):
+        if needed not in running.next:
+            errors.append(f"{COMMAND_STATE} does not take {needed}")
+    ways = {o: t for o, t in running.next.items() if o not in (COMPLETED, CHANGE)}
+    if running.default is not None and running.default.to is not None:
+        ways["its default"] = running.default.to
+    for outcome, target in ways.items():
+        decider = table.states.get(target)
+        if decider is None or not decider.decision:
+            errors.append(f"{outcome} leads to {target}, not to a decision")
+            continue
+        cause = outcome if outcome in decider.answers else "limit"
+        missing = [a for a in COMMAND_ANSWERS if a not in decider.answers.get(cause, ())]
+        if missing:
+            errors.append(f"a person is not offered {missing} for {outcome}")
+        if decider.next.get("restart") != COMMAND_STATE:
+            errors.append(f"restart does not lead to {COMMAND_STATE}")
+    return errors
+
+
+def command_active(spec: Mapping[str, Any] | None, table: StateTable | None) -> bool:
+    """The one activation of the command route: the item's admitted spec marks it, and its
+    pinned table carries a whole command route (admission takes such an item on no other)."""
+    return command(spec) and table is not None and not command_route_errors(table)
+
+
+def command_answers(
+    table: StateTable, offered: tuple[str, ...], question: Mapping[str, Any] | None = None
+) -> tuple[str, ...]:
+    """The answers of `offered` a command item may be given: of a command that did not complete,
+    `COMMAND_ANSWERS`; with no question open, only to withdraw it (its Job may be running, and a
+    second beside it is never asked for); of any other question (a need the lane does not
+    declare, say), those that lead to no code work and write none of its inputs."""
+    if question is None:
+        return tuple(answer for answer in offered if answer == "withdraw")
+    asked = table.states.get(_asked_of(question, None) or "")
+    if asked is not None and asked.owner == COMMAND_OWNER:
+        return tuple(answer for answer in offered if answer in COMMAND_ANSWERS)
+    return noncode_answers(table, offered, question)
+
+
+def with_command_limit(table: StateTable, spec: Mapping[str, Any] | None) -> StateTable:
+    """`table` with the limit of its `running` state set from a command spec's own: that, and
+    what its Job needs around it. The table itself for any other spec, or with no such state."""
+    minutes, state = command_minutes(spec), table.states.get(COMMAND_STATE)
+    if minutes is None or state is None or state.owner != COMMAND_OWNER or state.limit is None:
+        return table
+    seconds = minutes * 60 + COMMAND_PUSH_GRACE + COMMAND_STAY_MARGIN
+    limit = replace(state.limit, text=f"{seconds}s", duration=timedelta(seconds=seconds))
+    return replace(table, states={**table.states, COMMAND_STATE: replace(state, limit=limit)})
 
 
 def one_pass_text() -> str:

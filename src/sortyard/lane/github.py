@@ -3241,6 +3241,23 @@ class RepositoryProbe:
         probe = self.read if read else self
         return {need: probe(need, lane) for need in needs}
 
+    def commit_of(self, repository: str, ref: str) -> str | None:
+        """The commit `ref` names in `repository` now: a branch's head, or the full commit id
+        itself when the repository has it; None when it names neither."""
+        token = self._port.token(repository, {"contents": "read"})
+        for head in self._port.refs(token, repository, f"heads/{ref}"):  # by prefix
+            if head.name == f"refs/heads/{ref}":
+                return head.sha
+        if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", ref):
+            return None
+        try:
+            self._port.parents(token, repository, ref)
+        except GitHubError as error:
+            if error.status in (404, 422):
+                return None
+            raise
+        return ref
+
     def read(self, need: Need, lane: Lane) -> ProbeResult:
         """The repository read with a read-only token: no ref is created, moved or deleted."""
         declared = lane.repositories.get(need.name) if need.kind == REPOSITORY else None

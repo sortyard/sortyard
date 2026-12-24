@@ -82,9 +82,9 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import admission, asks, drain
+from sortyard.kernel import admission, asks, command_ref, drain, states
 from sortyard.kernel import policy as policies
-from sortyard.kernel.capabilities import REPOSITORY, Lane
+from sortyard.kernel.capabilities import REPOSITORY, SECRET, Lane
 from sortyard.kernel.item import (
     ENDED,
     JOB_ENDED,
@@ -316,11 +316,16 @@ class Runtime:
     watch: drain.Watch | None = None
     #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
     sweep: Callable[[], None] | None = None
+    #: The commit a ref names in a repository: what admission asks for a command item
+    #: (sy-command-runs), as the API holds no GitHub credential.
+    commit_of: command_ref.Resolve | None = None
 
     def register(self, registry: Registry) -> None:
         register(
             registry, owners=self.owners, decide=self.decide, record=self.record, table=self.table
         )
+        if self.commit_of is not None:
+            command_ref.register(registry, self.commit_of)
 
     def observer(self, engine: Engine) -> Observer:
         ticks: list[Callable[[], Any]] = []
@@ -425,7 +430,11 @@ def build(
 
     def needs(tenant: str, item: str) -> TaskNeeds:
         spec = items.spec(tenant, item)
-        return TaskNeeds(lane_of(tenant, item, spec), spec.needs)
+        lane, wanted = lane_of(tenant, item, spec), list(spec.needs)
+        if states.command(spec.spec):  # the secrets it names are probed before it runs
+            named = spec.spec[states.COMMAND].get("secrets") or ()
+            wanted += [n for n in (f"{SECRET}:{name}" for name in named) if n not in wanted]
+        return TaskNeeds(lane, tuple(wanted))
 
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
@@ -587,12 +596,14 @@ def build(
         reads its repository and writes no ref (sy-noncode-route)."""
         return noncode_active(items.spec(tenant, item).spec, pinned_table(tenant, item))
 
+    repository = RepositoryProbe(github, marked=marked)
+
     # The planner (G3) is the preflight too: an item pinned to a table with preflight keeps it.
     preflight = Planner(
         prerequisites=prerequisites,
         lookup=needs,
         probes={
-            REPOSITORY: RepositoryProbe(github, marked=marked),
+            REPOSITORY: repository,
             **worker_probes(
                 jobs,
                 config,
@@ -814,6 +825,7 @@ def build(
         # The non-code workflow's Jobs (sy-noncode-delivery-jobs): observed as design Jobs are.
         AUTHOR_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         DELIVERY_REVIEWER_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
+        states.COMMAND_OWNER: lambda stay: _ended_job(launcher.observe(stay)),
         CI_OWNER: collecting(
             # The limit's probe too: a pushed head with no pull request is never left there.
             lambda stay: reopened(ci, stay)
@@ -1179,6 +1191,7 @@ def build(
         closer,
         watch,
         scheduler.sweep,
+        repository.commit_of,
     )
 
 

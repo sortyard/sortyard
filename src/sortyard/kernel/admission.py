@@ -44,6 +44,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from sortyard import providers
 from sortyard.kernel import capabilities, states
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
@@ -396,6 +397,8 @@ def warnings(spec: Any, known: Known | None = None) -> list[str]:
     on the backlog entry and shown in the item's build brief. Not a mapping: none."""
     if not isinstance(spec, Mapping):
         return []
+    if states.command(spec):  # nothing is built from it: no cases and no test to name
+        return []
     ask = spec.get("runner") == ASK_RUNNER  # an ask: the spec stage writes its outcome and tests
     return [
         *([] if ask else format_warnings(spec)),
@@ -726,6 +729,105 @@ def noncode_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[s
     return reasons
 
 
+#: What a command spec's `command` object may hold (sy-command-runs), the most bytes of its argv
+#: (it reaches the container in one variable, which the system bounds), and its default folder.
+COMMAND_KEYS = frozenset({"argv", "ref", "limit", "secrets", "results"})
+ARGV_BYTES, RESULTS_FOLDER = 64 * 1024, "out"
+#: The variables the agents' own model credentials are declared under (R1): never a command's.
+MODEL_NAMES = frozenset({"MODEL_API_KEY", *providers.MODEL_CREDENTIAL_ENV})
+
+
+def command_ref(spec: Mapping[str, Any], base: str) -> str:
+    """The ref a command spec runs at: the one it names, else the item's base."""
+    return str(spec[states.COMMAND].get("ref") or base)
+
+
+def record_command_commit(conn: Conn, asked: Admission, commit: str) -> None:
+    """Record, in the admission's own transaction, the commit a new command item's ref named
+    (`command.commit` of its next input version): what its Job runs, wherever the ref moves."""
+    asks = {**asked.spec[states.COMMAND], "commit": commit}
+    why = "the commit the command's ref named at admission"
+    by = {"stage": "admission"}
+    if designed(conn, asked.tenant, asked.item, asks, asked.spec, by, why, states.COMMAND) is None:
+        raise Refused(["no-input-versions: the database cannot record the command's commit (0022)"])
+
+
+def results_folder(command: Mapping[str, Any]) -> str:
+    """The one folder of the checkout a command leaves its results in."""
+    return str(command.get("results", RESULTS_FOLDER)).rstrip("/")
+
+
+def _folder(value: Any) -> bool:
+    """Whether `value` names a folder below the checkout's root, and none git or GitHub reads."""
+    if not isinstance(value, str) or len(value) > 200 or not value.isprintable():
+        return False
+    parts = value.rstrip("/").split("/")
+    return all(
+        part.strip() == part and part not in ("", ".", "..") and "\\" not in part for part in parts
+    ) and parts[0].lower() not in (".git", ".github")
+
+
+def _text(value: Any) -> bool:
+    """A string an environment variable and jsonb both carry: no NUL, no lone surrogate."""
+    return (
+        isinstance(value, str)
+        and "\x00" not in value
+        and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    )
+
+
+def command_reasons(
+    spec: Mapping[str, Any], table: StateTable | None, lane: Lane | None
+) -> list[str]:
+    """Every reason a spec marked as a command (`"workflow": "command"`, sy-command-runs) is not
+    admitted on `lane` under `table`. An unmarked spec gives none."""
+    if not states.command(spec):
+        return []
+    reasons: list[str] = []
+    if table is None or states.command_route_errors(table):
+        reasons.append(
+            "no-command-stage: a command item (workflow command) is admitted only under a state"
+            " table with the command workflow (follow command-stage)"
+        )
+    if spec.get("runner") == ASK_RUNNER:
+        reasons.append(
+            "bad-command: a command is no ask: its spec is whole, and nothing writes it"
+            " (name another runner than ask)"
+        )
+    asked = spec.get(states.COMMAND)
+    if not isinstance(asked, Mapping):
+        return [*reasons, "bad-command: the spec has no `command` object saying what to run"]
+    if unknown := sorted(set(asked) - COMMAND_KEYS):
+        reasons.append(f"bad-command: unknown keys {unknown} (known: {sorted(COMMAND_KEYS)})")
+    argv = asked.get("argv")
+    if not isinstance(argv, list) or not argv or not all(map(_text, argv)) or not argv[0].strip():
+        reasons.append("bad-command: argv is a list of strings, the program first (no shell)")
+    elif len(json.dumps(argv).encode()) > ARGV_BYTES:
+        reasons.append(f"bad-command: argv is over {ARGV_BYTES} bytes")
+    if "ref" in asked and not (
+        isinstance(asked["ref"], str) and capabilities.branch_name(asked["ref"])
+    ):
+        reasons.append("bad-command: ref is a branch or a full commit id of the repository")
+    if states.command_minutes(spec) is None:
+        low, high = states.COMMAND_MINUTES
+        reasons.append(f"bad-limit: limit is required, in whole minutes from {low} to {high}")
+    if "results" in asked and not _folder(asked["results"]):
+        reasons.append("bad-command: results is one folder inside the checkout")
+    named = asked.get("secrets", [])
+    if not isinstance(named, list) or not all(isinstance(name, str) for name in named):
+        reasons.append("bad-command: secrets is a list of names")
+    elif lane is not None:
+        for name in dict.fromkeys(named):
+            if name not in lane.secrets:
+                reasons.append(f"undeclared-secret: lane {lane.name!r} declares no secret {name!r}")
+            elif name in MODEL_NAMES:
+                reasons.append(
+                    f"model-credential: {name} is the agents' model credential, which no command"
+                    " is given; declare the command's own key under another name"
+                )
+    return reasons
+
+
 #: The runner a risky item is given instead of `platform` (SORTYARD-280): one a person runs.
 LOCAL_RUNNER = "local-agent"
 #: The areas a spec's `touches` list may name; the first four are the doctrine's risky ones
@@ -1017,7 +1119,10 @@ def check(
             ).fetchone()
         ):
             reasons.append(f"unknown-{kind}: no {kind} {wanted!r} in this workspace")
-    if asked.spec.get("runner") == ASK_RUNNER:  # an ask: the spec stage writes its spec
+    if states.command(asked.spec):  # accepted by its exit status, not by a test (sy-command-runs)
+        # First, whatever its runner: no other branch below admits a spec marked a command.
+        reasons.extend(command_reasons(asked.spec, table, lanes.get(asked.lane)))
+    elif asked.spec.get("runner") == ASK_RUNNER:  # an ask: the spec stage writes its spec
         if takes_asks(table):
             reasons.extend(ask_reasons(asked.spec))
         else:
@@ -1032,7 +1137,7 @@ def check(
     # are warnings (`warnings`), never refusals (sy-admission-checks-warn, I148).
     if states.noncode(asked.spec):
         reasons[:0] = noncode_reasons(asked.spec, table)
-    else:
+    elif not states.command(asked.spec):  # a command changes no code: it holds no rule
         reasons.extend(local_reasons(asked.spec, table))
     reasons.extend(risk_tier_reasons(asked.risk_tier, table))
     lane = lanes.get(asked.lane)

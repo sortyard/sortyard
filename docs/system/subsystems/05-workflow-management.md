@@ -316,6 +316,19 @@ default, I156), pinning per item, the recheck no-progress guard
 (SORTYARD-281 **Done**), one full review per item and diff reviews after it (SY-DEC-024, SY-DEC-043).
 State table and ledger from SORTYARD-159 **Done** and SORTYARD-160 **Done**.
 
+**Built: the command workflow** (sy-command-runs). A project that follows `command-stage` admits a
+spec with `workflow: command` and a `command` object: `argv` (a list, no shell), `ref` (a branch
+or full commit id, the item's base by default), `limit` (minutes, 1 to 1440, required), `secrets`
+(names the lane's file declares) and `results` (one folder, `out` by default). Admission records
+the commit `ref` names as `command.commit`, read by the kernel service through the engine
+([`command_ref`](../../../src/sortyard/kernel/command_ref.py)), as the API holds no GitHub
+credential: a ref that names nothing is refused (422 `unknown-ref`), and one that cannot be read
+admits nothing (503). The branch may move after that. The grant leads to
+`running`, whose one Job runs the command; exit 0 is `delivered`, and any other exit, or the
+limit, is a decision for a person with `restart`, `withdraw` and `wait`. There is no review, pull
+request, CI or retry by itself. Any other item passes `running` at once, with no Job. How the Job
+runs is in [03](03-harness-runner.md#a-commands-job).
+
 **Designed only:**
 
 - the design workflow (design, design review against doctrine, change; risky items routed by

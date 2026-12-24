@@ -272,6 +272,50 @@ verified**. The board column is the Plane board; the runner writes nothing there
 | Job not collectable at item end past 900 s | escalation Event `job_collection_pending` or `job_cleanup_refused` | none |
 | Token revocation fails at launch | the launch raises; the owner step is retried by the engine (docstring of [`lane/worker.py`](../../../src/sortyard/lane/worker.py#L1)) | none |
 
+## A command's Job
+
+A command item's Job (sy-command-runs, [`command_run`](../../../src/sortyard/services/command_run.py))
+is a worker Job with no agent: the same user, resource limits, network policy and masking, no
+brief in the command's container, and in its environment the secrets the spec names and no other.
+A secret that reads, or is named as, a model credential, a repository token or another credential
+of Sortyard's own makes no Job (`command_may_have`): the chart names every Secret the release
+itself reads, the GitHub Apps' keys first, in the worker configuration (`own-secrets`), and with no
+such list a command is given no Secret. `clone` checks out the recorded commit, then makes this
+try's own branch for the results, `sortyard-results-<item>-<8 random hex digits>`, at that commit,
+and pushes one empty commit, "Run started", to it, which names the try and a random value: both
+creating and updating it are proven by git's own report that the push did so (up to date is no
+proof), and without either the command never starts.
+
+The Job's own deadline is the spec's limit. The command is stopped just before it (SIGTERM, then
+SIGKILL; a tenth of the limit is kept for that, a minute at most), so it is gone by then. The pod
+has 15 minutes beyond the deadline to end in: `push` goes on through the notice to end, and its
+report counts though the Job has failed (its container killed whole, or its deadline passed).
+Nothing is promised for the results of a withdrawn command: its token is revoked at once, as any
+worker Job's. How a command ended and its results branch are kept as a `report` on the item's
+history.
+
+The secrets' values never leave the pod: they are replaced in the output before any of it is
+printed or kept, encoded forms too. `push`, which runs nothing of the repository, is given the same
+secrets by the same Secret references, only to keep them out of the results and the log. It reads
+them under fixed names, `SORTYARD_CHECK_SECRET_0`, `_1` and so on in the spec's order, never the
+lane's own, which could be one Python or git obeys (PYTHONPATH); with one missing, the results are
+not kept. It passes them on to no program it starts, git included. `clone` is given none. No
+container writes them to a file. A secret changed while the pod starts may differ between the two
+containers.
+
+`push` then commits the results folder, whatever the exit code, on top of "Run started" and
+pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
+new branch, the same name with `-r` added. With both refused the item stops at a decision that says the results were not kept, and the
+log says why. Sortyard never deletes a results branch: after a run that left a missing or empty
+folder it is still at "Run started", and the item names none. At most 50 MB is pushed,
+the smallest files first. Links, files over that and files holding a credential are left out: the
+commit's message names every one left out for its size, the item the first ones and their count.
+The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
+the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
+cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its
+own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
+and only the pieces there that `command` sealed.
+
 ## Built vs designed
 
 **Built** (all code above): one Job per dispatch with four containers, attested answer, sealed

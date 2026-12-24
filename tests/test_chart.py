@@ -969,6 +969,7 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
         ttl=60,
         token_age=120,
         doctrine=DOCTRINE_TEXT,
+        own_secrets=frozenset({"github-app", "sy-sortyard-postgres"}),
     )
     assert settings.github_api_url == "http://github.test"
     assert settings.github_app_key == PEM
@@ -1423,6 +1424,65 @@ def test_more_github_apps_each_render_a_key_mount_and_an_entry_in_the_kernel_and
     assert render(*red_main_values(tmp_path, github={"apps": []})) == render(
         *red_main_values(tmp_path)
     )
+
+
+def secrets_read(node: Any) -> set[str]:
+    """The name of every Secret a rendered object reads: mounted, by a key, whole or to pull."""
+    found: set[str] = set()
+    if isinstance(node, list):
+        return found.union(*map(secrets_read, node))
+    if not isinstance(node, dict):
+        return found
+    for key, value in node.items():
+        if key == "imagePullSecrets":
+            found |= {each["name"] for each in value}
+        elif key == "secret" and isinstance(value, dict) and "secretName" in value:
+            found.add(value["secretName"])
+        elif key in ("secretKeyRef", "secretRef"):
+            found.add(value["name"])
+        else:
+            found |= secrets_read(value)
+    return found
+
+
+def test_the_worker_configuration_names_every_secret_the_release_itself_reads(
+    tmp_path: pathlib.Path,
+) -> None:
+    """R1 (sy-command-runs): the kernel gives a command no key of one, whatever its name."""
+    odd = {**ESTATE_APP, "appKeySecret": "123"}
+    lessons = {**LESSONS, "secret": {"name": "memory", "key": "token"}}
+    top = {
+        "kernel": {
+            "github": {"appKeySecret": "robot", "apps": [SORTYARD_APP, odd]},
+            "workers": {"sameCluster": False, "clusterSecret": "far-cluster"},
+            "worker": {"lessons": lessons},
+            "auth": {
+                "publicUrl": "https://sortyard.example",
+                "workspace": "w",
+                "oidc": {"issuer": "https://id.example", "existingSecret": "sign-in"},
+            },
+        },
+        "imagePullSecrets": [{"name": "pull"}],
+        "notify": {
+            "enabled": True,
+            "workspace": "w",
+            "channels": ["fake"],
+            "tokenSecret": {"name": "notifier"},
+            "secrets": {"fake": "notify-fake"},
+        },
+        "engine": {"database": {"host": "db", "username": "u", "existingSecret": "engine-db"}},
+    }
+    path = tmp_path / "every.yaml"
+    path.write_text(yaml.safe_dump(top))
+    docs = render(*red_main_values(tmp_path), "-f", str(path))
+    own = kernel.worker_config(worker_toml(docs)).own_secrets
+    read = secrets_read(docs)
+    assert {"robot", "sortyard-app", "123", "far-cluster", "memory", "engine-db"} <= read
+    assert {"pull", "sign-in", "notifier", "notify-fake", "sy-sortyard-postgres"} <= read
+    assert own is not None and set(own) == read
+    # The least a release reads: the App's key and the database's password.
+    least = kernel.worker_config(worker_toml(render(*kernel_values(tmp_path)))).own_secrets
+    assert least == frozenset({"github-app", "sy-sortyard-postgres"})
 
 
 def test_more_github_apps_that_overlap_or_lack_a_key_fail_the_render(

@@ -15,7 +15,7 @@ import pathlib
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from sortyard.kernel.capabilities import Lane, load
@@ -896,6 +896,50 @@ def run_worker(
             kept = {k: v for k, v in result.items() if k not in ("stats", "ran", "used")}
             text = json.dumps(kept, separators=(",", ":"))
     return status, text
+
+
+def run_command_job(
+    root: pathlib.Path,
+    brief: dict[str, Any],
+    job: Mapping[str, Any],
+    secret: Callable[[str, str], str],
+    token: str = TOKEN,
+    *,
+    forward: Callable[[str, str], None] | None = None,
+) -> tuple[int, str]:
+    """Run a command item's Job (sy-command-runs) as its pod would, through the real entry point:
+    the steps its manifest `job` names, each with the variables the manifest gives that container
+    beyond the pod's directories (a Secret's read with `secret`, as that container starts), and
+    nothing of ours. As `run_worker` returns; the command's container's own exit status is left
+    in `root`/agent-exit."""
+    trusted, untrusted = worker_env(root, brief, token)
+    del untrusted["MODEL_API_KEY"], untrusted["SORTYARD_BRIEF"], untrusted["SORTYARD_RESULT"]
+    pod = job["spec"]["template"]["spec"]
+    status, text = 0, ""
+    for container in (*pod["initContainers"], *pod["containers"]):
+        step, env = container["command"][-1], dict(trusted)
+        if container["name"] == "agent":
+            env = dict(untrusted)
+        for entry in container["env"]:
+            if source := (entry.get("valueFrom") or {}).get("secretKeyRef"):
+                env[entry["name"]] = secret(source["name"], source["key"])
+            elif entry["name"] == "SORTYARD_COMMAND":
+                env[entry["name"]] = entry["value"].replace("$$", "$")
+        argv = [sys.executable, "-m", "sortyard.services.worker", step]
+        done = _streamed(argv, env, None, functools.partial(forward or _unread, container["name"]))
+        assert token not in done.stdout, f"{step} printed the token"
+        if container["name"] == "agent":
+            code = done.returncode
+            (root / "agent-exit").write_text(str(code if code >= 0 else 128 - code))
+            continue
+        status, text = done.returncode, (root / "result.json").read_text()
+        if status != 0:
+            break
+    return status, text
+
+
+def _unread(step: str, line: str) -> None:
+    """A container's line nobody reads."""
 
 
 def _streamed(

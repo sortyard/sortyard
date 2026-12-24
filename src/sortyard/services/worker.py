@@ -948,10 +948,15 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         _put(work / CHANGES, _continued(brief, origin, base, seen))
     if mode == "review" and brief.get(BASE_ADDS) is True:  # a fix's diff, judged against base
         _put(work / CHANGES, _base_adds(origin, str(brief["base"]), reviewed))
+    hand_key(work, state, {"before": before, "seen": seen, "continued": continued})
+    return {"outcome": "cloned", "head": before, **layer}
+
+
+def hand_key(work: pathlib.Path, state: pathlib.Path, record: dict[str, Any]) -> None:
+    """Leave the sealing key for the agent's container and for push, with `clone`'s record."""
     # The Job attempt's start key, when the launcher minted one: the credential-use record is
     # sealed with it, so the launcher can check it.
     key = os.environ.get(START_KEY_ENV) or secrets.token_hex(32)
-    record: dict[str, Any] = {"before": before, "seen": seen, "continued": continued}
     record["began"] = time.time()  # what `push` counts the Job's deadline from (T1)
     if verify := os.environ.get(VERIFY_DIR_ENV):  # R10: the key on no disk at all
         _put(pathlib.Path(verify) / KEY, key)
@@ -959,7 +964,12 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         record["key"] = key
     (state / RECORD).write_text(json.dumps(record))
     _put(_key_path(work), key)
-    return {"outcome": "cloned", "head": before, **layer}
+
+
+def held_key(record: Mapping[str, Any]) -> str:
+    """The sealing key as `clone` left it for push."""
+    verify = os.environ.get(VERIFY_DIR_ENV)
+    return (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
 
 
 _REGULAR = ("100644", "100755")
@@ -2411,8 +2421,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     lane's evidence that the Job attempt used its credential (SY-DEC-028 (4).1). A Job whose
     agent never started, or was refused its credential, leaves no sealed sentinel: no `ran`."""
     record = json.loads((state / RECORD).read_text())
-    verify = os.environ.get(VERIFY_DIR_ENV)
-    key = (pathlib.Path(verify) / KEY).read_text() if verify else str(record["key"])
+    key = held_key(record)
     status, answer, stats, need, given = _sealed(brief, work, key)
     try:
         result = _report(brief, work, state, record, status, answer, need)
@@ -3057,8 +3066,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     result: dict[str, Any]
     to: object = None  # the brief's branch: a result naming a pushed head names it too
     try:
-        if step not in (["clone"], ["agent"], ["push"], ["probe"], ["witness"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|push|probe|witness")
+        if step not in (["clone"], ["agent"], ["command"], ["push"], ["probe"], ["witness"]):
+            raise WorkerError("usage: sortyard-worker clone|agent|command|push|probe|witness")
+        if step == ["command"]:  # a command item's container (sy-command-runs): it has no brief
+            from sortyard.services import command_run
+
+            print(json.dumps(command_run.command(pathlib.Path(os.environ[WORK_ENV]))), flush=True)
+            return 0
         raw = pathlib.Path(os.environ[BRIEF_ENV]).read_bytes()  # read once: its digest is sealed
         brief = json.loads(raw.decode("utf-8"))
         to = brief.get("branch") if isinstance(brief, dict) else None
@@ -3071,6 +3085,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if brief.get("mode") != "probe":
                 raise WorkerError("the brief names no probe")
             result = probe(brief)
+        elif brief.get("mode") == "command" and step in (["clone"], ["push"]):
+            from sortyard.services import command_run
+
+            if step == ["clone"] and (traced := _trace(brief)):
+                print(f"sortyard-worker: trace_id={traced[0]} span_id={traced[1]}", flush=True)
+            result = (command_run.clone if step == ["clone"] else command_run.push)(
+                brief, pathlib.Path(os.environ[WORK_ENV]), pathlib.Path(os.environ[STATE_ENV])
+            )
         elif brief.get("mode") not in WORKS or not brief.get("agent"):
             raise WorkerError("the brief names no work this worker does")
         elif step == ["agent"]:
@@ -3092,7 +3114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError:
             token = ""
         reason = scrub(f"{type(error).__name__}: {error}", token)[:500]
-        if step == ["agent"] and WORK_ENV in os.environ:
+        if step in (["agent"], ["command"]) and WORK_ENV in os.environ:
             # The agent never ran: leave an unsealed sentinel, so that `push` does not wait
             # for it and reports a failed result.
             with contextlib.suppress(OSError):  # then the Job's deadline ends the wait

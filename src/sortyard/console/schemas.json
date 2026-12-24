@@ -5800,6 +5800,7 @@
          "design-stage",
          "noncode-stage",
          "noncode-design-stage",
+         "command-stage",
          null
         ],
         "type": [
@@ -15318,13 +15319,14 @@
      "uniqueItems": true
     },
     "follow": {
-     "description": "On a version that holds no text: what its scope follows instead (sy-definitions-follow-default). `default`: the image's definition, as the running release ships it; `spec-stage` (a state table only, SY-DEC-045): the image's table with the spec stage; `design-stage` (a state table only, SY-DEC-046): the image's table with the design workflow; `noncode-stage` (a state table only, sy-noncode-route): the image's table with the non-code workflow; `noncode-design-stage`: the same over the design workflow. Such a version's text is empty and its record {}.",
+     "description": "On a version that holds no text: what its scope follows instead (sy-definitions-follow-default). `default`: the image's definition, as the running release ships it; `spec-stage` (a state table only, SY-DEC-045): the image's table with the spec stage; `design-stage` (a state table only, SY-DEC-046): the image's table with the design workflow; `noncode-stage` (a state table only, sy-noncode-route): the image's table with the non-code workflow; `noncode-design-stage`: the same over the design workflow; `command-stage` (a state table only, sy-command-runs): the image's table with the command workflow. Such a version's text is empty and its record {}.",
      "enum": [
       "default",
       "spec-stage",
       "design-stage",
       "noncode-stage",
-      "noncode-design-stage"
+      "noncode-design-stage",
+      "command-stage"
      ]
     },
     "kind": {

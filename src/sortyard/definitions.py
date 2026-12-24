@@ -50,6 +50,7 @@ from sortyard.kernel import asks, capabilities, item, policy, states
 from sortyard.kernel.preflight import CHECKER_OWNER
 from sortyard.lane.worker import (
     AGENT_SECURITY,
+    COMMAND,
     DESIGN_OWNERS,
     FIX,
     MODES,
@@ -154,12 +155,16 @@ FOLLOW_DESIGN_STAGE = "design-stage"
 #: built; and the same over the design workflow.
 FOLLOW_NONCODE_STAGE = "noncode-stage"
 FOLLOW_NONCODE_DESIGN_STAGE = "noncode-design-stage"
+#: Or, for a state table, the image's default with the command workflow (sy-command-runs,
+#: `states.command_stage_text`): a project whose command items are one Job running a program.
+FOLLOW_COMMAND_STAGE = "command-stage"
 FOLLOWS = (
     FOLLOW_DEFAULT,
     FOLLOW_SPEC_STAGE,
     FOLLOW_DESIGN_STAGE,
     FOLLOW_NONCODE_STAGE,
     FOLLOW_NONCODE_DESIGN_STAGE,
+    FOLLOW_COMMAND_STAGE,
 )
 
 
@@ -174,6 +179,7 @@ TABLE_FOLLOWS = {
     FOLLOW_DESIGN_STAGE: states.design_stage_text,
     FOLLOW_NONCODE_STAGE: states.noncode_stage_text,
     FOLLOW_NONCODE_DESIGN_STAGE: _noncode_over_design,
+    FOLLOW_COMMAND_STAGE: states.command_stage_text,
 }
 #: The kinds a scope can follow the default of: the table, the policy and the layer stack. The
 #: image's dependency set is no set at all (the lane's file), which no stored text says to an
@@ -342,6 +348,8 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         if owners & {states.AUTHOR_OWNER, states.DELIVERY_REVIEWER_OWNER}:
             route = states.noncode_route_errors(loaded, adopting=True)
             errors += [f"non-code route: {e}" for e in route]
+        if states.COMMAND_OWNER in owners:  # likewise the command route (sy-command-runs)
+            errors += [f"command route: {e}" for e in states.command_route_errors(loaded)]
     image = _image_table()
     level = raw.get("version")
     if level in READ and level not in levels:
@@ -410,8 +418,10 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
     workers.update(DESIGN_OWNERS.values())
     # The non-code workflow's author and delivery reviewer (sy-noncode-route), likewise.
     workers.update(NONCODE_OWNERS.values())
+    workers.add(states.COMMAND_OWNER)  # and the command workflow's runner (sy-command-runs)
     decider = next(s.owner for s in image.states.values() if s.decision)
     owner_of = {"review": REVIEWER_OWNER, "spec": SPEC_OWNER, **DESIGN_OWNERS, **NONCODE_OWNERS}
+    owner_of[COMMAND] = states.COMMAND_OWNER
     modes = {name: owner_of.get(mode, "executor") for name, mode in MODES.items()}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
