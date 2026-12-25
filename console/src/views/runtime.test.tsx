@@ -3,7 +3,7 @@
 // component outside the catalog is refused before anything renders or is read.
 import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
@@ -25,6 +25,10 @@ import DECISIONS_FIXTURE from "./decisions-view.fixture.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
+
+// The chart library is a lazy chunk whose first import, on a cold, busy runner, takes longer than
+// waitFor's one second: it is loaded before the tests, which wait for the charts to be drawn.
+beforeAll(() => import("../catalog/ChartView"));
 
 const create = { version: "1.0", createSurface: { surfaceId: "project", catalogId: CATALOG_ID } };
 const components = (extra: unknown[] = []) => ({
