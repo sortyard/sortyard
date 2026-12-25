@@ -280,7 +280,8 @@ describe("CASE 4: during a refresh", () => {
     open(TABLE);
     const more = () => screen.findByRole("button", { name: /Load more \(/ });
     await more();
-    expect(rows()).toHaveLength(20);
+    // The button is on screen a commit before the rows: Surfaces writes the answer in an effect.
+    await waitFor(() => expect(rows()).toHaveLength(20));
     // A refresh is under way, then the viewer asks for more, then the refresh lands.
     version = "new";
     stop = (p) => p === 20 || p === 21;

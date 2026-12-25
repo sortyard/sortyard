@@ -3,7 +3,7 @@
 // component outside the catalog is refused before anything renders or is read.
 import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
@@ -25,6 +25,10 @@ import DECISIONS_FIXTURE from "./decisions-view.fixture.json";
 import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 import throughputView from "../../../src/sortyard/console/views/throughput.json";
+
+// The chart library is a lazy chunk whose first import, on a cold, busy runner, takes longer than
+// waitFor's one second: it is loaded before the tests, which wait for the charts to be drawn.
+beforeAll(() => import("../catalog/ChartView"));
 
 const create = { version: "1.0", createSurface: { surfaceId: "project", catalogId: CATALOG_ID } };
 const components = (extra: unknown[] = []) => ({
@@ -397,7 +401,7 @@ describe("binding answers", () => {
     const { container } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
     expect(await screen.findByText("Open projects")).toBeTruthy();
     expect((await screen.findAllByRole("alert")).some((a) => a.getAttribute("data-binding") === "/projects")).toBe(true);
-    expect(container.textContent).toContain("answer 1");
+    await waitFor(() => expect(container.textContent).toContain("answer 1")); // another binding's read
   });
 
   test("a deeper binding that was answered still shows when a binding above it fails", async () => {
@@ -866,7 +870,8 @@ describe("the built-in runs view", () => {
     // The last day's list never ends: the console stops at its page limit and says rows are missing.
     const notice = await screen.findByText(/more rows than the first 20 pages/);
     expect(notice.getAttribute("data-binding")).toBe("/day");
-    expect(within(screen.getAllByRole("table")[1]).getAllByRole("link")).toHaveLength(20);
+    // The notice is on screen a commit before the last page's rows: Surfaces writes them in an effect.
+    await waitFor(() => expect(within(screen.getAllByRole("table")[1]).getAllByRole("link")).toHaveLength(20));
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
