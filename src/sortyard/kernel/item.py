@@ -69,6 +69,7 @@ kept. A request is applied once, however many times it is delivered.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -565,8 +566,9 @@ PERSON_STOP = "person-stop"
 BASE_MERGED_FROM = "base_merged_from"
 
 
-#: The most bytes the review findings a call's rounds quote take together: a brief holds them
-#: escaped, beside the findings the fix is handed, in a ConfigMap of 1 MiB.
+#: The most bytes the review findings a call's rounds quote take together, as they are here: what
+#: the workflow keeps and sends. What they take in a brief (escaped twice, beside the rest of it)
+#: only the brief can measure: it says them shorter when they do not fit (`lane.worker.brief`).
 FINDINGS_SAID = 128 * 1024
 
 
@@ -582,10 +584,25 @@ def _findings_said(detail: Mapping[str, Any], history: list[dict[str, Any]]) -> 
     quoted = sum(len(str(entry.get("output", "")).encode()) for entry in history)
     if quoted + len(whole.encode()) <= FINDINGS_SAID or not isinstance(findings, list):
         return whole
+    return _named_only(findings)
+
+
+def _named_only(findings: list[Any]) -> str:
+    """`findings` by key and kind, and that this is all of them."""
     named = [
         {k: f[k] for k in ("key", "kind") if k in f} for f in findings if isinstance(f, Mapping)
     ]
     return f"{len(findings)} findings, by key and kind only (too long to quote again): {named}"
+
+
+def named_only(said: str) -> str | None:
+    """What a round says of its review's findings, quoted whole (`_findings_said`), with every
+    one by key and kind only; None when `said` is no such quote."""
+    try:
+        findings = ast.literal_eval(said)
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return None
+    return _named_only(findings) if isinstance(findings, list) else None
 
 
 @dataclass(frozen=True)

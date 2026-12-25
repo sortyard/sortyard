@@ -564,6 +564,11 @@ elif action == "review-seven":
     if "fix-diff-review" in brief().get("text", ""):
         seven = [f for f in seven if f["kind"] == "data-loss"]
     print(json.dumps({"verdict": "findings", "findings": seven}))
+elif action == "review-quoted":
+    # Six findings, each as long as one may be and nearly all quotes, which every escape doubles.
+    text = json.dumps([""] * 6666, separators=(",", ":"))
+    six = [{"key": f"finding-{n}", "kind": "other", "text": text} for n in range(1, 7)]
+    print(json.dumps({"verdict": "findings", "findings": six}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).

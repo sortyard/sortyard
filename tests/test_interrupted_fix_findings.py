@@ -19,8 +19,11 @@ from typing import Any
 import pytest
 
 from sortyard.kernel.states import shipped_text
+from sortyard.lane.worker import CONFIGMAP, Work, WorkerConfig, brief, written_size
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
+from tests.test_lane_worker import AGENTS
+from tests.worker_harness import LANE
 
 ITEM = "CUT-OFF"
 # As the review's result gives them: the blocking one first, and a kind named only if it blocks.
@@ -64,11 +67,13 @@ class Flow:
 
 
 @asynccontextmanager
-async def flow(tmp_path: pathlib.Path, *rounds: Any) -> AsyncIterator[Flow]:
+async def flow(
+    tmp_path: pathlib.Path, *rounds: Any, review: str = "review-seven"
+) -> AsyncIterator[Flow]:
     actions = {
         "build": "commit:feature.txt",
         "fix": "fix-rounds:" + json.dumps(rounds),
-        "review": "review-seven",
+        "review": review,
     }
     async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
         admitted = w.admit(ITEM, needs=["secret:MODEL_API_KEY"])
@@ -149,3 +154,68 @@ def test_a_carried_data_loss_finding_stays_open_until_answered_or_closed(
             await drive(f.w, f.service, lambda: f.w.path(ITEM)[-1:] == ["merged"], "merged")
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_findings_that_escape_long_still_reach_the_fix_whole(tmp_path: pathlib.Path) -> None:
+    """The rounds' quote of the findings, escaped twice, would take the brief past its ConfigMap:
+    the fix starts all the same, and so does the next one after it died, with all six whole."""
+
+    async def scenario() -> None:
+        async with flow(tmp_path, "die", "die", [], review="review-quoted") as f:
+            await f.asked("limit")
+            f.answer("continue")
+            await f.next_fix()
+            text = json.dumps([""] * 6666, separators=(",", ":"))
+            for sent in f.briefs("fix"):
+                assert [(h["key"], h["text"]) for h in handed(sent)] == [
+                    (f"finding-{n}", text) for n in range(1, 7)
+                ]
+                (told,) = [r["output"] for r in sent["history"] if r.get("finding") == "finding-1"]
+                assert told.startswith("6 findings, by key and kind only")
+                assert all(f"finding-{n}" in told for n in range(1, 7))
+
+    asyncio.run(scenario())
+
+
+def quoting(text: str, count: int, rounds: int = 1) -> dict[str, Any]:
+    """An owner's call whose rounds each quote `count` findings of `text`, handed whole too."""
+    found = [{"key": f"k{n}", "kind": "data-loss", "text": text} for n in range(count)]
+    told = {"state": "building", "outcome": "built", "finding": "k0", "output": str(found)}
+    return {
+        "tenant": "t",
+        "item": ITEM,
+        "dispatch": 9,
+        "detail": {"finding": "k0", "findings": found},
+        "history": [told] * rounds,
+    }
+
+
+@pytest.mark.parametrize("mode", ["fix", "build"])
+@pytest.mark.parametrize("text", ['"' * 19999, "\\" * 9999, "\x01" * 5000, "\u6f22" * 9999])
+def test_a_brief_whose_rounds_quote_findings_fits_its_configmap(mode: str, text: str) -> None:
+    """Every brief that tells the rounds, whatever escapes in them, and with the room the launcher
+    keeps for what it adds: the newest quote gives way first, and only as far as is needed."""
+    work = Work(LANE, "sortyard/sortyard", spec("it counts"))
+    config = WorkerConfig(agents=AGENTS)
+    call = quoting(text, 2, rounds=12)
+    made = brief(mode, work, call, config)
+    assert written_size(made) <= CONFIGMAP
+    if mode == "fix":
+        assert made["finding"]["findings"] == call["detail"]["findings"]
+    whole = [r["output"] == call["history"][0]["output"] for r in made["history"]]
+    assert whole == sorted(whole, reverse=True) and True in whole and False in whole
+    assert all("by key and kind only" in r["output"] for r in made["history"][whole.index(False) :])
+    room = CONFIGMAP - written_size(made) + 1
+    assert written_size(brief(mode, work, call, config, room=room)) <= CONFIGMAP - room
+
+
+def test_rounds_whose_findings_names_do_not_fit_either_say_so() -> None:
+    work = Work(LANE, "sortyard/sortyard", spec("it counts"))
+    call = quoting("short", 3000, rounds=20)
+    call["detail"]["findings"] = call["detail"]["findings"][:7]
+    made = brief("fix", work, call, WorkerConfig(agents=AGENTS))
+    assert written_size(made) <= CONFIGMAP
+    assert made["finding"]["findings"] == call["detail"]["findings"]
+    assert made["history"][-1]["output"].startswith("findings left out")
+    assert "by key and kind only" in made["history"][0]["output"]
