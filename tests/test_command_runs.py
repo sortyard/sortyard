@@ -25,6 +25,7 @@ import pathlib
 import re
 import shutil
 import textwrap
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -629,13 +630,53 @@ def test_a_log_that_is_no_text_keeps_its_last_part(tmp_path: pathlib.Path) -> No
     assert sum(len(line.encode()) for line in lines) < LOG_CAP * 3 // 4
 
 
+#: Run by a command before it kills its container: wait until the entry point has read and kept
+#: the output's last line (a container killed before that loses it), or fail after 30 seconds.
+WAIT_KEPT = """
+import base64, pathlib, re, sys, time
+
+until = time.monotonic() + 30
+while time.monotonic() < until:
+    pieces = {}
+    for file in pathlib.Path(sys.argv[1]).glob("command-log-*"):
+        for found in re.finditer(rb"(?m)^([0-9]+) [0-9a-f]{64} (\\S+)$", file.read_bytes()):
+            pieces[int(found[1])] = base64.b64decode(found[2])
+    if b"".join(pieces[n] for n in sorted(pieces)).endswith(b"the last line\\n"):
+        sys.exit(0)
+    time.sleep(0.05)
+sys.exit("the output's end was not read in 30 seconds")
+"""
+
+
+def test_a_log_read_slowly_keeps_its_end(tmp_path: pathlib.Path) -> None:
+    """Acceptance (sy-short-lines-test-waits-for-end, CASE 1): whatever reads the container's log
+    stalls for longer than the entry point waits for anything it ends (20 seconds), and the
+    command ends meanwhile with its last lines unread."""
+    lines: list[str] = []
+
+    def forward(step: str, line: str) -> None:
+        if line == "1\n":
+            time.sleep(25)
+        lines.append(line)
+
+    result, _ = ran(tmp_path, "seq 1 30000; echo the last line", forward=forward)
+    assert result["exit_code"] == 0
+    assert [line for line in lines if line[0].isdigit()] == [f"{n}\n" for n in range(1, 30001)]
+    ended = next(n for n, line in enumerate(lines) if "the command ended" in line)
+    assert lines[ended - 1] == "the last line\n"
+
+
 @pytest.mark.parametrize("line", ["", "x"])
 def test_a_log_of_short_lines_is_read_to_its_end(tmp_path: pathlib.Path, line: str) -> None:
     """Kubernetes puts a time of 31 bytes before each line, and one read of the log is capped:
     what is printed fits in it with those, in a container that ends and in one that is killed."""
     from sortyard.lane.joblog import READ_CAP
 
-    for name, end in (("ends", ""), ("killed", "; sleep 0.5; kill -9 $PPID; sleep 1")):
+    waits = tmp_path / "wait.py"
+    waits.write_text(WAIT_KEPT)
+    kept = tmp_path / "killed" / "job" / "seal"
+    kill = f'; python3 "{waits}" "{kept}" || exit 9; kill -9 $PPID; sleep 1'
+    for name, end, code in (("ends", "", 0), ("killed", kill, 137)):
         read: dict[str, int] = {}
         lines: list[str] = []
 
@@ -647,7 +688,9 @@ def test_a_log_of_short_lines_is_read_to_its_end(tmp_path: pathlib.Path, line: s
 
         root = tmp_path / name
         root.mkdir()
-        ran(root, f"yes '{line}' | head -c 3000000; echo the last line{end}", forward=forward)
+        script = f"yes '{line}' | head -c 3000000; echo the last line{end}"
+        result, _ = ran(root, script, forward=forward)
+        assert result["exit_code"] == code, "9: the output's end was not read in 30 seconds"
         assert "the last line\n" in lines
         assert max(read.values()) < READ_CAP // 4, read
 
