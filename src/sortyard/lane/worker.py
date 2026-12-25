@@ -108,6 +108,7 @@ from sortyard.kernel.item import (
     FLAT_LOGS,
     JOB_STATS,
     RESULT_UNREADABLE,
+    SAID,
     UNANSWERED_AFTER_FIX,
     UNRELATED,
     VERDICTS,
@@ -117,6 +118,7 @@ from sortyard.kernel.item import (
     Owner,
     Payload,
     log_of,
+    named_only,
     refusal_routed,
 )
 from sortyard.kernel.preflight import (
@@ -912,6 +914,8 @@ assert all(names <= MODEL_NAMES for _, names in MODEL_CREDENTIALS), "R1: one lis
 # How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
 FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
+# In place of what an earlier round says of its findings, when not even their keys fit.
+UNQUOTED = "findings left out: they did not fit the brief's ConfigMap"
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 # A branch a worker's result may name as the one it pushed to: an item's (`github.branch_of`).
@@ -1212,6 +1216,22 @@ def written_size(made: Mapping[str, Any]) -> int:
         return len(json.dumps(made, ensure_ascii=False).encode())
     except UnicodeEncodeError:
         return len(json.dumps(made))
+
+
+def _shorter_history(history: Sequence[Any]) -> list[Any] | None:
+    """`history` with one round's quote of its review's findings said shorter: by key and kind,
+    and once every quote is, left out with a marker. The newest first: its findings are the ones
+    the fix is handed whole. None when no round says more than a check's output may (`SAID`)."""
+    for shorten in (named_only, lambda _: UNQUOTED):
+        for n in range(len(history) - 1, -1, -1):
+            entry = history[n]
+            said = entry.get("output") if isinstance(entry, Mapping) else None
+            if not isinstance(said, str) or len(said) <= SAID:
+                continue
+            shorter = shorten(said)
+            if shorter is not None and len(shorter) < len(said):
+                return [*history[:n], {**entry, "output": shorter}, *history[n + 1 :]]
+    return None
 
 
 WARNINGS_HEAD = (
@@ -2036,7 +2056,7 @@ def brief(
     `lessons`: with the approved team lessons block (`lessons_block`) when it fits; False: the
     ordinary brief (the launcher adds the block to the brief it writes). `room`: the bytes of
     the ConfigMap kept for what the launcher adds to it (its credential-use record), which
-    admission's warnings never take."""
+    admission's warnings and the earlier rounds' findings never take."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
@@ -2362,6 +2382,13 @@ def brief(
             + " Commit your work on the checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
+    # The earlier rounds' quotes give way first: the brief would not be written at all, and the
+    # findings the fix is to answer are in it whole beside them.
+    if "history" in made and written_size(made) > CONFIGMAP - room:
+        shorter = _shorter_history(made["history"])
+        if shorter is not None:
+            less = {**call, "history": shorter}
+            return brief(mode, work, less, config, agent, layer, lessons, room)
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
         again = detail | marker | ({"outcomes": given} if given is not None else {})
