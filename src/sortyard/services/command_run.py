@@ -501,8 +501,10 @@ def command(work: pathlib.Path) -> dict[str, Any]:
         child.wait()
         stopped = first == "notice" and not limited
         code = child.returncode if child.returncode >= 0 else 128 - child.returncode
-        entry._kill_descendants()  # what it left holds the results folder, and the pipe
-        relaying.join(timeout=entry.REAP_SECONDS)
+        gone = entry._kill_descendants()  # what it left holds the results folder, and the pipe
+        # With all of them gone the pipe ends, so its rest is read however slowly the log takes
+        # it: a wait cut short would lose the output's end. The Job's deadline bounds it.
+        relaying.join(timeout=None if gone else entry.REAP_SECONDS)
         log.close()
     ran = round(time.monotonic() - began)
     ended = f"stopped at its limit of {limit / 60:g} minutes" if limited else "ended"
