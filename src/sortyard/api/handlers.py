@@ -3271,8 +3271,24 @@ def handed_findings(conn: Conn, tenant: str, item: str) -> list[Any]:
     return list(row[0]) if row is not None and isinstance(row[0], list) else []
 
 
-def stuck_findings(conn: Conn, tenant: str, item: str, question: Doc) -> list[Any]:
-    """The findings the fix that ended stuck was handed: its own stay's (the item's last stay
+def _names_unresolved(question: Doc) -> bool:
+    """Whether the question's fix gave a result naming the findings it left open."""
+    detail = question.get("detail")
+    return isinstance(detail, dict) and bool(detail.get("unresolved"))
+
+
+def _ended_unanswered(question: Doc, cause: str, table: StateTable | None) -> bool:
+    """Whether the question is of a fix's stay (one an executor works) that ended without saying
+    which of its findings it left open: stuck, no usable result (its Job died, its limit passed,
+    unrunnable), or any other end but an undeclared need's, which carries by its own rule."""
+    if cause == STUCK:
+        return True
+    state = table.states.get(str(question.get("state"))) if table is not None else None
+    return state is not None and state.owner == states.EXECUTOR_OWNER and cause != UNKNOWN_NEED
+
+
+def handed_to(conn: Conn, tenant: str, item: str, question: Doc) -> list[Any]:
+    """The findings the fix a question is of was handed: its own stay's (the item's last stay
     in the question's state), in their places; none when that stay was handed none."""
     row = conn.execute(
         "SELECT detail->'findings' FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
@@ -3529,7 +3545,12 @@ def answer_checked(
     if answer in policies.CLOSING:
         closing, closes = closing_carried(req, item_id, row, answer)
         carried.update(closing)
-    elif answer in policies.DIRECTING and question is not None and cause == "unresolved":
+    elif (
+        answer in policies.DIRECTING
+        and question is not None
+        and cause == "unresolved"
+        and _names_unresolved(question)
+    ):
         # The findings left open go on with the person's words, never dropped: the fix answers
         # each again, and a security or data-loss one not settled comes back to a person.
         held = closed_findings(req.conn, req.workspace_id, item_id, question)
@@ -3543,14 +3564,20 @@ def answer_checked(
         # which answers each by key. Marked on the request, so a request from before this was
         # read replays as it was (Temporal keeps the signal's input in the history).
         carried["carry_held"] = True
-    elif answer in policies.DIRECTING and question is not None and cause == STUCK:
-        # A fix that ended stuck (it said it cannot go on) was handed findings: a person's words
-        # for it (continue, direct, ...) go on with them, never instead of them (12-08: a
-        # continue on sy-two-party-audit-run-binding-2 handed the next fix only the words). A
+    elif (
+        answer in policies.DIRECTING
+        and question is not None
+        and _ended_unanswered(question, cause, pinned_table(row["table_record"]))
+    ):
+        # A fix that ended stuck (it said it cannot go on), or with no result fixing can use (its
+        # Job died, its limit passed, it could not run), names no finding it settled: every one
+        # it was handed is open, and a person's words for it (continue, direct, ...) go on with
+        # them, never instead of them (12-08: a continue on sy-two-party-audit-run-binding-2
+        # handed the next fix only the words; 12-24: so did one after a dropped connection). A
         # re-scope keeps those inside its new scope (X1).
-        # Only what the stuck fix itself was handed (its own stay's findings): a fix handed none
+        # Only what that fix itself was handed (its own stay's findings): a fix handed none
         # (a re-scope left none in scope, say) carries none, never an older round's.
-        handed = stuck_findings(req.conn, req.workspace_id, item_id, question)
+        handed = handed_to(req.conn, req.workspace_id, item_id, question)
         if answer == "re-scope":
             scope = scopes.of(brought.get("scope"), row["repository"])
             handed = [f if scopes.inside(scope, row["repository"], f) else None for f in handed]

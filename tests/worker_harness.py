@@ -541,6 +541,29 @@ elif action.startswith("files-each:"):
         git("add", str(path))
     commit("fix.txt")
     answer_the_brief()
+elif action.startswith("fix-rounds:"):
+    # fix-rounds:<json list>: its n-th run (the last entry, once past it) commits work and dies
+    # with no result ("die"), or commits and answers every finding handed in but those listed.
+    rounds = json.loads(action.split(":", 1)[1])
+    marker = seen.with_name(seen.name + ".rounds")
+    n = int(marker.read_text()) if marker.exists() else 0
+    marker.write_text(str(n + 1))
+    step = rounds[min(n, len(rounds) - 1)]
+    commit("fix.txt")
+    if step == "die":
+        print("getaddrinfo EAI_AGAIN")
+        sys.exit(1)
+    asked = [f["key"] for f in brief().get("answers") or []]
+    print(json.dumps({"answers": [{"key": k, "answer": "fixed"} for k in asked if k not in step]}))
+elif action == "review-seven":
+    # Seven findings, one of kind data-loss, longer together than 1000 characters; a review of a
+    # fix's diff raises the data-loss one again, whatever the fix said.
+    seven = [{"key": f"finding-{n}", "kind": "data-loss" if n == 3 else "other",
+              "text": f"Finding {n}: " + "what the reviewer saw. " * 10 + f"End of {n}."}
+             for n in range(1, 8)]
+    if "fix-diff-review" in brief().get("text", ""):
+        seven = [f for f in seven if f["kind"] == "data-loss"]
+    print(json.dumps({"verdict": "findings", "findings": seven}))
 elif action == "review-introduce-security":
     # The first review finds one ordinary thing; a review of the fix's diff finds a security
     # problem the fix itself introduced (a key the fix was never sent).

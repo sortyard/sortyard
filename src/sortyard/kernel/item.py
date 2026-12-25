@@ -565,6 +565,29 @@ PERSON_STOP = "person-stop"
 BASE_MERGED_FROM = "base_merged_from"
 
 
+#: The most bytes the review findings a call's rounds quote take together: a brief holds them
+#: escaped, beside the findings the fix is handed, in a ConfigMap of 1 MiB.
+FINDINGS_SAID = 128 * 1024
+
+
+def _findings_said(detail: Mapping[str, Any], history: list[dict[str, Any]]) -> str:
+    """A review's findings as the round before it records them: every one whole, never cut (a
+    list cut part way reads as the whole list). When the rounds already quote `FINDINGS_SAID`
+    bytes with them, every one by key and kind, and the text says so: the fix they are sent to
+    has them whole as its own findings."""
+    findings = detail.get("findings")
+    if not findings:
+        return ""
+    whole = str(findings)
+    quoted = sum(len(str(entry.get("output", "")).encode()) for entry in history)
+    if quoted + len(whole.encode()) <= FINDINGS_SAID or not isinstance(findings, list):
+        return whole
+    named = [
+        {k: f[k] for k in ("key", "kind") if k in f} for f in findings if isinstance(f, Mapping)
+    ]
+    return f"{len(findings)} findings, by key and kind only (too long to quote again): {named}"
+
+
 @dataclass(frozen=True)
 class Rules:
     """The rules the workflow applies to a table, by state name.
@@ -582,7 +605,7 @@ class Rules:
     history_to: frozenset[str]  # states whose owner call carries the item's rounds
     rounds: tuple[str, ...]  # outcomes that end a round
     keep: int  # rounds kept
-    said: int  # characters kept of what a round said
+    said: int  # characters kept of what a round said (a review's findings: _findings_said)
     progress: frozenset[str]  # states a round of no progress stops
     # By the state a head may not come back to: the outcomes that leave the head unchanged.
     unchanged_by: Mapping[str, frozenset[str]]
@@ -2069,7 +2092,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 history = [*history, entry][-rules.keep :]
             elif history and "finding" in detail and "finding" not in history[-1]:
                 # What failed after the round: a check's output, or a review's findings.
-                said = str(detail.get("output") or detail.get("findings") or "")[: rules.said]
+                output = detail.get("output")
+                said = str(output)[: rules.said] if output else _findings_said(detail, history)
                 history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
             # An outcome that left this head as it was, for a state. An unrelated-failure answer
