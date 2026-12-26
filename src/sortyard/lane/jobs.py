@@ -145,6 +145,8 @@ class JobStatus:
     #: more can be read of it (`final`, so its log ends, incomplete), but it is not deleted on
     #: that (R4): only on proof (`Launcher.release`).
     lost: bool = False
+    #: The name of the pod whose push report `message` is; empty when no pod's is.
+    reporter: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -718,6 +720,7 @@ class KubeJobs:
             tuple(read),
             released,
             lost,
+            reporting[0].name if reporting else "",
         )
 
     def _delete(self, path: str) -> None:

@@ -340,13 +340,20 @@ the brief: the ones its report names or, for a try that died without one, the br
 named in its termination message, as it is now. `clone` puts the results folder found there into the
 checkout, byte for byte (modes too, times not), before the command starts, and into the "Run
 started" commit of the new try's own branch, so nothing is lost when that try dies before it pushes.
-A try that made no branch is passed over for the one before it. Nothing is saved while the command
+A try that made no branch is passed over for the one before it, and a results folder a try removed is
+not there for the next one either. When the try's Job had more than one pod, its results are those of
+the pod whose report the item's outcome was read from (marked `selected` in the item's history); when
+none is marked and more than one names results, the command does not start and a person decides.
+Nothing is saved while the command
 runs: what a try did is lost when its pod is lost. What the files mean is the program's: Sortyard
 reads nothing in them, and a program that finds nothing in its folder starts from the beginning.
 
 The branch of a try that never reported is taken only as its `clone` opened it or with the one commit
 its `push` puts on that, and only with regular files in the results folder: with anything else on it,
-a link above all, the command does not start. When files were left out of the results it goes on
+a link above all, the command does not start. Nor does it when the results of any try hold a
+credential (R5): `clone`, given the command's secrets for this alone and only when there are earlier
+results, checks each file and name as `push` does, before anything of them is on the new branch. What
+the commit the command runs at has itself is not asked about. When files were left out of the results it goes on
 from, the log of `clone` says how many and the command reads the number in
 `SORTYARD_EARLIER_LEFT_OUT`, so that it does not take a part for the whole; with none left out the
 variable is not set.
@@ -354,8 +361,10 @@ variable is not set.
 When that branch cannot be read (deleted, moved, or no answer) or is not taken, or the Job before it
 is still there with nothing known of its results, the command does not start, and the item stops at a
 decision that says so and why. A Job that reaches its limit, or whose pod is told to end, while
-`clone` is still at work stops at a decision that says that instead. `restart` tries again; `restart` with `fresh: true` (requestItemChange) starts without
-earlier results, and later restarts do not go back past it.
+`clone` is still at work stops at a decision that says that instead. Neither is said when another pod
+of the same Job got past its `clone`: the command ran there, or may have. `restart` tries again;
+`restart` with `fresh: true` (requestItemChange) starts without earlier results, and later restarts
+do not go back past it.
 
 ## Built vs designed
 

@@ -545,13 +545,16 @@ def refuse_pushes(bare: pathlib.Path, refused: str) -> None:
 AGENTS = {mode: ["agent"] for mode in ("build", "fix", "review")}
 
 
-def job_of(argv: list[str], secrets: tuple[str, ...] = (), minutes: int = 1) -> dict[str, Any]:
+def job_of(
+    argv: list[str], secrets: tuple[str, ...] = (), minutes: int = 1, earlier: bool = False
+) -> dict[str, Any]:
     from sortyard.kernel.capabilities import load
     from sortyard.lane.worker import WorkerConfig, command_manifest
 
     asked = {"argv": argv, "limit": minutes, "secrets": list(secrets)}
     config = WorkerConfig(agents=AGENTS, own_secrets=frozenset())
-    return command_manifest("job-1", load(LAB), config, asked, clean=lambda secret, key: True)
+    lane = load(LAB)
+    return command_manifest("job-1", lane, config, asked, None, lambda secret, key: True, earlier)
 
 
 def brief_of(bare: pathlib.Path, commit: str) -> dict[str, Any]:

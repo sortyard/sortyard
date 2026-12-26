@@ -451,21 +451,21 @@ class Items:
 
     def command_tries(self, tenant: str, item: str, dispatch: int) -> list[dict[str, Any]]:
         """The tries of a command item before `dispatch`, the latest first
-        (sy-command-restart-from-results): each one's dispatch, what its Job's report says of it
-        (of a Job with several pods, one that names its results first; None: none is recorded),
-        and whether a person asked it to start `fresh`."""
+        (sy-command-restart-from-results): each one's dispatch, every report recorded of its Job
+        (`reports`, the first recorded first; each pod's is its own, and the one the item's
+        outcome was read from is marked `selected`), and whether a person asked it to start
+        `fresh`."""
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
             return cursor.execute(
                 "SELECT r.dispatch, r.detail -> 'fresh' = 'true'::jsonb AS fresh, ("
-                "  SELECT a.doc -> 'after' FROM sortyard.audit_log AS a"
+                "  SELECT coalesce(jsonb_agg(a.doc -> 'after' ORDER BY a.recorded_at), '[]'::jsonb)"
+                "   FROM sortyard.audit_log AS a"
                 "   WHERE a.workspace_id = r.workspace_id AND a.action = 'report'"
                 "     AND a.doc -> 'object' ->> 'id' = r.item_id"
                 "     AND a.doc -> 'after' ->> 'stage' = %(stage)s"
                 # A Job is named for its dispatch (sortyard.lane.worker.job_name).
                 "     AND a.doc -> 'after' ->> 'job' LIKE '%%-' || r.dispatch"
-                "   ORDER BY a.doc -> 'after' ->> 'results_commit' IS NULL,"
-                "     a.doc -> 'after' ->> 'opened_commit' IS NULL, a.recorded_at DESC LIMIT 1"
-                "  ) AS report"
+                "  ) AS reports"
                 " FROM sortyard.item_run AS r"
                 " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.state = %(state)s"
                 "   AND r.dispatch < %(d)s ORDER BY r.sequence DESC",

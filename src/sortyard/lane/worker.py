@@ -2658,12 +2658,14 @@ def command_manifest(
     command: Mapping[str, Any],
     labels: Mapping[str, str] | None = None,
     clean: Clean | None = None,
+    earlier: bool = False,
 ) -> dict[str, Any]:
     """The Job of a command item (sy-command-runs): every worker Job's pod (`manifest`: the
     same user, mounts and network), made with none of the lane's secrets or settings, whose
     `agent` container runs the command instead. That container gets the secrets the spec names
     and no brief; push gets the same ones, only to keep them out of the results and the log, and
-    under names of ours (`COMMAND_CHECK_ENV`); no other container gets any.
+    under names of ours (`COMMAND_CHECK_ENV`), and so does clone when the try goes on from
+    `earlier` results, only to keep them out of its new branch; no other container gets any.
     `LookupError`, no Job, for a named secret the lane no longer declares, or one that reads a
     credential Sortyard itself runs on (`command_may_have`, asked of the container's final
     environment).
@@ -2724,6 +2726,8 @@ def command_manifest(
     # which the command's container sealed.
     checked = [{**e, "name": f"{COMMAND_CHECK_ENV}{n}"} for n, e in enumerate(named)]
     push["env"] += [{"name": SEAL_DIR_ENV, "value": SEAL_DIR}, asked, *checked]
+    if earlier:  # what clone puts on a new branch is checked first, as push's results are (R5)
+        pod["initContainers"][0]["env"] += [asked, *checked]
     push["volumeMounts"].append({"name": "seal", "mountPath": SEAL_DIR, "readOnly": True})
     for volume in pod["volumes"]:
         if volume["name"] == "seal":
@@ -2766,6 +2770,7 @@ EARLIER_WHY = {
         "were not taken: that try never reported them, and they hold something other than regular"
         " files (a link, say)"
     ),
+    "credential": "were not taken: a file in them, or the name of one, holds a credential",
 }
 #: Why a command was not started when its pod was told to end first.
 CLONE_ENDED = (
@@ -2775,6 +2780,14 @@ EARLIER_PENDING = (
     "the results of the try before this one are not known yet (its Job {job} is still there), so"
     " the command was not started: restart to try again, or restart with `fresh: true` to run it"
     " without them"
+)
+
+
+#: Why a command was not started when the try before it left results in more than one place.
+EARLIER_AMBIGUOUS = (
+    "the try before this one (its Job {job}) had more than one pod, each with results of its own,"
+    " on the branches {branches}, and nothing says which the command is to go on from, so it was"
+    " not started: restart with `fresh: true` to run it without them"
 )
 
 
@@ -2820,6 +2833,23 @@ def earlier_results(report: Mapping[str, Any]) -> dict[str, Any] | None:
                 "tip": tip,
                 **({"left_out": left} if type(left) is int and left > 0 else {}),
             }
+    return None
+
+
+def never_started(status: JobStatus) -> Mapping[str, Any] | None:
+    """What `clone` said of why the command of an ended Job was never started, when that is so of
+    every pod it had: with a report of push's, or a pod whose `clone` was done, the command ran, or
+    may have, whatever another pod's `clone` says (that is in the audit). None: it is not so."""
+    if status.reporter:
+        return None
+    said = [(pod, _loaded(pod.messages.get(CLONE, ""))) for pod in status.pods]
+    if any(pod.exits.get(CLONE) == 0 or _opened(pod.messages.get(CLONE, "")) for pod, _ in said):
+        return None
+    for _, why in said:
+        if isinstance(why, Mapping) and (
+            why.get("clone_ended") is True or str(why.get("earlier_unread")) in EARLIER_WHY
+        ):
+            return why
     return None
 
 
@@ -4516,7 +4546,7 @@ class Launcher:
             STAGE_LABEL: COMMAND,
         }
         clean = secret_check(self._config, self._jobs)
-        job = command_manifest(name, work.lane, self._config, command, labels, clean)
+        job = command_manifest(name, work.lane, self._config, command, labels, clean, bool(earlier))
         with self._creating(tenant, name):  # no Job while a drain is in force (raises)
             self._jobs.launch(
                 job,
@@ -4536,24 +4566,45 @@ class Launcher:
         before it that made a results branch, none past one a person asked to start `fresh`. The
         sweep before this audited every earlier Job that had ended, and a Job is deleted only
         once audited (R4): so a try with no report whose Job is gone ran nothing, and one whose
-        Job is still there has results nobody can name yet (`LookupError`), never none."""
+        Job is still there has results nobody can name yet (`LookupError`), never none.
+
+        Of a Job with several pods, the results are those of the report the item's outcome was
+        read from (`selected`). With none marked (no pod reported, or a release that did not
+        mark it) or two (a pod came later), they are the only ones any names, or a person
+        decides (`LookupError`)."""
         if self._command_tries is None or (
             isinstance(detail, Mapping) and detail.get(policies.FRESH) is True
         ):
             return None
         for tried in self._command_tries(tenant, item, dispatch):
-            report = tried["report"]
-            if report is None:
-                name = job_name(tenant, item, int(tried["dispatch"]))
-                if self._jobs.get(name) is not None:
-                    raise LookupError(EARLIER_PENDING.format(job=name))
-            elif (found := earlier_results(report)) is not None:
-                return found
-            elif "exit_code" in report:  # it ran, on a release that names no opened branch
-                return None
+            name = job_name(tenant, item, int(tried["dispatch"]))
+            marked = [r for r in tried["reports"] if r.get("selected") is True]
+            reports = marked or tried["reports"]
+            if not marked and self._unsettled(name, bool(reports)):
+                raise LookupError(EARLIER_PENDING.format(job=name))
+            sources: list[dict[str, Any]] = []
+            for report in reports:
+                if (found := earlier_results(report)) is not None and found not in sources:
+                    sources.append(found)
+            if len(sources) > 1:
+                branches = ", ".join(dict.fromkeys(str(found["branch"]) for found in sources))
+                raise LookupError(EARLIER_AMBIGUOUS.format(job=name, branches=branches))
+            if sources:
+                return sources[0]
+            if any("exit_code" in r for r in reports):
+                return None  # it ran, on a release that names no opened branch
             if tried["fresh"]:
                 return None
         return None
+
+    def _unsettled(self, name: str, reported: bool) -> bool:
+        """Whether the earlier Job `name`, none of whose reports is marked as its outcome's, may
+        still say more of its results: it is there, with nothing recorded or a pod not ended."""
+        if self._jobs.get(name) is None:
+            return False
+        results = getattr(self._jobs, "results", None)
+        status = results(name) if results is not None else self._jobs.status(name)
+        return status is not None and not (reported and status.final)
 
     def _given_brief(self, stay: Payload, name: str) -> bool:
         """Whether the review Job `name` of `stay` was given the plain brief: as its own choice
@@ -4987,21 +5038,19 @@ class Launcher:
             first = job_name(tenant, item, dispatch)
             self._traced.ended(tenant, item, dispatch, attempt_of(name, first), status)
         self._audit(tenant, item, MODES[state], dispatch, name, status)
-        if MODES[state] == COMMAND:
-            for pod in status.pods:
-                said = _loaded(pod.messages.get(CLONE, ""))
-                if not isinstance(said, Mapping):
-                    continue
-                if said.get("clone_ended") is True:
-                    late = status.reason == "DeadlineExceeded"
-                    how = "reached its limit" if late else "was told to end (evicted, say)"
-                    not_run = CLONE_ENDED.format(why=how)
-                    return {"outcome": UNRUNNABLE, "detail": {"not_run": not_run}}
-                if (cause := str(said.get("earlier_unread"))) in EARLIER_WHY:
+        if MODES[state] == COMMAND and (unstarted := never_started(status)) is not None:
+            if unstarted.get("clone_ended") is True:
+                late = status.reason == "DeadlineExceeded"
+                how = "reached its limit" if late else "was told to end (evicted, say)"
+                not_run = CLONE_ENDED.format(why=how)
+            else:
+                asked_of = None
+                with suppress(LookupError):  # it was known at the launch
                     asked_of = self._earlier_results(tenant, item, dispatch, stay.get("detail"))
-                    branch = (asked_of or {}).get("branch", "it made")
-                    not_run = EARLIER_UNREAD.format(branch=branch, why=EARLIER_WHY[cause])
-                    return {"outcome": UNRUNNABLE, "detail": {"not_run": not_run}}
+                branch = (asked_of or {}).get("branch", "it made")
+                cause = EARLIER_WHY[str(unstarted["earlier_unread"])]
+                not_run = EARLIER_UNREAD.format(branch=branch, why=cause)
+            return {"outcome": UNRUNNABLE, "detail": {"not_run": not_run}}
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.
@@ -5137,8 +5186,19 @@ class Launcher:
         by_pod = [dict(pod.messages) for pod in pods]
         # Every pod's report, kept by pod (its name): a later pod's push is recorded though an
         # earlier one reported too. Only a Job read with no pod is recorded from its summary.
+        # Of a command's, the one the Job's outcome is read from is marked once every pod has
+        # ended: a restart goes on from its results (`_earlier_results`).
+        chosen = status.reporter if stage == COMMAND and status.final else ""
         reports = [
-            ({**acts, "pod": pod.name} if pod is not None else acts)
+            (
+                {
+                    **acts,
+                    "pod": pod.name,
+                    **({"selected": True} if chosen == pod.name != "" else {}),
+                }
+                if pod is not None
+                else acts
+            )
             for pod, messages, final in (
                 [(pod, pod.messages, pod.final) for pod in pods]
                 or [(None, {RESULT_CONTAINER: status.message}, False)]
