@@ -15,6 +15,15 @@ A command Job is a worker Job with no agent (`sortyard.lane.worker.command_manif
   it, to one new branch, the same name with `-r` added. With both refused a person decides, told
   that the results were not kept.
 
+While the command runs, `push` saves the results folder to the same branch every `SNAPSHOT_SECONDS`
+(sy-command-snapshots), as it saves it at the end (`_commit`: the same checks and limits). Each
+snapshot, and then the results, takes the place of the one before it: the branch is always "Run
+started" with at most one commit on it, which is all a restart takes of a try that never reported,
+and no snapshot's files stay in its history. One is made in a process of its own (`_Snapshots`), in
+a repository removed after it, and stopped when the command ends: whatever becomes of it, it is
+said in the log and nothing else waits for it. The command may be writing a file as it is read, so
+that may be saved in part; one that ends in the beginning of a secret is left out.
+
 A restarted item's try goes on from the one before it (sy-command-restart-from-results): the brief
 names that try's results branch and commit (`earlier`), and `clone` puts the results folder it finds
 there into the checkout and into this try's own "Run started" commit, so a try that dies without
@@ -67,6 +76,7 @@ import collections
 import contextlib
 import ctypes
 import fcntl
+import functools
 import hashlib
 import hmac
 import json
@@ -81,6 +91,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -139,10 +150,22 @@ NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
 #: reason than their size (of those it lists every one).
 SIZE, CREDENTIAL, LISTED = "size", "credential", 5000
 IRREGULAR, UNREADABLE = "not a regular file", "cannot be read"
+#: The seconds between two snapshots of the results, and the most one may take. In the state volume:
+#: every commit a snapshot pushed, or may have, with its tree and what was left out of it.
+SNAPSHOT_SECONDS, SNAPSHOTS = 15 * 60, "command-snapshots"
 #: Why the results were not kept.
 UNCHECKED = "a secret to check them for was not given"
 UNCOMMITTED = "they could not be read and committed"
 REFUSED = "neither their branch nor the one beside it took the push"
+#: What the log says of a snapshot, by the exit status of the process that made it.
+SAVED, NOTHING_NEW, NOT_CHECKED, NOT_COMMITTED, NOT_PUSHED = range(5)
+SNAPSHOT_SAID = {
+    SAVED: "the results so far were saved to their branch",
+    NOTHING_NEW: "a snapshot of the results was skipped: nothing new in them",
+    NOT_CHECKED: f"a snapshot of the results failed and was skipped: {UNCHECKED}",
+    NOT_COMMITTED: f"a snapshot of the results failed and was skipped: {UNCOMMITTED}",
+    NOT_PUSHED: "a snapshot of the results failed and was skipped: their branch did not take it",
+}
 _Left = list[tuple[tuple[str, ...], str]]  # the files left out, each with why
 _COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _RESULTS_BRANCH = re.compile(r"sortyard-results-[A-Za-z0-9_-]+")
@@ -753,14 +776,18 @@ def _let_go(work: pathlib.Path) -> bool:
         os.close(handle)
 
 
-def _killed(work: pathlib.Path, told: list[int]) -> bool:
+def _killed(work: pathlib.Path, told: list[int], meanwhile: Callable[[], None]) -> bool:
     """Wait until the command's container has said how the command ended, or is gone; whether it
-    is gone with nothing said. `told`: this pod was told to end."""
+    is gone with nothing said. `told`: this pod was told to end. Until then `meanwhile` is called
+    again and again while the command runs."""
     while not os.path.lexists(work / entry.SENTINEL):
         if _let_go(work):
             return True
-        if told and not os.path.lexists(work / LOCK):
+        started = os.path.lexists(work / LOCK)
+        if told and not started:
             raise WorkerError("the Job was ended before the command started")
+        if started and not told:
+            meanwhile()
         time.sleep(entry.POLL_SECONDS)  # the Job's deadline bounds this wait
     return False
 
@@ -796,7 +823,10 @@ def _files(root: int, folder: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...]
             continue
         try:
             for name in sorted(os.listdir(at)):
-                seen, inner = os.stat(name, dir_fd=at, follow_symlinks=False), (*path, name)
+                try:
+                    seen, inner = os.stat(name, dir_fd=at, follow_symlinks=False), (*path, name)
+                except FileNotFoundError:  # removed since, by a command that still runs
+                    continue
                 # What git, or a file system that folds names, takes for a repository's own.
                 plain = "".join(char for char in name if char.isascii()).lower().rstrip(". ")
                 if re.fullmatch(r"\.git|git~[0-9]+", plain):
@@ -813,6 +843,12 @@ def _files(root: int, folder: tuple[str, ...]) -> Iterator[tuple[tuple[str, ...]
 
 def _secret(data: bytes, hidden: list[bytes]) -> bool:
     return any(value in data for value in hidden) or holds_credential(data.decode("latin-1"))
+
+
+def _breaks_off(data: bytes, hidden: list[bytes]) -> bool:
+    """Whether `data`, a file that may still be written, ends in the beginning of a secret, long
+    enough to tell (as `_Redactor` judges an output cut short)."""
+    return len(data) - _Redactor(hidden)._open(data) >= TELLING // 2
 
 
 def _holds(origin: pathlib.Path, tip: str, folder: str) -> bool:
@@ -853,12 +889,15 @@ def _commit(
     item: str,
     said: str,
     hidden: list[bytes],
+    saved: bool,
+    running: bool = False,
 ) -> tuple[str | None, dict[str, int]]:
     """Commit the results folder on top of `tip` in the bare clone: the new commit (None when
-    the folder is missing or empty, and `tip` has none either: a folder the command removed is
-    gone from its results too) and how many files were left out, by why.
+    the folder is missing or empty, and neither `tip` nor a snapshot (`saved`) has one: a folder
+    the command removed is gone from its results too) and how many files were left out, by why.
     The folder in the commit is what the command left there and nothing else, ignored files
-    included. No file holding one of `hidden` (`_forms`) is in it."""
+    included. No file holding one of `hidden` (`_forms`) is in it. With the command still
+    `running` a file may be gone, longer or another one by the time it is read."""
     left, large, wanted = _Left(), _Left(), list[tuple[int, tuple[str, ...]]]()
     parts = tuple(folder.split("/"))
     ref = "refs/sortyard/results"
@@ -869,7 +908,7 @@ def _commit(
                 left.append((path, why))
             else:
                 wanted.append((size, path))
-        if not wanted and not left and not _holds(origin, tip, folder):
+        if not wanted and not left and not saved and not _holds(origin, tip, folder):
             return None, {}
         to_git = subprocess.Popen(
             ["git", "fast-import", "--quiet", "--force"],
@@ -888,14 +927,23 @@ def _commit(
                     continue
                 try:
                     with os.fdopen(_below(root, path, os.O_RDONLY), "rb") as file:
-                        mode = os.fstat(file.fileno()).st_mode
-                        data = file.read(size)
+                        mode, now = (seen := os.fstat(file.fileno())).st_mode, seen.st_size
+                        if total + now > RESULTS_LIMIT:  # it has grown since it was listed
+                            large.append((path, f"{SIZE}: {now} bytes, over the 50 MB in all"))
+                            continue
+                        data = file.read(now)
+                except FileNotFoundError:  # removed since it was listed
+                    continue
                 except OSError:
                     left.append((path, UNREADABLE))
                     continue
                 if not stat.S_ISREG(mode):
                     left.append((path, IRREGULAR))
-                elif _secret(data, hidden) or _secret(os.fsencode("/".join(path)), hidden):
+                elif (
+                    _secret(data, hidden)
+                    or _secret(os.fsencode("/".join(path)), hidden)
+                    or (running and _breaks_off(data, hidden))
+                ):
                     left.append((path, CREDENTIAL))
                 else:
                     total += len(data)
@@ -918,16 +966,30 @@ def _commit(
     return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), dict(counts)
 
 
-def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
+def _pushed(
+    url: str, origin: pathlib.Path, head: str, branch: str, tip: str, *, dry: bool = False
+) -> None:
     """Move `branch` on the remote from `tip` (none: create it) to `head`. Git takes a branch
     already at `head` for a push that worked, whatever the lease says (`=`): only its word that
-    this push created the branch (`*`), or moved it on (a space), counts."""
+    this push created the branch (`*`), moved it on (a space), or put `head` in the place of
+    another commit, a snapshot, at `tip` (`+`), counts. A `dry` one asks the remote
+    whether it lets us push there at all, and sends nothing."""
     ref = f"refs/heads/{branch}"
     lease = f"--force-with-lease={ref}:{tip}"
-    said = git("push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    done = f"{' ' if tip else '*'}\t{head}:{ref}\t"
+    how = ("--porcelain", "--dry-run") if dry else ("--porcelain",)
+    said = git("push", *how, lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    done = tuple(f"{flag}\t{head}:{ref}\t" for flag in (" +" if tip else "*"))
     if not any(line.startswith(done) for line in said.splitlines()):
         raise WorkerError(f"git did not {'update' if tip else 'create'} the branch {branch}")
+
+
+def _refused(error: WorkerError, head: str, branch: str) -> bool:
+    """Whether the push of `head` to `branch` that ended in `error` was answered no, so it was not
+    done and never will be. After any other error it may have been, or be yet: "[remote failure]"
+    is git's word for a remote that was sent the push and never said what became of it."""
+    ref = f"{head}:refs/heads/{branch}"
+    no = tuple(f"!\t{ref}\t[{by}]" for by in ("rejected", "remote rejected"))
+    return any(line.startswith(no) for line in error.said.splitlines())
 
 
 def _start_branch(
@@ -955,11 +1017,153 @@ def _start_branch(
     return tip
 
 
-def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> str:
-    """Push the results `head` to the `branch` that `clone` left at `tip` or, when that is
-    refused, to one new branch beside it; the branch they are on."""
+def _snapshots(state: pathlib.Path) -> dict[str, Any]:
+    """Each commit a snapshot pushed, or may have (it was stopped, or never got an answer), with
+    its tree and what was left out of it. None that the remote refused is among them."""
     try:
-        _pushed(url, origin, head, branch, tip)
+        made: dict[str, Any] = json.loads((state / SNAPSHOTS).read_text())
+    except FileNotFoundError:
+        return {}
+    return made
+
+
+def _at(url: str, origin: pathlib.Path, branch: str, tip: str, made: Mapping[str, Any]) -> str:
+    """The commit `branch` is at: `tip`, where `clone` left it, or the snapshot (`made`) that took
+    it from there. Asked of the remote, as a snapshot that was stopped may have been pushed or
+    not; anything else there is not this Job's, and is not replaced."""
+    if not made:
+        return tip
+    said = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()
+    if len(said) != 2 or said[0] not in (tip, *made):
+        raise WorkerError("the branch is not as this Job left it")
+    return said[0]
+
+
+def _snapshot(
+    brief: Mapping[str, Any],
+    work: pathlib.Path,
+    state: pathlib.Path,
+    hidden: list[bytes] | None,
+    scratch: pathlib.Path,
+) -> int:
+    """Save the results folder as it is now to the branch, in place of the snapshot before: one of
+    `SNAPSHOT_SAID`. Its objects go to a repository of its own, in `scratch`, so none of a long
+    run's snapshots stays on the pod's disk."""
+    if hidden is None:
+        return NOT_CHECKED
+    failed = NOT_PUSHED
+    try:
+        url, folder = str(brief["clone_url"]), str(brief["results"])
+        origin, commit = state / entry.ORIGIN, str(brief["commit"])
+        branch, tip = (state / BRANCH).read_text().split()
+        made = _snapshots(state)
+        at = _at(url, origin, branch, tip, made)
+        failed = NOT_COMMITTED
+        own = scratch / entry.ORIGIN
+        git("clone", "--quiet", "--bare", "--shared", str(origin), str(own), cwd=state)
+        said = f"Saved while the command was running, at {commit}."
+        workspace, item = work / entry.CLONE_DIR, str(brief["item"])
+        head, left = _commit(
+            own, workspace, tip, folder, item, said, hidden, saved=at != tip, running=True
+        )
+        if head is None:
+            return NOTHING_NEW
+        tree = git("rev-parse", f"{head}^{{tree}}", cwd=own)
+        was = made.get(at) or [git("rev-parse", f"{tip}^{{tree}}", cwd=own), {}]
+        if [tree, left] == was:
+            return NOTHING_NEW
+        failed = NOT_PUSHED
+        # A remote that cannot be reached, or lets us write nothing, ends it here: nothing was sent.
+        _pushed(url, own, head, branch, at, dry=True)
+        # Before the push: whether one that gets no answer was done is asked of the remote.
+        entry._put(state / SNAPSHOTS, json.dumps({**made, head: [tree, left]}))
+        try:
+            _pushed(url, own, head, branch, at)
+        except WorkerError as error:
+            if _refused(error, head, branch):
+                entry._put(state / SNAPSHOTS, json.dumps(made))
+            raise
+        return SAVED
+    except Exception:  # its text could name a file or hold a secret: never said
+        return failed
+
+
+class _Snapshots:
+    """The snapshots of the results while the command runs, one at a time, each made by a process
+    of its own with `make`, which is given an empty folder in `state` and returns one of
+    `SNAPSHOT_SAID`. `push` never waits for one."""
+
+    def __init__(self, state: pathlib.Path, make: Callable[[pathlib.Path], int]) -> None:
+        self._state, self._make = state, make
+        self._due: float | None = None
+        self._child = 0
+        self._scratch = state
+
+    def turn(self) -> None:
+        """Start the next one when it is time, or see to the one under way."""
+        now = time.monotonic()
+        if self._due is None:  # the command has just started
+            self._due = now + SNAPSHOT_SECONDS
+        if self._child:
+            ended, status = os.waitpid(self._child, os.WNOHANG)
+            if ended:
+                self._child = 0
+                shutil.rmtree(self._scratch, ignore_errors=True)
+                code = os.waitstatus_to_exitcode(status)
+                self._say(SNAPSHOT_SAID.get(code, SNAPSHOT_SAID[NOT_COMMITTED]))
+            elif now >= self._due:
+                self.stop("it took too long")
+        if not self._child and now >= self._due:
+            self._due = now + SNAPSHOT_SECONDS
+            try:
+                self._start()
+            except OSError:  # no room for its folder, or for a process
+                self._say(SNAPSHOT_SAID[NOT_COMMITTED])
+
+    def stop(self, why: str) -> None:
+        """Stop the one under way, if any, and git with it."""
+        if not self._child:
+            return
+        with contextlib.suppress(OSError):
+            os.killpg(self._child, signal.SIGKILL)
+        os.waitpid(self._child, 0)
+        self._child = 0
+        shutil.rmtree(self._scratch, ignore_errors=True)
+        self._say(f"a snapshot of the results was stopped and skipped: {why}")
+
+    def _start(self) -> None:
+        self._scratch = pathlib.Path(tempfile.mkdtemp(dir=self._state, prefix="snapshot-"))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            child = os.fork()  # safe: this process has no other thread
+        except OSError:
+            self._scratch.rmdir()
+            raise
+        if child == 0:
+            code = NOT_COMMITTED
+            try:
+                os.setpgid(0, 0)
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                code = self._make(self._scratch)
+            finally:
+                os._exit(code)  # nothing of the process it was made from is run or said here
+        with contextlib.suppress(OSError):  # done by the child already
+            os.setpgid(child, child)
+        self._child = child
+
+    @staticmethod
+    def _say(text: str) -> None:
+        print(f"sortyard-worker: {text}", flush=True)
+
+
+def _publish(
+    url: str, origin: pathlib.Path, head: str, branch: str, tip: str, made: Mapping[str, Any]
+) -> str:
+    """Push the results `head` to the `branch` that `clone` left at `tip`, or a snapshot (`made`)
+    after it, or, when that is refused, to one new branch beside it; the branch they are on."""
+    try:
+        _pushed(url, origin, head, branch, _at(url, origin, branch, tip, made))
         return branch
     except WorkerError:
         _pushed(url, origin, head, f"{branch}-r", "")
@@ -967,7 +1171,8 @@ def _publish(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the command to end, push its results whatever its exit code, and report."""
+    """Wait for the command to end, saving its results as they are now and then, push them
+    whatever its exit code, and report."""
     told: list[int] = []  # the Job's deadline tells the pod to end: the results are pushed yet
 
     def tell(number: int, frame: Any) -> None:
@@ -980,7 +1185,12 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     origin = state / entry.ORIGIN
     commit, item = str(brief["commit"]), str(brief["item"])
     key = entry.held_key(json.loads((state / entry.RECORD).read_text()))
-    if _killed(work, told):
+    snapshots = _Snapshots(state, functools.partial(_snapshot, brief, work, state, hidden))
+    try:
+        killed = _killed(work, told, snapshots.turn)
+    finally:
+        snapshots.stop("the command has ended")
+    if killed:
         ended: dict[str, Any] = {"exit_code": KILLED, "limit": False, "stopped": bool(told)}
         print("sortyard-worker: the command's container was killed", flush=True)
         print_end(work, key)
@@ -1001,8 +1211,11 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if hidden is None:
             raise WorkerError(why)
         branch, tip = (state / BRANCH).read_text().split()
+        made, workspace = _snapshots(state), work / entry.CLONE_DIR
+        # One stopped as it was pushed may land yet: with any made, the results take its place.
+        # One that was refused is not among them: a run with no results then needs no push.
         head, left = _commit(
-            origin, work / entry.CLONE_DIR, tip, str(brief["results"]), item, said, hidden
+            origin, workspace, tip, str(brief["results"]), item, said, hidden, saved=bool(made)
         )
         if left:
             each = [f"{number} ({reason})" for reason, number in left.items()]
@@ -1011,7 +1224,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if head is not None:
             why = REFUSED
             url = str(brief["clone_url"])
-            result["results_branch"] = _publish(url, origin, head, branch, tip)
+            result["results_branch"] = _publish(url, origin, head, branch, tip, made)
             result["results_commit"] = head
     except Exception:  # its text could name a file or hold a secret: only `why` is said
         # Never a delivery without its results: a person decides, told why (R5).

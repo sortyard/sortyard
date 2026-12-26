@@ -340,7 +340,10 @@ CREDENTIALS = socket.CMSG_SPACE(struct.calcsize("3i"))
 
 
 class WorkerError(Exception):
-    """The worker could not do its job; the message becomes the failed result's reason."""
+    """The worker could not do its job; the message becomes the failed result's reason.
+    `said` is what a git that failed (`git`) had printed to its output, never part of that."""
+
+    said = ""
 
 
 def _token() -> str:
@@ -516,7 +519,9 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
     )
     if done.returncode != 0:
         tail = scrub(done.stderr.strip(), token)[-300:]
-        raise WorkerError(f"git {args[0]} exited {done.returncode}: {tail}")
+        error = WorkerError(f"git {args[0]} exited {done.returncode}: {tail}")
+        error.said = done.stdout
+        raise error
     return done.stdout.strip()
 
 
