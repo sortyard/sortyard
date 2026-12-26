@@ -52,7 +52,7 @@ import hashlib
 import secrets
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ParamSpec, TypeVar
 
 import psycopg
@@ -108,7 +108,9 @@ ADMIN_MANAGED = frozenset({MEMBER, VIEWER})
 
 INVITE_TTL = dt.timedelta(days=7)
 INVITE_TTL_MAX = dt.timedelta(days=30)
-SESSION_TTL = dt.timedelta(hours=8)
+#: How long a session lasts from its sign-in, and from each time an open console extends it
+#: (`extend_session`): it ends this long after a console window was last open.
+SESSION_TTL = dt.timedelta(hours=24)
 SESSION_PREFIX = "sys_"
 #: Each session's id (`principal_session.id`): a session's caller carries it as its token id.
 SESSION_ID_PREFIX = "session-"
@@ -1267,8 +1269,9 @@ def start_session(
 ) -> Session:
     """A session in ``workspace_id`` for the human ``assertion`` names: only from an assertion
     core accepts (second factor asserted, or waived by the deployer's evidence rule, which the
-    session records; ``waiver`` is the configured adapter's, I114), only for a member, and
-    never past the assertion."""
+    session records; ``waiver`` is the configured adapter's, I114) and still unexpired, by the
+    wall clock, as the session is written, and only for a member. It lasts ``ttl`` from then,
+    whenever the assertion itself ends."""
     _accepted(assertion, now, waiver)
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
@@ -1276,7 +1279,6 @@ def start_session(
     # revokes it), lands first and the principal is no longer found, or, begun before this
     # commits, fails to serialize rather than miss the session (`_issuing`).
     found = _issuing(conn, Member(principal_id, workspace_id, VIEWER))
-    expires = min(_now(conn) + ttl, assertion.expires_at)
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"{SESSION_ID_PREFIX}{uuid.uuid4().hex}"
     factor = assertion.second_factor
@@ -1287,29 +1289,38 @@ def start_session(
     # The issuer's factor time is kept as it is. One later than the database's clock (by any
     # amount, no skew) is recorded without a source: future-dated evidence never makes a
     # session pass a step-up check (it would become fresh later and stay so past its window).
+    # The assertion is judged again by the write itself, by the wall clock, after every wait
+    # (the row locks above, the table's own): one that expired during a wait starts nothing.
+    # The session's end counts from that same moment. The workspace's row is locked first, as
+    # the insert's foreign key would lock it only after that judgement.
+    conn.execute("SELECT 1 FROM sortyard.workspace WHERE id = %s FOR KEY SHARE", [workspace_id])
     stored = conn.execute(
         "INSERT INTO sortyard.principal_session"
         " (id, workspace_id, principal_id, token_sha256, expires_at,"
         " second_factor_asserted, second_factor_waiver, second_factor_at,"
         " second_factor_at_source)"
-        " VALUES (%(id)s, %(workspace)s, %(principal)s, %(token)s, %(expires)s, %(asserted)s,"
-        " %(waiver)s, %(at)s, CASE WHEN %(at)s::timestamptz IS NULL"
-        "  OR %(at)s::timestamptz <= clock_timestamp() THEN %(source)s END)"
-        " RETURNING second_factor_at, second_factor_at_source",
+        " SELECT %(id)s::text, %(workspace)s::text, %(principal)s::text, %(token)s::text,"
+        " clock_timestamp() + %(ttl)s::interval, %(asserted)s::boolean, %(waiver)s::text,"
+        " %(at)s::timestamptz, CASE WHEN %(at)s::timestamptz IS NULL"
+        "  OR %(at)s::timestamptz <= clock_timestamp() THEN %(source)s::text END"
+        " WHERE %(until)s::timestamptz > clock_timestamp()"
+        " RETURNING second_factor_at, second_factor_at_source, expires_at",
         {
             "id": session_id,
             "workspace": workspace_id,
             "principal": principal_id,
             "token": _sha256(token),
-            "expires": expires,
+            "ttl": ttl,
+            "until": assertion.expires_at,
             "asserted": asserted,
             "waiver": None if asserted else factor.waived,
             "at": at,
             "source": source,
         },
     ).fetchone()
-    assert stored is not None
-    return Session(session_id, found, expires, token, stored[0], stored[1])
+    if stored is None:
+        raise ApiError(401, "Unauthorized", "the assertion has expired", "expired")
+    return Session(session_id, found, stored[2], token, stored[0], stored[1])
 
 
 # A session's factor evidence as read: none unless its second factor was asserted (a waived
@@ -1397,7 +1408,7 @@ def authenticate_session(conn: Conn, token: str) -> Member | None:
 
 
 @_atomic
-def live_session(conn: Conn, token: str) -> Session | None:
+def live_session(conn: Conn, token: str, *, lock: str = "SHARE") -> Session | None:
     """The member a session token stands for now, or None: unknown, expired, revoked, or its
     principal no longer a member, or begun with no second factor asserted and no waiver recorded
     (the session cutover, SY-DEC-028 build entry 8; a session under the I114 waiver is accepted).
@@ -1412,7 +1423,8 @@ def live_session(conn: Conn, token: str) -> Session | None:
     Locks are taken membership first, then session: the order a removal (`remove_member`) and
     an issuance (`start_session`) take them in, so a check overlapping either waits on it, never
     deadlocks with it. The session's membership is found unlocked, locked, then the session and
-    membership are read again locked, as stored now."""
+    membership are read again locked, as stored now. ``lock`` is the session row's: ``UPDATE``
+    for a caller that then writes it (two that shared it first would deadlock)."""
     found = conn.execute(
         "SELECT workspace_id, principal_id FROM sortyard.principal_session WHERE token_sha256 = %s",
         [_sha256(token)],
@@ -1431,7 +1443,7 @@ def live_session(conn: Conn, token: str) -> Session | None:
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
         " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL"
         " AND (s.second_factor_asserted OR s.second_factor_waiver IS NOT NULL)"
-        " FOR SHARE OF s, m",
+        f" FOR SHARE OF m FOR {lock} OF s",
         [_sha256(token)],
     ).fetchone()
     if row is None:
@@ -1441,6 +1453,29 @@ def live_session(conn: Conn, token: str) -> Session | None:
     if not live[0]:
         return None
     return Session(row[5], Member(row[0], row[1], row[2], row[3]), row[4], "", row[6], row[7])
+
+
+@_atomic
+def extend_session(
+    conn: Conn, token: str, principal_id: str, ttl: dt.timedelta = SESSION_TTL
+) -> Session | None:
+    """The live session of ``token``, now ending ``ttl`` from now: the same session and token,
+    its second-factor record as it was. None, and nothing written, when the session is not live
+    (`live_session`: one that ended or was revoked is never revived) or is not
+    ``principal_id``'s. It never shortens a session. The write judges the end again, by the wall
+    clock: it may itself have waited (for a lock on the table) past the end read before it."""
+    found = live_session(conn, token, lock="UPDATE")
+    if found is None or found.member.principal_id != principal_id:
+        return None
+    row = conn.execute(
+        "UPDATE sortyard.principal_session"
+        " SET expires_at = greatest(expires_at, clock_timestamp() + %s)"
+        " WHERE id = %s AND expires_at > clock_timestamp() RETURNING expires_at",
+        [ttl, found.id],
+    ).fetchone()
+    if row is None:
+        return None
+    return replace(found, expires_at=row[0], token=token)
 
 
 def revoke_session(conn: Conn, token: str) -> bool:

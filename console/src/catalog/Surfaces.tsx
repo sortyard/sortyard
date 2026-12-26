@@ -5,7 +5,7 @@ import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { $defs } from "../../../spec/console-catalog.schema.json";
-import { FailedBindings, type FailedBinding } from "./components";
+import { BindingStates, FailedBindings, type BindingState, type FailedBinding } from "./components";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -110,6 +110,7 @@ export function Surfaces({
   updates,
   notices,
   failed = NO_FAILURES,
+  bindings = NO_BINDINGS,
 }: {
   messages: unknown[];
   updates?: unknown[];
@@ -117,6 +118,8 @@ export function Surfaces({
   notices?: Record<string, ReactNode>;
   /** Failed bindings: each component bound to one shows its error in place of its data. */
   failed?: readonly FailedBinding[];
+  /** The bindings `updates` come from: a list of an unanswered one shows Loading, not its empty text. */
+  bindings?: readonly BindingState[];
 }) {
   const processor = useMemo(() => process(messages), [messages]);
   const [surfaces, setSurfaces] = useState(() => [...(processor?.model.surfacesMap.values() ?? [])]);
@@ -131,18 +134,23 @@ export function Surfaces({
       b.unsubscribe();
     };
   }, [processor]);
+  // The states the components see change only after the answers are in the data model: seen earlier,
+  // an answered list would show its empty text until its rows are written.
+  const [states, setStates] = useState(bindings);
   useEffect(() => {
-    if (!processor || !updates?.length) return;
-    for (const u of updates) {
+    if (!processor) return;
+    for (const u of updates ?? []) {
       try {
         processor.processMessages(defang([u], 0) as never);
       } catch {
         // One update the processor refuses leaves the surface and the other updates as they are.
       }
     }
-  }, [processor, updates]);
+    setStates(bindings);
+  }, [processor, updates, bindings]);
   return (
     <FailedBindings.Provider value={failed}>
+    <BindingStates.Provider value={states}>
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
         <div key={s.id} data-surface={s.id} className="flex flex-col gap-2">
@@ -151,7 +159,9 @@ export function Surfaces({
         </div>
       ))}
     </div>
+    </BindingStates.Provider>
     </FailedBindings.Provider>
   );
 }
 const NO_FAILURES: readonly FailedBinding[] = [];
+const NO_BINDINGS: readonly BindingState[] = [];

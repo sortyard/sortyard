@@ -296,3 +296,16 @@ def test_the_shipped_example_file_loads_and_shows_every_part_of_the_format() -> 
     assert refused(checks).rule == "ci-is-checks-or-image"
     ci_line = next(line for line in checks.splitlines() if line.startswith('ci = "registry'))
     assert load(checks.replace(ci_line, "")).ci_image is None
+
+
+def test_a_secret_may_be_marked_as_for_commands_alone() -> None:
+    """sy-command-project-keys: the mark is read, is a boolean, and survives as a set's text."""
+    from sortyard.kernel.capabilities import set_record, set_text, with_set
+
+    name = 'name = "REGISTRY_PASSWORD"'
+    lane = load(changed(name, f"{name}\ncommands = true"))
+    assert lane.command_secrets == ("REGISTRY_PASSWORD",) and "REGISTRY_PASSWORD" in lane.secrets
+    assert load(VALID).command_secrets == ()
+    assert with_set(load(VALID), set_record(set_text(lane))).command_secrets == lane.command_secrets
+    with pytest.raises(CapabilityError, match="commands is a boolean"):
+        load(changed(name, f'{name}\ncommands = "yes"'))

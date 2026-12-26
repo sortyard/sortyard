@@ -1,7 +1,12 @@
 import { cleanup, render, waitFor } from "@testing-library/react";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, beforeAll, expect, test } from "vitest";
 import { CATALOG_ID } from "./registry";
 import { Surfaces } from "./Surfaces";
+
+// The chart is its own lazy chunk (chart.tsx). Its first import reads and transforms the whole chart
+// library, which on a cold, busy runner takes longer than waitFor's one second. It is loaded here,
+// so each test's wait is for the chart to be drawn, never for the library to be read from disk.
+beforeAll(() => import("./ChartView"));
 
 afterEach(cleanup);
 

@@ -81,7 +81,7 @@ Files in [`src/sortyard/console/views/`](../../../src/sortyard/console/views/boa
 
 | View | Route | Reads (refresh seconds) |
 |---|---|---|
-| board | `/board` | `listItemProjects` (30) |
+| board | `/board/{project_id}` | `listItems` by `state_kind`, open kinds only (30): waiting on a person (`decision`, or any open kind owned by `person`), in work, waiting on something else, queued |
 | overview | `/overview/{project_id}` | `getItemThroughput`, `listItemProjects`, `listItems` (30 to 60) |
 | project | `/projects/{project_id}` | `listItems`, `listProjectAsks` (30): the "Open asks" table with item, title, state, question, answers, asked |
 | chains | `/chains/{project_id}` | `listItems` (30) |
@@ -105,6 +105,9 @@ holds the registry and the schema equal.
   `GET /v1/session`; a 401 with no token shows the sign-in screen (identity provider button, or
   paste a break-glass token, kept in `sessionStorage` only,
   [`getToken`](../../../console/src/shell/session.ts#L49)).
+- **An open console keeps its person signed in:** once the startup check finds the cookie
+  session, and every 30 minutes after, it calls `POST /v1/session/extend`; a failure shows
+  nothing and is tried again at the next turn.
 - **Calls** are same-origin `fetch`. Every call carries `X-Sortyard-Console`
   ([session.ts](../../../console/src/shell/session.ts#L94)), naming whose session the tab
   believes it holds.
@@ -118,15 +121,15 @@ holds the registry and the schema equal.
   This settles the "Not verified" on [component 11](../components/11-user-interface.md).
 - **Routes:** `/console/v/<view_id>/<params…>` names a view outright; otherwise the path is
   matched against view routes, a literal segment beating a parameter
-  ([`viewTarget`](../../../console/src/views/runtime.ts#L98)). `#/items/<id>` (where a Board card
+  ([`viewTarget`](../../../console/src/views/runtime.ts#L111)). `#/items/<id>` (where a Board card
   links) shows only a heading with the id and a link back: there is no item detail view
   ([Shell.tsx](../../../console/src/shell/Shell.tsx#L289)).
-- **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L22)) calls `getView`,
+- **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
   ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
-  ([`bindingUrl`](../../../console/src/views/runtime.ts#L134)) through all pages up to 20
-  ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L167)), again every `refresh_seconds`
-  (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L239)). A failed binding shows
+  ([`bindingUrl`](../../../console/src/views/runtime.ts#L147)) through all pages up to 20
+  ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L180)), again every `refresh_seconds`
+  (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L256)). A failed binding shows
   its error in place; the others render. It only ever calls `apiGet`.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
@@ -277,13 +280,14 @@ open (SORTYARD-307).
 | Failure | API | Console | Board |
 |---|---|---|---|
 | No bundle in the install | `/console/` answers `console_not_built` | no console | no |
-| Not signed in, or session expired | 401 on `GET /v1/session` | sign-in screen; "Your session is no longer valid" after expiry | no |
+| Not signed in, or session expired | 401 on `GET /v1/session` | sign-in screen; "You were signed out. Sign in and you will be back where you were." after expiry; the sign-in returns to the page that was open | no |
 | API or database unreachable | network error, timeout or 5xx | "unavailable" with Retry and Sign out; the token is kept | no |
 | Cookie changed to another person's session | 401 `session_changed` | signs out | no |
 | `listViews` fails | its status | only Overview and Settings in the navigation | no |
 | View id unknown | 404 on `getView` | "No view <id>." | no |
 | View spec breaks the client catalog | 200 | "This view cannot be shown: it breaks the console's catalog." with each error | no |
 | One binding fails (403 role, 404, 5xx) | that read's problem | the error in place of that binding's data; the rest render | no |
+| A list not yet answered | no whole answer to its binding, and no row yet | "Loading…" in place of its empty text; the first read then shows its rows page by page | no |
 | A list longer than 20 pages | `next_cursor` still set | a "Load more (the next 20 pages)" control | no |
 | No project picked, or the project has no items | `listItemProjects` lacks it | a project view asks for one, with a button for each project listed | no |
 | Stored view row that breaks the rules | served as stored (no server check at read) | refused by the client check | no |

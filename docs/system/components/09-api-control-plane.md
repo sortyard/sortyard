@@ -26,8 +26,8 @@ two-party audit of writes, and the bootstrap and token CLI.
   `getAuditLogEntry`, `listEvents`, `getEvent`, `streamEvents`**; evals; context recipes;
   extensions; escalations and self-heals.
 - **Routes outside the spec:** `/healthz`, `/readyz`, `/v1/info`, and browser sign-in
-  `/v1/auth`, `/v1/auth/start`, `/v1/auth/callback`, `/v1/auth/sign-out`. The console bundle is
-  served from the same process.
+  `/v1/auth`, `/v1/auth/start`, `/v1/auth/callback`, `/v1/auth/sign-out`, `/v1/session/extend`. The
+  console bundle is served from the same process.
 - **Tables:** `audit_log` and `event` (append-only by trigger), `api_token`.
 - **CLIs:** `sortyard-api` (`--bootstrap FILE`, `--issue-operator-token BINDING --on-behalf-of
   HUMAN [--ttl]`, `--declare-owner WS …`), `sortyard` (`logs ITEM`, `auth whoami`),

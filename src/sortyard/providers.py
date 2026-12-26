@@ -86,3 +86,5 @@ MODEL_CREDENTIAL_ENV: tuple[str, ...] = (
     "CODEX_API_KEY",
     "CODEX_ACCESS_TOKEN",
 )
+#: Those of them that hold a subscription's login, not an API key: `ENDPOINTS` never go with one.
+SUBSCRIPTION_ENV = frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON", "CODEX_ACCESS_TOKEN"})

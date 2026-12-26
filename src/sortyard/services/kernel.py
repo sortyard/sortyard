@@ -115,7 +115,7 @@ from sortyard.kernel.store import pins_ready
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import Lessons, Provider, WorkerConfig
+from sortyard.lane.worker import Lessons, Provider, WorkerConfig, runs_on_declared
 from sortyard.memory.fidemra import Fidemra
 from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
@@ -227,6 +227,13 @@ def with_lookup(config: WorkerConfig, env: Mapping[str, str]) -> WorkerConfig:
         return list(client.list_approved(team, project))
 
     return dataclasses.replace(config, lessons=dataclasses.replace(lessons, lookup=lookup))
+
+
+def with_agent_secrets(config: WorkerConfig, lanes: Mapping[str, Lane]) -> WorkerConfig:
+    """`config` with the secret names the lanes give their agents (`WorkerConfig.agent_secrets`):
+    what these read is given to no command under another name (sy-command-project-keys)."""
+    given = {n for lane in lanes.values() for n in lane.secrets if n not in lane.command_secrets}
+    return dataclasses.replace(config, agent_secrets=frozenset(given))
 
 
 def worker_config(text: str) -> WorkerConfig:
@@ -560,7 +567,14 @@ def assemble(
         mask=redaction.masked,
         log_jobs=settings.jobs(timeout=LOG_TIMEOUT),
         # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
-        stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        # A provider configured with declared secrets and no stored kind runs on those alone,
+        # and a pin resolves only to a credential of a kind its provider's template lists.
+        stage_run=credential_precedence.stage_runs(
+            connect,
+            None if pool is None else pool.store,
+            [name for name in settings.worker.providers if runs_on_declared(settings.worker, name)],
+            {name: made.credentials for name, made in settings.worker.providers.items()},
+        ),
         # ... and each worker Job runs on what its run resolved to, or is not made.
         resolved_run=credential_precedence.resolved_runs(connect),
         # SY-DEC-028 (4).1: each Job attempt's use of its stored credential, once its agent ran.
@@ -571,7 +585,7 @@ def assemble(
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
-        config=settings.worker,
+        config=with_agent_secrets(settings.worker, settings.lanes),
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         choose=chosen(settings.conninfo),
         policy=settings.decisions,

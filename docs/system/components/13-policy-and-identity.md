@@ -34,7 +34,10 @@ decision policies that say who may answer which stop.
   without one is refused unless the deployer's evidence rule waives it (I114). Per-issuer rules
   for Entra, Google and WorkOS are in [`auth/evidence.py`](../../../src/sortyard/auth/evidence.py) (this file is sign-in evidence, not
   R2 credential-use evidence).
-- **Sessions** are `sys_` tokens stored hashed, 8 hours at most, checked on every request.
+- **Sessions** are `sys_` tokens stored hashed, checked on every request. A session ends 24
+  hours after a console window was last open: it lasts 24 hours from sign-in, and an open console
+  extends it at its start and every 30 minutes (`POST /v1/session/extend`; the second-factor time
+  is unchanged). Sign-out, removal of the member and revocation still end it at once.
 - **API tokens** are `sy_` tokens stored hashed. A build-worker token is confined to one stage
   run, a sensor token to one project. A filer token renews itself without revoking the old one
   (SY-DEC-035).

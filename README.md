@@ -266,7 +266,8 @@ People sign in through the installation's identity provider (`src/sortyard/api/s
 SY-DEC-028 (1)): the console's "Sign in with <provider>" posts to `/v1/auth/start`, the API
 runs the authorization-code flow with PKCE through the configured auth adapter, requires a
 second factor asserted for that sign-in, and keeps the session as an HttpOnly, SameSite=Strict
-cookie. The person must be a member of the workspace (`sortyard.principals`); an owner or admin
+cookie. A session ends 24 hours after a console window was last open. The person must be a
+member of the workspace (`sortyard.principals`); an owner or admin
 acts as `admin`, `role=member` as `operator`, a viewer as `viewer`. Pasting an operator token
 stays, behind the console's break-glass link, for machines and break-glass.
 
@@ -568,8 +569,16 @@ When a Job reports `capacity`, its credential is out of quota until the reset, a
 stage runs again at once on the next usable credential. This is the same stay, with what is
 left of its limit, as Job `<job>-f1`, then `-f2`, and so on. The item waits only when every
 credential of those kinds is out of quota, until the first one is back. Writing one of them
-again ends that wait at once. Settings › API keys shows which keys are out of quota and until
-when. With no credential stored, Jobs run on the lane secrets as before.
+again ends that wait at once. A template that names no `credentials` never runs on a stored one:
+its Jobs run on its `secrets`, whoever asked for the item or changed it. When a person or an
+acting identity asked, the Job gets one model credential, the first of those `secrets` that is
+its provider's, and no other from the lane or the template (nor any `envFrom` import). A secret
+read from the same Secret and key as another provider's login is that provider's, under any name.
+The endpoint variables (`ANTHROPIC_BASE_URL` and the like) stay with that credential only when a
+name, its Secret or its key says it is an API key; with a subscription's login they never do. A
+credential pinned for a stage or an item must be of a kind the template names; otherwise the
+stage stops with `pin_unsupported`. Settings › API keys shows which keys are out of quota and
+until when. With no credential stored, Jobs run on the lane secrets as before.
 
 The agent is told how long it has. The Job's deadline (`limit_seconds` in the brief) is the
 limit of the stay the Job was launched for (a longer tier gives a longer figure), or the

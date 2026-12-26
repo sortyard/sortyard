@@ -701,6 +701,48 @@ def test_a_session_that_expires_while_its_check_waits_is_refused(
         assert checked() is None
 
 
+@requires_postgres
+def test_an_assertion_that_expires_while_its_session_waits_starts_none(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    mia = join(conn, owner, "mia", "member")
+    signed_in = assertion("mia")
+    short = dataclasses.replace(
+        signed_in, expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
+    )
+    with second_connection(conn) as hold:
+        # The member's row is held, unchanged, past the assertion's deadline.
+        hold.execute(
+            "SELECT 1 FROM sortyard.workspace_member WHERE principal_id = %s FOR UPDATE",
+            [mia.principal_id],
+        )
+        started = blocked_while(
+            hold, lambda: p.start_session(conn, WS, short, now=short.issued_at), wait=1.5
+        )
+        refusal = started()
+        assert isinstance(refusal, ApiError) and refusal.reason_code == "expired"
+    assert conn.execute("SELECT count(*) FROM sortyard.principal_session").fetchone() == (0,)
+
+
+@requires_postgres
+def test_two_windows_extending_one_session_at_once_wait_for_each_other(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    mia = join(conn, owner, "mia", "member")
+    session = p.start_session(conn, WS, assertion("mia"), ttl=dt.timedelta(hours=1))
+    with second_connection(conn) as other:
+        first = p.extend_session(other, session.token, mia.principal_id)
+        assert first is not None
+        extended = blocked_while(
+            other, lambda: p.extend_session(conn, session.token, mia.principal_id)
+        )
+        second = extended()
+    assert isinstance(second, p.Session), second
+    assert second.expires_at >= first.expires_at > session.expires_at
+
+
 def repeatable_read(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
     """A Repeatable Read connection whose transaction, and so its snapshot, has begun."""
     held = psycopg.connect(psycopg.conninfo.make_conninfo(dbname=conn.info.dbname))

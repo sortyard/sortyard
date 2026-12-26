@@ -1602,7 +1602,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         return status[0]
 
     declared = Repository(REPOSITORY)
-    lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: declared}, acceptance="ci")
     spec = SimpleNamespace(
         lane="l",
         repository=REPOSITORY,

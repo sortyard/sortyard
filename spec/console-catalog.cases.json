@@ -773,6 +773,73 @@
    }
   },
   {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": {
+     "@path": "/a/items"
+    },
+    "more": [
+     {
+      "@path": "/b/items"
+     }
+    ],
+    "group_by": "state_kind",
+    "columns": [
+     {
+      "value": "decision",
+      "also": [
+       {
+        "value": "need",
+        "owner": "person"
+       },
+       {
+        "owner": "person"
+       },
+       {
+        "value": ""
+       }
+      ]
+     }
+    ],
+    "empty": "Nothing open"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": {
+     "@path": "/a/items"
+    },
+    "more": [
+     "/b/items"
+    ],
+    "group_by": "state_kind"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": {
+     "@path": "/a/items"
+    },
+    "group_by": "state_kind",
+    "columns": [
+     {
+      "value": "decision",
+      "also": [
+       {}
+      ]
+     }
+    ]
+   }
+  },
+  {
    "valid": false,
    "component": {
     "id": "b",

@@ -280,7 +280,16 @@ brief in the command's container, and in its environment the secrets the spec na
 A secret that reads, or is named as, a model credential, a repository token or another credential
 of Sortyard's own makes no Job (`command_may_have`): the chart names every Secret the release
 itself reads, the GitHub Apps' keys first, in the worker configuration (`own-secrets`), and with no
-such list a command is given no Secret. `clone` checks out the recorded commit, then makes this
+such list a command is given no Secret.
+
+A key that is the project's own, such as the model key its program calls Gemini with, is marked in
+the lane file: `commands = true` on its `[[secrets]]` entry. It may then be named for a model
+credential, and only commands that name it get it: no build, fix or review Job does. Everything else
+is refused as before, and so is a marked entry that reads a Secret and key any lane's agents, a
+provider template or a stored credential reads, under any name (`agents_read`), or that is called
+by one of the agents' own variables (`OPENAI_API_KEY`, say: give it another name).
+
+`clone` checks out the recorded commit, then makes this
 try's own branch for the results, `sortyard-results-<item>-<8 random hex digits>`, at that commit,
 and pushes one empty commit, "Run started", to it, which names the try and a random value: both
 creating and updating it are proven by git's own report that the push did so (up to date is no

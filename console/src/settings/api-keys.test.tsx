@@ -483,6 +483,8 @@ function accessApi(session: "signed-in" | "break-glass" = "signed-in") {
       });
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
+    // The open console keeping its session alive: no action of this screen.
+    if (url === "/v1/session/extend") return Response.json({ expires_at: "x" });
     if (method !== "GET") calls.push(`${method} ${url}${init?.body ? ` ${init.body}` : ""}`);
     const person = ["admin", "operator", "viewer"].includes(role);
     const forbidden = (reason = "role") => problem(403, "not permitted", reason);

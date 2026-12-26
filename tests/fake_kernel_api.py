@@ -615,6 +615,7 @@ class FakeKernelApi:
                     "repository": item.admitted.get("repository"),
                     "state": item.state,
                     "state_kind": item.state_kind,
+                    "owner": None,
                     "entered_at": WHEN,
                 }
                 for item in listed

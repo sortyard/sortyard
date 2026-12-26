@@ -36,7 +36,10 @@ is an argument list from config.
    acceptance tests pass, then commit and stop" (build, fix); a person's direction or restart;
    the scope; for a fix, the findings or failed check output as JSON, the round history (as
    data) and the diffs of earlier rounds; for a review, the full-review or verify instructions
-   and the JSON verdict format.
+   and the JSON verdict format. On a lane whose file says `acceptance = "by-hand"` (default
+   `"ci"`), the briefs do not ask that CI runs the spec's named test: they say that a person runs
+   it before a release (`BY_HAND`), and the build and fix run it when their container can. Nor do
+   they send the build or fix to the steps of the CI workflow: it runs the project's own checks.
 3. **Before running** ([`agent`](../../../src/sortyard/services/worker.py#L1464)): refuse unsafe capabilities, check the
    credential seal, read and unlink the key, set no-new-privileges, non-dumpable and child
    subreaper.

@@ -2896,6 +2896,16 @@ def test_the_rounds_a_build_carries_stay_bounded_by_keep_and_said() -> None:
     ]
 
 
+def test_a_rounds_findings_are_never_cut_and_past_the_bound_are_all_named() -> None:
+    """sy-cut-off-fix-keeps-findings: a round quotes its review's findings whole; once the rounds
+    quote as much as a brief has room for, every finding by key and kind, never a cut list."""
+    found = [{"key": f"k{n}", "kind": "data-loss", "text": f"{n}" * 20000} for n in range(4)]
+    assert current_item._findings_said({"findings": found}, []) == str(found)
+    said = current_item._findings_said({"findings": found}, [{"output": str(found)}])
+    assert len(said) < 1000 and said.startswith("4 findings, by key and kind only")
+    assert all(f"'key': 'k{n}', 'kind': 'data-loss'" in said for n in range(4))
+
+
 # sy-review-before-ci: a table whose build goes to its review first (building.built = reviewing)
 # and whose approval goes to the checks the merge stay reads (reviewing.approved =
 # checking-after-fix). CI runs once the review approved a head; a head built again after a
