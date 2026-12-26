@@ -100,7 +100,7 @@ from typing import Any
 
 from sortyard.redaction import MASK, holds_credential
 from sortyard.services import worker as entry
-from sortyard.services.worker import WorkerError, git
+from sortyard.services.worker import GitError, WorkerError, git
 
 MODE = "command"
 #: What the launcher tells the command's container (sortyard.lane.worker gives it the same name).
@@ -151,7 +151,7 @@ NOT_FOUND, NOT_RUN, KILLED = 127, 126, 128 + signal.SIGKILL
 SIZE, CREDENTIAL, LISTED = "size", "credential", 5000
 IRREGULAR, UNREADABLE = "not a regular file", "cannot be read"
 #: The seconds between two snapshots of the results, and the most one may take. In the state volume:
-#: every commit a snapshot was about to push, with its tree and what was left out of it.
+#: every commit a snapshot pushed, or may have, with its tree and what was left out of it.
 SNAPSHOT_SECONDS, SNAPSHOTS = 15 * 60, "command-snapshots"
 #: Why the results were not kept.
 UNCHECKED = "a secret to check them for was not given"
@@ -966,14 +966,30 @@ def _commit(
     return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), dict(counts)
 
 
-def _pushed(url: str, origin: pathlib.Path, head: str, branch: str, tip: str) -> None:
+class _Refused(WorkerError):
+    """The branch did not take the push, and never will: that was the answer to it."""
+
+
+def _pushed(
+    url: str, origin: pathlib.Path, head: str, branch: str, tip: str, *, dry: bool = False
+) -> None:
     """Move `branch` on the remote from `tip` (none: create it) to `head`. Git takes a branch
     already at `head` for a push that worked, whatever the lease says (`=`): only its word that
     this push created the branch (`*`), moved it on (a space), or put `head` in the place of
-    another commit, a snapshot, at `tip` (`+`), counts."""
+    another commit, a snapshot, at `tip` (`+`), counts. `_Refused` when git was told no: after any
+    other error the push may have been done, or be done yet. A `dry` one asks the remote whether
+    it lets us push there at all, and sends nothing."""
     ref = f"refs/heads/{branch}"
     lease = f"--force-with-lease={ref}:{tip}"
-    said = git("push", "--porcelain", lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    how = ("--porcelain", "--dry-run") if dry else ("--porcelain",)
+    try:
+        said = git("push", *how, lease, url, f"{head}:{ref}", cwd=origin, url=url)
+    except GitError as error:
+        # Not "[remote failure]": the remote was sent the push, and never said what became of it.
+        no = tuple(f"!\t{head}:{ref}\t[{by}]" for by in ("rejected", "remote rejected"))
+        if any(line.startswith(no) for line in error.said.splitlines()):
+            raise _Refused(f"the branch {branch} did not take the push") from error
+        raise
     done = tuple(f"{flag}\t{head}:{ref}\t" for flag in (" +" if tip else "*"))
     if not any(line.startswith(done) for line in said.splitlines()):
         raise WorkerError(f"git did not {'update' if tip else 'create'} the branch {branch}")
@@ -1005,7 +1021,8 @@ def _start_branch(
 
 
 def _snapshots(state: pathlib.Path) -> dict[str, Any]:
-    """Each commit a snapshot was about to push, with its tree and what was left out of it."""
+    """Each commit a snapshot pushed, or may have (it was stopped, or never got an answer), with
+    its tree and what was left out of it. None that the remote refused is among them."""
     try:
         made: dict[str, Any] = json.loads((state / SNAPSHOTS).read_text())
     except FileNotFoundError:
@@ -1058,10 +1075,15 @@ def _snapshot(
         was = made.get(at) or [git("rev-parse", f"{tip}^{{tree}}", cwd=own), {}]
         if [tree, left] == was:
             return NOTHING_NEW
-        # Before the push: whether it was done is asked of the remote.
-        entry._put(state / SNAPSHOTS, json.dumps({**made, head: [tree, left]}))
         failed = NOT_PUSHED
-        _pushed(url, own, head, branch, at)
+        _pushed(url, own, head, branch, at, dry=True)  # a remote that is not there, or lets no one
+        # Before the push: whether one that gets no answer was done is asked of the remote.
+        entry._put(state / SNAPSHOTS, json.dumps({**made, head: [tree, left]}))
+        try:
+            _pushed(url, own, head, branch, at)
+        except _Refused:  # it saved nothing, and never will
+            entry._put(state / SNAPSHOTS, json.dumps(made))
+            raise
         return SAVED
     except Exception:  # its text could name a file or hold a secret: never said
         return failed
@@ -1191,7 +1213,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             raise WorkerError(why)
         branch, tip = (state / BRANCH).read_text().split()
         made, workspace = _snapshots(state), work / entry.CLONE_DIR
-        # One pushed as it was stopped may land yet: with any made, the results take its place.
+        # One stopped as it was pushed may land yet: with any made, the results take its place.
+        # One that was refused is not among them: a run with no results then needs no push.
         head, left = _commit(
             origin, workspace, tip, str(brief["results"]), item, said, hidden, saved=bool(made)
         )

@@ -213,6 +213,80 @@ def test_a_folder_removed_after_a_snapshot_is_gone_from_the_results(tmp_path: pa
     assert run.result["results_branch"] == run.branch() and run.files(run.branch()) == {}
 
 
+def by_hook(run: Run) -> Callable[[], object]:
+    """The remote takes the push and says no, now and at the end."""
+    refusing(run.bare, "exit 1")
+    return lambda: None
+
+
+def by_lock(run: Run) -> Callable[[], object]:
+    """The remote cannot move the branch: another writer holds it, now and at the end."""
+    (run.bare / "refs" / "heads" / f"{run.branch()}.lock").touch()
+    return lambda: None
+
+
+def before_it_is_sent(run: Run) -> Callable[[], object]:
+    """The remote does not answer at all, as one that lets no one write; back for the test."""
+    away = run.bare.with_name("away")
+    run.bare.rename(away)
+    return lambda: away.rename(run.bare)
+
+
+@pytest.mark.parametrize("refuse", [by_hook, by_lock, before_it_is_sent])
+def test_a_refused_snapshot_asks_no_push_of_a_run_without_results(
+    tmp_path: pathlib.Path, refuse: Callable[[Run], Callable[[], object]]
+) -> None:
+    """CASE 2. The run ends as it would have with no snapshot tried: its branch at "Run started"."""
+    after: list[Callable[[], object]] = []
+
+    def play(run: Run) -> Iterator[Callable[[], bool]]:
+        after.append(refuse(run))
+        yield run.said(FAILED, 2)
+        run.go.touch()
+
+    run = Run(tmp_path, "mkdir out; echo x > out/x; {wait}; rm -r out", _once_running(play))
+    after[0]()
+    assert not run.said(SAVED)()
+    assert (run.result["outcome"], run.result["exit_code"]) == ("completed", 0), run.lines
+    assert "results_branch" not in run.result and "reason" not in run.result
+    assert_opened(run.bare, run.branch(), run.commit)
+
+
+def test_a_snapshot_refused_after_one_was_saved_leaves_that_one_to_be_replaced(
+    tmp_path: pathlib.Path,
+) -> None:
+    def play(run: Run) -> Iterator[Callable[[], bool]]:
+        yield run.said(SAVED)
+        hook = refusing(run.bare, "exit 1")
+        (run.out() / "x").write_text("y\n")
+        yield run.said(FAILED)
+        hook.unlink()
+        run.go.touch()
+
+    run = Run(tmp_path, "mkdir out; echo x > out/x; {wait}; rm -r out", play)
+    assert run.result["outcome"] == "completed"
+    assert run.result["results_branch"] == run.branch() and run.files(run.branch()) == {}
+
+
+def test_a_snapshot_stopped_as_it_was_pushed_is_replaced_by_a_run_without_results(
+    tmp_path: pathlib.Path,
+) -> None:
+    """It may land after the end, so a commit with no results is put where it would go."""
+
+    def play(run: Run) -> Iterator[Callable[[], bool]]:
+        hung = tmp_path / "hung"
+        hook = refusing(run.bare, f'touch "{hung}"; exec sleep 600')
+        yield hung.exists
+        hook.unlink()
+        run.go.touch()
+
+    run = Run(tmp_path, "mkdir out; echo x > out/x; {wait}; rm -r out", _once_running(play))
+    assert run.said("skipped: the command has ended")(), run.lines
+    assert run.result["outcome"] == "completed"
+    assert run.result["results_branch"] == run.branch() and run.files(run.branch()) == {}
+    assert_opened(run.bare, f"{run.branch()}^", run.commit)
+
+
 def test_a_snapshot_that_hangs_holds_back_neither_the_next_nor_the_end(
     tmp_path: pathlib.Path,
 ) -> None:

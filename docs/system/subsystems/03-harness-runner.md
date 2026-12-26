@@ -342,7 +342,9 @@ one commit on it, moved with a lease on the commit this Job put there. Where a r
 refuse a push that replaces a commit, only the first snapshot is saved and the results go to the
 `-r` branch. A snapshot that finds nothing new, fails, or is not done when the next is due or the
 command ends is skipped and said in the log of `push`, in fixed words; the command and its end never
-wait for it. When the results could not be kept at the end, the last snapshot is still on the branch
+wait for it. One the remote refused counts for nothing at the end: a run that then leaves no results
+folder pushes nothing, as if no snapshot had been tried. One that was stopped, or got no answer, may
+still reach the branch, so the end pushes even an empty folder in its place. When the results could not be kept at the end, the last snapshot is still on the branch
 `clone` made, and a restart begins with it.
 
 A file the command is writing at that moment may be saved half written. A program that wants to go

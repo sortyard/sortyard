@@ -343,6 +343,14 @@ class WorkerError(Exception):
     """The worker could not do its job; the message becomes the failed result's reason."""
 
 
+class GitError(WorkerError):
+    """git ended with an error; `said` is what it had printed to its output by then."""
+
+    def __init__(self, text: str, said: str) -> None:
+        super().__init__(text)
+        self.said = said
+
+
 def _token() -> str:
     if os.environ.get(TOKEN_FILE_ENV):
         return pathlib.Path(os.environ[TOKEN_FILE_ENV]).read_text().strip()
@@ -516,7 +524,7 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
     )
     if done.returncode != 0:
         tail = scrub(done.stderr.strip(), token)[-300:]
-        raise WorkerError(f"git {args[0]} exited {done.returncode}: {tail}")
+        raise GitError(f"git {args[0]} exited {done.returncode}: {tail}", done.stdout)
     return done.stdout.strip()
 
 
