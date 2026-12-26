@@ -344,9 +344,17 @@ A try that made no branch is passed over for the one before it. Nothing is saved
 runs: what a try did is lost when its pod is lost. What the files mean is the program's: Sortyard
 reads nothing in them, and a program that finds nothing in its folder starts from the beginning.
 
-When that branch cannot be read (deleted, moved, or no answer), or the Job before it is still there
-with nothing known of its results, the command does not start, and the item stops at a decision that
-says so. `restart` tries again; `restart` with `fresh: true` (requestItemChange) starts without
+The branch of a try that never reported is taken only as its `clone` opened it or with the one commit
+its `push` puts on that, and only with regular files in the results folder: with anything else on it,
+a link above all, the command does not start. When files were left out of the results it goes on
+from, the log of `clone` says how many and the command reads the number in
+`SORTYARD_EARLIER_LEFT_OUT`, so that it does not take a part for the whole; with none left out the
+variable is not set.
+
+When that branch cannot be read (deleted, moved, or no answer) or is not taken, or the Job before it
+is still there with nothing known of its results, the command does not start, and the item stops at a
+decision that says so and why. A Job that reaches its limit, or whose pod is told to end, while
+`clone` is still at work stops at a decision that says that instead. `restart` tries again; `restart` with `fresh: true` (requestItemChange) starts without
 earlier results, and later restarts do not go back past it.
 
 ## Built vs designed

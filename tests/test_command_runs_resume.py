@@ -7,6 +7,9 @@ item's Jobs run the worker's real entry point against a git remote on disk.
 - CASE 1. A command stopped at its limit is restarted and finds the files its first try had written.
 - CASE 2. When the earlier results cannot be read the command does not start; restart with fresh
   starts empty.
+
+And the edges of the two: the branch of a try that never reported, changed by someone; files left
+out of the results; a pod told to end while they are fetched.
 """
 
 from __future__ import annotations
@@ -16,6 +19,8 @@ import json
 import pathlib
 import subprocess
 from typing import Any
+
+import pytest
 
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
@@ -29,6 +34,7 @@ from tests.test_command_runs import (
     follow,
     job_of,
     on_branch,
+    patched,
     results_branches,
     seeded,
     until,
@@ -223,3 +229,201 @@ def test_what_is_handed_on_is_the_folder_as_it_was(tmp_path: pathlib.Path) -> No
     tip = reports[1]["results_commit"]
     assert git("diff", "--name-only", commit, tip, cwd=bare).split() == ["out/theirs.txt"]
     assert git("ls-tree", "-r", "--name-only", f"{tip}^", "out/", cwd=bare).split() == ["out/a/b"]
+
+
+def commit_on(bare: pathlib.Path, *parents: str, said: str = "x", **entries: str) -> str:
+    """A commit on `parents` whose tree is the first one's with `out/` holding `entries`, each by
+    its name: its text, or "-> x" for a link to x."""
+    index = bare / "test-index"
+    env = {"GIT_INDEX_FILE": str(index), "GIT_DIR": str(bare), "PATH": "/usr/bin:/bin"}
+
+    def run(*args: str, given: str = "") -> str:
+        who = ("-c", "user.name=x", "-c", "user.email=x@x")
+        done = subprocess.run(
+            ["git", *who, *args], env=env, input=given, text=True, capture_output=True, check=True
+        )
+        return done.stdout.strip()
+
+    run("read-tree", parents[0])
+    for name, text in entries.items():
+        mode = "120000" if text.startswith("-> ") else "100644"
+        blob = run("hash-object", "-w", "--stdin", given=text.removeprefix("-> "))
+        path = "out" if name == "itself" else f"out/{name}"
+        run("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
+    tree = run("write-tree")
+    index.unlink()
+    return run("commit-tree", *(f"-p{parent}" for parent in parents), "-m", said, tree)
+
+
+def goes_on(
+    root: pathlib.Path, bare: pathlib.Path, commit: str, earlier: dict[str, Any], script: str
+) -> tuple[int, dict[str, Any], list[str]]:
+    """A try that goes on from `earlier`: its exit status, its report and what `clone` printed."""
+    printed = list[str]()
+    status, text = run_command_job(
+        root,
+        {**brief_of(bare, commit), "earlier": earlier},
+        job_of(["sh", "-c", script]),
+        lambda name, key: "",
+        forward=lambda step, line: printed.append(line) if step == "clone" else None,
+    )
+    return status, json.loads(text), printed
+
+
+@pytest.mark.parametrize(
+    ("tip", "why"),
+    [
+        ("opened", None),
+        ("one commit on", None),
+        ("two commits on", "moved"),
+        ("a merge", "moved"),
+        ("another history", "moved"),
+        ("a link", "not-files"),
+        ("a link for the folder", "not-files"),
+        ("a file for the folder", "not-files"),
+    ],
+)
+def test_the_branch_of_a_try_that_never_reported_is_taken_only_as_its_job_left_it(
+    tmp_path: pathlib.Path, tip: str, why: str | None
+) -> None:
+    bare, commit = seeded(tmp_path)
+    opened = commit_on(bare, commit, said="Run started", kept="opened")
+    child = commit_on(bare, opened, kept="pushed")
+    at = {
+        "opened": lambda: opened,
+        "one commit on": lambda: child,
+        "two commits on": lambda: commit_on(bare, child, kept="theirs"),
+        "a merge": lambda: commit_on(bare, opened, commit, kept="theirs"),
+        "another history": lambda: commit_on(bare, commit, kept="theirs"),
+        "a link": lambda: commit_on(bare, opened, link="-> /etc/passwd"),
+        "a link for the folder": lambda: commit_on(bare, commit, said="y", itself="-> /etc"),
+        "a file for the folder": lambda: commit_on(bare, commit, said="y", itself="x"),
+    }[tip]()
+    if tip.endswith("for the folder"):  # the try was opened with no folder
+        opened, at = commit, at
+    branch = "sortyard-results-RUN-9-0123abcd"
+    git("update-ref", f"refs/heads/{branch}", at, cwd=bare)
+    earlier = {"branch": branch, "commit": opened, "tip": True}
+    ran = tmp_path / "ran"
+    script = f'cat out/kept > "{ran}"; test -z "$SORTYARD_EARLIER_LEFT_OUT"'
+    status, report, _ = goes_on(tmp_path / "job", bare, commit, earlier, script)
+    if why is None:
+        assert (status, report["outcome"]) == (0, "completed"), report
+        assert ran.read_text() == ("opened" if tip == "opened" else "pushed")
+    else:
+        assert status == 1 and report["earlier_unread"] == why, report
+        assert not ran.exists()
+        assert results_branches(bare) == [branch]  # stopped before it made one of its own
+
+
+def test_a_command_is_told_how_many_files_its_earlier_results_lack(tmp_path: pathlib.Path) -> None:
+    """By the report, then, after a try that never reported, by its branch: as it was opened or
+    with its results on it."""
+    from sortyard.lane.worker import earlier_results, worker_acts
+
+    bare, commit = seeded(tmp_path)
+    links = "mkdir -p out; echo x > out/x; ln -s x out/a; ln -s x out/b"
+    _, text = run_command_job(
+        tmp_path / "one", brief_of(bare, commit), job_of(["sh", "-c", links]), lambda n, k: ""
+    )
+    acts = worker_acts(text)
+    assert acts is not None
+    earlier = earlier_results(acts["command"])
+    assert earlier is not None and earlier["left_out"] == 2
+    says = 'echo "$SORTYARD_EARLIER_LEFT_OUT" > out/told'
+    _, second, printed = goes_on(tmp_path / "two", bare, commit, earlier, f"{says}; ln -s x out/c")
+    assert any("not whole: files left out of them: 2" in line for line in printed), printed
+    results = second["results_commit"]
+    assert git("show", f"{results}:out/told", cwd=bare) == "2"
+    # The second try, had it never reported: before its push, and after it.
+    branch = second["results_branch"]
+    opened = git("rev-parse", f"{results}^", cwd=bare).strip()
+    for at, told in ((results, "1"), (opened, "2")):
+        git("update-ref", f"refs/heads/{branch}", at, cwd=bare)
+        lost = {"branch": branch, "commit": opened, "tip": True}
+        _, third, printed = goes_on(tmp_path / f"three-{told}", bare, commit, lost, says)
+        assert any(f"files left out of them: {told}" in line for line in printed), printed
+        assert git("show", f"{third['results_commit']}:out/told", cwd=bare) == told
+
+
+@requires_postgres
+def test_a_lost_tries_branch_that_someone_changed_stops_at_a_decision_that_says_why(
+    tmp_path: pathlib.Path,
+) -> None:
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            tries = tmp_path / "tries"
+            script = f'echo x >> "{tries}"; cat out/kept'
+            service = Service(w)
+            try:
+                w.lost.add("LOST-2")
+                assert (await admit(w, "LOST-2", command(argv=["sh", "-c", script]))).status == 201
+                await until(w, service, "LOST-2", "escalated")
+                w.lost.clear()
+                (branch,) = results_branches(w.bare)
+                opened = str(remote_head(w.bare, branch))
+                pushed = commit_on(w.bare, opened, kept="x")
+                for tip, why in (
+                    (commit_on(w.bare, pushed, kept="theirs"), "nor one commit on from there"),
+                    (commit_on(w.bare, opened, kept="-> /etc/passwd"), "other than regular files"),
+                ):
+                    git("update-ref", f"refs/heads/{branch}", tip, cwd=w.bare)
+                    await restarted(w, service, "LOST-2")
+                    await until(w, service, "LOST-2", "escalated")
+                    said = ended(w, "LOST-2")["not_run"]
+                    assert why in said and branch in said and "fresh: true" in said, said
+                    assert tried(tries) == 1 and results_branches(w.bare) == [branch]
+                git("update-ref", f"refs/heads/{branch}", pushed, cwd=w.bare)
+                await restarted(w, service, "LOST-2")
+                await until(w, service, "LOST-2", "delivered")
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_stop_while_the_earlier_results_are_fetched_is_told_as_a_stop(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """By an eviction, then by the Job's deadline: neither says that the branch cannot be read,
+    and the restart after them still goes on from it."""
+    code = (
+        "real = subprocess.run\n"
+        "def run(args, *more, **named):\n"
+        "    if 'fetch' in args and any('sortyard-results-' in str(arg) for arg in args):\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    return real(args, *more, **named)\n"
+        "subprocess.run = run\n"
+    )
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
+            follow(w)
+            experiment(w)
+            tries = tmp_path / "tries"
+            script = f'echo x >> "{tries}"; test -e out/kept || {{ mkdir out; >out/kept; exit 3; }}'
+            service = Service(w)
+            try:
+                assert (await admit(w, "STOP-1", command(argv=["sh", "-c", script]))).status == 201
+                await until(w, service, "STOP-1", "escalated")
+                with monkeypatch.context() as patch:
+                    patched(tmp_path, patch, "clone", code)
+                    for how in ("was told to end", "reached its limit"):
+                        if how == "reached its limit":
+                            w.overdue.add("STOP-1")
+                        await restarted(w, service, "STOP-1")
+                        await until(w, service, "STOP-1", "escalated")
+                        said = ended(w, "STOP-1")["not_run"]
+                        assert how in said and "could not be read" not in said, said
+                        assert tried(tries) == 1 and len(results_branches(w.bare)) == 1
+                w.overdue.clear()
+                await restarted(w, service, "STOP-1")
+                await until(w, service, "STOP-1", "delivered")
+            finally:
+                await service.kill()
+            assert tried(tries) == 2
+
+    asyncio.run(scenario())

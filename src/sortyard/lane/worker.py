@@ -2751,9 +2751,25 @@ OPENED_BRANCH, OPENED_COMMIT = "opened_branch", "opened_commit"
 _RESULTS_BRANCH = re.compile(r"sortyard-results-[A-Za-z0-9_-]+")
 #: Why a command was not started for its earlier results, and what a person can do.
 EARLIER_UNREAD = (
-    "the results of the try before this one, on the branch {branch}, could not be read, so the"
+    "the results of the try before this one, on the branch {branch}, {why}, so the"
     " command was not started: restart to try again, or restart with `fresh: true` to run it"
     " without them"
+)
+#: By what `clone` says of them (sortyard.services.command_run gives them the same names).
+EARLIER_WHY = {
+    "unread": "could not be read",
+    "moved": (
+        "were not taken: that try never reported them, and its branch is neither as it was opened"
+        " nor one commit on from there"
+    ),
+    "not-files": (
+        "were not taken: that try never reported them, and they hold something other than regular"
+        " files (a link, say)"
+    ),
+}
+#: Why a command was not started when its pod was told to end first.
+CLONE_ENDED = (
+    "the Job {why} before the command could start, so it was not started: restart to try again"
 )
 EARLIER_PENDING = (
     "the results of the try before this one are not known yet (its Job {job} is still there), so"
@@ -2789,14 +2805,21 @@ def command_acts(messages: Mapping[str, str], status: JobStatus, final: bool) ->
 
 
 def earlier_results(report: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Where the results of the try that made `report` are: the branch and commit it names, else
-    the last on the branch it opened (`tip`); None when it names neither."""
+    """Where the results of the try that made `report` are: the branch and commit it names, with
+    how many files it left out of them (`left_out`), if any, else the last on the branch it opened
+    (`tip`; `clone` reads there what was left out); None when it names neither."""
     for branch, commit, tip in (
         ("results_branch", "results_commit", False),
         (OPENED_BRANCH, OPENED_COMMIT, True),
     ):
         if isinstance(report.get(branch), str) and isinstance(report.get(commit), str):
-            return {"branch": report[branch], "commit": report[commit], "tip": tip}
+            left = 0 if tip else report.get("left_out_count")
+            return {
+                "branch": report[branch],
+                "commit": report[commit],
+                "tip": tip,
+                **({"left_out": left} if type(left) is int and left > 0 else {}),
+            }
     return None
 
 
@@ -4967,10 +4990,18 @@ class Launcher:
         if MODES[state] == COMMAND:
             for pod in status.pods:
                 said = _loaded(pod.messages.get(CLONE, ""))
-                if isinstance(said, Mapping) and said.get("earlier_unread") is True:
+                if not isinstance(said, Mapping):
+                    continue
+                if said.get("clone_ended") is True:
+                    late = status.reason == "DeadlineExceeded"
+                    how = "reached its limit" if late else "was told to end (evicted, say)"
+                    not_run = CLONE_ENDED.format(why=how)
+                    return {"outcome": UNRUNNABLE, "detail": {"not_run": not_run}}
+                if (cause := str(said.get("earlier_unread"))) in EARLIER_WHY:
                     asked_of = self._earlier_results(tenant, item, dispatch, stay.get("detail"))
-                    why = EARLIER_UNREAD.format(branch=(asked_of or {}).get("branch", "it made"))
-                    return {"outcome": UNRUNNABLE, "detail": {"not_run": why}}
+                    branch = (asked_of or {}).get("branch", "it made")
+                    not_run = EARLIER_UNREAD.format(branch=branch, why=EARLIER_WHY[cause])
+                    return {"outcome": UNRUNNABLE, "detail": {"not_run": not_run}}
         # The Job has ended: whatever it gives, the stay ends now, never at its limit. Push's
         # message is read only from a Job that succeeded whose push exited 0 (or gave no exit
         # status): a failed Job's report never moves the item on, whatever it says.
