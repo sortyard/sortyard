@@ -46,8 +46,12 @@ from tests.worker_harness import git, remote_head, run_command_job
 
 #: How much faster push's clock runs: its 15 minutes are 5 seconds.
 FAST = "real = time.monotonic\ntime.monotonic = lambda: real() * 180\n"
-#: The longest a test waits for what push is to do, in seconds.
-PATIENCE = 60.0
+#: The longest a test waits for the next thing push is to do, in seconds: each comes within about
+#: 10. Short of the command's own limit of a minute, and so that where push saves no snapshot (the
+#: base this file must fail on, I123) every test fails soon: the whole file has 15 minutes there.
+PATIENCE = 30.0
+#: How long the remote hangs in a push, in seconds: far longer than push lets a snapshot take.
+HANGS = 60
 SAVED, NOTHING_NEW = "were saved to their branch", "nothing new in them"
 FAILED = "a snapshot of the results failed and was skipped"
 
@@ -65,7 +69,7 @@ def test_a_try_whose_pod_is_deleted_hands_on_its_last_snapshot(tmp_path: pathlib
         async with world(tmp_path, adopted=None, more_lanes={"lab": LAB}) as w:
             follow(w)
             experiment(w)
-            tries, until_then = tmp_path / "tries", time.monotonic() + PATIENCE
+            tries, until_then = tmp_path / "tries", time.monotonic() + 2 * PATIENCE
 
             def saved() -> bool:
                 found = [steps(w, branch) for branch in results_branches(w.bare)]
@@ -275,7 +279,7 @@ def test_a_snapshot_stopped_as_it_was_pushed_is_replaced_by_a_run_without_result
 
     def play(run: Run) -> Iterator[Callable[[], bool]]:
         hung = tmp_path / "hung"
-        hook = refusing(run.bare, f'touch "{hung}"; exec sleep 600')
+        hook = refusing(run.bare, f'touch "{hung}"; exec sleep {HANGS}')
         yield hung.exists
         hook.unlink()
         run.go.touch()
@@ -292,7 +296,7 @@ def test_a_snapshot_that_hangs_holds_back_neither_the_next_nor_the_end(
 ) -> None:
     def play(run: Run) -> Iterator[Callable[[], bool]]:
         hung = tmp_path / "hung"
-        hook = refusing(run.bare, f'echo x >> "{hung}"; exec sleep 600')
+        hook = refusing(run.bare, f'echo x >> "{hung}"; exec sleep {HANGS}')
         yield run.said("skipped: it took too long")
         yield lambda: len(hung.read_text().split()) == 2  # the next one is under way
         hook.unlink()
