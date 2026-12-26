@@ -8,6 +8,8 @@ first argument says, so a test can assert on what the real entry point handed it
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import functools
 import json
 import os
@@ -15,6 +17,8 @@ import pathlib
 import signal
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -935,17 +939,22 @@ def run_command_job(
     *,
     forward: Callable[[str, str], None] | None = None,
     lost: bool = False,
+    deleted: Callable[[], bool] | None = None,
 ) -> tuple[int, str]:
     """Run a command item's Job (sy-command-runs) as its pod would, through the real entry point:
     the steps its manifest `job` names, each with the variables the manifest gives that container
     beyond the pod's directories (a Secret's read with `secret`, as that container starts), and
     nothing of ours. As `run_worker` returns; the command's container's own exit status is left
     in `root`/agent-exit, and `clone`'s termination message in `root`/clone-result.json. With
-    `lost` the pod is lost before push reports: nothing the command did is kept."""
+    `lost` the pod is lost before push reports: nothing the command did is kept. With `deleted`
+    the command and push run beside each other, as in a pod, and it is asked again and again until
+    both have ended: once it says so the pod is deleted, every process of it killed at once."""
     trusted, untrusted = worker_env(root, brief, token)
     del untrusted["MODEL_API_KEY"], untrusted["SORTYARD_BRIEF"], untrusted["SORTYARD_RESULT"]
     pod = job["spec"]["template"]["spec"]
     status, text = 0, ""
+    beside: threading.Thread | None = None
+    pids: list[int] = []
     for container in (*pod["initContainers"], *pod["containers"]):
         if container["name"] == "push" and lost:
             return 137, ""
@@ -958,7 +967,32 @@ def run_command_job(
             elif entry["name"] == "SORTYARD_COMMAND":
                 env[entry["name"]] = entry["value"].replace("$$", "$")
         argv = [sys.executable, "-m", "sortyard.services.worker", step]
-        done = _streamed(argv, env, None, functools.partial(forward or _unread, container["name"]))
+        each = functools.partial(forward or _unread, container["name"])
+        if deleted is not None and container["name"] == "agent":
+
+            def run_beside(argv: list[str] = argv, env: Any = env, each: Any = each) -> None:
+                code = _streamed(argv, env, None, each, pids).returncode
+                (root / "agent-exit").write_text(str(code if code >= 0 else 128 - code))
+
+            beside = threading.Thread(target=run_beside)
+            beside.start()
+            continue
+        if beside is not None:
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                running = pool.submit(_streamed, argv, env, None, each, pids)
+                try:
+                    gone = _deleted(deleted, running, beside)
+                except BaseException:  # the test's own check failed: leave nothing running
+                    _kill_pod(pids)
+                    raise
+                if gone:
+                    _kill_pod(pids)
+            beside.join()
+            if gone:
+                return 137, ""
+            done = running.result()
+        else:
+            done = _streamed(argv, env, None, each)
         assert token not in done.stdout, f"{step} printed the token"
         if container["name"] == "agent":
             code = done.returncode
@@ -972,14 +1006,45 @@ def run_command_job(
     return status, text
 
 
+def _deleted(
+    deleted: Callable[[], bool] | None,
+    push: concurrent.futures.Future[Any],
+    command: threading.Thread,
+) -> bool:
+    """Whether the pod was deleted before both its containers had ended."""
+    while not push.done() or command.is_alive():
+        if deleted is not None and deleted():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _kill_pod(pids: list[int]) -> None:
+    """Kill the processes `pids` and all they started, in a session of its own or not."""
+    todo, found = list(pids), list[int]()
+    while todo:
+        pid = todo.pop()
+        found.append(pid)
+        with contextlib.suppress(OSError):
+            todo += map(int, pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split())
+    for pid in found:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
 def _unread(step: str, line: str) -> None:
     """A container's line nobody reads."""
 
 
 def _streamed(
-    argv: list[str], env: dict[str, str], preexec: Any, each: Callable[[str], None]
+    argv: list[str],
+    env: dict[str, str],
+    preexec: Any,
+    each: Callable[[str], None],
+    pids: list[int] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run `argv`, handing each line it prints to `each` as it comes (both streams as one)."""
+    """Run `argv`, handing each line it prints to `each` as it comes (both streams as one). Its
+    process's id is added to `pids`."""
     with subprocess.Popen(
         argv,
         env=env,
@@ -990,6 +1055,8 @@ def _streamed(
         bufsize=1,
     ) as child:
         assert child.stdout is not None
+        if pids is not None:
+            pids.append(child.pid)
         printed = []
         for line in child.stdout:
             printed.append(line)

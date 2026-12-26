@@ -154,6 +154,8 @@ class World:
     overdue: set[str] = field(default_factory=set)
     # Command items whose pod is lost before it reports.
     lost: set[str] = field(default_factory=set)
+    # Command items whose pod is deleted while its command runs, each once this says so.
+    deleted: dict[str, Callable[[], bool]] = field(default_factory=dict)
 
     def connect(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.api.conninfo)
@@ -242,6 +244,7 @@ class World:
                     token,
                     forward=functools.partial(self._printed, name),
                     lost=brief["item"] in self.lost,
+                    deleted=self.deleted.get(brief["item"]),
                 )
                 self.ran.append(brief)
                 code = self.root / "jobs" / name / "agent-exit"

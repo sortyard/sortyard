@@ -317,7 +317,7 @@ container writes them to a file. A secret changed while the pod starts may diffe
 containers.
 
 `push` then commits the results folder, whatever the exit code, on top of "Run started" and
-pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
+pushes it to the branch `clone` made, with a lease on that tip (or on the last snapshot, below), or, when that is refused, to one
 new branch, the same name with `-r` added. With both refused the item stops at a decision that says
 the results were not kept, and the log says why. Sortyard never deletes a results branch: after a
 run that left a missing or empty folder, and had none handed on, it is still at "Run
@@ -334,6 +334,22 @@ cap nor the cap of one read of a container's log cuts the end off. `command` kee
 own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
 and only the pieces there that `command` sealed.
 
+**The results are saved while the command runs** (sy-command-snapshots). Every 15 minutes `push`
+saves the results folder to the try's branch as it does at the end: the same code, checks (R5) and
+50 MB. So a run whose machine dies loses about fifteen minutes. Each snapshot takes the place of the
+one before it, and the results take the place of the last: the branch is "Run started" with at most
+one commit on it, moved with a lease on the commit this Job put there. Where a repository's rules
+refuse a push that replaces a commit, only the first snapshot is saved and the results go to the
+`-r` branch. A snapshot that finds nothing new, fails, or is not done when the next is due or the
+command ends is skipped and said in the log of `push`, in fixed words; the command and its end never
+wait for it. When the results could not be kept at the end, the last snapshot is still on the branch
+`clone` made, and a restart begins with it.
+
+A file the command is writing at that moment may be saved half written. A program that wants to go
+on from its files writes them line by line (and, when it starts, passes over a last line that is not
+whole), or writes a new file and renames it into place. A file that ends in the beginning of one of
+the command's secrets is left out, as one that holds it all is.
+
 **A restart goes on from the results** (sy-command-restart-from-results). A person's `restart` goes
 on from the results of the try before it. The kernel puts that try's results branch and commit in
 the brief: the ones its report names or, for a try that died without one, the branch its `clone`
@@ -344,8 +360,7 @@ A try that made no branch is passed over for the one before it, and a results fo
 not there for the next one either. When the try's Job had more than one pod, its results are those of
 the pod whose report the item's outcome was read from (marked `selected` in the item's history); when
 none is marked and more than one names results, the command does not start and a person decides.
-Nothing is saved while the command
-runs: what a try did is lost when its pod is lost. What the files mean is the program's: Sortyard
+A try whose pod is lost hands on its last snapshot (below). What the files mean is the program's: Sortyard
 reads nothing in them, and a program that finds nothing in its folder starts from the beginning.
 
 The branch of a try that never reported is taken only as its `clone` opened it or with the one commit
