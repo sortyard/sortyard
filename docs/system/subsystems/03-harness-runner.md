@@ -318,21 +318,53 @@ containers.
 
 `push` then commits the results folder, whatever the exit code, on top of "Run started" and
 pushes it to the branch `clone` made, with a lease on that tip, or, when that is refused, to one
-new branch, the same name with `-r` added. With both refused the item stops at a decision that
-says the results were not kept, and the log says why. Sortyard never deletes a results branch: after
-a run that left a missing or empty folder it is still at "Run started", and the item names none. At
-most 50 MB is pushed, the smallest files first. Links, files over that and files holding a credential
-are left out. What `push` says and reports holds no file's name and no error's text: only fixed
-sentences, the exit code, the time, the results branch and commit, and how many files were left out
-by why (size, credential, not a regular file, cannot be read). The results commit's message alone
-names them, every one left out for its size, each as a JSON string, so no two files share a name; a
-name that holds a credential is not given, and a message that would still hold one names no file, or is
-empty when it would hold one even so.
+new branch, the same name with `-r` added. With both refused the item stops at a decision that says
+the results were not kept, and the log says why. Sortyard never deletes a results branch: after a
+run that left a missing or empty folder, and had none handed on, it is still at "Run
+started", and the item names none. At most 50 MB is pushed, the smallest files first. Links, files
+over that and files holding a credential are left out. What `push` says and reports holds no file's
+name and no error's text: only fixed sentences, the exit code, the time, the results branch and
+commit, and how many files were left out by why (size, credential, not a regular file, cannot be
+read). The results commit's message alone names them, every one left out for its size, each as a
+JSON string, so no two files share a name; a name that holds a credential is not given, and a
+message that would still hold one names no file, or is empty when it would hold one even so.
 The log's first 768 KiB is printed as it comes and its last 512 KiB at the end, counted as the text
 the kept log stores and with the time Kubernetes gives before each line, so neither the kept log's
 cap nor the cap of one read of a container's log cuts the end off. `command` keeps that end in its
 own memory. For a container killed whole, `push` prints it from files in the memory-backed volume,
 and only the pieces there that `command` sealed.
+
+**A restart goes on from the results** (sy-command-restart-from-results). A person's `restart` goes
+on from the results of the try before it. The kernel puts that try's results branch and commit in
+the brief: the ones its report names or, for a try that died without one, the branch its `clone`
+named in its termination message, as it is now. `clone` puts the results folder found there into the
+checkout, byte for byte (modes too, times not), before the command starts, and into the "Run
+started" commit of the new try's own branch, so nothing is lost when that try dies before it pushes.
+A try that made no branch is passed over for the one before it, and a results folder a try removed is
+not there for the next one either. When the try's Job had more than one pod, its results are those of
+the pod whose report the item's outcome was read from (marked `selected` in the item's history); when
+none is marked and more than one names results, the command does not start and a person decides.
+Nothing is saved while the command
+runs: what a try did is lost when its pod is lost. What the files mean is the program's: Sortyard
+reads nothing in them, and a program that finds nothing in its folder starts from the beginning.
+
+The branch of a try that never reported is taken only as its `clone` opened it or with the one commit
+its `push` puts on that, and only with regular files in the results folder: with anything else on it,
+a link above all, the command does not start. Nor does it when the results of any try hold a
+credential (R5): `clone`, given the command's secrets for this alone and only when there are earlier
+results, checks each file and name as `push` does, before anything of them is on the new branch. What
+the commit the command runs at has itself is not asked about. When files were left out of the results it goes on
+from, the log of `clone` says how many and the command reads the number in
+`SORTYARD_EARLIER_LEFT_OUT`, so that it does not take a part for the whole; with none left out the
+variable is not set.
+
+When that branch cannot be read (deleted, moved, or no answer) or is not taken, or the Job before it
+is still there with nothing known of its results, the command does not start, and the item stops at a
+decision that says so and why. A Job that reaches its limit, or whose pod is told to end, while
+`clone` is still at work stops at a decision that says that instead. Neither is said when another pod
+of the same Job got past its `clone`: the command ran there, or may have. `restart` tries again;
+`restart` with `fresh: true` (requestItemChange) starts without earlier results, and later restarts
+do not go back past it.
 
 ## Built vs designed
 

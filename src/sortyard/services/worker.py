@@ -3122,6 +3122,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = {"outcome": FAILED, "reason": reason}
         if getattr(error, "timeout", False):
             result["timeout"] = True
+        if why := getattr(error, "earlier_unread", None):  # a command's (command_run.EarlierUnread)
+            result["earlier_unread"] = why
+        if getattr(error, "clone_ended", False):  # a command's (command_run.CloneEnded)
+            result["clone_ended"] = True
         if isinstance(pushed := getattr(error, "pushed", None), str):
             result["pushed"] = pushed  # failed, but its work is on the branch
         if getattr(error, "ran", False):

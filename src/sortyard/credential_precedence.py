@@ -1612,9 +1612,9 @@ def record_worker_acts(
         if stage == states.COMMAND:
             # A command's report is the record of its results branch (sy-command-runs, R4): kept
             # whatever its Job's phase and its item's state, as nothing else may be left of it.
-            kept = (*kept, "report", "command", "pod")
+            kept = (*kept, "report", "command", "pod", "selected")
         acts = {act: acts.get(act) for act in kept}
-        if not any(value for act, value in acts.items() if act != "pod"):
+        if not any(value for act, value in acts.items() if act not in ("pod", "selected")):
             return []
     _audit_lock(conn, run.id if run else f"{workspace_id}:{item_id}", job)
     done: list[str] = []
@@ -1625,12 +1625,18 @@ def record_worker_acts(
     # pod (R4), so one pod's report never stands for another's push.
     pod = acts.get("pod") if isinstance(acts.get("pod"), str) else None
     where = {"pod": pod} if pod else {}
+    # Whether the Job's outcome is that pod's report (a command's). It is known only once every
+    # pod has ended, so a report recorded before that is recorded once more, with it.
+    selected = acts.get("selected") is True
+    chosen = {"selected": True} if selected else {}
     for action, after in (
         # With the branch the result names (the item keeps it: `store.PUSHED_BRANCH`).
         ("push", {"head": pushed, **branch} if isinstance(pushed, str) and pushed else None),
         (
             "report",
-            {"outcome": reported, **ran} if isinstance(reported, str) and reported else None,
+            {"outcome": reported, **ran, **chosen}
+            if isinstance(reported, str) and reported
+            else None,
         ),
         # Each deletion `Launcher.release` records (`DELETIONS`), with its reason.
         *(
@@ -1644,8 +1650,12 @@ def record_worker_acts(
             "SELECT 1 FROM sortyard.audit_log WHERE workspace_id = %s AND action = %s"
             " AND coalesce(doc ->> 'run_id', '') = %s AND doc -> 'object' ->> 'id' = %s"
             " AND doc -> 'after' ->> 'job' = %s"
-            " AND coalesce(doc -> 'after' ->> 'pod', '') = %s LIMIT 1",
-            [workspace_id, action, run.id if run else "", item_id, job, pod or ""],
+            " AND coalesce(doc -> 'after' ->> 'pod', '') = %s"
+            " AND (NOT %s OR doc -> 'after' -> 'selected' = 'true'::jsonb) LIMIT 1",
+            [
+                *(workspace_id, action, run.id if run else "", item_id, job, pod or ""),
+                selected and action == "report",
+            ],
         ).fetchone()
         if seen is not None:
             continue
