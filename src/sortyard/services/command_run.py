@@ -100,7 +100,7 @@ from typing import Any
 
 from sortyard.redaction import MASK, holds_credential
 from sortyard.services import worker as entry
-from sortyard.services.worker import GitError, WorkerError, git
+from sortyard.services.worker import WorkerError, git
 
 MODE = "command"
 #: What the launcher tells the command's container (sortyard.lane.worker gives it the same name).
@@ -966,33 +966,30 @@ def _commit(
     return git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=origin), dict(counts)
 
 
-class _Refused(WorkerError):
-    """The branch did not take the push, and never will: that was the answer to it."""
-
-
 def _pushed(
     url: str, origin: pathlib.Path, head: str, branch: str, tip: str, *, dry: bool = False
 ) -> None:
     """Move `branch` on the remote from `tip` (none: create it) to `head`. Git takes a branch
     already at `head` for a push that worked, whatever the lease says (`=`): only its word that
     this push created the branch (`*`), moved it on (a space), or put `head` in the place of
-    another commit, a snapshot, at `tip` (`+`), counts. `_Refused` when git was told no: after any
-    other error the push may have been done, or be done yet. A `dry` one asks the remote whether
-    it lets us push there at all, and sends nothing."""
+    another commit, a snapshot, at `tip` (`+`), counts. A `dry` one asks the remote
+    whether it lets us push there at all, and sends nothing."""
     ref = f"refs/heads/{branch}"
     lease = f"--force-with-lease={ref}:{tip}"
     how = ("--porcelain", "--dry-run") if dry else ("--porcelain",)
-    try:
-        said = git("push", *how, lease, url, f"{head}:{ref}", cwd=origin, url=url)
-    except GitError as error:
-        # Not "[remote failure]": the remote was sent the push, and never said what became of it.
-        no = tuple(f"!\t{head}:{ref}\t[{by}]" for by in ("rejected", "remote rejected"))
-        if any(line.startswith(no) for line in error.said.splitlines()):
-            raise _Refused(f"the branch {branch} did not take the push") from error
-        raise
+    said = git("push", *how, lease, url, f"{head}:{ref}", cwd=origin, url=url)
     done = tuple(f"{flag}\t{head}:{ref}\t" for flag in (" +" if tip else "*"))
     if not any(line.startswith(done) for line in said.splitlines()):
         raise WorkerError(f"git did not {'update' if tip else 'create'} the branch {branch}")
+
+
+def _refused(error: WorkerError, head: str, branch: str) -> bool:
+    """Whether the push of `head` to `branch` that ended in `error` was answered no, so it was not
+    done and never will be. After any other error it may have been, or be yet: "[remote failure]"
+    is git's word for a remote that was sent the push and never said what became of it."""
+    ref = f"{head}:refs/heads/{branch}"
+    no = tuple(f"!\t{ref}\t[{by}]" for by in ("rejected", "remote rejected"))
+    return any(line.startswith(no) for line in error.said.splitlines())
 
 
 def _start_branch(
@@ -1076,13 +1073,15 @@ def _snapshot(
         if [tree, left] == was:
             return NOTHING_NEW
         failed = NOT_PUSHED
-        _pushed(url, own, head, branch, at, dry=True)  # a remote that is not there, or lets no one
+        # A remote that cannot be reached, or lets us write nothing, ends it here: nothing was sent.
+        _pushed(url, own, head, branch, at, dry=True)
         # Before the push: whether one that gets no answer was done is asked of the remote.
         entry._put(state / SNAPSHOTS, json.dumps({**made, head: [tree, left]}))
         try:
             _pushed(url, own, head, branch, at)
-        except _Refused:  # it saved nothing, and never will
-            entry._put(state / SNAPSHOTS, json.dumps(made))
+        except WorkerError as error:
+            if _refused(error, head, branch):
+                entry._put(state / SNAPSHOTS, json.dumps(made))
             raise
         return SAVED
     except Exception:  # its text could name a file or hold a secret: never said
