@@ -279,7 +279,9 @@ SPEC_RULE = (
     "(a finite list: each a behaviour a user sees, observable in a test), plus at least one entry "
     "beginning `OUT OF SCOPE:` that names what the item will not do (put an excluded term in "
     "backticks; no case may use a term an OUT OF SCOPE entry excludes); and `acceptance`, a list "
-    "of tests, the first the user-flow test the build writes: "
+    "of tests, the first the user-flow test: the one the repository already has for this flow, "
+    "named by its path, where there is one, which the build changes; a new file only when the flow "
+    "is new: "
     '{{"test":"<path of the test file in this repository, existing or new, that its CI runs>",'
     '"name":"<the test name>"}}, a test that fails on {base} as it '
     "is and passes once the outcome holds. Name only files, functions and interfaces that exist "
@@ -482,12 +484,25 @@ LOCAL_TESTS = (
     "`estate-ci-services start` first; docker is not available). That is your own practice, not "
     "the evidence."
 )
-ACCEPTANCE = (
-    "a minimal test of the user flow the spec states: what a user or caller does and what they "
-    "get, through the product's real entry point (an API request, a CLI command, a console "
-    "view), not the code's internals. Put it in the repository's test suite so its CI runs it. "
-    "It must fail on the base branch and pass with your change: run it against both here."
+# Tests do not pile up (sy-tests-do-not-pile-up; the lead, 2026-12-27): the flow's existing test
+# comes first, and the repository's own rules on tests, as its base has them, win.
+TEST_RULES_WIN = (
+    "Where the repository's AGENTS.md or CLAUDE.md, as the base branch has it, has rules on "
+    "tests, they win over what this brief says of tests."
 )
+INTERNALS_GO = "Remove a test that only checks the internals of what you change along with them."
+_TEST_FIRST = (
+    "look first for the test the repository already has for the user flow the spec states. When "
+    "a test there already holds the outcome, say so in your answer and write none. Otherwise "
+    "change that test, by one case at most; write a new test file only when the flow is new. "
+    + INTERNALS_GO
+    + " The test is minimal: what a user or caller does and what they get, through the product's "
+    "real entry point (an API request, a CLI command, a console view), not the code's internals. "
+)
+ACCEPTANCE = (
+    _TEST_FIRST + "It is in the repository's test suite so its CI runs it. A test you change or "
+    "write must fail on the base branch and pass with your change: run it against both here. "
+) + TEST_RULES_WIN
 PUSH = (
     "Commit your work. What you committed is pushed to the work branch when you end, and the "
     "repository's CI on the pull request is the evidence."
@@ -495,13 +510,13 @@ PUSH = (
 # A build never waits on a file in its own clone (sy-build-own-clone-not-dependency): a build
 # waited 2h+ on missing-dependency for the spec's own acceptance test, which it was to write.
 OWN_TESTS = (
-    "Acceptance test files named in the spec are written by the build: a file inside your "
-    "clone is never a missing dependency."
+    "An acceptance test file the spec names that is not there yet is the build's to write: a file "
+    "inside your clone is never a missing dependency."
 )
 BUILD_STEPS = (
     "Work in four steps. 1. Build what the spec asks. 2. Test: "
     + LOCAL_TESTS
-    + " 3. Write the item's acceptance test: "
+    + " 3. See that a test holds the item's outcome: "
     + ACCEPTANCE
     + " "
     + OWN_TESTS
@@ -511,8 +526,10 @@ BUILD_STEPS = (
 FIX_STEPS = (
     "Work in four steps. 1. Fix what the findings ask. 2. Test: "
     + LOCAL_TESTS
-    + " 3. Make sure the item has its acceptance test and that it proves the fixed outcome; "
-    "when it is missing or falls short, add or change it: " + ACCEPTANCE + " 4. " + PUSH
+    + " 3. See that a test holds the fixed outcome: "
+    + ACCEPTANCE
+    + " 4. "
+    + PUSH
 )
 
 # A lane whose file says `acceptance = "by-hand"` (sy-acceptance-by-hand; the lead, 2026-12-24):
@@ -527,11 +544,9 @@ BY_HAND_RUN = (
     "is no reason to stop, and no missing dependency."
 )
 _BY_HAND_ACCEPTANCE = (
-    "a minimal test of the user flow the spec states: what a user or caller does and what they "
-    "get, through the product's real entry point (an API request, a CLI command, a console "
-    "view), not the code's internals. Put it in the repository's test suite. It must fail on the "
-    "base branch and pass with your change: when this container can run it, run it against both "
-    "here. "
+    _TEST_FIRST + "It is in the repository's test suite. A test you change or write must fail on "
+    "the base branch and pass with your change: when this container can run it, run it against "
+    f"both here. {TEST_RULES_WIN} "
 ) + BY_HAND_RUN
 _BY_HAND_PUSH = "Commit your work. What you committed is pushed to the work branch when you end."
 _BY_HAND_LOCAL_TESTS = LOCAL_TESTS.replace(" That is your own practice, not the evidence.", "")
@@ -568,13 +583,9 @@ _BY_HAND_REPRODUCE = _REPRODUCE.format(
 def by_hand_steps(mode: str) -> str:
     """The build's or the fix's four steps on a lane whose acceptance test a person runs."""
     first, third = (
-        ("Build what the spec asks.", "Write the item's acceptance test: ")
+        ("Build what the spec asks.", "See that a test holds the item's outcome: ")
         if mode == BUILD
-        else (
-            "Fix what the findings ask.",
-            "Make sure the item has its acceptance test and that it proves the fixed outcome; "
-            "when it is missing or falls short, add or change it: ",
-        )
+        else ("Fix what the findings ask.", "See that a test holds the fixed outcome: ")
     )
     return (
         f"Work in four steps. 1. {first} 2. Test: {_BY_HAND_LOCAL_TESTS} 3. {third}"
@@ -694,16 +705,31 @@ DOCTRINE_SAID = {
 }
 
 # What a full review checks of the change's tests (owner intent I123): the evidence the item's
-# outcome holds is a test in CI, and only a test of the stated user flow shows it.
-USER_FLOW_REVIEW = (
-    "Confirm that the change's acceptance test exercises the user flow the spec states (what a "
-    "user or caller does and sees, through the system's real entry point) and asserts that "
-    "outcome, not implementation details (private functions, internal call order, mocks of "
-    "the code under test), and that the repository's CI runs it (trace the test the spec's "
-    "acceptance names to the CI step that selects it; a test CI skips proves nothing). If no "
-    "test does, the test only checks internals, or CI does not run it, that is a finding, key "
-    '"acceptance-not-user-flow", of kind "other".'
+# outcome holds is a test in CI, and only a test of the stated user flow shows it. The test may
+# be an old one: a review asks for no more tests than that (sy-tests-do-not-pile-up).
+TESTS_NO_FINDING = (
+    " That the change has no new test is no finding. Asking for more cases, variants or a "
+    "stricter stand-in is no finding, unless the test as it stands passes with the outcome "
+    "broken. Removing a test of internals, or one another test makes needless, is no finding and "
+    f"not out of scope. {TEST_RULES_WIN} Security findings are not touched by this."
 )
+TESTS_JUDGED = (
+    ' These are findings too, of kind "other": a test of internals, or with mocks of the '
+    "repository's own code, that this change adds; and a new test file it adds beside one for "
+    "the same flow." + TESTS_NO_FINDING
+)
+_TEST_ASKED = (
+    "Of the change's tests, ask one question: would a test that is there, old or new, fail if the "
+    "outcome were lost? It exercises the user flow the spec states (what a user or caller does "
+    "and sees, through the system's real entry point) and asserts that outcome, not "
+    "implementation details (private functions, internal call order, mocks of the code under "
+    "test)"
+)
+USER_FLOW_REVIEW = (
+    _TEST_ASKED + ", and the repository's CI runs it (trace it to the CI step that selects it; a "
+    "test CI skips proves nothing). If no test does, the test only checks internals, or CI does "
+    'not run it, that is a finding, key "acceptance-not-user-flow", of kind "other".'
+) + TESTS_JUDGED
 # A spec that names its own acceptance check as the user flow (lead decision 2026-12-08, I42): an
 # acceptance entry {"test", "name", "user-flow": true} says that check, which the repository
 # already has, is the item's user-flow acceptance test (the canary's spec adds no other file, so
@@ -740,6 +766,7 @@ def _named_steps(mode: str, checks: Sequence[str], by_hand: bool = False) -> str
         + ". When the repository does not have it yet, write it. "
         + OWN_TESTS
         + run
+        + f" {INTERNALS_GO} {TEST_RULES_WIN}"
     )
     first = "Build what the spec asks." if mode == BUILD else "Fix what the findings ask."
     return (
@@ -755,7 +782,7 @@ def _named_steps(mode: str, checks: Sequence[str], by_hand: bool = False) -> str
 def _named_review(checks: Sequence[str], by_hand: bool = False) -> str:
     confirm = (
         "Confirm only that it exists, that it goes through the user's flow and that it would "
-        "fail without the change and passes with it. If one of these does not hold, "
+        "fail if the outcome were lost and passes now. If one of these does not hold, "
         'that is a finding, key "acceptance-not-user-flow", of kind "other". ' + BY_HAND
         if by_hand
         else "Confirm only that the repository's CI runs it on this head (trace it to "
@@ -767,31 +794,29 @@ def _named_review(checks: Sequence[str], by_hand: bool = False) -> str:
         + ", ".join(checks)
         + ". Take it as the change's acceptance test as the spec states: do not ask for "
         "another test, and do not raise that it checks more than this item or checks it "
-        "generically. " + confirm
+        "generically. " + confirm + TESTS_JUDGED
     )
 
 
 # The same in a review of the commits since the last one (T2): only a gap those commits made.
 USER_FLOW_SINCE = (
     "If the commits since that review remove, weaken or stop CI from running the acceptance "
-    'test of the spec\'s user flow, that is a finding, key "acceptance-not-user-flow", of kind '
-    '"other"; a gap they did not make is not this review\'s.'
-)
+    "test of the spec's user flow, so that no test would fail if the outcome were lost, that is a "
+    'finding, key "acceptance-not-user-flow", of kind "other"; a gap they did not make is not '
+    "this review's."
+) + TESTS_NO_FINDING
 
 # Both on a by-hand lane: the test is still judged, never whether CI runs it.
 _BY_HAND_REVIEW = (
-    "Confirm that the change's acceptance test exists, that it exercises the user flow the spec "
-    "states (what a user or caller does and sees, through the system's real entry point) and "
-    "asserts that outcome, not implementation details (private functions, internal call order, "
-    "mocks of the code under test), and that it would fail without the change. If no test does, "
-    'or the test only checks internals, that is a finding, key "acceptance-not-user-flow", of '
-    'kind "other". '
-) + BY_HAND
+    _TEST_ASKED + ". If no test does, or the test only checks internals, that is a finding, key "
+    f'"acceptance-not-user-flow", of kind "other". {BY_HAND}'
+) + TESTS_JUDGED
 _BY_HAND_SINCE = (
     "If the commits since that review remove or weaken the acceptance test of the spec's user "
-    'flow, that is a finding, key "acceptance-not-user-flow", of kind "other"; a gap they did '
-    "not make is not this review's. "
-) + BY_HAND
+    "flow, so that no test would fail if the outcome were lost, that is a finding, key "
+    '"acceptance-not-user-flow", of kind "other"; a gap they did not make is not this review\'s. '
+    + BY_HAND
+) + TESTS_NO_FINDING
 
 
 def user_flow_rule(since: bool, checks: Sequence[str], by_hand: bool) -> str:
@@ -875,7 +900,7 @@ CLASS_RULE = (
     "same thing; another entry point or caller; another failure or early-exit branch), and fix "
     "all of them in this round. Prefer one rule that covers the class (an allowlist of what may "
     "pass, a check at the single place every path goes through) over a check per case. The "
-    "acceptance test covers the class: the case the finding names and each other one you found. "
+    "acceptance test covers the class, by one case at most, never a case or a file per instance. "
     "In your answer for the finding, name the other instances you found, or say there are none."
 )
 
@@ -4732,8 +4757,8 @@ class Launcher:
         if not isinstance(spec.get("outcome"), str) or not spec["outcome"].strip():
             spec["outcome"] = asked
         # Acceptance tests as named, without the user-flow flag: a model cannot designate an
-        # existing test as already proving the flow (`named_checks`); the build writes the
-        # user-flow test that fails on the base (I123), and the review judges it.
+        # existing test as already proving the flow (`named_checks`); the build looks at the one
+        # there, changes it or writes one (BUILD_STEPS), and the review judges it.
         tests = spec.get("acceptance")
         if isinstance(tests, list):
             spec["acceptance"] = [

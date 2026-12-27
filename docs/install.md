@@ -370,8 +370,9 @@ the default. Left empty it adopts levels up to 9: rules level 10 (a decision sta
 sy-fix-diff-hold-auto-direct) is adopted only when the setting names 10, once every kernel and
 worker image that may run its items reads it. **The evidence is CI (owner intent I123).** From the release that carries it the worker runs no
 proof of its own (T1's `proof` container and its `unproven` outcome are gone): a build or fix
-runs the project's tests as its own practice, writes the user-flow test that proves the item's
-outcome into the repository's CI, and pushes; the pull request's CI is the evidence. A lane
+runs the project's tests as its own practice, sees that a user-flow test in the repository's CI
+proves the item's outcome (the flow's existing test, changed by a case at most; a new file only
+for a new flow), and pushes; the pull request's CI is the evidence. A lane
 file that still declares `proof = {...}` on a `[[repositories]]` entry keeps loading (the key
 is read and ignored): drop it after the install. Rebuild every lane's worker image on that
 release (the Job is clone, agent and push again). A Job still running an image from before

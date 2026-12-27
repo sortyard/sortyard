@@ -95,7 +95,7 @@ def test_case_1_by_hand_briefs_say_a_person_runs_the_test_and_ask_for_no_ci_run(
     assert "reproduce the failed checks here" in told["fix-checks"]
     # The review still judges the test itself, and the fix's review a test the fix weakened.
     review = told["review"]
-    assert "exists" in review and "user" in review and "fail without the change" in review
+    assert "user" in review and "fail if the outcome were lost" in review
     for kind in ("review", "fix-diff"):
         assert 'key "acceptance-not-user-flow"' in told[kind]
     assert "remove or weaken the acceptance test" in told["fix-diff"]

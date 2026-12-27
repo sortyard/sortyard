@@ -66,7 +66,7 @@ def test_a_missing_file_in_its_own_clone_is_a_failed_build_never_a_wait(
             assert len(builds) == 2
             # CASE 3: the build brief says the spec's acceptance test files are the build's.
             text = builds[0]["text"]
-            assert "Acceptance test files named in the spec are written by the build" in text
+            assert "file the spec names that is not there yet is the build's to write" in text
             # What it committed (the head the credential guard checked) was pushed, and the
             # rebuild starts from it, told the path to write.
             pushed = remote_head(w.bare, builds[0]["branch"])
