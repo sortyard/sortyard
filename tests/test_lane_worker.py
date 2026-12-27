@@ -66,7 +66,6 @@ from sortyard.lane.worker import (
     STAGE_LABEL,
     STATE_DIR,
     STATE_ENV,
-    TEST_RULES_WIN,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
     USER_FLOW_REVIEW,
@@ -110,6 +109,7 @@ from tests.worker_harness import git as worker_git
 
 TENANT = "acme"
 HEAD = "ab" * 20
+RULES_WIN = "AGENTS.md or CLAUDE.md, as the base branch has it, has rules on tests, they win over"
 SPEC = {"outcome": "the widget counts to ten", "acceptance": ["tests/test_widget.py"]}
 LANE_SECRET_VALUE = "the-lane-secret-value-no-one-reads"
 AGENTS = {"build": ["agent", "--build"], "fix": ["agent", "--fix"], "review": ["reviewer"]}
@@ -1308,7 +1308,7 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert "Review the change on" in full["text"] and "verify" not in full["text"]
     assert '{"verdict":"approve"' in full["text"]
     assert USER_FLOW_REVIEW in full["text"] and "CI step that selects it" in full["text"]
-    for said in ("no new test is no finding", "Removing a test of internals", TEST_RULES_WIN):
+    for said in ("no new test is no finding", "Removing a test of internals", RULES_WIN):
         assert said in full["text"]
     assert USER_FLOW_REVIEW not in verify["text"]
     assert "A verify round of commit" in verify["text"] and HEAD in verify["text"]
@@ -2638,7 +2638,7 @@ def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_
         "say so in your answer and write none",
         "by one case at most; write a new test file only when the flow is new",
         "fail on the base branch",
-        TEST_RULES_WIN,
+        RULES_WIN,
         "4. Commit",
     ]
     assert [steps.index(s) for s in order] == sorted(steps.index(s) for s in order)

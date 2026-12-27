@@ -58,14 +58,14 @@ def test_a_review_takes_the_check_the_spec_names_as_its_user_flow_acceptance_tes
             mine, other = _briefs(w, "ITEM-1"), _briefs(w, "ITEM-2")
             review = mine["review"]["text"]
             assert "The spec names its user-flow acceptance test: check.sh." in review, review
-            assert "do not ask for another test" in review, review
-            assert "CI step that runs it" in review, review
+            assert "do not ask for another test" in review and "CI step that runs it" in review
+            assert "If it would not fail then, or CI does not run it" in review, review
             assert "Of the change's tests, ask one question" not in review, review
             for mode in ("build", "fix"):  # run the named check; write no acceptance test
                 text = mine[mode]["text"]
                 assert "3. Run the item's acceptance test: the spec names it" in text, text
                 assert "check.sh" in text and "add no other test" in text, text
-                assert "See that a test holds" not in text, text
+                assert "write the named file only when the flow is new" in text, text
             # A spec without the mark is reviewed under I123 as before.
             assert "Of the change's tests, ask one question" in other["review"]["text"]
             assert "The spec names its user-flow" not in other["review"]["text"]

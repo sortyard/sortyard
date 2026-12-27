@@ -491,14 +491,16 @@ TEST_RULES_WIN = (
     "tests, they win over what this brief says of tests."
 )
 INTERNALS_GO = "Remove a test that only checks the internals of what you change along with them."
-_TEST_FIRST = (
+_FLOW_FIRST = (
     "look first for the test the repository already has for the user flow the spec states. When "
-    "a test there already holds the outcome, say so in your answer and write none. Otherwise "
-    "change that test, by one case at most; write a new test file only when the flow is new. "
+    "a test there already holds the outcome, say so in your answer and write none: it is then the "
+    "item's acceptance test, whatever file the spec names. Otherwise change that test, by one "
+    "case at most; write {file} only when the flow is new. "
     + INTERNALS_GO
     + " The test is minimal: what a user or caller does and what they get, through the product's "
     "real entry point (an API request, a CLI command, a console view), not the code's internals. "
 )
+_TEST_FIRST = _FLOW_FIRST.format(file="a new test file")
 ACCEPTANCE = (
     _TEST_FIRST + "It is in the repository's test suite so its CI runs it. A test you change or "
     "write must fail on the base branch and pass with your change: run it against both here. "
@@ -510,8 +512,8 @@ PUSH = (
 # A build never waits on a file in its own clone (sy-build-own-clone-not-dependency): a build
 # waited 2h+ on missing-dependency for the spec's own acceptance test, which it was to write.
 OWN_TESTS = (
-    "An acceptance test file the spec names that is not there yet is the build's to write: a file "
-    "inside your clone is never a missing dependency."
+    "An acceptance test file the spec names that is not there yet is the build's to write, when "
+    "the flow is new: a file inside your clone is never a missing dependency."
 )
 BUILD_STEPS = (
     "Work in four steps. 1. Build what the spec asks. 2. Test: "
@@ -670,8 +672,9 @@ def stop_when_done(mode: str, checks: Sequence[str], by_hand: bool = False) -> s
         )
     if by_hand:
         rule += (
-            " An acceptance test this container cannot run does not count here: write it, say in "
-            "your answer that it was not run, and end when the rest holds."
+            " An acceptance test this container cannot run does not count here: say in your "
+            "answer that it was not run, and end when the rest holds. Step 3 alone says whether to "
+            "write one."
         )
     return rule
 
@@ -707,16 +710,13 @@ DOCTRINE_SAID = {
 # What a full review checks of the change's tests (owner intent I123): the evidence the item's
 # outcome holds is a test in CI, and only a test of the stated user flow shows it. The test may
 # be an old one: a review asks for no more tests than that (sy-tests-do-not-pile-up).
-TESTS_NO_FINDING = (
-    " That the change has no new test is no finding. Asking for more cases, variants or a "
-    "stricter stand-in is no finding, unless the test as it stands passes with the outcome "
-    "broken. Removing a test of internals, or one another test makes needless, is no finding and "
-    f"not out of scope. {TEST_RULES_WIN} Security findings are not touched by this."
-)
 TESTS_JUDGED = (
-    ' These are findings too, of kind "other": a test of internals, or with mocks of the '
-    "repository's own code, that this change adds; and a new test file it adds beside one for "
-    "the same flow." + TESTS_NO_FINDING
+    ' These are findings too, of kind "other", when the commits under review add them: a test of '
+    "internals, or with mocks of the repository's own code; and a new test file beside one for "
+    "the same flow. That the change has no new test is no finding. Asking for more cases, "
+    "variants or a stricter stand-in is no finding, unless the test as it stands passes with the "
+    "outcome broken. Removing a test of internals, or one another test makes needless, is no "
+    f"finding and not out of scope. {TEST_RULES_WIN} Security findings are not touched by this."
 )
 _TEST_ASKED = (
     "Of the change's tests, ask one question: would a test that is there, old or new, fail if the "
@@ -734,8 +734,8 @@ USER_FLOW_REVIEW = (
 # acceptance entry {"test", "name", "user-flow": true} says that check, which the repository
 # already has, is the item's user-flow acceptance test (the canary's spec adds no other file, so
 # its check.sh is it). The build and the fix run it and add no other test; the review takes it
-# as the acceptance test and asks only that CI runs it on this head. Not a waiver of I123: a spec
-# without the mark gets USER_FLOW_REVIEW.
+# as the acceptance test and asks only that CI runs it on this head and that it would fail if the
+# outcome were lost. Not a waiver of I123: a spec without the mark gets USER_FLOW_REVIEW.
 NAMED_FLAG = "user-flow"
 
 
@@ -754,19 +754,20 @@ def named_checks(spec: Mapping[str, Any]) -> list[str]:
 
 def _named_steps(mode: str, checks: Sequence[str], by_hand: bool = False) -> str:
     """The build's or the fix's four steps when the spec names its own user-flow check: step 3
-    runs that check instead of writing an acceptance test (I123's step for any other spec)."""
+    runs that check; one that is not there is written only when no test has its flow."""
     run = (
-        " Make it pass with your change; add no other test for it. " + BY_HAND_RUN
+        " Make that test pass with your change; add no other test for it. " + BY_HAND_RUN
         if by_hand
-        else " Run it here against your change and make it pass; add no other test for it."
+        else " Run that test here against your change and make it pass; add no other test for it."
     )
     named = (
         "the spec names it: "
         + ", ".join(checks)
-        + ". When the repository does not have it yet, write it. "
+        + ". When the repository does not have it yet, "
+        + _FLOW_FIRST.format(file="the named file")
         + OWN_TESTS
         + run
-        + f" {INTERNALS_GO} {TEST_RULES_WIN}"
+        + f" {TEST_RULES_WIN}"
     )
     first = "Build what the spec asks." if mode == BUILD else "Fix what the findings ask."
     return (
@@ -786,15 +787,19 @@ def _named_review(checks: Sequence[str], by_hand: bool = False) -> str:
         'that is a finding, key "acceptance-not-user-flow", of kind "other". ' + BY_HAND
         if by_hand
         else "Confirm only that the repository's CI runs it on this head (trace it to "
-        "the CI step that runs it) and that the change makes it pass. If CI does not run it, "
+        "the CI step that runs it), that the change makes it pass and that it would fail if the "
+        "outcome were lost. If it would not fail then, or CI does not run it, "
         'that is a finding, key "acceptance-not-user-flow", of kind "other".'
     )
     return (
         "The spec names its user-flow acceptance test: "
         + ", ".join(checks)
-        + ". Take it as the change's acceptance test as the spec states: do not ask for "
-        "another test, and do not raise that it checks more than this item or checks it "
-        "generically. " + confirm + TESTS_JUDGED
+        + ". Take it as the change's acceptance test as the spec states (when it is not there "
+        "and a test the repository has for the same flow holds the outcome, take that one): do "
+        "not ask for another test, and do not raise that it checks more than this item, or "
+        "checks it generically while it would fail if the outcome were lost. "
+        + confirm
+        + TESTS_JUDGED
     )
 
 
@@ -804,7 +809,7 @@ USER_FLOW_SINCE = (
     "test of the spec's user flow, so that no test would fail if the outcome were lost, that is a "
     'finding, key "acceptance-not-user-flow", of kind "other"; a gap they did not make is not '
     "this review's."
-) + TESTS_NO_FINDING
+) + TESTS_JUDGED
 
 # Both on a by-hand lane: the test is still judged, never whether CI runs it.
 _BY_HAND_REVIEW = (
@@ -816,7 +821,7 @@ _BY_HAND_SINCE = (
     "flow, so that no test would fail if the outcome were lost, that is a finding, key "
     '"acceptance-not-user-flow", of kind "other"; a gap they did not make is not this review\'s. '
     + BY_HAND
-) + TESTS_NO_FINDING
+) + TESTS_JUDGED
 
 
 def user_flow_rule(since: bool, checks: Sequence[str], by_hand: bool) -> str:
@@ -2309,6 +2314,7 @@ def brief(
                 "blocks the merge)."
             )
             + _since_rule(detail.get("since"), made)
+            + TESTS_JUDGED
             if verify
             else f"Review the change on {made['branch']} against {work.base} and the spec."
             + (_diff_rule(str(since), work.base) if diff_only else "")
