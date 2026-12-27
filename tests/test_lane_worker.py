@@ -109,6 +109,7 @@ from tests.worker_harness import git as worker_git
 
 TENANT = "acme"
 HEAD = "ab" * 20
+RULES_WIN = "AGENTS.md or CLAUDE.md, as the base branch has it, has rules on tests, they win over"
 SPEC = {"outcome": "the widget counts to ten", "acceptance": ["tests/test_widget.py"]}
 LANE_SECRET_VALUE = "the-lane-secret-value-no-one-reads"
 AGENTS = {"build": ["agent", "--build"], "fix": ["agent", "--fix"], "review": ["reviewer"]}
@@ -1306,9 +1307,9 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert verify["recorded"] == ["k1", "k2"]
     assert "Review the change on" in full["text"] and "verify" not in full["text"]
     assert '{"verdict":"approve"' in full["text"]
-    # I123: the full review confirms the acceptance test exercises the stated user flow.
-    assert USER_FLOW_REVIEW in full["text"] and "acceptance-not-user-flow" in full["text"]
-    assert "CI step that selects it" in full["text"]
+    assert USER_FLOW_REVIEW in full["text"] and "CI step that selects it" in full["text"]
+    for said in ("no new test is no finding", "Removing a test of internals", RULES_WIN):
+        assert said in full["text"]
     assert USER_FLOW_REVIEW not in verify["text"]
     assert "A verify round of commit" in verify["text"] and HEAD in verify["text"]
     assert "Do not review the whole diff again" in verify["text"]
@@ -2627,22 +2628,23 @@ def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_
     for made in (proven, plain):
         assert "proof" not in made and "proof_run" not in made
         assert BUILD_STEPS in made["text"] and FIX_STEPS not in made["text"]
-    # The four steps of I123, in order: build, test here, a user-flow test CI runs, commit.
+    # The four steps of I123, in order; the flow's existing test first, none where one holds it.
     steps = proven["text"]
     order = [
         "1. Build",
         "2. Test",
         "never a deployed environment",
-        "3. Write the item's acceptance test",
-        "user flow",
+        "3. See that a test holds the item's outcome: look first for the test the repository",
+        "say so in your answer and write none",
+        "by one case at most; write a new test file only when the flow is new",
         "fail on the base branch",
+        RULES_WIN,
         "4. Commit",
     ]
     assert [steps.index(s) for s in order] == sorted(steps.index(s) for s in order)
     for made in (answering, old):
         assert FIX_STEPS in made["text"] and BUILD_STEPS not in made["text"]
-        assert "1. Fix" in made["text"] and "user flow" in made["text"]
-        assert "when it is missing or falls short, add or change it" in made["text"]
+        assert "1. Fix" in made["text"] and "look first for the test" in made["text"]
     assert answering["answers"] == [{"key": "naming"}, {"key": "leak", "kind": "security"}]
     assert ANSWER_RULE in answering["text"] and "conflicts-with" in answering["text"]
     assert "outcomes" not in answering["finding"] and "outcomes" not in answering["text"]

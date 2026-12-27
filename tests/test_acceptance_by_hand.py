@@ -19,7 +19,7 @@ from sortyard.kernel.capabilities import CapabilityError, load
 from sortyard.lane.jobs import BRIEF_KEY
 from sortyard.lane.worker import Work, WorkerConfig, job_name
 from tests.test_brief_local_checks import CHECKED, LaneWorld, lane_text
-from tests.test_lane_worker import AGENTS, HEAD, SPEC, TENANT, call, world
+from tests.test_lane_worker import AGENTS, HEAD, RULES_WIN, SPEC, TENANT, call, world
 
 SENTENCE = (
     "This repository's CI does not run the named test, by the project's decision; a person runs "
@@ -83,21 +83,21 @@ def test_case_1_by_hand_briefs_say_a_person_runs_the_test_and_ask_for_no_ci_run(
 ) -> None:
     told = briefs('acceptance = "by-hand"', spec, CHECKED)
     for kind, text in told.items():
-        assert text.count(SENTENCE) == 1, kind
-        assert of_ci(text) == [], kind
+        assert text.count(SENTENCE) == 1 and of_ci(text) == [], kind
+        assert (RULES_WIN in text) == (kind != "spec"), kind
     # The build and the fix run it when they can, and do not stop when they cannot.
     for kind in ("build", "fix", "fix-checks"):
         assert "install the project and run its own checks and tests" in told[kind]
-        assert "Run it here when this container can." in told[kind]
-        assert "say so in your answer: that is no reason to stop" in told[kind]
-        assert "An acceptance test this container cannot run does not count here" in told[kind]
+        assert "When it cannot, say so in your answer: that is no reason to stop" in told[kind]
+        assert "cannot run does not count here: say in your answer that it was" in told[kind]
+        assert "look first for the test" in told[kind] and "write it" not in told[kind]
         assert "every local check (`ruff check .`, `mypy src tests`) pass" in told[kind]
     assert "reproduce the failed checks here" in told["fix-checks"]
     # The review still judges the test itself, and the fix's review a test the fix weakened.
-    review = told["review"]
-    assert "exists" in review and "user" in review and "fail without the change" in review
+    assert "fail if the outcome were lost" in told["review"]
     for kind in ("review", "fix-diff"):
         assert 'key "acceptance-not-user-flow"' in told[kind]
+        assert "a new test file beside one for the same flow" in told[kind]
     assert "remove or weaken the acceptance test" in told["fix-diff"]
 
 
@@ -106,10 +106,9 @@ def test_case_2_without_the_setting_or_with_ci_every_brief_is_as_before(
     spec: dict[str, Any],
 ) -> None:
     plain = briefs("", spec)
-    assert briefs('acceptance = "ci"', spec) == plain
-    assert all("by the project's decision" not in text for text in plain.values())
-    assert "CI on the pull request is the evidence." in plain["build"]
-    assert "CI on the pull request is the evidence." in plain["fix"]
+    assert briefs('acceptance = "ci"', spec) == plain and "project's decision" not in str(plain)
+    assert all((RULES_WIN in text) == (kind != "spec") for kind, text in plain.items())
+    assert all("CI on the pull request is the evidence." in plain[k] for k in ("build", "fix"))
     for kind in ("build", "fix", "fix-checks"):
         assert (
             "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
@@ -127,6 +126,7 @@ def test_case_2_without_the_setting_or_with_ci_every_brief_is_as_before(
     # The rule of CASE 1 sees every one of these asks.
     assert all(of_ci(plain[kind]) for kind in plain)
     assert "CI does not run it, that is a finding" in plain["review"]
+    assert "a new test file beside one for the same flow" in plain["fix-diff"]
     assert "remove, weaken or stop CI from running the acceptance test" in plain["fix-diff"]
     assert "that its CI runs>" in plain["spec"]
 
