@@ -224,7 +224,8 @@ function JobLog({ ws, itemId, job }: { ws: string; itemId: string; job: Run }) {
       {incomplete && <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">{incomplete}</p>}
       {log.lost && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">The connection was lost. Trying again…</p>}
       {log.lines.length === 0 ? (
-        <p>{running && live ? "This Job has written nothing yet." : live ? "No line of this Job is in yet." : "This Job wrote nothing."}</p>
+        // Not "it wrote nothing yet": the lines of some stages' Jobs are kept only once the Job has ended.
+        <p>{live ? "No line of this Job is in yet." : "This Job wrote nothing."}</p>
       ) : (
         <>
           <div className="flex min-w-0 flex-wrap items-center gap-2">

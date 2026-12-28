@@ -44,10 +44,11 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-/** The pull request a stay names: the one it worked on, or the one a withdrawn item left. */
+/** The pull request a stay names: the one an item ended with, as read when it ended (the stay may
+ * still carry an earlier one), else the one it worked on. */
 function pullIn({ detail }: Run): number | undefined {
   const left = detail.left_open as { pull_number?: unknown } | null | undefined;
-  return [detail.pull, left?.pull_number].find((n): n is number => Number.isInteger(n));
+  return [left?.pull_number, detail.pull].find((n): n is number => Number.isInteger(n));
 }
 
 /** The pull request of the newest run that has one. */

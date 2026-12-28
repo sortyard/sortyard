@@ -138,8 +138,9 @@ holds the registry and the schema equal.
     version once.
   - **Log** (`/console/items/<id>/log`, `?job=<dispatch>` for one Job; without it the newest, which
     the address then names) shows the kept log of one Job, of any stage that runs one, with find, wrap,
-    copy and Jump to end. It follows a log until the log itself has ended, also after its run was left; scrolling up
-    stops that and Jump to end resumes it. A lost connection is tried again, later each time. A log that
+    copy and Jump to end. It follows a log until the log itself has ended, also after its run was
+    left (the lines of a spec, design, draft or delivery review Job are kept only once it has ended);
+    scrolling up stops that and Jump to end resumes it. A lost connection is tried again, later each time. A log that
     is incomplete, cut at the storage cap, or still missing its last lines says so.
   - Findings, eval runs and decisions are still classic views, linked above the screen.
 - **Banners** ([`Banners`](../../../console/src/shell/Banners.tsx)): a break-glass session (its role
