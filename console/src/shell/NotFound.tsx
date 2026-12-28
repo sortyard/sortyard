@@ -1,19 +1,28 @@
 import type { ReactNode } from "react";
+import { cn } from "../lib";
 import { lastPage } from "./session";
 import { screenPath } from "./routes";
 import { Mark } from "./Unavailable";
 
 /** A link to an address of the console, opened in place unless the person asks for a new tab. */
-export function PageLink({ path, onOpen, children }: { path: string; onOpen: (path: string) => void; children: ReactNode }) {
+export function PageLink({ path, onOpen, children, current = false, className }: {
+  path: string;
+  onOpen: (path: string) => void;
+  children: ReactNode;
+  /** The link is to the page open now. */
+  current?: boolean;
+  className?: string;
+}) {
   return (
     <a
       href={path}
+      aria-current={current ? "page" : undefined}
       onClick={(e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey) return;
         e.preventDefault();
         onOpen(path);
       }}
-      className="inline-flex min-h-11 min-w-11 items-center underline"
+      className={cn("inline-flex min-h-11 min-w-11 items-center underline", className)}
     >
       {children}
     </a>

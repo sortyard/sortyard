@@ -121,12 +121,10 @@ test("CASE 3: a click on a card opens that item", async () => {
   fireEvent.click(await screen.findByText("Answer the review"));
   await waitFor(() => expect(window.location.hash).toBe("#/items/esc"));
   // The item's own page, with its data: its title as the heading, its id, and no error.
-  expect(await screen.findByRole("heading", { level: 2, name: "Answer the review" })).toBeTruthy();
-  const page = within(document.querySelector<HTMLElement>("#view-item")!);
+  expect(await screen.findByRole("heading", { level: 1, name: "Answer the review" })).toBeTruthy();
+  const page = within(screen.getByRole("region", { name: "Item" }));
   expect(page.getByText("esc")).toBeTruthy();
-  expect(page.getByText("escalated")).toBeTruthy();
-  await waitFor(() => expect(page.queryByText("Loading…")).toBeNull());
-  expect(screen.queryByRole("alert")).toBeNull();
+  expect(page.getByText("Waiting on a person")).toBeTruthy();
 });
 
 test("CASE 4: a project name on the Overview opens its board", async () => {

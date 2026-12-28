@@ -140,3 +140,90 @@ export const ANSWERS: Readonly<Record<string, AnswerWords>> = {
   "add-to-set": answer("Add the need to the lane's set"),
   proceed: answer("Proceed without it"),
 };
+
+/** What is left until a limit runs out: "52 min left", "Past its limit". No limit is said as such. */
+export function timeLeft(deadline: string | null, now: Date = new Date()): string {
+  if (deadline === null) return "No time limit";
+  const left = Date.parse(deadline) - now.getTime();
+  if (Number.isNaN(left)) return "Time left not known";
+  if (left <= 0) return "Past its time limit";
+  return left < MINUTE ? "Under 1 min left" : `${duration(left)} left`;
+}
+
+/** "14:02:09": the time of a log line. */
+export function clockTime(at: string): string {
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? "" : [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+// ---- What happened to an item: one sentence for each event of its timeline.
+
+const OUTCOMES: Readonly<Record<string, string>> = {
+  ready: "Everything it needs is there.",
+  prerequisite: "It waits for an item it is blocked by.",
+  gap: "Something it needs is missing.",
+  dispatched: "It got a slot.",
+  built: "The change was built.",
+  capacity: "The model accounts had no room.",
+  "missing-dependency": "The work found something it needs missing.",
+  unrunnable: "The work could not be run.",
+  green: "The checks passed.",
+  red: "The checks failed.",
+  "red-on-base": "The checks fail on the base branch too.",
+  "dependency-unavailable": "CI was not available.",
+  approved: "The review approved the change.",
+  findings: "The review has findings.",
+  moved: "The change moved on, so it is looked at again.",
+  fixed: "The findings were fixed.",
+  replied: "The findings were answered without a change.",
+  "checks-green": "The checks passed without a fix.",
+  conflict: "The change conflicts with the base branch.",
+  unreviewed: "The change has a part that was not reviewed.",
+  merged: "The change was merged.",
+  closed: "What it waited on is there.",
+  operational: "What it waited on works again.",
+  answered: "The question was answered.",
+};
+
+// The answers the decision policy gives by itself, beside those of a person (ANSWERS).
+const DECIDED: Readonly<Record<string, string>> = { resume: "Go on", rebuild: "Build again", escalate: "Ask a person" };
+
+const EVENTS: Readonly<Record<string, string>> = {
+  start: "The item was admitted.",
+  limit: "Its time limit ran out.",
+  rounds: "It used all the rounds it may take.",
+  "no-progress": "The work came back with nothing changed.",
+  "output-unavailable": ASK_CAUSES["output-unavailable"],
+  unreviewed: OUTCOMES.unreviewed,
+  amend: "The item was changed.",
+  answer: "A person answered.",
+};
+
+const said = (words: Readonly<Record<string, string>>, key: unknown): string | undefined =>
+  typeof key === "string" && Object.hasOwn(words, key) ? words[key] : undefined;
+const answerOf = (given: unknown): string | undefined => {
+  const name = given !== null && typeof given === "object" ? (given as { answer?: unknown }).answer : given;
+  return said(DECIDED, name) ?? (typeof name === "string" && Object.hasOwn(ANSWERS, name) ? ANSWERS[name].button : undefined);
+};
+
+/** An event in words. One that has none here says only that something happened, never its raw name. */
+export function eventWords(name: string, facts: Readonly<Record<string, unknown>>): string {
+  if (name === "outcome") return said(OUTCOMES, facts.outcome) ?? said(ASK_CAUSES, facts.outcome) ?? "This step ended.";
+  if (name === "decision" || name === "request") {
+    const answer = answerOf(facts[name]);
+    if (name === "decision") return answer ? `Decided: ${answer}.` : "A decision was made.";
+    return answer ? `A person asked: ${answer}.` : "A person sent a request.";
+  }
+  if (name === "escalation") {
+    if (facts.person_must_answer === true) return "A person was asked.";
+    return "job_cleanup_refused" in facts ? "Its finished Jobs could not be cleaned up." : "It was reported as waiting.";
+  }
+  return said(EVENTS, name) ?? said(ASK_CAUSES, name) ?? "The item moved on.";
+}
+
+/** The workflow an item runs on for its life (its pinned state table). */
+export function workflowWords(pinned: { scope: string; version: number | null } | null | undefined): string {
+  if (!pinned) return "Workflow version not recorded";
+  if (pinned.scope === "default" || pinned.version === null) return "Workflow: the one Sortyard ships";
+  return `Workflow: the ${pinned.scope === "project" ? "project" : "workspace"}'s version ${pinned.version}`;
+}
