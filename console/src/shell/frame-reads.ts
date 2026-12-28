@@ -19,10 +19,12 @@ export interface Drain {
   reason?: string;
 }
 
-/** Counts up each time the frame should read again, only while the page is visible. */
-export function useRefresh(workspaceId: string): number {
+/** Counts up each time the frame should read again, only while the page is visible and the frame
+ * reads at all (`on`). */
+export function useRefresh(workspaceId: string, on: boolean): number {
   const [tick, setTick] = useState(0);
   useEffect(() => {
+    if (!on) return;
     let last = Date.now();
     let soon: ReturnType<typeof setTimeout> | undefined;
     let again: ReturnType<typeof setTimeout> | undefined;
@@ -71,26 +73,54 @@ export function useRefresh(workspaceId: string): number {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [workspaceId]);
+  }, [workspaceId, on]);
   return tick;
 }
 
-/** The latest answer of a read made again whenever `deps` change; null until it answers, and after
- * it fails. An older read never replaces a newer one's answer. */
-function useQuietRead<T>(read: (() => Promise<T>) | null, deps: unknown[]): T | null {
-  const [value, setValue] = useState<T | null>(null);
-  const turn = useRef(0);
+type Settled<T> = { value: T } | { error: unknown } | null;
+
+/** Makes a read, and makes it again on each new `turn`, one at a time: a read under way settles
+ * first and is then made once more, so refreshes that come faster than the answers never lose one.
+ * With no read (null) it settles as null, and an answer still on its way is dropped, as it is when
+ * `key` (whose read it is) changes. */
+export function useRead<T>(read: (() => Promise<T>) | null, key: string, turn: unknown, settle: (r: Settled<T>) => void): void {
+  const latest = useRef({ read, settle });
+  latest.current = { read, settle };
+  const underWay = useRef<{ again: boolean } | null>(null);
+  useEffect(
+    () => () => {
+      underWay.current = null;
+    },
+    [key],
+  );
   useEffect(() => {
-    const mine = ++turn.current;
-    const settle = (v: T | null) => {
-      if (turn.current === mine) setValue(v);
+    const go = () => {
+      const { read: now } = latest.current;
+      if (!now) return;
+      const mine = (underWay.current = { again: false });
+      const done = (r: Settled<T>) => {
+        if (underWay.current !== mine) return;
+        underWay.current = null;
+        latest.current.settle(r);
+        if (mine.again) go();
+      };
+      now().then(
+        (value) => done({ value }),
+        (error: unknown) => done({ error }),
+      );
     };
-    if (read) read().then(settle, () => settle(null));
-    else setValue(null);
-    return () => {
-      turn.current++;
-    };
-  }, deps);
+    if (!read) {
+      underWay.current = null;
+      settle(null);
+    } else if (underWay.current) underWay.current.again = true;
+    else go();
+  }, [key, turn, read === null]);
+}
+
+/** The latest answer of a read; null until it answers, and after it fails. */
+function useQuietRead<T>(read: (() => Promise<T>) | null, key: string, turn: unknown): T | null {
+  const [value, setValue] = useState<T | null>(null);
+  useRead(read, key, turn, (r) => setValue(r && "value" in r ? r.value : null));
   return value;
 }
 
@@ -104,14 +134,21 @@ export const useAskCount = (workspaceId: string, projects: ItemProject[] | null)
         );
         return lists.reduce((n, l) => n + l.asks.length, 0);
       }),
-    [workspaceId, projects],
+    workspaceId,
+    projects,
   );
 
-export const useDrain = (workspaceId: string, tick: number): Drain | null =>
-  useQuietRead(() => apiGet<Drain>(`${ws(workspaceId)}/drain`), [workspaceId, tick]);
+export const useDrain = (workspaceId: string, on: boolean, tick: number): Drain | null =>
+  useQuietRead(on ? () => apiGet<Drain>(`${ws(workspaceId)}/drain`) : null, workspaceId, tick);
 
-export const useSubscriptions = (workspaceId: string, tick: number): Subscription[] | null =>
-  useQuietRead(async () => {
-    const { items } = await apiGet<{ items: Subscription[] }>(`${ws(workspaceId)}/subscriptions`);
-    return Array.isArray(items) ? items : null;
-  }, [workspaceId, tick]);
+export const useSubscriptions = (workspaceId: string, on: boolean, tick: number): Subscription[] | null =>
+  useQuietRead(
+    on
+      ? async () => {
+          const { items } = await apiGet<{ items: Subscription[] }>(`${ws(workspaceId)}/subscriptions`);
+          return Array.isArray(items) ? items : null;
+        }
+      : null,
+    workspaceId,
+    tick,
+  );

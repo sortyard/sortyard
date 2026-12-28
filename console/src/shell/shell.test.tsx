@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import stylesheet from "../index.css?inline";
 import { CATALOG_ID } from "../catalog/registry";
 // Static imports: a dynamic import() inside a test is a module load at test time, which the vitest
 // mocker can fail ("chunk failed to load") on a loaded CI runner.
@@ -317,17 +318,18 @@ test("following an internal link opens its view, and an unknown route is reporte
 });
 
 test("a malformed URL fragment shows the no-view state, not a blank page", async () => {
-  mockApi();
+  const fn = mockApi();
   window.location.hash = "#/%E0%A4%A";
   render(<App />);
   await signIn();
-  await screen.findByText("operator");
   expect((await screen.findByRole("status")).textContent).toContain("There is no page at this address.");
-  expect(screen.getByRole("navigation", { name: "Main" })).toBeTruthy();
+  // A screen of its own: no frame around it, and none of the frame's reads.
+  expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull();
+  expect(fn.mock.calls.filter(([url]) => String(url).startsWith("/v1/workspaces/"))).toEqual([]);
   window.location.hash = "";
 });
 
-test("choosing a view clears a malformed fragment's no-view state", async () => {
+test("going Home from a malformed fragment clears its no-view state", async () => {
   // The view list has not answered yet when the late hashchange below arrives.
   const f = mockApi();
   const inner = f.getMockImplementation()!;
@@ -336,8 +338,7 @@ test("choosing a view clears a malformed fragment's no-view state", async () => 
   render(<App />);
   await signIn();
   await screen.findByRole("status");
-  expect(screen.getByRole("button", { name: "Home" }).getAttribute("aria-current")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Home" }));
+  fireEvent.click(screen.getByRole("link", { name: "Go to Home" }));
   // A hashchange still queued from setting the fragment arrives after the choice.
   fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByRole("status")).toBeNull();
@@ -350,7 +351,6 @@ test("a malformed fragment behind a recognised view prefix still shows the no-vi
   window.location.hash = "#/overview/%";
   render(<App />);
   await signIn();
-  await screen.findByText("operator");
   expect((await screen.findByRole("status")).textContent).toContain("There is no page at this address.");
   window.location.hash = "";
 });
@@ -434,60 +434,123 @@ test("a bind link's fragment is never routed: no API GET holds its notification 
 });
 
 // Every built-in view the package ships, as listViews answers them.
-const BUILTIN = Object.values(
-  import.meta.glob<{ id: string; title: string; spec: { route: string } }>("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }),
-);
+type View = { id: string; title: string; spec: { route: string; a2ui: { updateComponents?: { components: { component: string; text?: unknown }[] } }[] } };
+const BUILTIN = Object.values(import.meta.glob<View>("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }));
+// Two views a workspace saved: one that needs a run, and one whose route is the Inbox's plain address.
+const saved = (id: string, title: string, route: string) => ({
+  id,
+  title,
+  spec: {
+    route,
+    a2ui: [
+      { version: "1.0", createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+      { version: "1.0", updateComponents: { surfaceId: "s", components: [{ id: "root", component: "Heading", text: `${title} body`, level: 1 }] } },
+    ],
+  },
+});
+const VIEWS: View[] = [...BUILTIN, saved("audit", "Audit", "/audit/{run_id}"), saved("mail", "Mail", "/inbox")];
+// The first heading a view's own surface shows.
+const headingOf = (v: View) =>
+  v.spec.a2ui.flatMap((m) => m.updateComponents?.components ?? []).find((c) => c.component === "Heading" && typeof c.text === "string")!.text as string;
 
-test("CASE 1-3: the frame has Home, Inbox with its count, Views and Settings; today's pages and old addresses open; the unknown and the unreachable say so", async () => {
+/** The console's real stylesheet, as a 390 px wide phone applies it (jsdom's own window is 1024 px wide). */
+function onAPhone(check: () => void) {
+  const style = document.createElement("style");
+  style.textContent = stylesheet.replace(/@media \(width >= ([\d.]+)rem\)/g, (_, rem) => (Number(rem) * 16 <= 390 ? "@media all" : "@media not all"));
+  document.head.append(style);
+  try {
+    check();
+  } finally {
+    style.remove();
+  }
+}
+
+test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and Settings; today's pages and old addresses open; the unknown and the unreachable say so", async () => {
+  let role = "operator";
   let answerAsks = () => {};
   const asked = new Promise<void>((r) => (answerAsks = r));
+  let p2Reads = 0;
   const api = vi.fn(async (url: string) => {
     const path = String(url).replace("/v1/workspaces/ws-1", "");
-    if (url === "/v1/session") return Response.json({ ...SESSION, on_behalf_of: { kind: "human", id: "Ada" } });
-    if (path === "/views") return Response.json({ items: BUILTIN });
+    if (url === "/v1/session") return Response.json({ ...SESSION, role, on_behalf_of: { kind: "human", id: "Ada" } });
+    if (path === "/views") return Response.json({ items: VIEWS });
+    if (path === "/drain") return Response.json({ drained: true, started_at: "2026-12-20T14:02:00Z" });
     if (path === "/item-projects") return Response.json({ items: [{ project_id: "p1", counts: {} }, { project_id: "p2", counts: {} }] });
     const asks = /^\/projects\/(p1|p2)\/asks$/.exec(path);
-    // The Inbox count needs every project's answer: p2's comes later.
-    if (asks?.[1] === "p2") await asked;
+    // The Inbox count needs every project's answer: p2's first comes late, and a later one never.
+    if (asks?.[1] === "p2") await (p2Reads++ === 0 ? asked : new Promise(() => {}));
     if (asks) return Response.json({ asks: asks[1] === "p1" ? [{}, {}] : [{}] });
-    const view = BUILTIN.find((v) => path === `/views/${v.id}`);
+    const view = VIEWS.find((v) => path === `/views/${v.id}`);
     return view ? Response.json(view) : Response.json({}, { status: 404 });
   });
   vi.stubGlobal("fetch", api);
   setToken("sy_secret");
-  const at = async (address: string) => {
+  const load = (to: string) => {
     cleanup();
-    history.replaceState(null, "", address);
+    history.replaceState(null, "", to);
     render(<App />);
+  };
+  const at = async (to: string) => {
+    load(to);
     return within(await screen.findByRole("navigation", { name: "Main" }));
   };
+  const address = () => window.location.pathname + window.location.search;
+  const reads = () => api.mock.calls.map(([url]) => url);
   const unknown = () => screen.queryByText("There is no page at this address.");
   try {
-    // CASE 1: the bar's four entries, and no count until it is known.
+    // CASE 1: the bar's four entries at the bottom of the phone, and no count until it is known.
     const bar = await at("/console/");
-    for (const name of ["Home", "Inbox", "Views", "Settings"]) expect(bar.getByRole("button", { name })).toBeTruthy();
     expect(screen.getByText("Break-glass session as operator, for Ada")).toBeTruthy();
+    await screen.findByText(/Sortyard is drained/);
+    onAPhone(() => {
+      // Found by role, so only what the phone displays.
+      const entries = bar.getAllByRole("button");
+      expect(entries.map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Views", "Settings"]);
+      const place = getComputedStyle(entries[0].closest("aside")!);
+      expect([place.position, place.bottom]).toEqual(["fixed", "0px"]);
+      // Everything to tap in the frame is 44 px high, the time in the banner included.
+      expect(document.querySelector("button time")).toBeTruthy();
+      for (const tap of document.querySelectorAll("button, a, select, summary"))
+        expect(getComputedStyle(tap).minHeight, tap.outerHTML).toBe("44px");
+    });
+    // The frame reads again before the first count is in: that count still shows.
+    await waitFor(() => expect(p2Reads).toBe(1));
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    later.mockRestore();
+    await act(() => new Promise((r) => setTimeout(r, 20)));
     await act(async () => answerAsks());
     fireEvent.click(await bar.findByRole("button", { name: "Inbox 3 waiting" }));
-    expect(window.location.pathname).toBe("/console/inbox");
     expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
+    // The address alone names the screen: loaded again it is the Inbox, though a saved view has /inbox.
+    await at(address());
+    expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
+    const nav = await at("/console/inbox");
+    expect(await screen.findByRole("heading", { name: "Mail body" })).toBeTruthy();
 
-    // CASE 2: every view that needs no item is listed on the Views page, and opens from it.
-    for (const v of BUILTIN.filter((b) => !b.spec.route.includes("{item_id}"))) {
-      fireEvent.click(bar.getByRole("button", { name: "Views" }));
-      expect(window.location.pathname).toBe("/console/views");
+    // CASE 2: every view but those of an item is listed on the Views page, and shows its content from there.
+    await screen.findByRole("option", { name: "p1" });
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "p1" } });
+    for (const v of VIEWS.filter((b) => !b.spec.route.includes("{item_id}"))) {
+      fireEvent.click(nav.getByRole("button", { name: "Views" }));
       fireEvent.click(within(screen.getByRole("region", { name: "Classic views" })).getByRole("button", { name: v.title }));
-      expect(window.location.pathname).toBe(`/console/v/${v.id}`);
-      expect(screen.getByRole("region", { name: v.title }).id).toBe(`view-${v.id}`);
+      const shown = within(screen.getByRole("region", { name: v.title }));
+      if (v.id === "audit") {
+        fireEvent.change(await shown.findByLabelText("Run id"), { target: { value: "run/1" } });
+        fireEvent.click(shown.getByRole("button", { name: "Open" }));
+        expect(address()).toBe("/console/v/audit/run%2F1");
+      }
+      expect(await shown.findByRole("heading", { name: headingOf(v) }), v.id).toBeTruthy();
     }
-    fireEvent.click(bar.getByRole("button", { name: "Settings" }));
-    const pages = { Providers: "providers", Subscriptions: "subscriptions", "API keys": "api-keys", Workflows: "workflows", Notifications: "notifications", Access: "access", Usage: "usage" };
+    fireEvent.click(nav.getByRole("button", { name: "Settings" }));
+    const pages = { Providers: "providers", Subscriptions: "subscriptions", "API keys": "api-keys", Workflows: "workflows", Notifications: "notifications", Access: "access", Usage: "usage", Me: "me" };
     for (const [name, id] of Object.entries(pages)) {
       fireEvent.click(within(screen.getByRole("navigation", { name: "Settings" })).getByRole("button", { name }));
-      expect(window.location.pathname).toBe(`/console/settings/${id}`);
-      // Loading the address again shows the same page.
-      await at(window.location.pathname);
-      expect(within(await screen.findByRole("navigation", { name: "Settings" })).getByRole("button", { name }).getAttribute("aria-current")).toBe("page");
+      // Loading its address again shows the same page, as does the plain address.
+      for (const place of [address(), `/console/settings/${id}`]) {
+        await at(place);
+        expect(within(await screen.findByRole("navigation", { name: "Settings" })).getByRole("button", { name }).getAttribute("aria-current")).toBe("page");
+      }
     }
     for (const [old, region] of [
       ["/console/#/overview", "Home"],
@@ -495,20 +558,32 @@ test("CASE 1-3: the frame has Home, Inbox with its count, Views and Settings; to
       ["/console/decisions", "Decisions"],
       ["/console/#/v/runs/p1", "Runs"],
       ["/console/board/p1", "Board"],
-      ["/console/items/item-1", "Item"],
+      ["/console/items/item-1?tab=runs", "Item"],
     ]) {
       await at(old);
       expect(await screen.findByRole("region", { name: region }), old).toBeTruthy();
       expect(unknown(), old).toBeNull();
     }
 
-    // CASE 3: an unknown address leads to Home and to the last page; an API that is down says so.
-    await at("/console/settings/nothing");
+    // CASE 3: an unknown address leads to Home and to the last page as it was, from a screen without
+    // the frame and its reads; an API that is down says so.
+    api.mockClear();
+    load("/console/settings/nothing");
     expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Go to Home" }).getAttribute("href")).toBe("/console/");
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(reads()).toEqual(["/v1/session", "/v1/workspaces/ws-1/views"]);
+    expect(screen.getByRole("link", { name: "Go to Home" })).toBeTruthy();
     fireEvent.click(screen.getByRole("link", { name: "Go to the last page you visited" }));
-    expect(window.location.pathname).toBe("/console/items/item-1");
+    expect(address()).toBe("/console/items/item-1?tab=runs");
     expect(unknown()).toBeNull();
+    // A role the API refuses these reads is offered only what it can open, and nothing is read for it.
+    role = "filer";
+    api.mockClear();
+    const filer = await at("/console/");
+    expect(filer.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Home", "Settings"]);
+    fireEvent.click(filer.getByRole("button", { name: "Settings" }));
+    expect(within(screen.getByRole("navigation", { name: "Settings" })).getAllByRole("button").map((b) => b.textContent)).toEqual(["Me"]);
+    expect(reads()).toEqual(["/v1/session"]);
     cleanup();
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 503 })));
     render(<App />);

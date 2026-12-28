@@ -1,6 +1,6 @@
-import type { Session } from "../shell/session";
+import { canRead, type Session } from "../shell/session";
 
-// The Settings pages, each at its own address: /console/settings/<id>. `workspace` marks a page
+// The Settings pages, each at its own address (shell/routes.ts). `workspace` marks a page
 // about the whole workspace, which a person confined to one
 // project is not offered (its address still opens, read-only).
 export const SETTINGS_PAGES = [
@@ -11,7 +11,10 @@ export const SETTINGS_PAGES = [
   { id: "notifications", label: "Notifications", workspace: false },
   { id: "access", label: "Access", workspace: false },
   { id: "usage", label: "Usage", workspace: false },
+  { id: "me", label: "Me", workspace: false },
 ] as const;
 export type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
 
-export const settingsPages = (session: Session) => SETTINGS_PAGES.filter((p) => !p.workspace || session.project_id === null);
+/** The pages offered to this person. Me reads nothing, so every role has it. */
+export const settingsPages = (session: Session) =>
+  SETTINGS_PAGES.filter((p) => p.id === "me" || (canRead(session) && (!p.workspace || session.project_id === null)));

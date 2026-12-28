@@ -20,6 +20,12 @@ export interface Session {
   on_behalf_of?: { kind: string; id: string };
 }
 
+// The roles the API answers the console's reads for (sortyard.api.permissions: getView, listViews,
+// listProjectAsks, getDrain, listSubscriptions, streamEvents and every Settings page's reads). Any
+// other role (a filer, a service account) opens only what reads nothing.
+const READERS: ReadonlySet<string> = new Set(["admin", "operator", "viewer"]);
+export const canRead = (session: Session): boolean => READERS.has(session.role);
+
 export interface ItemProject {
   project_id: string;
   counts: Record<string, number>;
@@ -295,11 +301,19 @@ export async function fetchProjects(workspaceId: string): Promise<ItemProject[]>
 // /console/, so the address waits here, for one sign-in in this tab.
 const PLACE_KEY = "sortyard.place";
 
-// The console's root names no page: it is where the callback lands.
-const atFrontPage = (): boolean =>
-  /^\/console\/?$/.test(window.location.pathname) && consoleSegments()?.length === 0;
+/** The query of an address without what the sign-in callback put there. */
+function queryOf(url: URL): string {
+  if (!url.searchParams.has("sign_in_error")) return url.search;
+  const query = new URLSearchParams(url.search);
+  query.delete("sign_in_error");
+  return query.size ? `?${query}` : "";
+}
 
-/** An address's path and fragment when it may be kept: only under /console/, and never the secret
+// The console's root names no page: it is where the callback lands. With a query it is a place.
+const atFrontPage = (): boolean =>
+  /^\/console\/?$/.test(window.location.pathname) && consoleSegments()?.length === 0 && queryOf(new URL(window.location.href)) === "";
+
+/** An address's path, query and fragment when it may be kept: only under /console/, and never the secret
  * id of a bind link (its fragment, or `notify/<id>`), else null. */
 function placeOf(url: URL): string | null {
   if (url.origin !== window.location.origin || !url.pathname.startsWith("/console/")) return null;
@@ -308,7 +322,7 @@ function placeOf(url: URL): string | null {
   // `notify/<id>` leaves the id in the path.
   for (const segments of [consoleSegments(url), consoleSegments({ pathname: url.pathname, hash: "" })])
     if (segments === null || (segments[0] === "notify" && segments.length > 1)) return null;
-  return url.pathname + url.hash;
+  return url.pathname + queryOf(url) + url.hash;
 }
 
 /** Called as the identity provider's sign-in form is sent. On the front page an earlier place is

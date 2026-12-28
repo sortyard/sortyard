@@ -6,7 +6,7 @@
 The console is a React single-page app the API process serves under `/console/`. Most of what it
 shows is **views**: a view is a route, a list of A2UI v1.0 messages that build a surface from
 Sortyard's own component catalog, and **bindings** that fill the surface's data model from GET
-operations of the API. Nine views ship in the package. The frame and seven settings pages are hand-built and
+operations of the API. Nine views ship in the package. The frame and the settings pages are hand-built and
 are the only screens that write. The **concierge** is the vision's agent that answers people
 and routine stops on every surface, only through the API; there is no code for it. See
 [concepts: concierge](../concepts.md#platform-vocabulary).
@@ -113,10 +113,12 @@ holds the registry and the schema equal.
   believes it holds.
 - **The frame** ([`Shell`](../../../console/src/shell/Shell.tsx)), live since the console rework's
   first phase. One navigation, a rail on a desktop and a bar at the bottom of a phone: Home, Inbox,
-  the classic views (on a phone, the entry Views opens `/console/views`, which lists them) and
+  the classic views (on a phone, the entry Views opens a page that lists them) and
   Settings. The top bar has the breadcrumbs, the project picker and the Me menu (role, workspace,
-  theme, Sign out). Dark is the default theme.
-- **Home** is still the Overview fixed screen and **Inbox** (`/console/inbox`) still the built-in
+  theme, Sign out; also Settings > Me). Dark is the default theme. A role the API refuses the
+  console's reads (any but admin, operator and viewer) is offered Home and Settings > Me only, and
+  the frame reads nothing for it ([`canRead`](../../../console/src/shell/session.ts)).
+- **Home** is still the Overview fixed screen and **Inbox** still the built-in
   Decisions view: each gets its own screen in its own change. The Inbox count is the number of open
   asks, `listProjectAsks` of every project `listItemProjects` names; it shows only once every
   project has answered.
@@ -126,20 +128,26 @@ holds the registry and the schema equal.
   (`listSubscriptions`).
 - **The frame's reads** ([`frame-reads.ts`](../../../console/src/shell/frame-reads.ts)) run again
   when `streamEvents` says something changed (at most every 10 seconds) and every minute, while the
-  page is visible. A failed read leaves its element out; a lost stream is opened again, and the
+  page is visible. A read under way settles before it is made again. A failed read leaves its element out; a lost stream is opened again, and the
   minute's refresh does without it.
 - **Classic views** are those of `listViews`. A view's entry fills `{project_id}` from the project
   picker, which is filled by `listItemProjects`; with no project picked, the entry opens the view's
   title, "Choose a project to see this." and a button per project (`ChooseProject`). A view whose
-  route needs any other parameter gets no entry; those that need an item are linked above the open
-  item's page. This settles the "Not verified" on [component 11](../components/11-user-interface.md).
-- **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): `/console/` (Home),
-  `/console/inbox`, `/console/views`, `/console/settings/<page>`, and `/console/v/<view_id>/<params…>`,
-  which names a view outright. Any other path is matched against view routes, a literal segment
-  beating a parameter ([`viewTarget`](../../../console/src/views/runtime.ts#L111)). A saved view's
-  route is taken before a fixed screen's. The addresses from before the frame still open
-  (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`). An address that names nothing
-  says "There is no page at this address." with links to Home and to the last page visited.
+  route needs any other parameter asks for it on its page (`GiveParams`). Views of an item (its id,
+  and at most its project) are not in the list: they are linked above the open item's page. This
+  settles the "Not verified" on [component 11](../components/11-user-interface.md).
+- **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): a fixed screen's own address is
+  under `/console/-/` (`home`, `inbox`, `views`, `settings/<page>`), which no saved view's route can
+  name, and `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
+  view routes, a literal segment beating a parameter
+  ([`viewTarget`](../../../console/src/views/runtime.ts#L111)), and then against the fixed screens:
+  `/console/`, `/console/inbox`, `/console/views` and `/console/settings/<page>` open them unless a
+  saved view's route takes the path. The address alone decides what opens. The addresses from before
+  the frame still open (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`).
+  `#/notify/<id>` asks the person to confirm the address before it redeems the link. An address that
+  names nothing gets a screen without the frame
+  ([`NotFound`](../../../console/src/shell/NotFound.tsx)): "There is no page at this address." with
+  links to Home and to the last page visited, its query included.
 - **Words** ([`words.ts`](../../../console/src/words.ts)): the console's words for times, item
   states, ask causes and answers, for the screens that follow. The classic views do not use them.
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
@@ -152,7 +160,7 @@ holds the registry and the schema equal.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
 - **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx)), each page at its own
-  address: Providers, Subscriptions, API keys, Workflows, Notifications, Access, and Usage (read only: whether each model account has room,
+  address: Providers, Subscriptions, API keys, Workflows, Notifications, Access, Me, and Usage (read only: whether each model account has room,
   and what each project used, from `listCredentials` and `getUsage`). These are the console's only writes (`apiSend`:
   provider config, credentials, subscription sign-in, definition check and adopt, notification
   addresses and choices, members and tokens). A person confined to one project is not offered

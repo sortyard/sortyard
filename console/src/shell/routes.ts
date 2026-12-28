@@ -11,8 +11,13 @@ export const SCREEN_LABELS: Record<ScreenId, string> = {
   views: "Classic views",
   settings: NAV_ITEMS[1].label,
 };
+// A fixed screen's own address is under `/console/-/`: no saved view's route has such a segment
+// (sortyard.console.views ROUTE), so it always opens that screen. `/console/inbox`, `/console/settings`
+// and the like open the same screens, unless a saved view's route takes them, as it always could.
+const FIXED = "-";
+const SEGMENT: Record<ScreenId, string> = { overview: "home", inbox: "inbox", views: "views", settings: "settings" };
 export const screenPath = (id: ScreenId, page?: SettingsPageId): string =>
-  id === "overview" ? "/console/" : `/console/${id}${page ? `/${page}` : ""}`;
+  `/console/${FIXED}/${SEGMENT[id]}${page ? `/${page}` : ""}`;
 
 // An internal Link renders as `#/<route>` (text.tsx routeHref). `#/items/<id>` (the schema's
 // `/items/{id}`, what a Board card links to) is the item destination.
@@ -22,14 +27,14 @@ const NOTIFY_ROUTE = "notify";
 export interface Route {
   segments: string[];
   path: string;
-  /** A malformed percent escape: shown as an unknown address, whatever its first segment. */
+  /** An unknown address whatever views are saved: a malformed percent escape, or no fixed screen under `-/`. */
   bad: boolean;
-  /** The fixed screen the address names, when no saved view's route takes the address. */
+  /** The fixed screen the address names: always (`own`), else when no saved view's route takes the address. */
   fixed?: ScreenId;
   /** The Settings page the address names. */
   page?: SettingsPageId;
-  /** The fixed screen was chosen in the frame: shown whatever saved view has the same route. */
-  chosen?: true;
+  /** The address is the fixed screen's own (screenPath). */
+  own?: true;
   /** The id in `items/<id>` (one encoded segment), else undefined. */
   item?: string;
   /** The bind-link page (isBindLink): reserved, never a view, an item or an unknown address. */
@@ -38,13 +43,12 @@ export interface Route {
   notify?: string;
 }
 
-function fixedOf(s: string[]): Pick<Route, "fixed" | "page"> {
-  // `#/overview/...` is what a Table row links to: Home, whatever follows.
-  if ((s.length === 1 && s[0] === "") || s[0] === "overview") return { fixed: "overview" };
+function namedScreen(s: string[]): Pick<Route, "fixed" | "page"> {
   if (s.length === 1 && (s[0] === "inbox" || s[0] === "views" || s[0] === "settings")) return { fixed: s[0] };
   const page = s.length === 2 && s[0] === "settings" ? SETTINGS_PAGES.find((p) => p.id === s[1]) : undefined;
   return page ? { fixed: "settings", page: page.id } : {};
 }
+const isHome = (s: string[]) => s.length === 1 && s[0] === SEGMENT.overview;
 
 // The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
 // `/console/board`: views have real paths, which the API answers with the page).
@@ -59,19 +63,21 @@ export function routeFromHash(): Route {
     return { segments: raw.split("/"), path: raw, bad: true };
   }
   const s = segments.length ? segments : [""];
-  const r: Route = { segments: s, path: s.join("/"), bad: false, ...fixedOf(s) };
-  // A history entry made by choosing a fixed screen remembers it, so Back, Forward and a reload restore it.
-  if (r.fixed !== undefined && (history.state as { screen?: unknown } | null)?.screen === r.fixed) r.chosen = true;
+  const path = s.join("/");
+  if (s[0] === FIXED) {
+    const screen = isHome(s.slice(1)) ? { fixed: "overview" as const } : namedScreen(s.slice(1));
+    return { segments: s, path, bad: screen.fixed === undefined, own: true, ...screen };
+  }
+  // `#/overview/...` is what a Table row links to: Home, whatever follows.
+  const home = (s.length === 1 && s[0] === "") || s[0] === "overview";
+  const r: Route = { segments: s, path, bad: false, ...(home ? { fixed: "overview" as const } : namedScreen(s)) };
   if (s.length === 2 && s[0] === ITEM_ROUTE && s[1] !== "") r.item = s[1];
   if (s.length === 2 && s[0] === NOTIFY_ROUTE && s[1] !== "") r.notify = s[1];
   return r;
 }
 
 /** Write an address of the console: a new history entry, unless it is the one open already. */
-export function writeAddress(path: string, screen?: ScreenId): void {
-  const state = screen === undefined ? null : { screen };
-  const to = path + (path.includes("#") ? "" : window.location.search);
+export function writeAddress(path: string): void {
   const here = window.location.pathname + window.location.search + window.location.hash;
-  if (to === here) history.replaceState(state, "", to);
-  else history.pushState(state, "", to);
+  if (path !== here) history.pushState(null, "", path);
 }

@@ -427,8 +427,8 @@ export function Notifications({ session }: { session: Session }) {
   );
 }
 
-// A link is single-use: one redemption request per link, shared across effect restarts (StrictMode
-// runs an effect twice) and remounts, so a discarded first answer never leaves the second "used".
+// A link is single-use: one redemption request per link, shared across remounts, so a person who
+// confirms, leaves the page and comes back is not told that the link was used.
 // Shared only within one sign-in: the cache is keyed by the signed-in principal and dropped
 // whenever the session epoch moves (every sign-in, sign-out and rejected session), so a later
 // sign-in never sees an earlier one's answer.
@@ -453,24 +453,22 @@ function redeemOnce(session: Session, notificationId: string): Promise<NotifyBin
   return p;
 }
 
-/** The console route notify/<notification id>: a bind link opened from a notification. */
+/** The console route notify/<notification id>: a bind link opened from a notification. Opening it
+ * changes nothing: the link is redeemed when the person confirms. */
 export function NotifyLink({ session, notificationId }: { session: Session; notificationId: string }) {
-  const [state, setState] = useState<{ binding?: NotifyBinding; notFound?: boolean; error?: string }>({});
-  useEffect(() => {
-    let live = true;
+  const [state, setState] = useState<{ sending?: boolean; binding?: NotifyBinding; notFound?: boolean; error?: string }>({});
+  function confirm() {
     const epoch = getEpoch();
+    setState({ sending: true });
     redeemOnce(session, notificationId).then(
-      (b) => live && getEpoch() === epoch && setState({ binding: b }),
+      (b) => getEpoch() === epoch && setState({ binding: b }),
       (e) => {
-        if (!live || getEpoch() !== epoch) return;
+        if (getEpoch() !== epoch) return;
         if (e instanceof ApiError && e.status === 404) setState({ notFound: true });
         else setState({ error: errorText(e) });
       },
     );
-    return () => {
-      live = false;
-    };
-  }, [session.workspace_id, session.actor?.kind, session.actor?.id, notificationId]);
+  }
   return (
     <div className="flex flex-col gap-2">
       <h1 className="text-xl font-semibold">Notification address</h1>
@@ -483,12 +481,20 @@ export function NotifyLink({ session, notificationId }: { session: Session; noti
         <Alert>
           <AlertDescription>That link was not found. It may have expired or been used already.</AlertDescription>
         </Alert>
-      ) : state.error ? (
-        <Alert variant="destructive">
-          <AlertDescription>{state.error}</AlertDescription>
-        </Alert>
       ) : (
-        <p role="status">Loading…</p>
+        <>
+          <p>Confirm that Sortyard may send your notifications to the address this link came to. The link works once.</p>
+          {state.error && (
+            <Alert variant="destructive">
+              <AlertDescription>{state.error}</AlertDescription>
+            </Alert>
+          )}
+          <div>
+            <Button className="h-11" disabled={state.sending} onClick={confirm}>
+              {state.sending ? "Confirming…" : "Confirm this address"}
+            </Button>
+          </div>
+        </>
       )}
     </div>
   );
