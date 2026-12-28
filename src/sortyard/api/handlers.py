@@ -2773,7 +2773,10 @@ def get_session(req: Request) -> Reply:
     redemption compares (SY-DEC-028 (4).3): the ``issuer`` and ``subject`` their principal is
     keyed by, and their ``email``/``email_verified`` hints. ``sortyard auth whoami`` prints them,
     so a declarer can name the right ``--issuer`` and ``--email`` or ``--subject``. An operator or
-    service-account token names no sign-in principal, so it carries no ``identity``."""
+    service-account token names no sign-in principal, so it carries no ``identity``.
+
+    A break-glass operator token's answer carries ``on_behalf_of``, the accountable human it was
+    issued for: the console says on every screen whose break-glass session it is."""
     principal = req.principal
     expires = principal.expires_at
     assert expires is not None
@@ -2787,6 +2790,8 @@ def get_session(req: Request) -> Reply:
     identity = session_identity(req.conn, principal)
     if identity is not None:
         body["identity"] = identity
+    if principal.break_glass and principal.on_behalf_of is not None:
+        body["on_behalf_of"] = dict(principal.on_behalf_of)
     return Reply(200, body)
 
 

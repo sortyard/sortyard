@@ -1,0 +1,142 @@
+// The console's words, in one place: every screen says a state, a cause, an answer and a time as
+// written here, never the raw name.
+
+// ---- Time: in the viewer's own time zone.
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "20 Dec, 14:02", with the year when it is not this year. */
+export function exactTime(at: Date, now: Date = new Date()): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  const year = at.getFullYear() === now.getFullYear() ? "" : ` ${at.getFullYear()}`;
+  return `${at.getDate()} ${MONTHS[at.getMonth()]}${year}, ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
+/** "just now", "12 min ago", "3 h ago", else the exact form (a time to come is always exact). */
+export function relativeTime(at: Date, now: Date = new Date()): string {
+  const ago = now.getTime() - at.getTime();
+  if (ago < 0 || ago >= DAY) return exactTime(at, now);
+  if (ago < MINUTE) return "just now";
+  return ago < HOUR ? `${Math.floor(ago / MINUTE)} min ago` : `${Math.floor(ago / HOUR)} h ago`;
+}
+
+/** A length of time: "52 min", "1 h", "1 h 5 min". */
+export function duration(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / MINUTE));
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return h === 0 ? `${m} min` : m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+/** A length of time against its limit: "52 min of 1 h". */
+export const durationOf = (ms: number, limitMs: number): string => `${duration(ms)} of ${duration(limitMs)}`;
+
+// ---- Item states.
+
+/** patina: moving or done; lantern: waits on a person; neutral: everything else. */
+export type Tone = "neutral" | "patina" | "lantern";
+export interface StateWords {
+  label: string;
+  tone: Tone;
+  /** Who acts next. */
+  who: string;
+}
+
+/** An item before its first run has no state yet. */
+export const NOT_STARTED: StateWords = { label: "Not started", tone: "neutral", who: "the kernel, about to open its first run" };
+
+export const ITEM_STATES: Readonly<Record<string, StateWords>> = {
+  planning: { label: "Checking what it needs", tone: "neutral", who: "the dependency planner" },
+  admitted: { label: "Queued for a slot", tone: "neutral", who: "the scheduler" },
+  specifying: { label: "Writing the spec", tone: "patina", who: "the spec writer" },
+  designing: { label: "Designing", tone: "patina", who: "the designer" },
+  "design-review": { label: "Design in review", tone: "patina", who: "the design reviewer" },
+  building: { label: "Building", tone: "patina", who: "the executor" },
+  checking: { label: "Checks running", tone: "patina", who: "the CI adapter" },
+  reviewing: { label: "In review", tone: "patina", who: "the reviewer" },
+  fixing: { label: "Fixing findings", tone: "patina", who: "the executor" },
+  "fixing-checks": { label: "Fixing red checks", tone: "patina", who: "the executor" },
+  "checking-after-fix": { label: "Checks running after a fix", tone: "patina", who: "the CI adapter" },
+  merging: { label: "Merging", tone: "patina", who: "the merge adapter" },
+  waiting: { label: "Waiting on a need", tone: "neutral", who: "the need's owner" },
+  "waiting-on-ci": { label: "Waiting on CI", tone: "neutral", who: "CI" },
+  "waiting-after-fix": { label: "Waiting on a need, after a fix", tone: "neutral", who: "the need's owner" },
+  "waiting-on-base": { label: "Waiting on the base branch", tone: "neutral", who: "whoever fixes the base branch" },
+  "waiting-on-base-after-fix": {
+    label: "Waiting on the base branch, after a fix",
+    tone: "neutral",
+    who: "whoever fixes the base branch",
+  },
+  decision: { label: "Deciding", tone: "neutral", who: "the decision policy, in the same pass" },
+  escalated: { label: "Waiting on a person", tone: "lantern", who: "a person: see the Inbox" },
+  merged: { label: "Merged", tone: "patina", who: "nobody: done" },
+  withdrawn: { label: "Withdrawn", tone: "neutral", who: "nobody: ended unmerged" },
+};
+
+/** The words of a state. One an adopted table defines has none here: its raw name and its owner. */
+export function stateWords(state: string | null | undefined, owner = ""): StateWords {
+  if (!state) return NOT_STARTED;
+  return Object.hasOwn(ITEM_STATES, state) ? ITEM_STATES[state] : { label: state, tone: "neutral", who: owner };
+}
+
+// ---- Why an item asks a person.
+
+export const ASK_CAUSES: Readonly<Record<string, string>> = {
+  unproven: "The build could not prove its acceptance tests.",
+  unresolved: "Review findings are still open.",
+  "no-change": "A fix changed nothing.",
+  stuck: "The fixer said it is stuck.",
+  "unrelated-failure": "A check failed for a reason outside this change.",
+  "no-progress": "The same check failed again on the same commit.",
+  limit: "It ran past its time limit.",
+  unanswered: "An earlier question was not answered in time.",
+  "unknown-need": "It needs something the lane does not declare.",
+  "unanswered-after-fix": "The review of a fix was held for a person.",
+  request: "A person interrupted it with a request.",
+  "output-unavailable": "A check's output could not be read.",
+  "result-unreadable": "The agent's result could not be read.",
+  refused: "The reviewer refused to review this change.",
+  "repeat-finding": "The same finding came back after two fixes.",
+  "blocker-withdrawn": "An item this one waits on was withdrawn.",
+  "needs-spec": "It needs a spec before it can be built.",
+  infeasible: "The spec writer found it cannot be done as asked.",
+  "needs-direction": "The design needs a direction from a person.",
+  "to-doctrine": "The design conflicts with a doctrine rule.",
+  unagreed: "The design review did not agree after one revision.",
+};
+
+export const causeWords = (cause: string): string =>
+  Object.hasOwn(ASK_CAUSES, cause) ? ASK_CAUSES[cause] : `It stopped: ${cause}`;
+
+// ---- What a person may answer. A button is offered only when the ask lists the answer.
+
+export interface AnswerWords {
+  button: string;
+  /** What the text that goes with a required answer must say; null when text is optional. */
+  required: string | null;
+  /** The person types the item's id before it is sent. */
+  confirm: boolean;
+}
+
+const answer = (button: string, required: string | null = null, confirm = false): AnswerWords => ({ button, required, confirm });
+
+export const ANSWERS: Readonly<Record<string, AnswerWords>> = {
+  continue: answer("Continue"),
+  choose: answer("Choose", "which option"),
+  direct: answer("Give direction", "the direction"),
+  waive: answer("Waive", "why"),
+  defer: answer("Defer the finding", "why"),
+  "accept-out-of-scope": answer("Accept as out of scope"),
+  "change-spec": answer("Change the spec", "the new spec text"),
+  "re-scope": answer("Narrow the scope", "the narrower scope"),
+  relink: answer("Change what it waits on", "item ids"),
+  restart: answer("Build again from the base", null, true),
+  withdraw: answer("Withdraw", "why", true),
+  wait: answer("Wait"),
+  recheck: answer("Run the checks again"),
+  "add-to-set": answer("Add the need to the lane's set"),
+  proceed: answer("Proceed without it"),
+};

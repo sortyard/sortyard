@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
@@ -116,7 +116,7 @@ test("a 503 on reload keeps the token and offers Retry and Sign out", async () =
   sessionStorage.setItem("sortyard.token", "sy_secret");
   mockApi(503);
   render(<App />);
-  await screen.findByText("Sortyard is unavailable");
+  await screen.findByText("Sortyard is not answering.");
   expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
   mockApi();
   fireEvent.click(screen.getByText("Retry"));
@@ -128,7 +128,7 @@ test("a network error keeps the token; Sign out clears it", async () => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
   vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("network"); }));
   render(<App />);
-  await screen.findByText("Sortyard is unavailable");
+  await screen.findByText("Sortyard is not answering.");
   expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
   fireEvent.click(screen.getByText("Sign out"));
   await screen.findByText("Sign in to Sortyard");
@@ -211,7 +211,7 @@ test("a fresh sign-in answered 503 shows unavailable with Retry and Sign out", a
   mockApi(503);
   render(<App />);
   await signIn();
-  await screen.findByText("Sortyard is unavailable");
+  await screen.findByText("Sortyard is not answering.");
   expect(screen.getByText("Retry")).toBeTruthy();
   expect(screen.getByText("Sign out")).toBeTruthy();
   mockApi();
@@ -237,7 +237,7 @@ test("a session body that stalls after the headers ends as unavailable", async (
     );
     render(<App />);
     await act(() => vi.advanceTimersByTimeAsync(31_000));
-    expect(screen.getByText("Sortyard is unavailable")).toBeTruthy();
+    expect(screen.getByText("Sortyard is not answering.")).toBeTruthy();
     expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
   } finally {
     vi.useRealTimers();
@@ -248,11 +248,11 @@ test("a failed project list shows unavailable with Retry, keeping the token", as
   sessionStorage.setItem("sortyard.token", "sy_secret");
   mockApi(200, 503);
   render(<App />);
-  await screen.findByText("Sortyard is unavailable.");
+  await screen.findByText("Sortyard is not answering.");
   expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
   mockApi();
   fireEvent.click(screen.getByText("Retry"));
-  await waitFor(() => expect(screen.queryByText("Sortyard is unavailable.")).toBeNull());
+  await waitFor(() => expect(screen.queryByText("Sortyard is not answering.")).toBeNull());
   expect(screen.getByText("p1")).toBeTruthy();
 });
 
@@ -260,7 +260,7 @@ test("a fresh token survives a reload after a 503", async () => {
   mockApi(503);
   render(<App />);
   await signIn();
-  await screen.findByText("Sortyard is unavailable");
+  await screen.findByText("Sortyard is not answering.");
   expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
 });
 
@@ -308,7 +308,7 @@ test("following an internal link opens its view, and an unknown route is reporte
   expect(screen.getByRole("region", { name: "Page" }).id).toBe("view-page");
   window.location.hash = "#/q/x1";
   fireEvent(window, new HashChangeEvent("hashchange"));
-  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("No view at /q/x1"));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("There is no page at this address."));
   expect(screen.queryByRole("heading", { name: "Page view body" })).toBeNull();
   window.location.hash = "#/overview";
   fireEvent(window, new HashChangeEvent("hashchange"));
@@ -322,8 +322,8 @@ test("a malformed URL fragment shows the no-view state, not a blank page", async
   render(<App />);
   await signIn();
   await screen.findByText("operator");
-  expect((await screen.findByRole("status")).textContent).toContain("No view at");
-  expect(screen.getByRole("navigation")).toBeTruthy();
+  expect((await screen.findByRole("status")).textContent).toContain("There is no page at this address.");
+  expect(screen.getByRole("navigation", { name: "Main" })).toBeTruthy();
   window.location.hash = "";
 });
 
@@ -336,12 +336,12 @@ test("choosing a view clears a malformed fragment's no-view state", async () => 
   render(<App />);
   await signIn();
   await screen.findByRole("status");
-  expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  expect(screen.getByRole("button", { name: "Home" }).getAttribute("aria-current")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Home" }));
   // A hashchange still queued from setting the fragment arrives after the choice.
   fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByRole("status")).toBeNull();
-  expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBe("page");
+  expect(screen.getByRole("button", { name: "Home" }).getAttribute("aria-current")).toBe("page");
   window.location.hash = "";
 });
 
@@ -351,7 +351,7 @@ test("a malformed fragment behind a recognised view prefix still shows the no-vi
   render(<App />);
   await signIn();
   await screen.findByText("operator");
-  expect((await screen.findByRole("status")).textContent).toContain("No view at");
+  expect((await screen.findByRole("status")).textContent).toContain("There is no page at this address.");
   window.location.hash = "";
 });
 
@@ -384,7 +384,7 @@ test("a Table row link under /overview keeps the Overview, not an item destinati
   await screen.findByText("operator");
   window.location.hash = "#/overview/p1";
   fireEvent(window, new HashChangeEvent("hashchange"));
-  await waitFor(() => expect(screen.getByRole("region", { name: "Overview" })).toBeTruthy());
+  await waitFor(() => expect(screen.getByRole("region", { name: "Home" })).toBeTruthy());
   expect(screen.queryByRole("heading", { name: /Item p1/ })).toBeNull();
   expect(screen.queryByRole("status")).toBeNull();
   window.location.hash = "";
@@ -430,5 +430,93 @@ test("a bind link's fragment is never routed: no API GET holds its notification 
     expect(f.mock.calls.some(([u]) => String(u).includes("/views/"))).toBe(false);
   } finally {
     history.pushState(null, "", "/");
+  }
+});
+
+// Every built-in view the package ships, as listViews answers them.
+const BUILTIN = Object.values(
+  import.meta.glob<{ id: string; title: string; spec: { route: string } }>("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }),
+);
+
+test("CASE 1-3: the frame has Home, Inbox with its count, Views and Settings; today's pages and old addresses open; the unknown and the unreachable say so", async () => {
+  let answerAsks = () => {};
+  const asked = new Promise<void>((r) => (answerAsks = r));
+  const api = vi.fn(async (url: string) => {
+    const path = String(url).replace("/v1/workspaces/ws-1", "");
+    if (url === "/v1/session") return Response.json({ ...SESSION, on_behalf_of: { kind: "human", id: "Ada" } });
+    if (path === "/views") return Response.json({ items: BUILTIN });
+    if (path === "/item-projects") return Response.json({ items: [{ project_id: "p1", counts: {} }, { project_id: "p2", counts: {} }] });
+    const asks = /^\/projects\/(p1|p2)\/asks$/.exec(path);
+    // The Inbox count needs every project's answer: p2's comes later.
+    if (asks?.[1] === "p2") await asked;
+    if (asks) return Response.json({ asks: asks[1] === "p1" ? [{}, {}] : [{}] });
+    const view = BUILTIN.find((v) => path === `/views/${v.id}`);
+    return view ? Response.json(view) : Response.json({}, { status: 404 });
+  });
+  vi.stubGlobal("fetch", api);
+  setToken("sy_secret");
+  const at = async (address: string) => {
+    cleanup();
+    history.replaceState(null, "", address);
+    render(<App />);
+    return within(await screen.findByRole("navigation", { name: "Main" }));
+  };
+  const unknown = () => screen.queryByText("There is no page at this address.");
+  try {
+    // CASE 1: the bar's four entries, and no count until it is known.
+    const bar = await at("/console/");
+    for (const name of ["Home", "Inbox", "Views", "Settings"]) expect(bar.getByRole("button", { name })).toBeTruthy();
+    expect(screen.getByText("Break-glass session as operator, for Ada")).toBeTruthy();
+    await act(async () => answerAsks());
+    fireEvent.click(await bar.findByRole("button", { name: "Inbox 3 waiting" }));
+    expect(window.location.pathname).toBe("/console/inbox");
+    expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
+
+    // CASE 2: every view that needs no item is listed on the Views page, and opens from it.
+    for (const v of BUILTIN.filter((b) => !b.spec.route.includes("{item_id}"))) {
+      fireEvent.click(bar.getByRole("button", { name: "Views" }));
+      expect(window.location.pathname).toBe("/console/views");
+      fireEvent.click(within(screen.getByRole("region", { name: "Classic views" })).getByRole("button", { name: v.title }));
+      expect(window.location.pathname).toBe(`/console/v/${v.id}`);
+      expect(screen.getByRole("region", { name: v.title }).id).toBe(`view-${v.id}`);
+    }
+    fireEvent.click(bar.getByRole("button", { name: "Settings" }));
+    const pages = { Providers: "providers", Subscriptions: "subscriptions", "API keys": "api-keys", Workflows: "workflows", Notifications: "notifications", Access: "access", Usage: "usage" };
+    for (const [name, id] of Object.entries(pages)) {
+      fireEvent.click(within(screen.getByRole("navigation", { name: "Settings" })).getByRole("button", { name }));
+      expect(window.location.pathname).toBe(`/console/settings/${id}`);
+      // Loading the address again shows the same page.
+      await at(window.location.pathname);
+      expect(within(await screen.findByRole("navigation", { name: "Settings" })).getByRole("button", { name }).getAttribute("aria-current")).toBe("page");
+    }
+    for (const [old, region] of [
+      ["/console/#/overview", "Home"],
+      ["/console/#/settings", "Settings"],
+      ["/console/decisions", "Decisions"],
+      ["/console/#/v/runs/p1", "Runs"],
+      ["/console/board/p1", "Board"],
+      ["/console/items/item-1", "Item"],
+    ]) {
+      await at(old);
+      expect(await screen.findByRole("region", { name: region }), old).toBeTruthy();
+      expect(unknown(), old).toBeNull();
+    }
+
+    // CASE 3: an unknown address leads to Home and to the last page; an API that is down says so.
+    await at("/console/settings/nothing");
+    expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Go to Home" }).getAttribute("href")).toBe("/console/");
+    fireEvent.click(screen.getByRole("link", { name: "Go to the last page you visited" }));
+    expect(window.location.pathname).toBe("/console/items/item-1");
+    expect(unknown()).toBeNull();
+    cleanup();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 503 })));
+    render(<App />);
+    expect(await screen.findByText("Sortyard is not answering.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+    expect(getToken()).toBe("sy_secret");
+  } finally {
+    history.replaceState(null, "", "/");
   }
 });

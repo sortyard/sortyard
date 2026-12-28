@@ -248,7 +248,7 @@ const providerSignIn = async () => {
   await comeBack();
 };
 const back = async () => {
-  history.go(-2); // past the Overview, to the page open before it
+  history.go(-2); // past Home, to the page open before it
   await waitFor(() => expect(address()).toBe("/console/v/runs/p2"));
 };
 type Answer = "confirmed" | "lost";
@@ -274,7 +274,7 @@ test.each<[string, Answer, () => Promise<void>, () => Promise<void>]>([
   const nav = within(await menu());
   await screen.findAllByRole("link", { name: "item-of-p2" });
   fireEvent.change(await screen.findByLabelText("Project"), { target: { value: "p2" } });
-  fireEvent.click(nav.getByRole("button", { name: "Overview" }));
+  fireEvent.click(nav.getByRole("button", { name: "Home" }));
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   const refused = how === "a read is refused first";
   if (refused) session = "none";

@@ -256,6 +256,8 @@ def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
     assert admin.body["actor"]["kind"] == "operator"
     assert admin.body["project_id"] is None
     assert admin.body["expires_at"]
+    # A break-glass token's session names the person it was issued for (the console's banner).
+    assert admin.body["on_behalf_of"]["kind"] == "human" and admin.body["on_behalf_of"]["id"]
     assert api.tokens["admin"] not in str(admin.body)
     assert auth.hash_token(api.tokens["admin"]) not in str(admin.body)
 
@@ -266,6 +268,7 @@ def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
     assert scoped.body["role"] == "sensor"
     assert scoped.body["actor"]["kind"] == "agent"
     assert scoped.body["project_id"] == "proj-a"
+    assert "on_behalf_of" not in scoped.body
 
     assert api.call("GET", "/v1/session", token="sy_unknown").status == 401
     assert api.call("GET", "/v1/session").status == 401

@@ -152,7 +152,11 @@ test("an operator, and an admin token confined to a project, get it read-only", 
   expect(screen.queryByRole("button", { name: /^Save/ })).toBeNull();
   cleanup();
   fakeApi("admin", "p1");
-  await openProviders();
+  // A page about the whole workspace is not offered to them; its address opens it.
+  history.replaceState(null, "", "/console/settings/providers");
+  render(<App />);
+  await screen.findByRole("region", { name: "Review" });
+  expect(screen.queryByRole("button", { name: "Providers" })).toBeNull();
   expect(screen.queryByRole("button", { name: /^Save/ })).toBeNull();
   expect(screen.getByText(/confined to a project/)).toBeTruthy();
   expect(fn.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
@@ -213,14 +217,14 @@ test("a save that settles after leaving Settings shows its values and confirmati
   const r = within(await openProviders());
   fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-6.3" } });
   fireEvent.click(r.getByRole("button", { name: "Save review" }));
-  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  fireEvent.click(screen.getByRole("button", { name: "Home" }));
   expect(screen.queryByRole("region", { name: "Review" })).toBeNull();
   // Back before the save settles: the reread still holds the old value, shown locked.
   fireEvent.click(screen.getByRole("button", { name: "Settings" }));
   const back = within(await screen.findByRole("region", { name: "Review" }));
   await waitFor(() => expect((back.getByLabelText("Model") as HTMLInputElement).disabled).toBe(true));
   // Away again, and the save settles while Settings is not shown.
-  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  fireEvent.click(screen.getByRole("button", { name: "Home" }));
   act(() => releasePut());
   await new Promise((done) => setTimeout(done, 10));
   fireEvent.click(screen.getByRole("button", { name: "Settings" }));
