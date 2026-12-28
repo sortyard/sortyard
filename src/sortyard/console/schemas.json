@@ -10981,6 +10981,14 @@
                  "null"
                 ]
                },
+               "deadline": {
+                "description": "When the ask's default answer applies if nobody answers: the end of the item's stay, as listItemRuns gives it. Null where no default applies: a stop only a person may answer, and every ask of an item that is not in a state a person owns.",
+                "format": "date-time",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
                "entered_at": {
                 "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as; for a `blocker-withdrawn` ask, when the first of its withdrawn blockers ended.",
                 "format": "date-time",
@@ -11026,6 +11034,7 @@
                "held",
                "held_ids",
                "blockers",
+               "deadline",
                "cause",
                "answers"
               ],

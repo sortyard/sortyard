@@ -1,5 +1,6 @@
 // The built-in Board (src/sortyard/console/views/board.json) in the console itself: a project's
-// open items in four columns, opened from the navigation, the page's choice or the Overview.
+// open items in four columns, opened from the navigation, the page's choice or the Overview. And the
+// Inbox, where a person answers what waits for them.
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -155,3 +156,117 @@ test("a board with a list still loading, or one that failed, never says there is
   await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
   expect(screen.queryByText("No open work in this project")).toBeNull();
 });
+
+// Two items wait on a person, in two projects; an escalated item counts under `need`, never `decision`.
+const ASKS = {
+  p1: { id: "small", title: "Rename the button", held_ids: ["next"], cause: "limit", answers: ["continue", "withdraw"] },
+  p2: { id: "big", title: "Choose the queue", held_ids: ["a", "b", "c"], cause: "stuck", answers: ["direct", "restart", "wait"] },
+};
+test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it and sees the answer arrive; a draft is theirs and survives; a moved item says so; who may not answer sees who can", async () => {
+  const start = Date.now();
+  const ago = (minutes: number) => new Date(start - minutes * 60_000).toISOString();
+  const asked = ago(30);
+  let who = { id: "ada", role: "operator" };
+  let moved = false;
+  let requests: object[] = [];
+  const posted: unknown[] = [];
+  const run = (sequence: number, state: string, owner: string, cause: string, entered_at: string, left_at: string | null, deadline: string | null) => ({
+    ...ITEM_FIXTURE.listItemRuns.items[0], sequence, state, owner, cause, entered_at, left_at, deadline, dispatch: sequence, attempt: 1, detail: {},
+  });
+  vi.stubGlobal("fetch", vi.fn(async (u: string, init?: RequestInit) => {
+    const path = new URL(u, "http://console").pathname.replace("/v1/workspaces/ws-1", "");
+    if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "human", id: who.id }, project_id: null, expires_at: ago(-600) });
+    if (path === "/views") return Response.json({ items: BUILT_IN });
+    if (path === "/item-projects")
+      return Response.json({ items: Object.keys(ASKS).map((project_id) => ({ project_id, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })) });
+    const project = /^\/projects\/(p1|p2)\/asks$/.exec(path)?.[1] as keyof typeof ASKS | undefined;
+    if (project) {
+      const { id, held_ids, ...ask } = ASKS[project];
+      const open = { ...ask, item_id: id, held: held_ids.length, held_ids, state: "escalated", reason: "person-must-answer", entered_at: asked, asked: ["operator"], blockers: [], deadline: ago(-90), acting: "person-must-answer" };
+      return Response.json({ asks: moved && id === "big" ? [] : [open] });
+    }
+    if (path === "/items/big/requests" && init?.method === "POST") {
+      posted.push(JSON.parse(String(init.body)));
+      if (moved) return Response.json({ detail: "item 'big' has no running workflow", reason_code: "no_workflow" }, { status: 409 });
+      moved = true;
+      requests = [{ id: "req-1", answer: "direct", reason: "Use Postgres", by: { kind: "human", id: who.id }, sent_at: ago(2), delivered: { at: ago(2), sequence: 3, to: "decision" }, picked_up: { at: ago(1), dispatch: 4 } }];
+      return Response.json({ id: "req-1", item_id: "big", answer: "direct", reason: "Use Postgres" }, { status: 202 });
+    }
+    if (path === "/items/big/requests") return Response.json({ items: requests });
+    if (path === "/items/big") {
+      const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: asked, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome" } } };
+      return Response.json({ ...ITEM_FIXTURE.getItem, id: "big", project_id: "p2", title: ASKS.p2.title, question: { cause: "stuck", answers: ASKS.p2.answers }, ...now });
+    }
+    if (path === "/items/big/runs")
+      return Response.json({ items: [run(1, "building", "executor", "outcome", ago(82), asked, ago(22)), run(2, "escalated", "person", "decision", asked, moved ? ago(2) : null, ago(-90)), ...(moved ? [run(3, "decision", "decision-service", "request", ago(2), ago(1), null)] : [])] });
+    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 2, rounds: [] });
+    return Response.json({ detail: "not served here" }, { status: 404 });
+  }));
+  const load = (path = window.location.pathname) => {
+    cleanup();
+    openConsole(path);
+  };
+  const button = (name: string) => screen.findByRole("button", { name });
+  const field = async () => (await screen.findByLabelText<HTMLTextAreaElement>("Say the direction")).value;
+  const type = async (value: string) => {
+    fireEvent.click(await button("Give direction"));
+    fireEvent.change(await screen.findByLabelText("Say the direction"), { target: { value } });
+  };
+
+  // CASE 1.
+  openConsole("/console/inbox");
+  await waitFor(() => expect(within(screen.getByRole("list", { name: "Asks" })).getAllByRole("link").map((a) => a.textContent)).toEqual([
+    expect.stringMatching(/Choose the queue.*The fixer said it is stuck\..*Holds up 3 items.*1 h (29|30) min left/),
+    expect.stringMatching(/Rename the button.*It ran past its time limit\..*Holds up 1 item/),
+  ]));
+  fireEvent.click(screen.getByRole("link", { name: /Choose the queue/ }));
+  const page = within(await screen.findByRole("article"));
+  expect(page.getByText("How should it go on?")).toBeTruthy();
+  expect(page.getByText("The fixer said it is stuck.")).toBeTruthy();
+  expect((await page.findByRole("region", { name: "What stopped" })).textContent).toMatch(/Building.*Run1.*52 min of 1 h/);
+  expect(await page.findByText("2 findings are open.")).toBeTruthy();
+  const form = within(await page.findByRole("form", { name: "Answer" }));
+  expect(form.getAllByRole("button").map((b) => b.textContent)).toEqual(["Give direction", "Build again from the base", "Wait"]);
+
+  // CASE 2.
+  await type("Use Redis");
+  load();
+  expect(await field()).toBe("Use Redis");
+  who = { id: "ben", role: "operator" };
+  load();
+  await button("Give direction");
+  expect(screen.queryByDisplayValue("Use Redis")).toBeNull();
+  who = { id: "ada", role: "operator" };
+  load();
+  await button("Give direction");
+  expect(screen.queryByDisplayValue("Use Redis")).toBeNull();
+
+  // CASE 4.
+  who = { id: "vic", role: "viewer" };
+  load();
+  expect(await screen.findByText("An admin or member can answer.")).toBeTruthy();
+  expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
+  expect(await screen.findByRole("region", { name: "What stopped" })).toBeTruthy();
+  for (const name of ["Give direction", "Build again from the base", "Wait"]) expect(screen.queryByRole("button", { name })).toBeNull();
+
+  // The answer is sent, delivered and picked up.
+  who = { id: "ada", role: "operator" };
+  load();
+  await type("Use Postgres");
+  fireEvent.click(await button("Send: Give direction"));
+  expect(await screen.findByText(/^This was answered by you at /)).toBeTruthy();
+  expect(posted).toEqual([{ answer: "direct", reason: "Use Postgres" }]);
+  expect(screen.getByRole("region", { name: "The answer sent" }).textContent).toMatch(/Sent 2 min ago.*Delivered 2 min ago.*Picked up 1 min ago/);
+
+  // CASE 3.
+  moved = false;
+  requests = [];
+  load();
+  await type("Use NATS");
+  moved = true;
+  fireEvent.click(await button("Send: Give direction"));
+  expect(await screen.findByText("The item moved on while you were answering.")).toBeTruthy();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Give direction" })).toBeNull());
+  expect(screen.getByDisplayValue("Use NATS")).toBeTruthy();
+  localStorage.clear();
+}, 30_000);

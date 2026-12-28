@@ -111,6 +111,26 @@ export const ASK_CAUSES: Readonly<Record<string, string>> = {
 export const causeWords = (cause: string): string =>
   Object.hasOwn(ASK_CAUSES, cause) ? ASK_CAUSES[cause] : `It stopped: ${cause}`;
 
+/** What an ask wants to know, by its cause. */
+export function questionWords(cause: string | null): string {
+  if (cause === "unknown-need") return "Should it get what it needs, or do without?";
+  if (cause === "blocker-withdrawn") return "What should it wait on now?";
+  if (cause === "needs-direction") return "Which direction should the design take?";
+  return "How should it go on?";
+}
+
+/** How long until an ask's default answer applies: null when that is not known. */
+export function defaultWords(deadline: string | null | undefined, now: Date = new Date()): string | null {
+  if (deadline === undefined) return null;
+  if (deadline === null) return "It waits until somebody answers.";
+  const left = Date.parse(deadline) - now.getTime();
+  if (Number.isNaN(left)) return null;
+  return left <= 0 ? "Its default applies now." : `${duration(left)} left before its default applies.`;
+}
+
+export const heldWords = (held: number): string =>
+  held === 0 ? "Holds up no other item" : `Holds up ${held} ${held === 1 ? "item" : "items"}`;
+
 // ---- What a person may answer. A button is offered only when the ask lists the answer.
 
 export interface AnswerWords {
@@ -140,3 +160,6 @@ export const ANSWERS: Readonly<Record<string, AnswerWords>> = {
   "add-to-set": answer("Add the need to the lane's set"),
   proceed: answer("Proceed without it"),
 };
+
+/** The words of an answer. One an adopted table defines has none here: its raw name, its text optional. */
+export const answerWords = (name: string): AnswerWords => (Object.hasOwn(ANSWERS, name) ? ANSWERS[name] : answer(name));

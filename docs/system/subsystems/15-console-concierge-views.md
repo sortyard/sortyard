@@ -1,13 +1,13 @@
 # Console, concierge and views
 
 **Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [11. User interface](../components/11-user-interface.md)
-**State:** partial. The console and its built-in views are built; it reads only, except on the settings pages. User-defined views (SORTYARD-338) and the concierge (SORTYARD-302, SORTYARD-339) are designed only.
+**State:** partial. The console and its built-in views are built; it reads only, except on the settings pages and an ask's page, where a person answers. User-defined views (SORTYARD-338) and the concierge (SORTYARD-302, SORTYARD-339) are designed only.
 
 The console is a React single-page app the API process serves under `/console/`. Most of what it
 shows is **views**: a view is a route, a list of A2UI v1.0 messages that build a surface from
 Sortyard's own component catalog, and **bindings** that fill the surface's data model from GET
-operations of the API. Nine views ship in the package. The frame and the settings pages are hand-built and
-are the only screens that write. The **concierge** is the vision's agent that answers people
+operations of the API. Nine views ship in the package. The frame, the Inbox with
+an ask's page, and the settings pages are hand-built; only an ask's page and the settings pages write. The **concierge** is the vision's agent that answers people
 and routine stops on every surface, only through the API; there is no code for it. See
 [concepts: concierge](../concepts.md#platform-vocabulary).
 
@@ -23,7 +23,7 @@ concierge.
 | Thing | Owner |
 |---|---|
 | Sign-in, the session cookie, the CSRF header check, roles | [09 Identity, policy and audit](09-identity-policy-audit.md) |
-| Items, backlog, asks and their reads; answering an ask | [08 Task tracker](08-task-tracker.md) |
+| Items, backlog, asks and their reads; what an answer does to the item | [08 Task tracker](08-task-tracker.md) |
 | Runs, throughput, findings and logs the views show | [04 Job orchestrator](04-job-orchestrator.md), [10 Evidence and doctrine](10-evidence-and-doctrine.md) |
 | Provider configuration, API keys, subscription sign-in (settings pages) | [01 Model-provider gateway](01-model-provider-gateway.md), [02 Credential manager](02-credential-manager.md) |
 | Workflow definitions (Workflows settings page); views as versioned definitions (designed) | [12 Definitions registry](12-definitions-registry.md) |
@@ -118,10 +118,31 @@ holds the registry and the schema equal.
   theme, Sign out; also Settings > Me). Dark is the default theme. A role the API refuses the
   console's reads (any but admin, operator and viewer) is offered Home and Settings > Me only, and
   the frame reads nothing for it ([`canRead`](../../../console/src/shell/session.ts)).
-- **Home** is still the Overview fixed screen and **Inbox** still the built-in
-  Decisions view: each gets its own screen in its own change. The Inbox count is the number of open
-  asks, `listProjectAsks` of every project `listItemProjects` names; it shows only once every
-  project has answered.
+- **Home** is still the Overview fixed screen: it gets its own screen in its own change.
+- **The Inbox** ([`Inbox`](../../../console/src/inbox/Inbox.tsx), `/console/inbox`), live since the
+  rework's second change: the open asks of every project the person may read, the one that holds up
+  most items first, then the oldest. A row has the item, its cause in words, how many items it
+  holds, the time left before its default applies (`deadline`; an ask with none says that it waits)
+  and the answers it takes. "Mine" (on at first, kept in the address as `?mine=no` when off) shows
+  the asks whose `asked` has the person's role; a viewer has no such filter. The project picker
+  narrows it to one project. The asks are read once for the frame
+  ([`useAsks`](../../../console/src/inbox/asks.ts)), four projects at a time, so the count in the
+  navigation and the list agree; the count shows only once every project has answered. Every project
+  of `listItemProjects` is read, whatever its counts: an escalated item counts under `need`, not
+  `decision`, so no count says whether a project asks something.
+- **An ask's page** ([`AskPage`](../../../console/src/inbox/AskPage.tsx), `/console/inbox/<item_id>`):
+  the question, the cause, what stopped (state, run, time used of its limit), what matters for the
+  cause (a link to the checks on GitHub, the open findings, the last 20 lines of the log), the items
+  it holds up, and a button for each answer it takes. An answer opens its field, and `restart` and
+  `withdraw` ask for the item's id; sending is one `requestItemChange`. The page then shows it sent,
+  delivered and picked up (`listItemRequests`). It reads `getItem`, `listItemRuns` and
+  `listItemRequests` with each turn of the frame, and every 3 seconds after sending until the work
+  is picked up (10 minutes at most). A person whose role is not in `asked` sees all of it, no
+  buttons, and who can answer: so an admin has buttons only once the ask has waited two hours. An
+  ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
+- **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
+  stays in the browser (`localStorage`) until it is sent, and is removed when another person signs
+  in. When the item moved on meanwhile the page says so, and what was typed can still be copied.
 - **Banners** ([`Banners`](../../../console/src/shell/Banners.tsx)): a break-glass session (its role
   and the person it is for, `on_behalf_of` of `getSession`), a session within 15 minutes of its
   end, a drained workspace (`getDrain`), and a subscription that expired or could not be refreshed
@@ -149,7 +170,7 @@ holds the registry and the schema equal.
   ([`NotFound`](../../../console/src/shell/NotFound.tsx)): "There is no page at this address." with
   links to Home and to the last page visited, its query included.
 - **Words** ([`words.ts`](../../../console/src/words.ts)): the console's words for times, item
-  states, ask causes and answers, for the screens that follow. The classic views do not use them.
+  states, ask causes and answers, which the Inbox and an ask's page use. The classic views do not.
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
   ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
@@ -161,7 +182,7 @@ holds the registry and the schema equal.
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
 - **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx)), each page at its own
   address: Providers, Subscriptions, API keys, Workflows, Notifications, Access, Me, and Usage (read only: whether each model account has room,
-  and what each project used, from `listCredentials` and `getUsage`). These are the console's only writes (`apiSend`:
+  and what each project used, from `listCredentials` and `getUsage`). With an ask's answer, these are the console's only writes (`apiSend`:
   provider config, credentials, subscription sign-in, definition check and adopt, notification
   addresses and choices, members and tokens). A person confined to one project is not offered
   Providers, Subscriptions and API keys, whose addresses still open read-only.
@@ -284,7 +305,8 @@ open (SORTYARD-307).
 
 - **The owner and leads** watch the board, a project's open asks, the pickup order, runs and
   throughput; they set providers, credentials, subscriptions and workflow definitions in
-  Settings. They answer asks and admit work through the API or the CLIs, not the console.
+  Settings. They answer asks in the Inbox; they admit work through the API or the CLIs, not the
+  console.
 - **Viewers** read every view a viewer's role allows; a view can show nothing a viewer may not
   read.
 - **Operators on break-glass** paste a token when sign-in is not configured.
@@ -317,6 +339,9 @@ open (SORTYARD-307).
 | View id unknown | 404 on `getView` | "No view <id>." | no |
 | View spec breaks the client catalog | 200 | "This view cannot be shown: it breaks the console's catalog." with each error | no |
 | One binding fails (403 role, 404, 5xx) | that read's problem | the error in place of that binding's data; the rest render | no |
+| One project's asks cannot be read | its status | the Inbox says "Could not read asks for <project>." with Retry; the other projects' asks show; no count | no |
+| A later read of the asks or an item fails | its status | what was read stays, with "Could not refresh.", when it was read, and Retry | no |
+| An answer is refused | 409, 422 or 403 | "The item moved on while you were answering.", each reason, or who can answer; the draft stays | no |
 | A list not yet answered | no whole answer to its binding, and no row yet | "Loading…" in place of its empty text; the first read then shows its rows page by page | no |
 | A list longer than 20 pages | `next_cursor` still set | a "Load more (the next 20 pages)" control | no |
 | No project picked, or the project has no items | `listItemProjects` lacks it | a project view asks for one, with a button for each project listed | no |
@@ -325,7 +350,7 @@ open (SORTYARD-307).
 
 ## Built vs designed
 
-**Built:** the console shell, sign-in screen, settings pages, nine views, the catalog, both view
+**Built:** the console shell, sign-in screen, the Inbox and an ask's page, settings pages, nine views, the catalog, both view
 checks, `listViews` and `getView`, single-page serving.
 
 **Designed only:**
@@ -336,12 +361,13 @@ checks, `listViews` and `getView`, single-page serving.
   No view write operation exists in the spec yet.
 - **SORTYARD-339** `sy-concierge` (Backlog) and **SORTYARD-302** `sy-concierge-routine-stops`
   (Backlog), above. Depends on SORTYARD-307 (Backlog) and, for channels, SORTYARD-335 (Backlog).
-- **SORTYARD-340** `sy-asks-inbox` (Backlog): the console inbox with typed asks and their
-  renderers, drafts and visible delivery ([08](08-task-tracker.md#built-vs-designed)). Today the
-  console shows asks in a table and cannot answer them.
+- **SORTYARD-340** `sy-asks-inbox` (Backlog): typed asks and their renderers
+  ([08](08-task-tracker.md#built-vs-designed)). The Inbox, drafts and visible delivery are live, for
+  the one shape an ask has today. Saved filters are not built.
 - **SORTYARD-313** `sy-console-usage` (Backlog), **SORTYARD-329** `sy-console-notify-settings`
   (Backlog).
-- An item detail view, an audit view, and any console write for items or backlog are not built
+- An item detail view, an audit view, and any console write for items (but an ask's answer) or
+  backlog are not built
   and not on the board as separate entries (**Not verified** beyond the listing in the board
   file).
 

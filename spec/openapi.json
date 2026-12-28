@@ -16272,6 +16272,7 @@
                           "held",
                           "held_ids",
                           "blockers",
+                          "deadline",
                           "cause",
                           "answers"
                         ],
@@ -16328,6 +16329,14 @@
                             "items": {
                               "$ref": "common.schema.json#/$defs/id"
                             }
+                          },
+                          "deadline": {
+                            "description": "When the ask's default answer applies if nobody answers: the end of the item's stay, as listItemRuns gives it. Null where no default applies: a stop only a person may answer, and every ask of an item that is not in a state a person owns.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
                           },
                           "cause": {
                             "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; or, specific to this response and absent from getItem, `blocker-withdrawn` for a queued item one of whose blocked_by items ended withdrawn (no answers: it is relinked through amendItem or a replacement, or withdrawn); null where its state table lists no answers or no question is open.",

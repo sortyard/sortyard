@@ -4,7 +4,12 @@ import { screenPath } from "./routes";
 import { Mark } from "./Unavailable";
 
 /** A link to an address of the console, opened in place unless the person asks for a new tab. */
-export function PageLink({ path, onOpen, children }: { path: string; onOpen: (path: string) => void; children: ReactNode }) {
+export function PageLink({ path, onOpen, className = "inline-flex min-h-11 min-w-11 items-center underline", children }: {
+  path: string;
+  onOpen: (path: string) => void;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
     <a
       href={path}
@@ -13,7 +18,7 @@ export function PageLink({ path, onOpen, children }: { path: string; onOpen: (pa
         e.preventDefault();
         onOpen(path);
       }}
-      className="inline-flex min-h-11 min-w-11 items-center underline"
+      className={className}
     >
       {children}
     </a>

@@ -22,6 +22,9 @@ export const screenPath = (id: ScreenId, page?: SettingsPageId): string =>
 // An internal Link renders as `#/<route>` (text.tsx routeHref). `#/items/<id>` (the schema's
 // `/items/{id}`, what a Board card links to) is the item destination.
 const ITEM_ROUTE = "items";
+export const itemPath = (id: string): string => `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}`;
+/** One item's ask, under the Inbox (`/console/inbox/<id>` opens it too). */
+export const askPath = (id: string): string => `${screenPath("inbox")}/${encodeURIComponent(id)}`;
 // `notify/<notification id>`: a bind link from a notification (redeemBindingLink).
 const NOTIFY_ROUTE = "notify";
 export interface Route {
@@ -33,6 +36,8 @@ export interface Route {
   fixed?: ScreenId;
   /** The Settings page the address names. */
   page?: SettingsPageId;
+  /** The item whose ask the address names, under the Inbox. */
+  ask?: string;
   /** The address is the fixed screen's own (screenPath). */
   own?: true;
   /** The id in `items/<id>` (one encoded segment), else undefined. */
@@ -43,8 +48,9 @@ export interface Route {
   notify?: string;
 }
 
-function namedScreen(s: string[]): Pick<Route, "fixed" | "page"> {
+function namedScreen(s: string[]): Pick<Route, "fixed" | "page" | "ask"> {
   if (s.length === 1 && (s[0] === "inbox" || s[0] === "views" || s[0] === "settings")) return { fixed: s[0] };
+  if (s.length === 2 && s[0] === "inbox" && s[1] !== "") return { fixed: "inbox", ask: s[1] };
   const page = s.length === 2 && s[0] === "settings" ? SETTINGS_PAGES.find((p) => p.id === s[1]) : undefined;
   return page ? { fixed: "settings", page: page.id } : {};
 }

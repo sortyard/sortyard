@@ -1,10 +1,10 @@
-// What the frame shows of the workspace around every screen: how many asks wait, whether the
-// workspace is drained, and the subscriptions that stopped working. Each read stands alone: until it
+// What the frame shows of the workspace around every screen: whether the workspace is drained (how
+// many asks wait is in ../inbox/asks.ts), and the subscriptions that stopped working. Each read stands alone: until it
 // answers, and after it fails, its element is left out (never a zero that may be wrong), and it is
 // read again quietly: when an event says something changed, and every minute.
 import { useEffect, useRef, useState } from "react";
 import type { Subscription } from "../settings/subscriptions-api";
-import { ApiError, Unauthorized, apiGet, followEvents, type ItemProject } from "./session";
+import { ApiError, Unauthorized, apiGet, followEvents } from "./session";
 
 export const REFRESH_MS = 60_000;
 /** The least time between two refreshes that events ask for: a busy workspace has many a second. */
@@ -117,26 +117,27 @@ export function useRead<T>(read: (() => Promise<T>) | null, key: string, turn: u
   }, [key, turn, read === null]);
 }
 
+/** A read's latest answer, which stays when a later read fails; `failed` is why the last one did. */
+export interface Kept<T> {
+  value: T | null;
+  at: number | null;
+  failed: unknown;
+}
+export function useKeptRead<T>(read: () => Promise<T>, key: string, turn: unknown): Kept<T> {
+  const [kept, setKept] = useState<Kept<T>>({ value: null, at: null, failed: null });
+  useRead(read, key, turn, (r) => {
+    if (r && "value" in r) setKept({ value: r.value, at: Date.now(), failed: null });
+    else if (r && !(r.error instanceof Unauthorized)) setKept((k) => ({ ...k, failed: r.error }));
+  });
+  return kept;
+}
+
 /** The latest answer of a read; null until it answers, and after it fails. */
 function useQuietRead<T>(read: (() => Promise<T>) | null, key: string, turn: unknown): T | null {
   const [value, setValue] = useState<T | null>(null);
   useRead(read, key, turn, (r) => setValue(r && "value" in r ? r.value : null));
   return value;
 }
-
-/** How many asks wait in the projects given (null: not known). Known only when every project answered. */
-export const useAskCount = (workspaceId: string, projects: ItemProject[] | null): number | null =>
-  useQuietRead(
-    projects &&
-      (async () => {
-        const lists = await Promise.all(
-          projects.map((p) => apiGet<{ asks: unknown[] }>(`${ws(workspaceId)}/projects/${encodeURIComponent(p.project_id)}/asks`)),
-        );
-        return lists.reduce((n, l) => n + l.asks.length, 0);
-      }),
-    workspaceId,
-    projects,
-  );
 
 export const useDrain = (workspaceId: string, on: boolean, tick: number): Drain | null =>
   useQuietRead(on ? () => apiGet<Drain>(`${ws(workspaceId)}/drain`) : null, workspaceId, tick);
