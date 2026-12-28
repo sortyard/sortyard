@@ -546,6 +546,7 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   submit();
   expect(await claude.findByText(/It is not known whether the code was taken\./)).toBeTruthy();
   expect(claude.queryByText(/Nothing was changed/)).toBeNull();
+  expect(claude.queryByLabelText("Code from Claude")).toBeNull();
   for (const step of ["Checking your code with Claude", "Saving the sign-in"]) {
     await pass(2);
     expect(claude.getByText(step)).toBeTruthy();

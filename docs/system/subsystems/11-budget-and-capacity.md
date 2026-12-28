@@ -67,7 +67,7 @@ agent), outside this repo: **Not verified** here how it detects a limit for each
 | Operation | Field | Code |
 |---|---|---|
 | [listCredentials](../../../spec/openapi.json#L19923) | `capacity: {state: ok or exhausted, until}` per credential | [`capacity_of`](../../../src/sortyard/api/credentials.py#L154) |
-| [listSubscriptions](../../../spec/openapi.json#L20278) | the same per subscription | [`list_subscriptions`](../../../src/sortyard/api/subscriptions.py#L792) |
+| [listSubscriptions](../../../spec/openapi.json#L20278) | the same per subscription | [`list_subscriptions`](../../../src/sortyard/api/subscriptions.py#L807) |
 | [listProjectAsks](../../../spec/openapi.json#L16024) | an item waiting on `model-capacity` asks once the runtime escalated it, while the wait lasts | [`asks.py`](../../../src/sortyard/kernel/asks.py#L145) |
 | [getItem](../../../spec/openapi.json#L16956) | the stop's cause `model-capacity` | [`stop_of`](../../../src/sortyard/api/handlers.py#L2798) |
 | [listItemRuns](../../../spec/openapi.json#L17495) | the `waiting` stay's detail: `need`, `reset`, `until`, `kinds` | [`stored_wait`](../../../src/sortyard/lane/worker.py#L2551) |

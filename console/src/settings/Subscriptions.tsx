@@ -226,9 +226,11 @@ function SignInPanel({
       else onEnded(next);
     } catch (err) {
       if (err instanceof Unauthorized) return;
-      // Not known: the next poll says whether Claude is checking the code or still waits for it.
       setSubmitted(false);
       sent.current = unsure(err);
+      // Not known: the next poll says whether Claude is checking the code or still waits for one,
+      // and until then the page asks for none.
+      if (sent.current) onFlow({ ...flow, reason: null, authorize_url: undefined });
       setNote(
         sent.current
           ? `${problem(err)} It is not known whether the code was taken. This page keeps checking.`

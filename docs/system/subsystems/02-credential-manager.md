@@ -123,18 +123,18 @@ setPersonalCredential. The sign-in flows below write workspace-shared credential
 
 | Operation | Promise | Code |
 |---|---|---|
-| [listSubscriptions](../../../spec/openapi.json#L20278) | Each shared subscription: `state` (valid, expiring, refresh-failed, expired, unknown), `signed_in_as`, `access_expires_at`, `capacity`, `revision`; pending sign-ins, with who started each (`started_by`), only to callers who may finish them. | [`list_subscriptions`](../../../src/sortyard/api/subscriptions.py#L792) |
-| [startCodexSignIn](../../../spec/openapi.json#L20541) | A device code and verification URL; the flow gets its slot revision now. | [`start_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L231) |
-| [pollCodexSignIn](../../../spec/openapi.json#L20701) | Pending, complete, failed or expired; an approved grant is exchanged and written once. | [`poll_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L312) |
-| [cancelCodexSignIn](../../../spec/openapi.json#L20817) | Ends the flow. | [`cancel_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L444) |
-| [startClaudeSignIn](../../../spec/openapi.json#L20940) | Records the flow and asks the kernel for a sign-in Job; one Claude flow at a time per release. | [`start_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L513) |
-| [pollClaudeSignIn](../../../spec/openapi.json#L21100) | The step it is at (`reason`), the authorize link while it waits for the code, then complete once the kernel stored the token for this flow. | [`poll_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L601) |
-| [submitClaudeSignIn](../../../spec/openapi.json#L21216) | Hands the person's code to the Job. | [`submit_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L669) |
-| [cancelClaudeSignIn](../../../spec/openapi.json#L21368) | Stops the Job, unless it is already storing. | [`cancel_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L700) |
+| [listSubscriptions](../../../spec/openapi.json#L20278) | Each shared subscription: `state` (valid, expiring, refresh-failed, expired, unknown), `signed_in_as`, `access_expires_at`, `capacity`, `revision`; pending sign-ins, with who started each (`started_by`), only to callers who may finish them. | [`list_subscriptions`](../../../src/sortyard/api/subscriptions.py#L807) |
+| [startCodexSignIn](../../../spec/openapi.json#L20541) | A device code and verification URL; the flow gets its slot revision now. | [`start_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L232) |
+| [pollCodexSignIn](../../../spec/openapi.json#L20701) | Pending, complete, failed or expired; an approved grant is exchanged and written once. | [`poll_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L313) |
+| [cancelCodexSignIn](../../../spec/openapi.json#L20817) | Ends the flow. | [`cancel_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L445) |
+| [startClaudeSignIn](../../../spec/openapi.json#L20940) | Records the flow and asks the kernel for a sign-in Job; one Claude flow at a time per release. | [`start_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L529) |
+| [pollClaudeSignIn](../../../spec/openapi.json#L21100) | The step it is at (`reason`), the authorize link while it waits for the code, then complete once the kernel stored the token for this flow. | [`poll_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L617) |
+| [submitClaudeSignIn](../../../spec/openapi.json#L21216) | Hands the person's code to the Job. | [`submit_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L687) |
+| [cancelClaudeSignIn](../../../spec/openapi.json#L21368) | Stops the Job, unless it is already storing. | [`cancel_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L715) |
 
 `credential_state` thresholds: a Claude token under 30 days from expiry is expiring; a Codex
 token under 3 days and not refreshed for 3 days is expiring
-([`credential_state`](../../../src/sortyard/api/subscriptions.py#L886)).
+([`credential_state`](../../../src/sortyard/api/subscriptions.py#L910)).
 
 The CredentialCustody operations ([listCredentialCustodies](../../../spec/openapi.json#L14025) and the
 four after it) are (design, not served); their schema is about GitHub write credentials.
@@ -300,11 +300,11 @@ sequenceDiagram
 ```
 
 The sign-in Job's account may get and patch the channel and patch the staging Secret, and
-nothing else ([`api.yaml`](../../../charts/sortyard/templates/api.yaml#L357)). Code: [`start_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L513),
+nothing else ([`api.yaml`](../../../charts/sortyard/templates/api.yaml#L357)). Code: [`start_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L529),
 [`pass_once`](../../../src/sortyard/services/sign_in_launcher.py#L167), [`_store_staged`](../../../src/sortyard/services/sign_in_launcher.py#L271),
-[`stage`](../../../src/sortyard/secrets/kubernetes.py#L235), [`sign_in`](../../../src/sortyard/services/claude_signin.py#L376). Codex does the same
+[`stage`](../../../src/sortyard/secrets/kubernetes.py#L235), [`sign_in`](../../../src/sortyard/services/claude_signin.py#L386). Codex does the same
 in the API alone: the revision is issued at start and the poll that sees the grant approved
-exchanges it and writes `auth.json` ([`start_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L231)).
+exchanges it and writes `auth.json` ([`start_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L232)).
 
 ## Intended use
 
