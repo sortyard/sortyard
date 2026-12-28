@@ -227,6 +227,12 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     expect.stringMatching(/Rename the button.*It ran past its time limit\..*Holds up 1 item/),
   ]));
   expect(quietReads).toBe(0);
+  // The address says which asks are shown, also after a tap on the tab that leads here.
+  fireEvent.click(await button("Mine"));
+  expect(window.location.search).toBe("?mine=no");
+  fireEvent.click(screen.getByRole("button", { name: /^Inbox/ }));
+  expect(window.location.search).toBe("");
+  expect((await button("Mine")).getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByRole("link", { name: /Choose the queue/ }));
   const page = within(await screen.findByRole("article"));
   expect(page.getByText("How should it go on?")).toBeTruthy();
