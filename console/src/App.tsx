@@ -143,9 +143,18 @@ export function App() {
   // is never extended.
   useEffect(() => {
     if (phase !== "in" || getToken() !== null) return;
-    void extendCookieSession();
-    const timer = setInterval(() => void extendCookieSession(), EXTEND_EVERY_MS);
-    return () => clearInterval(timer);
+    let live = true;
+    const extend = async () => {
+      const ends = await extendCookieSession();
+      // The shell warns before the session's end, so it is told of the new one.
+      if (live && ends !== null) setSession((s) => s && { ...s, expires_at: ends });
+    };
+    void extend();
+    const timer = setInterval(() => void extend(), EXTEND_EVERY_MS);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
   }, [phase]);
 
   const retry = () => {

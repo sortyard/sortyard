@@ -125,5 +125,5 @@ export default defineConfig({
       },
     },
   },
-  test: { environment: "jsdom", globals: false },
+  test: { environment: "jsdom", globals: false, css: { include: [/src\/index\.css/] } },
 });

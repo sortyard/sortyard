@@ -53,7 +53,7 @@ function seed() {
   next = 1;
   prefsAnswer = null;
   views = [];
-  role = "member";
+  role = "operator"; // what getSession says of a member
   channels = { enabled: ["email", "slack", "telegram", "webpush"], draining: ["slack-old"] };
   listGate = null;
 }
@@ -141,6 +141,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
   history.replaceState(null, "", "/");
 });
+
+// Opening a bind link changes nothing: the person confirms it.
+const confirmLink = async () => fireEvent.click(await screen.findByRole("button", { name: "Confirm this address" }));
 
 async function openNotifications() {
   render(<App />);
@@ -232,11 +235,14 @@ test("CASE 6: a live binding with no acting identity is delivery-only; a failing
   expect(within(failing).getByRole("button", { name: "Remove" })).toBeTruthy();
 });
 
-test("CASE 7: the route notify/<id> redeems the link and shows the binding live", async () => {
+test("CASE 7: the route notify/<id> redeems the link once the person confirms, and shows the binding live", async () => {
   add({ id: "tg", channel: "telegram", state: "proven", address: "123" });
   links["n-1"] = "tg";
   history.replaceState(null, "", "/#/notify/n-1");
   render(<App />);
+  await screen.findByRole("button", { name: "Confirm this address" });
+  expect(ops()).toEqual([]);
+  await confirmLink();
   await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
   expect(ops()).toEqual(["redeemBindingLink"]);
   expect(calls[0]).toEqual({ op: "redeemBindingLink", id: "n-1" });
@@ -245,6 +251,7 @@ test("CASE 7: the route notify/<id> redeems the link and shows the binding live"
 test("CASE 7b: a link answered 404 shows not-found and calls nothing else", async () => {
   history.replaceState(null, "", "/#/notify/n-gone");
   render(<App />);
+  await confirmLink();
   expect((await screen.findByRole("alert")).textContent).toContain("not found");
   expect(calls).toEqual([{ op: "redeemBindingLink", id: "n-gone" }]);
 });
@@ -357,7 +364,7 @@ test("a stored opt-in for a drained channel is left out of the save", async () =
 });
 
 test("only the signed-in person's bindings are listed, for an owner too", async () => {
-  role = "owner";
+  role = "admin"; // what getSession says of an owner
   add({ id: "mine", channel: "email", state: "live", address: "me@example.com", acting_identity_id: "ai-1" });
   add({ id: "theirs", channel: "email", state: "live", address: "them@example.com", principal_id: "person-2" });
   await openNotifications();
@@ -385,6 +392,7 @@ test("a saved view routed at /notify/{id} does not take the bind link", async ()
   links["n-1"] = "tg";
   history.replaceState(null, "", "/#/notify/n-1");
   render(<App />);
+  await confirmLink();
   await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
   expect(ops()).toEqual(["redeemBindingLink"]);
 });
@@ -398,6 +406,7 @@ test("the bind link is redeemed once under StrictMode", async () => {
       <App />
     </StrictMode>,
   );
+  await confirmLink();
   await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
   expect(ops()).toEqual(["redeemBindingLink"]);
 });
@@ -407,6 +416,7 @@ test("a link redeemed in one sign-in is redeemed afresh after signing out and in
   links["n-1"] = "tg";
   history.replaceState(null, "", "/#/notify/n-1");
   render(<App />);
+  await confirmLink();
   await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
   fireEvent.click(screen.getByText("Sign out"));
   await screen.findByText("Sign in to Sortyard");
@@ -415,6 +425,7 @@ test("a link redeemed in one sign-in is redeemed afresh after signing out and in
   history.replaceState(null, "", "/#/notify/n-1");
   fireEvent.change(await screen.findByLabelText("API token"), { target: { value: "sy_other" } });
   fireEvent.click(screen.getByText("Sign in"));
+  await confirmLink();
   expect((await screen.findByRole("alert")).textContent).toContain("not found");
   expect(screen.queryByTestId("state")).toBeNull();
   expect(ops()).toEqual(["redeemBindingLink", "redeemBindingLink"]);

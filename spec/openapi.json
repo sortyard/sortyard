@@ -312,6 +312,24 @@
                           ]
                         }
                       }
+                    },
+                    "on_behalf_of": {
+                      "description": "The accountable human a break-glass operator token was issued for. Present only for such a token; absent for a signed-in person and a service-account token.",
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "const": "human"
+                        },
+                        "id": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
                     }
                   }
                 }

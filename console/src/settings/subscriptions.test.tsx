@@ -215,10 +215,13 @@ afterEach(() => {
   timing.pollMs = realPoll;
 });
 
-async function openSubscriptions() {
+async function openSubscriptions(byAddress = false) {
+  if (byAddress) history.replaceState(null, "", "/console/settings/subscriptions");
   render(<App />);
-  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Subscriptions" }));
+  if (!byAddress) {
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Subscriptions" }));
+  }
   return {
     claude: within(await screen.findByRole("region", { name: "Claude Code" })),
     codex: within(await screen.findByRole("region", { name: "Codex (ChatGPT)" })),
@@ -339,7 +342,9 @@ test("an operator with neither subscription signs both in, cancels each, and rem
 
 test("a project-confined operator sees status without actions", async () => {
   fakeApi("operator", "proj-a");
-  const { codex } = await openSubscriptions();
+  // The page is about the whole workspace, so Settings does not offer it; its address opens it.
+  const { codex } = await openSubscriptions(true);
+  expect(screen.queryByRole("button", { name: "Subscriptions" })).toBeNull();
   expect(codex.getByText("Not signed in")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
   expect(screen.getByText("Only a workspace admin or operator can sign in or remove a subscription.")).toBeTruthy();

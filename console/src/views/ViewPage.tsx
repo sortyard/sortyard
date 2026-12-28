@@ -21,11 +21,11 @@ const describe = (e: unknown): string =>
       ? `HTTP ${e.status}${e.detail ? `: ${e.detail}` : ""}`
       : "Sortyard is unavailable.";
 
-export function ViewPage({ workspaceId, target, chooseProject }: {
+export function ViewPage({ workspaceId, target, askParams }: {
   workspaceId: string;
   target: ViewTarget;
-  /** Shown in place of a view whose only missing route parameter is its project; `params` are those its address gave. */
-  chooseProject?: (view: ConsoleView, params: Record<string, string>) => ReactNode;
+  /** Shown in place of a view some of whose route parameters are `missing`; `params` are those its address gave. */
+  askParams?: (view: ConsoleView, params: Record<string, string>, missing: string[]) => ReactNode;
 }) {
   const { viewId } = target;
   const [load, setLoad] = useState<Load>({ state: "loading" });
@@ -63,7 +63,7 @@ export function ViewPage({ workspaceId, target, chooseProject }: {
     );
   const params = target.params ?? paramsFromPositional(load.view.spec.route, target.positional ?? []);
   const missing = routeParamNames(load.view.spec.route).filter((n) => !Object.hasOwn(params, n));
-  if (chooseProject && missing.length === 1 && missing[0] === "project_id") return chooseProject(load.view, params);
+  if (askParams && missing.length > 0) return askParams(load.view, params, missing);
   // A new set of route parameters starts a new surface: nothing read for the old ones stays on screen.
   return <ViewSurface key={`${load.view.id} ${JSON.stringify(params)}`} view={load.view} workspaceId={workspaceId} params={params} />;
 }

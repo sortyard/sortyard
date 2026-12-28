@@ -16,7 +16,15 @@ export interface Session {
   actor?: { kind: string; id: string };
   project_id: string | null;
   expires_at: string;
+  /** Only on a break-glass token: the person it was issued for. */
+  on_behalf_of?: { kind: string; id: string };
 }
+
+// The roles the API answers the console's reads for (sortyard.api.permissions: getView, listViews,
+// listProjectAsks, getDrain, listSubscriptions, streamEvents and every Settings page's reads). Any
+// other role (a filer, a service account) opens only what reads nothing.
+const READERS: ReadonlySet<string> = new Set(["admin", "operator", "viewer"]);
+export const canRead = (session: Session): boolean => READERS.has(session.role);
 
 export interface ItemProject {
   project_id: string;
@@ -163,12 +171,40 @@ export const fetchSession = (token: string | null, probe = false): Promise<Sessi
 export const EXTEND_EVERY_MS = 30 * 60_000;
 
 /** Keep the signed-in person's cookie session alive (the API moves its end and sends the cookie
- * again). A failure shows nothing and signs nothing out: the next turn tries again. */
-export async function extendCookieSession(): Promise<void> {
+ * again), and say when it ends now. A failure (null) shows nothing and signs nothing out: the next
+ * turn tries again. */
+export async function extendCookieSession(): Promise<string | null> {
   try {
-    await apiRequest<unknown>("POST", "/v1/session/extend", undefined, null, true);
+    const body = await apiRequest<{ expires_at?: unknown } | undefined>("POST", "/v1/session/extend", undefined, null, true);
+    return typeof body?.expires_at === "string" ? body.expires_at : null;
   } catch {
-    // Tried again at the next turn.
+    return null; // Tried again at the next turn.
+  }
+}
+
+/** Follow the workspace's events (streamEvents) until the stream ends or `signal` aborts it:
+ * `onEvent` is called once per event. Rejects when the API does not answer a stream. */
+export async function followEvents(workspaceId: string, onEvent: () => void, signal: AbortSignal): Promise<void> {
+  const epoch = sessionEpoch;
+  const token = getToken();
+  const headers: Record<string, string> = { Accept: "text/event-stream", [CONSOLE_HEADER]: consoleHeader() };
+  if (token !== null) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`/v1/workspaces/${encodeURIComponent(workspaceId)}/events/stream`, {
+    headers,
+    signal,
+    credentials: "same-origin",
+  });
+  if (!res.ok) await settle(res, epoch, token);
+  if (!res.body || !res.headers.get("Content-Type")?.startsWith("text/event-stream")) throw new TypeError("not an event stream");
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  // Only that something happened matters here, so a frame is counted by its `data:` line.
+  let line = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const lines = (line + value).split("\n");
+    line = lines.pop() ?? "";
+    for (const l of lines) if (l.startsWith("data:")) onEvent();
   }
 }
 
@@ -265,11 +301,19 @@ export async function fetchProjects(workspaceId: string): Promise<ItemProject[]>
 // /console/, so the address waits here, for one sign-in in this tab.
 const PLACE_KEY = "sortyard.place";
 
-// The console's root names no page: it is where the callback lands.
-const atFrontPage = (): boolean =>
-  /^\/console\/?$/.test(window.location.pathname) && consoleSegments()?.length === 0;
+/** The query of an address without what the sign-in callback put there. */
+function queryOf(url: URL): string {
+  if (!url.searchParams.has("sign_in_error")) return url.search;
+  const query = new URLSearchParams(url.search);
+  query.delete("sign_in_error");
+  return query.size ? `?${query}` : "";
+}
 
-/** An address's path and fragment when it may be kept: only under /console/, and never the secret
+// The console's root names no page: it is where the callback lands. With a query it is a place.
+const atFrontPage = (): boolean =>
+  /^\/console\/?$/.test(window.location.pathname) && consoleSegments()?.length === 0 && queryOf(new URL(window.location.href)) === "";
+
+/** An address's path, query and fragment when it may be kept: only under /console/, and never the secret
  * id of a bind link (its fragment, or `notify/<id>`), else null. */
 function placeOf(url: URL): string | null {
   if (url.origin !== window.location.origin || !url.pathname.startsWith("/console/")) return null;
@@ -278,7 +322,7 @@ function placeOf(url: URL): string | null {
   // `notify/<id>` leaves the id in the path.
   for (const segments of [consoleSegments(url), consoleSegments({ pathname: url.pathname, hash: "" })])
     if (segments === null || (segments[0] === "notify" && segments.length > 1)) return null;
-  return url.pathname + url.hash;
+  return url.pathname + queryOf(url) + url.hash;
 }
 
 /** Called as the identity provider's sign-in form is sent. On the front page an earlier place is
@@ -300,8 +344,23 @@ export function returnToPlace(): void {
   if (place !== null) window.history.replaceState(null, "", place);
 }
 
+// The last page this tab showed, which the not-found page leads back to.
+const LAST_KEY = "sortyard.last";
+
+/** Called when a page is shown. An address that may not be kept (placeOf) leaves the last one. */
+export function rememberPage(): void {
+  const place = placeOf(new URL(window.location.href));
+  if (place !== null) sessionStorage.setItem(LAST_KEY, place);
+}
+
+export function lastPage(): string | null {
+  const stored = sessionStorage.getItem(LAST_KEY);
+  return stored !== null && URL.canParse(stored, window.location.origin) ? placeOf(new URL(stored, window.location.origin)) : null;
+}
+
 /** Signing out on purpose: the next sign-in opens the front page. */
 export function leavePlace(): void {
   sessionStorage.removeItem(PLACE_KEY);
+  sessionStorage.removeItem(LAST_KEY);
   if (window.location.pathname.startsWith("/console/")) window.history.replaceState(null, "", "/console/");
 }

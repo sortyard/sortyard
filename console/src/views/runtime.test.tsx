@@ -248,8 +248,8 @@ describe("a view's bindings", () => {
     render(<App />);
     await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/home"));
     const nav = await screen.findByRole("navigation", { name: "Main" });
-    await act(async () => void (within(nav).getByText("Overview") as HTMLButtonElement).click());
-    expect(within(nav).getByText("Overview").getAttribute("aria-current")).toBe("page");
+    await act(async () => void (within(nav).getByText("Home") as HTMLButtonElement).click());
+    expect(within(nav).getByText("Home").getAttribute("aria-current")).toBe("page");
     expect(document.getElementById("view-home")).toBeNull();
   });
 
@@ -283,7 +283,7 @@ describe("a view's bindings", () => {
       history.forward();
       await new Promise((r) => setTimeout(r, 20));
     });
-    await waitFor(() => expect(window.location.pathname).toBe("/console/"));
+    await waitFor(() => expect(window.location.pathname).toBe("/console/-/settings"));
     await waitFor(() => expect(within(nav).getByText("Settings").getAttribute("aria-current")).toBe("page"));
     expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/home");
   });

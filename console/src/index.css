@@ -11,11 +11,13 @@
   --sy-foreground: var(--color-slate-900);
   --sy-muted-foreground: var(--color-slate-500);
   --sy-input: var(--color-slate-200);
+  color-scheme: light;
 }
 .dark {
   --sy-foreground: var(--color-slate-100);
   --sy-muted-foreground: var(--color-slate-400);
   --sy-input: var(--color-slate-700);
+  color-scheme: dark;
 }
 @theme inline {
   --color-foreground: var(--sy-foreground);

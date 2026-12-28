@@ -121,7 +121,7 @@ test("a sign-out the API did not confirm does not claim to be signed out", async
   render(<App />);
   await screen.findByText("p1");
   fireEvent.click(screen.getByText("Sign out"));
-  await screen.findByText("Sortyard is unavailable");
+  await screen.findByText("Sortyard is not answering.");
   expect(screen.queryByText("Sign in with Google")).toBeNull();
   expect(fn.mock.calls.some(([url]) => url === "/v1/auth/sign-out")).toBe(true);
 });
