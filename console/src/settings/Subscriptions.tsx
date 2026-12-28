@@ -443,7 +443,18 @@ function ProviderCard({
     return { ok: false, text: `${problem(e)} It is not known whether the sign-in started.`, again: name };
   }
 
+  // What a tap on Sign in again leads to is below the rows, on a phone often off the screen.
+  const below = useRef<HTMLDivElement>(null);
+  const tapped = useRef(false);
+  const flowId = flow?.flow_id;
+  useEffect(() => {
+    if (!tapped.current || (!flowId && !outcome)) return;
+    tapped.current = false;
+    below.current?.scrollIntoView?.({ block: "center" });
+  }, [flowId, outcome]);
+
   async function begin(name: string) {
+    tapped.current = true;
     setStarting(true);
     setOutcome(null);
     try {
@@ -497,20 +508,20 @@ function ProviderCard({
             ))}
           </ul>
         )}
-        {outcome && (
-          <Alert role={outcome.ok ? "status" : "alert"} variant={outcome.ok ? "default" : "destructive"}>
-            <AlertDescription className="flex flex-col items-start gap-2">
-              <span className="max-w-full wrap-anywhere">{outcome.text}</span>
-              {canEdit && !flow && outcome.again !== undefined && (
-                <Button className={TAP} disabled={starting} onClick={() => void begin(outcome.again!)}>
-                  Start again
-                </Button>
-              )}
-            </AlertDescription>
-          </Alert>
-        )}
-        {canEdit &&
-          (flow ? (
+        <div ref={below} className="flex flex-col gap-3 empty:hidden">
+          {outcome && (
+            <Alert role={outcome.ok ? "status" : "alert"} variant={outcome.ok ? "default" : "destructive"}>
+              <AlertDescription className="flex flex-col items-start gap-2">
+                <span className="max-w-full wrap-anywhere">{outcome.text}</span>
+                {canEdit && !flow && outcome.again !== undefined && (
+                  <Button className={TAP} disabled={starting} onClick={() => void begin(outcome.again!)}>
+                    Start again
+                  </Button>
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+          {canEdit && flow && (
             <SignInPanel
               key={flow.flow_id}
               workspaceId={workspaceId}
@@ -519,7 +530,11 @@ function ProviderCard({
               onFlow={follow}
               onEnded={ended}
             />
-          ) : missing ? (
+          )}
+        </div>
+        {canEdit &&
+          !flow &&
+          (missing ? (
             <div>
               <Button className={TAP} disabled={starting} onClick={() => void begin(DEFAULT_NAME)}>
                 {starting ? "Starting…" : `Sign in to ${TITLE[provider]}`}
