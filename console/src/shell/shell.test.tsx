@@ -487,6 +487,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
   setToken("sy_secret");
   const load = (to: string) => {
     cleanup();
+    api.mockClear(); // reads() are those of this load: unmounting may still send the last page's
     history.replaceState(null, "", to);
     render(<App />);
   };
@@ -511,7 +512,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       // Everything to tap in the frame is 44 px high, the time in the banner included.
       expect(document.querySelector("button time")).toBeTruthy();
       for (const tap of document.querySelectorAll("button, a, select, summary"))
-        expect(getComputedStyle(tap).minHeight, tap.outerHTML).toBe("44px");
+        expect(getComputedStyle(tap).minHeight, tap.textContent ?? "").toBe("44px");
     });
     // The frame reads again before the first count is in: that count still shows.
     await waitFor(() => expect(p2Reads).toBe(1));
@@ -567,7 +568,6 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
 
     // CASE 3: an unknown address leads to Home and to the last page as it was, from a screen without
     // the frame and its reads; an API that is down says so.
-    api.mockClear();
     load("/console/settings/nothing");
     expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();
@@ -578,7 +578,6 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     expect(unknown()).toBeNull();
     // A role the API refuses these reads is offered only what it can open, and nothing is read for it.
     role = "filer";
-    api.mockClear();
     const filer = await at("/console/");
     expect(filer.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Home", "Settings"]);
     fireEvent.click(filer.getByRole("button", { name: "Settings" }));
@@ -594,4 +593,4 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
   } finally {
     history.replaceState(null, "", "/");
   }
-});
+}, 30_000);

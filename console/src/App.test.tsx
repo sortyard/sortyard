@@ -165,7 +165,7 @@ async function comeBack() {
   await menu();
 }
 
-test.each(["/console/v/runs/p2", "/console/#/v/runs/p2"])(
+test.each(["/console/v/runs/p2", "/console/#/v/runs/p2", "/console/v/runs/p2?state=open"])(
   "CASE 1: a session that ends on a project's page (%s) comes back to that page after sign-in, once",
   async (at) => {
     provider();
