@@ -13,6 +13,20 @@ export interface Item {
   state_kind: string | null;
   owner: string | null;
   question?: { cause: string; answers: string[] } | null;
+  /** Why it stopped: in a decision, on a person, on model capacity an operator was told of, or
+   * ended with Jobs that could not be cleaned up. */
+  stop?: { fired: { cause: string; outcome?: string } } | null;
+}
+
+/** What the item asks a person, as `listProjectAsks` has it of one item; null while it asks nothing.
+ * (That a blocker was withdrawn is not in getItem.) */
+export function askOf(item: Item): { cause: string | null; answers: string[] } | null {
+  const fired = item.stop?.fired;
+  const person = item.state === "escalated" || item.owner === "person";
+  // A decision is answered in the same pass, by the policy: any other stop is a person's.
+  if (!person && (!fired || item.state_kind === "decision")) return null;
+  const cause = fired?.cause === "outcome" ? fired.outcome : fired?.cause;
+  return { cause: (person ? item.question?.cause : undefined) ?? cause ?? null, answers: item.question?.answers ?? [] };
 }
 
 /** One stay of the item in a state. The stays of one `dispatch` are one run: a stay a question

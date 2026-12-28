@@ -4,14 +4,21 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { itemPath } from "../shell/routes";
-import { Unauthorized, type Session } from "../shell/session";
+import { Unauthorized, rememberPage, type Session } from "../shell/session";
 import { clockTime, exactTime, stateWords } from "../words";
 import { getItemLog, settled, type LogLine, type Run } from "./api";
 import { Failed } from "./Failed";
 
-// The owners whose stays run a worker Job (sortyard.kernel.store WORKER_OWNERS): these have a log.
-const JOB_OWNERS: ReadonlySet<string> = new Set(["executor", "reviewer", "command-runner"]);
-/** How often a running Job's log is read, and one whose Job ended before its last lines are in. */
+// The owners whose stays run a worker Job (sortyard.lane.worker, Launcher.owners): these have a log.
+const JOB_OWNERS: ReadonlySet<string> = new Set([
+  "executor", "reviewer", "spec-writer", "designer", "design-reviewer", "author", "delivery-reviewer", "command-runner",
+]);
+/** A stage an item does not need (the design of one that holds no risk) passes it on at once, with
+ * no Job: no Job starts and ends in this time. */
+const PASSED_MS = 1_000;
+const ranJob = (r: Run): boolean =>
+  r.dispatch !== null && r.owner !== null && JOB_OWNERS.has(r.owner) && !(r.left_at !== null && Date.parse(r.left_at) - Date.parse(r.entered_at) < PASSED_MS);
+/** How often a log that grows is read, and one whose run has ended and that brought no new line. */
 export const FOLLOW_MS = 2_000;
 const LATE_MS = 10_000;
 /** The most lines one answer has (sortyard.kernel.store LOG_PAGE). */
@@ -21,7 +28,7 @@ const BACKOFF_MAX_MS = 60_000;
 /** The item's Jobs, newest first: each run's latest stay. */
 export function jobsOf(runs: Run[]): Run[] {
   const jobs = new Map<number, Run>();
-  for (const r of runs) if (r.dispatch !== null && r.owner !== null && JOB_OWNERS.has(r.owner)) jobs.set(r.dispatch, r);
+  for (const r of runs) if (ranJob(r)) jobs.set(r.dispatch!, r);
   return [...jobs.values()].sort((a, b) => b.dispatch! - a.dispatch!);
 }
 
@@ -65,7 +72,7 @@ function useLog(ws: string, itemId: string, dispatch: number, running: boolean, 
         setLog((l) => ({ lines: page.lines.length ? [...l.lines, ...page.lines] : l.lines, read: true, more, end, error: null, lost: false }));
         // A page with lines may not be the last one kept: the next is read at once.
         if (more) void next();
-        else if (end === null) later(live.current ? FOLLOW_MS : LATE_MS);
+        else if (end === null) later(live.current || page.lines.length > 0 ? FOLLOW_MS : LATE_MS);
       } catch (error) {
         if (!on || error instanceof Unauthorized) return;
         const again = read && !settled(error);
@@ -154,9 +161,11 @@ function Lines({ lines, wrap, find, following, onFollowing, jump }: {
         const up = el.scrollTop < last.current;
         last.current = el.scrollTop;
         setTop(el.scrollTop);
-        // The end is reached again: it follows on. Only a scroll up stops it, never lines that came.
-        if (el.scrollHeight - el.scrollTop - el.clientHeight < 2 * LINE_PX) onFollowing(true);
-        else if (up) onFollowing(false);
+        // A scroll up stops it, however short; one the browser made (the box grew) ends at the
+        // very end. Back near the end it follows on. Lines that came change nothing.
+        const left = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (up && left > 1) onFollowing(false);
+        else if (left < 2 * LINE_PX) onFollowing(true);
       }}
       className="h-[60dvh] min-w-0 overflow-auto rounded-lg border border-slate-200 bg-white p-2 font-mono text-xs leading-5 outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-slate-700 dark:bg-slate-950"
     >
@@ -170,10 +179,18 @@ function Lines({ lines, wrap, find, following, onFollowing, jump }: {
 }
 
 function JobLog({ ws, itemId, job }: { ws: string; itemId: string; job: Run }) {
+  // The run is open. Once it is not, its Job may still write (an item withdrawn, a run that a
+  // request interrupted): only the log says that its Job has ended.
   const running = job.left_at === null;
   const [attempt, setAttempt] = useState(0);
   const log = useLog(ws, itemId, job.dispatch!, running, attempt);
-  const [following, setFollowing] = useState(running);
+  // Null until what is kept has been read: a log that has ended by then is shown from its start.
+  const [chosen, setFollowing] = useState<boolean | null>(running || null);
+  const following = chosen === true;
+  const caughtUp = log.read && !log.more;
+  useEffect(() => {
+    if (chosen === null && caughtUp) setFollowing(log.end === null);
+  }, [chosen, caughtUp, log.end]);
   const [jump, setJump] = useState(0);
   const [wrap, setWrap] = useState(true);
   const [find, setFind] = useState("");
@@ -191,9 +208,9 @@ function JobLog({ ws, itemId, job }: { ws: string; itemId: string; job: Run }) {
       : cut
         ? "The log is incomplete: the Job wrote more than Sortyard keeps."
         : log.end === null && !running
-          ? "The log is not complete yet: the Job has ended and its last lines are not in."
+          ? "The log is not complete yet: this run has ended, and its Job's last lines are not in."
           : null;
-  const live = running && log.end === null;
+  const live = log.end === null;
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(lines.map((l) => `${l.at} ${l.container} ${l.text}`).join("\n"));
@@ -207,7 +224,7 @@ function JobLog({ ws, itemId, job }: { ws: string; itemId: string; job: Run }) {
       {incomplete && <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">{incomplete}</p>}
       {log.lost && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">The connection was lost. Trying again…</p>}
       {log.lines.length === 0 ? (
-        <p>{live ? "This Job has written nothing yet." : log.end === null ? "No line of this Job is in yet." : "This Job wrote nothing."}</p>
+        <p>{running && live ? "This Job has written nothing yet." : live ? "No line of this Job is in yet." : "This Job wrote nothing."}</p>
       ) : (
         <>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -227,7 +244,7 @@ function JobLog({ ws, itemId, job }: { ws: string; itemId: string; job: Run }) {
           </div>
           <p role="status" className="text-sm text-slate-500 dark:text-slate-400">
             {[
-              log.more && !live ? "Loading more…" : live ? (following ? "Live: following the Job." : "Live: not following. Jump to end to follow again.") : null,
+              log.more ? "Loading more…" : live ? (following ? "Live: following the log." : "Live: not following. Jump to end to follow again.") : null,
               wanted ? `${lines.length} of ${log.lines.length} lines have it.` : null,
               copied,
             ].filter(Boolean).join(" ")}
@@ -239,21 +256,24 @@ function JobLog({ ws, itemId, job }: { ws: string; itemId: string; job: Run }) {
   );
 }
 
-const jobName = (j: Run) => `Run ${j.dispatch}: ${stateWords(j.state).label}${j.attempt === null ? "" : `, attempt ${j.attempt}`} (${exactTime(new Date(j.entered_at))})`;
+const jobName = (j: Run) => `Run ${j.dispatch}: ${stateWords(j.state, j.state_kind).label}${j.attempt === null ? "" : `, attempt ${j.attempt}`} (${exactTime(new Date(j.entered_at))})`;
 
-/** The log of one of the item's Jobs: the one the address names (`?job=`), else the newest. */
+/** The log of one of the item's Jobs: the one the address names (`?job=`), else the newest, which
+ * the address then names: a Job that starts later does not take the log from a reader, and a
+ * reload shows the same one. */
 export function LogTab({ session, itemId, runs, onOpen }: { session: Session; itemId: string; runs: Run[]; onOpen: (path: string) => void }) {
   const jobs = jobsOf(runs);
   const asked = new URLSearchParams(window.location.search).get("job");
-  // The newest as the tab was opened: a Job that starts later does not take the log from a reader.
-  const [opened, setOpened] = useState<number | null>(null);
-  const newest = jobs[0]?.dispatch ?? null;
+  const job = jobs.find((j) => String(j.dispatch) === asked) ?? jobs[0];
+  const pathOf = (dispatch: number) => `${itemPath(itemId, "log")}?job=${dispatch}`;
+  const shown = job ? String(job.dispatch) : null;
   useEffect(() => {
-    if (opened === null) setOpened(newest);
-  }, [newest, opened]);
-  const job = jobs.find((j) => String(j.dispatch) === asked) ?? jobs.find((j) => j.dispatch === opened) ?? jobs[0];
+    if (shown === null || shown === asked) return;
+    history.replaceState(history.state, "", pathOf(Number(shown)));
+    rememberPage();
+  }, [shown, asked]);
   if (!job) return <p>No Job has run for this item yet.</p>;
-  const pick = (dispatch: number) => onOpen(`${itemPath(itemId, "log")}?job=${dispatch}`);
+  const pick = (dispatch: number) => onOpen(pathOf(dispatch));
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <div className="flex min-w-0 flex-wrap items-center gap-2">

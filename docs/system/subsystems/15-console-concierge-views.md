@@ -127,12 +127,18 @@ holds the registry and the schema equal.
   and, per tab, `getItemTimeline` or `getItemLog`.
   - Its header says the state in words, who acts, the time left to the current run's deadline, the
     project, lane and repository, the pull request of the newest run that has one, and the items it is
-    blocked by and blocks. An item that waits on a person says why, with a link (Answer; for a viewer,
-    See the question) to its project's open asks, until the ask has a screen of its own.
-  - **Timeline** groups the item's events by run (the stays of one dispatch), in words, and names the
-    pinned workflow version once.
-  - **Log** (`/console/items/<id>/log`, `?job=<dispatch>` for a chosen Job, else the newest) shows the
-    kept log of one Job, with find, wrap, copy and Jump to end. It follows a running Job; scrolling up
+    blocked by and blocks. An item that waits on a person (escalated, model capacity an operator was told
+    of, or ended with Jobs that could not be cleaned up) says why, with a link (Answer; for a role that
+    may not answer, See the question) to its question. A role that may not answer is told that it only reads.
+  - **Its question** (`/console/items/<id>/ask`) says what the item asks and the answers it takes, from
+    `getItem`. It sends no answer: that is `requestItemChange`, not called by the console yet. An item
+    that waits only because a blocker was withdrawn is not marked here: `getItem` does not say so.
+  - **Timeline** groups the item's events by run (the stays of one dispatch; a request that interrupted a
+    run, and the decision that resumed it, are in that run), in words, and names the pinned workflow
+    version once.
+  - **Log** (`/console/items/<id>/log`, `?job=<dispatch>` for one Job; without it the newest, which
+    the address then names) shows the kept log of one Job, of any stage that runs one, with find, wrap,
+    copy and Jump to end. It follows a log until the log itself has ended, also after its run was left; scrolling up
     stops that and Jump to end resumes it. A lost connection is tried again, later each time. A log that
     is incomplete, cut at the storage cap, or still missing its last lines says so.
   - Findings, eval runs and decisions are still classic views, linked above the screen.

@@ -34,6 +34,10 @@ export function duration(ms: number): string {
 /** A length of time against its limit: "52 min of 1 h". */
 export const durationOf = (ms: number, limitMs: number): string => `${duration(ms)} of ${duration(limitMs)}`;
 
+/** The words a table has for a name; undefined when it has none. */
+const said = (words: Readonly<Record<string, string>>, key: unknown): string | undefined =>
+  typeof key === "string" && Object.hasOwn(words, key) ? words[key] : undefined;
+
 // ---- Item states.
 
 /** patina: moving or done; lantern: waits on a person; neutral: everything else. */
@@ -50,10 +54,14 @@ export const NOT_STARTED: StateWords = { label: "Not started", tone: "neutral", 
 
 export const ITEM_STATES: Readonly<Record<string, StateWords>> = {
   planning: { label: "Checking what it needs", tone: "neutral", who: "the dependency planner" },
+  preflight: { label: "Checking what it needs", tone: "neutral", who: "the capability checker" },
   admitted: { label: "Queued for a slot", tone: "neutral", who: "the scheduler" },
   specifying: { label: "Writing the spec", tone: "patina", who: "the spec writer" },
   designing: { label: "Designing", tone: "patina", who: "the designer" },
   "design-review": { label: "Design in review", tone: "patina", who: "the design reviewer" },
+  drafting: { label: "Writing the draft", tone: "patina", who: "the author" },
+  "delivery-review": { label: "Draft in review", tone: "patina", who: "the delivery reviewer" },
+  running: { label: "Running the command", tone: "patina", who: "the command runner" },
   building: { label: "Building", tone: "patina", who: "the executor" },
   checking: { label: "Checks running", tone: "patina", who: "the CI adapter" },
   reviewing: { label: "In review", tone: "patina", who: "the reviewer" },
@@ -73,13 +81,46 @@ export const ITEM_STATES: Readonly<Record<string, StateWords>> = {
   decision: { label: "Deciding", tone: "neutral", who: "the decision policy, in the same pass" },
   escalated: { label: "Waiting on a person", tone: "lantern", who: "a person: see the Inbox" },
   merged: { label: "Merged", tone: "patina", who: "nobody: done" },
+  delivered: { label: "Delivered", tone: "patina", who: "nobody: done" },
   withdrawn: { label: "Withdrawn", tone: "neutral", who: "nobody: ended unmerged" },
 };
 
-/** The words of a state. One an adopted table defines has none here: its raw name and its owner. */
-export function stateWords(state: string | null | undefined, owner = ""): StateWords {
+// A state only an adopted table has: what its kind says of it, and who owns it. Never a raw name.
+const KINDS: Readonly<Record<string, string>> = {
+  queue: "Queued",
+  work: "In work",
+  need: "Waiting on a need",
+  decision: "Deciding",
+  terminal: "Ended",
+};
+const OWNERS: Readonly<Record<string, string>> = {
+  "dependency-planner": "the dependency planner",
+  "capability-checker": "the capability checker",
+  scheduler: "the scheduler",
+  "spec-writer": "the spec writer",
+  designer: "the designer",
+  "design-reviewer": "the design reviewer",
+  author: "the author",
+  "delivery-reviewer": "the delivery reviewer",
+  "command-runner": "the command runner",
+  executor: "the executor",
+  reviewer: "the reviewer",
+  "ci-adapter": "the CI adapter",
+  "merge-adapter": "the merge adapter",
+  need: "the need's owner",
+  "decision-service": "the decision policy",
+  person: "a person: see the Inbox",
+};
+
+/** The words of a state. One only an adopted table has is said by its kind and its owner. */
+export function stateWords(state: string | null | undefined, kind?: string | null, owner?: string | null): StateWords {
   if (!state) return NOT_STARTED;
-  return Object.hasOwn(ITEM_STATES, state) ? ITEM_STATES[state] : { label: state, tone: "neutral", who: owner };
+  if (Object.hasOwn(ITEM_STATES, state)) return ITEM_STATES[state];
+  return {
+    label: said(KINDS, kind) ?? "In a step of its own workflow",
+    tone: owner === "person" ? "lantern" : "neutral",
+    who: said(OWNERS, owner) ?? (kind === "terminal" ? "nobody: ended" : "a service of its workflow"),
+  };
 }
 
 // ---- Why an item asks a person.
@@ -106,10 +147,17 @@ export const ASK_CAUSES: Readonly<Record<string, string>> = {
   "needs-direction": "The design needs a direction from a person.",
   "to-doctrine": "The design conflicts with a doctrine rule.",
   unagreed: "The design review did not agree after one revision.",
+  unaccepted: "The delivery review did not accept the draft.",
+  unrunnable: "The work could not be run.",
+  rounds: "It used all the rounds it may take.",
+  "command-failed": "The command failed.",
+  "command-limit": "The command ran past its time limit.",
+  "model-capacity": "The model accounts have no room.",
+  "job-cleanup-refused": "It has ended, but its finished Jobs could not be cleaned up.",
 };
 
 export const causeWords = (cause: string): string =>
-  Object.hasOwn(ASK_CAUSES, cause) ? ASK_CAUSES[cause] : `It stopped: ${cause}`;
+  said(ASK_CAUSES, cause) ?? "It stopped for a reason this console has no words for.";
 
 // ---- What a person may answer. A button is offered only when the ask lists the answer.
 
@@ -166,7 +214,6 @@ const OUTCOMES: Readonly<Record<string, string>> = {
   built: "The change was built.",
   capacity: "The model accounts had no room.",
   "missing-dependency": "The work found something it needs missing.",
-  unrunnable: "The work could not be run.",
   green: "The checks passed.",
   red: "The checks failed.",
   "red-on-base": "The checks fail on the base branch too.",
@@ -182,6 +229,14 @@ const OUTCOMES: Readonly<Record<string, string>> = {
   merged: "The change was merged.",
   closed: "What it waited on is there.",
   operational: "What it waited on works again.",
+  specified: "The spec was written.",
+  designed: "The design was written.",
+  "not-risky": "It needs no design first.",
+  revise: "The review asks for a revision.",
+  drafted: "The draft was written.",
+  accepted: "The delivery review accepted the draft.",
+  change: "It is a code change: it goes on to that work.",
+  completed: "The command completed.",
   answered: "The question was answered.",
 };
 
@@ -189,9 +244,9 @@ const OUTCOMES: Readonly<Record<string, string>> = {
 const DECIDED: Readonly<Record<string, string>> = { resume: "Go on", rebuild: "Build again", escalate: "Ask a person" };
 
 const EVENTS: Readonly<Record<string, string>> = {
-  start: "The item was admitted.",
+  admit: "The item was admitted.",
+  start: "Its workflow started.",
   limit: "Its time limit ran out.",
-  rounds: "It used all the rounds it may take.",
   "no-progress": "The work came back with nothing changed.",
   "output-unavailable": ASK_CAUSES["output-unavailable"],
   unreviewed: OUTCOMES.unreviewed,
@@ -199,8 +254,6 @@ const EVENTS: Readonly<Record<string, string>> = {
   answer: "A person answered.",
 };
 
-const said = (words: Readonly<Record<string, string>>, key: unknown): string | undefined =>
-  typeof key === "string" && Object.hasOwn(words, key) ? words[key] : undefined;
 const answerOf = (given: unknown): string | undefined => {
   const name = given !== null && typeof given === "object" ? (given as { answer?: unknown }).answer : given;
   return said(DECIDED, name) ?? (typeof name === "string" && Object.hasOwn(ANSWERS, name) ? ANSWERS[name].button : undefined);
@@ -216,6 +269,8 @@ export function eventWords(name: string, facts: Readonly<Record<string, unknown>
   }
   if (name === "escalation") {
     if (facts.person_must_answer === true) return "A person was asked.";
+    if (facts.need === "model-capacity") return "An operator was told that the model accounts have no room.";
+    if ("job_collection_pending" in facts) return "Its Jobs' last results are not collected yet.";
     return "job_cleanup_refused" in facts ? "Its finished Jobs could not be cleaned up." : "It was reported as waiting.";
   }
   return said(EVENTS, name) ?? said(ASK_CAUSES, name) ?? "The item moved on.";

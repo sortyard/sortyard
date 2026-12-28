@@ -22,10 +22,11 @@ export const screenPath = (id: ScreenId, page?: SettingsPageId): string =>
 // An internal Link renders as `#/<route>` (text.tsx routeHref). `#/items/<id>` (the schema's
 // `/items/{id}`, what a Board card links to) is the item destination.
 const ITEM_ROUTE = "items";
-// The item screen's tabs: the timeline at the item's own address, the log at `items/<id>/log`.
-export type ItemTab = "timeline" | "log";
+// The item screen's pages: the timeline at the item's own address, the log at `items/<id>/log`, and
+// what it asks a person at `items/<id>/ask`.
+export type ItemTab = "timeline" | "log" | "ask";
 export const itemPath = (id: string, tab: ItemTab = "timeline"): string =>
-  `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}${tab === "log" ? "/log" : ""}`;
+  `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}${tab === "timeline" ? "" : `/${tab}`}`;
 // `notify/<notification id>`: a bind link from a notification (redeemBindingLink).
 const NOTIFY_ROUTE = "notify";
 export interface Route {
@@ -39,7 +40,7 @@ export interface Route {
   page?: SettingsPageId;
   /** The address is the fixed screen's own (screenPath). */
   own?: true;
-  /** The id in `items/<id>` or `items/<id>/log` (one encoded segment), else undefined. */
+  /** The id in `items/<id>`, `items/<id>/log` or `items/<id>/ask` (one encoded segment), else undefined. */
   item?: string;
   /** The tab of that item's screen. */
   tab?: ItemTab;
@@ -77,9 +78,10 @@ export function routeFromHash(): Route {
   // `#/overview/...` is what a Table row links to: Home, whatever follows.
   const home = (s.length === 1 && s[0] === "") || s[0] === "overview";
   const r: Route = { segments: s, path, bad: false, ...(home ? { fixed: "overview" as const } : namedScreen(s)) };
-  if (s[0] === ITEM_ROUTE && s[1] && (s.length === 2 || (s.length === 3 && s[2] === "log"))) {
+  const tab = s.length === 2 ? "timeline" : s.length === 3 && (s[2] === "log" || s[2] === "ask") ? s[2] : undefined;
+  if (s[0] === ITEM_ROUTE && s[1] && tab) {
     r.item = s[1];
-    r.tab = s.length === 3 ? "log" : "timeline";
+    r.tab = tab;
   }
   if (s.length === 2 && s[0] === NOTIFY_ROUTE && s[1] !== "") r.notify = s[1];
   return r;

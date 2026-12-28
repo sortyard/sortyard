@@ -340,10 +340,12 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
     run(2, "checking", "ci-adapter", -60, -40, { detail: { pull: 12 } }),
     run(3, "fixing-checks", "executor", -40, -30),
     run(4, "decision", "decision-service", -30, -30, { state_kind: "decision" }),
-    run(5, "fixing-checks", "executor", -30, null, { attempt: 2, deadline: at(30.5) }),
+    // The run the request interrupted goes on: the kernel gives the stay the same dispatch.
+    run(5, "fixing-checks", "executor", -30, null, { dispatch: 3, deadline: at(30.5) }),
   ];
   const escalation = { id: "e6", ts: at(-1), transition: { name: "escalation", from: "fixing-checks", to: "fixing-checks" }, facts: { person_must_answer: true } };
   const events = [
+    { id: "e0", ts: at(-91), transition: { name: "admit", from: null, to: null }, facts: {} },
     event(1, "start", "building"),
     event(2, "outcome", "checking", { outcome: "built" }),
     event(3, "outcome", "fixing-checks", { outcome: "red" }),
@@ -370,7 +372,7 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
       return Response.json({ items: events, definitions: { "state-table": { kind: "state-table", scope: "project", project_id: "p1", version: 3 } } });
     if (path === "/items/SY-1/log") {
       const lines = written.filter((l) => l.seq > Number(url.searchParams.get("after")));
-      return Response.json({ item_id: "SY-1", dispatch: 5, lines, next: written.length, complete: false, incomplete });
+      return Response.json({ item_id: "SY-1", dispatch: 3, lines, next: written.length, complete: false, incomplete });
     }
     return Response.json({}, { status: 404 });
   }));
@@ -396,23 +398,28 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
     const timeline = await page.findByRole("list", { name: "Timeline" });
     const said = [...timeline.children].map((g) => [g.querySelector("h2")!.textContent, ...[...g.querySelectorAll("ol > li > span:last-child")].map((s) => s.textContent)]);
     expect(said).toEqual([
-      ["Building", "The item was admitted."],
+      ["Building", "The item was admitted.", "Its workflow started."],
       ["Checks running", "The change was built."],
-      ["Fixing red checks", "The checks failed."],
-      ["Deciding", "A person asked: Change the spec."],
-      ["Fixing red checks", "Decided: Go on.", "A person was asked."],
+      ["Fixing red checks", "The checks failed.", "A person asked: Change the spec.", "Decided: Go on.", "A person was asked."],
     ]);
     expect(page.getAllByText("Workflow: the project's version 3")).toHaveLength(1);
     expect(document.querySelector("main")!.textContent).not.toMatch(/fixing-checks|ci-adapter|decision-service|change-spec|escalation|outcome/);
 
     page = await open("/console/items/SY-2");
     expect(await page.findByText(/It waits on a person\. The fixer said it is stuck\./)).toBeTruthy();
-    expect(page.getByRole("link", { name: "Answer" })).toBeTruthy();
+    // Answer leads to this item's own question, with the answers it takes.
+    fireEvent.click(page.getByRole("link", { name: "Answer" }));
+    const question = within(await page.findByRole("region", { name: "Question" }));
+    expect(question.getByText("The fixer said it is stuck.")).toBeTruthy();
+    expect(question.getByRole("listitem").textContent).toBe("Give direction: say the direction");
+    expect(page.getByRole("heading", { level: 1, name: "Ship it" })).toBeTruthy();
 
     // CASE 3: the log at its own address follows the running Job.
     page = await open("/console/items/SY-1/log");
     const log = await page.findByRole("log");
     expect(log.textContent).toContain("first line");
+    // The address names the Job shown, so a reload shows the same one.
+    expect(window.location.search).toBe("?job=3");
     let height = 1_000;
     Object.defineProperty(log, "scrollHeight", { get: () => height });
     Object.defineProperty(log, "clientHeight", { get: () => 200 });
@@ -423,11 +430,11 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
     };
     await grow("second line");
     expect(log.scrollTop).toBe(2_000);
-    // A scroll up stops it: new lines leave the reader where they are.
-    log.scrollTop = 300;
+    // A scroll up stops it, one line is enough: new lines leave the reader where they are.
+    log.scrollTop = 1_780;
     fireEvent.scroll(log);
     await grow("third line");
-    expect(log.scrollTop).toBe(300);
+    expect(log.scrollTop).toBe(1_780);
     expect(page.getByText(/not following/)).toBeTruthy();
     // One tap, and it follows again.
     fireEvent.click(page.getByRole("button", { name: "Jump to end" }));

@@ -9,7 +9,8 @@ import { useRead } from "../shell/frame-reads";
 import { itemPath, type ItemTab } from "../shell/routes";
 import { ApiError, Unauthorized, canRead, type Session } from "../shell/session";
 import { causeWords, exactTime, stateWords, timeLeft, type Tone } from "../words";
-import { getItem, getItemTimeline, listItemRuns, type Item, type Run, type Timeline as TimelineAnswer } from "./api";
+import { askOf, getItem, getItemTimeline, listItemRuns, type Item, type Run, type Timeline as TimelineAnswer } from "./api";
+import { Ask } from "./Ask";
 import { Failed } from "./Failed";
 import { LogTab } from "./LogTab";
 import { Timeline } from "./Timeline";
@@ -43,20 +44,26 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-/** The pull request the newest run that has one works on. */
+/** The pull request a stay names: the one it worked on, or the one a withdrawn item left. */
+function pullIn({ detail }: Run): number | undefined {
+  const left = detail.left_open as { pull_number?: unknown } | null | undefined;
+  return [detail.pull, left?.pull_number].find((n): n is number => Number.isInteger(n));
+}
+
+/** The pull request of the newest run that has one. */
 function pullOf(item: Item, runs: Run[]): { number: number; url: string } | null {
-  const number = runs.filter((r) => Number.isInteger(r.detail.pull)).at(-1)?.detail.pull as number | undefined;
+  const number = runs.map(pullIn).filter((n) => n !== undefined).at(-1);
   if (number === undefined || !item.repository || !/^[\w.-]+\/[\w.-]+$/.test(item.repository)) return null;
   return { number, url: `https://github.com/${item.repository}/pull/${number}` };
 }
 
-function Header({ item, runs, now, session, onOpen }: { item: Item; runs: Reading<Run[]>; now: Date; session: Session; onOpen: (path: string) => void }) {
-  const words = stateWords(item.state, item.owner ?? "");
+function Header({ item, runs, now, tab, mayAnswer, onOpen }: { item: Item; runs: Reading<Run[]>; now: Date; tab: ItemTab; mayAnswer: boolean; onOpen: (path: string) => void }) {
+  const words = stateWords(item.state, item.state_kind, item.owner);
   const current = runs.value?.at(-1);
   // The two reads may be of different moments: a limit is shown only for the state shown.
   const run = current && current.left_at === null && current.state === item.state ? current : undefined;
   const pull = pullOf(item, runs.value ?? []);
-  const waits = item.state === "escalated" || item.owner === "person";
+  const ask = askOf(item);
   const open = item.state !== null && item.state_kind !== "terminal";
   const links = (ids: string[]) => ids.map((id) => <PageLink key={id} path={itemPath(id)} onOpen={onOpen}><InertText value={id} /></PageLink>);
   return (
@@ -67,15 +74,13 @@ function Header({ item, runs, now, session, onOpen }: { item: Item; runs: Readin
         {words.who && <span>Acts now: <InertText value={words.who} /></span>}
         {open && <span className="font-medium">{run ? timeLeft(run.deadline, now) : runs.error ? "Time left not known" : null}</span>}
       </div>
-      {waits && (
+      {!mayAnswer && (
+        <p role="note" className="text-sm text-slate-500 dark:text-slate-400">You can read this item. Your role does not answer or change it.</p>
+      )}
+      {ask && tab !== "ask" && (
         <div className="flex flex-col items-start gap-1 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
-          <p>It waits on a person. {item.question && <InertText value={causeWords(item.question.cause)} />}</p>
-          {/* The project's open asks show the question; a role that cannot read them gets no link. */}
-          {canRead(session) && (
-            <PageLink path={`/console/v/project/${encodeURIComponent(item.project_id)}`} onOpen={onOpen}>
-              {session.role === "viewer" ? "See the question" : "Answer"}
-            </PageLink>
-          )}
+          <p>It waits on a person. {ask.cause !== null && causeWords(ask.cause)}</p>
+          <PageLink path={itemPath(item.id, "ask")} onOpen={onOpen}>{mayAnswer ? "Answer" : "See the question"}</PageLink>
         </div>
       )}
       <dl className="flex flex-col gap-x-6 text-sm md:flex-row md:flex-wrap md:items-center">
@@ -94,6 +99,9 @@ function Header({ item, runs, now, session, onOpen }: { item: Item; runs: Readin
     </header>
   );
 }
+
+// An id or a text without a break in it wraps wherever it is on the screen: the page never scrolls sideways.
+const PAGE = "flex min-w-0 flex-col [overflow-wrap:anywhere]";
 
 const TABS: { id: ItemTab; label: string }[] = [
   { id: "timeline", label: "Timeline" },
@@ -120,14 +128,16 @@ export function ItemPage({ session, itemId, tab, tick, onOpen }: {
   const item = useReading(() => getItem(ws, itemId), ws, turn);
   const runs = useReading(() => listItemRuns(ws, itemId), ws, turn);
   const timeline = useReading<TimelineAnswer>(tab === "timeline" ? () => getItemTimeline(ws, itemId) : null, ws, turn);
+  // The roles requestItemChange takes an answer from (sortyard.api.permissions).
+  const mayAnswer = session.role === "admin" || session.role === "operator";
   const retry = () => setAgain((n) => n + 1);
 
   const status = item.error instanceof ApiError ? item.error.status : 0;
   // Gone or refused now, whatever was shown before; any other failure keeps what was read.
   if (item.error !== null && (item.value === null || status === 403 || status === 404))
     return (
-      <div className="flex flex-col items-start gap-2">
-        <h1 className="text-xl font-semibold">Item <span className="break-all"><InertText value={itemId} /></span></h1>
+      <div className={cn(PAGE, "items-start gap-2")}>
+        <h1 className="text-xl font-semibold">Item <InertText value={itemId} /></h1>
         {status === 404 ? (
           <p role="alert">No item <InertText value={itemId} />.</p>
         ) : status === 403 ? (
@@ -137,15 +147,16 @@ export function ItemPage({ session, itemId, tab, tick, onOpen }: {
         )}
       </div>
     );
-  const stale = [item, runs, timeline].filter((r) => r.error !== null && r.at !== null).map((r) => r.at!);
+  // Of what is on the screen: another tab's read is not made again until that tab is opened.
+  const stale = [item, runs, ...(tab === "timeline" ? [timeline] : [])].filter((r) => r.error !== null && r.at !== null).map((r) => r.at!);
   const tabFailed = timeline.value === null && timeline.error !== null ? timeline.error : runs.value === null ? runs.error : null;
   return (
-    <div className="flex min-w-0 flex-col gap-4">
+    <div className={cn(PAGE, "gap-4")}>
       {item.value ? (
-        <Header item={item.value} runs={runs} now={now} session={session} onOpen={onOpen} />
+        <Header item={item.value} runs={runs} now={now} tab={tab} mayAnswer={mayAnswer} onOpen={onOpen} />
       ) : (
         <header className="flex flex-col gap-2">
-          <h1 className="text-xl font-semibold">Item <span className="break-all"><InertText value={itemId} /></span></h1>
+          <h1 className="text-xl font-semibold">Item <InertText value={itemId} /></h1>
           <p role="status">Loading the item…</p>
         </header>
       )}
@@ -161,7 +172,9 @@ export function ItemPage({ session, itemId, tab, tick, onOpen }: {
           </PageLink>
         ))}
       </nav>
-      {tab === "log" ? (
+      {tab === "ask" ? (
+        item.value && <Ask item={item.value} mayAnswer={mayAnswer} />
+      ) : tab === "log" ? (
         runs.value ? (
           <LogTab session={session} itemId={itemId} runs={runs.value} onOpen={onOpen} />
         ) : runs.error !== null ? (
