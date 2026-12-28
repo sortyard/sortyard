@@ -2034,6 +2034,10 @@ REVIEW_WITHHELD = "[withheld: what a review wrote is read with the item's findin
 #: The lines of a review Job's agent and push containers that are not the reviewer's: the notices
 #: of the agent command and of the worker's entry point.
 _NOTICE = re.compile(r"(?:estate-agent|sortyard-worker): |the agent command ran past its limit")
+#: A notice that goes on with the end of what the reviewing agent printed: kept up to there.
+_NOTICE_TAIL = re.compile(
+    r"(estate-agent: [a-z-]+ failed: Codex (?:exited \S+ with no result|failed \(exit [^)]*\)):).+"
+)
 #: A result record that names findings (a review's, or a fix's answers by their keys), in any Job.
 #: Read by its shape, not parsed: masking or a cut can leave it no JSON.
 _REVIEW_RECORD = re.compile(
@@ -2055,7 +2059,8 @@ def _log_text(container: str, text: str, review: bool) -> str:
             _NOTICE.match(line) is None if review else _REVIEW_RECORD.match(line) is not None
         )
         if not withheld:
-            shown.append(line)
+            tailed = _NOTICE_TAIL.match(line) if review else None
+            shown.append(line if tailed is None else f"{tailed[1]} {REVIEW_WITHHELD}")
         elif not shown or shown[-1] != REVIEW_WITHHELD:
             shown.append(REVIEW_WITHHELD)
     return "\n".join(shown)
@@ -4067,11 +4072,9 @@ def admitted_scope(conn: Any, tenant: str, item: str) -> Doc | None:
 
 def unmasked(name: str, given: Any, stored: Any) -> None:
     """422 `masked` when `given` would write the mask a reader was served over a stored value it
-    stands for: the stored input holds text every read masks, and `given` has a mask it has not."""
-    if (
-        _masked(stored) != stored
-        and redaction.MASK in _json(given)
-        and redaction.MASK not in _json(stored)
+    stands for: the stored input holds text every read masks, and `given` has more masks than it."""
+    if _masked(stored) != stored and _json(given).count(redaction.MASK) > _json(stored).count(
+        redaction.MASK
     ):
         raise unprocessable(
             f"the {name} holds text that is hidden from readers and shown as {redaction.MASK}:"

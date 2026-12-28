@@ -115,16 +115,18 @@ def test_the_objection_is_kept_on_a_log_its_jobs_filled_to_the_cap() -> None:
         logs = JobLogs(partial(psycopg.connect, api.conninfo))
         for dispatch in (row[0], row[0] + 7):  # a review's log, and another Job's
             said = f"I found that {secret}" if dispatch == row[0] else "done"
+            failed = "estate-agent: review failed: Codex failed (exit 1): "
             for container, printed_there in (
                 ("clone", ["cloned"]),
-                ("agent", ["estate-agent: progress +1s turn 1", said]),
+                ("agent", ["estate-agent: progress +1s turn 1", said, failed + said]),
                 ("push", [whole, packed]),
             ):
                 stamped = [(t0, text) for text in printed_there]
                 logs.keep(WS, ITEM, dispatch, "j", container, None, stamped, (t0, len(stamped)))
             read = api.ws("GET", f"/items/{ITEM}/log?dispatch={dispatch}", "viewer").body
             texts = [str(line["text"]) for line in read["lines"]]
-            assert len(texts) == 5 and texts[:2] == ["cloned", "estate-agent: progress +1s turn 1"]
+            assert len(texts) == 6 and texts[:2] == ["cloned", "estate-agent: progress +1s turn 1"]
+            assert texts[3].startswith(failed)
             assert secret not in str(texts) and entry.FULL_MARKER not in str(texts)
             with psycopg.connect(api.conninfo) as conn:
                 kept = conn.execute(
