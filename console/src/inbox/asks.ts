@@ -1,7 +1,6 @@
 // The open asks of every project the person may read (listProjectAsks), read once for the whole frame:
 // the count in the navigation, the Inbox and an ask's page all show the same answer.
-import { useMemo, useState } from "react";
-import { useRead } from "../shell/frame-reads";
+import { useEffect, useRef, useState } from "react";
 import { Unauthorized, apiGet, type ItemProject, type Session } from "../shell/session";
 import { causeWords } from "../words";
 
@@ -10,13 +9,17 @@ export interface Ask {
   title: string;
   state: string;
   entered_at: string;
+  /** The item's stay the ask was read in: its entered_at. */
+  stay_entered_at: string | null;
   asked: string[];
   held: number;
   held_ids: string[];
   blockers: string[];
   /** When the default answer applies; null when none does; absent from an API that does not say. */
   deadline?: string | null;
+  /** The cause its answers are looked up by, and why it stopped as that was recorded. */
   cause: string | null;
+  stop_cause: string | null;
   answers: string[];
   acting?: string;
 }
@@ -26,6 +29,8 @@ export interface ProjectAsks {
   asks: Ask[] | null;
   at: number | null;
   failed: boolean;
+  /** A read of it is under way, or waits for its turn. */
+  reading: boolean;
 }
 
 export interface Asks {
@@ -36,49 +41,69 @@ export interface Asks {
   retry: (project: string) => void;
 }
 
-const NOT_READ: ProjectAsks = { asks: null, at: null, failed: false };
+const NOT_READ: ProjectAsks = { asks: null, at: null, failed: false, reading: false };
 /** How many projects are read at once. */
 const AT_ONCE = 4;
 
 export const workspacePath = (workspaceId: string): string => `/v1/workspaces/${encodeURIComponent(workspaceId)}`;
 
-// Every project is read, not only those whose `decision` count is above zero: an escalated item is
-// counted under `need`, and an ask of a queued or an ended item under `queue` or `terminal`, so no
-// count of listItemProjects tells whether a project asks something.
+// Only a project that has an open ask is read (`asks` of listItemProjects: its `decision` count
+// leaves out an escalated item, which counts under `need`). Every read, a refresh's and a retry's
+// too, waits its turn in one queue, so no more than AT_ONCE are ever under way.
 export function useAsks(workspaceId: string, projects: ItemProject[] | null): Asks {
   const [read, setRead] = useState<Readonly<Record<string, ProjectAsks>>>({});
   const of = (project: string) => (Object.hasOwn(read, project) ? read[project] : NOT_READ);
-  const readOne = async (project: string) => {
-    try {
-      const { asks } = await apiGet<{ asks: Ask[] }>(`${workspacePath(workspaceId)}/projects/${encodeURIComponent(project)}/asks`);
-      setRead((r) => ({ ...r, [project]: { asks, at: Date.now(), failed: false } }));
-    } catch (e) {
-      if (e instanceof Unauthorized) return;
-      setRead((r) => ({ ...r, [project]: { ...(Object.hasOwn(r, project) ? r[project] : NOT_READ), failed: true } }));
+  const put = (project: string, change: Partial<ProjectAsks>) =>
+    setRead((r) => ({ ...r, [project]: { ...(Object.hasOwn(r, project) ? r[project] : NOT_READ), ...change } }));
+  const queue = useRef({ workspaceId, waiting: [] as string[], running: new Set<string>() });
+
+  const pump = (q = queue.current) => {
+    while (q === queue.current && q.running.size < AT_ONCE) {
+      // One read of a project at a time: asked for again meanwhile, it is read once more after.
+      const at = q.waiting.findIndex((p) => !q.running.has(p));
+      if (at < 0) return;
+      const [project] = q.waiting.splice(at, 1);
+      q.running.add(project);
+      void apiGet<{ asks: Ask[] }>(`${workspacePath(q.workspaceId)}/projects/${encodeURIComponent(project)}/asks`)
+        .then(
+          ({ asks }) => ({ asks, at: Date.now(), failed: false }),
+          (e: unknown) => ({ failed: !(e instanceof Unauthorized) }),
+        )
+        .then((change) => {
+          q.running.delete(project);
+          if (q !== queue.current) return;
+          put(project, { ...change, reading: q.waiting.includes(project) });
+          pump(q);
+        });
     }
   };
-  const turn = useMemo(() => ({}), [projects]);
-  useRead(
-    projects &&
-      (async () => {
-        const left = projects.map((p) => p.project_id);
-        const next = async () => {
-          for (let p = left.shift(); p !== undefined; p = left.shift()) await readOne(p);
-        };
-        await Promise.all(Array.from({ length: AT_ONCE }, next));
-      }),
-    workspaceId,
-    turn,
-    () => {},
-  );
+  const ask = (project: string) => {
+    const { waiting } = queue.current;
+    if (!waiting.includes(project)) waiting.push(project);
+    put(project, { reading: true });
+    pump();
+  };
+
+  useEffect(() => {
+    if (queue.current.workspaceId !== workspaceId) {
+      queue.current = { workspaceId, waiting: [], running: new Set() };
+      setRead({});
+    }
+    if (projects === null) queue.current.waiting = [];
+    for (const p of projects ?? []) {
+      if (p.asks === 0) put(p.project_id, { asks: [], at: Date.now(), failed: false });
+      else ask(p.project_id);
+    }
+  }, [workspaceId, projects]);
+
   const all = (projects ?? []).map((p) => of(p.project_id));
   const known = projects !== null && all.every((p) => p.asks !== null && !p.failed);
   return {
     of,
     count: known ? all.reduce((n, p) => n + (p.asks?.length ?? 0), 0) : null,
     retry: (project) => {
-      setRead((r) => ({ ...r, [project]: { ...of(project), failed: false } }));
-      void readOne(project);
+      put(project, { failed: false });
+      ask(project);
     },
   };
 }
@@ -86,7 +111,8 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
 /** Why an ask waits, in words. One with no cause is no question of the item's workflow: the item
  * ended with its Job left behind, or waits for a model to have room. */
 export function askCause(ask: Ask): string {
-  if (ask.cause !== null) return causeWords(ask.cause);
+  const cause = ask.stop_cause ?? ask.cause;
+  if (cause !== null) return causeWords(cause);
   if (ask.acting !== undefined) return "It needs an answer from a person.";
   return ask.state === "merged" || ask.state === "withdrawn"
     ? "It ended, and its worker Job could not be removed."

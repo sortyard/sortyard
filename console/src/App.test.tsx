@@ -106,7 +106,7 @@ test("CASE 2: Item and Item decisions are not in the menu; an item's address sti
   const page = within(screen.getByRole("main"));
   expect(await page.findByRole("heading", { name: "Ship the chain view" })).toBeTruthy();
   expect(page.getByText("item-x")).toBeTruthy();
-  expect(page.getByText("fixing")).toBeTruthy();
+  expect(page.getByText("Fixing findings")).toBeTruthy();
   // The item's decisions are reached from the item.
   fireEvent.click(page.getByRole("button", { name: "Item decisions" }));
   expect(await page.findByRole("heading", { name: "Decisions about this item" })).toBeTruthy();

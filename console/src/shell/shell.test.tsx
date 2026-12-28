@@ -527,11 +527,12 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     await act(async () => answerAsks());
     fireEvent.click(await bar.findByRole("button", { name: "Inbox 3 waiting" }));
     expect((await screen.findAllByRole("link", { name: /Ask [abc]/ })).length).toBe(3);
-    // The address alone names the screen: loaded again it is the Inbox, though a saved view has /inbox.
+    // The address alone names the screen: loaded again it is the Inbox, and so is the plain one, though a saved view has /inbox.
     await at(address());
     expect(await screen.findByRole("heading", { name: "Inbox" })).toBeTruthy();
     const nav = await at("/console/inbox");
-    expect(await screen.findByRole("heading", { name: "Mail body" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Inbox" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Mail body" })).toBeNull();
 
     // CASE 2: every view but those of an item is listed on the Views page, and shows its content from there.
     await screen.findByRole("option", { name: "p1" });

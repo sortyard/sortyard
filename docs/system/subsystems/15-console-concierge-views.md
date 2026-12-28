@@ -6,8 +6,9 @@
 The console is a React single-page app the API process serves under `/console/`. Most of what it
 shows is **views**: a view is a route, a list of A2UI v1.0 messages that build a surface from
 Sortyard's own component catalog, and **bindings** that fill the surface's data model from GET
-operations of the API. Nine views ship in the package. The frame, the Inbox with
-an ask's page, and the settings pages are hand-built; only an ask's page and the settings pages write. The **concierge** is the vision's agent that answers people
+operations of the API. Nine views ship in the package. The frame, the Inbox with an ask's page, the
+Item screen and the settings pages are hand-built; only an ask's page and the settings pages write.
+The **concierge** is the vision's agent that answers people
 and routine stops on every surface, only through the API; there is no code for it. See
 [concepts: concierge](../concepts.md#platform-vocabulary).
 
@@ -127,22 +128,47 @@ holds the registry and the schema equal.
   the asks whose `asked` has the person's role; a viewer has no such filter. The project picker
   narrows it to one project. The asks are read once for the frame
   ([`useAsks`](../../../console/src/inbox/asks.ts)), four projects at a time, so the count in the
-  navigation and the list agree; the count shows only once every project has answered. Every project
-  of `listItemProjects` is read, whatever its counts: an escalated item counts under `need`, not
-  `decision`, so no count says whether a project asks something.
+  navigation and the list agree; the count shows only once every project has answered. A project is
+  read when `listItemProjects` says that it has open asks (`asks`: an escalated item counts under
+  `need`, not `decision`). A refresh and a Retry wait in the same queue of four.
 - **An ask's page** ([`AskPage`](../../../console/src/inbox/AskPage.tsx), `/console/inbox/<item_id>`):
   the question, the cause, what stopped (state, run, time used of its limit), what matters for the
-  cause (a link to the checks on GitHub, the open findings, the last 20 lines of the log), the items
+  cause as the stop recorded it (a link to the checks on GitHub, each finding still open with its
+  kind and the fixer's answer, the last 20 lines of the log), the items
   it holds up, and a button for each answer it takes. An answer opens its field, and `restart` and
-  `withdraw` ask for the item's id; sending is one `requestItemChange`. The page then shows it sent,
+  `withdraw` ask for the item's id; sending is one `requestItemChange`, which names the
+  stay the person saw (`stay_entered_at`): if the item has left it, the API answers 409 and nothing is
+  sent. A changed spec sends the new outcome alone; the API keeps the rest as stored. The page then shows it sent,
   delivered and picked up (`listItemRequests`). It reads `getItem`, `listItemRuns` and
   `listItemRequests` with each turn of the frame, and every 3 seconds after sending until the work
   is picked up (10 minutes at most). A person whose role is not in `asked` sees all of it, no
-  buttons, and who can answer: so an admin has buttons only once the ask has waited two hours. An
+  buttons, and who can answer: so an admin has buttons only once the ask has waited two hours. Until
+  `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. An
   ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
-  stays in the browser (`localStorage`) until it is sent, and is removed when another person signs
-  in. When the item moved on meanwhile the page says so, and what was typed can still be copied.
+  stays in the browser (`localStorage`) until it is sent, and is removed when another person (another
+  authenticated actor of `getSession`, never the name a break-glass token was issued for) signs in. When the item moved on meanwhile the page says so, and what was typed can still be copied.
+- **The Item screen** ([`ItemPage`](../../../console/src/items/ItemPage.tsx)), live: a fixed screen at
+  `/console/items/<id>`, whatever a saved view's route is. It only reads: `getItem`, `listItemRuns`
+  and, per tab, `getItemTimeline` or `getItemLog`.
+  - Its header says the state in words, who acts, the time left to the current run's deadline, the
+    project, lane and repository, the pull request of the newest run that has one, and the items it is
+    blocked by and blocks. An item that waits on a person (escalated, model capacity an operator was told
+    of, or ended with Jobs that could not be cleaned up) says why, with a link (Answer; for a role that
+    may not answer, See the question) to its question. A role that may not answer is told that it only reads.
+  - **Its question** (`/console/items/<id>/ask`) says what the item asks and the answers it takes, from
+    `getItem`. It sends no answer itself: it leads to the ask's page under the Inbox. An item
+    that waits only because a blocker was withdrawn is not marked here: `getItem` does not say so.
+  - **Timeline** groups the item's events by run (the stays of one dispatch; a request that interrupted a
+    run, and the decision that resumed it, are in that run), in words, and names the pinned workflow
+    version once.
+  - **Log** (`/console/items/<id>/log`, `?job=<dispatch>` for one Job; without it the newest, which
+    the address then names) shows the kept log of one Job, of any stage that runs one, with find, wrap,
+    copy and Jump to end. It follows a log until the log itself has ended, also after its run was
+    left (the lines of a spec, design, draft or delivery review Job are kept only once it has ended);
+    scrolling up stops that and Jump to end resumes it. A lost connection is tried again, later each time. A log that
+    is incomplete, cut at the storage cap, or still missing its last lines says so.
+  - Findings, eval runs and decisions are still classic views, linked above the screen.
 - **Banners** ([`Banners`](../../../console/src/shell/Banners.tsx)): a break-glass session (its role
   and the person it is for, `on_behalf_of` of `getSession`), a session within 15 minutes of its
   end, a drained workspace (`getDrain`), and a subscription that expired or could not be refreshed
@@ -159,10 +185,12 @@ holds the registry and the schema equal.
   settles the "Not verified" on [component 11](../components/11-user-interface.md).
 - **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): a fixed screen's own address is
   under `/console/-/` (`home`, `inbox`, `views`, `settings/<page>`), which no saved view's route can
-  name, and `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
+  name, `/console/items/<id>` and its `/log` are the Item screen's, `/console/inbox` and
+  `/console/inbox/<item_id>` are the Inbox's, and
+  `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
   view routes, a literal segment beating a parameter
   ([`viewTarget`](../../../console/src/views/runtime.ts#L111)), and then against the fixed screens:
-  `/console/`, `/console/inbox`, `/console/views` and `/console/settings/<page>` open them unless a
+  `/console/`, `/console/views` and `/console/settings/<page>` open them unless a
   saved view's route takes the path. The address alone decides what opens. The addresses from before
   the frame still open (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`).
   `#/notify/<id>` asks the person to confirm the address before it redeems the link. An address that
@@ -170,7 +198,8 @@ holds the registry and the schema equal.
   ([`NotFound`](../../../console/src/shell/NotFound.tsx)): "There is no page at this address." with
   links to Home and to the last page visited, its query included.
 - **Words** ([`words.ts`](../../../console/src/words.ts)): the console's words for times, item
-  states, ask causes and answers, which the Inbox and an ask's page use. The classic views do not.
+  states, ask causes, answers and timeline events. The Inbox, an ask's page and the Item screen use
+  them; the classic views do not.
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
   ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
@@ -346,7 +375,8 @@ open (SORTYARD-307).
 | A list longer than 20 pages | `next_cursor` still set | a "Load more (the next 20 pages)" control | no |
 | No project picked, or the project has no items | `listItemProjects` lacks it | a project view asks for one, with a button for each project listed | no |
 | Stored view row that breaks the rules | served as stored (no server check at read) | refused by the client check | no |
-| Item detail asked for (`#/items/<id>`) | none | a heading and a back link only | no |
+| Item id unknown, or in a project the caller may not open | 404, or 403 `project_scope`, on `getItem` | "No item <id>.", or "This item is in a project you cannot open." | no |
+| A read of an item fails after it was shown | its status | what was read stays, with the time it is from, and is read again | no |
 
 ## Built vs designed
 
@@ -366,8 +396,8 @@ checks, `listViews` and `getView`, single-page serving.
   the one shape an ask has today. Saved filters are not built.
 - **SORTYARD-313** `sy-console-usage` (Backlog), **SORTYARD-329** `sy-console-notify-settings`
   (Backlog).
-- An item detail view, an audit view, and any console write for items (but an ask's answer) or
-  backlog are not built
+- The Item screen's further tabs (runs, changes, findings, spec), an audit view, and any console
+  write for items (but an ask's answer) or backlog are not built
   and not on the board as separate entries (**Not verified** beyond the listing in the board
   file).
 

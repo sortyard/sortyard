@@ -17,11 +17,12 @@ export interface Item {
   entered_at: string | null;
   detail: Record<string, unknown>;
   question?: { cause: string; answers: string[] } | null;
-  stop: { phase: string | null; log?: string | null } | null;
+  stop: { phase: string | null; log?: string | null; fired: { cause?: string; outcome?: string } } | null;
 }
 export interface Run {
   sequence: number;
   state: string;
+  state_kind: string;
   owner: string | null;
   limit: string | null;
   cause: string;
@@ -34,7 +35,23 @@ export interface Run {
 }
 export interface Findings {
   open: number | null;
-  rounds: { kind: string; findings: { index: number; kind: string | null; answer?: string | null }[] }[];
+  rounds: FindingRound[];
+}
+export interface FindingRound {
+  round: number;
+  kind: string;
+  open: number | null;
+  findings: Finding[];
+}
+export interface Finding {
+  index: number;
+  kind: string | null;
+  /** What the fixer answered: null for no valid answer, absent before a fix. */
+  answer?: string | null;
+  /** The finding it conflicts with. */
+  with?: number;
+  /** A person's answer that closed it. */
+  closed?: string;
 }
 export interface LogLine {
   seq: number;
@@ -68,7 +85,9 @@ export const sendAnswer = (ws: string, id: string, body: AnswerBody) => apiSend<
 export interface AnswerBody {
   answer: string;
   reason: string;
-  spec?: Record<string, unknown>;
+  /** The stay whose question it answers: the API refuses it (409) once the item has left it. */
+  stay_entered_at?: string;
+  outcome?: string;
   scope?: { repositories: unknown; paths: string[] };
   blocked_by?: string[];
 }

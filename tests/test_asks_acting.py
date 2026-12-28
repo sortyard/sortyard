@@ -98,6 +98,18 @@ def test_open_asks_say_who_acts(api: Api) -> None:
     assert found["after-fix"]["cause"] == "unanswered-after-fix"
     assert found["unknown"]["cause"] == "unknown-need"
 
+    # A stop no answers are listed for takes a limit's, and still says what stopped it.
+    unread = escalated("checking", "x")
+    unread["question"] |= {"cause": "output-unavailable", "outcome": None}
+    held(api, "unread", "escalated", unread)
+    asks = api.ws("GET", "/projects/proj-a/asks", "viewer").body["asks"]
+    (ask,) = [a for a in asks if a["item_id"] == "unread"]
+    assert (ask["cause"], ask["stop_cause"]) == ("limit", "output-unavailable")
+    assert ask["stay_entered_at"] == api.ws("GET", "/items/unread", "viewer").body["entered_at"]
+    # The projects say how many asks each has, an escalated item's too.
+    projects = api.ws("GET", "/item-projects", "viewer").body["items"]
+    assert [(p["project_id"], p["asks"]) for p in projects] == [("proj-a", len(asks))]
+
 
 # --- An agent acts as its own acting identity (sy-agent-identity-token) -------------------
 #

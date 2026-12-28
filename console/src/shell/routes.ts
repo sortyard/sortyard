@@ -12,18 +12,24 @@ export const SCREEN_LABELS: Record<ScreenId, string> = {
   settings: NAV_ITEMS[1].label,
 };
 // A fixed screen's own address is under `/console/-/`: no saved view's route has such a segment
-// (sortyard.console.views ROUTE), so it always opens that screen. `/console/inbox`, `/console/settings`
-// and the like open the same screens, unless a saved view's route takes them, as it always could.
+// (sortyard.console.views ROUTE), so it always opens that screen. The Inbox's is `/console/inbox`,
+// which no saved view's route takes either (such a view opens at `/console/v/<view_id>`).
+// `/console/settings` and `/console/views` open the same screens, unless a saved view's route takes
+// them, as it always could.
 const FIXED = "-";
 const SEGMENT: Record<ScreenId, string> = { overview: "home", inbox: "inbox", views: "views", settings: "settings" };
 export const screenPath = (id: ScreenId, page?: SettingsPageId): string =>
-  `/console/${FIXED}/${SEGMENT[id]}${page ? `/${page}` : ""}`;
+  id === "inbox" ? "/console/inbox" : `/console/${FIXED}/${SEGMENT[id]}${page ? `/${page}` : ""}`;
 
 // An internal Link renders as `#/<route>` (text.tsx routeHref). `#/items/<id>` (the schema's
 // `/items/{id}`, what a Board card links to) is the item destination.
 const ITEM_ROUTE = "items";
-export const itemPath = (id: string): string => `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}`;
-/** One item's ask, under the Inbox (`/console/inbox/<id>` opens it too). */
+// The item screen's pages: the timeline at the item's own address, the log at `items/<id>/log`, and
+// what it asks a person at `items/<id>/ask`.
+export type ItemTab = "timeline" | "log" | "ask";
+export const itemPath = (id: string, tab: ItemTab = "timeline"): string =>
+  `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}${tab === "timeline" ? "" : `/${tab}`}`;
+/** One item's ask, under the Inbox. */
 export const askPath = (id: string): string => `${screenPath("inbox")}/${encodeURIComponent(id)}`;
 // `notify/<notification id>`: a bind link from a notification (redeemBindingLink).
 const NOTIFY_ROUTE = "notify";
@@ -40,8 +46,10 @@ export interface Route {
   ask?: string;
   /** The address is the fixed screen's own (screenPath). */
   own?: true;
-  /** The id in `items/<id>` (one encoded segment), else undefined. */
+  /** The id in `items/<id>`, `items/<id>/log` or `items/<id>/ask` (one encoded segment), else undefined. */
   item?: string;
+  /** The tab of that item's screen. */
+  tab?: ItemTab;
   /** The bind-link page (isBindLink): reserved, never a view, an item or an unknown address. */
   bindLink?: true;
   /** The id in `notify/<id>`, else undefined. */
@@ -77,7 +85,12 @@ export function routeFromHash(): Route {
   // `#/overview/...` is what a Table row links to: Home, whatever follows.
   const home = (s.length === 1 && s[0] === "") || s[0] === "overview";
   const r: Route = { segments: s, path, bad: false, ...(home ? { fixed: "overview" as const } : namedScreen(s)) };
-  if (s.length === 2 && s[0] === ITEM_ROUTE && s[1] !== "") r.item = s[1];
+  if (r.fixed === "inbox") r.own = true;
+  const tab = s.length === 2 ? "timeline" : s.length === 3 && (s[2] === "log" || s[2] === "ask") ? s[2] : undefined;
+  if (s[0] === ITEM_ROUTE && s[1] && tab) {
+    r.item = s[1];
+    r.tab = tab;
+  }
   if (s.length === 2 && s[0] === NOTIFY_ROUTE && s[1] !== "") r.notify = s[1];
   return r;
 }

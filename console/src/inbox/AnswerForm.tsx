@@ -15,7 +15,7 @@ const FIELD =
 const HINTS: Readonly<Record<string, string>> = {
   "change-spec": "What the item should do. The rest of its spec stays as it is.",
   "re-scope": "The files or folders it may change, one on each line.",
-  relink: "Every item it should wait on from now on.",
+  relink: "Every item it should wait on from now on. Leave it empty and it waits on none.",
 };
 /** What the field of such an answer starts with: what the item has now. */
 function startOf(answer: string, item: Item): string {
@@ -26,7 +26,8 @@ function startOf(answer: string, item: Item): string {
 const parts = (text: string, by: RegExp) => text.split(by).map((s) => s.trim()).filter((s) => s !== "");
 
 function bodyOf(answer: string, text: string, item: Item): AnswerBody {
-  if (answer === "change-spec") return { answer, reason: "The spec's outcome was changed.", spec: { ...item.spec, outcome: text } };
+  // Only the outcome is sent: the rest of the spec, as read here, has its secrets masked.
+  if (answer === "change-spec") return { answer, reason: "The spec's outcome was changed.", outcome: text };
   if (answer === "re-scope") {
     const named = item.scope?.repositories;
     return { answer, reason: "The scope was narrowed.", scope: { repositories: Array.isArray(named) && named.length ? named : [item.repository], paths: parts(text, /\n/) } };
@@ -78,14 +79,15 @@ export function AnswerForm({ session, item, answers, draft, onDraft, onSent, onR
 
   const words = open === null ? null : answerWords(open);
   const text = open === null ? "" : (draft?.texts[open] ?? startOf(open, item));
-  const ready = words !== null && (words.required === null || text.trim() !== "") && (!words.confirm || confirmed.trim() === item.id);
+  // An empty list of items to wait on is an answer too.
+  const ready = words !== null && (words.required === null || open === "relink" || text.trim() !== "") && (!words.confirm || confirmed.trim() === item.id);
 
   const keep = (answer: string, typed?: string) =>
     onDraft({ stay: item.entered_at, answer, texts: { ...draft?.texts, ...(typed === undefined ? {} : { [answer]: typed }) } });
 
   async function send() {
     if (open === null || !ready || sending) return;
-    const body = bodyOf(open, text.trim(), item);
+    const body = { ...bodyOf(open, text.trim(), item), ...(item.entered_at === null ? {} : { stay_entered_at: item.entered_at }) };
     setSending(true);
     setRefused([]);
     try {

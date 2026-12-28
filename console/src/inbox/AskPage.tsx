@@ -7,6 +7,7 @@ import { Loading } from "../components/ui/loading";
 import { Time } from "../components/ui/time";
 import { useKeptRead } from "../shell/frame-reads";
 import { PageLink } from "../shell/NotFound";
+import { stopCause } from "../items/api";
 import { itemPath } from "../shell/routes";
 import { ApiError, type Session } from "../shell/session";
 import { answerWords, causeWords, defaultWords, durationOf, exactTime, heldWords, questionWords, stateWords } from "../words";
@@ -22,7 +23,8 @@ const FOLLOW_MS = 3_000;
 const FOLLOW_FOR_MS = 10 * 60_000;
 const PERSON = "person";
 
-const personId = (session: Session) => session.on_behalf_of?.id ?? session.actor?.id;
+// A request's sender is the actor the API authenticated.
+const personId = (session: Session) => session.actor?.id;
 function byWords(by: ItemRequest["by"], session: Session): string {
   const id = typeof by?.id === "string" ? by.id : null;
   return id === null ? "somebody" : id === personId(session) ? "you" : id;
@@ -51,7 +53,7 @@ function WhatStopped({ item, runs }: { item: Item; runs: Run[] }) {
     <Section title="What stopped">
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
         <dt>State</dt>
-        <dd>{stateWords(phase).label}</dd>
+        <dd>{stateWords(phase, run?.state_kind, run?.owner).label}</dd>
         {run && run.dispatch !== null && (
           <>
             <dt>Run</dt>
@@ -111,6 +113,8 @@ function Typed({ text, onDrop }: { text: string; onDrop: () => void }) {
     </div>
   );
 }
+/** The API writes one moment in more than one form. */
+const sameInstant = (a: string | null, b: string | null) => a !== null && b !== null && Date.parse(a) === Date.parse(b);
 const hasText = (d: Draft | null): d is Draft => d !== null && Object.values(d.texts).some((t) => t.trim() !== "");
 
 export interface AskPageProps {
@@ -161,6 +165,17 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
     return () => clearInterval(timer);
   }, [following, last?.id]);
 
+  // Asking: in a state a person owns, or listed as an ask in the stay it is in now (one that is no
+  // question of its workflow: a withdrawn blocker, no model capacity, a Job left behind).
+  const projectAsks = asks.of(item?.project_id ?? "");
+  const inList: Ask | undefined = projectAsks.asks?.find((a) => a.item_id === item?.id && a.state === item.state && sameInstant(a.stay_entered_at, item.entered_at));
+  const personOwned = item?.owner === PERSON && !ended;
+  // The list may be older than the item, or its project not in it: it is read once for this stay.
+  const unlisted = personOwned && inList === undefined ? item.entered_at : null;
+  useEffect(() => {
+    if (item && unlisted !== null) asks.retry(item.project_id);
+  }, [unlisted]);
+
   if (item === null) {
     if (itemRead.failed === null) return <Loading />;
     const status = itemRead.failed instanceof ApiError ? itemRead.failed.status : null;
@@ -174,18 +189,11 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
     );
   }
 
-  // Asking: in a state a person owns, or listed as an ask in the state it is in now (one that is no
-  // question of its workflow: a withdrawn blocker, no model capacity, a Job left behind).
-  const projectAsks = asks.of(item.project_id);
-  const inList: Ask | undefined = projectAsks.asks?.find((a) => a.item_id === item.id && a.state === item.state);
-  const personOwned = item.owner === PERSON && !ended;
   const asking = personOwned || (inList !== undefined && inList.acting === undefined);
-  const cause = personOwned ? (item.question?.cause ?? null) : (inList?.cause ?? null);
+  const cause = personOwned ? stopCause(item) : (inList?.stop_cause ?? inList?.cause ?? null);
   const answers = personOwned ? (item.question?.answers ?? []) : [];
-  // Who is asked is the list's to say. Without it, the roles the API takes an answer from.
-  const asked = inList?.asked ?? ["operator", "admin"];
-  const askedKnown = inList !== undefined || projectAsks.asks !== null || projectAsks.failed;
-  const mayAnswer = isYours(session, asked);
+  // Who is asked is the list's to say, of this very stay. Until it does, nobody is offered an answer.
+  const mayAnswer = inList !== undefined && isYours(session, inList.asked);
 
   const stay = runs.findLast((r) => r.owner === PERSON);
   const current = personOwned && stay && stay.left_at === null ? stay : undefined;
@@ -196,15 +204,15 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const waitingFor = asking && !answerAgain ? forThis.findLast((r) => r.delivered === null) : undefined;
 
   const moved = refusedAsMoved || (hasText(draft) && draft.stay !== item.entered_at);
-  const canType = asking && mayAnswer && askedKnown && !waitingFor;
+  const canType = asking && mayAnswer && !waitingFor;
   // What was typed for an answer that has no field now.
-  const without = askedKnown ? Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && !(canType && answers.includes(a))) : [];
+  const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && !(canType && answers.includes(a)));
   const need = (item.detail.question as { detail?: { needs?: unknown } } | undefined)?.detail?.needs;
   const needs = cause === "unknown-need" && Array.isArray(need) ? need.filter((n): n is string => typeof n === "string") : [];
   const staleRead = [itemRead, runsRead, requestsRead].find((r) => r.failed !== null);
 
   return (
-    <article className="flex max-w-3xl min-w-0 flex-col gap-4">
+    <article className="flex max-w-3xl min-w-0 flex-col gap-4 [overflow-wrap:anywhere]">
       <header className="flex flex-col gap-1">
         <h1 className="text-xl font-semibold break-words"><InertText value={item.title} /></h1>
         <p className="text-sm break-all text-slate-600 dark:text-slate-300"><InertText value={item.id} /> · <InertText value={item.project_id} /></p>
@@ -241,11 +249,18 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             </Section>
           )}
           <Section title="Answer">
-            {!askedKnown ? (
-              <Loading rows={1} />
+            {inList === undefined ? (
+              projectAsks.reading || (projectAsks.asks === null && !projectAsks.failed) ? (
+                <Loading rows={1} />
+              ) : (
+                <p role="alert" className="flex flex-wrap items-center gap-2">
+                  Who can answer this could not be read, so it cannot be answered now.
+                  <Button variant="outline" className="h-11" onClick={() => asks.retry(item.project_id)}>Retry</Button>
+                </p>
+              )
             ) : !mayAnswer ? (
               <>
-                <p>{whoCanAnswer(session, asked)}</p>
+                <p>{whoCanAnswer(session, inList.asked)}</p>
                 {answers.length > 0 && <p>It takes: {answers.map((a) => answerWords(a).button).join(", ")}.</p>}
               </>
             ) : waitingFor ? (
@@ -288,7 +303,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
           ) : (
             <p className="break-words">{endedWords(runs, listed, session)}</p>
           )}
-          <p>It is now: {stateWords(item.state, item.owner ?? "").label}.</p>
+          <p>It is now: {stateWords(item.state, item.state_kind, item.owner).label}.</p>
         </Section>
       )}
       {draft && without.length > 0 && (

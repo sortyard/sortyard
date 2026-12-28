@@ -8883,6 +8883,11 @@
              "items": {
               "additionalProperties": false,
               "properties": {
+               "asks": {
+                "description": "How many open asks the project has: those listProjectAsks lists, whatever kind of state their items are in.",
+                "minimum": 0,
+                "type": "integer"
+               },
                "counts": {
                 "additionalProperties": false,
                 "properties": {
@@ -8922,7 +8927,8 @@
               },
               "required": [
                "project_id",
-               "counts"
+               "counts",
+               "asks"
               ],
               "type": "object"
              },
@@ -11020,6 +11026,21 @@
                 "description": "The state the item is in: a person-owned one, or its queue state for a `blocker-withdrawn` ask.",
                 "type": "string"
                },
+               "stay_entered_at": {
+                "description": "When the item entered the stay the ask was read in: getItem's `entered_at` while the ask is current.",
+                "format": "date-time",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
+               "stop_cause": {
+                "description": "Why the item stopped, as its question recorded it: `cause`, but where `cause` is the limit whose answers a stop the state table does not name takes, the stop's own (output-unavailable, say). Null where `cause` is null.",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
                "title": {
                 "type": "string"
                }
@@ -11030,12 +11051,14 @@
                "state",
                "reason",
                "entered_at",
+               "stay_entered_at",
                "asked",
                "held",
                "held_ids",
                "blockers",
                "deadline",
                "cause",
+               "stop_cause",
                "answers"
               ],
               "type": "object"

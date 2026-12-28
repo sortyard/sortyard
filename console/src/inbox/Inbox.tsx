@@ -45,7 +45,7 @@ function Row({ ask, project, session, now, onOpen }: { ask: Ask; project: string
       <PageLink
         path={askPath(ask.item_id)}
         onOpen={onOpen}
-        className="flex min-h-11 flex-col gap-1 rounded-lg border border-slate-200 bg-white p-3 break-words hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700"
+        className="flex min-h-11 flex-col items-stretch gap-1 no-underline rounded-lg border border-slate-200 bg-white p-3 break-words hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700"
       >
         <span className="text-xs break-all text-slate-500 dark:text-slate-400">
           <InertText value={ask.item_id} /> · <InertText value={project} />
@@ -70,13 +70,15 @@ export function Inbox({ session, asks, projects, projectsFailed, onRetryProjects
   // A viewer is never asked: they have no "Mine", and see every ask.
   const canBeAsked = session.role !== "viewer";
   // The filter is in the address, so a reload and the way back from an ask show the same.
-  const [mine, setMine] = useState(() => canBeAsked && new URLSearchParams(window.location.search).get("mine") !== "no");
+  // It is read from there each time: the frame shows this again whenever the address changes.
+  const [, setTurn] = useState(0);
+  const mine = canBeAsked && new URLSearchParams(window.location.search).get("mine") !== "no";
   const showMine = (on: boolean) => {
-    setMine(on);
     const url = new URL(window.location.href);
     if (on) url.searchParams.delete("mine");
     else url.searchParams.set("mine", "no");
     history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+    setTurn((n) => n + 1);
   };
 
   const shown = (projects ?? []).map((p) => p.project_id).filter((id) => project === "" || id === project);
@@ -96,7 +98,8 @@ export function Inbox({ session, asks, projects, projectsFailed, onRetryProjects
   };
 
   return (
-    <div className="flex max-w-3xl flex-col gap-3">
+    // An id without a break in it wraps wherever it is shown: the page never scrolls sideways.
+    <div className="flex max-w-3xl min-w-0 flex-col gap-3 [overflow-wrap:anywhere]">
       <h1 className="text-xl font-semibold">Inbox</h1>
       <div className="flex flex-wrap items-center gap-2">
         {canBeAsked && (

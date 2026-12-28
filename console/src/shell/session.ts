@@ -29,6 +29,8 @@ export const canRead = (session: Session): boolean => READERS.has(session.role);
 export interface ItemProject {
   project_id: string;
   counts: Record<string, number>;
+  /** How many open asks it has; absent where that is not said. */
+  asks?: number;
 }
 
 export const REQUEST_TIMEOUT_MS = 30_000;

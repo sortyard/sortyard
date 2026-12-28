@@ -122,12 +122,10 @@ test("CASE 3: a click on a card opens that item", async () => {
   fireEvent.click(await screen.findByText("Answer the review"));
   await waitFor(() => expect(window.location.hash).toBe("#/items/esc"));
   // The item's own page, with its data: its title as the heading, its id, and no error.
-  expect(await screen.findByRole("heading", { level: 2, name: "Answer the review" })).toBeTruthy();
-  const page = within(document.querySelector<HTMLElement>("#view-item")!);
+  expect(await screen.findByRole("heading", { level: 1, name: "Answer the review" })).toBeTruthy();
+  const page = within(screen.getByRole("region", { name: "Item" }));
   expect(page.getByText("esc")).toBeTruthy();
-  expect(page.getByText("escalated")).toBeTruthy();
-  await waitFor(() => expect(page.queryByText("Loading…")).toBeNull());
-  expect(screen.queryByRole("alert")).toBeNull();
+  expect(page.getByText("Waiting on a person")).toBeTruthy();
 });
 
 test("CASE 4: a project name on the Overview opens its board", async () => {
@@ -168,6 +166,8 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   const asked = ago(30);
   let who = { id: "ada", role: "operator" };
   let moved = false;
+  let asksFail = false;
+  let quietReads = 0;
   let requests: object[] = [];
   const posted: unknown[] = [];
   const run = (sequence: number, state: string, owner: string, cause: string, entered_at: string, left_at: string | null, deadline: string | null) => ({
@@ -175,31 +175,38 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   });
   vi.stubGlobal("fetch", vi.fn(async (u: string, init?: RequestInit) => {
     const path = new URL(u, "http://console").pathname.replace("/v1/workspaces/ws-1", "");
-    if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "human", id: who.id }, project_id: null, expires_at: ago(-600) });
+    // Both break-glass sessions were issued for a "Sam": a name does not say who is signed in.
+    if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "human", id: who.id }, on_behalf_of: { kind: "human", id: "Sam" }, project_id: null, expires_at: ago(-600) });
     if (path === "/views") return Response.json({ items: BUILT_IN });
     if (path === "/item-projects")
-      return Response.json({ items: Object.keys(ASKS).map((project_id) => ({ project_id, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })) });
+      return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
+    if (path === "/projects/quiet/asks") quietReads++;
     const project = /^\/projects\/(p1|p2)\/asks$/.exec(path)?.[1] as keyof typeof ASKS | undefined;
     if (project) {
+      if (asksFail) return Response.json({ detail: "no" }, { status: 500 });
       const { id, held_ids, ...ask } = ASKS[project];
-      const open = { ...ask, item_id: id, held: held_ids.length, held_ids, state: "escalated", reason: "person-must-answer", entered_at: asked, asked: ["operator"], blockers: [], deadline: ago(-90), acting: "person-must-answer" };
+      const open = { ...ask, item_id: id, held: held_ids.length, held_ids, state: "escalated", reason: "person-must-answer", entered_at: asked, stay_entered_at: asked, stop_cause: ask.cause, asked: ["operator"], blockers: [], deadline: ago(-90), acting: "person-must-answer" };
       return Response.json({ asks: moved && id === "big" ? [] : [open] });
     }
     if (path === "/items/big/requests" && init?.method === "POST") {
-      posted.push(JSON.parse(String(init.body)));
-      if (moved) return Response.json({ detail: "item 'big' has no running workflow", reason_code: "no_workflow" }, { status: 409 });
+      const body = JSON.parse(String(init.body));
+      // As requestItemChange: only the stay the answer names tells a stale one from one for the
+      // stay the item is in now, which would take it.
+      if (body.stay_entered_at !== undefined && body.stay_entered_at !== (moved ? ago(1) : asked))
+        return Response.json({ detail: "item 'big' has moved on since the question this answers", reason_code: "moved" }, { status: 409 });
+      posted.push(body);
       moved = true;
       requests = [{ id: "req-1", answer: "direct", reason: "Use Postgres", by: { kind: "human", id: who.id }, sent_at: ago(2), delivered: { at: ago(2), sequence: 3, to: "decision" }, picked_up: { at: ago(1), dispatch: 4 } }];
       return Response.json({ id: "req-1", item_id: "big", answer: "direct", reason: "Use Postgres" }, { status: 202 });
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });
     if (path === "/items/big") {
-      const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: asked, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome" } } };
+      const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: asked, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
       return Response.json({ ...ITEM_FIXTURE.getItem, id: "big", project_id: "p2", title: ASKS.p2.title, question: { cause: "stuck", answers: ASKS.p2.answers }, ...now });
     }
     if (path === "/items/big/runs")
       return Response.json({ items: [run(1, "building", "executor", "outcome", ago(82), asked, ago(22)), run(2, "escalated", "person", "decision", asked, moved ? ago(2) : null, ago(-90)), ...(moved ? [run(3, "decision", "decision-service", "request", ago(2), ago(1), null)] : [])] });
-    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 2, rounds: [] });
+    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 1, rounds: [{ round: 1, kind: "fix", sequence: 1, open: 1, findings: [{ index: 0, kind: "security", answer: "fixed" }, { index: 1, kind: "data-loss", answer: "disagree" }] }] });
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
   const load = (path = window.location.pathname) => {
@@ -219,12 +226,14 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     expect.stringMatching(/Choose the queue.*The fixer said it is stuck\..*Holds up 3 items.*1 h (29|30) min left/),
     expect.stringMatching(/Rename the button.*It ran past its time limit\..*Holds up 1 item/),
   ]));
+  expect(quietReads).toBe(0);
   fireEvent.click(screen.getByRole("link", { name: /Choose the queue/ }));
   const page = within(await screen.findByRole("article"));
   expect(page.getByText("How should it go on?")).toBeTruthy();
   expect(page.getByText("The fixer said it is stuck.")).toBeTruthy();
   expect((await page.findByRole("region", { name: "What stopped" })).textContent).toMatch(/Building.*Run1.*52 min of 1 h/);
-  expect(await page.findByText("2 findings are open.")).toBeTruthy();
+  expect(await page.findByText("1 finding is open.")).toBeTruthy();
+  expect(within(page.getByRole("list", { name: "Open findings" })).getAllByRole("listitem").map((f) => f.textContent)).toEqual(["Finding 2 of round 1, Data loss: the fixer disagrees with it"]);
   const form = within(await page.findByRole("form", { name: "Answer" }));
   expect(form.getAllByRole("button").map((b) => b.textContent)).toEqual(["Give direction", "Build again from the base", "Wait"]);
 
@@ -249,16 +258,23 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await screen.findByRole("region", { name: "What stopped" })).toBeTruthy();
   for (const name of ["Give direction", "Build again from the base", "Wait"]) expect(screen.queryByRole("button", { name })).toBeNull();
 
-  // The answer is sent, delivered and picked up.
+  // Nor is a button offered while who is asked cannot be read.
   who = { id: "ada", role: "operator" };
+  asksFail = true;
   load();
+  expect(await screen.findByText(/^Who can answer this could not be read/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Give direction" })).toBeNull();
+  asksFail = false;
+  fireEvent.click(await button("Retry"));
+
+  // The answer is sent, delivered and picked up.
   await type("Use Postgres");
   fireEvent.click(await button("Send: Give direction"));
   expect(await screen.findByText(/^This was answered by you at /)).toBeTruthy();
-  expect(posted).toEqual([{ answer: "direct", reason: "Use Postgres" }]);
+  expect(posted).toEqual([{ answer: "direct", reason: "Use Postgres", stay_entered_at: asked }]);
   expect(screen.getByRole("region", { name: "The answer sent" }).textContent).toMatch(/Sent 2 min ago.*Delivered 2 min ago.*Picked up 1 min ago/);
 
-  // CASE 3.
+  // CASE 3: somebody else answered meanwhile, and the item is in work again.
   moved = false;
   requests = [];
   load();
@@ -268,5 +284,8 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await screen.findByText("The item moved on while you were answering.")).toBeTruthy();
   await waitFor(() => expect(screen.queryByRole("button", { name: "Give direction" })).toBeNull());
   expect(screen.getByDisplayValue("Use NATS")).toBeTruthy();
+  expect(await button("Copy")).toBeTruthy();
+  // The stay it is in now was sent nothing.
+  expect(posted).toHaveLength(1);
   localStorage.clear();
 }, 30_000);

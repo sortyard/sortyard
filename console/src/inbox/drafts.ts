@@ -17,10 +17,12 @@ interface Store {
   items: Record<string, Draft>;
 }
 
-/** Who the session is, in its workspace; null when it does not say: then nothing is kept. */
+/** Who the session is, in its workspace; null when it does not say: then nothing is kept. By the
+ * actor the API authenticated, never by `on_behalf_of`: that is a name somebody typed, which two
+ * people can share. */
 function whoOf(session: Session): string | null {
-  const id = session.on_behalf_of?.id ?? session.actor?.id;
-  return id ? `${session.workspace_id} ${id}` : null;
+  const actor = session.actor;
+  return actor?.id ? JSON.stringify([session.workspace_id, actor.kind, actor.id]) : null;
 }
 
 function stored(who: string | null): Store | null {

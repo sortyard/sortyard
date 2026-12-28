@@ -1800,9 +1800,9 @@ describe("the built-in item view", () => {
   const chainOf = () => document.querySelector("sortyard-console-timeline") as HTMLElement;
   const shown = (v: unknown) => (v === null || v === undefined ? "not recorded" : String(v));
 
-  test("CASE 1: /items/<id> shows the item's header and one Timeline entry per stay, the current one running", async () => {
+  test("CASE 1: /v/item/<id> shows the item's header and one Timeline entry per stay, the current one running", async () => {
     const fn = mockItem();
-    history.replaceState(null, "", "/console/items/SY-7");
+    history.replaceState(null, "", "/console/v/item/SY-7");
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Ship the chain view" })).toBeTruthy();
     // The view is served whole (every ConsoleView field, nothing else) and read by its own id.
@@ -1845,7 +1845,7 @@ describe("the built-in item view", () => {
 
   test("CASE 2: a stay's pull request is a link with its checks and verdict; a stay without them shows not recorded", async () => {
     mockItem();
-    history.replaceState(null, "", "/console/items/SY-7");
+    history.replaceState(null, "", "/console/v/item/SY-7");
     render(<App />);
     const chain = await waitFor(() => {
       const c = chainOf();
@@ -1867,7 +1867,7 @@ describe("the built-in item view", () => {
 
   test("CASE 3: the review rounds and the item's eval runs; an item with none shows the empty notes, not an error", async () => {
     const fn = mockItem();
-    history.replaceState(null, "", "/console/items/SY-7");
+    history.replaceState(null, "", "/console/v/item/SY-7");
     render(<App />);
     const tables = await waitFor(() => {
       const t = screen.getAllByRole("table");
@@ -1883,7 +1883,7 @@ describe("the built-in item view", () => {
     cleanup();
 
     mockItem({ stays: [], findings: { item_id: "SY-7", open: null, rounds: [] }, evals: [] });
-    history.replaceState(null, "", "/console/items/SY-7");
+    history.replaceState(null, "", "/console/v/item/SY-7");
     render(<App />);
     expect(await screen.findByText("No review rounds for this item")).toBeTruthy();
     expect(await screen.findByText("No eval runs for this item")).toBeTruthy();
@@ -2120,7 +2120,7 @@ describe("the built-in decisions views", () => {
   });
 
   test("CASE 1: on an item's page Item decisions opens that item's decisions; away from an item it is not offered", async () => {
-    // As deployed: the built-in Item view takes /items/<item>, so the item page is a view.
+    // As deployed: the built-in Item view is listed beside the item's own screen.
     VIEWS.push(served({ ...ITEM, builtin: true }));
     try {
       const fn = mockDecisions();

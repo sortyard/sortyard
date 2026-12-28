@@ -16,7 +16,9 @@ import psycopg
 
 from sortyard.kernel import states
 from sortyard.kernel.store import LOG_TRUNCATED, NOTE_CAP, JobLogs
+from sortyard.services import worker as entry
 from tests.api_harness import ITEM, WS, running_api
+from tests.kernel_db import enter
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 
@@ -99,3 +101,34 @@ def test_the_objection_is_kept_on_a_log_its_jobs_filled_to_the_cap() -> None:
         assert LOG_TRUNCATED in texts and texts.count(objection) == 1, texts
         assert texts.index(objection) > texts.index(LOG_TRUNCATED)
         assert len(texts[-1].encode()) == NOTE_CAP and texts[-1].startswith(long[:40])
+
+        # What a review prints is not served with its log: neither its answer nor the records of
+        # its result, which stay stored whole for the kernel to recover it from (R7, R9).
+        enter(partial(psycopg.connect, api.conninfo), ITEM, "admitted")
+        enter(partial(psycopg.connect, api.conninfo), ITEM, "reviewing")
+        with psycopg.connect(api.conninfo) as conn:
+            row = conn.execute("SELECT max(sequence) FROM sortyard.item_run").fetchone()
+        assert row is not None
+        secret = "the handler trusts its caller"
+        packed = json.dumps({"outcome": "findings", "findings": [{"key": "k", "text": secret}]})
+        whole = f"{entry.FULL_MARKER}{entry.full_line(json.loads(packed))}"
+        logs = JobLogs(partial(psycopg.connect, api.conninfo))
+        for dispatch in (row[0], row[0] + 7):  # a review's log, and another Job's
+            said = f"I found that {secret}" if dispatch == row[0] else "done"
+            for container, printed_there in (
+                ("clone", ["cloned"]),
+                ("agent", ["estate-agent: progress +1s turn 1", said]),
+                ("push", [whole, packed]),
+            ):
+                stamped = [(t0, text) for text in printed_there]
+                logs.keep(WS, ITEM, dispatch, "j", container, None, stamped, (t0, len(stamped)))
+            read = api.ws("GET", f"/items/{ITEM}/log?dispatch={dispatch}", "viewer").body
+            texts = [str(line["text"]) for line in read["lines"]]
+            assert len(texts) == 5 and texts[:2] == ["cloned", "estate-agent: progress +1s turn 1"]
+            assert secret not in str(texts) and entry.FULL_MARKER not in str(texts)
+            with psycopg.connect(api.conninfo) as conn:
+                kept = conn.execute(
+                    "SELECT string_agg(text, '|') FROM sortyard.job_log_line WHERE dispatch = %s",
+                    (dispatch,),
+                ).fetchone()
+            assert kept is not None and whole in kept[0] and packed in kept[0]

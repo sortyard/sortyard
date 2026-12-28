@@ -4,7 +4,7 @@ import { InertText, safeHttpUrl } from "../catalog/text";
 import { Button } from "../components/ui/button";
 import { Loading } from "../components/ui/loading";
 import { useKeptRead, type Kept } from "../shell/frame-reads";
-import { readFindings, readLastLines, type Item, type Run } from "./item-reads";
+import { readFindings, readLastLines, type Finding, type Item, type LogLine, type Run } from "./item-reads";
 
 type Kind = "checks" | "findings" | "log";
 const ALL: Kind[] = ["checks", "findings", "log"];
@@ -65,6 +65,17 @@ function RedChecks({ item, runs }: { item: Item; runs: Run[] }) {
 }
 
 const KINDS: Readonly<Record<string, string>> = { security: "Security", "data-loss": "Data loss" };
+/** The answers of a fixer that settle a finding, as getItemFindings counts what is open. */
+const SETTLED = ["fixed", "already-fixed", "stale"];
+
+/** What the fixer said of a finding that is still open. */
+function openWords({ answer, with: other }: Finding): string {
+  if (answer === undefined) return "not answered yet";
+  if (answer === "disagree") return "the fixer disagrees with it";
+  if (answer === "conflicts-with") return other === undefined ? "the fixer says it conflicts with another" : `the fixer says it conflicts with finding ${other + 1}`;
+  if (answer === "unrelated-failure") return "the fixer says its cause is outside this change";
+  return "the fixer gave no answer to it";
+}
 
 function OpenFindings({ workspaceId, item }: { workspaceId: string; item: Item }) {
   const [attempt, setAttempt] = useState(0);
@@ -73,22 +84,33 @@ function OpenFindings({ workspaceId, item }: { workspaceId: string; item: Item }
     <Section title="Open findings">
       <Read read={read} what="The findings" onRetry={() => setAttempt((n) => n + 1)}>
         {({ open, rounds }) => {
-          const findings = rounds.at(-1)?.findings ?? [];
-          const grave = Object.keys(KINDS).flatMap((k) => {
-            const n = findings.filter((f) => f.kind === k).length;
-            return n ? [`${KINDS[k]}: ${n}`] : [];
-          });
+          // `open` counts the last round that says what it left open: that round's are the ones shown.
+          const at = rounds.findLastIndex((r) => r.open !== null);
+          const left = (rounds[at]?.findings ?? []).filter((f) => f.closed === undefined && !SETTLED.includes(f.answer ?? ""));
+          const fixedSince = at >= 0 && rounds.slice(at + 1).some((r) => r.kind === "fix");
           return (
-            <p>
-              {open === null ? (rounds.length === 0 ? "It has not been reviewed yet." : "How many are open is not known.") : open === 1 ? "1 finding is open." : `${open} findings are open.`}
-              {grave.length > 0 && ` In the last round: ${grave.join(", ")}.`}
-            </p>
+            <>
+              <p>{open === null ? (rounds.length === 0 ? "It has not been reviewed yet." : "How many are open is not known.") : open === 1 ? "1 finding is open." : `${open} findings are open.`}</p>
+              {left.length > 0 && (
+                <ul aria-label="Open findings" className="flex list-disc flex-col gap-1 pl-5">
+                  {left.map((f) => (
+                    <li key={f.index}>
+                      Finding {f.index + 1} of round {rounds[at].round}, {(f.kind !== null && KINDS[f.kind]) || "Other"}: {openWords(f)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {fixedSince && <p>A fix ran after that, and what it settled is not known.</p>}
+            </>
           );
         }}
       </Read>
     </Section>
   );
 }
+
+/** The API puts one notice in the place of each line a review wrote: said once for a run of them. */
+const once = (lines: LogLine[]) => lines.filter((l, i) => !(l.text.startsWith("[withheld: ") && l.text === lines[i - 1]?.text));
 
 function LastLines({ workspaceId, item, dispatch }: { workspaceId: string; item: Item; dispatch: string }) {
   const [attempt, setAttempt] = useState(0);
@@ -100,7 +122,7 @@ function LastLines({ workspaceId, item, dispatch }: { workspaceId: string; item:
           <p>It printed nothing.</p>
         ) : (
           <pre tabIndex={0} className="max-h-80 overflow-y-auto rounded border border-slate-200 bg-white p-2 text-xs break-words whitespace-pre-wrap dark:border-slate-700 dark:bg-slate-950">
-            <InertText value={lines.map((l) => l.text).join("\n")} />
+            <InertText value={once(lines).map((l) => l.text).join("\n")} />
           </pre>
         )
       }

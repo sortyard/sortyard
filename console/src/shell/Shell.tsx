@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
-import { InertText } from "../catalog/text";
 import { AskPage } from "../inbox/AskPage";
 import { useAsks } from "../inbox/asks";
 import { keepOwnDrafts } from "../inbox/drafts";
 import { Inbox } from "../inbox/Inbox";
+import { ItemPage } from "../items/ItemPage";
 import { NotifyLink } from "../settings/Notifications";
 import { Me, type MeProps } from "../settings/Me";
 import { SETTINGS_PAGES, settingsPages, type SettingsPageId } from "../settings/pages";
@@ -13,7 +13,7 @@ import { listViews, type ConsoleView } from "../views/api";
 import { paramsFromPositional, routeParamNames, viewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { Banners } from "./Banners";
-import { NotFound, PageLink } from "./NotFound";
+import { NotFound } from "./NotFound";
 import { useDrain, useRead, useRefresh, useSubscriptions } from "./frame-reads";
 import { SCREEN_LABELS, routeFromHash, screenPath, writeAddress, type ScreenId } from "./routes";
 import {
@@ -169,10 +169,10 @@ export function Shell({
   const views = listed ?? [];
   const viewsSettled = listed !== null || viewsFailed || !reader;
 
-  // A fixed screen's own address, and one that can name nothing, are settled without the views.
+  // A fixed screen's own address, an item's, and one that can name nothing, are settled without the views.
   // Otherwise `/v/<view_id>` opens that view, and a saved view's route (`/settings`, `/`) opens that
   // view before a fixed screen of the same path. The address alone decides, never how it was reached.
-  const reserved = route.bad || route.bindLink === true || route.own === true;
+  const reserved = route.bad || route.bindLink === true || route.own === true || route.item !== undefined;
   // `notify/<id>` (a bind link from a notification) is built in: no saved view's route takes it.
   const notifyId = reserved ? undefined : route.notify;
   // `/v/<view_id>` names its view outright, so it never waits for the navigation's list.
@@ -180,11 +180,12 @@ export function Shell({
   const pending = !reserved && notifyId === undefined && !viewsSettled && !canonical;
   const target = reserved || notifyId !== undefined || pending || !reader ? null : viewTarget(route.segments, views);
   const screen = target || pending ? undefined : route.fixed;
-  // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
-  const itemId = reserved || target || pending ? undefined : route.item;
+  // `items/<id>` is the item's own screen, whatever a saved view's route is: the built-in Item view
+  // (`/items/{item_id}`) is still reached from it, at `/v/item/<id>`.
+  const itemId = route.item;
   const page = screen === "settings" ? (route.page ?? settingsPages(session)[0].id) : undefined;
   const unknown = !route.bindLink && !pending && !target && !screen && itemId === undefined && notifyId === undefined;
-  // What a role that reads nothing may open: Home, an item's heading, and Settings > Me.
+  // What a role the frame reads nothing for may open: Home, an item, and Settings > Me.
   const denied = !reader && !route.bad && !route.bindLink && screen !== "overview" && page !== "me" && itemId === undefined;
   // Without the list of views, an address may be one of theirs: that is what is said, not that it is no page.
   const unlisted = unknown && !route.bad && reader && listed === null;
@@ -193,7 +194,7 @@ export function Shell({
   const askId = screen === "inbox" ? route.ask : undefined;
 
   // The frame reads once the address is known to be a page: an unknown one gets no frame.
-  const maybeUnknown = pending && route.fixed === undefined && route.item === undefined;
+  const maybeUnknown = pending && route.fixed === undefined;
   const reads = reader && !notFound && !maybeUnknown;
 
   // What the frame shows fills in as its reads answer, and is read again on each turn.
@@ -301,7 +302,7 @@ export function Shell({
         : screen
           ? [{ label: SCREEN_LABELS[screen] }]
           : itemId !== undefined
-            ? [{ label: "Item" }]
+            ? [{ label: SCREEN_LABELS.overview, open: () => openScreen("overview") }, { label: "Item" }]
             : [];
 
   const viewButtons = menuViews.map((v) => (
@@ -416,7 +417,8 @@ export function Shell({
         </header>
         <main className="min-w-0 flex-1 p-3 md:p-6">
           {itemViews.length > 0 && (
-            <nav aria-label="This item" className="mb-3 flex flex-wrap gap-3 text-sm">
+            <nav aria-label="This item" className="mb-3 flex flex-wrap items-center gap-3 text-sm">
+              {itemId !== undefined && <span className="text-slate-500 dark:text-slate-400">Classic views</span>}
               {itemViews.map((v) => (
                 <button key={v.id} onClick={() => open(viewPath(v, known))} className="min-h-11 min-w-11 underline">
                   {v.title || v.id}
@@ -428,7 +430,7 @@ export function Shell({
             ref={contentRef}
             tabIndex={-1}
             id={target ? `view-${target.viewId}` : (screen ?? "page")}
-            aria-label={target ? titleOf(target.viewId) : notifyId !== undefined ? SCREEN_LABELS.settings : screen ? SCREEN_LABELS[screen] : "Page"}
+            aria-label={target ? titleOf(target.viewId) : notifyId !== undefined ? SCREEN_LABELS.settings : screen ? SCREEN_LABELS[screen] : itemId !== undefined ? "Item" : "Page"}
             className="outline-none"
           >
             {pending ? (
@@ -466,12 +468,7 @@ export function Shell({
             ) : notifyId !== undefined ? (
               <NotifyLink key={notifyId} session={session} notificationId={notifyId} />
             ) : itemId !== undefined ? (
-              <div className="flex flex-col gap-2">
-                <h1 className="text-xl font-semibold">
-                  Item <span className="break-all"><InertText value={itemId} /></span>
-                </h1>
-                <PageLink path={screenPath("overview")} onOpen={open}>Back to Home</PageLink>
-              </div>
+              <ItemPage key={`${workspace} ${itemId}`} session={session} itemId={itemId} tab={route.tab ?? "timeline"} tick={tick} onOpen={open} />
             ) : askId !== undefined ? (
               <AskPage key={askId} session={session} itemId={askId} asks={asks} tick={tick} onOpen={open} />
             ) : screen === "inbox" ? (
