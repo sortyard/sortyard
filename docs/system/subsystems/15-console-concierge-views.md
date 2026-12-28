@@ -6,7 +6,7 @@
 The console is a React single-page app the API process serves under `/console/`. Most of what it
 shows is **views**: a view is a route, a list of A2UI v1.0 messages that build a surface from
 Sortyard's own component catalog, and **bindings** that fill the surface's data model from GET
-operations of the API. Nine views ship in the package. Four settings pages are hand-built and
+operations of the API. Nine views ship in the package. The frame and seven settings pages are hand-built and
 are the only screens that write. The **concierge** is the vision's agent that answers people
 and routine stops on every surface, only through the API; there is no code for it. See
 [concepts: concierge](../concepts.md#platform-vocabulary).
@@ -111,19 +111,37 @@ holds the registry and the schema equal.
 - **Calls** are same-origin `fetch`. Every call carries `X-Sortyard-Console`
   ([session.ts](../../../console/src/shell/session.ts#L94)), naming whose session the tab
   believes it holds.
-- **Navigation** lists the fixed screens Overview and Settings
-  ([`NAV_ITEMS`](../../../console/src/shell/nav-items.ts#L6)) and the views from `listViews`.
-  A view's entry fills `{project_id}` from the project picker, which is filled by
-  `listItemProjects` ([`fetchProjects`](../../../console/src/shell/session.ts#L227)); with
-  no project picked, the entry opens the view's title, "Choose a project to see this." and a
-  button per project (`ChooseProject`). A view whose route needs any other parameter gets no
-  entry; those that need an item are linked above the open item's page ([Shell.tsx](../../../console/src/shell/Shell.tsx#L174)).
-  This settles the "Not verified" on [component 11](../components/11-user-interface.md).
-- **Routes:** `/console/v/<view_id>/<params…>` names a view outright; otherwise the path is
-  matched against view routes, a literal segment beating a parameter
-  ([`viewTarget`](../../../console/src/views/runtime.ts#L111)). `#/items/<id>` (where a Board card
-  links) shows only a heading with the id and a link back: there is no item detail view
-  ([Shell.tsx](../../../console/src/shell/Shell.tsx#L289)).
+- **The frame** ([`Shell`](../../../console/src/shell/Shell.tsx)), live since the console rework's
+  first phase. One navigation, a rail on a desktop and a bar at the bottom of a phone: Home, Inbox,
+  the classic views (on a phone, the entry Views opens `/console/views`, which lists them) and
+  Settings. The top bar has the breadcrumbs, the project picker and the Me menu (role, workspace,
+  theme, Sign out). Dark is the default theme.
+- **Home** is still the Overview fixed screen and **Inbox** (`/console/inbox`) still the built-in
+  Decisions view: each gets its own screen in its own change. The Inbox count is the number of open
+  asks, `listProjectAsks` of every project `listItemProjects` names; it shows only once every
+  project has answered.
+- **Banners** ([`Banners`](../../../console/src/shell/Banners.tsx)): a break-glass session (its role
+  and the person it is for, `on_behalf_of` of `getSession`), a session within 15 minutes of its
+  end, a drained workspace (`getDrain`), and a subscription that expired or could not be refreshed
+  (`listSubscriptions`).
+- **The frame's reads** ([`frame-reads.ts`](../../../console/src/shell/frame-reads.ts)) run again
+  when `streamEvents` says something changed (at most every 10 seconds) and every minute, while the
+  page is visible. A failed read leaves its element out; a lost stream is opened again, and the
+  minute's refresh does without it.
+- **Classic views** are those of `listViews`. A view's entry fills `{project_id}` from the project
+  picker, which is filled by `listItemProjects`; with no project picked, the entry opens the view's
+  title, "Choose a project to see this." and a button per project (`ChooseProject`). A view whose
+  route needs any other parameter gets no entry; those that need an item are linked above the open
+  item's page. This settles the "Not verified" on [component 11](../components/11-user-interface.md).
+- **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): `/console/` (Home),
+  `/console/inbox`, `/console/views`, `/console/settings/<page>`, and `/console/v/<view_id>/<params…>`,
+  which names a view outright. Any other path is matched against view routes, a literal segment
+  beating a parameter ([`viewTarget`](../../../console/src/views/runtime.ts#L111)). A saved view's
+  route is taken before a fixed screen's. The addresses from before the frame still open
+  (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`). An address that names nothing
+  says "There is no page at this address." with links to Home and to the last page visited.
+- **Words** ([`words.ts`](../../../console/src/words.ts)): the console's words for times, item
+  states, ask causes and answers, for the screens that follow. The classic views do not use them.
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
   ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
@@ -133,10 +151,12 @@ holds the registry and the schema equal.
   its error in place; the others render. It only ever calls `apiGet`.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
-- **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx#L10)): Providers,
-  Subscriptions, API keys, Workflows, and Usage (read only: whether each model account has room,
+- **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx)), each page at its own
+  address: Providers, Subscriptions, API keys, Workflows, Notifications, Access, and Usage (read only: whether each model account has room,
   and what each project used, from `listCredentials` and `getUsage`). These are the console's only writes (`apiSend`:
-  provider config, credentials, subscription sign-in, definition check and adopt).
+  provider config, credentials, subscription sign-in, definition check and adopt, notification
+  addresses and choices, members and tokens). A person confined to one project is not offered
+  Providers, Subscriptions and API keys, whose addresses still open read-only.
 
 ### 6. Serving
 
@@ -281,9 +301,11 @@ open (SORTYARD-307).
 |---|---|---|---|
 | No bundle in the install | `/console/` answers `console_not_built` | no console | no |
 | Not signed in, or session expired | 401 on `GET /v1/session` | sign-in screen; "You were signed out. Sign in and you will be back where you were." after expiry; the sign-in returns to the page that was open | no |
-| API or database unreachable | network error, timeout or 5xx | "unavailable" with Retry and Sign out; the token is kept | no |
+| API or database unreachable | network error, timeout or 5xx | "Sortyard is not answering." with Retry and Sign out; the token is kept | no |
 | Cookie changed to another person's session | 401 `session_changed` | signs out | no |
-| `listViews` fails | its status | only Overview and Settings in the navigation | no |
+| `listViews` fails | its status | the fixed screens stay; "Views could not be listed.", tried again every minute | no |
+| A count or banner read fails | its status | that element is left out, and read again quietly | no |
+| Address unknown | none | "There is no page at this address." with links to Home and the last page | no |
 | View id unknown | 404 on `getView` | "No view <id>." | no |
 | View spec breaks the client catalog | 200 | "This view cannot be shown: it breaks the console's catalog." with each error | no |
 | One binding fails (403 role, 404, 5xx) | that read's problem | the error in place of that binding's data; the rest render | no |

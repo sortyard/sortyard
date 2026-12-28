@@ -149,7 +149,7 @@ export function Shell({
 
   // What the frame shows fills in as its reads answer, and is read again on each turn.
   const tick = useRefresh(workspace);
-  const waiting = useAskCount(workspace, projects);
+  const waiting = useAskCount(workspace, projectsFailed ? null : projects);
   const drain = useDrain(workspace, tick);
   const subscriptions = useSubscriptions(workspace, tick);
 
