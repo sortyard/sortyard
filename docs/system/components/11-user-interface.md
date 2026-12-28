@@ -57,9 +57,10 @@ Built: the console with built-in views, settings and sign-in. Not built:
   client with a role). Designs: routine stops by rule
   ([`concierge-routine-stops.md`](../../decisions/concierge-routine-stops.md), SORTYARD-302) and
   the concierge on every surface (SORTYARD-339);
-- **the asks inbox** (typed asks with their own renderers, draft-and-send answers, pinned
-  material, delivered and picked-up receipts; SORTYARD-340). Today `listProjectAsks` lists
-  what a person must answer in one shape. A workflow question (an escalation) is answered with
+- **typed asks** (each with its own renderer and pinned material; SORTYARD-340). The console's
+  Inbox is live ([15](../subsystems/15-console-concierge-views.md)): `listProjectAsks` lists what a
+  person must answer in one shape, and an ask's page keeps the draft, sends the answer and shows it
+  delivered and picked up. A workflow question (an escalation) is answered with
   `requestItemChange`; a `blocker-withdrawn` entry has no question or answer verbs and is
   cleared by relinking (`amendItem`) or admitting a replacement;
 - **user-defined views** (fork a built-in, build a dashboard; SORTYARD-338);
