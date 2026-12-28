@@ -94,7 +94,9 @@ export const timing = { pollMs: (seconds: number | undefined) => Math.max(1, sec
 const followKey = (workspaceId: string, provider: Provider) => `sortyard.sign-in.${workspaceId}.${provider}`;
 export const followed = (workspaceId: string, provider: Provider): string | null =>
   sessionStorage.getItem(followKey(workspaceId, provider));
-export const keepFollowed = (workspaceId: string, flow: Flow): void =>
+export const keepFollowed = (workspaceId: string, flow: Pick<Flow, "provider" | "flow_id">): void =>
   sessionStorage.setItem(followKey(workspaceId, flow.provider), flow.flow_id);
-export const forgetFollowed = (workspaceId: string, provider: Provider): void =>
-  sessionStorage.removeItem(followKey(workspaceId, provider));
+/** Forgets this sign-in; one followed since stays. */
+export const forgetFollowed = (workspaceId: string, flow: Pick<Flow, "provider" | "flow_id">): void => {
+  if (followed(workspaceId, flow.provider) === flow.flow_id) sessionStorage.removeItem(followKey(workspaceId, flow.provider));
+};

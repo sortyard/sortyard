@@ -165,16 +165,19 @@ export const SUBSCRIPTION_STATES: Readonly<Record<string, { label: string; tone:
 
 // A Claude sign-in's step: what the API's poll says of it while it is pending.
 const SIGN_IN_STEPS: Readonly<Record<string, string>> = {
+  "the sign-in is requested": "Sign-in requested",
+  "preparing the sign-in": "Preparing the sign-in",
   "starting the sign-in": "Starting the sign-in",
   "verifying the code with Claude": "Checking your code with Claude",
   "storing the credential": "Saving the sign-in",
 };
 export const signInStep = (reason: string | null): string =>
-  reason !== null && Object.hasOwn(SIGN_IN_STEPS, reason) ? SIGN_IN_STEPS[reason] : "Starting the sign-in";
+  reason !== null && Object.hasOwn(SIGN_IN_STEPS, reason) ? SIGN_IN_STEPS[reason] : "Checking how far the sign-in is";
 
 /** Why a subscription call was refused, by the problem's reason_code. */
 export const SUBSCRIPTION_REFUSALS: Readonly<Record<string, string>> = {
   credential_store: "The credential store is not answering. Nothing was changed.",
+  outcome_unknown: "The credential store is not answering.",
   credential_workspace: "This installation does not say which workspace keeps its subscriptions.",
   sign_in_unavailable: "Signing in to Claude Code is not set up on this installation.",
   provider: "OpenAI did not give a sign-in code. Nothing was changed.",

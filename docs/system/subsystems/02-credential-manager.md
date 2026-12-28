@@ -128,7 +128,7 @@ setPersonalCredential. The sign-in flows below write workspace-shared credential
 | [pollCodexSignIn](../../../spec/openapi.json#L20701) | Pending, complete, failed or expired; an approved grant is exchanged and written once. | [`poll_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L312) |
 | [cancelCodexSignIn](../../../spec/openapi.json#L20817) | Ends the flow. | [`cancel_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L444) |
 | [startClaudeSignIn](../../../spec/openapi.json#L20940) | Records the flow and asks the kernel for a sign-in Job; one Claude flow at a time per release. | [`start_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L513) |
-| [pollClaudeSignIn](../../../spec/openapi.json#L21100) | The authorize link, then complete once the kernel stored the token for this flow. | [`poll_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L601) |
+| [pollClaudeSignIn](../../../spec/openapi.json#L21100) | The step it is at (`reason`), the authorize link while it waits for the code, then complete once the kernel stored the token for this flow. | [`poll_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L601) |
 | [submitClaudeSignIn](../../../spec/openapi.json#L21216) | Hands the person's code to the Job. | [`submit_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L669) |
 | [cancelClaudeSignIn](../../../spec/openapi.json#L21368) | Stops the Job, unless it is already storing. | [`cancel_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L700) |
 
@@ -341,6 +341,7 @@ exchanges it and writes `auth.json` ([`start_codex_sign_in`](../../../src/sortya
 | No credential workspace configured | 503 `credential_workspace` on every credential and subscription operation | Settings pages show the error | — |
 | Another workspace calls | 404 `not_found` | — | — |
 | Store unreachable or misconfigured | 503 `credential_store` | "The credential store is not answering. Nothing was changed." (Subscriptions); error on load elsewhere | — |
+| A submitted Claude code or a cancel was sent to the channel and got no answer | 503 `outcome_unknown` | "It is not known whether the code was taken" (or the sign-in cancelled); the next poll says | — |
 | Write against an old revision | 409 `stale_revision` | "The change could not be confirmed..." retry text ([`credential-store.ts`](../../../console/src/settings/credential-store.ts#L224)) | — |
 | Rotation or removal without a revision | 409 `revision_required` | as above | — |
 | Slot held by another workspace | 409 `foreign_slot` | as above | — |

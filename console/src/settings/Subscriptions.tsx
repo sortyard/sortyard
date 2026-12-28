@@ -56,7 +56,8 @@ function problem(e: unknown): string {
   return e.detail ? sentence(e.detail) : "Sortyard could not do this.";
 }
 /** Whether a write may have happened although it failed: no answer, or a broken one. */
-const unsure = (e: unknown) => !(e instanceof ApiError) || (e.status >= 500 && e.reason === null);
+const unsure = (e: unknown) =>
+  !(e instanceof ApiError) || e.reason === "outcome_unknown" || (e.status >= 500 && e.reason === null);
 
 /** A moment to come or gone, as text; null when it is not known. */
 function exact(iso: string | null | undefined): string | null {
@@ -104,7 +105,10 @@ function CredentialRow({
       {c.reason && <p className={`wrap-anywhere ${broken ? "text-red-700 dark:text-red-300" : ""}`}>{sentence(c.reason)}</p>}
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1">
         <dt className={MUTED}>Signed in as</dt>
-        <dd className="wrap-anywhere">{c.signed_in_as ?? "Not known"}</dd>
+        {/* Claude's sign-in gives a token and never says whose it is: the API has no account to list. */}
+        <dd className="wrap-anywhere">
+          {c.signed_in_as ?? (provider === "claude" && c.last_success ? "Claude does not say which account" : "Not known")}
+        </dd>
         <dt className={MUTED}>Last success</dt>
         <dd>{exact(c.last_success) ? <Time at={c.last_success!} /> : "Not known"}</dd>
         <dt className={MUTED}>{c.state === "expired" ? "Expired" : "Expires"}</dt>
@@ -174,6 +178,8 @@ function SignInPanel({
   const codeId = useId();
   const [code, setCode] = useState("");
   const [submitted, setSubmitted] = useState(false);
+  // Whether Claude may have the code: a failed read then no longer says that nothing was changed.
+  const sent = useRef(false);
   const [note, setNote] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -194,7 +200,8 @@ function SignInPanel({
           onEnded({ ...flow, state: "failed", reason: GONE });
           return;
         }
-        setNote(`${problem(e)} This page keeps trying.`);
+        const why = sent.current && e instanceof ApiError && e.reason === "credential_store" ? "The credential store is not answering." : problem(e);
+        setNote(`${why} This page keeps trying.`);
         onFlow({ ...flow });
       }
     }, timing.pollMs(flow.interval_seconds));
@@ -211,6 +218,7 @@ function SignInPanel({
     // The code leaves the page with this request and is not kept in it.
     setCode("");
     setSubmitted(true);
+    sent.current = true;
     setNote(null);
     try {
       const next = await submitCode(workspaceId, flow, value);
@@ -218,19 +226,30 @@ function SignInPanel({
       else onEnded(next);
     } catch (err) {
       if (err instanceof Unauthorized) return;
+      // Not known: the next poll says whether Claude is checking the code or still waits for it.
       setSubmitted(false);
-      setNote(`The code was not taken. ${problem(err)}`);
+      sent.current = unsure(err);
+      setNote(
+        sent.current
+          ? `${problem(err)} It is not known whether the code was taken. This page keeps checking.`
+          : `The code was not taken. ${problem(err)}`,
+      );
     }
   }
 
   async function stop() {
     try {
       const ended = await cancel(workspaceId, flow);
-      forgetFollowed(workspaceId, flow.provider);
       onEnded(ended);
+      forgetFollowed(workspaceId, flow);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) onEnded({ ...flow, state: "failed", reason: GONE });
-      else if (!(err instanceof Unauthorized)) setNote(`Not cancelled. ${problem(err)}`);
+      else if (!(err instanceof Unauthorized))
+        setNote(
+          unsure(err)
+            ? `${problem(err)} It is not known whether the sign-in was cancelled. This page keeps checking.`
+            : `Not cancelled. ${problem(err)}`,
+        );
     }
   }
 
@@ -355,12 +374,13 @@ function ProviderCard({
   session: Session;
   provider: Provider;
   credentials: SubscriptionCredential[];
-  pending: Flow | undefined;
+  /** The provider's sign-ins under way, oldest first: Codex runs one per name. */
+  pending: Flow[];
   canEdit: boolean;
   reload: () => Promise<Listing | null>;
 }) {
   const workspaceId = session.workspace_id;
-  const [flow, setFlowState] = useState<Flow | null>(pending ?? null);
+  const [flow, setFlowState] = useState<Flow | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [starting, setStarting] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -371,7 +391,7 @@ function ProviderCard({
   useEffect(() => setRemoved(new Set()), [credentials]);
   // The one sign-in this card follows: an answer about any other (a late poll, submit or cancel
   // of one that was cancelled or replaced) changes nothing.
-  const active = useRef<string | null>(pending?.flow_id ?? null);
+  const active = useRef<string | null>(null);
   const setFlow = useCallback(
     (f: Flow | null) => {
       active.current = f?.flow_id ?? null;
@@ -383,26 +403,29 @@ function ProviderCard({
   const follow = useCallback((f: Flow) => {
     if (f.flow_id === active.current) setFlowState(f);
   }, []);
-  // A flow that ended here stays in a list read before its end: it is not followed again.
-  const over = useRef<string | null>(null);
-  useEffect(() => {
-    if (pending && active.current === null && pending.flow_id !== over.current) setFlow(pending);
-  }, [pending, setFlow]);
 
   // Opened again after the sign-in this tab followed left the list: say how it ended.
+  const listed = useRef(pending);
+  listed.current = pending;
   useEffect(() => {
     const id = followed(workspaceId, provider);
-    if (!canEdit || id === null || active.current !== null) return;
+    if (!canEdit || id === null || listed.current.some((f) => f.flow_id === id)) return;
     let alive = true;
-    poll(workspaceId, { provider, flow_id: id }).then(
+    const old = { provider, flow_id: id };
+    // Its end needs no saying (again): the one on the page, if any, is followed in its place.
+    const settle = () => {
+      forgetFollowed(workspaceId, old);
+      if (active.current !== null) keepFollowed(workspaceId, { provider, flow_id: active.current });
+    };
+    poll(workspaceId, old).then(
       (f) => {
-        if (!alive || active.current !== null || followed(workspaceId, provider) !== id) return;
-        if (f.state === "pending") setFlow(f);
-        else if (f.state === "complete") forgetFollowed(workspaceId, provider);
-        else setOutcome(outcomeOf(f));
+        if (!alive || followed(workspaceId, provider) !== id) return;
+        if (f.state === "complete") settle();
+        else if (f.state !== "pending") setOutcome((o) => o ?? outcomeOf(f));
+        else if (active.current === null) setFlow(f);
       },
       (e: unknown) => {
-        if (e instanceof ApiError && e.status === 404) forgetFollowed(workspaceId, provider);
+        if (alive && e instanceof ApiError && e.status === 404) settle();
       },
     );
     return () => {
@@ -410,26 +433,45 @@ function ProviderCard({
     };
   }, [workspaceId, provider, canEdit, setFlow]);
 
+  // With none on the page, a listed one is: the one this tab followed, else the oldest. One that
+  // ended here stays in a list read before its end: it is not followed again.
+  const over = useRef(new Set<string>());
+  useEffect(() => {
+    if (active.current !== null) return;
+    const live = pending.filter((f) => !over.current.has(f.flow_id));
+    const id = followed(workspaceId, provider);
+    const next = live.find((f) => f.flow_id === id) ?? live[0];
+    if (!next) return;
+    setFlow(next);
+    // How this tab's own sign-in ended is still to be said when the page is opened again.
+    if (id !== null) keepFollowed(workspaceId, { provider, flow_id: id });
+  }, [workspaceId, provider, pending, setFlow]);
+
   const ended = useCallback(
     (f: Flow) => {
       if (f.flow_id !== active.current) return;
-      over.current = f.flow_id;
+      over.current.add(f.flow_id);
       setFlow(null);
-      if (f.state === "complete") forgetFollowed(workspaceId, provider);
+      if (f.state === "complete") forgetFollowed(workspaceId, f);
+      else keepFollowed(workspaceId, f);
       setOutcome(outcomeOf(f));
       void reload();
     },
-    [workspaceId, provider, reload, setFlow],
+    [workspaceId, reload, setFlow],
   );
 
   const starter = (f: Flow | undefined): string | null =>
     !f?.started_by?.id ? null : f.started_by.id === session.actor?.id ? "You started it." : `${f.started_by.id} started it.`;
 
-  /** Why a sign-in did not start. One already under way is in the list just read: it says whose. */
+  /** Why a sign-in did not start. One already under way is in the list just read: it says whose,
+   * and is the one shown, whichever others are listed. */
   async function refusedStart(e: unknown, name: string): Promise<Outcome> {
-    if (e instanceof ApiError && e.reason === "sign_in_pending") {
-      const list = await reload();
-      const live = list?.pending?.find((f) => f.provider === provider && (f.name === name || provider === "claude"));
+    const taken = e instanceof ApiError && e.reason === "sign_in_pending";
+    if (!taken && !unsure(e)) return { ok: false, text: `The sign-in did not start. ${problem(e)}`, again: name };
+    const list = await reload();
+    const live = list?.pending?.find((f) => f.provider === provider && (f.name === name || provider === "claude"));
+    if (live && live.flow_id !== active.current) setFlow(live);
+    if (taken || live) {
       const said =
         provider === "codex" || live?.name === name
           ? "A sign-in for that name is already under way."
@@ -438,8 +480,6 @@ function ProviderCard({
             : `A sign-in to ${TITLE[provider]} is still running or stopping. One runs at a time: try again in a minute.`;
       return { ok: false, text: [said, starter(live)].filter(Boolean).join(" ") };
     }
-    if (!unsure(e)) return { ok: false, text: `The sign-in did not start. ${problem(e)}`, again: name };
-    await reload();
     return { ok: false, text: `${problem(e)} It is not known whether the sign-in started.`, again: name };
   }
 
@@ -461,6 +501,7 @@ function ProviderCard({
       const f = await start(workspaceId, provider, name);
       setAdding(false);
       setNewName("");
+      setOutcome(null);
       setFlow(f);
     } catch (e) {
       if (!(e instanceof Unauthorized)) setOutcome(await refusedStart(e, name));
@@ -526,7 +567,7 @@ function ProviderCard({
               key={flow.flow_id}
               workspaceId={workspaceId}
               flow={flow}
-              startedBy={pending?.flow_id === flow.flow_id ? starter(pending) : null}
+              startedBy={starter(pending.find((f) => f.flow_id === flow.flow_id))}
               onFlow={follow}
               onEnded={ended}
             />
@@ -646,7 +687,7 @@ export function Subscriptions({ session }: { session: Session }) {
           session={session}
           provider={s.provider}
           credentials={s.credentials}
-          pending={data.pending?.find((f) => f.provider === s.provider && f.state === "pending")}
+          pending={(data.pending ?? []).filter((f) => f.provider === s.provider && f.state === "pending")}
           canEdit={canEdit}
           reload={reload}
         />
