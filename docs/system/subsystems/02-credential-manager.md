@@ -123,7 +123,7 @@ setPersonalCredential. The sign-in flows below write workspace-shared credential
 
 | Operation | Promise | Code |
 |---|---|---|
-| [listSubscriptions](../../../spec/openapi.json#L20278) | Each shared subscription: `state` (valid, expiring, refresh-failed, expired, unknown), `signed_in_as`, `access_expires_at`, `capacity`, `revision`; pending sign-ins only to callers who may finish them. | [`list_subscriptions`](../../../src/sortyard/api/subscriptions.py#L792) |
+| [listSubscriptions](../../../spec/openapi.json#L20278) | Each shared subscription: `state` (valid, expiring, refresh-failed, expired, unknown), `signed_in_as`, `access_expires_at`, `capacity`, `revision`; pending sign-ins, with who started each (`started_by`), only to callers who may finish them. | [`list_subscriptions`](../../../src/sortyard/api/subscriptions.py#L792) |
 | [startCodexSignIn](../../../spec/openapi.json#L20541) | A device code and verification URL; the flow gets its slot revision now. | [`start_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L231) |
 | [pollCodexSignIn](../../../spec/openapi.json#L20701) | Pending, complete, failed or expired; an approved grant is exchanged and written once. | [`poll_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L312) |
 | [cancelCodexSignIn](../../../spec/openapi.json#L20817) | Ends the flow. | [`cancel_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L444) |
@@ -340,7 +340,7 @@ exchanges it and writes `auth.json` ([`start_codex_sign_in`](../../../src/sortya
 |---|---|---|---|
 | No credential workspace configured | 503 `credential_workspace` on every credential and subscription operation | Settings pages show the error | — |
 | Another workspace calls | 404 `not_found` | — | — |
-| Store unreachable or misconfigured | 503 `credential_store` | error on load | — |
+| Store unreachable or misconfigured | 503 `credential_store` | "The credential store is not answering. Nothing was changed." (Subscriptions); error on load elsewhere | — |
 | Write against an old revision | 409 `stale_revision` | "The change could not be confirmed..." retry text ([`credential-store.ts`](../../../console/src/settings/credential-store.ts#L224)) | — |
 | Rotation or removal without a revision | 409 `revision_required` | as above | — |
 | Slot held by another workspace | 409 `foreign_slot` | as above | — |
@@ -348,10 +348,10 @@ exchanges it and writes `auth.json` ([`start_codex_sign_in`](../../../src/sortya
 | Name with no letter or digit | 422 `credential_slot` | — | — |
 | A session member or viewer writes a shared credential | 403 `role` | — | — |
 | Personal credential of another principal | 403 `not_owner` | — | — |
-| Claude sign-in while one is pending | 409 `sign_in_pending` | Subscriptions shows the pending flow | — |
+| Claude sign-in while one is pending | 409 `sign_in_pending` | Subscriptions says that one is under way and who started it, and shows it | — |
 | Codex device code turned off for the account | 422 `device_code_off` | message to turn it on | — |
 | Codex issuer down | 503 `provider` | — | — |
-| A sign-in's token lands after a rotation or removal | flow `failed` with the refusal text on poll | Subscriptions shows failed | — |
+| A sign-in's token lands after a rotation or removal | flow `failed` with the refusal text on poll | Subscriptions shows the reason and Start again | — |
 | Stage run resolves to nothing, or a pin it may not use | stay outcome `unrunnable`, `detail.unresolved` {stage, step, why}; `stage_run` on [listItemRuns](../../../spec/openapi.json#L17495) | item's runs | — |
 | Resolved credential removed, revoked, re-registered or moved to another scope or owner before Job selection | `unrunnable`; the stored finding "not stored now, or no longer the run's... retry" ([`_on_run`](../../../src/sortyard/lane/worker.py#L1878)) is served withheld on listItemRuns ([`_finding`](../../../src/sortyard/api/handlers.py#L1944)); the pool checks the slot's current registry ownership and scope ([`credential`](../../../src/sortyard/services/credential_pool.py#L108)). A rotation in place is not a failure: the pool offers the rotated value | item's runs | — |
 | Credential rotated after Job selection | no failure: the Job runs on an immutable copy of the value object chosen, copied into its own Secret at launch ([`manifest`](../../../src/sortyard/lane/worker.py#L1132)). Only a choice made by an earlier release, which carries seal fields, is refused at pod start when the value changed ([`_check_seal`](../../../src/sortyard/services/worker.py#L315)) | item log | — |

@@ -165,6 +165,17 @@ holds the registry and the schema equal.
   provider config, credentials, subscription sign-in, definition check and adopt, notification
   addresses and choices, members and tokens). A person confined to one project is not offered
   Providers, Subscriptions and API keys, whose addresses still open read-only.
+- **Settings > Subscriptions** ([`Subscriptions.tsx`](../../../console/src/settings/Subscriptions.tsx)),
+  live since the console rework. Per provider (Claude Code, Codex), each named sign-in: whether it
+  works in words, and why not; who it is signed in as; its last success, expiry and capacity; and
+  Sign in again and Remove. "Add a sign-in" starts one under a new name. A sign-in under way shows
+  its step in words, who started it, and the time it has left. One that failed or ran out says why
+  and offers Start again, also when the page is opened again in the same tab within the hour the API
+  keeps it. A credential store that does not answer: "The credential store is not answering. Nothing
+  was changed." The controls are for whoever `listSubscriptions` lists the pending sign-ins to
+  (`pending_sign_ins`), which an owner or admin gets and a member or viewer does not; those read
+  states only, as does a person confined to one project. It calls `listSubscriptions`, the Claude and
+  Codex sign-in operations and `removeCredential`, and no other.
 
 ### 6. Serving
 

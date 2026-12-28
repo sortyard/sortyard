@@ -21454,6 +21454,23 @@
                             "type": "string",
                             "format": "uri",
                             "description": "Claude, while waiting for the code: where the person signs in."
+                          },
+                          "started_by": {
+                            "description": "Who started the sign-in.",
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "id"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              },
+                              "id": {
+                                "type": "string"
+                              }
+                            }
                           }
                         }
                       }

@@ -61,7 +61,7 @@ SIGNS_IN = permissions.OPERATIONS["startCodexSignIn"].roles
 
 _FLOW = (
     "SELECT flow_id, provider, name, state, reason, device_auth_id, user_code,"
-    " authorization_code, code_verifier, interval_seconds, expires_at, revision,"
+    " authorization_code, code_verifier, interval_seconds, expires_at, revision, created_by,"
     " expires_at <= clock_timestamp() AS lapsed"
     " FROM sortyard.sign_in_flow WHERE workspace_id = %s"
 )
@@ -843,8 +843,12 @@ def list_subscriptions(req: Request) -> Reply:
             pending = cursor.execute(
                 _FLOW + " AND state = 'pending' ORDER BY created_at", (req.workspace_id,)
             ).fetchall()
+        url = creds.codex.verification_url
         body["pending_sign_ins"] = [
-            _view(r, creds.codex.verification_url) if r["provider"] == "codex" else _claude_view(r)
+            {
+                **(_view(r, url) if r["provider"] == "codex" else _claude_view(r)),
+                "started_by": {key: r["created_by"][key] for key in ("kind", "id")},
+            }
             for r in pending
         ]
     return Reply(200, body)

@@ -1,68 +1,78 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { QrCode } from "../components/ui/qr-code";
+import { Time } from "../components/ui/time";
 import { ApiError, Unauthorized, type Session } from "../shell/session";
-import { quotaText, slugifyCredentialName } from "./credential-store";
-import { who } from "./provider-store";
+import { countdown, exactTime, sentence, signInStep, SUBSCRIPTION_REFUSALS, SUBSCRIPTION_STATES } from "../words";
+import { slugifyCredentialName } from "./credential-store";
 import {
   cancel,
+  followed,
+  forgetFollowed,
+  keepFollowed,
   listing,
   poll,
   remove,
   start,
   submitCode,
   timing,
-  type Actor,
   type Flow,
   type Listing,
   type Provider,
   type SubscriptionCredential,
 } from "./subscriptions-api";
 
-// Settings › Subscriptions (owner intents I96, I98): the workspace's Claude Code and Codex
-// sign-ins, each credential's state, and, for a workspace-wide admin or operator, signing in,
-// cancelling and removing (SY-DEC-033). A hand-built screen (I96). The page never receives a token; the one value it
-// sends, Claude's code, is cleared from the field as it is submitted.
+// Settings › Subscriptions: the workspace's Claude Code and Codex sign-ins, each with its state in
+// words, and, for whoever may sign one in (SY-DEC-033), signing in, cancelling and removing. A
+// hand-built screen (I96). The page never receives a token; the one value it sends, Claude's code,
+// is cleared from the field as it is submitted.
 
-const TITLE: Record<Provider, string> = { claude: "Claude Code", codex: "Codex (ChatGPT)" };
-const STATE: Record<string, { label: string; className: string }> = {
-  valid: { label: "Working", className: "border-green-300 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950 dark:text-green-200" },
-  expiring: { label: "Expiring soon", className: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200" },
-  "refresh-failed": { label: "Refresh failed", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
-  expired: { label: "Expired", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
-  unknown: { label: "Unknown", className: "" },
-  missing: { label: "Not signed in", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
+const TITLE: Record<Provider, string> = { claude: "Claude Code", codex: "Codex" };
+const TONE = {
+  good: "border-green-300 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950 dark:text-green-200",
+  warn: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200",
+  bad: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200",
+  neutral: "",
 };
+const MUTED = "text-slate-500 dark:text-slate-400";
+const WARNING = "text-amber-700 dark:text-amber-400";
+// A thumb's target that wraps a long name instead of pushing the page sideways.
+const TAP = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere";
+// 16 px on a phone, where a smaller field makes the browser zoom in.
+const FIELD = "h-11 text-base md:text-sm";
 const DEFAULT_NAME = "default";
-// The roles that sign a subscription in and remove one: startCodexSignIn's, startClaudeSignIn's
-// and removeCredential's x-sortyard-roles (an operator's removal reaches byos only).
-const SIGNS_IN: ReadonlySet<string> = new Set(["admin", "operator"]);
 // The API forgets a sign-in an hour after it ended: a 404 for it means it is over.
-const GONE = "This sign-in is over and no longer on record. Sign in again if the credential still needs it.";
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
-const problem = (e: unknown) =>
-  e instanceof ApiError ? (e.detail ?? `HTTP ${e.status}`) : e instanceof Error ? e.message : String(e);
+const GONE = "this sign-in is over and no longer on record";
 
-function StateBadge({ state }: { state: string }) {
-  const v = STATE[state] ?? { label: state, className: "" };
-  return <Badge className={v.className}>{v.label}</Badge>;
+/** Why a call failed, in words. */
+function problem(e: unknown): string {
+  if (!(e instanceof ApiError)) return "Sortyard is not answering.";
+  if (e.reason !== null && Object.hasOwn(SUBSCRIPTION_REFUSALS, e.reason)) return SUBSCRIPTION_REFUSALS[e.reason];
+  if (e.status === 403) return SUBSCRIPTION_REFUSALS.role;
+  return e.detail ? sentence(e.detail) : "Sortyard could not do this.";
+}
+/** Whether a write may have happened although it failed: no answer, or a broken one. */
+const unsure = (e: unknown) => !(e instanceof ApiError) || (e.status >= 500 && e.reason === null);
+
+/** A moment to come or gone, as text; null when it is not known. */
+function exact(iso: string | null | undefined): string | null {
+  const at = new Date(iso ?? NaN);
+  return Number.isNaN(at.getTime()) ? null : exactTime(at);
 }
 
 function CredentialRow({
   provider,
-  credential,
-  writer,
+  credential: c,
   canEdit,
   onSignIn,
   onRemove,
 }: {
   provider: Provider;
   credential: SubscriptionCredential;
-  writer: Actor | null | undefined;
   canEdit: boolean;
   onSignIn: () => void;
   onRemove: () => Promise<void>;
@@ -70,14 +80,17 @@ function CredentialRow({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const c = credential;
+  const state = SUBSCRIPTION_STATES[c.state] ?? SUBSCRIPTION_STATES.unknown;
+  const broken = state.tone === "bad";
+  const out = c.capacity?.state === "exhausted";
+  const until = exact(c.capacity?.until);
   async function confirmRemove() {
     setBusy(true);
     setError(null);
     try {
       await onRemove();
     } catch (e) {
-      if (!(e instanceof Unauthorized)) setError(`Not removed: ${problem(e)}.`);
+      if (!(e instanceof Unauthorized)) setError(`${problem(e)}${unsure(e) ? " It is not known whether it was removed." : ""}`);
       setBusy(false);
       setConfirming(false);
     }
@@ -85,29 +98,24 @@ function CredentialRow({
   return (
     <li aria-label={`${TITLE[provider]} ${c.name}`} className="flex flex-col gap-2 rounded-md border border-slate-200 p-3 dark:border-slate-700">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-mono text-slate-900 dark:text-slate-100">{c.name}</span>
-        <span className="flex flex-wrap items-center gap-2">
-          {quotaText(c) && <Badge variant="destructive">{quotaText(c)}</Badge>}
-          <StateBadge state={c.state} />
-        </span>
+        <span className="min-w-0 font-mono wrap-anywhere text-slate-900 dark:text-slate-100">{c.name}</span>
+        <Badge className={`shrink whitespace-normal ${TONE[state.tone]}`}>{state.label}</Badge>
       </div>
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-        <dt className="text-slate-500 dark:text-slate-400">Signed in as</dt>
-        <dd>{c.signed_in_as ?? "—"}</dd>
-        <dt className="text-slate-500 dark:text-slate-400">Access until</dt>
-        <dd>{when(c.access_expires_at)}</dd>
-        <dt className="text-slate-500 dark:text-slate-400">Last refresh</dt>
-        <dd>{when(c.last_success)}</dd>
-        <dt className="text-slate-500 dark:text-slate-400">Updated</dt>
-        <dd>
-          {when(c.updated_at)}
-          {writer !== undefined && ` by ${who(writer)}`}
-        </dd>
+      {c.reason && <p className={`wrap-anywhere ${broken ? "text-red-700 dark:text-red-300" : ""}`}>{sentence(c.reason)}</p>}
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1">
+        <dt className={MUTED}>Signed in as</dt>
+        <dd className="wrap-anywhere">{c.signed_in_as ?? "Not known"}</dd>
+        <dt className={MUTED}>Last success</dt>
+        <dd>{exact(c.last_success) ? <Time at={c.last_success!} /> : "Not known"}</dd>
+        <dt className={MUTED}>{c.state === "expired" ? "Expired" : "Expires"}</dt>
+        <dd>{exact(c.access_expires_at) ?? "Not known"}</dd>
+        {c.capacity && (
+          <>
+            <dt className={MUTED}>Capacity</dt>
+            <dd className={out ? WARNING : undefined}>{!out ? "Has room" : until ? `Out until ${until}` : "Out"}</dd>
+          </>
+        )}
       </dl>
-      {c.reason && <p className="text-xs text-slate-600 dark:text-slate-300">{c.reason}</p>}
-      {c.state === "unknown" && (
-        <p className="text-xs text-slate-500 dark:text-slate-400">Set without a sign-in here, so its expiry is not known.</p>
-      )}
       {error && (
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>
@@ -115,21 +123,21 @@ function CredentialRow({
       )}
       {canEdit &&
         (confirming ? (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span>Remove {c.name}? Work using it stops until someone signs in again.</span>
-            <Button size="sm" variant="destructive" disabled={busy} onClick={confirmRemove}>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 wrap-anywhere">Remove {c.name}? Work using it stops until someone signs in again.</span>
+            <Button className={TAP} variant="destructive" disabled={busy} onClick={confirmRemove}>
               Remove {c.name}
             </Button>
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming(false)}>
+            <Button className={TAP} variant="outline" disabled={busy} onClick={() => setConfirming(false)}>
               Keep it
             </Button>
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" onClick={onSignIn}>
+            <Button className={TAP} variant={broken ? "default" : "outline"} onClick={onSignIn}>
               Sign in again
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setConfirming(true)}>
+            <Button className={TAP} variant="outline" onClick={() => setConfirming(true)}>
               Remove
             </Button>
           </div>
@@ -138,14 +146,28 @@ function CredentialRow({
   );
 }
 
+/** The time a sign-in has left. Whether it ran out is the API's to say: at zero the page asks. */
+function TimeLeft({ until }: { until: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = Date.parse(until) - now;
+  if (Number.isNaN(left)) return null;
+  return <span role="timer">{left > 0 ? `${countdown(left)} left` : "Its time is up"}</span>;
+}
+
 function SignInPanel({
   workspaceId,
   flow,
+  startedBy,
   onFlow,
   onEnded,
 }: {
   workspaceId: string;
   flow: Flow;
+  startedBy: string | null;
   onFlow: (f: Flow) => void;
   onEnded: (f: Flow) => void;
 }) {
@@ -172,7 +194,7 @@ function SignInPanel({
           onEnded({ ...flow, state: "failed", reason: GONE });
           return;
         }
-        setNote(`Could not check the sign-in (${problem(e)}); trying again.`);
+        setNote(`${problem(e)} This page keeps trying.`);
         onFlow({ ...flow });
       }
     }, timing.pollMs(flow.interval_seconds));
@@ -197,16 +219,18 @@ function SignInPanel({
     } catch (err) {
       if (err instanceof Unauthorized) return;
       setSubmitted(false);
-      setNote(`The code was not taken: ${problem(err)}.`);
+      setNote(`The code was not taken. ${problem(err)}`);
     }
   }
 
   async function stop() {
     try {
-      onEnded(await cancel(workspaceId, flow));
+      const ended = await cancel(workspaceId, flow);
+      forgetFollowed(workspaceId, flow.provider);
+      onEnded(ended);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) onEnded({ ...flow, state: "failed", reason: GONE });
-      else if (!(err instanceof Unauthorized)) setNote(`Not cancelled: ${problem(err)}.`);
+      else if (!(err instanceof Unauthorized)) setNote(`Not cancelled. ${problem(err)}`);
     }
   }
 
@@ -219,44 +243,65 @@ function SignInPanel({
     }
   }
 
+  const codex = flow.provider === "codex";
+  const forCode = !codex && !!flow.authorize_url && !submitted;
+  // Until the Job has taken a submitted code, the API still says that it waits for one.
+  const step = codex
+    ? "Waiting for you to enter the code"
+    : forCode
+      ? "Waiting for your code"
+      : submitted && flow.reason !== "storing the credential"
+        ? "Checking your code with Claude"
+        : signInStep(flow.reason);
   return (
-    <div role="group" aria-label="Sign-in" aria-live="polite" className="flex flex-col gap-3 rounded-md border border-slate-300 p-3 dark:border-slate-600">
-      {flow.provider === "codex" && flow.user_code && flow.verification_url ? (
-        <div className="flex flex-wrap items-start gap-4">
-          <ol className="flex min-w-0 flex-1 list-decimal flex-col gap-2 pl-5 text-xs">
+    <div role="group" aria-label="Sign-in" className="flex flex-col gap-3 rounded-md border border-slate-300 p-3 dark:border-slate-600">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <p aria-live="polite" className="font-medium text-slate-900 dark:text-slate-100">
+          {step}
+        </p>
+        <TimeLeft until={flow.expires_at} />
+      </div>
+      <p className={`wrap-anywhere ${MUTED}`}>
+        For the sign-in named {flow.name}.{startedBy && ` ${startedBy}`}
+      </p>
+      {codex && flow.user_code && flow.verification_url && (
+        <div className="flex items-start gap-4">
+          <ol className="flex min-w-0 flex-1 list-decimal flex-col gap-2 pl-5">
             <li>
               Open{" "}
-              <a href={flow.verification_url} target="_blank" rel="noreferrer" className="underline">
+              <a href={flow.verification_url} target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center break-all underline">
                 {flow.verification_url}
               </a>{" "}
               and sign in to ChatGPT.
             </li>
-            <li className="flex flex-col gap-1">
+            <li>
               Enter this code:
-              <span className="flex items-center gap-2">
+              <span className="flex flex-wrap items-center gap-2">
                 <code aria-label="User code" className="select-all font-mono text-2xl tracking-widest text-slate-900 dark:text-slate-100">
                   {flow.user_code}
                 </code>
-                <Button size="sm" variant="outline" onClick={() => copy(flow.user_code ?? "")}>
+                <Button className={TAP} variant="outline" onClick={() => copy(flow.user_code ?? "")}>
                   {copied ? "Copied" : "Copy code"}
                 </Button>
               </span>
             </li>
-            <li>This page notices the approval by itself.</li>
+            <li>Come back here. This page sees the approval by itself.</li>
           </ol>
-          <QrCode value={flow.verification_url} label="QR code of the sign-in link" className="size-32" />
+          {/* For a phone beside a desktop; on the phone itself the link is enough. */}
+          <QrCode value={flow.verification_url} label="QR code of the sign-in link" className="hidden size-32 md:block" />
         </div>
-      ) : flow.provider === "claude" && flow.authorize_url && !submitted ? (
-        <div className="flex flex-wrap items-start gap-4">
-          <form onSubmit={send} className="flex min-w-0 flex-1 flex-col gap-2 text-xs">
+      )}
+      {forCode && flow.authorize_url && (
+        <div className="flex items-start gap-4">
+          <form onSubmit={send} className="flex min-w-0 flex-1 flex-col items-start gap-2">
             <p>
               Open{" "}
-              <a href={flow.authorize_url} target="_blank" rel="noreferrer" className="underline">
+              <a href={flow.authorize_url} target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center underline">
                 Claude's sign-in page
               </a>
               , approve, and paste the code it shows here.
             </p>
-            <label htmlFor={codeId} className="text-slate-500 dark:text-slate-400">
+            <label htmlFor={codeId} className={MUTED}>
               Code from Claude
             </label>
             <Input
@@ -264,30 +309,21 @@ function SignInPanel({
               type="password"
               autoComplete="off"
               spellCheck={false}
+              className={FIELD}
               value={code}
               onChange={(e) => setCode(e.target.value)}
             />
-            <div>
-              <Button size="sm" type="submit" disabled={!code.trim()}>
-                Submit code
-              </Button>
-            </div>
+            <Button className={TAP} type="submit" disabled={!code.trim()}>
+              Submit code
+            </Button>
           </form>
-          <QrCode value={flow.authorize_url} label="QR code of the sign-in link" className="size-32" />
+          <QrCode value={flow.authorize_url} label="QR code of the sign-in link" className="hidden size-32 md:block" />
         </div>
-      ) : (
-        <p className="text-xs">
-          {flow.provider === "claude"
-            ? submitted
-              ? "Checking the code with Claude…"
-              : "Starting Claude's sign-in…"
-            : "Waiting for the sign-in…"}
-        </p>
       )}
-      {note && <p className="text-xs text-amber-700 dark:text-amber-400">{note}</p>}
-      <p className="text-xs text-slate-500 dark:text-slate-400">Writes the credential {flow.name}. Expires {when(flow.expires_at)}.</p>
+      {/* A pending Codex sign-in has a reason only while its issuer does not answer. */}
+      {(note || (codex && flow.reason)) && <p className={WARNING}>{note ?? "OpenAI is not answering. This page keeps trying."}</p>}
       <div>
-        <Button size="sm" variant="outline" onClick={stop}>
+        <Button className={TAP} variant="outline" onClick={stop}>
           Cancel sign-in
         </Button>
       </div>
@@ -295,25 +331,37 @@ function SignInPanel({
   );
 }
 
+/** What came of the last sign-in or removal; `again` names the sign-in Start again starts. */
+interface Outcome {
+  ok: boolean;
+  text: string;
+  again?: string;
+}
+
+function outcomeOf(f: Flow): Outcome {
+  if (f.state === "complete") return { ok: true, text: sentence(f.reason ?? "signed in") };
+  const why = f.state === "expired" ? "It ran out of time before it was finished." : sentence(f.reason ?? "it failed");
+  return { ok: false, text: `The sign-in for ${f.name} did not finish. ${why}`, again: f.name };
+}
+
 function ProviderCard({
-  workspaceId,
+  session,
   provider,
   credentials,
-  writers,
   pending,
   canEdit,
   reload,
 }: {
-  workspaceId: string;
+  session: Session;
   provider: Provider;
   credentials: SubscriptionCredential[];
-  writers: Listing["writers"];
   pending: Flow | undefined;
   canEdit: boolean;
-  reload: () => Promise<void>;
+  reload: () => Promise<Listing | null>;
 }) {
+  const workspaceId = session.workspace_id;
   const [flow, setFlowState] = useState<Flow | null>(pending ?? null);
-  const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null);
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [starting, setStarting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [newName, setNewName] = useState("");
@@ -324,30 +372,76 @@ function ProviderCard({
   // The one sign-in this card follows: an answer about any other (a late poll, submit or cancel
   // of one that was cancelled or replaced) changes nothing.
   const active = useRef<string | null>(pending?.flow_id ?? null);
-  const setFlow = useCallback((f: Flow | null) => {
-    active.current = f?.flow_id ?? null;
-    setFlowState(f);
-  }, []);
+  const setFlow = useCallback(
+    (f: Flow | null) => {
+      active.current = f?.flow_id ?? null;
+      setFlowState(f);
+      if (f) keepFollowed(workspaceId, f);
+    },
+    [workspaceId],
+  );
   const follow = useCallback((f: Flow) => {
     if (f.flow_id === active.current) setFlowState(f);
   }, []);
+  // A flow that ended here stays in a list read before its end: it is not followed again.
+  const over = useRef<string | null>(null);
   useEffect(() => {
-    if (pending && active.current === null) setFlow(pending);
+    if (pending && active.current === null && pending.flow_id !== over.current) setFlow(pending);
   }, [pending, setFlow]);
+
+  // Opened again after the sign-in this tab followed left the list: say how it ended.
+  useEffect(() => {
+    const id = followed(workspaceId, provider);
+    if (!canEdit || id === null || active.current !== null) return;
+    let alive = true;
+    poll(workspaceId, { provider, flow_id: id }).then(
+      (f) => {
+        if (!alive || active.current !== null || followed(workspaceId, provider) !== id) return;
+        if (f.state === "pending") setFlow(f);
+        else if (f.state === "complete") forgetFollowed(workspaceId, provider);
+        else setOutcome(outcomeOf(f));
+      },
+      (e: unknown) => {
+        if (e instanceof ApiError && e.status === 404) forgetFollowed(workspaceId, provider);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [workspaceId, provider, canEdit, setFlow]);
 
   const ended = useCallback(
     (f: Flow) => {
       if (f.flow_id !== active.current) return;
+      over.current = f.flow_id;
       setFlow(null);
-      setOutcome(
-        f.state === "complete"
-          ? { ok: true, text: f.reason ?? "Signed in." }
-          : { ok: false, text: f.reason ?? `The sign-in ${f.state === "expired" ? "expired" : "failed"}.` },
-      );
+      if (f.state === "complete") forgetFollowed(workspaceId, provider);
+      setOutcome(outcomeOf(f));
       void reload();
     },
-    [reload, setFlow],
+    [workspaceId, provider, reload, setFlow],
   );
+
+  const starter = (f: Flow | undefined): string | null =>
+    !f?.started_by?.id ? null : f.started_by.id === session.actor?.id ? "You started it." : `${f.started_by.id} started it.`;
+
+  /** Why a sign-in did not start. One already under way is in the list just read: it says whose. */
+  async function refusedStart(e: unknown, name: string): Promise<Outcome> {
+    if (e instanceof ApiError && e.reason === "sign_in_pending") {
+      const list = await reload();
+      const live = list?.pending?.find((f) => f.provider === provider && (f.name === name || provider === "claude"));
+      const said =
+        provider === "codex" || live?.name === name
+          ? "A sign-in for that name is already under way."
+          : live
+            ? `A sign-in to ${TITLE[provider]} is already under way, for ${live.name}. One runs at a time.`
+            : `A sign-in to ${TITLE[provider]} is still running or stopping. One runs at a time: try again in a minute.`;
+      return { ok: false, text: [said, starter(live)].filter(Boolean).join(" ") };
+    }
+    if (!unsure(e)) return { ok: false, text: `The sign-in did not start. ${problem(e)}`, again: name };
+    await reload();
+    return { ok: false, text: `${problem(e)} It is not known whether the sign-in started.`, again: name };
+  }
 
   async function begin(name: string) {
     setStarting(true);
@@ -358,7 +452,7 @@ function ProviderCard({
       setNewName("");
       setFlow(f);
     } catch (e) {
-      if (!(e instanceof Unauthorized)) setOutcome({ ok: false, text: `Not started: ${problem(e)}.` });
+      if (!(e instanceof Unauthorized)) setOutcome(await refusedStart(e, name));
     } finally {
       setStarting(false);
     }
@@ -371,25 +465,30 @@ function ProviderCard({
   const nameOk = slug !== "" && !taken;
   return (
     <Card role="region" aria-label={TITLE[provider]}>
-      <CardHeader className="flex-row items-start justify-between gap-3">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
         <CardTitle>{TITLE[provider]}</CardTitle>
-        {missing && <StateBadge state="missing" />}
+        {missing && <Badge>Not signed in</Badge>}
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {missing ? (
-          <p className="text-xs">No credential: work that runs on {TITLE[provider]} cannot start.</p>
-        ) : (
+        {!missing && (
           <ul className="flex flex-col gap-2">
             {shown.map((c) => (
               <CredentialRow
                 key={c.name}
                 provider={provider}
                 credential={c}
-                writer={writers[`byos/${provider}/${c.name}`]}
                 canEdit={canEdit && !flow && !starting}
                 onSignIn={() => void begin(c.name)}
                 onRemove={async () => {
-                  await remove(workspaceId, provider, c.name, c.revision);
+                  try {
+                    await remove(workspaceId, provider, c.name, c.revision);
+                  } catch (e) {
+                    // A 404: someone else removed it already.
+                    if (!(e instanceof ApiError && e.status === 404)) {
+                      if (unsure(e) || (e instanceof ApiError && e.status === 409)) void reload();
+                      throw e;
+                    }
+                  }
                   setRemoved((r) => new Set(r).add(c.name));
                   setOutcome({ ok: true, text: `Removed ${c.name}.` });
                   await reload();
@@ -400,56 +499,62 @@ function ProviderCard({
         )}
         {outcome && (
           <Alert role={outcome.ok ? "status" : "alert"} variant={outcome.ok ? "default" : "destructive"}>
-            <AlertDescription>{outcome.text}</AlertDescription>
+            <AlertDescription className="flex flex-col items-start gap-2">
+              <span className="max-w-full wrap-anywhere">{outcome.text}</span>
+              {canEdit && !flow && outcome.again !== undefined && (
+                <Button className={TAP} disabled={starting} onClick={() => void begin(outcome.again!)}>
+                  Start again
+                </Button>
+              )}
+            </AlertDescription>
           </Alert>
         )}
         {canEdit &&
           (flow ? (
-            <SignInPanel workspaceId={workspaceId} flow={flow} onFlow={follow} onEnded={ended} />
+            <SignInPanel
+              key={flow.flow_id}
+              workspaceId={workspaceId}
+              flow={flow}
+              startedBy={pending?.flow_id === flow.flow_id ? starter(pending) : null}
+              onFlow={follow}
+              onEnded={ended}
+            />
           ) : missing ? (
             <div>
-              <Button size="sm" disabled={starting} onClick={() => void begin(DEFAULT_NAME)}>
-                {starting ? "Starting…" : "Sign in"}
+              <Button className={TAP} disabled={starting} onClick={() => void begin(DEFAULT_NAME)}>
+                {starting ? "Starting…" : `Sign in to ${TITLE[provider]}`}
               </Button>
             </div>
           ) : adding ? (
             <form
-              className="flex flex-wrap items-end gap-2 text-xs"
+              className="flex flex-wrap items-end gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
                 if (nameOk) void begin(slug);
               }}
             >
-              <span className="flex flex-col gap-1">
-                <label htmlFor={nameId} className="text-slate-500 dark:text-slate-400">
-                  Name of the new subscription
+              <span className="flex w-full flex-col gap-1 md:w-auto">
+                <label htmlFor={nameId} className={MUTED}>
+                  Name of the new sign-in
                 </label>
-                <Input id={nameId} value={newName} onChange={(e) => setNewName(e.target.value)} />
+                <Input id={nameId} className={FIELD} value={newName} onChange={(e) => setNewName(e.target.value)} />
               </span>
-              <Button size="sm" type="submit" disabled={!nameOk || starting}>
+              <Button className={TAP} type="submit" disabled={!nameOk || starting}>
                 {starting ? "Starting…" : "Sign in"}
               </Button>
-              <Button size="sm" variant="outline" type="button" onClick={() => setAdding(false)}>
+              <Button className={TAP} variant="outline" onClick={() => setAdding(false)}>
                 Back
               </Button>
               {newName && slug === "" && (
-                <span className="w-full text-amber-700 dark:text-amber-400">
-                  That name has no letters or digits — type a name with at least one.
-                </span>
+                <span className={`w-full ${WARNING}`}>That name has no letters or digits. Type a name with at least one.</span>
               )}
-              {taken && (
-                <span className="w-full text-amber-700 dark:text-amber-400">
-                  A subscription named {slug} already exists — pick another name.
-                </span>
-              )}
-              {slug !== "" && slug !== newName && (
-                <span className="w-full text-slate-500 dark:text-slate-400">Will be stored as: {slug}</span>
-              )}
+              {taken && <span className={`w-full wrap-anywhere ${WARNING}`}>A sign-in named {slug} already exists. Pick another name.</span>}
+              {slug !== "" && slug !== newName && <span className={`w-full wrap-anywhere ${MUTED}`}>Will be stored as: {slug}</span>}
             </form>
           ) : (
             <div>
-              <Button size="sm" variant="outline" disabled={starting} onClick={() => setAdding(true)}>
-                Add another subscription
+              <Button className={TAP} variant="outline" disabled={starting} onClick={() => setAdding(true)}>
+                Add a sign-in
               </Button>
             </div>
           ))}
@@ -458,16 +563,27 @@ function ProviderCard({
   );
 }
 
+function ReadFailed({ children, onRetry }: { children: ReactNode; onRetry: () => void }) {
+  return (
+    <Alert variant="destructive">
+      <AlertDescription className="flex flex-col items-start gap-2">
+        <span className="max-w-full wrap-anywhere">{children}</span>
+        <Button className={TAP} variant="outline" onClick={onRetry}>
+          Retry
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 export function Subscriptions({ session }: { session: Session }) {
   const workspaceId = session.workspace_id;
-  // Sign-ins and removals are a workspace-wide admin's or operator's (SY-DEC-033); the API
-  // refuses anyone else.
-  const canEdit = SIGNS_IN.has(session.role) && session.project_id === null;
   const [data, setData] = useState<Listing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
 
-  const reload = useCallback(async () => {
+  /** Reads the list again and answers it; null when it could not be read. */
+  const reload = useCallback(async (): Promise<Listing | null> => {
     const gen = ++generation.current;
     try {
       const next = await listing(workspaceId);
@@ -475,8 +591,11 @@ export function Subscriptions({ session }: { session: Session }) {
         setData(next);
         setError(null);
       }
+      return next;
     } catch (e) {
-      if (gen === generation.current && !(e instanceof Unauthorized)) setError(problem(e));
+      if (gen === generation.current && !(e instanceof Unauthorized))
+        setError(e instanceof ApiError && e.status === 403 ? "Your role does not read them." : problem(e));
+      return null;
     }
   }, [workspaceId]);
 
@@ -484,41 +603,35 @@ export function Subscriptions({ session }: { session: Session }) {
     void reload();
   }, [reload]);
 
-  if (error && !data)
-    return (
-      <Alert variant="destructive">
-        <AlertDescription>
-          The subscriptions could not be read: {error}{" "}
-          <Button size="sm" variant="outline" onClick={() => void reload()}>
-            Retry
-          </Button>
-        </AlertDescription>
-      </Alert>
+  if (!data)
+    return error ? (
+      <ReadFailed onRetry={() => void reload()}>The subscriptions could not be read. {error}</ReadFailed>
+    ) : (
+      <p role="status" className={`text-sm ${MUTED}`}>
+        Loading subscriptions…
+      </p>
     );
-  if (!data) return <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>;
+  // Sign-ins and removals are for whoever may write the workspace's credentials (SY-DEC-033);
+  // the API refuses anyone else.
+  const canEdit = data.pending !== null && session.project_id === null;
   return (
-    <div className="flex flex-col gap-4">
-      {error && (
-        <Alert variant="destructive">
-          <AlertDescription>
-            The subscriptions could not be read again: {error}{" "}
-            <Button size="sm" variant="outline" onClick={() => void reload()}>
-              Retry
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
+    <div className="flex min-w-0 flex-col gap-4">
+      {error && <ReadFailed onRetry={() => void reload()}>The subscriptions could not be read again. {error}</ReadFailed>}
       {!canEdit && (
-        <p className="text-xs text-slate-500 dark:text-slate-400">Only a workspace admin or operator can sign in or remove a subscription.</p>
+        <p className={`text-sm ${MUTED}`}>
+          {session.project_id !== null ? "Subscriptions are shared by the workspace." : SUBSCRIPTION_REFUSALS.role}
+        </p>
+      )}
+      {data.items.every((s) => s.credentials.length === 0) && (
+        <p className="text-sm">No subscription is signed in. Jobs cannot run on a subscription until one is.</p>
       )}
       {data.items.map((s) => (
         <ProviderCard
           key={s.provider}
-          workspaceId={workspaceId}
+          session={session}
           provider={s.provider}
           credentials={s.credentials}
-          writers={data.writers}
-          pending={data.pending.find((f) => f.provider === s.provider && f.state === "pending")}
+          pending={data.pending?.find((f) => f.provider === s.provider && f.state === "pending")}
           canEdit={canEdit}
           reload={reload}
         />

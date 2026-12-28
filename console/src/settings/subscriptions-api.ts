@@ -1,9 +1,8 @@
 import { apiGet, apiSend } from "../shell/session";
 import type { Credential } from "./credential-store";
 
-// The calls Settings › Subscriptions makes (spec/openapi.json): listSubscriptions and
-// listCredentials to show each credential, the Codex and Claude sign-in operations, and
-// removeCredential. No answer carries a token, and the page sends one value only: the code
+// The calls Settings › Subscriptions makes (spec/openapi.json): listSubscriptions, the Codex and
+// Claude sign-in operations, and removeCredential. No answer carries a token, and the page sends one value only: the code
 // Claude shows after its sign-in, which goes to submitClaudeSignIn and is not kept.
 
 export type Provider = "claude" | "codex";
@@ -40,6 +39,8 @@ export interface Flow {
   verification_url?: string;
   interval_seconds?: number;
   authorize_url?: string;
+  /** Who started it; only as listed (listSubscriptions). */
+  started_by?: Actor;
 }
 
 export interface Actor {
@@ -49,9 +50,9 @@ export interface Actor {
 
 export interface Listing {
   items: Subscription[];
-  pending: Flow[];
-  // Who last wrote each credential, by slot (`byos/<provider>/<name>`), from listCredentials.
-  writers: Record<string, Actor | null>;
+  /** The sign-ins under way. Null when this person may not sign in: the API lists them only to
+   * whoever may (a session's role alone does not tell a member from an owner or admin). */
+  pending: Flow[] | null;
 }
 
 const ws = (workspaceId: string) => `/v1/workspaces/${encodeURIComponent(workspaceId)}`;
@@ -60,22 +61,13 @@ const signIn = (workspaceId: string, provider: Provider) =>
 
 export async function listing(workspaceId: string): Promise<Listing> {
   const subs = await apiGet<{ items: Subscription[]; pending_sign_ins?: Flow[] }>(`${ws(workspaceId)}/subscriptions`);
-  const writers: Record<string, Actor | null> = {};
-  try {
-    const creds = await apiGet<{
-      kinds: { kind: string; credentials: { name: string; updated_by: Actor | null }[] }[];
-    }>(`${ws(workspaceId)}/credentials`);
-    for (const k of creds.kinds) for (const c of k.credentials) writers[`${k.kind}/${c.name}`] = c.updated_by;
-  } catch {
-    // Who wrote a credential is extra: the states still show without it.
-  }
-  return { items: subs.items, pending: subs.pending_sign_ins ?? [], writers };
+  return { items: subs.items, pending: subs.pending_sign_ins ?? null };
 }
 
 export const start = (workspaceId: string, provider: Provider, name: string) =>
   apiSend<Flow>("POST", signIn(workspaceId, provider), { name });
 
-export const poll = (workspaceId: string, flow: Flow) =>
+export const poll = (workspaceId: string, flow: Pick<Flow, "provider" | "flow_id">) =>
   apiGet<Flow>(`${signIn(workspaceId, flow.provider)}/${encodeURIComponent(flow.flow_id)}`);
 
 export const submitCode = (workspaceId: string, flow: Flow, code: string) =>
@@ -95,3 +87,14 @@ export const remove = (workspaceId: string, provider: Provider, name: string, re
 
 /** How long to wait between polls; tests shorten it. */
 export const timing = { pollMs: (seconds: number | undefined) => Math.max(1, seconds ?? 2) * 1000 };
+
+// The sign-in this tab last followed, by provider: its id only. The list names a sign-in while it
+// is pending; one that ended while the page was away (a phone drops a page in the background)
+// still answers a poll for an hour, so a page opened again says how it ended.
+const followKey = (workspaceId: string, provider: Provider) => `sortyard.sign-in.${workspaceId}.${provider}`;
+export const followed = (workspaceId: string, provider: Provider): string | null =>
+  sessionStorage.getItem(followKey(workspaceId, provider));
+export const keepFollowed = (workspaceId: string, flow: Flow): void =>
+  sessionStorage.setItem(followKey(workspaceId, flow.provider), flow.flow_id);
+export const forgetFollowed = (workspaceId: string, provider: Provider): void =>
+  sessionStorage.removeItem(followKey(workspaceId, provider));
