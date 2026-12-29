@@ -37,7 +37,7 @@ export interface Asks {
   of: (project: string) => ProjectAsks;
   /** How many wait in all; null until every project has answered, and while one's read fails. */
   count: number | null;
-  /** Reads one project again. */
+  /** Reads one project again; one reported with no ask is not read, but what is reported of it is. */
   retry: (project: string) => void;
 }
 
@@ -50,7 +50,7 @@ export const workspacePath = (workspaceId: string): string => `/v1/workspaces/${
 // Only a project that has an open ask is read (`asks` of listItemProjects: its `decision` count
 // leaves out an escalated item, which counts under `need`). Every read, a refresh's and a retry's
 // too, waits its turn in one queue, so no more than AT_ONCE are ever under way.
-export function useAsks(workspaceId: string, projects: ItemProject[] | null): Asks {
+export function useAsks(workspaceId: string, projects: ItemProject[] | null, readProjects: () => void): Asks {
   const [read, setRead] = useState<Readonly<Record<string, ProjectAsks>>>({});
   const of = (project: string) => (Object.hasOwn(read, project) ? read[project] : NOT_READ);
   const put = (project: string, change: Partial<ProjectAsks>) =>
@@ -113,6 +113,7 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
     of,
     count: known ? all.reduce((n, p) => n + (p.asks?.length ?? 0), 0) : null,
     retry: (project) => {
+      if (projects?.some((p) => p.project_id === project && p.asks === 0)) return readProjects();
       // Asks an earlier read answered are said to be old until a read succeeds.
       if (of(project).asks === null) put(project, { failed: false });
       ask(project);

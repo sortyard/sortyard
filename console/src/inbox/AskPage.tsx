@@ -1,5 +1,5 @@
 // One ask: the question and what matters for it, the answers it takes, and what became of the one sent.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { InertText } from "../catalog/text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
@@ -137,11 +137,15 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const requestsRead = useKeptRead(() => readRequests(ws, itemId), itemId, turn);
 
   const [draft, setDraft] = useState<Draft | null>(() => readDraft(session, itemId));
-  const latestDraft = useRef(draft);
   const keepDraft = (d: Draft | null) => {
-    latestDraft.current = d;
     setDraft(d);
     writeDraft(session, itemId, d);
+  };
+  // Only the very draft that was sent goes: the API may take an answer after its page was left, and
+  // what is kept by then may be typed since, on another page of this ask or by another person.
+  const dropSent = (sent: Draft | null) => {
+    setDraft((d) => (d === sent ? null : d));
+    if (sent && JSON.stringify(readDraft(session, itemId)) === JSON.stringify(sent)) writeDraft(session, itemId, null);
   };
   const [refusedAsMoved, setRefusedAsMoved] = useState(false);
   // The answers this page sent, shown at once: listItemRequests has them from its next read on.
@@ -313,8 +317,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                 onDraft={keepDraft}
                 blocked={projectAsks.failed}
                 onSent={(id, body) => {
-                  // Not what was typed since, for a stay the item moved to while this was sent.
-                  if (latestDraft.current?.stay === item.entered_at) keepDraft(null);
+                  dropSent(draft);
                   setRefusedAsMoved(false);
                   setAnswerAgain(false);
                   setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);

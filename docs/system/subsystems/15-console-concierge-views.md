@@ -169,7 +169,8 @@ holds the registry and the schema equal.
   is picked up (10 minutes at most). A person whose role is not in `asked` sees all of it, no
   buttons, and who can answer: so an admin has buttons only once the ask has waited two hours. Until
   `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. When a later
-  read of it fails, the question stays and the person may type, but nothing can be sent until a read succeeds. An
+  read of it fails, the question stays and the person may type, but nothing can be sent until a read succeeds. A
+  project that `listItemProjects` reports with no ask is never read: Retry reads that report again. An
   ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
   stays in the browser (`localStorage`) until it is sent, and is removed when another person signs in: another

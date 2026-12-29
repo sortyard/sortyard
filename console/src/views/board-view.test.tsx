@@ -173,6 +173,9 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let p2Asks = 1;
   let held: Promise<void> | undefined;
   let p2Reads = 0;
+  let projectReads = 0;
+  // What the response to an answer the API took waits for.
+  let slow: Promise<void> | undefined;
   let quietReads = 0;
   let requests: object[] = [];
   const posted: unknown[] = [];
@@ -184,7 +187,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     // Break-glass sessions of one role binding, each issued for a "Sam": only the token differs.
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "operator", id: "on-call" }, on_behalf_of: { kind: "human", id: "Sam" }, token_id: `tok-${who.id}`, project_id: null, expires_at: ago(-600) });
     if (path === "/views") return Response.json({ items: BUILT_IN });
-    if (path === "/item-projects")
+    if (path === "/item-projects" && ++projectReads)
       return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: project_id === "p2" ? p2Asks : 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
     if (path === "/projects/quiet/asks") quietReads++;
     const project = /^\/projects\/(p1|p2)\/asks$/.exec(path)?.[1] as keyof typeof ASKS | undefined;
@@ -208,6 +211,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
       posted.push(body);
       moved = true;
       requests = [{ id: "req-1", answer: "direct", reason: "Use Postgres", by: { kind: "operator", id: "on-call" }, sent_at: ago(2), delivered: { at: ago(2), sequence: 3, to: "decision" }, picked_up: { at: ago(1), dispatch: 4 } }];
+      await slow;
       return Response.json({ id: "req-1", item_id: "big", answer: "direct", reason: "Use Postgres" }, { status: 202 });
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });
@@ -334,28 +338,56 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   fireEvent.change(await screen.findByLabelText("Say the direction"), { target: { value: "Use Kafka" } });
   expect(send().disabled).toBe(true);
   expect(screen.getByText("How should it go on?")).toBeTruthy();
+  expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
+  expect(within(screen.getByRole("region", { name: "What stopped" })).getByText("52 min of 1 h")).toBeTruthy();
+  expect(screen.getByText("1 finding is open.")).toBeTruthy();
   asksFail = false;
   fireEvent.click(await button("Retry"));
   expect(send().disabled).toBe(true);
   await waitFor(() => expect(send().disabled).toBe(false));
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  let release = () => {};
+  slow = new Promise((resolve) => (release = resolve));
   fireEvent.click(send());
   await waitFor(() => expect(posted[1]).toEqual({ answer: "direct", reason: "Use Kafka", stay_entered_at: stay }));
-
-  // A project reported with no ask is not read, and an answer still under way brings none back.
+  // Its response is slow: the page is left, and the item asks again before it comes. What is typed
+  // for the new stay by then is kept.
+  fireEvent.click(screen.getByRole("button", { name: /^Inbox/ }));
   moved = false;
-  load("/console/inbox");
-  await screen.findByRole("link", { name: /Choose the queue/ });
-  let release = () => {};
+  stay = ago(0.25);
+  fireEvent.click(await screen.findByRole("link", { name: /Choose the queue/ }));
+  await waitFor(() => expect(within(screen.getByRole("region", { name: "Answer" })).getByDisplayValue("Use Kafka")).toBeTruthy());
+  fireEvent.click(await button("Discard"));
+  await type("Use Pulsar");
+  release();
+  await settle();
+  load();
+  expect(await field()).toBe("Use Pulsar");
+
+  // A project reported with no ask is not read, though a read of it waits its turn and the page still
+  // shows the item as asking; and an answer still under way brings no ask back.
   held = new Promise((resolve) => (release = resolve));
   p2Reads = 0;
   refresh();
   await waitFor(() => expect(p2Reads).toBe(1));
+  projectReads = 0;
+  refresh();
+  await waitFor(() => expect(projectReads).toBe(1));
+  await settle();
   p2Asks = 0;
   refresh();
-  await waitFor(() => expect(screen.queryByRole("link", { name: /Choose the queue/ })).toBeNull());
+  expect(await screen.findByText(/^Who can answer this could not be read/)).toBeTruthy();
+  await settle();
   release();
-  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
-  expect(screen.queryByRole("link", { name: /Choose the queue/ })).toBeNull();
+  await settle();
+  expect(screen.queryByRole("form", { name: "Answer" })).toBeNull();
   expect(p2Reads).toBe(1);
+  // Retry asks what is reported of the project, and it is read once that is an ask.
+  fireEvent.click(await button("Retry"));
+  await settle();
+  expect(p2Reads).toBe(1);
+  p2Asks = 1;
+  fireEvent.click(await button("Retry"));
+  expect(await field()).toBe("Use Pulsar");
   localStorage.clear();
 }, 30_000);
