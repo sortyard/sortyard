@@ -7337,8 +7337,9 @@ a build entry settles is listed as its open points; this record does not settle 
      project it may read, it serves each finding's key, file and text, and the reason of each
      answer of a fixer. Every other role gets what it got before, and `words: withheld` says so.
   2. Each of these texts goes through the one redaction (`sortyard.redaction.masked`), with every
-     secret the lane gave the Job masked too. One that is empty or masks only after that is served
-     as withheld. Each is cut to 4,000 characters.
+     secret the lanes know masked too, whether or not the Job that wrote the text was given it. One
+     that is empty or masks only after that is served as withheld. Each is cut to 4,000 characters,
+     after it is masked.
   3. Only that operation serves them: getItem, getItemTimeline, listItemRuns, a project's runs,
      the log, events, notifications and errors stay as they were.
   4. A read that served words is in the audit log (`read`, `item_findings`) with the actor and the
@@ -7348,17 +7349,35 @@ a build entry settles is listed as its open points; this record does not settle 
      address, in browser storage or in a notification: API answers are `no-store`, and a console
      view, which may link by any field it reads, is not given them.
   6. They are data (R8): nothing in Sortyard acts on them.
-- **Where the lane's secrets are masked:** in the agent container of the review or fix Job, by the
-  worker's own entry point, as it seals the answer. That container holds the values; the API can
-  read none of them, and is not given the right to. It is done before any text is cut, so no half
-  of a secret is left. The launcher names the variables and files that hold secrets
-  (`SORTYARD_LANE_SECRETS`), and the worker marks each finding it cleared (`cleared`).
-- **What follows from that:** words without the mark read "withheld (not checked for the lane's
-  secrets)". These are the findings recorded before this change, those of a lane whose worker image
-  is older than it, and those of a Job given a Secret imported whole (`envFrom`), whose names the
-  launcher does not know. A secret the Job was not given (one marked `commands = true`, say) is
-  masked only where its shape is a credential's.
-- **Options considered:** the API reads the lane's Secrets and masks as it serves (it would hold
-  every lane's credentials, for one read); serve unmarked words with the shapes alone masked
-  (breaks 2, and nobody would see that it did).
-- **To reverse:** serve every role the kinds alone again; the mark may stay on the records.
+- **Where the lanes' secrets are masked** (amended the same day, after the review of the first
+  build): in the kernel service, by a loop beside the findings filer
+  (`sortyard.services.finding_words`). It writes a masked copy of the words of each stay to
+  `sortyard.finding_words`, and `getItemFindings` serves that copy. The findings and answers on the
+  stay are never changed, so what the workflow matches, scopes and decides by is the reviewer's own
+  key and anchor. The first build masked in the agent's container instead: a mask that differed
+  between two Jobs could part a re-raised security finding from its first record, and a secret the
+  Job was not given was not masked.
+- **What is taken for a secret:** each Secret and key that a lane file, a provider template or the
+  worker's `[secrets]` names (a command's own keys too), each Secret imported whole (`env-from`),
+  and each stored credential; and the values inside one: of a JSON document, of `name=value` lines,
+  of a URL, and of a base64 text of these. The kernel already has the right to read them (its Role
+  in the worker namespace, by which it launches Jobs). It holds them for one pass, and writes and
+  logs none. When one cannot be read nothing is copied, and the next pass tries again.
+- **What follows from that:**
+  - Findings recorded before this change are copied by the first passes, newest first, and served.
+  - Until its copy is made (one pass, seconds) a text reads "withheld (not checked for the lane's
+    secrets yet)". So it does when the stay was written again since: the copy names the digest of
+    the detail it was made from.
+  - A secret rotated away before its text was copied is no longer known, and is masked only where
+    its shape is a credential's.
+  - A finding's key reaches the kernel as a slug, in which a credential has lost its shape. The
+    slugs of the secrets, and of the token shapes, are masked in it; and the worker says beside the
+    key how it reads masked (`shown`) when the reviewer's own key held a credential's shape.
+  - A fixer's reason was cut to 600 characters and less to fit the termination message. The message
+    now names the whole result when it was cut, as a review's does, and the copy is made from that
+    one. The stay keeps the short reason, which the briefs carry. A worker image older than this
+    names none.
+- **Options considered:** the API reads the lanes' Secrets and masks as it serves (the service that
+  answers the network would hold every lane's credentials); mask in the Job (above); serve words no
+  one checked with the shapes alone masked (breaks 2, and nobody would see that it did).
+- **To reverse:** serve every role the kinds alone again; the table of copies can be dropped.
