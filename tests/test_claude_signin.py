@@ -19,6 +19,7 @@ no Job rights and never reads a Secret's data; the token goes from the Job to th
 
 from __future__ import annotations
 
+import base64
 import functools
 import json
 import pathlib
@@ -59,6 +60,10 @@ IMAGE = "registry.test/worker@sha256:" + "c" * 64
 @pytest.fixture(scope="module")
 def api() -> Iterator[Api]:
     yield from running_api()
+
+
+#: Whose Claude account the person says it is.
+ACCOUNT = "team@claude.example"
 
 
 def cluster_of(api: Api) -> FakeCluster:
@@ -153,8 +158,6 @@ def _registered(api: Api, slot: str) -> list[tuple[Any, ...]]:
 def stored(api: Api, cluster: FakeCluster, name: str) -> str | None:
     """The token the Claude credential ``name`` holds now (R3): the value object its slot
     points at in the database, read from the credentials namespace; None when it holds none."""
-    import base64
-
     with psycopg.connect(api.conninfo) as conn:
         row = conn.execute(
             "SELECT pointer FROM sortyard.credential_slot WHERE slot = %s",
@@ -192,7 +195,11 @@ def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_ans
     assert said == ["the sign-in is requested", "preparing the sign-in", "starting the sign-in"]
     # The store fails before the code is handed over: nothing was changed. It fails as the code
     # is handed over: not known. (No Job runs yet to meet the same failures.)
-    submit = functools.partial(api.ws, "POST", f"{START}/{flow}", "admin", {"code": "good-code"})
+    # A code or a token in the wrong field is no e-mail address: refused, unquoted.
+    pasted = api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code", "account": "a#code"})
+    assert pasted.status == 422 and "a#code" not in json.dumps(pasted.body), pasted.body
+    code = {"code": "good-code", "account": ACCOUNT}
+    submit = functools.partial(api.ws, "POST", f"{START}/{flow}", "admin", code)
     swap(client(cluster), lambda n: True, {"state": "awaiting_code"})
     for method, reason_code in (("GET", "credential_store"), ("PATCH", "outcome_unknown")):
         cluster.refuse_named[(method, "secret", CHANNEL)] = 503
@@ -242,6 +249,8 @@ def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_ans
     (credential,) = claude["credentials"]
     assert credential["name"] == "team" and credential["state"] == "valid"
     assert credential["access_expires_at"]
+    # Claude does not say whose account it is: it is the one given with the code.
+    assert credential["signed_in_as"] == ACCOUNT
     assert not cluster.violations
 
 
@@ -409,9 +418,25 @@ def test_a_token_stored_in_time_completes_the_flow_after_its_deadline(api: Api) 
     launcher(cluster).pass_once()
     thread, ended = run_job(cluster, flow, "slow")
     until(lambda: poll(api, flow).get("authorize_url"))
-    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+
+    def taken_unanswered() -> None:
+        channel = cluster.objects[("secret", CHANNEL)]
+        channel["metadata"]["annotations"][PREFIX + "state"] = "verifying"
+        channel["data"] = {CODE_KEY: base64.b64encode(b"good-code").decode()}
+        cluster.refuse_once[("PATCH", "secret", CHANNEL)] = 503
+
+    # The code is taken, but the answer that says so is lost.
+    cluster.before[("PATCH", f"/secrets/{CHANNEL}")] = taken_unanswered
+    code = {"code": "good-code", "account": ACCOUNT}
+    submitted = api.ws("POST", f"{START}/{flow}", "admin", code)
+    assert submitted.status == 503, submitted.body
+    assert submitted.body["reason_code"] == "outcome_unknown", submitted.body
     thread.join(timeout=30)
     assert ended == [0]
+    # Whose account it is, is listed although nobody polled the sign-in to its end.
+    unpolled = api.ws("GET", "/subscriptions", "viewer").body
+    (claude,) = [i for i in unpolled["items"] if i["provider"] == "claude"]
+    assert [c["signed_in_as"] for c in claude["credentials"] if c["name"] == "slow"] == [ACCOUNT]
     # The Job's own report is lost, and the next poll comes after the flow's deadline.
     swap(client(cluster), lambda n: True, {"state": "storing"})
     with psycopg.connect(api.conninfo, autocommit=True) as conn:
@@ -432,6 +457,7 @@ def test_a_token_stored_in_time_completes_the_flow_after_its_deadline(api: Api) 
     listed = api.ws("GET", "/subscriptions", "admin").body
     (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
     (slow,) = [c for c in claude["credentials"] if c["name"] == "slow"]
+    assert slow["signed_in_as"] == ACCOUNT
     expires = datetime.fromisoformat(slow["access_expires_at"].replace("Z", "+00:00"))
     assert expires == datetime.fromtimestamp(int(stamp), UTC) + timedelta(days=365)
     assert slow["state"] == "valid"

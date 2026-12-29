@@ -1,0 +1,14 @@
+-- 0060 — whose account a Claude sign-in is for, as the person who finished it gave it.
+--
+-- `claude setup-token` does not say which account it signed in, and its token may not read it, so
+-- the person says it as they hand over the code (submitClaudeSignIn's `account`, an e-mail
+-- address; never a code or a token). It is kept on the flow and becomes the credential's
+-- `credential_status.signed_in_as` when the sign-in completes. Null: a Codex flow (the issuer
+-- says who signed in), or none was given.
+--
+-- Reverses with:
+--   BEGIN;
+--   ALTER TABLE sortyard.sign_in_flow DROP COLUMN IF EXISTS account;
+--   DELETE FROM sortyard.schema_migration WHERE version = '0060_sign_in_account';
+--   COMMIT;
+ALTER TABLE sortyard.sign_in_flow ADD COLUMN account text;

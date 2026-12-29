@@ -21388,6 +21388,7 @@
                                   ]
                                 },
                                 "signed_in_as": {
+                                  "description": "Whose account it is: for Codex, as the issuer says; for Claude, as the person who finished the sign-in gave it (Claude does not confirm it). Null when not known.",
                                   "type": [
                                     "string",
                                     "null"
@@ -22262,7 +22263,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin or operator, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. 503 with reason_code `credential_store` when the code was not handed over, and `outcome_unknown` when it may have been: poll the sign-in. A body other than exactly `{code}` is refused (422) without naming what it held.",
+        "description": "Admin or operator, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. 503 with reason_code `credential_store` when the code was not handed over, and `outcome_unknown` when it may have been: poll the sign-in. `account` is the e-mail address of the Claude account the person signed in with: Claude does not say it, so it is kept as given and listed as the credential's `signed_in_as` (null when none was given). A body with anything else is refused (422) without naming what it held.",
         "requestBody": {
           "required": true,
           "content": {
@@ -22278,6 +22279,12 @@
                     "type": "string",
                     "minLength": 4,
                     "maxLength": 512,
+                    "x-sortyard-api-defined": true
+                  },
+                  "account": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 254,
                     "x-sortyard-api-defined": true
                   }
                 }

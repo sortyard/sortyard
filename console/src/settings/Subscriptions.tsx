@@ -28,8 +28,8 @@ import {
 
 // Settings › Subscriptions: the workspace's Claude Code and Codex sign-ins, each with its state in
 // words, and, for whoever may sign one in (SY-DEC-033), signing in, cancelling and removing. A
-// hand-built screen (I96). The page never receives a token; the one value it sends, Claude's code,
-// is cleared from the field as it is submitted.
+// hand-built screen (I96). The page never receives a token; Claude's code is cleared from the
+// field as it is submitted.
 
 const TITLE: Record<Provider, string> = { claude: "Claude Code", codex: "Codex" };
 const TONE = {
@@ -44,6 +44,8 @@ const WARNING = "text-amber-700 dark:text-amber-400";
 const TAP = "h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere";
 // 16 px on a phone, where a smaller field makes the browser zoom in.
 const FIELD = "h-11 text-base md:text-sm";
+// An e-mail address, as the API takes one (subscriptions.py).
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DEFAULT_NAME = "default";
 // The API forgets a sign-in an hour after it ended: a 404 for it means it is over.
 const GONE = "this sign-in is over and no longer on record";
@@ -105,9 +107,11 @@ function CredentialRow({
       {c.reason && <p className={`wrap-anywhere ${broken ? "text-red-700 dark:text-red-300" : ""}`}>{sentence(c.reason)}</p>}
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1">
         <dt className={MUTED}>Signed in as</dt>
-        {/* Claude's sign-in gives a token and never says whose it is: the API has no account to list. */}
+        {/* Claude's sign-in gives a token and never says whose it is: the account is the one entered with the code. */}
         <dd className="wrap-anywhere">
-          {c.signed_in_as ?? (provider === "claude" && c.last_success ? "Claude does not say which account" : "Not known")}
+          {c.signed_in_as}
+          {c.signed_in_as && provider === "claude" && <span className={`block ${MUTED}`}>As entered at sign-in. Claude does not confirm it.</span>}
+          {!c.signed_in_as && (provider === "claude" && c.last_success ? "Claude does not say which account" : "Not known")}
         </dd>
         <dt className={MUTED}>Last success</dt>
         <dd>{exact(c.last_success) ? <Time at={c.last_success!} /> : "Not known"}</dd>
@@ -176,7 +180,10 @@ function SignInPanel({
   onEnded: (f: Flow) => void;
 }) {
   const codeId = useId();
+  const accountId = useId();
   const [code, setCode] = useState("");
+  const [account, setAccount] = useState("");
+  const accountOk = EMAIL.test(account.trim());
   const [submitted, setSubmitted] = useState(false);
   // Whether Claude may have the code: a failed read then no longer says that nothing was changed.
   const sent = useRef(false);
@@ -214,14 +221,14 @@ function SignInPanel({
   async function send(e: FormEvent) {
     e.preventDefault();
     const value = code.trim();
-    if (!value) return;
+    if (!value || !accountOk) return;
     // The code leaves the page with this request and is not kept in it.
     setCode("");
     setSubmitted(true);
     sent.current = true;
     setNote(null);
     try {
-      const next = await submitCode(workspaceId, flow, value);
+      const next = await submitCode(workspaceId, flow, value, account.trim());
       if (next.state === "pending") onFlow(next);
       else onEnded(next);
     } catch (err) {
@@ -323,7 +330,22 @@ function SignInPanel({
               , approve, and paste the code it shows here.
             </p>
             {/* The only moment anyone can tell: neither the CLI nor its token says it afterwards. */}
-            <p>Before you approve, check there that it is the right account: Claude does not tell Sortyard which one it was.</p>
+            <p>Before you approve, check there that it is the right account, and enter it here: Claude does not tell Sortyard which one it was.</p>
+            <label htmlFor={accountId} className={MUTED}>
+              E-mail address of the Claude account
+            </label>
+            <Input
+              id={accountId}
+              type="text"
+              inputMode="email"
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              className={FIELD}
+              value={account}
+              onChange={(e) => setAccount(e.target.value)}
+            />
+            {account.trim() !== "" && !accountOk && <p className={WARNING}>Enter an e-mail address, such as name@example.com.</p>}
             <label htmlFor={codeId} className={MUTED}>
               Code from Claude
             </label>
@@ -336,7 +358,7 @@ function SignInPanel({
               value={code}
               onChange={(e) => setCode(e.target.value)}
             />
-            <Button className={TAP} type="submit" disabled={!code.trim()}>
+            <Button className={TAP} type="submit" disabled={!code.trim() || !accountOk}>
               Submit code
             </Button>
           </form>
