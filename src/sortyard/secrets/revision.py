@@ -426,8 +426,8 @@ def collect(connect: Callable[[], Any], store: CredentialStore, grace: float = G
     refused, or left pending by a write that never finished), then its record: how many. A
     value is taken to `collecting` first, so no compare-and-set can make it live meanwhile; one
     whose object could not be deleted is tried again on the next pass. That a value a slot once
-    held is gone is recorded first (`credential_gone`): from then on nothing can tell it in a text
-    that quotes it (SY-DEC-049)."""
+    held is gone is recorded first (`credential_gone`), and when it was, once it is: from then on
+    nothing can tell it in a text that quotes it (SY-DEC-049)."""
     with connect() as conn, conn.transaction():
         refs = [
             row[0]
@@ -436,8 +436,8 @@ def collect(connect: Callable[[], Any], store: CredentialStore, grace: float = G
                 " WHERE state <> 'live'"
                 " AND (state = 'collecting' OR changed_at < now() - make_interval(secs => %s))"
                 " FOR UPDATE SKIP LOCKED),"
-                " gone AS (INSERT INTO sortyard.credential_gone (ref, replaced_at)"
-                " SELECT ref, changed_at FROM old WHERE state = 'superseded'"
+                " gone AS (INSERT INTO sortyard.credential_gone (ref, gone_at)"
+                " SELECT ref, now() FROM old WHERE state = 'superseded'"
                 " ON CONFLICT (ref) DO NOTHING)"
                 " UPDATE sortyard.credential_value AS v SET state = 'collecting',"
                 " changed_at = now() FROM old WHERE v.ref = old.ref RETURNING v.ref",
@@ -454,6 +454,9 @@ def collect(connect: Callable[[], Any], store: CredentialStore, grace: float = G
             conn.execute(
                 "DELETE FROM sortyard.credential_value WHERE ref = %s AND state = 'collecting'",
                 [ref],
+            )
+            conn.execute(
+                "UPDATE sortyard.credential_gone SET gone_at = now() WHERE ref = %s", [ref]
             )
         done += 1
     return done

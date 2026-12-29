@@ -46,6 +46,8 @@ export interface FindingRound {
   findings: Finding[];
   /** Those outside the item's scope, which no fix was sent. */
   noticed?: Finding[];
+  /** Why a delivery review judged as it did: a reviewer's words, as those of a finding. */
+  reason?: string;
 }
 export interface Finding {
   index: number;
@@ -82,6 +84,9 @@ export interface ItemRequest {
   delivered: { at: string; sequence: number | null } | null;
   picked_up: { at: string; dispatch: number } | null;
 }
+
+/** What the API puts in the place of a text that is not checked for secrets yet: it is, in seconds. */
+export const UNCHECKED = "withheld (not checked for the lane's secrets yet)";
 
 export const itemUrl = (workspaceId: string, itemId: string, part = ""): string =>
   `${workspacePath(workspaceId)}/items/${encodeURIComponent(itemId)}${part}`;

@@ -76,13 +76,19 @@ STAYS: list[tuple[str, dict[str, Any]]] = [
 ]
 
 
-def record(ledger: Ledger, item: str) -> None:
-    """The item and its stays, as its workflow records them (each stay a transition)."""
-    ledger.create_item(tenant=WS, item=item, project="proj-a", title=item)
+def record(
+    ledger: Ledger,
+    item: str,
+    at: datetime = datetime(2026, 12, 7, 9, 0, tzinfo=UTC),
+    had: int = 0,
+) -> None:
+    """The item and its stays, as its workflow records them (each stay a transition), but for
+    those it `had` already."""
+    if not had:
+        ledger.create_item(tenant=WS, item=item, project="proj-a", title=item)
     table = verify_table()
-    at = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
-    before: str | None = None
-    for n, (state, detail) in enumerate(STAYS, 1):
+    before: str | None = STAYS[had - 1][0] if had else None
+    for n, (state, detail) in enumerate(STAYS[had:], had + 1):
         declared = table.state(state)
         question = detail.get("question")
         transition = {

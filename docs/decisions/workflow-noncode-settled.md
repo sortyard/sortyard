@@ -188,7 +188,7 @@ any item. Stops name their phase and pinned version (I112).
 - **R7.** The reviewer's prose is protected evidence in the kept rows. `get_item_log` serves the
   `agent` and result lines of `draft` and `delivery-review` dispatches as a fixed withheld notice.
   The review's bounded reason sits on its stay's detail, as the design review's does, and is served
-  only through `getItemFindings`, redacted, as a delivery-review round. The spec carries only the
+  only through `getItemFindings`, redacted, as a delivery-review round, to who may answer the item (SY-DEC-049). The spec carries only the
   disposition and dispatch references.
 - **R8.** The second author gets the first deliverable, and the reason goes in `FINDINGS_AS_DATA`.
 

@@ -177,9 +177,15 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   // What the response to an answer the API took waits for.
   let slow: Promise<void> | undefined;
   let quietReads = 0;
+  // Whether what the reviewer wrote is still being checked, how often it was read, and whether the item is.
+  let checking = false;
+  let wordsRead = 0;
+  let refused = false;
   let requests: object[] = [];
   const posted: unknown[] = [];
   const WORDS = { key: "lost-write", file: "src/queue.py", text: "<b>The retry</b> drops the last write", reason: "the caller retries it" };
+  const withheld = "withheld (not checked for the lane's secrets yet)";
+  const UNCHECKED = { key: withheld, file: withheld, text: withheld, reason: withheld };
   const SETTLED = { key: "token-in-log", text: "The change logs a token", reason: "main masks it" };
   const run = (sequence: number, state: string, owner: string, cause: string, entered_at: string, left_at: string | null, deadline: string | null) => ({
     ...ITEM_FIXTURE.listItemRuns.items[0], sequence, state, owner, cause, entered_at, left_at, deadline, dispatch: sequence, attempt: 1, detail: {},
@@ -217,13 +223,15 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
       return Response.json({ id: "req-1", item_id: "big", answer: "direct", reason: "Use Postgres" }, { status: 202 });
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });
+    if (path === "/items/big" && refused) return Response.json({ detail: "not yours" }, { status: 403 });
     if (path === "/items/big") {
       const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: stay, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
       return Response.json({ ...ITEM_FIXTURE.getItem, id: "big", project_id: "p2", title: ASKS.p2.title, question: { cause: "stuck", answers: ASKS.p2.answers }, ...now });
     }
     if (path === "/items/big/runs")
       return Response.json({ items: [run(1, "building", "executor", "outcome", ago(82), asked, ago(22)), run(2, "escalated", "person", "decision", stay, moved ? ago(2) : null, ago(-90)), ...(moved ? [run(3, "decision", "decision-service", "request", ago(2), ago(1), null)] : [])] });
-    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 1, words: who.role === "viewer" ? "withheld" : "served", rounds: [{ round: 1, kind: "fix", sequence: 1, open: 1, findings: [{ index: 0, kind: "security", answer: "already-fixed", ...(who.role === "viewer" ? {} : SETTLED) }, { index: 1, kind: "data-loss", answer: "disagree", ...(who.role === "viewer" ? {} : WORDS) }] }] });
+    if (path === "/items/big/findings") wordsRead++;
+    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 1, words: who.role === "viewer" ? "withheld" : "served", rounds: [{ round: 1, kind: "fix", sequence: 1, open: 1, findings: [{ index: 0, kind: "security", answer: "already-fixed", ...(who.role === "viewer" ? {} : SETTLED) }, { index: 1, kind: "data-loss", answer: "disagree", ...(who.role === "viewer" ? {} : checking ? UNCHECKED : WORDS) }] }] });
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
   const load = (path = window.location.pathname) => {
@@ -402,5 +410,26 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   p2Asks = 1;
   fireEvent.click(await button("Retry"));
   expect(await field()).toBe("Use Pulsar");
+
+  // Words not checked yet are read again on the page's tick, and no more once they are; an item that
+  // may no longer be read takes them off the page.
+  checking = true;
+  load();
+  const open = async () => (await screen.findByRole("list", { name: "Open findings" })).textContent;
+  expect(await open()).toMatch(/being checked for secrets/);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await settle();
+  expect(wordsRead).toBeGreaterThan(0);
+  wordsRead = 0;
+  checking = false;
+  refresh();
+  await waitFor(async () => expect(await open()).toMatch(/drops the last write/));
+  refresh();
+  await settle();
+  expect(wordsRead).toBe(1);
+  refused = true;
+  refresh();
+  expect(await screen.findByText("This item is not in your project.")).toBeTruthy();
+  expect(document.body.textContent).not.toMatch(/drops the last write|logs a token/);
   localStorage.clear();
 }, 30_000);

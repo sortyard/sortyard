@@ -202,7 +202,7 @@ export function withoutWords(operation: string, value: unknown): unknown {
   if (operation !== "getItemFindings") return value;
   const WORDS = ["key", "file", "text", "reason"];
   const strip = (v: unknown): unknown =>
-    Array.isArray(v) ? v.map(strip) : isObject(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => !("index" in v && WORDS.includes(k))).map(([k, each]) => [k, strip(each)])) : v;
+    Array.isArray(v) ? v.map(strip) : isObject(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => !(("index" in v || "round" in v) && WORDS.includes(k))).map(([k, each]) => [k, strip(each)])) : v;
   return strip(value);
 }
 

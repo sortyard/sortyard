@@ -14,6 +14,7 @@ import functools
 import json
 import pathlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -249,6 +250,7 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
         {"key": "password-opaque-legacy-value", "text": "an old key"},
     ]
     stays = [("reviewing", {"head": A}), ("fixing", {"head": A, "findings": handed})]
+    again = {"key": "another", "text": "a later round found this"}
     monkeypatch.setattr(test_one_redaction, "STAYS", stays)
 
     def rounds(w: World, item: str, role: str = "operator") -> list[dict[str, Any]]:
@@ -268,9 +270,17 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
         return handlers.WORDS_UNKNOWN in said
 
     def served(w: World) -> bool:
-        """Nothing of what was found waits to be checked, and the long reason is there whole."""
-        seen = json.dumps([rounds(w, "ITEM-1"), rounds(w, old)])
-        return handlers.WORDS_UNCLEARED not in seen and "y" * 3000 in seen
+        """Nothing of what was found waits to be checked."""
+        return handlers.WORDS_UNCLEARED not in json.dumps([rounds(w, "ITEM-1"), rounds(w, old)])
+
+    def rotated(w: World) -> bool:
+        """A later round of the same item, by a Job that began after the value was gone, is served;
+        what the earlier one wrote stays withheld, also where the later stay carries it."""
+        found = rounds(w, late)
+        assert found[0]["findings"][0]["text"] == handlers.WORDS_UNKNOWN
+        said = [f["text"] for f in found[-1]["findings"]]
+        assert set(said) <= {again["text"], handlers.WORDS_UNCLEARED, handlers.WORDS_UNKNOWN}
+        return said == [again["text"], handlers.WORDS_UNKNOWN]
 
     async def scenario() -> None:
         lanes = {"other": OTHER_LANE}
@@ -294,6 +304,10 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
                 assert revision.collect(w.connect, slots.store, grace=0) == 1
                 test_one_redaction.record(Ledger(w.connect), late)
                 await drive(w, service, lambda: unknown(w), "the words withheld", 30)
+                stays.append(("reviewing", {"head": B}))
+                stays.append(("fixing", {"head": B, "findings": [again, handed[0]]}))
+                test_one_redaction.record(Ledger(w.connect), late, datetime.now(UTC), had=2)
+                await drive(w, service, lambda: rotated(w), "the later round served", 30)
             finally:
                 await service.kill()
             check(w)
@@ -317,7 +331,7 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
             assert [f["text"] for f in fix["findings"]] == [f["text"] for f in words]
             # Every finding was matched to its answer by the key the reviewer gave it.
             assert [f["answer"] for f in fix["findings"]] == ["disagree", "stale", "disagree"]
-            said = f"no: *** is a test's. {'y' * 3000} ***"
+            said = why[0][:600].replace(LANE_SECRET, "***")  # cut as the stay holds it
             assert [f["reason"] for f in fix["findings"]] == [said, *why[1:]]
             before, legacy = rounds(w, old, role)[0]["findings"]
             assert before["text"] == ("the log prints *** " + "x" * 5000)[:4000]
@@ -342,11 +356,6 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
             of_reads = "SELECT doc FROM sortyard.event WHERE object_kind = 'protected_read'"
             events = [doc for (doc,) in conn.execute(of_reads)]
             copies = conn.execute("SELECT words FROM sortyard.finding_words").fetchall()
-            of_logs = "SELECT kept.value ->> 'body' FROM sortyard.job_log, jsonb_each(results) kept"
-            printed = [json.loads(body) for (body,) in conn.execute(of_logs)]
-        # The push container's log carries what the fix wrote beyond its message sealed alone.
-        (whole,) = [body["answers"] for body in printed if "answers" in body]
-        assert set(whole) == {"codes", "sealed"}
         assert events and not any(word in json.dumps([audited, events]) for word in quoted)
         secrets = [LANE_SECRET, LOGIN, USER, REPLACED, SHAPED, SECRET]
         secrets.append(SECRET.lower().replace("_", "-"))

@@ -179,7 +179,6 @@ from typing import Any
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
-from sortyard.lane import sealed
 from sortyard.redaction import MASK, masked, slug_may_hide
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
@@ -684,8 +683,8 @@ def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
             raise WorkerError('the delivery review answer names no "delivery-review" verdict')
         result: dict[str, Any] = {"outcome": verdict, "head": head}
         if isinstance(said.get("reason"), str):
-            result["reason"] = said["reason"][:TEXT_LIMIT]
-        return dict(masked(result))
+            result["reason"] = masked(said["reason"])[:TEXT_LIMIT]  # masked before it is cut
+        return result
     if isinstance(why := said.get("needs-direction"), str) and why.strip():
         return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
     if not isinstance(said.get("deliverable"), Mapping):
@@ -2373,7 +2372,7 @@ def _fixed_result(
         )
         codes.append(code)
         if reason:
-            reasons[str(n)] = reason
+            reasons[str(n)] = reason[:TEXT_LIMIT]
         if finding.get("kind") in BLOCKING and kind not in SETTLED:
             unresolved.append(n)
     outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
@@ -2381,27 +2380,12 @@ def _fixed_result(
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
     if unresolved:
         result["unresolved"] = unresolved
-    return _reasoned(result)
-
-
-def _reasoned(result: dict[str, Any]) -> dict[str, Any]:
-    """A fix's `result` with its reasons cut to fit the termination message, and the whole one
-    beside it, each reason up to WHOLE_TEXT_LIMIT: `_packed` names that one when the message does
-    not carry every reason whole, so who may answer the item reads what the fixer wrote. It is
-    printed sealed (`_packed_reasons`)."""
-    codes, given = result["answers"]["codes"], result["answers"]["reasons"]
-    if not given:
-        return result
-    every = {n: reason[:WHOLE_TEXT_LIMIT] for n, reason in given.items()}
-    whole = masked({**result, "answers": {"codes": codes, "reasons": every}})
-    reasons = {n: reason[:TEXT_LIMIT] for n, reason in given.items()}
-    result = {**result, "answers": {"codes": codes, "reasons": reasons}}
     while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
         longest = max(reasons, key=lambda n: len(reasons[n]))
         reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
         if not reasons[longest]:
             del reasons[longest]
-    return Whole(result, whole)
+    return result
 
 
 def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any] | None:
@@ -2421,14 +2405,19 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
         reason = reason.strip() if isinstance(reason, str) else ""
         if said.get("answer") == UNRELATED and reason:
             codes.append(ANSWERS[UNRELATED])
-            reasons[str(n)] = reason
+            reasons[str(n)] = reason[:TEXT_LIMIT]
         else:
             codes.append("-")
     if not reasons:
         return None
     result: dict[str, Any] = {"outcome": UNRELATED, "head": head}
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
-    return _reasoned(result)
+    while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
+        longest = max(reasons, key=lambda n: len(reasons[n]))
+        reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
+        if not reasons[longest]:
+            del reasons[longest]
+    return result
 
 
 class Pushed(WorkerError):
@@ -2638,11 +2627,11 @@ def _report(
     if unrelated := _unrelated_result(brief, answer, head):
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
-        return _beside(unrelated, {"pushed": head})
+        return {**unrelated, "pushed": head}
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     base = _current_base(url, origin, brief.get("base"))
     grown = scope_growth(origin, before, head, brief.get("spec"), base)
-    return _beside(fixed, {"pushed": head, **({"scope_growth": grown} if grown else {})})
+    return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
 
 
 #: Scope growth (sy-repeat-finding-redesign, CASE 2): what a fix's own diff adds that a fix
@@ -2883,15 +2872,12 @@ def _accepted_growth(answer: str) -> list[str] | None:
     return [entry[:200] for entry in ids[: GROWTH_LIMIT * 2] if isinstance(entry, str)]
 
 
-def _beside(result: dict[str, Any], more: Mapping[str, Any]) -> dict[str, Any]:
-    """`result` with `more` on it, its whole one still beside it when it has one."""
-    made = {**result, **more}
-    return Whole(made, result.whole) if isinstance(result, Whole) else made
-
-
 def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, Any]:
-    """`verdict` with the review's accepted scope growth beside it."""
-    return _beside(verdict, {"accepted_growth": accepted})
+    """`verdict` with the review's accepted scope growth beside it (its packed result, and its
+    whole one when it has one)."""
+    if isinstance(verdict, Whole):
+        return Whole({**verdict, "accepted_growth": accepted}, verdict.whole)
+    return {**verdict, "accepted_growth": accepted}
 
 
 def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
@@ -3027,29 +3013,6 @@ def _fit(result: dict[str, Any]) -> str:
     )
 
 
-def _packed_reasons(result: Whole, text: str) -> tuple[dict[str, Any], str]:
-    """A fix's result and its message `text`, which names the whole result (`full`) when it does
-    not carry each reason whole. The whole reasons are in it sealed for the kernel
-    (`sortyard.lane.sealed`): it is printed to the Job's log, and this container cannot mask every
-    secret the lanes know. Without the start key they are sealed with, or with no room even for the
-    digest, the message goes as it is: the reasons are cut then, never the outcome."""
-    if (
-        masked((json.loads(text).get("answers") or {}).get("reasons"))
-        == (result.whole["answers"]["reasons"])
-    ):
-        return dict(result), text
-    if not (start := os.environ.get(START_KEY_ENV)):
-        return dict(result), text
-    answers = result.whole["answers"]
-    closed = sealed.closed(answers["reasons"], sealed.opening_key(start))
-    whole = {**result.whole, "answers": {"codes": answers["codes"], "sealed": closed}}
-    named = Whole({**result, "full": {"sha256": full_digest(whole)}}, whole)
-    said = _fit(named)
-    if json.loads(said).get("outcome") != result["outcome"]:
-        return dict(result), text
-    return named, said
-
-
 def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """`result` and its termination message (`_fit`), with a review's completeness established on
     that final message (R9, sy-fix-diff-hold-auto-direct). Every result goes through here, so
@@ -3068,8 +3031,6 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     kept log the whole result is printed to, which the lane puts to a person as unreadable,
     never as an ordinary failed review."""
     text = _fit(result)
-    if isinstance(result, Whole) and "answers" in result.whole:
-        return _packed_reasons(result, text)
     if result.get("outcome") != "findings" or "fixed" in result:
         return result, text
     sent = json.loads(text)
@@ -3206,8 +3167,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Whether a review's report is whole is decided here, on the message as packed last: after
     # everything added to it (accepted scope growth, stats) and after `_fit` (R9).
     result, text = _packed(result)
-    if isinstance(result, Whole):  # a review's every finding, or a fix's sealed reasons, for the
-        # kernel to read from the log
+    if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
     print(text, flush=True)
     _send_evidence(packing_fd, {PACKED_KEY: _PACKED_AT[-1]} if _PACKED_AT else {})

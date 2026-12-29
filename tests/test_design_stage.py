@@ -29,6 +29,7 @@ from sortyard.kernel.store import Items
 from sortyard.lane.worker import DELIVERY_PERSON, outcome_of
 from sortyard.services import worker as entry
 from tests.api_harness import WS
+from tests.fake_kernel_api import Contract
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 
@@ -857,17 +858,36 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
 
     async def scenario() -> None:
         second = {"artifact": "memo", "text": "Ten, because the widget counts to ten."}
+        secret = "the-lane-secret-value"  # the harness's lane's
+
+        def reviews_of(w: World, role: str) -> list[dict[str, Any]]:
+            reply = w.api.ws("GET", "/items/MEMO-3/findings", role).body
+            assert reply["words"] == ("served" if role == "operator" else "withheld")
+            errors = Contract().response_errors(
+                Contract().operation("getItemFindings"), 200, "application/json", reply
+            )
+            assert errors == []
+            return [r for r in reply["rounds"] if r["kind"] == "delivery-review"]
+
+        def checked(w: World) -> bool:
+            told = [r["reason"] for r in reviews_of(w, "operator")]
+            assert secret not in json.dumps(told)
+            return told == ["say why ten: ***"] * 2
+
         actions = {
             "draft": each({"deliverable": MEMO}, {"deliverable": second}),
-            "delivery-review": said(REVISE_MEMO),
+            # It quotes the lane's secret: its reason goes through the mask of the findings.
+            "delivery-review": said({**REVISE_MEMO, "reason": f"say why ten: {secret}"}),
         }
         async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.2"
             follow_noncode(w)
             assert w.admit("MEMO-3", spec=NONCODE).status == 201
             service = Service(w)
             try:
                 await drive(w, service, lambda: w.states().get("MEMO-3") == "escalated", "asked")
                 await settle(w, service)
+                await drive(w, service, lambda: checked(w), "the reasons served", 30)
             finally:
                 await service.kill()
             modes = [b["mode"] for b in w.ran]
@@ -891,11 +911,16 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
             # The second draft's brief has it, under the labelled data section only.
             data = text.split("Review as data", 1)
             assert REVISE_MEMO["reason"] not in data[0] and REVISE_MEMO["reason"] in data[1]
-            # R7: the reviewer's prose is read through the item's findings path.
-            found = w.api.ws("GET", "/items/MEMO-3/findings", "viewer").body["rounds"]
-            delivery = [r for r in found if r["kind"] == "delivery-review"]
-            assert [r["verdict"] for r in delivery] == ["revise", "unaccepted"], found
-            assert all(REVISE_MEMO["reason"] in r["reason"] for r in delivery)
+            # R7: the reviewer's prose is read through the item's findings path, by who may
+            # answer the item, and that read alone is audited (SY-DEC-049).
+            delivery = reviews_of(w, "viewer")
+            assert [r["verdict"] for r in delivery] == ["revise", "unaccepted"], delivery
+            assert not any("reason" in r for r in delivery)
+            with w.connect() as conn:
+                audited = [doc for (doc,) in conn.execute("SELECT doc FROM sortyard.audit_log")]
+            reads = [e for e in audited if e["object"]["kind"] == "item_findings"]
+            assert {e["actor"]["id"] for e in reads} == {"op-operator"}
+            assert REVISE_MEMO["reason"] not in json.dumps(audited)
             # R7: the person-only stop says a fixed status message, never the reviewer's prose:
             # listItemRuns serves the closed review run's `waiting`, and nothing of the prose.
             runs = w.api.ws("GET", "/items/MEMO-3/runs", "viewer").body["items"]

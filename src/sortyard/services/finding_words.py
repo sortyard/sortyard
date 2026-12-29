@@ -3,15 +3,17 @@
 A review's findings and a fix's answers stay on the item as their Jobs reported them: the workflow
 matches a re-raised finding by its key and judges its scope by its anchor, so no mask touches
 those records (R9). This loop of the kernel service, beside the findings filer, writes a copy of
-their words (each finding's key, file and text, each answer's reason) to `sortyard.finding_words`,
+their words (each finding's key, file and text, each answer's reason, a delivery review's reason)
+to `sortyard.finding_words`,
 and getItemFindings alone serves that copy. It is done here because this service can read what the
 lanes' secrets are (it launches their Jobs) and the API cannot: every secret a lane file, a
 provider template or the worker configuration names, each Secret imported whole and every value
 the credential store still holds, replaced ones too, is masked, whether or not the Job that wrote
 the text was given it, and so is every credential-shaped text (`sortyard.redaction`). When one of
 them cannot be read nothing is copied: the API says the words are withheld, and the next pass
-tries again. When a credential was replaced since the item began and its old value is deleted, the
-item's words may quote it and nothing can tell: those not copied before then stay withheld.
+tries again. Once a replaced credential's old value is deleted, the words of a Job that began before
+then may quote it and nothing can tell: those not copied before stay withheld. When that Job began
+settles it, never when the item did (`Stays.began`).
 
 A stay recorded before this loop existed is copied like any other. Values are held for one pass
 and are never logged, raised or stored.
@@ -22,21 +24,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import hashlib
 import json
 import logging
 import re
 import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
-from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 
 from sortyard import redaction
 from sortyard.kernel.capabilities import Lane
-from sortyard.lane import sealed
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.command_run import TELLING, _forms, _Redactor
 from sortyard.services.worker import SHOWN_AS_IS
@@ -45,6 +44,10 @@ log = logging.getLogger("sortyard.finding_words")
 
 #: The lists of findings a stay's detail may hold (`sortyard.api.handlers.FOUND`).
 LISTS = ("findings", "new", "noticed", "recorded", "outside")
+#: Those of them a review Job's own stay gets as it ends; any other came with the stay's entry.
+OWN = ("new", "noticed", "outside")
+#: What says a detail holds a delivery review's result, whose reason is then a reviewer's words.
+DISPOSED = "disposition"
 #: What of a finding is copied, and the most characters of each text, counted once it is masked.
 WORDS, LIMIT = ("key", "file", "text"), 4000
 #: The stays one pass copies: the newest first, so a stopped item never waits for the old ones.
@@ -53,49 +56,35 @@ BATCH = 200
 #: a suffix that made it unique took of them: a key this long may end in the start of a secret.
 KEY_CUT = 76
 
-#: The stays with words and no copy of them as they are now, or one made while the fix's whole
-#: result was not kept yet (looked for again for a week, then left as it is).
+#: The stays with words and no copy of them as they are now.
 _DUE = (
-    "SELECT r.workspace_id, r.item_id, r.sequence, md5(r.detail::text), r.detail,"
-    "   (SELECT min(b.entered_at) FROM sortyard.item_run AS b"
-    "     WHERE (b.workspace_id, b.item_id) = (r.workspace_id, r.item_id))"
+    "SELECT r.workspace_id, r.item_id, r.sequence, md5(r.detail::text), r.detail"
     " FROM sortyard.item_run AS r LEFT JOIN sortyard.finding_words AS w"
     "   ON (w.workspace_id, w.item_id, w.sequence) = (r.workspace_id, r.item_id, r.sequence)"
-    " WHERE r.detail ?| %s"
-    "   AND (w.made_of IS DISTINCT FROM md5(r.detail::text)"
-    "     OR (NOT w.whole AND r.entered_at > now() - interval '7 days'))"
-    " ORDER BY coalesce(w.whole, true) DESC, r.entered_at DESC LIMIT %s"
+    " WHERE r.detail ?| %s AND w.made_of IS DISTINCT FROM md5(r.detail::text)"
+    " ORDER BY r.entered_at DESC LIMIT %s"
 )
+#: A copy made of the same detail already is kept: a secret known then may be gone now.
 _KEEP = (
-    "INSERT INTO sortyard.finding_words"
-    " (workspace_id, item_id, sequence, made_of, words, whole) VALUES (%s, %s, %s, %s, %s, %s)"
-    " ON CONFLICT (workspace_id, item_id, sequence) DO UPDATE SET"
-    " made_of = excluded.made_of, words = excluded.words, whole = excluded.whole, made_at = now()"
-)
-#: The last time a credential was replaced whose old value the store holds no more.
-_GONE = "SELECT max(replaced_at) FROM sortyard.credential_gone"
-#: What stands for a stay's words that can no longer be cleared: a copy made of the same detail
-#: while they could be is kept.
-UNCLEARED = {"uncleared": True}
-_WITHHOLD = (
     "INSERT INTO sortyard.finding_words AS w"
-    " (workspace_id, item_id, sequence, made_of, words, whole) VALUES (%s, %s, %s, %s, %s, true)"
+    " (workspace_id, item_id, sequence, made_of, words) VALUES (%s, %s, %s, %s, %s)"
     " ON CONFLICT (workspace_id, item_id, sequence) DO UPDATE SET"
-    " words = CASE WHEN w.made_of = excluded.made_of THEN w.words ELSE excluded.words END,"
-    " made_of = excluded.made_of, whole = true, made_at = now()"
+    " words = excluded.words, made_of = excluded.made_of, made_at = now()"
+    " WHERE w.made_of <> excluded.made_of"
 )
-_RESULTS = (
-    "SELECT kept.value ->> 'body' FROM sortyard.job_log AS l, jsonb_each(l.results) AS kept"
-    " WHERE (l.workspace_id, l.item_id) = (%s, %s) AND kept.value ->> 'sha256' = %s"
+#: The last time the old value of a replaced credential was deleted.
+_GONE = "SELECT max(gone_at) FROM sortyard.credential_gone"
+_STAYS = (
+    "SELECT sequence, state, dispatch, entered_at, detail FROM sortyard.item_run"
+    " WHERE (workspace_id, item_id) = (%s, %s) AND sequence <= %s ORDER BY sequence"
 )
+#: What stands for a text that can no longer be cleared.
+UNCLEARED = {"uncleared": True}
 
-#: A name in a structured secret that says its value is one, however short.
-_NAMED = re.compile(r"token|secret|passw|pwd|credential|key|auth|bearer|cookie|\bpin\b", re.I)
-_PAIR = re.compile(
-    r"^[ \t]*(?:export )?[\"']?([\w.-]+)[\"']?[ \t]*[=:][ \t]*(\S.*?)[ \t\r]*$", re.M
-)
+#: A `name=value` or `name: value` line of a structured secret.
+_PAIR = re.compile(r"^[ \t]*(?:export )?[\"']?[\w.-]+[\"']?[ \t]*[=:][ \t]*(\S.*?)[ \t\r]*$", re.M)
 #: The same wherever it stands in a line (a connection string's), and as a netrc file has it.
-_INNER_PAIR = re.compile(r"([\w.-]+)[\"']?\s*[=:]\s*[\"']?([^\s\"',;&]+)")
+_INNER_PAIR = re.compile(r"[\w.-]+[\"']?\s*[=:]\s*[\"']?([^\s\"',;&]+)")
 _NETRC = re.compile(r"\b(login|password|account)\s+(\S+)")
 #: What parts a structured secret, and the least characters of a part that is taken for a secret
 #: by its look alone (it holds a letter and a digit).
@@ -115,47 +104,49 @@ _CUT_TOKEN = re.compile(
 )
 
 
-def constituents(value: bytes, name: str = "", depth: int = 6) -> Iterator[bytes]:
+def constituents(value: bytes, depth: int = 6) -> Iterator[bytes]:
     """The secret `value` and each secret inside it: a text quotes a login document's token, or a
     database URL's password, on its own. Looked for in a JSON document, in `name=value` pairs, in
     both parts of a `user:password@`, in a netrc file, in base64 of these and, in whatever form is
-    none of them, by what looks opaque. What is found inside counts when it is long enough to tell
-    or its name says it is a secret; `value` itself always does."""
+    none of them, by what looks opaque. Each counts when it is long enough to tell (TELLING), and
+    the password of an address or of a netrc file whatever its length."""
+    if len(value.strip()) < TELLING:
+        return
     yield value
     try:
         text = value.decode().strip()
     except UnicodeDecodeError:
         return
-    if not text or depth == 0:
+    if depth == 0:
         return
 
-    def inner(said: str, called: str) -> Iterator[bytes]:
-        if len(said.encode()) >= TELLING or (said and _NAMED.search(called)):
-            yield from constituents(said.encode("utf-8", "surrogatepass"), called, depth - 1)
+    def inner(said: str, password: bool = False) -> Iterator[bytes]:
+        held = said.encode("utf-8", "surrogatepass")
+        if password and len(held.strip()) < TELLING:
+            yield held
+        yield from constituents(held, depth - 1)
 
     try:
-        left: list[tuple[str, Any]] = [(name, json.loads(text))]
+        left: list[Any] = [json.loads(text)]
     except (ValueError, RecursionError):
         left = []
-    if left and isinstance(left[0][1], dict | list | str):
+    if left and isinstance(left[0], dict | list | str):
         while left:
-            called, held = left.pop()
+            held = left.pop()
             if isinstance(held, dict):
-                left += [(str(k), v) for k, v in held.items()]
+                left += held.values()
             elif isinstance(held, list):
-                left += [(called, v) for v in held]
-            elif isinstance(held, str):
-                yield from inner(held, called)
+                left += held
             elif held is not None and not isinstance(held, bool):
-                yield from inner(str(held), called)
+                yield from inner(str(held))
         return
-    for called, said in {*_PAIR.findall(text), *_INNER_PAIR.findall(text)}:
-        yield from inner(said.strip("\"'"), called)
+    for said in {*_PAIR.findall(text), *_INNER_PAIR.findall(text)}:
+        yield from inner(said.strip("\"'"))
     for word in text.split():
         yield from _logins(word, inner)
     if "machine" in text or "default" in text:
         for called, said in _NETRC.findall(text):
-            yield from inner(said, called)
+            yield from inner(said, called == "password")
     apart = _APART.split(text)
     for part in apart if len(apart) > 1 else ():
         if len(part) >= OPAQUE and re.search(r"[A-Za-z]", part) and re.search(r"[0-9]", part):
@@ -168,12 +159,12 @@ def constituents(value: bytes, name: str = "", depth: int = 6) -> Iterator[bytes
         except (binascii.Error, ValueError):
             return
         if said.isprintable() or said.lstrip().startswith("{"):
-            yield from inner(said, name)
-            if ":" in said:  # as a registry's or a server's login is kept: `user:password`
-                yield from _logins(f"{said}@", inner)
+            yield from inner(said)
+            user, _, password = said.partition(":")  # as a registry's or a server's login is kept
+            yield from (*inner(user), *inner(password))
 
 
-def _logins(word: str, inner: Callable[[str, str], Iterator[bytes]]) -> Iterator[bytes]:
+def _logins(word: str, inner: Callable[..., Iterator[bytes]]) -> Iterator[bytes]:
     """The credentials a URL, or a `user:password@host`, carries: its password, its user (a token
     may stand there, with a password or none) and the values of its query."""
     scheme, _, rest = word.rpartition("://")
@@ -182,12 +173,12 @@ def _logins(word: str, inner: Callable[[str, str], Iterator[bytes]]) -> Iterator
         user, colon, password = held.rpartition("@")[0].partition(":")
         if not colon and not scheme:
             continue  # an address of a person, no login
-        for said in {password, urllib.parse.unquote(password)}:
-            yield from inner(said, "password")
+        for said in {password, urllib.parse.unquote(password)} - {""}:
+            yield from inner(said, True)
         for said in {user, urllib.parse.unquote(user)}:
-            yield from inner(said, "")
-    for called, said in urllib.parse.parse_qsl(rest.partition("?")[2]):
-        yield from inner(said, called)
+            yield from inner(said)
+    for _, said in urllib.parse.parse_qsl(rest.partition("?")[2]):
+        yield from inner(said)
 
 
 def _slug(text: str) -> str:
@@ -199,7 +190,7 @@ class Mask:
     """Takes the secret `values`, and all credential-shaped text, out of what a model wrote."""
 
     def __init__(self, values: Iterable[bytes]) -> None:
-        parts = {part for value in values if value for part in constituents(value) if part.strip()}
+        parts = {part for value in values for part in constituents(value)}
         forms = _forms(parts)
         self._long = [form for form in forms if len(form) >= TELLING]
         self._short = self._words(form.decode("utf-8", "replace") for form in forms)
@@ -248,24 +239,91 @@ class Mask:
         said = self.text(said)
         return said if redaction.unreadable(said) or not number else said + number.group()
 
+    def finding(self, found: Mapping[str, Any]) -> dict[str, str]:
+        file = {"file": self.text(found["file"])} if found.get("file") else {}
+        return {"key": self.key(found), **file, "text": self.text(found.get("text"))}
 
-def words_of(detail: Mapping[str, Any], reasons: Any, mask: Mask) -> dict[str, Any]:
+
+def reviewed(detail: Mapping[str, Any]) -> str | None:
+    """The reason a delivery review gave, where `detail` holds its result: a person-only stop's own
+    `reason` is a fixed message, and the reviewer's is beside it
+    (`sortyard.lane.worker.REVIEW_REASON`)."""
+    reason = detail.get("review_reason") or detail.get("reason")
+    return reason if DISPOSED in detail and isinstance(reason, str) else None
+
+
+def _said(detail: Mapping[str, Any]) -> Iterator[tuple[str, tuple[str, str], Any]]:
+    """Each text a Job wrote in a stay's `detail`: the entry it is under, what names it from one
+    stay to the next, and the finding or reason itself. Those of `OWN` first."""
+    for name in sorted(LISTS, key=lambda name: name not in OWN):
+        for found in detail[name] if isinstance(detail.get(name), list) else ():
+            if isinstance(found, dict):
+                yield name, ("finding", str(found.get("key"))), found
+    answers = detail.get("answers")
+    reasons = answers.get("reasons") if isinstance(answers, dict) else None
+    for n, said in reasons.items() if isinstance(reasons, dict) else ():
+        yield "answers", ("reason", str(n)), said
+    if (reason := reviewed(detail)) is not None:
+        yield DISPOSED, ("delivery", ""), reason
+
+
+def _plain(said: Any) -> str:
+    """The text of a finding or a reason as every copy of it is compared: a later stay may hold
+    it with its credential shapes masked."""
+    return str(redaction.masked(str((said.get("text") if isinstance(said, dict) else said) or "")))
+
+
+class Stay(NamedTuple):
+    sequence: int
+    state: str
+    dispatch: int | None
+    entered_at: datetime
+    detail: Mapping[str, Any]
+
+
+class Stays(list[Stay]):
+    """An item's stays, up to the one whose words are copied."""
+
+    def began(self, named: tuple[str, str], said: Any) -> datetime:
+        """When the Job that wrote `said` began. A stay carries what earlier Jobs wrote (a held
+        review's findings, those a person sends on, the recorded ones a verify round answers), so
+        it is looked for from the item's first stay: the first that holds it, whole or cut, has it
+        from the Job of the stay before, or from its own when it is a review's (`OWN`)."""
+        text = _plain(said)
+        for n, stay in enumerate(self):
+            for name, who, held in _said(stay.detail):
+                other = _plain(held)
+                cut = text and other and (text.startswith(other) or other.startswith(text))
+                if who == named and (cut or text == other):
+                    own = stay.state == "reviewing" and name in OWN
+                    return self._first(self[n if own or n == 0 else n - 1])
+        return self[0].entered_at  # held by no stay: as old as the item
+
+    def _first(self, stay: Stay) -> datetime:
+        """When the dispatch of `stay` was first entered: a request may have interrupted it."""
+        if stay.dispatch is None:
+            return stay.entered_at
+        return min(each.entered_at for each in self if each.dispatch == stay.dispatch)
+
+
+def words_of(
+    detail: Mapping[str, Any], mask: Mask, known: Callable[[tuple[str, str], Any], bool]
+) -> dict[str, Any]:
     """The words of a stay's `detail`, masked: each list of findings by its name, in its order
-    (only what is a finding, as the API lists them), and `reasons` by the finding answered."""
-    made: dict[str, Any] = {}
-    for name in LISTS:
-        if isinstance(detail.get(name), list):
-            made[name] = [
-                {
-                    "key": mask.key(found),
-                    **({"file": mask.text(found["file"])} if found.get("file") else {}),
-                    "text": mask.text(found.get("text")),
-                }
-                for found in detail[name]
-                if isinstance(found, dict)
-            ]
-    if isinstance(reasons, dict):
-        made["reasons"] = {str(n): mask.text(said) for n, said in reasons.items()}
+    (only what is a finding, as the API lists them), the `reasons` by the finding answered, and a
+    delivery review's `reason`. One of which `known` says that not every secret it may quote is
+    known is `UNCLEARED`."""
+    made: dict[str, Any] = {name: [] for name in LISTS if isinstance(detail.get(name), list)}
+    for name, named, said in _said(detail):
+        shown: Any = UNCLEARED
+        if known(named, said):
+            shown = mask.finding(said) if isinstance(said, dict) else mask.text(said)
+        if name in LISTS:
+            made[name].append(shown)
+        elif name == DISPOSED:
+            made["reason"] = shown
+        else:
+            made.setdefault("reasons", {})[named[1]] = shown
     return made
 
 
@@ -306,7 +364,7 @@ class FindingWords:
         """One pass; how many stays' words were copied."""
         try:
             with self._connect() as conn:
-                due = conn.execute(_DUE, ([*LISTS, "answers"], BATCH)).fetchall()
+                due = conn.execute(_DUE, ([*LISTS, "answers", DISPOSED], BATCH)).fetchall()
                 if not due:
                     return 0  # the secrets are read only when there is a text to mask
                 mask = Mask(self._secrets())
@@ -327,44 +385,24 @@ class FindingWords:
         sequence: int,
         made_of: str,
         detail: Any,
-        began: datetime,
     ) -> bool:
-        """Copy one stay's words, or say they cannot be cleared: a credential replaced (`gone`)
-        since the item `began` may have been a Job's of it. One that cannot be copied never holds
-        back the others."""
+        """Copy one stay's words, each of a Job that began before the last deletion of a replaced
+        credential's value (`gone`) as one that cannot be cleared. A stay that cannot be copied
+        never holds back the others."""
         try:
             with conn.transaction():
-                if gone is not None and began <= gone:
-                    conn.execute(_WITHHOLD, (tenant, item, sequence, made_of, Jsonb(UNCLEARED)))
-                    return True
-                reasons, whole = self._reasons(conn, tenant, item, detail)
-                words = Jsonb(words_of(detail, reasons, mask))
-                conn.execute(_KEEP, (tenant, item, sequence, made_of, words, whole))
+                stays = Stays()
+                if gone is not None:
+                    rows = conn.execute(_STAYS, (tenant, item, sequence)).fetchall()
+                    stays.extend(Stay(*row) for row in rows)
+                words = words_of(
+                    detail, mask, lambda *said: gone is None or stays.began(*said) > gone
+                )
+                conn.execute(_KEEP, (tenant, item, sequence, made_of, Jsonb(words)))
         except Exception as error:
             log.warning("the words of %s/%s not copied: %s", item, sequence, type(error).__name__)
             return False
         return True
-
-    @staticmethod
-    def _reasons(conn: Any, tenant: str, item: str, detail: Mapping[str, Any]) -> tuple[Any, bool]:
-        """A fix's reasons as its whole result has them, when its message was cut and names it
-        (`full`), sealed by the worker (`sortyard.lane.sealed`), and whether they are final: not
-        while the log collector has not kept that result yet. One it could not read back, or that
-        does not open, leaves the reasons the message carried."""
-        answers = detail.get("answers")
-        answers = answers if isinstance(answers, Mapping) else {}
-        said, digest = answers.get("reasons"), answers.get("full")
-        if not isinstance(digest, str):
-            return said, True
-        kept = [row[0] for row in conn.execute(_RESULTS, (tenant, item, digest)).fetchall()]
-        for body in kept:
-            if body is not None and hashlib.sha256(body.encode()).hexdigest() == digest:
-                try:
-                    key = bytes.fromhex(answers["reasons_secret"])
-                    return sealed.opened(json.loads(body)["answers"]["sealed"], key), True
-                except (KeyError, TypeError, ValueError, InvalidTag):
-                    return said, True
-        return said, bool(kept)
 
     async def run(
         self, interval: float, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep

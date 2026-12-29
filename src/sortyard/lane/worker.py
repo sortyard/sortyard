@@ -85,7 +85,7 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import Any, Protocol
 
-from sortyard import providers
+from sortyard import providers, redaction
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
@@ -129,7 +129,6 @@ from sortyard.kernel.preflight import (
     capacity_wait,
 )
 from sortyard.kernel.states import StateTable
-from sortyard.lane import sealed
 from sortyard.lane.github import (
     BRANCH_UNKNOWN,
     CHECKS_FAILED,
@@ -3460,8 +3459,8 @@ def _noncode_outcome(result: Mapping[str, Any], detail: dict[str, Any]) -> Paylo
     reason = str(result.get("reason") or "").strip()
     if outcome != states.ACCEPTED and not reason:
         return None
-    if reason:
-        detail["reason"] = reason[:1000]
+    if reason:  # masked before it is cut: a cut credential may show in no shape
+        detail["reason"] = str(redaction.masked(reason))[:1000]
     return {"outcome": outcome, "detail": detail}
 
 
@@ -3612,11 +3611,6 @@ def outcome_of(
     for key in ("answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
-    # The whole result a fix's message names when its reasons were cut to fit: only the copy of
-    # them that who may answer the item reads is made from it (SY-DEC-049); nothing waits for it.
-    full = result.get("full")
-    if isinstance(detail.get("answers"), dict) and isinstance(full, Mapping):
-        detail["answers"] = {**detail["answers"], "full": str(full.get("sha256"))}
     # sy-repeat-finding-redesign (CASE 2): the scope growth a fix's push found in its diff, and
     # what a review of a fix's diff accepted of it, each a bounded list.
     if state == "fixing" and isinstance(grown := result.get("scope_growth"), list):
@@ -3687,8 +3681,6 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
     detail["answers"] = {"codes": ",".join(given)} | (
         {"reasons": reasons} if isinstance(reasons, Mapping) else {}
     )
-    if isinstance(answers, Mapping) and isinstance(answers.get("full"), str):
-        detail["answers"]["full"] = answers["full"]
     detail.pop("unresolved", None)
     if unresolved:
         detail["unresolved"] = unresolved
@@ -4969,7 +4961,7 @@ class Launcher:
         kept = _kept(held) if held else {}
         if outcome != "drafted":
             if isinstance(detail.get("reason"), str) and self._mask is not None:
-                detail["reason"] = self._mask(detail["reason"][:1000])  # the one redaction (R7)
+                detail["reason"] = self._mask(detail["reason"])[:1000]  # the one redaction (R7)
             if not isinstance(earlier, Mapping):
                 return refused("the item has no deliverable to review")
             review = earlier.get("review")
@@ -5138,18 +5130,6 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
-        answers = (reply.get("detail") or {}).get("answers")
-        if isinstance(answers, Mapping) and "full" in answers:
-            # A fix whose reasons were cut to fit: its whole result is read from its pod and kept
-            # apart now (`_whole_result`), for who reads the item. The outcome never waits for
-            # it: one that cannot be read now is the log collector's to keep. Its reasons are
-            # sealed under the attempt's start key, which goes with the Job: what opens them is
-            # kept on the item, where no read serves it (of `answers`, the codes alone).
-            _bodies(self, tenant, item, dispatch, name, str(answers["full"]))
-            if start := _kept(self._jobs.get(name) or {"metadata": {}}).get(START_KEY):
-                opens = {"reasons_secret": sealed.opening_key(str(start)).hex()}
-                answers = {**answers, **opens}
-                reply = {**reply, "detail": {**reply["detail"], "answers": answers}}
         if reply["outcome"] == REFUSED:
             # A refused review (no verdict, no findings) is forwarded as an outcome only when the
             # item's pinned table, read here, routes it: its state declares `refused` and its

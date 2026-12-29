@@ -182,9 +182,10 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
     if (item && unlisted !== null) asks.retry(item.project_id);
   }, [unlisted]);
 
-  if (item === null) {
+  // Gone or refused now, whatever was shown before (a reviewer's words among it): as the item's page.
+  const status = itemRead.failed instanceof ApiError ? itemRead.failed.status : null;
+  if (item === null || status === 403 || status === 404) {
     if (itemRead.failed === null) return <Loading />;
-    const status = itemRead.failed instanceof ApiError ? itemRead.failed.status : null;
     return (
       <Alert variant="destructive" className="flex max-w-3xl flex-wrap items-center gap-2">
         <span className="break-all">
@@ -256,7 +257,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             {left && <p className="text-sm text-slate-600 dark:text-slate-300">{left}</p>}
           </Section>
           {runsRead.value === null ? runsRead.failed === null && <Loading rows={1} /> : <WhatStopped item={item} runs={runs} />}
-          {runsRead.value !== null && <Evidence workspaceId={ws} item={item} runs={runs} cause={cause} />}
+          {runsRead.value !== null && <Evidence workspaceId={ws} item={item} runs={runs} cause={cause} tick={tick} />}
           {inList && (
             <Section title="What it holds up">
               <p>{heldWords(inList.held)}</p>

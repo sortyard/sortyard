@@ -9621,7 +9621,7 @@
                    ]
                   },
                   "reason": {
-                   "description": "A fix round: why the fixer answered as it did; absent when it gave no reason. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "description": "A fix round: why the fixer answered as it did, cut to about 600 characters; absent when it gave no reason. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
                    "maxLength": 4000,
                    "type": "string"
                   },
@@ -9652,11 +9652,12 @@
                 ]
                },
                "kind": {
-                "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043) or fix (the fix round the review's findings went to).",
+                "description": "review (the item's full review), verify (a review of the recorded findings after a fix, on tables before SY-DEC-043), fix (the fix round the review's findings went to) or delivery-review (a review of a non-code item's deliverable, listed after the others).",
                 "enum": [
                  "review",
                  "verify",
-                 "fix"
+                 "fix",
+                 "delivery-review"
                 ],
                 "type": "string"
                },
@@ -9737,6 +9738,11 @@
                  "integer",
                  "null"
                 ]
+               },
+               "reason": {
+                "description": "A delivery review: why the reviewer judged the deliverable as it did; absent when it gave no reason. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                "maxLength": 4000,
+                "type": "string"
                },
                "recorded": {
                 "description": "A verify round: the recorded findings it judged, each with whether it found it fixed.",
@@ -9823,10 +9829,13 @@
                 "type": "string"
                },
                "verdict": {
-                "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it.",
+                "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it. A delivery review's: accepted, revise or unaccepted.",
                 "enum": [
                  "approved",
-                 "findings"
+                 "findings",
+                 "accepted",
+                 "revise",
+                 "unaccepted"
                 ],
                 "type": "string"
                }
@@ -9845,7 +9854,7 @@
              "type": "array"
             },
             "words": {
-             "description": "Whether the caller is served what a reviewer and a fixer wrote (each finding's `key`, `file` and `text`, each answer's `reason`): `served` to a role that may answer the item (requestItemChange), `withheld` from every other.",
+             "description": "Whether the caller is served what a reviewer and a fixer wrote (each finding's `key`, `file` and `text`, each answer's `reason`, a delivery review's `reason`): `served` to a role that may answer the item (requestItemChange), `withheld` from every other.",
              "enum": [
               "served",
               "withheld"

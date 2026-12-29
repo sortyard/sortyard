@@ -2687,26 +2687,27 @@ WORDS_UNCLEARED = "withheld (not checked for the lane's secrets yet)"
 WORDS_UNKNOWN = "withheld (it may quote a replaced credential, which can no longer be checked)"
 
 
-def _served_text(text: Any, uncleared: str = WORDS_UNCLEARED) -> str:
+def _served_text(text: Any) -> str:
     """One text a reviewer or a fixer wrote, as served to who may answer the item (SY-DEC-049):
     the masked copy of it, through the one redaction again and cut; withheld when that leaves
-    nothing, or when there is no copy (None; `uncleared` says why): this service cannot tell a
-    lane's secret."""
+    nothing, or when there is no copy (None; it is made in seconds), or one that says it cannot be
+    cleared (a dict): this service cannot tell a lane's secret."""
     if text is None:
-        return uncleared
+        return WORDS_UNCLEARED
+    if isinstance(text, dict):
+        return WORDS_UNKNOWN
     shown = str(_masked(str(text)))[:WORDS_LIMIT]
     return WORDS_EMPTY if redaction.unreadable(shown) else shown
 
 
 def _worded(detail: Any, copy: Any) -> Any:
     """`redacted(detail)` with the words of its findings (`words`) and of a fix's answers
-    (`reasons`) beside them, from their masked `copy`, for `finding_rounds`: getItemFindings
+    (`reasons`) beside them, from their masked `copy`, for the rounds: getItemFindings
     alone reads a detail so. Of the detail's own words only that they are there is used."""
     shown = redacted(detail)
     if not isinstance(detail, dict) or not isinstance(shown, dict):
         return shown
     copy = copy if isinstance(copy, dict) else {}
-    why = WORDS_UNKNOWN if copy.get("uncleared") else WORDS_UNCLEARED
     for name in FOUND & detail.keys():
         if not isinstance(detail[name], list):
             continue
@@ -2714,12 +2715,14 @@ def _worded(detail: Any, copy: Any) -> Any:
         copied = copy.get(name) or [{}] * len(raw)
         for found, said, served in zip(raw, copied, shown[name], strict=True):
             served["words"] = {
-                k: _served_text(said.get(k), why) for k in WORDS if k != "file" or found.get(k)
+                k: _served_text(said if said.get("uncleared") else said.get(k))
+                for k in WORDS
+                if k != "file" or found.get(k)
             }
     answers = detail.get("answers")
     if isinstance(answers, dict) and isinstance(answers.get("reasons"), dict):
         reasons = copy.get("reasons") or dict.fromkeys(answers["reasons"])
-        shown["answers"]["reasons"] = {n: _served_text(said, why) for n, said in reasons.items()}
+        shown["answers"]["reasons"] = {n: _served_text(said) for n, said in reasons.items()}
     return shown
 
 
@@ -2890,10 +2893,12 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 DISPOSITIONS = ("accepted", "revise", "unaccepted")
 
 
-def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[str, Any]]:
+def delivery_rounds(
+    rows: Sequence[Mapping[str, Any]], after: int, answers: bool
+) -> list[dict[str, Any]]:
     """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7): each review stay's
-    committed disposition and its reason, the reviewer's prose, served here alone, through the
-    one masking every item read uses (`_masked`), numbered on from the item's other rounds."""
+    committed disposition, numbered on from the item's other rounds; and its reason, a reviewer's
+    words, as those of a finding are served: from their masked copy, to who `answers`."""
     found: list[dict[str, Any]] = []
     for n, row in enumerate(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
@@ -2905,6 +2910,7 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
         entry: dict[str, Any] = {
             "kind": "delivery-review",
             "sequence": before["sequence"],
+            "head": _head(detail),
             "at": _when(before["left_at"]),
             "verdict": detail["disposition"],
             "findings": [],
@@ -2913,8 +2919,9 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
         # A person-only stop's reason is its fixed status message; the reviewer's prose is
         # kept under `review_reason` (sortyard.lane.worker.REVIEW_REASON) for this read alone.
         reason = detail.get("review_reason") or detail.get("reason")
-        if isinstance(reason, str) and reason:
-            entry["reason"] = _masked(reason[:1000])
+        if answers and isinstance(reason, str) and reason:
+            copy = row["words"] if isinstance(row["words"], dict) else {}
+            entry["reason"] = _served_text(copy.get("reason"))
         found.append({"round": after + len(found) + 1, **entry})
     return found
 
@@ -2923,8 +2930,9 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
 def get_item_findings(req: Request) -> Reply:
     """An item's review, verify and fix rounds, each with its findings, their answers and the
     findings left open after it: the convergence of its reviews. Who may answer the item (the
-    roles of requestItemChange) is served the words of the findings and answers too, and such a
-    read is audited, never with the words (SY-DEC-049); anyone else is told they are withheld."""
+    roles of requestItemChange) is served the words of the findings and answers and a delivery
+    review's reason too, and such a read is audited, never with the words (SY-DEC-049); anyone
+    else is told they are withheld."""
     item_id = load_item(req)
     answers = req.principal.role in permissions.OPERATIONS["requestItemChange"].roles
     with req.conn.cursor(row_factory=dict_row) as cursor:
@@ -2933,10 +2941,11 @@ def get_item_findings(req: Request) -> Reply:
     # from what listItemRuns would serve of each stay, with the words beside it for who answers.
     details = (_worded(r["detail"], r["words"]) if answers else redacted(r["detail"]) for r in rows)
     rounds = finding_rounds([{**r, "detail": d} for r, d in zip(rows, details, strict=True)])
-    if any("text" in f for r in rounds for name in FOUND for f in r.get(name, ())):
-        store.audit_read(req.conn, req.workspace_id, req.actor, "item_findings", item_id)
     known = [r["open"] for r in rounds if r["open"] is not None]
-    rounds += delivery_rounds(rows, len(rounds))
+    rounds += delivery_rounds(rows, len(rounds), answers)
+    found = [f for r in rounds for name in FOUND for f in r.get(name, ())]
+    if any("text" in f for f in found) or any("reason" in r for r in rounds):
+        store.audit_read(req.conn, req.workspace_id, req.actor, "item_findings", item_id)
     return Reply(
         200,
         {
