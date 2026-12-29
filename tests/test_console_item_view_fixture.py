@@ -92,6 +92,7 @@ def test_each_detail_is_one_the_reads_serve_and_each_verdict_the_one_listitemrun
     assert {**served, "rounds": [{**r, "at": _at(r["at"])} for r in served["rounds"]]} == {
         "item_id": ANSWERS["getItem"]["id"],
         "open": known[-1] if known else None,
+        "words": "withheld",
         "rounds": rounds,
     }
 

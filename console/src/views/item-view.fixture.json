@@ -257,6 +257,7 @@
   "getItemFindings": {
     "item_id": "SY-7",
     "open": 1,
+    "words": "withheld",
     "rounds": [
       {
         "round": 1,
