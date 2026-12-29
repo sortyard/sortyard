@@ -33,10 +33,17 @@ import psycopg
 import pytest
 
 from sortyard.lane.jobs import KubeJobs
-from sortyard.secrets import CredentialStoreError
 from sortyard.secrets.kubernetes import STAGING, KubernetesCredentialStore
 from sortyard.services import claude_signin
-from sortyard.services.claude_signin import CHANNEL, PREFIX, ApiChannel, Channel, notes_of, swap
+from sortyard.services.claude_signin import (
+    CHANNEL,
+    CODE_KEY,
+    PREFIX,
+    ApiChannel,
+    Channel,
+    notes_of,
+    swap,
+)
 from sortyard.services.sign_in_launcher import SignInLauncher, job_name
 from tests import fake_claude_cli
 from tests.api_harness import Api, running_api
@@ -166,13 +173,9 @@ def poll(api: Api, flow: str, role: str = "admin") -> Any:
     return r.body
 
 
-def _no_answer(channel: ApiChannel) -> dict[str, str]:
-    raise CredentialStoreError("the channel does not answer")
-
-
 @requires_postgres
 def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_answer(
-    api: Api, monkeypatch: pytest.MonkeyPatch
+    api: Api,
 ) -> None:
     cluster = cluster_of(api)
     started = api.ws("POST", START, "admin", {"name": "team"})
@@ -196,7 +199,16 @@ def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_ans
         failed = submit()
         cluster.refuse_named.clear()
         assert failed.status == 503 and failed.body["reason_code"] == reason_code, failed.body
-    swap(client(cluster), lambda n: True, {"state": "requested"})
+    # Once the code is handed over, a channel that no longer answers reads takes nothing back:
+    # the cluster refuses every read of it from the write on.
+    cluster.before[("PATCH", f"/secrets/{CHANNEL}")] = lambda: cluster.refuse_named.update(
+        {("GET", "secret", CHANNEL): 503}
+    )
+    handed = submit()
+    assert cluster.refuse_named.pop(("GET", "secret", CHANNEL)) == 503
+    assert handed.status == 200, handed.body
+    assert handed.body["reason"] == "verifying the code with Claude"
+    swap(client(cluster), lambda n: True, {"state": "requested"}, {CODE_KEY: None})
     # The kernel service starts the Job, from the configured image under its own account.
     launcher(cluster).pass_once()
     job = cluster.get("job", job_name(flow))
@@ -210,10 +222,7 @@ def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_ans
     thread, ended = run_job(cluster, flow, "team")
     shown = until(lambda: (b := poll(api, flow)).get("authorize_url") and b)
     assert shown["authorize_url"] == fake_claude_cli.URL
-    # Once the code is handed over, a channel that no longer answers reads takes nothing back.
-    with monkeypatch.context() as patched:
-        patched.setattr(ApiChannel, "notes", _no_answer)
-        submitted = submit()
+    submitted = submit()
     assert submitted.status == 200, submitted.body
     assert submitted.body["reason"] == "verifying the code with Claude"
     thread.join(timeout=30)

@@ -534,6 +534,8 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   }
   expect(atStart - left()).toBeGreaterThanOrEqual(5);
   expect(atStart - left()).toBeLessThan(30);
+  // Whose account it is can be told only on Claude's page, so the step says to check it there.
+  expect(claude.getByText(/check there that it is the right account/)).toBeTruthy();
   const submit = () => {
     fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: CODE } });
     fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
@@ -572,7 +574,8 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   ({ claude, codex } = await openSubscriptions(true));
   expect((await codex.findByLabelText("User code")).textContent).toBe("MINE-1111");
 
-  // One listed when a new tab opens runs out while the page is away: opened again, it still says so.
+  // One listed when a new tab opens runs out while the page is away: opened again, it still says
+  // so, and starts again although another name's sign-in is under way and shown.
   cleanup();
   sessionStorage.removeItem("sortyard.sign-in.ws-1.codex");
   delete flows["codex-8"];
@@ -580,10 +583,14 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   await screen.findByLabelText("User code");
   cleanup();
   Object.assign(flows["codex-9"], { state: "expired", reason: "the 15-minute approval window passed without approval" });
+  theirs("codex-8", "older", "OLDR-0000");
   ({ codex } = await openSubscriptions(true));
   expect((await codex.findByRole("alert")).textContent).toContain("It ran out of time before it was finished.");
+  expect(codex.getByLabelText("User code").textContent).toBe("OLDR-0000");
   fireEvent.click(codex.getByRole("button", { name: "Start again" }));
-  expect(await codex.findByLabelText("User code")).toBeTruthy();
+  expect(await codex.findByText("For the sign-in named default.", { exact: false })).toBeTruthy();
+  expect(codex.getByLabelText("User code").textContent).toBe("ABCD-1234");
+  expect(flows["codex-8"].state).toBe("pending");
   // Of the credential operations, only those of this page were called.
   expect(fn.mock.calls.some(([u]) => u === `${WS}/credentials`)).toBe(false);
 });

@@ -322,6 +322,8 @@ function SignInPanel({
               </a>
               , approve, and paste the code it shows here.
             </p>
+            {/* The only moment anyone can tell: neither the CLI nor its token says it afterwards. */}
+            <p>Before you approve, check there that it is the right account: Claude does not tell Sortyard which one it was.</p>
             <label htmlFor={codeId} className={MUTED}>
               Code from Claude
             </label>
@@ -517,6 +519,10 @@ function ProviderCard({
   const slug = slugifyCredentialName(newName);
   const taken = slug !== "" && shown.some((c) => c.name === slug);
   const nameOk = slug !== "" && !taken;
+  // Codex runs one sign-in per name, so another name's on the page does not stand in the way of
+  // starting this one again. Claude runs one at a time.
+  const again = outcome?.again;
+  const canStartAgain = canEdit && again !== undefined && (!flow || (provider === "codex" && flow.name !== again));
   return (
     <Card role="region" aria-label={TITLE[provider]}>
       <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
@@ -556,8 +562,8 @@ function ProviderCard({
             <Alert role={outcome.ok ? "status" : "alert"} variant={outcome.ok ? "default" : "destructive"}>
               <AlertDescription className="flex flex-col items-start gap-2">
                 <span className="max-w-full wrap-anywhere">{outcome.text}</span>
-                {canEdit && !flow && outcome.again !== undefined && (
-                  <Button className={TAP} disabled={starting} onClick={() => void begin(outcome.again!)}>
+                {canStartAgain && (
+                  <Button className={TAP} disabled={starting} onClick={() => void begin(again)}>
                     Start again
                   </Button>
                 )}
