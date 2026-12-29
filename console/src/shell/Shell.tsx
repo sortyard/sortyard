@@ -6,7 +6,7 @@ import { Me, type MeProps } from "../settings/Me";
 import { SETTINGS_PAGES, settingsPages, type SettingsPageId } from "../settings/pages";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
-import { paramsFromPositional, routeParamNames, viewTarget, type ViewTarget } from "../views/runtime";
+import { isKnownViewPath, paramsFromPositional, routeParamNames, viewTarget, type ViewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { Banners } from "./Banners";
 import { NotFound } from "./NotFound";
@@ -185,8 +185,9 @@ export function Shell({
   const page = screen === "settings" ? (route.page ?? settingsPages(session)[0].id) : undefined;
   const unknown = !route.bindLink && !pending && !target && !screen && itemId === undefined && notifyId === undefined;
   // What a role the frame reads nothing for may open: Home, an item, and Settings > Me. Any other
-  // page is denied to it; an address that names none is unknown to it as to anyone.
-  const denied = !reader && !route.bad && !route.bindLink && screen !== "overview" && page !== "me" && itemId === undefined && (!unknown || canonical);
+  // page is denied to it, a shipped view's own route included; an address that names none is unknown
+  // to it as to anyone.
+  const denied = !reader && !route.bad && !route.bindLink && screen !== "overview" && page !== "me" && itemId === undefined && (!unknown || isKnownViewPath(route.segments));
   // Without the list of views, an address may be one of theirs: that is what is said, not that it is no page.
   const unlisted = unknown && !route.bad && reader && listed === null;
   const notFound = unknown && !unlisted && !denied;

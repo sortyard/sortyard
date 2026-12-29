@@ -162,7 +162,7 @@ holds the registry and the schema equal.
   (no view's id is `-`), `/console/items/<id>` and its `/log` are the Item screen's, and
   `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
   view routes, a literal segment beating a parameter
-  ([`viewTarget`](../../../console/src/views/runtime.ts#L111)), and then against the fixed screens:
+  ([`viewTarget`](../../../console/src/views/runtime.ts#L112)), and then against the fixed screens:
   `/console/`, `/console/inbox`, `/console/views`, `/console/settings/<page>` and the same screens
   under `/console/-/` (their own address before) open them unless a
   saved view's route takes the path. The address alone decides what opens. The addresses from before
@@ -171,15 +171,17 @@ holds the registry and the schema equal.
   names nothing gets a screen without the frame
   ([`NotFound`](../../../console/src/shell/NotFound.tsx)): "There is no page at this address." with
   links to Home and to the last page visited, its query included. A role that may not list the saved
-  views is also told there that, if the address is one, its role does not open it.
+  views is told that its role does not open the page at the address of a view Sortyard ships
+  (`console/src/views/builtin-routes.json`, written by `console/scripts/operations.py`), and at any
+  other unknown address that, if it is a saved view, its role does not open it.
 - **Words** ([`words.ts`](../../../console/src/words.ts)): the console's words for times, item
   states, ask causes, answers and timeline events. The Item screen uses them; the classic views do not.
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
-  ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
-  ([`bindingUrl`](../../../console/src/views/runtime.ts#L147)) through all pages up to 20
-  ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L180)), again every `refresh_seconds`
-  (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L256)). A failed binding shows
+  ([`viewErrors`](../../../console/src/views/runtime.ts#L30)), renders, then reads each binding
+  ([`bindingUrl`](../../../console/src/views/runtime.ts#L156)) through all pages up to 20
+  ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L189)), again every `refresh_seconds`
+  (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L265)). A failed binding shows
   its error in place; the others render. It only ever calls `apiGet`.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).

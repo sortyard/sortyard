@@ -457,7 +457,11 @@ const headingOf = (v: View) =>
 /** The console's real stylesheet, as a 390 px wide phone applies it (jsdom's own window is 1024 px wide). */
 async function onAPhone(check: () => Promise<void>) {
   const style = document.createElement("style");
-  style.textContent = stylesheet.replace(/@media \(width >= ([\d.]+)rem\)/g, (_, rem) => (Number(rem) * 16 <= 390 ? "@media all" : "@media not all"));
+  // jsdom's width is fixed, so every length a media query compares it with moves by the difference
+  // instead: each query, minimum, maximum or range, then answers as it does at 390 px.
+  style.textContent = stylesheet.replace(/@media[^{]*/g, (query) =>
+    query.replace(/([\d.]+)(rem|em|px)/g, (_, n, unit) => `${Number(n) * (unit === "px" ? 1 : 16) + window.innerWidth - 390}px`),
+  );
   document.head.append(style);
   try {
     await check();
@@ -523,7 +527,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       await act(() => new Promise((r) => setTimeout(r, 20)));
       await act(async () => answerAsks());
       const inbox = await bar.findByRole("button", { name: "Inbox 3 waiting" });
-      for (let e: Element | null = within(inbox).getByText("3"); e; e = e.parentElement) expect(getComputedStyle(e).display).not.toBe("none");
+      for (let e: Element | null = within(inbox).getByText("3"); e; e = e.parentElement) expect(`${getComputedStyle(e).display} ${getComputedStyle(e).visibility}`).not.toMatch(/none|hidden/);
       fireEvent.click(inbox);
       expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
     });
@@ -610,7 +614,11 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();
     expect(screen.getByRole("link", { name: "Go to Home" })).toBeTruthy();
-    for (const refused of ["/console/inbox", "/console/v/board/p1"]) {
+    // Every shipped view's own route is such a page, as its canonical address is (an item's own page and
+    // Home, which `overview/...` opens, are not refused).
+    const shipped = BUILTIN.map((v) => `/console${v.spec.route.replace(/\{\w+\}/g, "p1")}`).filter((to) => !["/console/items/p1", "/console/overview/p1"].includes(to));
+    expect(shipped).toContain("/console/board/p1");
+    for (const refused of ["/console/inbox", "/console/v/board/p1", ...shipped]) {
       await at(refused);
       expect(screen.getByRole("alert").textContent, refused).toBe("Your role does not open this page.");
     }
