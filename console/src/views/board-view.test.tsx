@@ -1,7 +1,7 @@
 // The built-in Board (src/sortyard/console/views/board.json) in the console itself: a project's
 // open items in four columns, opened from the navigation, the page's choice or the Overview. And the
 // Inbox, where a person answers what waits for them.
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import ITEM_FIXTURE from "./item-view.fixture.json";
@@ -91,6 +91,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   sessionStorage.clear();
   history.replaceState(null, "", "/");
@@ -167,6 +168,14 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let who = { id: "ada", role: "operator" };
   let moved = false;
   let asksFail = false;
+  // The stay "big" asks in, how many asks its project reports, and what its next read of them waits for.
+  let stay = asked;
+  let p2Asks = 1;
+  let held: Promise<void> | undefined;
+  let p2Reads = 0;
+  let projectReads = 0;
+  // What the response to an answer the API took waits for.
+  let slow: Promise<void> | undefined;
   let quietReads = 0;
   let requests: object[] = [];
   const posted: unknown[] = [];
@@ -178,34 +187,40 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     // Break-glass sessions of one role binding, each issued for a "Sam": only the token differs.
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "operator", id: "on-call" }, on_behalf_of: { kind: "human", id: "Sam" }, token_id: `tok-${who.id}`, project_id: null, expires_at: ago(-600) });
     if (path === "/views") return Response.json({ items: BUILT_IN });
-    if (path === "/item-projects")
-      return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
+    if (path === "/item-projects" && ++projectReads)
+      return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: project_id === "p2" ? p2Asks : 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
     if (path === "/projects/quiet/asks") quietReads++;
     const project = /^\/projects\/(p1|p2)\/asks$/.exec(path)?.[1] as keyof typeof ASKS | undefined;
     if (project) {
       if (asksFail) return Response.json({ detail: "no" }, { status: 500 });
       const { id, held_ids, ...ask } = ASKS[project];
       const open = { ...ask, item_id: id, held: held_ids.length, held_ids, state: "escalated", reason: "person-must-answer", entered_at: asked, stay_entered_at: asked, stop_cause: ask.cause, asked: ["operator"], blockers: [], deadline: ago(-90), acting: "person-must-answer" };
+      if (id === "big") {
+        p2Reads++;
+        open.stay_entered_at = stay;
+        await held;
+      }
       return Response.json({ asks: moved && id === "big" ? [] : [open] });
     }
     if (path === "/items/big/requests" && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       // As requestItemChange: only the stay the answer names tells a stale one from one for the
       // stay the item is in now, which would take it.
-      if (body.stay_entered_at !== undefined && body.stay_entered_at !== (moved ? ago(1) : asked))
+      if (body.stay_entered_at !== undefined && body.stay_entered_at !== (moved ? ago(1) : stay))
         return Response.json({ detail: "item 'big' has moved on since the question this answers", reason_code: "moved" }, { status: 409 });
       posted.push(body);
       moved = true;
       requests = [{ id: "req-1", answer: "direct", reason: "Use Postgres", by: { kind: "operator", id: "on-call" }, sent_at: ago(2), delivered: { at: ago(2), sequence: 3, to: "decision" }, picked_up: { at: ago(1), dispatch: 4 } }];
+      await slow;
       return Response.json({ id: "req-1", item_id: "big", answer: "direct", reason: "Use Postgres" }, { status: 202 });
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });
     if (path === "/items/big") {
-      const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: asked, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
+      const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: stay, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
       return Response.json({ ...ITEM_FIXTURE.getItem, id: "big", project_id: "p2", title: ASKS.p2.title, question: { cause: "stuck", answers: ASKS.p2.answers }, ...now });
     }
     if (path === "/items/big/runs")
-      return Response.json({ items: [run(1, "building", "executor", "outcome", ago(82), asked, ago(22)), run(2, "escalated", "person", "decision", asked, moved ? ago(2) : null, ago(-90)), ...(moved ? [run(3, "decision", "decision-service", "request", ago(2), ago(1), null)] : [])] });
+      return Response.json({ items: [run(1, "building", "executor", "outcome", ago(82), asked, ago(22)), run(2, "escalated", "person", "decision", stay, moved ? ago(2) : null, ago(-90)), ...(moved ? [run(3, "decision", "decision-service", "request", ago(2), ago(1), null)] : [])] });
     if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 1, rounds: [{ round: 1, kind: "fix", sequence: 1, open: 1, findings: [{ index: 0, kind: "security", answer: "fixed" }, { index: 1, kind: "data-loss", answer: "disagree" }] }] });
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
@@ -293,5 +308,86 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await button("Copy")).toBeTruthy();
   // The stay it is in now was sent nothing.
   expect(posted).toHaveLength(1);
+
+  // It asks again: what was typed for the earlier stay stands where the form would be, until discarded.
+  let later = 0;
+  const realNow = Date.now;
+  vi.spyOn(Date, "now").mockImplementation(() => realNow() + later);
+  const refresh = () => {
+    later += 11_000;
+    fireEvent(document, new Event("visibilitychange"));
+  };
+  moved = false;
+  stay = ago(0.5);
+  refresh();
+  await waitFor(() => expect(within(screen.getByRole("region", { name: "Answer" })).getByDisplayValue("Use NATS")).toBeTruthy());
+  expect(screen.getByText("How should it go on?")).toBeTruthy();
+  expect(screen.getByText("The item moved on while you were answering.")).toBeTruthy();
+  expect(await button("Copy")).toBeTruthy();
+  expect(screen.queryByRole("form", { name: "Answer" })).toBeNull();
+  fireEvent.click(await button("Discard"));
+  fireEvent.click(await button("Give direction"));
+  expect(await field()).toBe("");
+  expect(posted).toHaveLength(1);
+
+  // A refresh of the asks that fails keeps the question and takes no answer until one succeeds.
+  const send = () => screen.getByRole<HTMLButtonElement>("button", { name: "Send: Give direction" });
+  asksFail = true;
+  refresh();
+  await button("Retry");
+  fireEvent.change(await screen.findByLabelText("Say the direction"), { target: { value: "Use Kafka" } });
+  expect(send().disabled).toBe(true);
+  expect(screen.getByText("How should it go on?")).toBeTruthy();
+  expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
+  expect(within(screen.getByRole("region", { name: "What stopped" })).getByText("52 min of 1 h")).toBeTruthy();
+  expect(screen.getByText("1 finding is open.")).toBeTruthy();
+  asksFail = false;
+  fireEvent.click(await button("Retry"));
+  expect(send().disabled).toBe(true);
+  await waitFor(() => expect(send().disabled).toBe(false));
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  let release = () => {};
+  slow = new Promise((resolve) => (release = resolve));
+  fireEvent.click(send());
+  await waitFor(() => expect(posted[1]).toEqual({ answer: "direct", reason: "Use Kafka", stay_entered_at: stay }));
+  // Its response is slow: the page is left, and the item asks again before it comes. What is typed
+  // for the new stay by then is kept.
+  fireEvent.click(screen.getByRole("button", { name: /^Inbox/ }));
+  moved = false;
+  stay = ago(0.25);
+  fireEvent.click(await screen.findByRole("link", { name: /Choose the queue/ }));
+  await waitFor(() => expect(within(screen.getByRole("region", { name: "Answer" })).getByDisplayValue("Use Kafka")).toBeTruthy());
+  fireEvent.click(await button("Discard"));
+  await type("Use Pulsar");
+  release();
+  await settle();
+  load();
+  expect(await field()).toBe("Use Pulsar");
+
+  // A project reported with no ask is not read, though a read of it waits its turn and the page still
+  // shows the item as asking; and an answer still under way brings no ask back.
+  held = new Promise((resolve) => (release = resolve));
+  p2Reads = 0;
+  refresh();
+  await waitFor(() => expect(p2Reads).toBe(1));
+  projectReads = 0;
+  refresh();
+  await waitFor(() => expect(projectReads).toBe(1));
+  await settle();
+  p2Asks = 0;
+  refresh();
+  expect(await screen.findByText(/^Who can answer this could not be read/)).toBeTruthy();
+  await settle();
+  release();
+  await settle();
+  expect(screen.queryByRole("form", { name: "Answer" })).toBeNull();
+  expect(p2Reads).toBe(1);
+  // Retry asks what is reported of the project, and it is read once that is an ask.
+  fireEvent.click(await button("Retry"));
+  await settle();
+  expect(p2Reads).toBe(1);
+  p2Asks = 1;
+  fireEvent.click(await button("Retry"));
+  expect(await field()).toBe("Use Pulsar");
   localStorage.clear();
 }, 30_000);

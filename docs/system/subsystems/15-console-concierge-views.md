@@ -168,12 +168,15 @@ holds the registry and the schema equal.
   `listItemRequests` with each turn of the frame, and every 3 seconds after sending until the work
   is picked up (10 minutes at most). A person whose role is not in `asked` sees all of it, no
   buttons, and who can answer: so an admin has buttons only once the ask has waited two hours. Until
-  `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. An
+  `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. When a later
+  read of it fails, the question stays and the person may type, but nothing can be sent until a read succeeds. A
+  project that `listItemProjects` reports with no ask is never read: Retry reads that report again. An
   ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
   stays in the browser (`localStorage`) until it is sent, and is removed when another person signs in: another
   authenticated actor of `getSession`, or for a break-glass session another token (`token_id`), as
-  the tokens of one role binding share their actor and the name one was issued for is only typed. When the item moved on meanwhile the page says so, and what was typed can still be copied.
+  the tokens of one role binding share their actor and the name one was issued for is only typed. When the item moved on meanwhile the page says so, and what was typed can still be copied. If it asks
+  again, that text stands where the form would be, and the form opens, empty, once it is discarded.
 - **The Item screen** ([`ItemPage`](../../../console/src/items/ItemPage.tsx)), live: a fixed screen at
   `/console/items/<id>`, whatever a saved view's route is. It only reads: `getItem`, `listItemRuns`
   and, per tab, `getItemTimeline` or `getItemLog`.
