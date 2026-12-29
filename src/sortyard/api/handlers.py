@@ -62,6 +62,7 @@ from sortyard.kernel.states import (
 from sortyard.kernel.store import (
     LOG_PAGE,
     LOG_SELF,
+    LOG_TRUNCATED,
     inputs_ready,
     latest_input,
     log_dispatch,
@@ -2031,6 +2032,11 @@ CLONE = "clone"
 FULL_MARKER = "sortyard-worker: full result "
 #: What stands in a served log for a line that holds what a reviewer wrote.
 REVIEW_WITHHELD = "[withheld: what a review wrote is read with the item's findings]"
+#: The fixed texts Sortyard itself writes on a dispatch's log (container `LOG_SELF`): a closed list,
+#: compared whole. Any other such line of a review's log may carry the reviewer's words (a design
+#: review's revise reason does), so `REVIEW_ASKED` is served for it until its text is listed here.
+SELF_TEXTS = frozenset({LOG_TRUNCATED})
+REVIEW_ASKED = "The review asked for a change. Its findings are listed above."
 #: What is served of a line a review Job's agent or push container printed: the notices of the agent
 #: command (worker/agent.py) and of the worker's entry point, in their own fixed words and numbers.
 #: The reviewer runs commands there and Codex's words are put into notices, so a prefix says
@@ -2062,8 +2068,11 @@ def _log_text(container: str, text: str, review: bool) -> str:
     """One kept log entry as served (R7): each line of it a reviewer wrote, or that carries a
     review's result, is `REVIEW_WITHHELD`. The entry itself stays as stored, for the kernel to
     recover a result from (R9). In a review's Job only the fixed words of known notices are shown
-    (`_NOTICE`); the kernel's own lines, and the clone before the agent, are not a review's."""
-    if container in (LOG_SELF, CLONE):
+    (`_NOTICE`), and of the kernel's own lines only its fixed texts (`SELF_TEXTS`); the clone
+    before the agent is not a review's."""
+    if container == LOG_SELF:
+        return text if not review or text in SELF_TEXTS else REVIEW_ASKED
+    if container == CLONE:
         return text
     shown: list[str] = []
     for line in text.split("\n"):
