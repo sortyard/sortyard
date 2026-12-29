@@ -221,15 +221,6 @@ _TRACE_ID, _SPAN_ID = re.compile(r"[0-9a-f]{32}"), re.compile(r"[0-9a-f]{16}")
 # The seal of the stored credential's write the launcher chose, and the one its Secret held when
 # this pod started (sortyard.lane.worker.manifest): the agent runs only on the write chosen.
 SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
-# What of the agent's container holds a secret (sortyard.lane.worker.manifest), as names alone:
-# `{"env": [variables], "files": [paths]}`. `agent` takes their values out of what a reviewer or
-# fixer wrote (`_cleared`); without it (an older kernel, a Secret imported whole) none is known.
-LANE_SECRETS_ENV = "SORTYARD_LANE_SECRETS"
-#: What a finding, and a fix's answers, carry once every secret of the lane was taken out of their
-#: words: the findings read serves no words without it (SY-DEC-049).
-CLEARED = "cleared"
-#: The least characters of a text in a credential file that is taken for a secret.
-FILE_SECRET = 16
 TERMINATION_LOG = "/dev/termination-log"
 # The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB across
 # all of a pod's containers, init containers included, shared equally (a Job has three: clone,
@@ -418,7 +409,6 @@ def _agent_env(
     Job's span."""
     limit = _agent_seconds(brief)
     env = {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
-    env.pop(LANE_SECRETS_ENV, None)  # this step's own
     env.pop(DEADLINE_ENV, None)  # only the deadline this worker sets, never one it inherited
     if deadline is not None:
         env[DEADLINE_ENV] = deadline
@@ -612,8 +602,7 @@ def _verdict(
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
         count = left + _blocks(kept[-1], blocking)
         more = f"{count} more {' or '.join(dict.fromkeys(blocking))[:200]} findings did not fit"
-        mark = {CLEARED: True} if CLEARED in kept[-1] else {}
-        kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0], **mark}
+        kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
@@ -744,7 +733,7 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 RULE = re.compile(r"R[0-9]{1,2}")
 
 
-def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, Any]:
+def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when that is one that blocks a verify round, or a security
     or data-loss one, which no scope sets aside (audit of 2026-12-07, S3)."""
@@ -753,7 +742,10 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept: dict[str, Any] = {"key": slug, "text": text.strip()[:limit]}
+    kept = {"key": slug, "text": text.strip()[:limit]}
+    if masked(key) != key:  # beside the key, never in its place: findings are matched by it
+        shown = re.sub(r"[^a-z0-9*]+", "-", masked(key).lower()).strip("-")
+        kept["shown"] = shown[:80] or MASK
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
@@ -764,8 +756,6 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
         if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
             kept[anchor] = said.strip()
-    if finding.get(CLEARED) is True:  # said by `agent` alone (`_cleared`)
-        kept[CLEARED] = True
     return kept
 
 
@@ -780,11 +770,11 @@ def _blocks(finding: Mapping[str, Any], blocking: Sequence[str]) -> bool:
 
 
 def _ordered(
-    found: list[dict[str, Any]],
+    found: list[dict[str, str]],
     scope: Mapping[str, Any] | None,
     repository: str,
     blocking: Sequence[str],
-) -> list[dict[str, Any]]:
+) -> list[dict[str, str]]:
     """`found` in the order it is packed: inside the scope before outside it, and in each the
     blocking ones before the others."""
     return sorted(
@@ -794,13 +784,13 @@ def _ordered(
 
 def _bytes(finding: Mapping[str, Any]) -> int:
     """The bytes a verify finding's slot takes: its share, and beyond it its anchors and its
-    mark (`CLEARED`)."""
-    anchors = [f', "{a}": {json.dumps(finding[a])}' for a in ("repository", "file") if a in finding]
-    mark = len(f', "{CLEARED}": true') if CLEARED in finding else 0
-    return NEW_SHARE + sum(len(a) for a in anchors) + mark
+    key's masked form."""
+    beside = ("repository", "file", "shown")
+    anchors = [f', "{a}": {json.dumps(finding[a])}' for a in beside if a in finding]
+    return NEW_SHARE + sum(len(a) for a in anchors)
 
 
-def _unique(found: list[dict[str, Any]], taken: Sequence[str]) -> list[dict[str, Any]]:
+def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
     """`found` with each key made unique, among them and against `taken` (the recorded keys):
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
     then never stands for two findings, and a new finding never merges into a recorded one."""
@@ -852,7 +842,7 @@ def _verified(
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
-    placed: list[dict[str, Any]] = []
+    placed: list[dict[str, str]] = []
     for finding in found:  # in order, while each fits with its anchors
         if _bytes(finding) > room:
             break
@@ -1984,87 +1974,6 @@ def _deadline_said(deadline: str | None, mode: object = None) -> str:
     )
 
 
-def _file_secrets(text: bytes) -> list[bytes]:
-    """The secrets in a credential file: every long enough text in it when it is JSON, else it
-    whole."""
-    found: list[bytes] = []
-    try:
-        left = [json.loads(text)]
-    except (ValueError, RecursionError):
-        return [text]
-    while left:
-        value = left.pop()
-        if isinstance(value, dict | list):
-            left += value.values() if isinstance(value, dict) else value
-        elif isinstance(value, str) and len(value) >= FILE_SECRET:
-            found.append(value.encode("utf-8", "surrogatepass"))
-    return found
-
-
-def _lane_secrets() -> list[bytes] | None:
-    """Every form in which a text could hold a secret this container was given
-    (`command_run._forms`); None when it was not told which they are (`LANE_SECRETS_ENV`), or
-    cannot read one: nothing can be cleared."""
-    from sortyard.services import command_run
-
-    try:
-        told = json.loads(os.environ[LANE_SECRETS_ENV])
-        values = [os.environb.get(str(name).encode(), b"") for name in told["env"]]
-        for path in told["files"]:
-            values += _file_secrets(pathlib.Path(path).read_bytes())
-    except (KeyError, TypeError, ValueError, OSError):
-        return None
-    return command_run._forms(value for value in values if value)
-
-
-def _cleared(answer: str, hidden: list[bytes] | None) -> str:
-    """A review's or a fix's answer with the words of each finding and each answer less every
-    secret of the lane (`hidden`) and every credential-shaped text, and marked so (`CLEARED`).
-    It is done here, where the secrets are, and before any text is cut: half a secret is none a
-    later mask knows. Without `hidden` nothing is marked, whatever the agent wrote."""
-    from sortyard.services import command_run
-
-    def clear(text: str) -> str:
-        data = text.encode("utf-8", "surrogatepass")
-        shown = command_run._Redactor(hidden or []).feed(data, last=True)
-        return str(masked(shown.decode("utf-8", "replace")))
-
-    def mark(each: Any) -> Any:
-        if not isinstance(each, dict):
-            return each
-        said = {k: v for k, v in each.items() if k != CLEARED}
-        if hidden is None:
-            return said
-        for name in ("text", "repository", "file", "reason"):
-            if isinstance(said.get(name), str):
-                said[name] = clear(said[name])
-        if "text" in said and isinstance(said.get("key"), str):
-            # A finding's: `_finding` makes a slug of it, which would hide a secret from a mask.
-            said["key"] = clear(said["key"]).replace(MASK, "masked")
-        return {**said, CLEARED: True}
-
-    lines = answer.splitlines()  # as every reader of the answer splits it: none is passed over
-    for n, line in enumerate(lines):
-        rest = ""
-        try:
-            said = json.loads(line)
-        except (ValueError, RecursionError):
-            said, rest = _object_then_braces(line), "}"  # as `_said` reads a fix's answers
-        if not isinstance(said, dict) or not {"findings", "new", "answers"} & said.keys():
-            continue
-        for name in ("findings", "new", "answers"):
-            given = said.get(name)
-            if isinstance(given, list):
-                said[name] = [mark(each) for each in given]
-            elif isinstance(given, dict):  # answers by key, as before
-                said[name] = {key: mark(each) for key, each in given.items()}
-        try:
-            lines[n] = json.dumps(said) + rest
-        except RecursionError:  # nested past what is written: no answer, never one not cleared
-            lines[n] = ""
-    return "\n".join(lines)
-
-
 def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel. In the instant before the command's program
@@ -2080,7 +1989,6 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
     evidence_fd = _evidence_fd()
     _check_seal()
-    hidden = _lane_secrets()
     key = _key_path(work).read_text()
     _key_path(work).unlink()
     limit, grace = _budget(brief, work)
@@ -2169,8 +2077,6 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
             # where the agent's paths and links exist, and sealed with the answer: push, in its
             # own container, could not resolve them (sy-build-own-clone-need).
             need = _classified(brief, status, answer, work / CLONE_DIR)
-            if brief.get("mode") in ("review", "fix"):
-                answer = _cleared(answer, hidden)
             sealed = {
                 "status": status,
                 "answer": answer,
@@ -2420,7 +2326,7 @@ def _fixed_result(
         return None
     given = _by_key(_said(answer, "answers", stray_braces=True))
     keys = [str(f["key"]) for f in handed]
-    codes, reasons, unresolved, cleared = [], {}, [], True
+    codes, reasons, unresolved = [], {}, []
     for n, finding in enumerate(handed):
         said = given.get(keys[n])
         said = said if isinstance(said, Mapping) else {}
@@ -2447,23 +2353,34 @@ def _fixed_result(
         )
         codes.append(code)
         if reason:
-            reasons[str(n)] = reason[:TEXT_LIMIT]
-            cleared = cleared and said.get(CLEARED) is True
+            reasons[str(n)] = reason
         if finding.get("kind") in BLOCKING and kind not in SETTLED:
             unresolved.append(n)
     outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
     result: dict[str, Any] = {"outcome": outcome, "head": head}
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
-    if reasons and cleared:
-        result["answers"][CLEARED] = True
     if unresolved:
         result["unresolved"] = unresolved
+    return _reasoned(result)
+
+
+def _reasoned(result: dict[str, Any]) -> dict[str, Any]:
+    """A fix's `result` with its reasons cut to fit the termination message, and the whole one
+    beside it, each reason up to WHOLE_TEXT_LIMIT: `_packed` names that one when the message does
+    not carry every reason whole, so who may answer the item reads what the fixer wrote."""
+    codes, given = result["answers"]["codes"], result["answers"]["reasons"]
+    if not given:
+        return result
+    every = {n: reason[:WHOLE_TEXT_LIMIT] for n, reason in given.items()}
+    whole = masked({**result, "answers": {"codes": codes, "reasons": every}})
+    reasons = {n: reason[:TEXT_LIMIT] for n, reason in given.items()}
+    result = {**result, "answers": {"codes": codes, "reasons": reasons}}
     while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
         longest = max(reasons, key=lambda n: len(reasons[n]))
         reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
         if not reasons[longest]:
             del reasons[longest]
-    return result
+    return Whole(result, whole)
 
 
 def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any] | None:
@@ -2483,19 +2400,14 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
         reason = reason.strip() if isinstance(reason, str) else ""
         if said.get("answer") == UNRELATED and reason:
             codes.append(ANSWERS[UNRELATED])
-            reasons[str(n)] = reason[:TEXT_LIMIT]
+            reasons[str(n)] = reason
         else:
             codes.append("-")
     if not reasons:
         return None
     result: dict[str, Any] = {"outcome": UNRELATED, "head": head}
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
-    while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:
-        longest = max(reasons, key=lambda n: len(reasons[n]))
-        reasons[longest] = reasons[longest][: len(reasons[longest]) // 2]
-        if not reasons[longest]:
-            del reasons[longest]
-    return result
+    return _reasoned(result)
 
 
 class Pushed(WorkerError):
@@ -2705,11 +2617,11 @@ def _report(
     if unrelated := _unrelated_result(brief, answer, head):
         # A check answered unrelated-failure beside a commit (for another check, say): the
         # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
-        return {**unrelated, "pushed": head}
+        return _beside(unrelated, {"pushed": head})
     fixed = _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
     base = _current_base(url, origin, brief.get("base"))
     grown = scope_growth(origin, before, head, brief.get("spec"), base)
-    return {**fixed, "pushed": head, **({"scope_growth": grown} if grown else {})}
+    return _beside(fixed, {"pushed": head, **({"scope_growth": grown} if grown else {})})
 
 
 #: Scope growth (sy-repeat-finding-redesign, CASE 2): what a fix's own diff adds that a fix
@@ -2950,12 +2862,15 @@ def _accepted_growth(answer: str) -> list[str] | None:
     return [entry[:200] for entry in ids[: GROWTH_LIMIT * 2] if isinstance(entry, str)]
 
 
+def _beside(result: dict[str, Any], more: Mapping[str, Any]) -> dict[str, Any]:
+    """`result` with `more` on it, its whole one still beside it when it has one."""
+    made = {**result, **more}
+    return Whole(made, result.whole) if isinstance(result, Whole) else made
+
+
 def _with_accepted(verdict: dict[str, Any], accepted: list[str]) -> dict[str, Any]:
-    """`verdict` with the review's accepted scope growth beside it (its packed result, and its
-    whole one when it has one)."""
-    if isinstance(verdict, Whole):
-        return Whole({**verdict, "accepted_growth": accepted}, verdict.whole)
-    return {**verdict, "accepted_growth": accepted}
+    """`verdict` with the review's accepted scope growth beside it."""
+    return _beside(verdict, {"accepted_growth": accepted})
 
 
 def _descends(origin: pathlib.Path, before: str, head: str) -> bool:
@@ -3091,6 +3006,22 @@ def _fit(result: dict[str, Any]) -> str:
     )
 
 
+def _packed_reasons(result: Whole, text: str) -> tuple[dict[str, Any], str]:
+    """A fix's result and its message `text`, which names the whole result (`full`) when it does
+    not carry each reason whole. A message with no room even for that digest goes as it is: the
+    reasons are cut then, never the outcome."""
+    if (
+        masked((json.loads(text).get("answers") or {}).get("reasons"))
+        == (result.whole["answers"]["reasons"])
+    ):
+        return dict(result), text
+    named = Whole({**result, "full": {"sha256": full_digest(result.whole)}}, result.whole)
+    said = _fit(named)
+    if json.loads(said).get("outcome") != result["outcome"]:
+        return dict(result), text
+    return named, said
+
+
 def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """`result` and its termination message (`_fit`), with a review's completeness established on
     that final message (R9, sy-fix-diff-hold-auto-direct). Every result goes through here, so
@@ -3109,6 +3040,8 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     kept log the whole result is printed to, which the lane puts to a person as unreadable,
     never as an ordinary failed review."""
     text = _fit(result)
+    if isinstance(result, Whole) and "answers" in result.whole:
+        return _packed_reasons(result, text)
     if result.get("outcome") != "findings" or "fixed" in result:
         return result, text
     sent = json.loads(text)

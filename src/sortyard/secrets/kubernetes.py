@@ -160,6 +160,12 @@ class KubernetesCredentialStore:
             raise CredentialStoreError(f"credential value {ref} does not hold its kind's files")
         return {k: base64.b64decode(data[k]) for k in keys}
 
+    def held(self, ref: str) -> dict[str, bytes]:
+        """All the value object ``ref`` holds, whatever its kind's files are now (kernel-side:
+        what is masked in a reviewer's words, SY-DEC-049); nothing when it is gone."""
+        found = self._call(self._values, "GET", f"{self._values_path}/{ref}", absent=404)
+        return {k: base64.b64decode(v) for k, v in ((found or {}).get("data") or {}).items()}
+
     def status(self, ref: str) -> str | None:
         """What a keeper last reported of the value object ``ref`` (its `STATUS_LABEL`), read
         as metadata only (never the value); None when none is reported or it is gone."""

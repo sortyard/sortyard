@@ -276,8 +276,7 @@ kernel:
     # place of the lane secret of that name; a login file mounted read-only at
     # `credentialPaths.<kind>`), and a credential out of quota hands over to the next
     # (DECISIONS.md SY-DEC-031). `envFrom` (optional) lists Secrets imported whole into the
-    # agent's environment; the words of a review or fix given one are withheld from who answers
-    # the item, for its secrets are not known by name (SY-DEC-049). A Job given a stored credential gets no other model credential (R1):
+    # agent's environment. A Job given a stored credential gets no other model credential (R1):
     # of the lane's secrets and the template's `secrets` and `envFrom`, every one reading a
     # model credential source is left off (one of the credential store's Secrets, the `models`
     # Secret, or the Secret and key a model variable or MODEL_API_KEY is read from, under any

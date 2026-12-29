@@ -25,15 +25,14 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
-from sortyard.lane.worker import outcome_of
-from tests import test_one_redaction, worker_harness
+from tests import test_one_redaction
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.fake_kernel_api import Contract
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
-from tests.test_worker_entry import brief, push_branch
+from tests.runtime_harness import LANE as LANE_TEXT
+from tests.runtime_harness import Service, World, drive, world
 from tests.verify_table import verify_table
-from tests.worker_harness import agent_command, make_remote, run_worker
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
 SECRET = "ghp_" + "Z" * 36  # what a reviewer or fixer could repeat from a check's output
@@ -199,110 +198,129 @@ def test_an_item_with_no_review_yet_has_no_rounds_and_no_open_count(api: Api) ->
     assert api.ws("GET", "/items/no-such-item/findings", "viewer").status == 404
 
 
-def worked(tmp_path: pathlib.Path, bare: pathlib.Path, mode: str, said: Any, **over: Any) -> Any:
-    """What a review or a fix whose agent answers `said` reports: the real worker, in a Job given
-    the lane secret MODEL_API_KEY and told so as the launcher tells it."""
-    agent = agent_command(tmp_path, f"say:{json.dumps(said)}")
-    result = json.loads(run_worker(tmp_path / mode, brief(bare, mode, agent, **over))[1])
-    state = {"review": "reviewing", "fix": "fixing"}[mode]
-    reply = outcome_of(state, json.dumps(result), 0.0, over.get("stay"))
-    assert reply is not None, result
-    return reply
+LANE_SECRET = "the-lane-secret-value"  # what the harness's lane gives its Jobs, in no known shape
+LOGIN = "opaque-refresh-9f8e7d6c"  # inside a login document of another lane, given to no Job here
+OTHER_LANE = (
+    LANE_TEXT.replace('lane = "walwarden"', 'lane = "other"')
+    .replace("walwarden/app", "other/app")
+    .replace("walwarden/infra", "other/infra")
+    .replace("MODEL_API_KEY", "LOGIN_FILE")
+)
 
 
 @requires_postgres
 def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
-    api: Api, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CASE 1-3 of sy-decider-reads-findings (SY-DEC-049)."""
-    given = worker_harness.worker_env
-
-    def told(*args: Any, **over: Any) -> Any:
-        trusted, untrusted = given(*args, **over)
-        names = json.dumps({"env": ["MODEL_API_KEY"], "files": []})
-        return trusted, {**untrusted, "SORTYARD_LANE_SECRETS": names}
-
-    monkeypatch.setattr(worker_harness, "worker_env", told)
-    lane_secret = "model-key-for-the-agent"  # in no shape a pattern knows
-    bare = make_remote(tmp_path)
-    push_branch(tmp_path, bare, "work.txt")
+    """CASE 1-3 of sy-decider-reads-findings (SY-DEC-049), as deployed: the launcher's review and
+    one-pass fix Jobs, the kernel service that masks a copy of their words, and the API."""
+    why = [f"no: {LOGIN} and {LANE_SECRET} are a test's. " + "y" * 3000, "in the code", "a caller"]
     findings = [
         {"key": "lost write", "file": "src/queue.py", "text": "the retry drops the last write"},
-        {"key": f"leak {lane_secret}", "text": f"prints {lane_secret} and {SECRET}"},
-        {"key": "bare", "text": lane_secret, "kind": "security"},
+        {"key": f"leak {LANE_SECRET}", "text": f"prints {LANE_SECRET}, {LOGIN} and {SECRET}"},
+        {"key": f"password={SECRET}", "text": LOGIN, "kind": "security"},
     ]
-    reviewed = worked(tmp_path, bare, "review", {"verdict": "findings", "findings": findings})
-    assert reviewed["outcome"] == "findings", reviewed
-    # The security finding was packed first.
-    handed = reviewed["detail"]["findings"]
-    reasons = [f"no: {lane_secret} is a test's", "the caller retries it", "documented"]
+    keys = ["password-" + SECRET.lower().replace("_", "-"), "lost-write", f"leak-{LANE_SECRET}"]
     answers = [
-        {"key": f["key"], "answer": "disagree", "reason": why}
-        for f, why in zip(handed, reasons, strict=True)
+        {"key": key, "answer": answer, "reason": reason}
+        for key, answer, reason in zip(keys, ("disagree", "stale", "disagree"), why, strict=True)
     ]
-    fixed = worked(tmp_path, bare, "fix", {"answers": answers}, answers=handed)
-    long = {"key": "long", "text": "x" * 5000, "cleared": True}
-    old = {"key": "old", "text": f"from a worker that checked nothing: {lane_secret}"}
-    stays = [
-        ("reviewing", {"head": A}),
-        ("fixing", reviewed["detail"]),
-        ("reviewing", fixed["detail"]),
-        ("fixing", {"head": A, "findings": [long, old]}),
-    ]
+    actions = {
+        "build": "commit:feature.txt",
+        "review": "say:" + json.dumps({"verdict": "findings", "findings": findings}),
+        "fix": "say:" + json.dumps({"answers": answers}),
+    }
+    old = "OLD-1"  # stopped before this release: its stays are as an earlier worker reported them
+    handed = [{"key": "old-one", "text": f"the log prints {LANE_SECRET} " + "x" * 5000}]
+    stays = [("reviewing", {"head": A}), ("fixing", {"head": A, "findings": handed})]
     monkeypatch.setattr(test_one_redaction, "STAYS", stays)
-    item = "WORDS-1"  # in the harness's proj-a, its stays written as its workflow writes them
-    test_one_redaction.record(Ledger(functools.partial(psycopg.connect, api.conninfo)), item)
 
-    empty, unchecked = handlers.WORDS_EMPTY, handlers.WORDS_UNCLEARED
-    path = f"/items/{item}/findings"
-    for role in ("admin", "operator"):
-        body = api.ws("GET", path, role).body
-        assert body["words"] == "served", body
-        review_round, fix, again = body["rounds"]
+    def rounds(w: World, item: str, role: str = "operator") -> list[dict[str, Any]]:
+        reply = w.api.ws("GET", f"/items/{item}/findings", role)
+        assert reply.status == 200, reply.body
+        assert reply.body["words"] == ("served" if role in ("admin", "operator") else "withheld")
+        errors = Contract().response_errors(
+            Contract().operation("getItemFindings"), 200, "application/json", reply.body
+        )
+        assert errors == []
+        found: list[dict[str, Any]] = reply.body["rounds"]
+        return found
+
+    def served(w: World) -> bool:
+        """Nothing of what was found waits to be checked, and the long reason is there whole."""
+        seen = json.dumps([rounds(w, "ITEM-1"), rounds(w, old)])
+        return handlers.WORDS_UNCLEARED not in seen and "y" * 3000 in seen
+
+    async def scenario() -> None:
+        lanes = {"other": OTHER_LANE}
+        async with world(tmp_path, adopted=None, actions=actions, more_lanes=lanes) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.2"
+            document = json.dumps({"login": {"refresh": LOGIN, "expires": 1}})
+            w.cluster.add_secret("login-file", {"LOGIN_FILE": document})
+            test_one_redaction.record(Ledger(w.connect), old)
+            assert rounds(w, old)[0]["findings"][0]["text"] == handlers.WORDS_UNCLEARED
+            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states()["ITEM-1"] == "escalated", "the stop")
+                await drive(w, service, lambda: served(w), "the words served", 30)
+            finally:
+                await service.kill()
+            check(w)
+
+    def check(w: World) -> None:
         words = [
-            {"key": "bare", "text": empty},
+            {"key": "password-***", "text": handlers.WORDS_EMPTY},
             {
                 "key": "lost-write",
                 "file": "src/queue.py",
                 "text": "the retry drops the last write",
             },
-            {"key": "leak-masked", "text": "prints *** and ***"},
+            {"key": "leak-***", "text": "prints ***, *** and ***"},
         ]
-        served = [
-            {k: f[k] for k in f if k not in ("index", "kind")} for f in review_round["findings"]
-        ]
-        assert served == words
-        assert [f["text"] for f in fix["findings"]] == [w["text"] for w in words]
-        assert [f["reason"] for f in fix["findings"]] == ["no: *** is a test's", *reasons[1:]]
-        assert [f["text"] for f in again["findings"]] == ["x" * 4000, unchecked]
-        assert Contract().response_errors(
-            Contract().operation("getItemFindings"), 200, "application/json", body
-        ) == []  # fmt: skip
-        assert not any(secret in json.dumps(body) for secret in (lane_secret, SECRET))
-    said = ("retry", "lost-write", "queue.py", "leak-masked", "documented", "xxxx", "checked")
-    for role in ("viewer", "filer", "grooming-agent", "conductor"):
-        body = api.ws("GET", path, role).body
-        assert body["words"] == "withheld", body
-        assert body["rounds"][0]["findings"] == [
-            {"index": 0, "kind": "security"},
-            {"index": 1, "kind": None},
-            {"index": 2, "kind": None},
-        ]
-        assert not any(word in json.dumps(body) for word in said), (role, body)
-    # The other reads, for who may answer; then every audit entry and Event.
-    for part in ("", "/timeline", "/runs"):
-        reply = api.ws("GET", f"/items/{item}{part}", "operator")
-        assert reply.status == 200, reply.body
-        assert not any(word in json.dumps(reply.body) for word in said), (part, reply.body)
-    with psycopg.connect(api.conninfo) as conn:
-        audited = [doc for (doc,) in conn.execute("SELECT doc FROM sortyard.audit_log")]
-        events = [doc for (doc,) in conn.execute("SELECT doc FROM sortyard.event")]
-    assert not any(word in json.dumps([audited, events]) for word in said)
-    reads = [e for e in audited if e["object"] == {"kind": "item_findings", "id": item}]
-    assert [(e["action"], e["actor"]["id"]) for e in reads] == [
-        ("read", "op-admin"),
-        ("read", "op-operator"),
-    ]
+        for role in ("admin", "operator"):
+            review_round, fix = rounds(w, "ITEM-1", role)[:2]
+            kept = [
+                {k: f[k] for k in f if k not in ("index", "kind")} for f in review_round["findings"]
+            ]
+            assert kept == words
+            assert [f["text"] for f in fix["findings"]] == [f["text"] for f in words]
+            # Every finding was matched to its answer by the key the reviewer gave it.
+            assert [f["answer"] for f in fix["findings"]] == ["disagree", "stale", "disagree"]
+            said = "no: *** and *** are a test's. " + "y" * 3000
+            assert [f["reason"] for f in fix["findings"]] == [said, *why[1:]]
+            (before,) = rounds(w, old, role)[0]["findings"]
+            assert before["text"] == ("the log prints *** " + "x" * 5000)[:4000]
+        quoted = ("last write", "lost-write", "queue.py", "in the code", "yyyy", "xxxx", "prints")
+        for role in ("viewer", "filer", "grooming-agent", "conductor"):
+            found = rounds(w, "ITEM-1", role)
+            assert found[0]["findings"] == [
+                {"index": 0, "kind": "security"},
+                {"index": 1, "kind": None},
+                {"index": 2, "kind": None},
+            ]
+            assert not any(word in json.dumps(found) for word in quoted), (role, found)
+        # The other reads, for who may answer (the timeline is the item's Events as served); then
+        # the audit log, and the Events the reads of the findings left.
+        for part in ("", "/timeline", "/runs"):
+            reply = w.api.ws("GET", f"/items/ITEM-1{part}", "operator")
+            assert reply.status == 200, reply.body
+            assert not any(word in json.dumps(reply.body) for word in quoted), (part, reply.body)
+        with w.connect() as conn:
+            audited = [doc for (doc,) in conn.execute("SELECT doc FROM sortyard.audit_log")]
+            of_reads = "SELECT doc FROM sortyard.event WHERE object_kind = 'protected_read'"
+            events = [doc for (doc,) in conn.execute(of_reads)]
+            copies = conn.execute("SELECT words FROM sortyard.finding_words").fetchall()
+        assert events and not any(word in json.dumps([audited, events]) for word in quoted)
+        secrets = (LANE_SECRET, LOGIN, SECRET, SECRET.lower().replace("_", "-"))
+        assert not any(secret in json.dumps(copies) for secret in secrets)
+        reads = [e for e in audited if e["object"] == {"kind": "item_findings", "id": "ITEM-1"}]
+        assert {(e["action"], e["actor"]["id"]) for e in reads} == {
+            ("read", "op-admin"),
+            ("read", "op-operator"),
+        }
+
+    asyncio.run(scenario())
 
 
 def stay(

@@ -127,6 +127,7 @@ from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
+from sortyard.services.finding_words import FindingWords, lane_secrets
 from sortyard.services.findings_filed import FindingFiler, source_finding, web_of
 from sortyard.services.flake_registry import StoredFlakes
 from sortyard.services.github_apps import App, Apps, apps_from
@@ -548,6 +549,27 @@ def finding_filer(settings: Settings) -> FindingFiler:
     return FindingFiler(connect, web_of(settings.github_api_url))
 
 
+def finding_words(settings: Settings) -> FindingWords:
+    """Copies what each review found, with every secret the lanes know masked, for who may
+    answer the item (SY-DEC-049)."""
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    jobs = settings.jobs()
+
+    def stored() -> list[Mapping[str, bytes]]:
+        """The files of every stored credential a Job may run on (`credential_pool`)."""
+        if settings.credential_store != "kubernetes" or not isinstance(jobs, KubeJobs):
+            return []
+        store = KubernetesCredentialStore(jobs)
+        listed = [entry for kind in KINDS for entry in Slots(store, connect).list(kind)]
+        return [store.held(str(entry["generation"])) for entry in listed]
+
+    def secrets() -> list[bytes]:
+        assert isinstance(jobs, KubeJobs)
+        return lane_secrets(settings.worker, settings.lanes, jobs.secret_bytes, stored)
+
+    return FindingWords(connect, secrets)
+
+
 def assemble(
     settings: Settings,
     tracer: telemetry.Tracer | None = None,
@@ -651,6 +673,8 @@ async def serve(
         tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
     filer = finding_filer(settings)  # the findings a merged item left open, in its backlog
     tasks.append(asyncio.create_task(filer.run(settings.interval), name="findings-filed"))
+    words = finding_words(settings)  # what each review found, masked, for who may answer it
+    tasks.append(asyncio.create_task(words.run(settings.interval), name="finding-words"))
     if runtime.collector is not None:
         tasks.append(
             asyncio.create_task(

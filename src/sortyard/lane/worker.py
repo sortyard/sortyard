@@ -402,10 +402,6 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 # The seal of the stored credential's write the Job was chosen on, and the seal the Secret holds
 # when the pod starts (sortyard.secrets.kubernetes.SEALED): the agent runs only when they match.
 SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
-# Which of the agent container's variables and files hold a secret, by name, so that its entry
-# point takes their values out of a reviewer's and a fixer's words; and the mark of words it did
-# that to (sortyard.services.worker, SY-DEC-049).
-LANE_SECRETS_ENV, CLEARED = "SORTYARD_LANE_SECRETS", "cleared"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -2635,14 +2631,6 @@ def manifest(
     agent["securityContext"] = dict(AGENT_SECURITY)
     if env_from:  # listed before `env`, which wins on a name both give (the stored credential)
         agent["envFrom"] = env_from
-    else:  # the names an import brings are not known here: with one, nothing is told
-        told = {
-            "env": [
-                e["name"] for e in lane_secrets if "valueFrom" in e and e["name"] != SEALED_ENV
-            ],
-            "files": [mount["mountPath"] for mount in mounted],
-        }
-        agent["env"].append({"name": LANE_SECRETS_ENV, "value": json.dumps(told)})
     push = container(RESULT_CONTAINER, [*holds_token, verify_env], [*trusted, verify])
     # The witness (R2): holds the attempt's start key and no token; its termination message is
     # the place the agent's user cannot write, separate from push's report, and the only one a
@@ -2740,7 +2728,7 @@ def command_manifest(
     agent["command"] = [*config.command, COMMAND]
     # Kubernetes substitutes nothing into it: `$$` is a literal `$`.
     asked = {"name": COMMAND_ENV, "value": told.replace("$", "$$")}
-    kept = [e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV, LANE_SECRETS_ENV)]
+    kept = [e for e in agent["env"] if e["name"] not in (BRIEF_ENV, LIMIT_ENV)]
     agent["env"] = [*kept, asked, *named]
     if named and config.own_secrets is None:
         raise LookupError(
@@ -3623,6 +3611,11 @@ def outcome_of(
     for key in ("answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
+    # The whole result a fix's message names when its reasons were cut to fit: only the copy of
+    # them that who may answer the item reads is made from it (SY-DEC-049); nothing waits for it.
+    full = result.get("full")
+    if isinstance(detail.get("answers"), dict) and isinstance(full, Mapping):
+        detail["answers"] = {**detail["answers"], "full": str(full.get("sha256"))}
     # sy-repeat-finding-redesign (CASE 2): the scope growth a fix's push found in its diff, and
     # what a review of a fix's diff accepted of it, each a bounded list.
     if state == "fixing" and isinstance(grown := result.get("scope_growth"), list):
@@ -3693,8 +3686,8 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
     detail["answers"] = {"codes": ",".join(given)} | (
         {"reasons": reasons} if isinstance(reasons, Mapping) else {}
     )
-    if isinstance(answers, Mapping) and answers.get(CLEARED) is True:
-        detail["answers"][CLEARED] = True
+    if isinstance(answers, Mapping) and isinstance(answers.get("full"), str):
+        detail["answers"]["full"] = answers["full"]
     detail.pop("unresolved", None)
     if unresolved:
         detail["unresolved"] = unresolved
@@ -5144,6 +5137,12 @@ class Launcher:
             # A Job that succeeded lost only its report: it is dispatched again at once (the
             # table's retry). Anything else takes the table's failure route.
             return _ended(why, "retry" if status.phase == SUCCEEDED else "failure")
+        answers = (reply.get("detail") or {}).get("answers")
+        if isinstance(answers, Mapping) and "full" in answers:
+            # A fix whose reasons were cut to fit: its whole result is read from its pod and kept
+            # apart now (`_whole_result`), for who reads the item. The outcome never waits for
+            # it: one that cannot be read now is the log collector's to keep.
+            _bodies(self, tenant, item, dispatch, name, str(answers["full"]))
         if reply["outcome"] == REFUSED:
             # A refused review (no verdict, no findings) is forwarded as an outcome only when the
             # item's pinned table, read here, routes it: its state declares `refused` and its

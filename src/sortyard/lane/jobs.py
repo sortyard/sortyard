@@ -931,6 +931,15 @@ class KubeJobs:
             return None
         return dict((found.get("metadata") or {}).get("labels") or {})
 
+    def secret_bytes(self, name: str) -> dict[str, bytes] | None:
+        """Every key of the Secret ``name`` in the worker namespace (kernel-side: what is masked
+        in a reviewer's words before a person reads them, SY-DEC-049); None when no Secret has
+        the name."""
+        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404)
+        if found is None:
+            return None
+        return {str(k): base64.b64decode(str(v)) for k, v in (found.get("data") or {}).items()}
+
     def secret_values(self, name: str) -> dict[str, str] | None:
         """Every key of the Secret ``name`` in the worker namespace, decoded (kernel-side: what
         a lane or template entry would give a Job's agent, read to decide whether it may, R1);

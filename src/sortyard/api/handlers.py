@@ -2670,49 +2670,53 @@ CONFLICTS = re.compile(r"c(\d+)")
 # A fix's `answers.codes` as the worker writes them: one code per finding, by comma.
 ANSWER_TEXT = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
 FINDING_RUNS = (
-    "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
-    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+    "SELECT r.sequence, r.state, r.from_state, r.cause, r.entered_at, r.left_at, r.dispatch,"
+    # The masked copy of its words (sortyard.services.finding_words), when it was made from the
+    # detail as it is now.
+    " r.detail, w.words FROM sortyard.item_run AS r LEFT JOIN sortyard.finding_words AS w"
+    "   ON (w.workspace_id, w.item_id, w.sequence) = (r.workspace_id, r.item_id, r.sequence)"
+    "   AND w.made_of = md5(r.detail::text)"
+    " WHERE r.workspace_id = %s AND r.item_id = %s ORDER BY r.sequence"
 )
 
 
 #: What of a finding a reviewer wrote is served (SY-DEC-049), and the most characters of each.
-WORDS = ("key", "file", "text")
-WORDS_LIMIT = 4000
-CLEARED = "cleared"  # sortyard.services.worker.CLEARED
+WORDS, WORDS_LIMIT = ("key", "file", "text"), 4000
 WORDS_EMPTY = "withheld (empty, or nothing but masks)"
-WORDS_UNCLEARED = "withheld (not checked for the lane's secrets)"
+WORDS_UNCLEARED = "withheld (not checked for the lane's secrets yet)"
 
 
-def _served_text(text: Any, cleared: bool) -> str:
+def _served_text(text: Any) -> str:
     """One text a reviewer or a fixer wrote, as served to who may answer the item (SY-DEC-049):
-    through the one redaction, cut, and withheld when that leaves nothing, or when the worker
-    did not take the lane's secrets out of it (this service holds none of them to look for)."""
-    if not cleared:
+    the masked copy of it, through the one redaction again and cut; withheld when that leaves
+    nothing, or when there is no copy yet (None): this service cannot tell a lane's secret."""
+    if text is None:
         return WORDS_UNCLEARED
-    shown = str(_masked("" if text is None else str(text)))[:WORDS_LIMIT]
+    shown = str(_masked(str(text)))[:WORDS_LIMIT]
     return WORDS_EMPTY if redaction.unreadable(shown) else shown
 
 
-def _worded(detail: Any) -> Any:
+def _worded(detail: Any, copy: Any) -> Any:
     """`redacted(detail)` with the words of its findings (`words`) and of a fix's answers
-    (`reasons`) beside them, for `finding_rounds`: getItemFindings alone reads a detail so."""
+    (`reasons`) beside them, from their masked `copy`, for `finding_rounds`: getItemFindings
+    alone reads a detail so. Of the detail's own words only that they are there is used."""
     shown = redacted(detail)
     if not isinstance(detail, dict) or not isinstance(shown, dict):
         return shown
+    copy = copy if isinstance(copy, dict) else {}
     for name in FOUND & detail.keys():
         if not isinstance(detail[name], list):
             continue
         raw = [found for found in detail[name] if isinstance(found, dict)]  # as `_found` keeps
-        for found, served in zip(raw, shown[name], strict=True):
-            clear = found.get(CLEARED) is True
+        copied = copy.get(name) or [{}] * len(raw)
+        for found, said, served in zip(raw, copied, shown[name], strict=True):
             served["words"] = {
-                k: _served_text(found.get(k), clear) for k in WORDS if k != "file" or found.get(k)
+                k: _served_text(said.get(k)) for k in WORDS if k != "file" or found.get(k)
             }
     answers = detail.get("answers")
-    reasons = answers.get("reasons") if isinstance(answers, dict) else None
-    if isinstance(answers, dict) and isinstance(reasons, dict):
-        clear = answers.get(CLEARED) is True
-        shown["answers"]["reasons"] = {n: _served_text(said, clear) for n, said in reasons.items()}
+    if isinstance(answers, dict) and isinstance(answers.get("reasons"), dict):
+        reasons = copy.get("reasons") or dict.fromkeys(answers["reasons"])
+        shown["answers"]["reasons"] = {n: _served_text(said) for n, said in reasons.items()}
     return shown
 
 
@@ -2924,8 +2928,8 @@ def get_item_findings(req: Request) -> Reply:
         rows = cursor.execute(FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
     # Read through the one redaction every item read uses (audit S1): the rounds are built
     # from what listItemRuns would serve of each stay, with the words beside it for who answers.
-    read = _worded if answers else redacted
-    rounds = finding_rounds([{**row, "detail": read(row["detail"])} for row in rows])
+    details = (_worded(r["detail"], r["words"]) if answers else redacted(r["detail"]) for r in rows)
+    rounds = finding_rounds([{**r, "detail": d} for r, d in zip(rows, details, strict=True)])
     if any("text" in f for r in rounds for name in FOUND for f in r.get(name, ())):
         store.audit_read(req.conn, req.workspace_id, req.actor, "item_findings", item_id)
     known = [r["open"] for r in rounds if r["open"] is not None]
