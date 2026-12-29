@@ -19,6 +19,10 @@ export interface OpenRun {
   owner: string | null;
   entered_at: string;
 }
+interface RunsPage {
+  items: Omit<OpenRun, "project">[];
+  next_cursor: string | null;
+}
 export interface Merged {
   project: string;
   merged: number;
@@ -50,7 +54,7 @@ export async function readRunning(workspaceId: string, projects: ItemProject[]):
     let cursor: string | null = null;
     do {
       const query = new URLSearchParams({ project_id: p.project_id, open: "true", limit: String(PAGE), ...(cursor === null ? {} : { cursor }) });
-      const page: { items: Omit<OpenRun, "project">[]; next_cursor: string | null } = await apiGet(`${workspacePath(workspaceId)}/runs?${query}`);
+      const page: RunsPage = await apiGet(`${workspacePath(workspaceId)}/runs?${query}`);
       for (const r of page.items)
         if (r.state_kind === "work" && r.owner !== "person" && !runs.has(r.item_id)) runs.set(r.item_id, { ...r, project: p.project_id });
       cursor = page.next_cursor;
@@ -62,10 +66,42 @@ export async function readRunning(workspaceId: string, projects: ItemProject[]):
 
 const openItems = (p: ItemProject): number => Object.entries(p.counts).reduce((n, [kind, count]) => (kind === "terminal" ? n : n + count), 0);
 
+interface Throughput {
+  window_start: string;
+  window: { merged: number };
+  daily: { date: string; merged: number }[];
+}
+const readThroughput = (workspaceId: string, project: string): Promise<Throughput> =>
+  apiGet(`${workspacePath(workspaceId)}/item-throughput?${new URLSearchParams({ project_id: project, days: String(MERGED_DAYS) })}`);
+
 /** What each of the projects with the most open items merged in the last days. */
 export const readMerged = (workspaceId: string, projects: ItemProject[]): Promise<Merged[]> =>
-  eachProject([...projects].sort((a, b) => openItems(b) - openItems(a)).slice(0, MERGED_PROJECTS), async (p) => {
-    const query = new URLSearchParams({ project_id: p.project_id, days: String(MERGED_DAYS) });
-    const { window } = await apiGet<{ window: { merged: number } }>(`${workspacePath(workspaceId)}/item-throughput?${query}`);
-    return { project: p.project_id, merged: window.merged };
-  });
+  eachProject([...projects].sort((a, b) => openItems(b) - openItems(a)).slice(0, MERGED_PROJECTS), async (p) => ({
+    project: p.project_id,
+    merged: (await readThroughput(workspaceId, p.project_id)).window.merged,
+  }));
+
+export interface ProjectMerges {
+  merged: number;
+  /** Each UTC day of the window, the newest first. */
+  days: { date: string; merged: number }[];
+  /** The items that ended in the window, the newest first. */
+  ended: OpenRun[];
+}
+
+/** One project's merges, by the same read as Home's number, and the items that ended since that
+ * read's window began. Which names of an adopted table mean merged is known to the API alone, so
+ * the items are every one that ended, each with its state. */
+export async function readProjectMerges(workspaceId: string, project: string): Promise<ProjectMerges> {
+  const { window, window_start, daily } = await readThroughput(workspaceId, project);
+  const ended = new Map<string, OpenRun>();
+  let cursor: string | null = null;
+  do {
+    // An ended item's last stay is open.
+    const query = new URLSearchParams({ project_id: project, open: "true", since: window_start, limit: String(PAGE), ...(cursor === null ? {} : { cursor }) });
+    const page: RunsPage = await apiGet(`${workspacePath(workspaceId)}/runs?${query}`);
+    for (const r of page.items) if (r.state_kind === "terminal" && !ended.has(r.item_id)) ended.set(r.item_id, { ...r, project });
+    cursor = page.next_cursor;
+  } while (cursor !== null);
+  return { merged: window.merged, days: [...daily].reverse(), ended: [...ended.values()] };
+}

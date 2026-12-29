@@ -9,18 +9,17 @@ import { Loading } from "../components/ui/loading";
 import { Time } from "../components/ui/time";
 import { askCause, isYours, type Asks } from "../inbox/asks";
 import { ranked, useNow } from "../inbox/Inbox";
-import { settingsPages } from "../settings/pages";
 import type { Subscription } from "../settings/subscriptions-api";
 import { useKeptRead, type Kept } from "../shell/frame-reads";
 import { PageLink } from "../shell/NotFound";
-import { askPath, itemPath, screenPath } from "../shell/routes";
+import { askPath, itemPath, mergedPath, screenPath } from "../shell/routes";
 import { canRead, type ItemProject, type Session } from "../shell/session";
 import { SUBSCRIPTION_STATES, duration, stateWords } from "../words";
 import { MERGED_DAYS, MERGED_PROJECTS, RUNNING_SHOWN, readMerged, readRunning } from "./reads";
 
 const WAITING_SHOWN = 3;
 const PROVIDER = { claude: "Claude", codex: "Codex" };
-const QUIET = "text-sm text-slate-600 dark:text-slate-300";
+export const QUIET = "text-sm text-slate-600 dark:text-slate-300";
 
 export interface HomeProps {
   session: Session;
@@ -31,12 +30,14 @@ export interface HomeProps {
   projectsFailed: boolean;
   onRetryProjects: () => void;
   subscriptions: Kept<Subscription[]>;
+  /** Shows every project again, whatever the picker at the top of the frame says. */
+  onEveryProject: () => void;
   onOpen: (path: string) => void;
 }
 
 /** A card: loading until its read answers, and what a failed read could not say. What an earlier
  * read answered stays, with its age. */
-function ReadCard<T>({ title, what, read, children }: { title: string; what: string; read: Kept<T>; children: (value: T) => ReactNode }) {
+export function ReadCard<T>({ title, what, read, children }: { title: string; what: string; read: Kept<T>; children: (value: T) => ReactNode }) {
   return (
     <Card role="region" aria-label={title} className="min-w-0">
       <CardHeader className="pb-2">
@@ -58,7 +59,7 @@ function ReadCard<T>({ title, what, read, children }: { title: string; what: str
 }
 
 /** One line of a card, all of it the link. */
-const RowLink = ({ path, onOpen, children }: { path: string; onOpen: (path: string) => void; children: ReactNode }) => (
+export const RowLink = ({ path, onOpen, children }: { path: string; onOpen: (path: string) => void; children: ReactNode }) => (
   <li>
     <PageLink
       path={path}
@@ -69,7 +70,7 @@ const RowLink = ({ path, onOpen, children }: { path: string; onOpen: (path: stri
     </PageLink>
   </li>
 );
-const Named = ({ id, project, title }: { id: string; project: string; title: string }) => (
+export const Named = ({ id, project, title }: { id: string; project: string; title: string }) => (
   <>
     <span className="text-xs text-slate-500 dark:text-slate-400">
       <InertText value={id} /> · <InertText value={project} />
@@ -89,7 +90,7 @@ export function Home(props: HomeProps) {
   );
 }
 
-function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subscriptions, onOpen }: HomeProps) {
+function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subscriptions, onEveryProject, onOpen }: HomeProps) {
   const now = useNow();
   const ws = session.workspace_id;
   // The projects are read with each turn of the frame, and these with them.
@@ -122,7 +123,11 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
   const whom = canBeAsked ? "you" : "a person";
 
   const broken = (subscriptions.value ?? []).flatMap((s) => s.credentials.filter((c) => c.state !== "valid").map((c) => ({ ...c, provider: s.provider })));
-  const opensSubscriptions = settingsPages(session).some((p) => p.id === "subscriptions");
+  // Home counts over every project, so what it leads to in the Inbox shows every project too.
+  const openInbox = (path: string) => {
+    onEveryProject();
+    onOpen(path);
+  };
 
   return (
     <>
@@ -148,9 +153,9 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
                     ))}
                   </ul>
                 )}
-                {rows.length > WAITING_SHOWN && <PageLink path={screenPath("inbox")} onOpen={onOpen}>See them all in the Inbox</PageLink>}
+                {rows.length > WAITING_SHOWN && <PageLink path={screenPath("inbox")} onOpen={openInbox}>See them all in the Inbox</PageLink>}
                 {complete && rows.length === 0 && elsewhere > 0 && (
-                  <PageLink path={`${screenPath("inbox")}?mine=no`} onOpen={onOpen}>
+                  <PageLink path={`${screenPath("inbox")}?mine=no`} onOpen={openInbox}>
                     {elsewhere === 1 ? "1 ask waits" : `${elsewhere} asks wait`} on somebody else
                   </PageLink>
                 )}
@@ -180,8 +185,16 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
           </ReadCard>
         </>
       )}
-      {/* Shown only when there is something to say: while it loads there is no card to stand in for. */}
-      {(broken.length > 0 || subscriptions.failed !== null) && (
+      {/* The subscriptions are the workspace's: a person confined to one project is told whose they are.
+       * For anyone else there is no card once a read has said that every one is valid. */}
+      {session.project_id !== null ? (
+        <Card role="region" aria-label="Subscriptions" className="min-w-0">
+          <CardHeader className="pb-2">
+            <CardTitle>Subscriptions</CardTitle>
+          </CardHeader>
+          <CardContent>Set by the workspace's admins.</CardContent>
+        </Card>
+      ) : (subscriptions.value === null || subscriptions.failed !== null || broken.length > 0) && (
         <ReadCard title="Subscriptions" what="the subscriptions" read={subscriptions}>
           {() => (
             <>
@@ -194,11 +207,7 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
                   ))}
                 </ul>
               )}
-              {opensSubscriptions ? (
-                <PageLink path={screenPath("settings", "subscriptions")} onOpen={onOpen}>Open Subscriptions</PageLink>
-              ) : (
-                <p className={QUIET}>Set by the workspace's admins.</p>
-              )}
+              <PageLink path={screenPath("settings", "subscriptions")} onOpen={onOpen}>Open Subscriptions</PageLink>
             </>
           )}
         </ReadCard>
@@ -211,8 +220,7 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
             <>
               <ul className="flex flex-col gap-2">
                 {rows.map((r) => (
-                  // The project's Delivery view lists the merged items themselves.
-                  <RowLink key={r.project} path={`/console/v/delivery/${encodeURIComponent(r.project)}`} onOpen={onOpen}>
+                  <RowLink key={r.project} path={mergedPath(r.project)} onOpen={onOpen}>
                     <span className="flex items-center justify-between gap-3">
                       <InertText value={r.project} />
                       <span className="shrink-0 text-lg font-semibold">{r.merged}</span>

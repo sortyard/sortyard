@@ -122,7 +122,7 @@ export interface Kept<T> {
   value: T | null;
   at: number | null;
   failed: unknown;
-  /** Reads it again at once. */
+  /** Reads it again at once. What an earlier read answered is still said to be old until it answers. */
   retry: () => void;
 }
 const NOT_KEPT = { value: null, at: null, failed: null };
@@ -135,7 +135,7 @@ export function useKeptRead<T>(read: (() => Promise<T>) | null, key: string, tur
     else if (!(r.error instanceof Unauthorized)) setKept((k) => ({ ...k, failed: r.error }));
   });
   const retry = () => {
-    setKept((k) => ({ ...k, failed: null }));
+    setKept((k) => (k.value === null ? { ...k, failed: null } : k));
     setAttempt((n) => n + 1);
   };
   return { ...kept, retry };

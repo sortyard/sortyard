@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { Home } from "../home/Home";
+import { MergedPage } from "../home/MergedPage";
 import { AskPage } from "../inbox/AskPage";
 import { useAsks } from "../inbox/asks";
 import { keepOwnDrafts } from "../inbox/drafts";
@@ -171,7 +172,7 @@ export function Shell({
   const viewsSettled = listed !== null || viewsFailed || !reader;
 
   // A fixed screen's own address, an item's, and one that can name nothing, are settled without the views.
-  // Otherwise `/v/<view_id>` opens that view, and a saved view's route (`/settings`, `/`) opens that
+  // Otherwise `/v/<view_id>` opens that view, and a saved view's route (`/settings`) opens that
   // view before a fixed screen of the same path. The address alone decides, never how it was reached.
   const reserved = route.bad || route.bindLink === true || route.own === true || route.item !== undefined;
   // `notify/<id>` (a bind link from a notification) is built in: no saved view's route takes it.
@@ -189,7 +190,7 @@ export function Shell({
   // What a role the frame reads nothing for may open: Home, an item, and Settings > Me. Any other
   // page is denied to it, a shipped view's own route included; an address that names none is unknown
   // to it as to anyone.
-  const denied = !reader && !route.bad && !route.bindLink && screen !== "overview" && page !== "me" && itemId === undefined && (!unknown || isKnownViewPath(route.segments));
+  const denied = !reader && !route.bad && !route.bindLink && (screen !== "overview" || route.merged !== undefined) && page !== "me" && itemId === undefined && (!unknown || isKnownViewPath(route.segments));
   // Without the list of views, an address may be one of theirs: that is what is said, not that it is no page.
   const unlisted = unknown && !route.bad && reader && listed === null;
   const notFound = unknown && !unlisted && !denied;
@@ -302,6 +303,8 @@ export function Shell({
       ? [{ label: SCREEN_LABELS.settings, open: () => openScreen("settings") }, { label: SETTINGS_PAGES.find((p) => p.id === page)?.label ?? page }]
       : askId !== undefined
         ? [{ label: SCREEN_LABELS.inbox, open: () => openScreen("inbox") }, { label: "Ask" }]
+        : screen === "overview" && route.merged !== undefined
+          ? [{ label: SCREEN_LABELS.overview, open: () => openScreen("overview") }, { label: "Merged" }]
         : screen
           ? [{ label: SCREEN_LABELS[screen] }]
           : itemId !== undefined
@@ -497,6 +500,8 @@ export function Shell({
               </div>
             ) : page ? (
               <Settings {...me} page={page} onPage={(id) => openScreen("settings", id)} />
+            ) : route.merged !== undefined ? (
+              <MergedPage key={`${workspace} ${route.merged}`} session={session} project={route.merged} tick={tick} onOpen={open} />
             ) : (
               <Home
                 session={session}
@@ -505,6 +510,7 @@ export function Shell({
                 projectsFailed={projectsFailed}
                 onRetryProjects={() => setProjectsAttempt((n) => n + 1)}
                 subscriptions={subscriptions}
+                onEveryProject={() => pick("")}
                 onOpen={open}
               />
             )}

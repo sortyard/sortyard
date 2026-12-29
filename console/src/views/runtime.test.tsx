@@ -226,7 +226,7 @@ describe("a view's bindings", () => {
     await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/history"));
   });
 
-  test("a saved route beats a fixed screen but never /v/<id>; a saved view at / leaves the fixed screens reachable", async () => {
+  test("a saved route beats a fixed screen but never /v/<id>, nor Home at /", async () => {
     const at = (id: string, route: string) => ({ id, title: id, spec: { route, a2ui: [create, components()], bindings: [] } });
     const saved = [at("mysettings", "/settings"), at("vboard", "/v/board"), at("board", "/board"), at("home", "/")];
     const fn = mockApi(VIEW, (u) => {
@@ -246,11 +246,13 @@ describe("a view's bindings", () => {
     cleanup();
     history.replaceState(null, "", "/console/");
     render(<App />);
-    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/home"));
     const nav = await screen.findByRole("navigation", { name: "Main" });
-    await act(async () => void (within(nav).getByText("Home") as HTMLButtonElement).click());
+    const view = await within(nav).findByText("home");
     expect(within(nav).getByText("Home").getAttribute("aria-current")).toBe("page");
-    expect(document.getElementById("view-home")).toBeNull();
+    expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/home");
+    // The view is still reached, at its own address.
+    fireEvent.click(view);
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/home"));
   });
 
   test("/console/v/<view_id> opens its view while the navigation's list is still loading", async () => {

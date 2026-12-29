@@ -125,15 +125,21 @@ holds the registry and the schema equal.
   what an earlier read answered stays, with its age). Running now and Merged read by project, so
   they, and Waiting on you, also need `listItemProjects`:
   - **Waiting on you:** how many asks have the person's role in `asked`, and the first three in the
-    Inbox's order, each a link to its ask. It is the frame's own read of the asks. A viewer is never
+    Inbox's order, each a link to its ask. Its links to the Inbox set the picker back to every
+    project, so the Inbox shows what was counted. It is the frame's own read of the asks. A viewer is never
     asked: their card, "Waiting on a person", has every ask.
   - **Running now:** the five newest open stays in work (`listRuns`, `open=true`: state kind `work`,
     not owned by a person), each a link to its item. Only a project that `listItemProjects` counts
     work for is read, page by page until as many are found.
-  - **Subscriptions:** only when one is not `valid` (or they cannot be read), naming it and its state.
-    A person confined to one project reads "Set by the workspace's admins." in place of the link.
+  - **Subscriptions:** only when one is not `valid` (or while that is not known: loading, or a failed
+    read), naming it and its state. A person confined to one project always has the card, and it
+    says only "Set by the workspace's admins."
   - **Merged, last 7 days:** one number per project (`getItemThroughput`, UTC days), for the ten with
-    the most open items, each a link to the project's Delivery view.
+    the most open items, each a link to the project's merges
+    ([`MergedPage`](../../../console/src/home/MergedPage.tsx), `/console/v/-/home/merged/<project>`):
+    the same read's number, day by day, and every item that ended since that window began
+    (`listRuns`, `open=true`, `since`), with its state. The API does not say which names of an adopted
+    table mean merged, so an item that ended in such a state is "Ended" there.
   - With no open ask and nothing in work, the first two cards are one line: "Nothing is running and
     nothing waits on you." A role the API refuses these reads is told so, and nothing is read.
   - Not there yet: the Setup checklist and the One owner card.
@@ -202,13 +208,13 @@ holds the registry and the schema equal.
   and at most its project) are not in the list: they are linked above the open item's page. This
   settles the "Not verified" on [component 11](../components/11-user-interface.md).
 - **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): a fixed screen's own address is
-  under `/console/v/-/` (`home`, `views`, `settings/<page>`), which no saved view can take
+  under `/console/v/-/` (`home`, `home/merged/<project>`, `views`, `settings/<page>`), which no saved view can take
   (no view's id is `-`), `/console/items/<id>` and its `/log` are the Item screen's, `/console/inbox`
-  and `/console/inbox/<item_id>` are the Inbox's, and
+  and `/console/inbox/<item_id>` are the Inbox's, `/console/` is Home's, and
   `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
   view routes, a literal segment beating a parameter
   ([`viewTarget`](../../../console/src/views/runtime.ts#L112)), and then against the fixed screens:
-  `/console/`, `/console/views`, `/console/settings/<page>` and the same screens
+  `/console/views`, `/console/settings/<page>` and the same screens
   under `/console/-/` (their own address before) open them unless a
   saved view's route takes the path. The address alone decides what opens. The addresses from before
   the frame still open (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`).
