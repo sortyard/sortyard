@@ -252,7 +252,7 @@ test("a failed project list shows unavailable with Retry, keeping the token", as
   await screen.findByText("Sortyard is not answering.");
   expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
   mockApi();
-  fireEvent.click(screen.getByText("Retry"));
+  fireEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(screen.queryByText("Sortyard is not answering.")).toBeNull());
   expect(screen.getByText("p1")).toBeTruthy();
 });
@@ -313,7 +313,7 @@ test("following an internal link opens its view, and an unknown route is reporte
   expect(screen.queryByRole("heading", { name: "Page view body" })).toBeNull();
   window.location.hash = "#/overview";
   fireEvent(window, new HashChangeEvent("hashchange"));
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText("There is no page at this address.")).toBeNull();
   window.location.hash = "";
 });
 
@@ -341,7 +341,7 @@ test("going Home from a malformed fragment clears its no-view state", async () =
   fireEvent.click(screen.getByRole("link", { name: "Go to Home" }));
   // A hashchange still queued from setting the fragment arrives after the choice.
   fireEvent(window, new HashChangeEvent("hashchange"));
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText("There is no page at this address.")).toBeNull();
   expect(screen.getByRole("button", { name: "Home" }).getAttribute("aria-current")).toBe("page");
   window.location.hash = "";
 });
@@ -386,7 +386,7 @@ test("a Table row link under /overview keeps the Overview, not an item destinati
   fireEvent(window, new HashChangeEvent("hashchange"));
   await waitFor(() => expect(screen.getByRole("region", { name: "Home" })).toBeTruthy());
   expect(screen.queryByRole("heading", { name: /Item p1/ })).toBeNull();
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText("There is no page at this address.")).toBeNull();
   window.location.hash = "";
 });
 

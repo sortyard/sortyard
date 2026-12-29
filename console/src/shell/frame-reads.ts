@@ -122,14 +122,23 @@ export interface Kept<T> {
   value: T | null;
   at: number | null;
   failed: unknown;
+  /** Reads it again at once. What an earlier read answered is still said to be old until it answers. */
+  retry: () => void;
 }
-export function useKeptRead<T>(read: () => Promise<T>, key: string, turn: unknown): Kept<T> {
-  const [kept, setKept] = useState<Kept<T>>({ value: null, at: null, failed: null });
-  useRead(read, key, turn, (r) => {
-    if (r && "value" in r) setKept({ value: r.value, at: Date.now(), failed: null });
-    else if (r && !(r.error instanceof Unauthorized)) setKept((k) => ({ ...k, failed: r.error }));
+const NOT_KEPT = { value: null, at: null, failed: null };
+export function useKeptRead<T>(read: (() => Promise<T>) | null, key: string, turn: unknown): Kept<T> {
+  const [kept, setKept] = useState<Omit<Kept<T>, "retry">>(NOT_KEPT);
+  const [attempt, setAttempt] = useState(0);
+  useRead(read, `${key} ${attempt}`, turn, (r) => {
+    if (r === null) setKept(NOT_KEPT);
+    else if ("value" in r) setKept({ value: r.value, at: Date.now(), failed: null });
+    else if (!(r.error instanceof Unauthorized)) setKept((k) => ({ ...k, failed: r.error }));
   });
-  return kept;
+  const retry = () => {
+    setKept((k) => (k.value === null ? { ...k, failed: null } : k));
+    setAttempt((n) => n + 1);
+  };
+  return { ...kept, retry };
 }
 
 /** The latest answer of a read; null until it answers, and after it fails. */
@@ -142,12 +151,13 @@ function useQuietRead<T>(read: (() => Promise<T>) | null, key: string, turn: unk
 export const useDrain = (workspaceId: string, on: boolean, tick: number): Drain | null =>
   useQuietRead(on ? () => apiGet<Drain>(`${ws(workspaceId)}/drain`) : null, workspaceId, tick);
 
-export const useSubscriptions = (workspaceId: string, on: boolean, tick: number): Subscription[] | null =>
-  useQuietRead(
+export const useSubscriptions = (workspaceId: string, on: boolean, tick: number): Kept<Subscription[]> =>
+  useKeptRead(
     on
       ? async () => {
           const { items } = await apiGet<{ items: Subscription[] }>(`${ws(workspaceId)}/subscriptions`);
-          return Array.isArray(items) ? items : null;
+          if (!Array.isArray(items)) throw new TypeError("no list of subscriptions");
+          return items;
         }
       : null,
     workspaceId,

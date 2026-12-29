@@ -36,7 +36,8 @@ export function useNow(): Date {
   return now;
 }
 
-const ranked = (a: Ask, b: Ask) => b.held - a.held || Date.parse(a.entered_at) - Date.parse(b.entered_at) || a.item_id.localeCompare(b.item_id);
+/** What holds up most first, then the oldest. */
+export const ranked = (a: Ask, b: Ask) => b.held - a.held || Date.parse(a.entered_at) - Date.parse(b.entered_at) || a.item_id.localeCompare(b.item_id);
 
 function Row({ ask, project, session, now, onOpen }: { ask: Ask; project: string; session: Session; now: Date; onOpen: (path: string) => void }) {
   const left = defaultWords(ask.deadline, now);

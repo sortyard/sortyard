@@ -6,7 +6,7 @@
 The console is a React single-page app the API process serves under `/console/`. Most of what it
 shows is **views**: a view is a route, a list of A2UI v1.0 messages that build a surface from
 Sortyard's own component catalog, and **bindings** that fill the surface's data model from GET
-operations of the API. Nine views ship in the package. The frame, the Inbox with an ask's page, the
+operations of the API. Nine views ship in the package. The frame, Home, the Inbox with an ask's page, the
 Item screen and the settings pages are hand-built; only an ask's page and the settings pages write.
 The **concierge** is the vision's agent that answers people
 and routine stops on every surface, only through the API; there is no code for it. See
@@ -119,7 +119,30 @@ holds the registry and the schema equal.
   theme, Sign out; also Settings > Me). Dark is the default theme. A role the API refuses the
   console's reads (any but admin, operator and viewer) is offered Home and Settings > Me only, and
   the frame reads nothing for it ([`canRead`](../../../console/src/shell/session.ts)).
-- **Home** is still the Overview fixed screen: it gets its own screen in its own change.
+- **Home** ([`Home`](../../../console/src/home/Home.tsx), `/console/`), live since the rework's fourth
+  change: a fixed screen that only reads, over all the projects the person may read, whatever the
+  picker says. Its cards, in this order, each load and fail alone ("Could not read …" with Retry;
+  what an earlier read answered stays, with its age). Running now and Merged read by project, so
+  they, and Waiting on you, also need `listItemProjects`:
+  - **Waiting on you:** how many asks have the person's role in `asked`, and the first three in the
+    Inbox's order, each a link to its ask. Its links to the Inbox set the picker back to every
+    project, so the Inbox shows what was counted. It is the frame's own read of the asks. A viewer is never
+    asked: their card, "Waiting on a person", has every ask.
+  - **Running now:** the five newest open stays in work (`listRuns`, `open=true`: state kind `work`,
+    not owned by a person), each a link to its item. Only a project that `listItemProjects` counts
+    work for is read, page by page until as many are found.
+  - **Subscriptions:** only when one is not `valid` (or while that is not known: loading, or a failed
+    read), naming it and its state. A person confined to one project always has the card, and it
+    says only "Set by the workspace's admins."
+  - **Merged, last 7 days:** one number per project (`getItemThroughput`, UTC days), for the ten with
+    the most open items, each a link to the project's merges
+    ([`MergedPage`](../../../console/src/home/MergedPage.tsx), `/console/v/-/home/merged/<project>`):
+    the same read's number, day by day, and every item that ended since that window began
+    (`listRuns`, `open=true`, `since`), with its state. The API does not say which names of an adopted
+    table mean merged, so an item that ended in such a state is "Ended" there.
+  - With no open ask and nothing in work, the first two cards are one line: "Nothing is running and
+    nothing waits on you." A role the API refuses these reads is told so, and nothing is read.
+  - Not there yet: the Setup checklist and the One owner card.
 - **The Inbox** ([`Inbox`](../../../console/src/inbox/Inbox.tsx), `/console/inbox`), live since the
   rework's second change: the open asks of every project the person may read, the one that holds up
   most items first, then the oldest. A row has the item, its cause in words, how many items it
@@ -185,13 +208,13 @@ holds the registry and the schema equal.
   and at most its project) are not in the list: they are linked above the open item's page. This
   settles the "Not verified" on [component 11](../components/11-user-interface.md).
 - **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): a fixed screen's own address is
-  under `/console/v/-/` (`home`, `views`, `settings/<page>`), which no saved view can take
+  under `/console/v/-/` (`home`, `home/merged/<project>`, `views`, `settings/<page>`), which no saved view can take
   (no view's id is `-`), `/console/items/<id>` and its `/log` are the Item screen's, `/console/inbox`
-  and `/console/inbox/<item_id>` are the Inbox's, and
+  and `/console/inbox/<item_id>` are the Inbox's, `/console/` is Home's, and
   `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
   view routes, a literal segment beating a parameter
   ([`viewTarget`](../../../console/src/views/runtime.ts#L112)), and then against the fixed screens:
-  `/console/`, `/console/views`, `/console/settings/<page>` and the same screens
+  `/console/views`, `/console/settings/<page>` and the same screens
   under `/console/-/` (their own address before) open them unless a
   saved view's route takes the path. The address alone decides what opens. The addresses from before
   the frame still open (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`).
@@ -212,8 +235,6 @@ holds the registry and the schema equal.
   ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L189)), again every `refresh_seconds`
   (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L265)). A failed binding shows
   its error in place; the others render. It only ever calls `apiGet`.
-- **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
-  workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
 - **Settings** ([`Settings.tsx`](../../../console/src/settings/Settings.tsx)), each page at its own
   address: Providers, Subscriptions, API keys, Workflows, Notifications, Access, Me, and Usage (read only: whether each model account has room,
   and what each project used, from `listCredentials` and `getUsage`). With an ask's answer, these are the console's only writes (`apiSend`:
@@ -399,7 +420,7 @@ open (SORTYARD-307).
 
 ## Built vs designed
 
-**Built:** the console shell, sign-in screen, the Inbox and an ask's page, settings pages, nine views, the catalog, both view
+**Built:** the console shell, sign-in screen, Home, the Inbox and an ask's page, settings pages, nine views, the catalog, both view
 checks, `listViews` and `getView`, single-page serving.
 
 **Designed only:**

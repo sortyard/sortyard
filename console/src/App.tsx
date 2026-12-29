@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { resetCredentials } from "./settings/credential-store";
 import { resetProviders } from "./settings/provider-store";
-import { Overview } from "./shell/Overview";
 import { Shell, initialTheme } from "./shell/Shell";
 import { SignIn } from "./shell/SignIn";
 import { Unavailable } from "./shell/Unavailable";
@@ -29,7 +28,7 @@ type Phase = "checking" | "unavailable" | "in" | "out";
 
 const EXPIRED = "You were signed out. Sign in and you will be back where you were.";
 
-// The frame: sign-in (a fixed, hand-built screen), then the shell around the Overview, an A2UI surface.
+// The frame: sign-in (a fixed, hand-built screen), then the shell.
 // A person signs in through the identity provider: the API holds the session as an HttpOnly
 // cookie, and the startup check finds it (a 401 there is simply "not signed in"). A break-glass
 // API token, when one is entered, is used instead.
@@ -173,9 +172,5 @@ export function App() {
   if (phase === "checking") return <Unavailable key={attempt} loading onRetry={retry} onSignOut={signOut} />;
   if (phase === "unavailable") return <Unavailable key={attempt} onRetry={retry} onSignOut={signOut} />;
   if (phase === "out" || !session) return <SignIn onSubmit={signIn} onProvider={() => (leaving.current ? leavePlace() : rememberPlace())} error={error} />;
-  return (
-    <Shell session={session} onSignOut={signOut}>
-      <Overview session={session} />
-    </Shell>
-  );
+  return <Shell session={session} onSignOut={signOut} />;
 }

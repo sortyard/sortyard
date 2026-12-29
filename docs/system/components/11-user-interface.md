@@ -31,6 +31,9 @@ only through the API: the console has no back door to the database.
 - **View API:** `listViews`, `getView`. A stored view with a built-in's id replaces it. There is
   no write operation for views; the tables `console_view` and `console_view_version` exist but
   nothing writes them.
+- **Home** (hand-built, reads only): what waits on the person, what runs, the subscriptions that are
+  not valid and what was merged in the last 7 days
+  ([15](../subsystems/15-console-concierge-views.md)).
 - **Settings pages** (hand-built, never generated): Providers, Subscriptions (sign-in), API
   keys (write-only, admin), Workflows (read, check, adopt definitions), Usage (read only)
   ([`console/src/settings`](../../../console/src/settings)).
