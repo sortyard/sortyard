@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { Home } from "../home/Home";
 import { AskPage } from "../inbox/AskPage";
 import { useAsks } from "../inbox/asks";
 import { keepOwnDrafts } from "../inbox/drafts";
@@ -144,11 +145,9 @@ function MeMenu(props: MeProps) {
 export function Shell({
   session,
   onSignOut,
-  children,
 }: {
   session: Session;
   onSignOut: () => void;
-  children?: ReactNode;
 }) {
   const workspace = session.workspace_id;
   // What somebody else typed in this browser and never sent is gone, whatever page opens.
@@ -369,7 +368,7 @@ export function Shell({
         <Banners
           session={session}
           drain={drain}
-          subscriptions={subscriptions}
+          subscriptions={subscriptions.failed === null ? subscriptions.value : null}
           onSubscriptions={settingsPages(session).some((p) => p.id === "subscriptions") ? () => openScreen("settings", "subscriptions") : undefined}
         />
         <header className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-200 bg-white px-3 py-2 md:px-6 dark:border-slate-700 dark:bg-slate-800">
@@ -499,7 +498,15 @@ export function Shell({
             ) : page ? (
               <Settings {...me} page={page} onPage={(id) => openScreen("settings", id)} />
             ) : (
-              children
+              <Home
+                session={session}
+                asks={asks}
+                projects={projects}
+                projectsFailed={projectsFailed}
+                onRetryProjects={() => setProjectsAttempt((n) => n + 1)}
+                subscriptions={subscriptions}
+                onOpen={open}
+              />
             )}
           </section>
         </main>

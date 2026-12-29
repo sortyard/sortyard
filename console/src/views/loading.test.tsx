@@ -1,7 +1,9 @@
 // What a view says before it knows: Loading until a binding's first answer, the empty text only for
-// an answer that is empty, a long list's rows page by page, and no row lost to a refresh.
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+// an answer that is empty, a long list's rows page by page, and no row lost to a refresh. And Home,
+// whose cards each say what they know.
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { App } from "../App";
 import { CATALOG_ID } from "../catalog/registry";
 import { ViewPage } from "./ViewPage";
 import { routeParamNames } from "./runtime";
@@ -300,4 +302,80 @@ describe("CASE 4: during a refresh", () => {
     expect(seen).toEqual([]);
     expect(screen.queryByRole("button", { name: /Load/ })).toBeNull();
   });
+});
+
+test("CASE 1-3: Home shows what waits, runs, needs a sign-in and was merged, each leading to it; a card that fails says so alone; with nothing open it says so", async () => {
+  const at = new Date(Date.now() - 12 * 60_000).toISOString();
+  const ask = (item_id: string, title: string, held: number, asked = ["operator"]) => ({ item_id, title, held, held_ids: [], asked, answers: ["direct"], blockers: [], cause: "stuck", stop_cause: "stuck", state: "escalated", entered_at: at, stay_entered_at: at, deadline: null, acting: "person-must-answer" });
+  const stay = (item_id: string, title: string, state: string, state_kind: string, owner: string | null) => ({ item_id, title, state, state_kind, owner, sequence: 1, dispatch: 1, attempt: 1, entered_at: at, left_at: null, deadline: null });
+  const project = (project_id: string, asks: number, work: number) => ({ project_id, asks, counts: { queue: 0, work, need: asks, decision: 0, terminal: 1 } });
+  let projects = [project("p1", 5, 1), project("p2", 0, 0)];
+  let runsFail = false;
+  let state = "expired";
+  vi.stubGlobal("fetch", vi.fn(async (u: string) => {
+    const url = new URL(u, "http://console");
+    const path = url.pathname.replace("/v1/workspaces/ws-1", "");
+    const of = url.searchParams.get("project_id");
+    if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "operator", project_id: null, expires_at: "x" });
+    if (path === "/views") return Response.json({ items: [] });
+    if (path === "/item-projects") return Response.json({ items: projects });
+    if (path === "/projects/p1/asks") return Response.json({ asks: [ask("a1", "Least held up", 0), ask("a2", "Choose the queue", 9), ask("a3", "Third", 2), ask("a4", "Second", 3), ask("a5", "Not yours", 99, ["admin"])] });
+    if (path === "/runs" && runsFail) return Response.json({ detail: "down" }, { status: 503 });
+    // An ended item's last stay is open too.
+    if (path === "/runs" && of === "p1") return Response.json({ items: [stay("m1", "Merged already", "merged", "terminal", null), stay("r1", "Build the screen", "building", "work", "executor")], next_cursor: null });
+    if (path === "/subscriptions") return Response.json({ items: [{ provider: "claude", kind: "byos/claude", credentials: [{ name: "team", state, reason: null }, { name: "spare", state: "valid", reason: null }] }] });
+    if (path === "/item-throughput") return Response.json({ project_id: of, days: 7, window: { merged: of === "p1" ? 4 : 0 } });
+    return Response.json({ detail: "not served here" }, { status: 404 });
+  }));
+  const load = () => {
+    cleanup();
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+  };
+  const card = async (name: string) => within(await screen.findByRole("region", { name }));
+  const links = (c: Awaited<ReturnType<typeof card>>) => c.getAllByRole("link").map((a) => [a.textContent, a.getAttribute("href")]);
+  try {
+    // CASE 1.
+    load();
+    const waiting = await card("Waiting on you");
+    expect(await waiting.findByText("4 asks wait on you.")).toBeTruthy();
+    expect(links(waiting)).toEqual([
+      [expect.stringMatching(/Choose the queue.*The fixer said it is stuck\./), "/console/inbox/a2"],
+      [expect.stringMatching(/Second/), "/console/inbox/a4"],
+      [expect.stringMatching(/Third/), "/console/inbox/a3"],
+      ["See them all in the Inbox", "/console/inbox"],
+    ]);
+    const running = await card("Running now");
+    await running.findByRole("link");
+    expect(links(running)).toEqual([[expect.stringMatching(/Build the screen.*Building, for 12 min/), "/console/items/r1"]]);
+    const merged = await card("Merged, last 7 days");
+    await merged.findByText("4");
+    expect(links(merged)).toEqual([["p14", "/console/v/delivery/p1"], ["p20", "/console/v/delivery/p2"]]);
+    expect(merged.getByText(/Days are counted in UTC\./)).toBeTruthy();
+    const subscriptions = await card("Subscriptions");
+    expect(subscriptions.getByText("Claude, team").parentElement!.textContent).toContain("Not working: expired");
+    expect(subscriptions.queryByText(/spare/)).toBeNull();
+
+    // CASE 2.
+    runsFail = true;
+    state = "valid";
+    load();
+    const failed = await card("Running now");
+    expect(await failed.findByText("Could not read what is running.")).toBeTruthy();
+    expect(await (await card("Waiting on you")).findByText("4 asks wait on you.")).toBeTruthy();
+    expect(await (await card("Merged, last 7 days")).findByText("4")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Subscriptions" })).toBeNull();
+    runsFail = false;
+    fireEvent.click(failed.getByRole("button", { name: "Retry" }));
+    fireEvent.click(await failed.findByRole("link", { name: /Build the screen/ }));
+    expect(window.location.pathname).toBe("/console/items/r1");
+
+    // CASE 3.
+    projects = [project("p1", 0, 0)];
+    load();
+    expect(await screen.findByText("Nothing is running and nothing waits on you.")).toBeTruthy();
+    expect(await (await card("Merged, last 7 days")).findByText("4")).toBeTruthy();
+  } finally {
+    history.replaceState(null, "", "/");
+  }
 });

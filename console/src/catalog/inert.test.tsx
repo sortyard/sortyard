@@ -417,17 +417,6 @@ test("a rejected param leaves its valid siblings on the surface", () => {
   expect(r.container.querySelector("a")).toBeNull();
 });
 
-describe("the shipped App", () => {
-  test("renders its overview through the catalog", async () => {
-    const { Overview } = await import("../shell/Overview");
-    const { container } = render(
-      <Overview session={{ workspace_id: "<b>w</b>@here", role: "operator", project_id: null, expires_at: "" }} />,
-    );
-    expect(container.textContent).toContain("<b>w</b>@here");
-    expect(container.querySelector("b")).toBeNull();
-  });
-});
-
 // A malformed Link param (null, a scalar, a list) renders the Link's literal fallback and never
 // makes the processor discard the surface: the valid sibling still shows.
 describe("a rejected Link param does not blank the surface", () => {
