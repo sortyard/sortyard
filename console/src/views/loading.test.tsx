@@ -332,11 +332,11 @@ test("CASE 1-3: Home shows what waits, runs, needs a sign-in and was merged, eac
     if (path === "/item-projects") return Response.json({ items: projects });
     if (path === "/projects/p1/asks") return Response.json({ asks: [ask("a1", "Least held up", 0), ask("a2", "Choose the queue", 9), ask("a3", "Third", 2), ask("a4", "Second", 3), ask("a5", "Not yours", 99, ["admin"])] });
     if (path === "/runs" && runsFail) return Response.json({ detail: "down" }, { status: 503 });
-    // An ended item's last stay is open too.
-    if (path === "/runs" && of === "p1") return Response.json({ items: [stay("m1", "Merged already", "landed", "terminal", null), stay("r1", "Build the screen", "building", "work", "executor")], next_cursor: null });
+    // An ended item's last stay is open too. m3 was merged after the throughput was read.
+    if (path === "/runs" && of === "p1") return Response.json({ items: [stay("m3", "Merged since", "merged", "terminal", null), stay("m2", "Dropped", "abandoned", "terminal", null), stay("m1", "Merged already", "landed", "terminal", null), stay("r1", "Build the screen", "building", "work", "executor")], next_cursor: null });
     if (path === "/subscriptions") await subscriptionsAnswer;
     if (path === "/subscriptions") return Response.json({ items: [{ provider: "claude", kind: "byos/claude", credentials: [{ name: "team", state, reason: null }, { name: "spare", state: "valid", reason: null }] }] });
-    if (path === "/item-throughput") return Response.json({ project_id: of, days: 7, window_start: `${today}T00:00:00+00:00`, window: { merged: of === "p1" ? 4 : 0 }, daily: [{ date: today, merged: of === "p1" ? 4 : 0 }] });
+    if (path === "/item-throughput") return Response.json({ project_id: of, days: 7, window_start: `${today}T00:00:00+00:00`, window: { merged: of === "p1" ? 4 : 0 }, daily: [{ date: today, merged: of === "p1" ? 4 : 0 }], ended: of === "p1" ? [{ item_id: "m1", merged: true }, { item_id: "m2", merged: false }] : [] });
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
   const load = () => {
@@ -360,7 +360,7 @@ test("CASE 1-3: Home shows what waits, runs, needs a sign-in and was merged, eac
       [expect.stringMatching(/Choose the queue.*The fixer said it is stuck\./), "/console/inbox/a2"],
       [expect.stringMatching(/Second/), "/console/inbox/a4"],
       [expect.stringMatching(/Third/), "/console/inbox/a3"],
-      ["See them all in the Inbox", "/console/inbox"],
+      ["See them all in the Inbox", "/console/inbox?project="],
     ]);
     const running = await card("Running now");
     await running.findByRole("link");
@@ -376,13 +376,24 @@ test("CASE 1-3: Home shows what waits, runs, needs a sign-in and was merged, eac
     fireEvent.click(merged.getByRole("link", { name: /p1/ }));
     expect(await screen.findByText("4 items were merged.")).toBeTruthy();
     expect(within(screen.getByRole("list", { name: "Merged by day" })).getByText(today).parentElement!.textContent).toBe(`${today}4`);
-    expect(within(screen.getByRole("list", { name: "Items that ended" })).getByRole("link", { name: /Merged already/ }).getAttribute("href")).toBe("/console/items/m1");
+    // Which items the number counts is said, and one merged after it was read is not listed.
+    expect(links(within(screen.getByRole("list", { name: "Items that ended" })))).toEqual([
+      [expect.stringMatching(/Dropped.*Ended, /), "/console/items/m2"],
+      [expect.stringMatching(/Merged already.*Merged, /), "/console/items/m1"],
+    ]);
     fireEvent.click(screen.getByRole("button", { name: "Back to Home" }));
     fireEvent.click(await screen.findByRole("link", { name: /Choose the queue/ }));
     expect(await screen.findByText("How should it go on?")).toBeTruthy();
     expect(await screen.findByRole("button", { name: "Give direction" })).toBeTruthy();
     load();
     fireEvent.click(await screen.findByRole("link", { name: "See them all in the Inbox" }));
+    expect(within(await screen.findByRole("list", { name: "Asks" })).getAllByRole("link")).toHaveLength(4);
+    // The same address opened directly, with a project picked, shows every project's asks too.
+    const everyAsk = window.location.pathname + window.location.search;
+    cleanup();
+    sessionStorage.setItem("sortyard.project", "p2");
+    history.replaceState(null, "", everyAsk);
+    render(<App />);
     expect(within(await screen.findByRole("list", { name: "Asks" })).getAllByRole("link")).toHaveLength(4);
 
     // CASE 2.

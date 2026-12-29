@@ -36,6 +36,13 @@ export const itemPath = (id: string, tab: ItemTab = "timeline"): string =>
 export const mergedPath = (project: string): string => `${screenPath("overview")}/${MERGED}/${encodeURIComponent(project)}`;
 /** One item's ask, under the Inbox. */
 export const askPath = (id: string): string => `${screenPath("inbox")}/${encodeURIComponent(id)}`;
+/** The Inbox over every project, whatever the project picker says: what Home counts. */
+export const everyAskPath = (mine = true): string => `${screenPath("inbox")}?${mine ? "" : "mine=no&"}project=`;
+/** The address open now is such an Inbox. */
+export const isEveryAsk = (): boolean => {
+  const { fixed, ask } = routeFromHash();
+  return fixed === "inbox" && ask === undefined && new URLSearchParams(window.location.search).get("project") === "";
+};
 // `notify/<notification id>`: a bind link from a notification (redeemBindingLink).
 const NOTIFY_ROUTE = "notify";
 export interface Route {
