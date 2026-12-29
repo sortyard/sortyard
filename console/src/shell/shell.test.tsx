@@ -475,6 +475,10 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
   let answerAsks = () => {};
   const asked = new Promise<void>((r) => (answerAsks = r));
   let p2Reads = 0;
+  const ask = (id: string) => ({
+    item_id: id, title: `Ask ${id}`, state: "escalated", reason: null, entered_at: "2026-12-20T14:02:00Z", asked: ["operator"], held: 0, held_ids: [],
+    blockers: [], deadline: null, cause: "stuck", answers: ["direct"], acting: "person-must-answer",
+  });
   const api = vi.fn(async (url: string) => {
     const path = String(url).replace("/v1/workspaces/ws-1", "");
     if (url === "/v1/session") return Response.json({ ...SESSION, role, on_behalf_of: { kind: "human", id: "Ada" } });
@@ -484,7 +488,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     const asks = /^\/projects\/(p1|p2)\/asks$/.exec(path);
     // The Inbox count needs every project's answer: p2's first comes late, and a later one never.
     if (asks?.[1] === "p2") await (p2Reads++ === 0 ? asked : new Promise(() => {}));
-    if (asks) return Response.json({ asks: asks[1] === "p1" ? [{}, {}] : [{}] });
+    if (asks) return Response.json({ asks: (asks[1] === "p1" ? ["a", "b"] : ["c"]).map(ask) });
     const view = VIEWS.find((v) => path === `/views/${v.id}`);
     return view ? Response.json(view) : Response.json({}, { status: 404 });
   });
@@ -529,13 +533,13 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       const inbox = await bar.findByRole("button", { name: "Inbox 3 waiting" });
       for (let e: Element | null = within(inbox).getByText("3"); e; e = e.parentElement) expect(`${getComputedStyle(e).display} ${getComputedStyle(e).visibility}`).not.toMatch(/none|hidden/);
       fireEvent.click(inbox);
-      expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
+      expect((await screen.findAllByRole("link", { name: /Ask [abc]/ })).length).toBe(3);
     });
     // The address alone names the screen: loaded again it is the Inbox, though a saved view has /inbox.
-    await at(address());
-    expect(await screen.findByRole("heading", { name: "Decisions" })).toBeTruthy();
-    let nav = await at("/console/inbox");
-    expect(await screen.findByRole("heading", { name: "Mail body" })).toBeTruthy();
+    expect(address()).toBe("/console/inbox");
+    let nav = await at(address());
+    expect(await screen.findByRole("heading", { name: "Inbox" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Mail body" })).toBeNull();
     // Nor does Home's own address take one of a saved view's.
     fireEvent.click(nav.getByRole("button", { name: "Home" }));
     await at(address());

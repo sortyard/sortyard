@@ -886,6 +886,7 @@ def local_reasons(spec: Mapping[str, Any], table: StateTable | None) -> list[str
 DESIGN_KEY = "design"
 #: And the one the non-code workflow alone writes (sy-noncode-route).
 DELIVERABLE_KEY = "deliverable"
+RESERVED_KEYS = (DESIGN_KEY, DELIVERABLE_KEY)
 #: The bounds of a design (SY-DEC-046): each text, each list, and the whole, as JSON.
 DESIGN_TEXT, DESIGN_LIST, DESIGN_BYTES = 2000, 40, 32768
 

@@ -1,7 +1,7 @@
 # Task tracker: items, lanes, asks
 
 **Checked against:** sortyard `10397b99` (main, 2026-12-11). **Components:** [9. API control plane](../components/09-api-control-plane.md) (part), [12. Planner](../components/12-planner.md) (part)
-**State:** built for backlog entries, items, the queue, open asks and person answers; the asks inbox (SORTYARD-340) is designed only.
+**State:** built for backlog entries, items, the queue, open asks and person answers; the console's Inbox answers them; typed asks (SORTYARD-340) are designed only.
 
 Sortyard's own record of work. A **backlog entry** is a spec written down but not admitted. An
 **item** is admitted work that one durable workflow runs to an end. **Lanes** say where items
@@ -80,7 +80,7 @@ An item whose id is a filed finding's backlog entry must be admitted through tha
 
 | Operation | Handler | What it answers |
 |---|---|---|
-| [listItemProjects](../../../spec/openapi.json#L15718) | [`list_item_projects`](../../../src/sortyard/api/handlers.py#L1549) | projects with items, counts by state kind; the console's project picker |
+| [listItemProjects](../../../spec/openapi.json#L15718) | [`list_item_projects`](../../../src/sortyard/api/handlers.py#L1549) | projects with items, counts by state kind and how many open asks each has; the console's project picker |
 | [listItems](../../../spec/openapi.json#L16195) | [`list_items`](../../../src/sortyard/api/handlers.py#L1516) | every item of a project, ended ones too, in creation order, paged, filter `state_kind` |
 | [getProjectQueue](../../../spec/openapi.json#L15849) | [`get_project_queue`](../../../src/sortyard/api/handlers.py#L1245) | items not done, in link order ([`ledger.queue`](../../../src/sortyard/kernel/ledger.py#L277)) |
 | [getPickupPreview](../../../spec/openapi.json#L7674) | [`get_pickup_preview`](../../../src/sortyard/api/handlers.py#L1362) | the next claims and a reason per queued item (`eligible`, `held-dependency`, `held-ended-blocker`, `lane-full`, `lane-not-run`) |
@@ -93,7 +93,9 @@ An item whose id is a filed finding's backlog entry must be admitted through tha
 grooming-agent; [`list_project_asks`](../../../src/sortyard/api/handlers.py#L1252)) answers a
 project's open asks from [`asks.open_asks`](../../../src/sortyard/kernel/asks.py#L182). Each ask
 carries `item_id`, `title`, `state`, `reason`, `entered_at`, `asked` (who is asked), `held` and
-`held_ids` (items of the project that wait on it, transitively), `blockers`, and `cause` plus
+`held_ids` (items of the project that wait on it, transitively), `blockers`, `deadline` (when its default
+answer applies; null when none does), `stay_entered_at` (the item's stay it was read in), `stop_cause` (why
+it stopped, where `cause` is only the limit whose answers it takes), and `cause` plus
 `answers` from the item's pinned table ([`ask_questions`](../../../src/sortyard/api/handlers.py#L1477)).
 Promise: ranked by `held` (most first), then by how long it has waited, then by id
 ([asks.py](../../../src/sortyard/kernel/asks.py#L218)).
@@ -311,8 +313,8 @@ stateDiagram-v2
 - **Other subsystems** write here through the same functions: the findings filer files open
   findings of merged items as entries; the red-main observer admits triage items; a `defer`
   answer admits a follow-up item.
-- **The console** reads items, backlog and asks; it cannot answer an ask (it sends no
-  `requestItemChange`; see [15](15-console-concierge-views.md)).
+- **The console** reads items, backlog and asks, and answers an ask from its Inbox with
+  `requestItemChange` ([15](15-console-concierge-views.md)).
 - **Not for** Sortyard's own roadmap: that is the Plane board. `backlog_entry.source` can carry a
   Plane reference, but no importer is in this repository
   ([0006 comment](../../../charts/sortyard/migrations/0006_backlog_entries.sql#L3)).
@@ -345,11 +347,11 @@ stateDiagram-v2
 | Amend an item in work | 409 `in_work` | no | no |
 | Amending turned off by the chart (`items.amendInPlace`) | 503 `setting` | no | no |
 | Links would make a cycle | 422 `cycle` with the cycle | no | no |
-| Blocker withdrawn, item would wait for ever | an ask with `cause: blocker-withdrawn` and `blockers` | the project view's "Open asks" table | no |
-| Ask left unanswered 24 hours | item goes to `decision`, policy withdraws it; timeline shows it | the item leaves the asks table | no |
+| Blocker withdrawn, item would wait for ever | an ask with `cause: blocker-withdrawn` and `blockers` | the Inbox, and the project view's "Open asks" table | no |
+| Ask left unanswered 24 hours | item goes to `decision`, policy withdraws it; timeline shows it | the item leaves the Inbox; its ask's page says that it ended by its default | no |
 | Lane file malformed or duplicated | API and kernel do not start | console unavailable | no |
 | Lane removed from files while items name it | admission 422 `unknown-lane` for new items. **Not verified:** what running items do | no | no |
-| Nobody looks at the asks | nothing: there is no delivery | only if someone opens the project view | no |
+| Nobody looks at the asks | nothing: there is no delivery | the Inbox count, only if someone opens the console | no |
 
 ## Built vs designed
 
@@ -367,6 +369,7 @@ place; scope; the older Task, Decision and Lane document APIs.
   an answer is a private draft until sent, and sending makes one `requestItemChange`; the thread
   shows when the workflow accepted the signal and when the next Job started with it; asks that
   do not block (an agent posts and keeps working, the answer arriving as input to the next Job).
+  The console's Inbox has the private draft and the delivery steps already.
   Today an ask has one shape (a cause and a list of answer verbs), carries no material, and an
   agent can ask only by stopping. No operation for any of this is in `spec/openapi.json`.
 - **Delivery of asks** to people: SORTYARD-320 to 329 (Backlog), [07](07-notifications-and-connectors.md).

@@ -18,6 +18,8 @@ export interface Session {
   expires_at: string;
   /** Only on a break-glass token: the person it was issued for. */
   on_behalf_of?: { kind: string; id: string };
+  /** Only on a break-glass token: its id, which is no secret. */
+  token_id?: string;
 }
 
 // The roles the API answers the console's reads for (sortyard.api.permissions: getView, listViews,
@@ -29,6 +31,8 @@ export const canRead = (session: Session): boolean => READERS.has(session.role);
 export interface ItemProject {
   project_id: string;
   counts: Record<string, number>;
+  /** How many open asks it has; absent where that is not said. */
+  asks?: number;
 }
 
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -42,6 +46,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly detail: string | null,
     readonly reason: string | null = null,
+    /** The problem's other members, as sent. */
+    readonly problem: Readonly<Record<string, unknown>> = {},
   ) {
     super(`HTTP ${status}`);
   }
@@ -149,15 +155,17 @@ async function settle<T>(res: Response, epoch: number, token: string | null, pro
   if (!res.ok) {
     let detail: string | null = null;
     let reason: string | null = null;
+    let members: Record<string, unknown> = {};
     try {
-      const problem = (await res.json()) as { detail?: unknown; title?: unknown; reason_code?: unknown };
+      const problem = (await res.json()) as Record<string, unknown>;
       const text = problem.detail ?? problem.title;
       if (typeof text === "string") detail = text;
       if (typeof problem.reason_code === "string") reason = problem.reason_code;
+      members = problem;
     } catch {
       // No JSON problem body: the status alone describes it.
     }
-    throw new ApiError(res.status, detail, reason);
+    throw new ApiError(res.status, detail, reason, members);
   }
   // 204 No Content (a DELETE) has no body to read.
   if (res.status === 204) return undefined as T;

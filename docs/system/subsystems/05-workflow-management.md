@@ -233,9 +233,9 @@ The request never reaches a running agent; it is a signal to the workflow betwee
 ## Intended use
 
 - **Lead and operators** answer stops with `requestItemChange` (CLI or API) after reading the
-  question in `getItem` or the project's asks. The console sends no request: no console source
-  calls `/requests` (checked by grep); `listProjectAsks` is one of the GET operations a console
-  view may read ([`get-operations.json:40`](../../../console/src/views/get-operations.json#L40)).
+  question in `getItem` or the project's asks. The console sends one from an ask's
+  page ([15](15-console-concierge-views.md)); `listProjectAsks` is also one of the GET operations a
+  console view may read ([`get-operations.json:40`](../../../console/src/views/get-operations.json#L40)).
 - **Workspace and project admins** change how items move by adopting a new table or policy
   through the registry; the next admitted item runs under it, running items keep theirs.
 - **The kernel** runs one `item_workflow` per item on the engine.

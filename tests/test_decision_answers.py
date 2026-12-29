@@ -29,6 +29,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from sortyard.api import handlers
 from sortyard.engine import Registry
@@ -602,6 +603,21 @@ def test_a_checked_request_names_the_stay_it_was_checked_in(api: Api) -> None:
     assert sent[1]["request"]["stay"] == row[0]
     assert sent[1]["request"]["via"] == policies.CHECKED
 
+    # A person answers what they read. Somebody else's answer came first, and the item is in work,
+    # which takes a restart too: the stale one is refused, and nothing is written or sent.
+    viewed = api.ws("GET", "/items/bind-a", "viewer").body["entered_at"]
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    enter(connect, "bind-a", "building")
+    for late in ({"answer": "withdraw"}, {"answer": "change-spec", "outcome": "late"}):
+        body = {**late, "reason": "x", "stay_entered_at": viewed}
+        stale = api.ws("POST", "/items/bind-a/requests", "operator", body)
+        assert stale.status == 409 and stale.body["reason_code"] == "moved", stale.body
+    assert len(api.signals.sent) == 1
+    now = api.ws("GET", "/items/bind-a", "viewer").body
+    assert now["input_version"] == 1
+    body = {"answer": "wait", "reason": "x", "stay_entered_at": now["entered_at"]}
+    assert api.ws("POST", "/items/bind-a/requests", "operator", body).status == 202
+
 
 @requires_postgres
 def test_an_operators_waiver_of_a_security_finding_is_refused_naming_the_admin_role() -> None:
@@ -745,6 +761,39 @@ def test_an_answer_brings_its_input_and_no_other(api: Api) -> None:
     relinked = api.ws("POST", path, "operator",
                       {"answer": "relink", "reason": "x", "blocked_by": ["in-a"]})  # fmt: skip
     assert relinked.status == 422 and relinked.body["reason_code"] == "cycle", relinked.body
+
+    # A new outcome alone leaves the rest of the stored spec as it is: what a reader is served
+    # masked, and the design a workflow wrote. A mask is never written over what it hides.
+    secret = "password=hunter2hunter2"
+    stored = {
+        **NEW_SPEC,
+        "decided": secret,
+        "outcome": f"Use\n***\n{secret}",
+        "design": {"rule": "r"},
+    }
+    with psycopg.connect(api.conninfo) as conn:
+        conn.execute(
+            "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, blocked_by,"
+            " amended_by, reason) VALUES (%s, 'in-a', 2, %s, '{}', '{}', 'x')",
+            (WS, Jsonb(stored)),
+        )
+    served = api.ws("GET", "/items/in-a", "viewer").body["spec"]
+    assert "hunter2" not in str(served)
+    change = {"answer": "change-spec", "reason": "x"}
+    # Asterisks of the person's own beside it, kept or taken out, do not hide the mask that is left.
+    for edited in (served["outcome"] + "!", served["outcome"].replace("\n***", "", 1)):
+        masked = api.ws("POST", path, "operator", {**change, "outcome": edited})
+        assert masked.status == 422 and masked.body["reason_code"] == "masked", masked.body
+    whole = {k: v for k, v in served.items() if k != "design"}
+    masked = api.ws("POST", path, "operator", {**change, "spec": whole})
+    assert masked.status == 422 and masked.body["reason_code"] == "masked", masked.body
+    ok = api.ws("POST", path, "operator", {**change, "outcome": "Use the vault"})
+    assert ok.status == 202, ok.body
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT spec FROM sortyard.item_input WHERE item_id = 'in-a' ORDER BY version DESC"
+        ).fetchone()
+    assert row is not None and row[0] == {**stored, "outcome": "Use the vault"}
 
 
 def looser_policy() -> str:

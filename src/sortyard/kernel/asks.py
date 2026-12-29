@@ -130,9 +130,10 @@ def held(conn: Conn, tenant: str, item: str) -> list[str]:
 # - a queued item with a direct blocker that ended withdrawn (terminal, not merged): opened
 #   when the first of them ended; it names them (`blockers`).
 # Each row carries its cause (`kind`: only the blocker ask has one of its own; the others' is
-# their question's) and the withdrawn blockers (none but for the blocker ask).
+# their question's), the withdrawn blockers (none but for the blocker ask), and when its default
+# answer applies (`deadline`: a person's stay's own; none for a stay with no limit and the others).
 _OPEN = (
-    "SELECT i.id, i.title, i.state, i.reason,"
+    "SELECT i.id, i.title, i.state, i.reason, i.entered_at AS stay,"
     "       COALESCE((SELECT o.entered_at FROM sortyard.item_run AS r JOIN sortyard.item_run AS o"
     "                   ON (o.workspace_id, o.item_id, o.sequence)"
     "                    = (r.workspace_id, r.item_id, r.dispatch)"
@@ -142,14 +143,17 @@ _OPEN = (
     "       (SELECT r.detail FROM sortyard.item_run AS r"
     "         WHERE (r.workspace_id, r.item_id, r.sequence)"
     "             = (i.workspace_id, i.id, i.sequence)) AS detail,"
-    "       NULL::text AS kind, ARRAY[]::text[] AS blockers, true AS person"
+    "       NULL::text AS kind, ARRAY[]::text[] AS blockers, true AS person,"
+    "       (SELECT r.deadline FROM sortyard.item_run AS r"
+    "         WHERE (r.workspace_id, r.item_id, r.sequence)"
+    "             = (i.workspace_id, i.id, i.sequence)) AS deadline"
     " FROM sortyard.item AS i"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s AND i.owner = %(person)s"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
     " UNION ALL "
-    "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
+    "SELECT i.id, i.title, i.state, i.reason, i.entered_at, min(e.recorded_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
-    "       NULL::text, ARRAY[]::text[], false"
+    "       NULL::text, ARRAY[]::text[], false, NULL::timestamptz"
     " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " JOIN sortyard.event AS e"
@@ -160,9 +164,9 @@ _OPEN = (
     "   AND (e.doc ->> 'ts')::timestamptz >= r.entered_at"
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
-    "SELECT i.id, i.title, i.state, i.reason, min(e.recorded_at),"
+    "SELECT i.id, i.title, i.state, i.reason, i.entered_at, min(e.recorded_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
-    "       NULL::text, ARRAY[]::text[], false"
+    "       NULL::text, ARRAY[]::text[], false, NULL::timestamptz"
     " FROM sortyard.item AS i JOIN sortyard.event AS e"
     "   ON (e.workspace_id, e.object_kind, e.object_id) = (i.workspace_id, 'item', i.id)"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
@@ -170,9 +174,9 @@ _OPEN = (
     "   AND e.doc -> 'facts' ? 'job_cleanup_refused'"
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
-    "SELECT i.id, i.title, i.state, i.reason, min(b.entered_at),"
+    "SELECT i.id, i.title, i.state, i.reason, i.entered_at, min(b.entered_at),"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
-    "       %(withdrawn)s, array_agg(b.id ORDER BY b.id), false"
+    "       %(withdrawn)s, array_agg(b.id ORDER BY b.id), false, NULL::timestamptz"
     " FROM sortyard.item AS i JOIN sortyard.item_link AS l"
     "   ON (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
     " JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
@@ -192,6 +196,28 @@ def _open(pinned: bool) -> str:
     return _OPEN.replace("{merged}", merged)
 
 
+def _values(tenant: str) -> dict[str, Any]:
+    return {
+        "tenant": tenant,
+        "person": PERSON_OWNER,
+        "capacity": CAPACITY_NEED,
+        "merged": merged_states(),
+        "withdrawn": BLOCKER_WITHDRAWN,
+    }
+
+
+def count_open(conn: Conn, tenant: str, projects: list[str]) -> dict[str, int]:
+    """How many open asks each project has: of the one query that lists them, so a project
+    counted at none has none to list."""
+    listed = _open(pins_ready(conn)).replace("%(project)s", "p.id")
+    rows = conn.execute(
+        f"SELECT p.id, (SELECT count(*) FROM ({listed}) AS a)"
+        " FROM unnest(%(projects)s::text[]) AS p (id)",
+        {**_values(tenant), "projects": projects},
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
 def open_asks(
     conn: Conn, tenant: str, project: str, now: datetime | None = None
 ) -> list[dict[str, Any]]:
@@ -200,14 +226,7 @@ def open_asks(
     with conn.cursor(row_factory=dict_row) as cursor:
         if now is None:
             now = cursor.execute("SELECT now() AS now").fetchone()["now"]  # type: ignore[index]
-        values = {
-            "tenant": tenant,
-            "project": project,
-            "person": PERSON_OWNER,
-            "capacity": CAPACITY_NEED,
-            "merged": merged_states(),
-            "withdrawn": BLOCKER_WITHDRAWN,
-        }
+        values = {**_values(tenant), "project": project}
         rows = cursor.execute(_open(pins_ready(conn)), values).fetchall()
     assert now is not None
     asks = [
@@ -217,11 +236,14 @@ def open_asks(
             "state": row["state"],
             "reason": row["reason"],
             "entered_at": row["opened"].isoformat(),
+            # The item's stay the ask was read in, by getItem's `entered_at`.
+            "stay_entered_at": None if row["stay"] is None else row["stay"].isoformat(),
             # A fault of the pipeline is the lane's resolver's, not the route's.
             "asked": [to] if (to := resolver_of(row["detail"])) else asked(row["opened"], now),
             "held": len(row["held_ids"]),
             "held_ids": list(row["held_ids"]),
             "blockers": list(row["blockers"]),
+            "deadline": None if row["deadline"] is None else row["deadline"].isoformat(),
             # The blocker ask's own cause; None for the others, whose cause is their question's.
             "cause": row["kind"],
             # Who must act on a person's ask, by its question's cause; other asks name none.

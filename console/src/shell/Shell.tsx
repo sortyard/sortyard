@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { AskPage } from "../inbox/AskPage";
+import { useAsks } from "../inbox/asks";
+import { keepOwnDrafts } from "../inbox/drafts";
+import { Inbox } from "../inbox/Inbox";
 import { ItemPage } from "../items/ItemPage";
 import { NotifyLink } from "../settings/Notifications";
 import { Me, type MeProps } from "../settings/Me";
 import { SETTINGS_PAGES, settingsPages, type SettingsPageId } from "../settings/pages";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
-import { isKnownViewPath, paramsFromPositional, routeParamNames, viewTarget, type ViewTarget } from "../views/runtime";
+import { isKnownViewPath, paramsFromPositional, routeParamNames, viewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { Banners } from "./Banners";
 import { NotFound } from "./NotFound";
-import { useAskCount, useDrain, useRead, useRefresh, useSubscriptions } from "./frame-reads";
+import { useDrain, useRead, useRefresh, useSubscriptions } from "./frame-reads";
 import { SCREEN_LABELS, routeFromHash, screenPath, writeAddress, type ScreenId } from "./routes";
 import {
   PROJECT_KEY,
@@ -28,9 +32,6 @@ import { Mark } from "./Unavailable";
 export function initialTheme(): "light" | "dark" {
   return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
 }
-
-// Until its own screen ships, the Inbox is this built-in view.
-const INBOX_VIEW: ViewTarget = { viewId: "decisions", positional: [] };
 
 // An entry of the one navigation: a tab of the bottom bar on a phone, a row of the rail on a desktop.
 const ENTRY =
@@ -150,6 +151,8 @@ export function Shell({
   children?: ReactNode;
 }) {
   const workspace = session.workspace_id;
+  // What somebody else typed in this browser and never sent is gone, whatever page opens.
+  useState(() => keepOwnDrafts(session));
   const [theme, setTheme] = useState(initialTheme);
   // Null until listItemProjects answers.
   const [projects, setProjects] = useState<ItemProject[] | null>(null);
@@ -191,7 +194,8 @@ export function Shell({
   // Without the list of views, an address may be one of theirs: that is what is said, not that it is no page.
   const unlisted = unknown && !route.bad && reader && listed === null;
   const notFound = unknown && !unlisted && !denied;
-  const shown = screen === "inbox" ? INBOX_VIEW : target;
+  // The item whose ask is open, under the Inbox.
+  const askId = screen === "inbox" ? route.ask : undefined;
 
   // The frame reads once the address is known to be a page: an unknown one gets no frame.
   const maybeUnknown = pending && route.fixed === undefined;
@@ -199,7 +203,8 @@ export function Shell({
 
   // What the frame shows fills in as its reads answer, and is read again on each turn.
   const tick = useRefresh(workspace, reads);
-  const waiting = useAskCount(workspace, projectsFailed || !reads ? null : projects);
+  const asks = useAsks(workspace, reads ? projects : null);
+  const waiting = projectsFailed ? null : asks.count;
   const drain = useDrain(workspace, reads, tick);
   const subscriptions = useSubscriptions(workspace, reads, tick);
 
@@ -296,11 +301,13 @@ export function Shell({
     ? [{ label: SCREEN_LABELS.views, open: () => openScreen("views") }, { label: titleOf(target.viewId) }]
     : page
       ? [{ label: SCREEN_LABELS.settings, open: () => openScreen("settings") }, { label: SETTINGS_PAGES.find((p) => p.id === page)?.label ?? page }]
-      : screen
-        ? [{ label: SCREEN_LABELS[screen] }]
-        : itemId !== undefined
-          ? [{ label: SCREEN_LABELS.overview, open: () => openScreen("overview") }, { label: "Item" }]
-          : [];
+      : askId !== undefined
+        ? [{ label: SCREEN_LABELS.inbox, open: () => openScreen("inbox") }, { label: "Ask" }]
+        : screen
+          ? [{ label: SCREEN_LABELS[screen] }]
+          : itemId !== undefined
+            ? [{ label: SCREEN_LABELS.overview, open: () => openScreen("overview") }, { label: "Item" }]
+            : [];
 
   const viewButtons = menuViews.map((v) => (
     <button key={v.id} onClick={() => open(viewPath(v, known))} aria-current={target?.viewId === v.id ? "page" : undefined} className={ENTRY}>
@@ -438,10 +445,10 @@ export function Shell({
               <p role="alert">Your role does not open this page.</p>
             ) : unlisted ? (
               <p role="alert">Sortyard is not answering: its views could not be listed. This page opens when they are.</p>
-            ) : shown ? (
+            ) : target ? (
               // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
               // and its surface never reads with the new route's parameters.
-              <ViewPage key={`${workspace} ${shown.viewId}`} workspaceId={workspace} target={shown} askParams={(v, params, missing) => {
+              <ViewPage key={`${workspace} ${target.viewId}`} workspaceId={workspace} target={target} askParams={(v, params, missing) => {
                 // What the person gives joins the parameters the address already gave (an item's id), in the route's order.
                 // Replaced, not pushed: Back leaves the view instead of returning to a choice already made.
                 const give = (values: Record<string, string>) => {
@@ -466,6 +473,19 @@ export function Shell({
               <NotifyLink key={notifyId} session={session} notificationId={notifyId} />
             ) : itemId !== undefined ? (
               <ItemPage key={`${workspace} ${itemId}`} session={session} itemId={itemId} tab={route.tab ?? "timeline"} tick={tick} onOpen={open} />
+            ) : askId !== undefined ? (
+              <AskPage key={askId} session={session} itemId={askId} asks={asks} tick={tick} onOpen={open} />
+            ) : screen === "inbox" ? (
+              <Inbox
+                session={session}
+                asks={asks}
+                projects={projects}
+                projectsFailed={projectsFailed}
+                onRetryProjects={() => setProjectsAttempt((n) => n + 1)}
+                project={project}
+                onProject={pick}
+                onOpen={open}
+              />
             ) : screen === "views" ? (
               <div className="flex max-w-md flex-col gap-1">
                 <h1 className="mb-2 text-xl font-semibold">{SCREEN_LABELS.views}</h1>

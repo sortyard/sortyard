@@ -313,6 +313,11 @@
                         }
                       }
                     },
+                    "token_id": {
+                      "description": "The id a break-glass operator token is listed and revoked by, never the token or its hash: tokens of one role binding share their actor, so this tells their sessions apart. Present only for such a token.",
+                      "type": "string",
+                      "minLength": 1
+                    },
                     "on_behalf_of": {
                       "description": "The accountable human a break-glass operator token was issued for. Present only for such a token; absent for a signed-in person and a service-account token.",
                       "type": "object",
@@ -15938,7 +15943,7 @@
         "tags": [
           "Work"
         ],
-        "description": "A read of the projection the tracker view reads (HARNESS-V3 section 3.2), for a console's project picker: each project of this workspace that has items, ordered by project_id, with its items counted by state kind (`queue`, `work`, `need`, `decision`, `terminal`). An item not yet started counts under `queue`. A token confined to a project sees only that project.",
+        "description": "A read of the projection the tracker view reads (HARNESS-V3 section 3.2), for a console's project picker: each project of this workspace that has items, ordered by project_id, with its items counted by state kind (`queue`, `work`, `need`, `decision`, `terminal`). An item not yet started counts under `queue`. `asks` is how many open asks the project has, so a reader of asks need read only the projects that have one. A token confined to a project sees only that project.",
         "responses": {
           "200": {
             "description": "OK",
@@ -15958,11 +15963,17 @@
                         "additionalProperties": false,
                         "required": [
                           "project_id",
-                          "counts"
+                          "counts",
+                          "asks"
                         ],
                         "properties": {
                           "project_id": {
                             "type": "string"
+                          },
+                          "asks": {
+                            "description": "How many open asks the project has: those listProjectAsks lists, whatever kind of state their items are in.",
+                            "type": "integer",
+                            "minimum": 0
                           },
                           "counts": {
                             "type": "object",
@@ -16268,11 +16279,14 @@
                           "state",
                           "reason",
                           "entered_at",
+                          "stay_entered_at",
                           "asked",
                           "held",
                           "held_ids",
                           "blockers",
+                          "deadline",
                           "cause",
+                          "stop_cause",
                           "answers"
                         ],
                         "properties": {
@@ -16296,6 +16310,14 @@
                           "entered_at": {
                             "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as; for a `blocker-withdrawn` ask, when the first of its withdrawn blockers ended.",
                             "type": "string",
+                            "format": "date-time"
+                          },
+                          "stay_entered_at": {
+                            "description": "When the item entered the stay the ask was read in: getItem's `entered_at` while the ask is current.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
                             "format": "date-time"
                           },
                           "asked": {
@@ -16329,8 +16351,23 @@
                               "$ref": "common.schema.json#/$defs/id"
                             }
                           },
+                          "deadline": {
+                            "description": "When the ask's default answer applies if nobody answers: the end of the item's stay, as listItemRuns gives it. Null where no default applies: a stop only a person may answer, and every ask of an item that is not in a state a person owns.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
                           "cause": {
                             "description": "The cause of the question the item asks (D3, as getItem `question.cause`): unproven, unresolved, no-change, stuck, no-progress, limit or unanswered; or, specific to this response and absent from getItem, `blocker-withdrawn` for a queued item one of whose blocked_by items ended withdrawn (no answers: it is relinked through amendItem or a replacement, or withdrawn); null where its state table lists no answers or no question is open.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "stop_cause": {
+                            "description": "Why the item stopped, as its question recorded it: `cause`, but where `cause` is the limit whose answers a stop the state table does not name takes, the stop's own (output-unavailable, say). Null where `cause` is null.",
                             "type": [
                               "string",
                               "null"
@@ -19033,7 +19070,7 @@
         "tags": [
           "Work"
         ],
-        "description": "What the containers of one dispatch's worker Jobs (clone, agent, push; a build, a fix or a review, its capacity failovers included) printed, kept by the kernel's log collector while the Jobs run and once more after they end, so it is read the same once the pods are gone (owner intent I123, the job-log addendum). The text is masked once, as it is written, with the one redaction every item read uses (credential-shaped text replaced by `***`), and served as stored; nothing unmasked is stored. Text a credential spanned over several printed lines is one line here, newlines inside. A dispatch keeps at most 2 MiB of text: past that one `[log truncated ...]` line from the container `sortyard` ends it. `dispatch` names the dispatch (getItem's `stop.log` links to the one a stop came from; listItemRuns gives each stay's); absent, the item's open build, fix or review stay's (before its first line too), else its latest dispatch that has a log, and `dispatch` is null in the answer when there is neither. Lines come in the order kept, after the line `after` and at most 1000 at a time: `next` is the `after` of the next read. `complete` is true once the Jobs have ended, their last lines are kept and this answer reaches the last of them; `incomplete` is true instead when a Job or its pod was gone before its last lines were read: the log will not grow, and is not whole. A reader that follows a running Job reads again with `after` until one of them is true (`sortyard logs ITEM --follow`). A caller confined to a project reads only that project's items.",
+        "description": "What the containers of one dispatch's worker Jobs (clone, agent, push; a build, a fix or a review, its capacity failovers included) printed, kept by the kernel's log collector while the Jobs run and once more after they end, so it is read the same once the pods are gone (owner intent I123, the job-log addendum). The text is masked once, as it is written, with the one redaction every item read uses (credential-shaped text replaced by `***`), and served as stored; nothing unmasked is stored. What a reviewer wrote is not served here but with getItemFindings: a line that carries a review's result (or a fix's answers to it), and in a review's Job everything but the fixed words and numbers of the known notices of the agent command and the worker (whatever begins like one), reads `[withheld: ...]` in its place. Text a credential spanned over several printed lines is one line here, newlines inside. A dispatch keeps at most 2 MiB of text: past that one `[log truncated ...]` line from the container `sortyard` ends it. `dispatch` names the dispatch (getItem's `stop.log` links to the one a stop came from; listItemRuns gives each stay's); absent, the item's open build, fix or review stay's (before its first line too), else its latest dispatch that has a log, and `dispatch` is null in the answer when there is neither. Lines come in the order kept, after the line `after` and at most 1000 at a time: `next` is the `after` of the next read. `complete` is true once the Jobs have ended, their last lines are kept and this answer reaches the last of them; `incomplete` is true instead when a Job or its pod was gone before its last lines were read: the log will not grow, and is not whole. A reader that follows a running Job reads again with `after` until one of them is true (`sortyard logs ITEM --follow`). A caller confined to a project reads only that project's items.",
         "parameters": [
           {
             "name": "dispatch",
@@ -20193,7 +20230,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Nothing writes an item's state but its workflow. This sends the workflow a request, as a signal; the workflow puts it to the decision service, and the request, the answer and its source appear on the item's timeline. On an item whose state table lists the answers a person may give (D3; the shipped one-pass table does), the request is checked before it is sent, and an answer the workflow would not apply is refused, never accepted and dropped: the answer must be one the item's open question lists for its cause (getItem `question`: unproven, unresolved, no-change, stuck, no-progress, limit, unanswered, or request when no question is open), else 422 (`answer`, with `cause` and `answers`); and the decision policy must grant it to the token's role, else 403 (`decision_policy`, naming in `roles` the role it takes: the decision policy is the one the item pinned at its admission (a workspace's or project's adopted version, else the shipped default). Under the shipped default, an answer that would close a security or data-loss finding (waive, defer or accept-out-of-scope) takes an admin; an adopted policy may grant it to an operator, and an item keeps the policy it pinned). The answers are continue, choose, direct, waive, defer, accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait (and recheck for an item in work). change-spec brings `spec`, re-scope `scope` and relink `blocked_by`, each written as the item's next input version (as amendItem writes one) before the request is sent; the item goes to fixing on its branch (relink goes on where it was asked), and only restart sends it to a build that starts the branch again. waive, defer and accept-out-of-scope close the findings of an unresolved fix and send the item on to its checks and merge; defer also admits a follow-up item carrying them (`follow_up`), linked to wait for this one. On an item whose table lists no answers, accepted means only that the engine has the signal: an answer the item's decision state does not have is not granted. There, an answer that would close a security or data-loss finding is still asked of the item's pinned decision policy (403 `decision_policy` as above), and one it grants is sent checked, so a granted waiver of a held fix-diff review approves its head as an admin's does. The request is written to the audit log.",
+        "description": "Nothing writes an item's state but its workflow. This sends the workflow a request, as a signal; the workflow puts it to the decision service, and the request, the answer and its source appear on the item's timeline. On an item whose state table lists the answers a person may give (D3; the shipped one-pass table does), the request is checked before it is sent, and an answer the workflow would not apply is refused, never accepted and dropped: the answer must be one the item's open question lists for its cause (getItem `question`: unproven, unresolved, no-change, stuck, no-progress, limit, unanswered, or request when no question is open), else 422 (`answer`, with `cause` and `answers`); and the decision policy must grant it to the token's role, else 403 (`decision_policy`, naming in `roles` the role it takes: the decision policy is the one the item pinned at its admission (a workspace's or project's adopted version, else the shipped default). Under the shipped default, an answer that would close a security or data-loss finding (waive, defer or accept-out-of-scope) takes an admin; an adopted policy may grant it to an operator, and an item keeps the policy it pinned). The answers are continue, choose, direct, waive, defer, accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait (and recheck for an item in work). change-spec brings `spec` or `outcome`, re-scope `scope` and relink `blocked_by`, each written as the item's next input version (as amendItem writes one) before the request is sent; the item goes to fixing on its branch (relink goes on where it was asked), and only restart sends it to a build that starts the branch again. waive, defer and accept-out-of-scope close the findings of an unresolved fix and send the item on to its checks and merge; defer also admits a follow-up item carrying them (`follow_up`), linked to wait for this one. On an item whose table lists no answers, accepted means only that the engine has the signal: an answer the item's decision state does not have is not granted. There, an answer that would close a security or data-loss finding is still asked of the item's pinned decision policy (403 `decision_policy` as above), and one it grants is sent checked, so a granted waiver of a held fix-diff review approves its head as an admin's does. With `stay_entered_at` the answer is for that stay alone: once the item has left it the request is refused with 409 (`moved`), and nothing is written or sent. An input that would write the mask a reader is served (`***`) over the stored text it hides is refused with 422 (`masked`). The request is written to the audit log.",
         "requestBody": {
           "required": true,
           "content": {
@@ -20238,6 +20275,18 @@
                     "items": {
                       "$ref": "common.schema.json#/$defs/id"
                     }
+                  },
+                  "outcome": {
+                    "x-sortyard-api-defined": true,
+                    "description": "With change-spec, in place of `spec`: the item's new outcome. The rest of its spec stays as it is stored.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "stay_entered_at": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The stay whose question this answers: the item's `entered_at` as getItem gave it with the question. Left out, the answer is for whatever stay the item is in when it arrives.",
+                    "type": "string",
+                    "format": "date-time"
                   },
                   "fresh": {
                     "x-sortyard-api-defined": true,

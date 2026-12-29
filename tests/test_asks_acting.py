@@ -46,6 +46,10 @@ def api() -> Iterator[Api]:
     next(serving, None)
 
 
+#: When each stay's limit ends: an ask says when its default answer applies.
+DEFAULT_AT = "2030-01-02T03:04:05+00:00"
+
+
 def held(api: Api, item: str, state: str, detail: dict[str, Any]) -> None:
     body = {
         "id": item,
@@ -61,7 +65,7 @@ def held(api: Api, item: str, state: str, detail: dict[str, Any]) -> None:
     api.signals.running.add(workflow_id(WS, item))
     connect = functools.partial(psycopg.connect, api.conninfo)
     enter(connect, item, "admitted")
-    enter(connect, item, state, detail=detail)
+    enter(connect, item, state, detail=detail, deadline=DEFAULT_AT)
 
 
 def escalated(state: str, outcome: str) -> dict[str, Any]:
@@ -89,9 +93,22 @@ def test_open_asks_say_who_acts(api: Api) -> None:
     assert found["after-fix"]["acting"] == "needs-intervention"
     assert found["unrelated"]["acting"] == "needs-intervention"
     assert found["unknown"]["acting"] == "person-must-answer"
+    assert {ask["deadline"] for ask in found.values()} == {DEFAULT_AT}
     # The cause each is asked under is the one its question recorded.
     assert found["after-fix"]["cause"] == "unanswered-after-fix"
     assert found["unknown"]["cause"] == "unknown-need"
+
+    # A stop no answers are listed for takes a limit's, and still says what stopped it.
+    unread = escalated("checking", "x")
+    unread["question"] |= {"cause": "output-unavailable", "outcome": None}
+    held(api, "unread", "escalated", unread)
+    asks = api.ws("GET", "/projects/proj-a/asks", "viewer").body["asks"]
+    (ask,) = [a for a in asks if a["item_id"] == "unread"]
+    assert (ask["cause"], ask["stop_cause"]) == ("limit", "output-unavailable")
+    assert ask["stay_entered_at"] == api.ws("GET", "/items/unread", "viewer").body["entered_at"]
+    # The projects say how many asks each has, an escalated item's too.
+    projects = api.ws("GET", "/item-projects", "viewer").body["items"]
+    assert [(p["project_id"], p["asks"]) for p in projects] == [("proj-a", len(asks))]
 
 
 # --- An agent acts as its own acting identity (sy-agent-identity-token) -------------------

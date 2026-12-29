@@ -174,7 +174,7 @@ export function ItemPage({ session, itemId, tab, tick, onOpen }: {
         ))}
       </nav>
       {tab === "ask" ? (
-        item.value && <Ask item={item.value} mayAnswer={mayAnswer} />
+        item.value && <Ask item={item.value} mayAnswer={mayAnswer} onOpen={onOpen} />
       ) : tab === "log" ? (
         runs.value ? (
           <LogTab session={session} itemId={itemId} runs={runs.value} onOpen={onOpen} />

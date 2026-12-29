@@ -18,6 +18,14 @@ export interface Item {
   stop?: { fired: { cause: string; outcome?: string } } | null;
 }
 
+/** Why the item stopped. The question's cause says which answers it takes: a stop the workflow lists
+ * none for takes a limit's, so there the cause recorded as it stopped is the one to say. */
+export function stopCause({ question, stop }: { question?: { cause: string } | null; stop?: { fired: { cause?: string; outcome?: string } } | null }): string | null {
+  const recorded = stop?.fired.cause === "outcome" ? stop.fired.outcome : stop?.fired.cause;
+  const asked = question?.cause;
+  return (asked === undefined || asked === "limit" ? recorded : undefined) ?? asked ?? null;
+}
+
 /** What the item asks a person, as `listProjectAsks` has it of one item; null while it asks nothing.
  * (That a blocker was withdrawn is not in getItem.) */
 export function askOf(item: Item): { cause: string | null; answers: string[] } | null {
@@ -25,8 +33,7 @@ export function askOf(item: Item): { cause: string | null; answers: string[] } |
   const person = item.state === "escalated" || item.owner === "person";
   // A decision is answered in the same pass, by the policy: any other stop is a person's.
   if (!person && (!fired || item.state_kind === "decision")) return null;
-  const cause = fired?.cause === "outcome" ? fired.outcome : fired?.cause;
-  return { cause: (person ? item.question?.cause : undefined) ?? cause ?? null, answers: item.question?.answers ?? [] };
+  return { cause: stopCause(person ? item : { stop: item.stop }), answers: item.question?.answers ?? [] };
 }
 
 /** One stay of the item in a state. The stays of one `dispatch` are one run: a stay a question

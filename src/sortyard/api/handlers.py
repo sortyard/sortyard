@@ -61,6 +61,8 @@ from sortyard.kernel.states import (
 )
 from sortyard.kernel.store import (
     LOG_PAGE,
+    LOG_SELF,
+    LOG_TRUNCATED,
     inputs_ready,
     latest_input,
     log_dispatch,
@@ -1332,10 +1334,17 @@ def list_project_asks(req: Request) -> Reply:
     # An ask with a cause of its own (a withdrawn blocker) asks no question of the item's table:
     # it is answered by relinking the item (amendItem, or a replacement) or withdrawing it.
     questions = ask_questions(req, [ask["item_id"] for ask in found if ask["cause"] is None])
-    own: Doc = {"answers": []}
     return Reply(
         200,
-        {"asks": [{**ask, **questions.get(ask["item_id"], own)} for ask in found]},
+        {
+            "asks": [
+                {
+                    **ask,
+                    **questions.get(ask["item_id"], {"stop_cause": ask["cause"], "answers": []}),
+                }
+                for ask in found
+            ]
+        },
     )
 
 
@@ -1564,7 +1573,9 @@ def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:
     """By item: the cause of the question it asks a person and the answers that fit it (D3,
     as getItem's `question`), or a null cause and no answers where its table lists none or no
     question is open (an ended item whose cleanup was refused)."""
-    held: dict[str, Doc] = {item: {"cause": None, "answers": []} for item in item_ids}
+    held: dict[str, Doc] = {
+        item: {"cause": None, "stop_cause": None, "answers": []} for item in item_ids
+    }
     if not item_ids or not pins_ready(req.conn):
         return held
     rows = req.conn.execute(
@@ -1578,12 +1589,24 @@ def ask_questions(req: Request, item_ids: Sequence[str]) -> dict[str, Doc]:
         (req.workspace_id, list(item_ids)),
     ).fetchall()
     for item, detail, table, spec in rows:
-        if open_question(detail) is None:
+        asked = open_question(detail)
+        if asked is None:
             continue
         question = question_answers(table, detail, spec)
         if question is not None:
-            held[item] = question
+            held[item] = {**question, "stop_cause": stop_cause(asked)}
     return held
+
+
+def stop_cause(question: Doc) -> str | None:
+    """Why the item stopped, as its question recorded it. The answers are looked up by a coarser
+    cause (`policies.cause_of`: a stop the table lists no answers for takes a limit's), which
+    would say of an output that could not be read that the item ran out of time."""
+    looked_up = policies.cause_of(question)
+    recorded = _word(question.get("cause"))
+    if looked_up == "limit" and recorded not in (None, "outcome"):
+        return recorded
+    return looked_up
 
 
 #: The kinds of state an item can be in (sortyard.kernel.states.State.kind).
@@ -1637,8 +1660,9 @@ _ITEM_PROJECTS = (
 @handles("listItemProjects")
 def list_item_projects(req: Request) -> Reply:
     """The projects that have items, each with its items counted by state kind (an item not
-    yet started counts as queued): what a console offers as a project picker. A
-    project-confined token sees only its own project."""
+    yet started counts as queued) and its open asks, as listProjectAsks lists them: what a
+    console offers as a project picker, and which projects its Inbox reads. A project-confined
+    token sees only its own project."""
     only = req.principal.project_id
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_ITEM_PROJECTS, (req.workspace_id, only, only)).fetchall()
@@ -1647,8 +1671,15 @@ def list_item_projects(req: Request) -> Reply:
         counts = projects.setdefault(row["project_id"], dict.fromkeys(STATE_KINDS, 0))
         if row["kind"] in counts:
             counts[row["kind"]] += row["n"]
+    waiting = asks.count_open(req.conn, req.workspace_id, list(projects))
     return Reply(
-        200, {"items": [{"project_id": p, "counts": c} for p, c in sorted(projects.items())]}
+        200,
+        {
+            "items": [
+                {"project_id": p, "counts": c, "asks": waiting[p]}
+                for p, c in sorted(projects.items())
+            ]
+        },
     )
 
 
@@ -1987,13 +2018,95 @@ def log_path(workspace: str, item: str, dispatch: int) -> str:
     return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
 
 
+#: The owners whose Jobs review: what their agent writes is a reviewer's text (R7).
+REVIEW_OWNERS = frozenset(
+    {
+        states.REVIEWER_OWNER,
+        admission.DESIGN_REVIEWER_OWNER,
+        states.DELIVERY_REVIEWER_OWNER,
+    }
+)
+#: The container of a worker Job that runs before its agent, and the line its push container
+#: prints a review's whole result on (sortyard.lane.worker.CLONE, FULL_MARKER).
+CLONE = "clone"
+FULL_MARKER = "sortyard-worker: full result "
+#: What stands in a served log for a line that holds what a reviewer wrote.
+REVIEW_WITHHELD = "[withheld: what a review wrote is read with the item's findings]"
+#: The fixed texts Sortyard itself writes on a dispatch's log (container `LOG_SELF`): a closed list,
+#: compared whole. Any other such line of a review's log may carry the reviewer's words (a design
+#: review's revise reason does), so `REVIEW_ASKED` is served for it until its text is listed here.
+SELF_TEXTS = frozenset({LOG_TRUNCATED})
+REVIEW_ASKED = "The review asked for a change. Its findings are listed above."
+#: What is served of a line a review Job's agent or push container printed: the notices of the agent
+#: command (worker/agent.py) and of the worker's entry point, in their own fixed words and numbers.
+#: The reviewer runs commands there and Codex's words are put into notices, so a prefix says
+#: nothing of who wrote the rest: whatever follows what matches here is withheld.
+_NOTICE = re.compile(
+    r"estate-agent: progress \+[0-9]{1,6}s turn [0-9]{1,6}"
+    r"|estate-agent: (?:review|design-review|delivery-review) failed:"
+    r"(?: Codex refused the review:"
+    r"| Codex exited -?[0-9]{1,3} with no result:"
+    r"| Codex failed \(exit -?[0-9]{1,3}\):"
+    r"| Codex ran past the time limit of [0-9.e+]{1,12} s and was stopped"
+    r"| stopped by signal [0-9]{1,2}"
+    r"| the model account is out of capacity:"
+    r"| the reviewer changed the repository; its answer is not used"
+    r"| the review answer does not end with a JSON object)?"
+    r"|the agent command ran past its limit: stopped"
+    r"|the agent command could not be run:"
+    r"|the agent's entry point ended without a result"
+)
+#: A result record that names findings (a review's, or a fix's answers by their keys), in any Job.
+#: Read by its shape, not parsed: masking or a cut can leave it no JSON.
+_REVIEW_RECORD = re.compile(
+    r"\s*\{.*\"(?:verdict|findings|new|noticed|recorded|outside|answers|disposition"
+    r"|design-review|delivery-review)\"\s*:"
+)
+
+
+def _log_text(container: str, text: str, review: bool) -> str:
+    """One kept log entry as served (R7): each line of it a reviewer wrote, or that carries a
+    review's result, is `REVIEW_WITHHELD`. The entry itself stays as stored, for the kernel to
+    recover a result from (R9). In a review's Job only the fixed words of known notices are shown
+    (`_NOTICE`), and of the kernel's own lines only its fixed texts (`SELF_TEXTS`); the clone
+    before the agent is not a review's."""
+    if container == LOG_SELF:
+        return text if not review or text in SELF_TEXTS else REVIEW_ASKED
+    if container == CLONE:
+        return text
+    shown: list[str] = []
+    for line in text.split("\n"):
+        if review:
+            notice = _NOTICE.match(line)
+            if notice is not None:
+                whole = notice.end() == len(line)
+                shown.append(line if whole else f"{notice[0]} {REVIEW_WITHHELD}")
+                continue
+        elif not line.startswith(FULL_MARKER) and _REVIEW_RECORD.match(line) is None:
+            shown.append(line)
+            continue
+        if not shown or shown[-1] != REVIEW_WITHHELD:
+            shown.append(REVIEW_WITHHELD)
+    return "\n".join(shown)
+
+
+def _reviews(req: Request, item_id: str, dispatch: int) -> bool:
+    """Whether a dispatch's Jobs review: the owner of the stay it began in."""
+    row = req.conn.execute(
+        "SELECT owner FROM sortyard.item_run"
+        " WHERE workspace_id = %s AND item_id = %s AND sequence = %s",
+        (req.workspace_id, item_id, dispatch),
+    ).fetchone()
+    return row is not None and row[0] in REVIEW_OWNERS
+
+
 @handles("getItemLog")
 def get_item_log(req: Request) -> Reply:
     """The log of one dispatch's worker Jobs (owner intent I123, the job-log addendum): what
     their containers printed, as the kernel kept it. `dispatch` defaults to the item's open
     worker stay's, else its latest that has a log; `after` is the last line read. The text is
     served as it is stored: masked once, as it was written, with the one redaction (S1) every
-    item read uses."""
+    item read uses; but what a reviewer wrote is withheld line by line (`_log_text`, R7)."""
     item_id = load_item(req)
     after = _whole(req, "after", 0) or 0
     dispatch = _whole(req, "dispatch", 1)
@@ -2004,7 +2117,15 @@ def get_item_log(req: Request) -> Reply:
         if dispatch is not None
         else None
     )
-    lines = [{**line, "at": line["at"].isoformat()} for line in (read.lines if read else [])]
+    review = dispatch is not None and _reviews(req, item_id, dispatch)
+    lines = [
+        {
+            **line,
+            "at": line["at"].isoformat(),
+            "text": _log_text(line["container"], line["text"], review),
+        }
+        for line in (read.lines if read else [])
+    ]
     return Reply(
         200,
         {
@@ -2776,7 +2897,9 @@ def get_session(req: Request) -> Reply:
     service-account token names no sign-in principal, so it carries no ``identity``.
 
     A break-glass operator token's answer carries ``on_behalf_of``, the accountable human it was
-    issued for: the console says on every screen whose break-glass session it is."""
+    issued for: the console says on every screen whose break-glass session it is; and
+    ``token_id``, the id the token is listed and revoked by (never its secret): the tokens of one
+    role binding share their actor, and a name is only typed, so it alone tells them apart."""
     principal = req.principal
     expires = principal.expires_at
     assert expires is not None
@@ -2792,6 +2915,7 @@ def get_session(req: Request) -> Reply:
         body["identity"] = identity
     if principal.break_glass and principal.on_behalf_of is not None:
         body["on_behalf_of"] = dict(principal.on_behalf_of)
+        body["token_id"] = principal.token_id
     return Reply(200, body)
 
 
@@ -3105,9 +3229,16 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
 #: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,
 #: relink the new links. Each is written as a new input version (migration 0022).
 ANSWER_INPUTS = {"change-spec": "spec", "re-scope": "scope", "relink": "blocked_by"}
+#: What change-spec may bring in place of a whole spec: the new outcome alone. It is written into
+#: the item's latest stored spec here, so every field the person did not edit stays as stored (a
+#: reader is served the spec masked, and may not give back the design a workflow wrote).
+OUTCOME = "outcome"
+#: The stay the person answered, by its `entered_at` as getItem served it with the question.
+VIEWED_STAY = "stay_entered_at"
 
 _ASKED = (
-    "SELECT i.state, i.state_kind, r.detail, {table} AS table_record, {policy} AS policy,"
+    "SELECT i.state, i.state_kind, i.entered_at, r.detail, {table} AS table_record,"
+    "       {policy} AS policy,"
     "       s.spec, s.item_id IS NOT NULL AS has_spec, i.project_id, s.lane, s.repository,"
     "       s.base, s.needs, i.risk_tier, i.milestone_id, i.sequence,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
@@ -3399,7 +3530,8 @@ def _asked_row(req: Request, item_id: str) -> dict[str, Any]:
 def request_item_change(req: Request) -> Reply:
     item_id = load_item(req)
     body = req.body
-    known = {"answer", "reason", policies.FRESH, *ANSWER_INPUTS.values()}
+    inputs = (*ANSWER_INPUTS.values(), OUTCOME)
+    known = {"answer", "reason", policies.FRESH, VIEWED_STAY, *inputs}
     if not isinstance(body, dict) or set(body) - known:
         raise unprocessable("the body is {answer, reason}, and the input an answer brings")
     answer, reason = body.get("answer"), body.get("reason")
@@ -3428,9 +3560,16 @@ def request_item_change(req: Request) -> Reply:
     if answer == RECHECK:  # held to a new head since the last failed check (the workflow reads
         request[NEW_HEAD] = True  # the mark, so a recheck recorded before it replays as it ran)
     reply: Doc = {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason}
+    brought = {key: body[key] for key in inputs if key in body}
+    if brought:
+        _hold_stay(req, item_id, links="blocked_by" in brought)
     row = _asked_row(req, item_id)
+    if VIEWED_STAY in body:
+        # Before anything is checked, written or sent: an answer to a question the item has left
+        # never reaches the stay it is in now, whatever that stay would take.
+        _still_in(item_id, row, body[VIEWED_STAY])
+        request["stay"] = row["sequence"]  # nor one it enters before the workflow hears of it
     offered_by = item_answers(row["table_record"])
-    brought = {key: body[key] for key in ANSWER_INPUTS.values() if key in body}
     if not offered_by and brought:
         raise unprocessable("the body is {answer, reason}")
     if policies.FRESH in body:  # a command's restart without the results of the try before
@@ -3507,6 +3646,32 @@ def request_item_change(req: Request) -> Reply:
     return Reply(202, reply)
 
 
+def _hold_stay(req: Request, item_id: str, *, links: bool) -> None:
+    """Keep the item in the stay it is in until this request commits: an answer that writes an
+    input is checked against the stay it writes it for. Its signal is sent after the commit, so
+    the workflow is never waited on under this lock. Links' lock first, as every writer takes it."""
+    if links:
+        req.conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{req.workspace_id}",)
+        )
+    req.conn.execute(
+        "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s FOR UPDATE",
+        (req.workspace_id, item_id),
+    )
+
+
+def _still_in(item_id: str, row: Mapping[str, Any], viewed: Any) -> None:
+    """409 `moved` unless the item is still in the stay that began at `viewed`."""
+    try:
+        at = datetime.fromisoformat(viewed) if isinstance(viewed, str) else None
+    except ValueError:
+        at = None
+    if at is None or at.tzinfo is None:
+        raise unprocessable(f"{VIEWED_STAY} is the item's entered_at, as getItem gives it")
+    if row["entered_at"] != at:
+        raise conflict(f"item {item_id!r} has moved on since the question this answers", "moved")
+
+
 def asks_recheck(row: Mapping[str, Any], answer: str) -> bool:
     """Whether a request is a recheck of an unanswered-after-fix question: one `answer_checked`
     checks (`policies.offered` offers it only when the decision the request is put to sends it
@@ -3544,6 +3709,8 @@ def answer_checked(
             {"cause": cause, "answers": list(fits)},
         )
     needed = ANSWER_INPUTS.get(answer)
+    if needed == "spec" and OUTCOME in brought and "spec" not in brought:
+        needed = OUTCOME
     if needed is not None and needed not in brought:
         raise unprocessable(f"the answer {answer} brings the item's new {needed}", "input")
     if set(brought) - {needed}:
@@ -3723,7 +3890,13 @@ def answer_inputs(
         req.conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{req.workspace_id}",)
         )
-    asked = amended_inputs({key: brought[key]})
+    if key == OUTCOME:
+        outcome = brought[key]
+        if not isinstance(outcome, str) or not outcome.strip():
+            raise unprocessable("outcome is the item's new outcome, as text", "input")
+        asked = {OUTCOME: outcome}
+    else:
+        asked = amended_inputs({key: brought[key]})
     version, _ = write_inputs(
         req,
         item_id,
@@ -3924,6 +4097,38 @@ def admitted_scope(conn: Any, tenant: str, item: str) -> Doc | None:
     return None if row is None else row[0]
 
 
+def _keeps_masks(given: Any, stored: Any) -> bool:
+    """Whether every mask in `given` is the stored text's own: each string that holds one stands,
+    unchanged, where the stored value has it. A key that holds one is never taken."""
+    if isinstance(given, str):
+        return redaction.MASK not in given or given == stored
+    if isinstance(given, Mapping):
+        had = stored if isinstance(stored, Mapping) else {}
+        return all(
+            redaction.MASK not in key and _keeps_masks(inner, had.get(key))
+            for key, inner in given.items()
+        )
+    if isinstance(given, list):
+        old = stored if isinstance(stored, list) else []
+        return all(
+            _keeps_masks(inner, old[n] if n < len(old) else None) for n, inner in enumerate(given)
+        )
+    return True
+
+
+def unmasked(name: str, given: Any, stored: Any) -> None:
+    """422 `masked` when `given` could write the mask a reader was served over a stored value it
+    stands for. Where the stored input holds text every read masks, a mask in an edited text
+    cannot be told from asterisks a person wrote, so it is refused, never counted or guessed."""
+    if _masked(stored) != stored and not _keeps_masks(given, stored):
+        raise unprocessable(
+            f"the {name} holds text that is hidden from readers and shown as {redaction.MASK}:"
+            f" write out what stands there, or leave it out, with no {redaction.MASK} in what"
+            " you change",
+            "masked",
+        )
+
+
 def write_inputs(
     req: Request,
     item_id: str,
@@ -3936,8 +4141,29 @@ def write_inputs(
 ) -> tuple[int, Doc]:
     """Write the item's inputs `asked` changes as a new input version (migration 0022), with its
     Event (`transition`) and the previous values; the version of now and the inputs. The same
-    inputs again write nothing. The caller holds the tenant's link lock when links change."""
+    inputs again write nothing. The caller holds the tenant's link lock when links change.
+    `asked` may give an `outcome` for the spec: the latest stored spec with that outcome."""
     tenant = req.workspace_id
+    latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
+    version = latest[0] if latest is not None else 1
+    previous: Doc = {
+        "spec": latest[1] if latest is not None else admitted_spec,
+        "scope": latest[2] if latest is not None else admitted_scope(req.conn, tenant, item_id),
+        "blocked_by": sorted(links),
+        "priority": latest[4] if latest is not None else None,
+    }
+    kept: Doc = {}  # what a workflow wrote into the spec, which no caller gives
+    if OUTCOME in asked:
+        stored = previous["spec"] if isinstance(previous["spec"], Mapping) else {}
+        kept = {k: v for k, v in stored.items() if k in admission.RESERVED_KEYS}
+        given = {k: v for k, v in stored.items() if k not in kept}
+        asked = {**{k: v for k, v in asked.items() if k != OUTCOME},
+                 "spec": {**given, OUTCOME: asked[OUTCOME]}}  # fmt: skip
+        unmasked(OUTCOME, asked["spec"][OUTCOME], stored.get(OUTCOME))
+    else:
+        for key in ("spec", "scope"):
+            if key in asked:
+                unmasked(key, asked[key], previous[key])
     if asked.get("scope") is not None:
         scope_in_lane(req, item_id, asked["scope"])
     admitted = admitted_spec if isinstance(admitted_spec, Mapping) else {}
@@ -3980,14 +4206,8 @@ def write_inputs(
                 " none",
                 "admission",
             )
-    latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
-    version = latest[0] if latest is not None else 1
-    previous: Doc = {
-        "spec": latest[1] if latest is not None else admitted_spec,
-        "scope": latest[2] if latest is not None else admitted_scope(req.conn, tenant, item_id),
-        "blocked_by": sorted(links),
-        "priority": latest[4] if latest is not None else None,
-    }
+    if kept:
+        asked = {**asked, "spec": {**asked["spec"], **kept}}
     inputs = {**previous, **asked}
     changed = {key: {"from": previous[key], "to": inputs[key]} for key in AMENDABLE}
     # Compared as JSON, not as Python values: true is not 1, nor 1.0 the same text as 1.

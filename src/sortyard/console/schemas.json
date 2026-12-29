@@ -7162,6 +7162,11 @@
              ],
              "type": "string"
             },
+            "token_id": {
+             "description": "The id a break-glass operator token is listed and revoked by, never the token or its hash: tokens of one role binding share their actor, so this tells their sessions apart. Present only for such a token.",
+             "minLength": 1,
+             "type": "string"
+            },
             "workspace_id": {
              "$ref": "common.schema.json#/$defs/id"
             }
@@ -8883,6 +8888,11 @@
              "items": {
               "additionalProperties": false,
               "properties": {
+               "asks": {
+                "description": "How many open asks the project has: those listProjectAsks lists, whatever kind of state their items are in.",
+                "minimum": 0,
+                "type": "integer"
+               },
                "counts": {
                 "additionalProperties": false,
                 "properties": {
@@ -8922,7 +8932,8 @@
               },
               "required": [
                "project_id",
-               "counts"
+               "counts",
+               "asks"
               ],
               "type": "object"
              },
@@ -10981,6 +10992,14 @@
                  "null"
                 ]
                },
+               "deadline": {
+                "description": "When the ask's default answer applies if nobody answers: the end of the item's stay, as listItemRuns gives it. Null where no default applies: a stop only a person may answer, and every ask of an item that is not in a state a person owns.",
+                "format": "date-time",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
                "entered_at": {
                 "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as; for a `blocker-withdrawn` ask, when the first of its withdrawn blockers ended.",
                 "format": "date-time",
@@ -11012,6 +11031,21 @@
                 "description": "The state the item is in: a person-owned one, or its queue state for a `blocker-withdrawn` ask.",
                 "type": "string"
                },
+               "stay_entered_at": {
+                "description": "When the item entered the stay the ask was read in: getItem's `entered_at` while the ask is current.",
+                "format": "date-time",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
+               "stop_cause": {
+                "description": "Why the item stopped, as its question recorded it: `cause`, but where `cause` is the limit whose answers a stop the state table does not name takes, the stop's own (output-unavailable, say). Null where `cause` is null.",
+                "type": [
+                 "string",
+                 "null"
+                ]
+               },
                "title": {
                 "type": "string"
                }
@@ -11022,11 +11056,14 @@
                "state",
                "reason",
                "entered_at",
+               "stay_entered_at",
                "asked",
                "held",
                "held_ids",
                "blockers",
+               "deadline",
                "cause",
+               "stop_cause",
                "answers"
               ],
               "type": "object"
