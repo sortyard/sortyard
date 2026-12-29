@@ -231,7 +231,9 @@ stay listings never serve a stay's detail.
 
 **Amended for one read** ([SY-DEC-049](../../DECISIONS.md#sy-dec-049--who-may-answer-an-item-reads-what-its-review-found-2026-12-29)):
 `getItemFindings` serves the findings' key, file and text and a fixer's reasons, masked, to the
-roles that may answer the item, and audits each such read. Every other read and role stays as it was.
+roles that may answer the item, and audits each such read. It serves a masked copy the kernel makes
+([`FindingWords`](../../src/sortyard/services/finding_words.py)); the stay's own record is never
+masked, for the workflow matches findings by it (R9). Every other read and role stays as it was.
 
 **Tests:** [`tests/test_review_findings_filed.py`](../../tests/test_review_findings_filed.py),
 [`tests/test_item_findings.py`](../../tests/test_item_findings.py). **Status:** held.

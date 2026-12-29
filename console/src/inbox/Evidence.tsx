@@ -4,7 +4,7 @@ import { InertText, safeHttpUrl } from "../catalog/text";
 import { Button } from "../components/ui/button";
 import { Loading } from "../components/ui/loading";
 import { useKeptRead, type Kept } from "../shell/frame-reads";
-import { readFindings, readLastLines, type Finding, type Item, type LogLine, type Run } from "./item-reads";
+import { readFindings, readLastLines, type Finding, type FindingRound, type Item, type LogLine, type Run } from "./item-reads";
 
 type Kind = "checks" | "findings" | "log";
 const ALL: Kind[] = ["checks", "findings", "log"];
@@ -68,8 +68,11 @@ const KINDS: Readonly<Record<string, string>> = { security: "Security", "data-lo
 /** The answers of a fixer that settle a finding, as getItemFindings counts what is open. */
 const SETTLED = ["fixed", "already-fixed", "stale"];
 
-/** What the fixer said of a finding that is still open. */
+/** What the fixer said of a finding. */
 function openWords({ answer, with: other }: Finding): string {
+  if (answer === "fixed") return "the fixer fixed it";
+  if (answer === "already-fixed") return "the fixer says it was fixed already";
+  if (answer === "stale") return "the fixer says it no longer applies";
   if (answer === undefined) return "not answered yet";
   if (answer === "disagree") return "the fixer disagrees with it";
   if (answer === "conflicts-with") return other === undefined ? "the fixer says it conflicts with another" : `the fixer says it conflicts with finding ${other + 1}`;
@@ -96,8 +99,36 @@ function Words({ finding: { key, file, text, reason } }: { finding: Finding }) {
   );
 }
 
-/** The findings still open, with their words for who is served them. `turn`: read again when it changes. */
-export function OpenFindings({ workspaceId, itemId, turn }: { workspaceId: string; itemId: string; turn: unknown }) {
+const ROUNDS: Readonly<Record<string, string>> = { review: "a review", verify: "a review of the fixes", fix: "a fix" };
+const kindOf = (f: Finding) => (f.kind !== null && KINDS[f.kind]) || "Other";
+
+/** Every round's findings and answers, the settled ones and the noticed ones too, newest first. */
+function EveryRound({ rounds }: { rounds: FindingRound[] }) {
+  const told = rounds.filter((r) => r.findings.length + (r.noticed?.length ?? 0) > 0).reverse();
+  return told.map((r) => (
+    <details key={r.round} className="min-w-0">
+      <summary className="min-h-11 cursor-pointer content-center underline">All of round {r.round}, {ROUNDS[r.kind] ?? r.kind}</summary>
+      <ul aria-label={`Findings of round ${r.round}`} className="flex list-disc flex-col gap-1 pl-5">
+        {r.findings.map((f) => (
+          <li key={f.index}>
+            Finding {f.index + 1}, {kindOf(f)}{r.kind === "fix" && <>: {openWords(f)}</>}{f.closed !== undefined && ", closed by a person"}
+            <Words finding={f} />
+          </li>
+        ))}
+        {r.noticed?.map((f, n) => (
+          <li key={`noticed ${n}`}>
+            Noticed beside the change, {kindOf(f)}
+            <Words finding={f} />
+          </li>
+        ))}
+      </ul>
+    </details>
+  ));
+}
+
+/** The findings still open, then every round's, with their words for who is served them. `turn`:
+ * read again when it changes. */
+export function ReviewFindings({ workspaceId, itemId, turn }: { workspaceId: string; itemId: string; turn: unknown }) {
   const [attempt, setAttempt] = useState(0);
   const read = useKeptRead(() => readFindings(workspaceId, itemId), itemId, `${turn} ${attempt}`);
   return (
@@ -115,7 +146,7 @@ export function OpenFindings({ workspaceId, itemId, turn }: { workspaceId: strin
                 <ul aria-label="Open findings" className="flex list-disc flex-col gap-1 pl-5">
                   {left.map((f) => (
                     <li key={f.index}>
-                      Finding {f.index + 1} of round {rounds[at].round}, {(f.kind !== null && KINDS[f.kind]) || "Other"}: {openWords(f)}
+                      Finding {f.index + 1} of round {rounds[at].round}, {kindOf(f)}: {openWords(f)}
                       {words === "served" && f.text !== undefined && <Words finding={f} />}
                     </li>
                   ))}
@@ -123,6 +154,7 @@ export function OpenFindings({ workspaceId, itemId, turn }: { workspaceId: strin
               )}
               {left.length > 0 && words === "withheld" && <p>What the reviewer wrote is shown only to who may answer.</p>}
               {fixedSince && <p>A fix ran after that, and what it settled is not known.</p>}
+              {words === "served" && <EveryRound rounds={rounds} />}
             </>
           );
         }}
@@ -159,7 +191,7 @@ export function Evidence({ workspaceId, item, runs, cause }: { workspaceId: stri
   return (
     <>
       {shown.includes("checks") && <RedChecks item={item} runs={runs} />}
-      {(shown.includes("findings") || runs.some((r) => r.state === "reviewing")) && <OpenFindings workspaceId={workspaceId} itemId={item.id} turn={item.entered_at} />}
+      {(shown.includes("findings") || runs.some((r) => r.state === "reviewing")) && <ReviewFindings workspaceId={workspaceId} itemId={item.id} turn={item.entered_at} />}
       {shown.includes("log") && (
         <Section title="Last lines of the log">
           {dispatch ? <LastLines key={dispatch} workspaceId={workspaceId} item={item} dispatch={dispatch} /> : <p>No log was kept.</p>}

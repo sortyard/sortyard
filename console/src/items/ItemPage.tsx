@@ -4,7 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { InertText } from "../catalog/text";
 import { Badge } from "../components/ui/badge";
 import { cn } from "../lib";
-import { OpenFindings } from "../inbox/Evidence";
+import { ReviewFindings } from "../inbox/Evidence";
 import { PageLink } from "../shell/NotFound";
 import { useRead } from "../shell/frame-reads";
 import { itemPath, type ItemTab } from "../shell/routes";
@@ -176,7 +176,7 @@ export function ItemPage({ session, itemId, tab, tick, onOpen }: {
       </nav>
       {/* What a review found, for who is served its words: they may answer the item. */}
       {tab !== "log" && mayAnswer && runs.value?.some((r) => r.state === "reviewing" && r.left_at !== null) && (
-        <OpenFindings workspaceId={ws} itemId={itemId} turn={runs.value.at(-1)?.sequence} />
+        <ReviewFindings workspaceId={ws} itemId={itemId} turn={runs.value.at(-1)?.sequence} />
       )}
       {tab === "ask" ? (
         item.value && <Ask item={item.value} mayAnswer={mayAnswer} onOpen={onOpen} />

@@ -44,6 +44,8 @@ export interface FindingRound {
   kind: string;
   open: number | null;
   findings: Finding[];
+  /** Those outside the item's scope, which no fix was sent. */
+  noticed?: Finding[];
 }
 export interface Finding {
   index: number;
