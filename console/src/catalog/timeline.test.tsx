@@ -332,7 +332,7 @@ test("a bound Timeline that also carries entries, or names no row fields, is ref
 test("CASE 1-3: an item says in words what happens, who acts and the time left; its events are grouped by run; its log follows, stops, resumes and says when it is incomplete", async () => {
   const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
   const run = (sequence: number, state: string, owner: string, from: number, to: number | null, more = {}) => ({
-    sequence, state, state_kind: "work", owner, entered_at: at(from), left_at: to === null ? null : at(to), dispatch: sequence, attempt: 1, deadline: null, detail: {}, ...more,
+    sequence, state, state_kind: "work", owner, cause: "outcome", entered_at: at(from), left_at: to === null ? null : at(to), dispatch: sequence, attempt: 1, deadline: null, detail: {}, ...more,
   });
   const event = (sequence: number, name: string, to: string, facts = {}) => ({ id: `e${sequence}`, ts: at(-60 + sequence), transition: { name, from: null, to }, facts: { sequence, ...facts } });
   const runs = [
@@ -357,6 +357,13 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
     id: "SY-1", project_id: "p1", title: "Ship it", lane: "python", repository: "sortyard/sortyard", blocked_by: ["SY-0"], blocks: [],
     state: "fixing-checks", state_kind: "work", owner: "executor", question: { cause: "request", answers: [] },
   };
+  // Withdrawn as its build was dispatched: the design passed it on with no Job, the build has one.
+  const withdrawn = [
+    run(1, "designing", "designer", -10, -9.995, { cause: "start" }),
+    run(2, "building", "executor", -9.995, -9.99),
+    run(3, "decision", "decision-service", -9.99, -9.99, { state_kind: "decision", cause: "request" }),
+    run(4, "withdrawn", "", -9.99, null, { state_kind: "terminal", owner: null, cause: "decision" }),
+  ];
   const line = (seq: number, text: string) => ({ seq, container: "agent", at: at(0), text });
   // What the running Job has written so far, and whether its end was lost.
   let written = [line(1, "first line")];
@@ -367,6 +374,10 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "operator", project_id: null, expires_at: "x" });
     if (path === "/items/SY-1") return Response.json(item);
     if (path === "/items/SY-2") return Response.json({ ...item, id: "SY-2", state: "escalated", state_kind: "need", owner: "person", question: { cause: "stuck", answers: ["direct"] } });
+    if (path === "/items/SY-3") return Response.json({ ...item, id: "SY-3", state: "withdrawn", state_kind: "terminal", owner: null, question: null });
+    if (path === "/items/SY-3/runs") return Response.json({ items: withdrawn });
+    if (path === "/items/SY-3/log")
+      return Response.json({ item_id: "SY-3", dispatch: 2, lines: url.searchParams.get("dispatch") === "2" ? [line(1, "written after the withdrawal")] : [], next: 1, complete: true, incomplete: false });
     if (path === "/items/SY-1/runs" || path === "/items/SY-2/runs") return Response.json({ items: runs });
     if (path === "/items/SY-1/timeline" || path === "/items/SY-2/timeline")
       return Response.json({ items: events, definitions: { "state-table": { kind: "state-table", scope: "project", project_id: "p1", version: 3 } } });
@@ -444,6 +455,11 @@ test("CASE 1-3: an item says in words what happens, who acts and the time left; 
     expect(page.queryByText(/incomplete/)).toBeNull();
     await act(async () => void (incomplete = true));
     expect(await page.findByText(/The log is incomplete: its Job was gone/, {}, { timeout: 4_000 })).toBeTruthy();
+
+    // A Job whose run was closed at once keeps its log here; a stage that ran no Job has none.
+    page = await open("/console/items/SY-3/log");
+    expect((await page.findByRole("log")).textContent).toContain("written after the withdrawal");
+    expect(page.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringMatching(/^Run 2: Building/)]);
   } finally {
     vi.unstubAllGlobals();
     sessionStorage.clear();

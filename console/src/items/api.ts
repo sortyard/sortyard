@@ -43,6 +43,9 @@ export interface Run {
   state: string;
   state_kind: string;
   owner: string | null;
+  /** What moved the item into this stay, so also what closed the one before: outcome (its owner's
+   * answer), request (a person's), limit and so on. */
+  cause: string;
   entered_at: string;
   left_at: string | null;
   dispatch: number | null;

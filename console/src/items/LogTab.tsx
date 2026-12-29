@@ -13,11 +13,13 @@ import { Failed } from "./Failed";
 const JOB_OWNERS: ReadonlySet<string> = new Set([
   "executor", "reviewer", "spec-writer", "designer", "design-reviewer", "author", "delivery-reviewer", "command-runner",
 ]);
-/** A stage an item does not need (the design of one that holds no risk) passes it on at once, with
- * no Job: no Job starts and ends in this time. */
 const PASSED_MS = 1_000;
-const ranJob = (r: Run): boolean =>
-  r.dispatch !== null && r.owner !== null && JOB_OWNERS.has(r.owner) && !(r.left_at !== null && Date.parse(r.left_at) - Date.parse(r.entered_at) < PASSED_MS);
+/** A stage that passed the item on with no Job (the design of an item that holds no risk): its owner
+ * answered the dispatch at once, sooner than any Job starts and ends. What moved the item on says
+ * so: a stay that a request closed as soon (a withdrawal, a question) may have a Job that still
+ * writes. So may a stay that goes on under an earlier dispatch, however short it is. */
+const passedOn = (r: Run, next: Run | undefined): boolean =>
+  next?.cause === "outcome" && r.sequence === r.dispatch && r.left_at !== null && Date.parse(r.left_at) - Date.parse(r.entered_at) < PASSED_MS;
 /** How often a log that grows is read, and one whose run has ended and that brought no new line. */
 export const FOLLOW_MS = 2_000;
 const LATE_MS = 10_000;
@@ -28,7 +30,9 @@ const BACKOFF_MAX_MS = 60_000;
 /** The item's Jobs, newest first: each run's latest stay. */
 export function jobsOf(runs: Run[]): Run[] {
   const jobs = new Map<number, Run>();
-  for (const r of runs) if (ranJob(r)) jobs.set(r.dispatch!, r);
+  runs.forEach((r, i) => {
+    if (r.dispatch !== null && r.owner !== null && JOB_OWNERS.has(r.owner) && !passedOn(r, runs[i + 1])) jobs.set(r.dispatch, r);
+  });
   return [...jobs.values()].sort((a, b) => b.dispatch! - a.dispatch!);
 }
 
