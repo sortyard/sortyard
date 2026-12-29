@@ -11,13 +11,15 @@ export const SCREEN_LABELS: Record<ScreenId, string> = {
   views: "Classic views",
   settings: NAV_ITEMS[1].label,
 };
-// A fixed screen's own address is under `/console/-/`: no saved view's route has such a segment
-// (sortyard.console.views ROUTE), so it always opens that screen. `/console/inbox`, `/console/settings`
-// and the like open the same screens, unless a saved view's route takes them, as it always could.
-const FIXED = "-";
+// A fixed screen's own address is under `/console/v/-/`: `v/<view_id>` names a view outright, whatever
+// routes are saved, and no view's id is "-" (sortyard.console.views VIEW_ID), so it takes no view's
+// address. `/console/inbox`, `/console/settings` and the like open the same screens, unless a saved
+// view's route takes them, as it always could; so does `/console/-/inbox`, their own address before.
+const FIXED = ["v", "-"];
+const FIXED_BEFORE = "-";
 const SEGMENT: Record<ScreenId, string> = { overview: "home", inbox: "inbox", views: "views", settings: "settings" };
 export const screenPath = (id: ScreenId, page?: SettingsPageId): string =>
-  `/console/${FIXED}/${SEGMENT[id]}${page ? `/${page}` : ""}`;
+  `/console/${FIXED.join("/")}/${SEGMENT[id]}${page ? `/${page}` : ""}`;
 
 // An internal Link renders as `#/<route>` (text.tsx routeHref). `#/items/<id>` (the schema's
 // `/items/{id}`, what a Board card links to) is the item destination.
@@ -32,7 +34,7 @@ const NOTIFY_ROUTE = "notify";
 export interface Route {
   segments: string[];
   path: string;
-  /** An unknown address whatever views are saved: a malformed percent escape, or no fixed screen under `-/`. */
+  /** An unknown address whatever views are saved: a malformed percent escape, or no fixed screen under `v/-/`. */
   bad: boolean;
   /** The fixed screen the address names: always (`own`), else when no saved view's route takes the address. */
   fixed?: ScreenId;
@@ -55,7 +57,9 @@ function namedScreen(s: string[]): Pick<Route, "fixed" | "page"> {
   const page = s.length === 2 && s[0] === "settings" ? SETTINGS_PAGES.find((p) => p.id === s[1]) : undefined;
   return page ? { fixed: "settings", page: page.id } : {};
 }
-const isHome = (s: string[]) => s.length === 1 && s[0] === SEGMENT.overview;
+/** The screen named after a prefix (screenPath), where Home has a segment too. */
+const prefixedScreen = (s: string[]): Pick<Route, "fixed" | "page"> =>
+  s.length === 1 && s[0] === SEGMENT.overview ? { fixed: "overview" } : namedScreen(s);
 
 // The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
 // `/console/board`: views have real paths, which the API answers with the page).
@@ -71,13 +75,14 @@ export function routeFromHash(): Route {
   }
   const s = segments.length ? segments : [""];
   const path = s.join("/");
-  if (s[0] === FIXED) {
-    const screen = isHome(s.slice(1)) ? { fixed: "overview" as const } : namedScreen(s.slice(1));
+  if (FIXED.every((f, i) => s[i] === f)) {
+    const screen = prefixedScreen(s.slice(FIXED.length));
     return { segments: s, path, bad: screen.fixed === undefined, own: true, ...screen };
   }
   // `#/overview/...` is what a Table row links to: Home, whatever follows.
   const home = (s.length === 1 && s[0] === "") || s[0] === "overview";
-  const r: Route = { segments: s, path, bad: false, ...(home ? { fixed: "overview" as const } : namedScreen(s)) };
+  const screen = home ? { fixed: "overview" as const } : s[0] === FIXED_BEFORE ? prefixedScreen(s.slice(1)) : namedScreen(s);
+  const r: Route = { segments: s, path, bad: false, ...screen };
   const tab = s.length === 2 ? "timeline" : s.length === 3 && (s[2] === "log" || s[2] === "ask") ? s[2] : undefined;
   if (s[0] === ITEM_ROUTE && s[1] && tab) {
     r.item = s[1];
