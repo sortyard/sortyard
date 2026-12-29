@@ -85,7 +85,7 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import Any, Protocol
 
-from sortyard import providers, redaction
+from sortyard import providers
 from sortyard.kernel import admission as admissions
 from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
@@ -3459,8 +3459,8 @@ def _noncode_outcome(result: Mapping[str, Any], detail: dict[str, Any]) -> Paylo
     reason = str(result.get("reason") or "").strip()
     if outcome != states.ACCEPTED and not reason:
         return None
-    if reason:  # masked before it is cut: a cut credential may show in no shape
-        detail["reason"] = str(redaction.masked(reason))[:1000]
+    if reason:  # a review's is cut once it is masked (`_noncode_stop`, `_disposed`)
+        detail["reason"] = reason[:1000] if outcome == NEEDS_DIRECTION else reason
     return {"outcome": outcome, "detail": detail}
 
 
@@ -4961,7 +4961,7 @@ class Launcher:
         kept = _kept(held) if held else {}
         if outcome != "drafted":
             if isinstance(detail.get("reason"), str) and self._mask is not None:
-                detail["reason"] = self._mask(detail["reason"])[:1000]  # the one redaction (R7)
+                detail["reason"] = self._mask(detail["reason"])  # the one redaction (R7)
             if not isinstance(earlier, Mapping):
                 return refused("the item has no deliverable to review")
             review = earlier.get("review")
