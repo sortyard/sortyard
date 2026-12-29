@@ -12,6 +12,7 @@ import { timing } from "./subscriptions-api";
 const WS = "/v1/workspaces/ws-1";
 const TOKEN = "sk-ant-oat01-NEVER-SHOWN";
 const CODE = "claude-code-from-browser#state";
+const ACCOUNT = "team@claude.example";
 const forbidden = () =>
   Response.json({ type: "about:blank", title: "Forbidden", status: 403, detail: "admin only" }, { status: 403 });
 
@@ -28,7 +29,7 @@ type Cred = {
 type Flow = Record<string, unknown> & { flow_id: string; provider: string; name: string; state: string };
 
 let store: Record<string, { cred: Cred; value: string }>;
-let flows: Record<string, Flow & { step: number; submitted?: boolean }>;
+let flows: Record<string, Flow & { step: number; submitted?: boolean; account?: string }>;
 let codexApproved: boolean;
 let claudeStart: number;
 let codes: string[];
@@ -66,7 +67,7 @@ function seed() {
 }
 
 function view(f: Flow & { step: number }): Flow {
-  const { step: _step, submitted: _submitted, ...rest } = f;
+  const { step: _step, submitted: _submitted, account: _account, ...rest } = f;
   return rest;
 }
 
@@ -99,7 +100,7 @@ function signedIn(provider: string, name: string, who: string | null) {
 
 // The Codex grant stays pending until codexApproved; the Claude sign-in goes a step on with each
 // poll, as the API words them: its authorize URL on the third, and once it has the code, verified,
-// stored and complete. The API never learns whose Claude account it is.
+// stored and complete. Whose Claude account it is, it knows only from what came with the code.
 const CLAUDE_BEFORE = ["preparing the sign-in", "starting the sign-in"];
 const CLAUDE_AFTER = ["verifying the code with Claude", "storing the credential"];
 function advance(f: Flow & { step: number }) {
@@ -115,7 +116,7 @@ function advance(f: Flow & { step: number }) {
     const steps = f.submitted ? CLAUDE_AFTER : CLAUDE_BEFORE;
     if (f.step <= steps.length) f.reason = steps[f.step - 1];
     else if (f.submitted) {
-      signedIn("claude", f.name, null);
+      signedIn("claude", f.name, (f.account as string | undefined) ?? null);
       Object.assign(f, { state: "complete", reason: "signed in: the token is stored, valid for about a year" });
     } else
       Object.assign(f, {
@@ -172,11 +173,11 @@ function fakeApi(role: string, projectId: string | null = null) {
         return Response.json(view(f));
       }
       if (method === "POST") {
-        expect(Object.keys(body)).toEqual(["code"]);
+        expect(Object.keys(body)).toEqual(["code", "account"]);
         const refused = submitRefusal;
         if (!refused || refused.taken) {
           codes.push(body.code);
-          Object.assign(f, { submitted: true, step: 0, reason: CLAUDE_AFTER[0] });
+          Object.assign(f, { submitted: true, account: body.account, step: 0, reason: CLAUDE_AFTER[0] });
           delete f.authorize_url;
         }
         if (refused) return Response.json({ type: "about:blank", title: "Refused", ...refused }, { status: refused.status });
@@ -273,6 +274,7 @@ test("Codex sign-in shows the user code and completes on poll; Claude sign-in su
   fireEvent.click(old.getByRole("button", { name: "Sign in again" }));
   const link = await claude.findByRole("link", { name: "Claude's sign-in page" });
   expect(link.getAttribute("href")).toBe("https://claude.ai/oauth/authorize?code=true&state=abc");
+  fireEvent.change(claude.getByLabelText("E-mail address of the Claude account"), { target: { value: ACCOUNT } });
   fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: `  ${CODE} ` } });
   fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
   expect(await claude.findByRole("status")).toBeTruthy();
@@ -280,11 +282,11 @@ test("Codex sign-in shows the user code and completes on poll; Claude sign-in su
   await waitFor(() =>
     expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Working")).toBeTruthy(),
   );
-  expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Claude does not say which account")).toBeTruthy();
+  expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText(ACCOUNT)).toBeTruthy();
   expect(claude.queryByRole("listitem", { name: "Claude Code default" })).toBeNull();
   expect(flows["claude-2"].name).toBe("old");
   const submit = fn.mock.calls.find(([u, init]) => init?.method === "POST" && String(u).endsWith("/sign-in/claude-2"));
-  expect(JSON.parse(String(submit?.[1]?.body))).toEqual({ code: CODE });
+  expect(JSON.parse(String(submit?.[1]?.body))).toEqual({ code: CODE, account: ACCOUNT });
   expect(pageText()).not.toContain(CODE);
   expect(pageText()).not.toContain(TOKEN);
 });
@@ -436,6 +438,7 @@ test("a late answer about a cancelled sign-in does not replace the newer one", a
   await claude.findByRole("link", { name: "Claude's sign-in page" });
   let release: () => void = () => {};
   hold = { method: "POST", until: new Promise<void>((r) => (release = r)) };
+  fireEvent.change(claude.getByLabelText("E-mail address of the Claude account"), { target: { value: ACCOUNT } });
   fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: CODE } });
   fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
   await waitFor(() =>
@@ -534,6 +537,10 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   }
   expect(atStart - left()).toBeGreaterThanOrEqual(5);
   expect(atStart - left()).toBeLessThan(30);
+  // Whose account it is can be told only on Claude's page: no code is taken without it.
+  fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: CODE } });
+  expect((claude.getByRole("button", { name: "Submit code" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(claude.getByLabelText("E-mail address of the Claude account"), { target: { value: ACCOUNT } });
   const submit = () => {
     fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: CODE } });
     fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
@@ -553,6 +560,13 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   }
   await pass(2);
   expect(row().getByText("Working")).toBeTruthy();
+  // Whoever opens the page later, having seen none of it, reads whose account was signed in, and
+  // that it is what was entered.
+  cleanup();
+  sessionStorage.removeItem("sortyard.sign-in.ws-1.claude");
+  ({ claude, codex } = await openSubscriptions(true));
+  expect(row().getByText(ACCOUNT)).toBeTruthy();
+  expect(row().getByText("As entered at sign-in. Claude does not confirm it.")).toBeTruthy();
 
   // Two people sign Codex in under two names. The one asked for here is the one shown, now and
   // when the page is opened again, not the older one.
@@ -572,7 +586,8 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   ({ claude, codex } = await openSubscriptions(true));
   expect((await codex.findByLabelText("User code")).textContent).toBe("MINE-1111");
 
-  // One listed when a new tab opens runs out while the page is away: opened again, it still says so.
+  // One listed when a new tab opens runs out while the page is away: opened again, it still says
+  // so, and starts again although another name's sign-in is under way and shown.
   cleanup();
   sessionStorage.removeItem("sortyard.sign-in.ws-1.codex");
   delete flows["codex-8"];
@@ -580,10 +595,14 @@ test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, 
   await screen.findByLabelText("User code");
   cleanup();
   Object.assign(flows["codex-9"], { state: "expired", reason: "the 15-minute approval window passed without approval" });
+  theirs("codex-8", "older", "OLDR-0000");
   ({ codex } = await openSubscriptions(true));
   expect((await codex.findByRole("alert")).textContent).toContain("It ran out of time before it was finished.");
+  expect(codex.getByLabelText("User code").textContent).toBe("OLDR-0000");
   fireEvent.click(codex.getByRole("button", { name: "Start again" }));
-  expect(await codex.findByLabelText("User code")).toBeTruthy();
+  expect(await codex.findByText("For the sign-in named default.", { exact: false })).toBeTruthy();
+  expect(codex.getByLabelText("User code").textContent).toBe("ABCD-1234");
+  expect(flows["codex-8"].state).toBe("pending");
   // Of the credential operations, only those of this page were called.
   expect(fn.mock.calls.some(([u]) => u === `${WS}/credentials`)).toBe(false);
 });

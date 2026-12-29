@@ -2,8 +2,8 @@ import { apiGet, apiSend } from "../shell/session";
 import type { Credential } from "./credential-store";
 
 // The calls Settings › Subscriptions makes (spec/openapi.json): listSubscriptions, the Codex and
-// Claude sign-in operations, and removeCredential. No answer carries a token, and the page sends one value only: the code
-// Claude shows after its sign-in, which goes to submitClaudeSignIn and is not kept.
+// Claude sign-in operations, and removeCredential. No answer carries a token, and the page sends two values only, to
+// submitClaudeSignIn: the code Claude shows after its sign-in, which is not kept, and whose account it is.
 
 export type Provider = "claude" | "codex";
 export type CredentialState = "valid" | "expiring" | "refresh-failed" | "expired" | "unknown";
@@ -13,6 +13,7 @@ export interface SubscriptionCredential {
   updated_at: string | null;
   state: CredentialState;
   reason: string | null;
+  /** Codex: as the issuer says. Claude: as whoever signed in entered it. */
   signed_in_as: string | null;
   last_success: string | null;
   access_expires_at: string | null;
@@ -70,8 +71,8 @@ export const start = (workspaceId: string, provider: Provider, name: string) =>
 export const poll = (workspaceId: string, flow: Pick<Flow, "provider" | "flow_id">) =>
   apiGet<Flow>(`${signIn(workspaceId, flow.provider)}/${encodeURIComponent(flow.flow_id)}`);
 
-export const submitCode = (workspaceId: string, flow: Flow, code: string) =>
-  apiSend<Flow>("POST", `${signIn(workspaceId, flow.provider)}/${encodeURIComponent(flow.flow_id)}`, { code });
+export const submitCode = (workspaceId: string, flow: Flow, code: string, account: string) =>
+  apiSend<Flow>("POST", `${signIn(workspaceId, flow.provider)}/${encodeURIComponent(flow.flow_id)}`, { code, account });
 
 export const cancel = (workspaceId: string, flow: Flow) =>
   apiSend<Flow>("DELETE", `${signIn(workspaceId, flow.provider)}/${encodeURIComponent(flow.flow_id)}`);

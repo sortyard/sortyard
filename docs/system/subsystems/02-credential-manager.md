@@ -129,7 +129,7 @@ setPersonalCredential. The sign-in flows below write workspace-shared credential
 | [cancelCodexSignIn](../../../spec/openapi.json#L20817) | Ends the flow. | [`cancel_codex_sign_in`](../../../src/sortyard/api/subscriptions.py#L445) |
 | [startClaudeSignIn](../../../spec/openapi.json#L20940) | Records the flow and asks the kernel for a sign-in Job; one Claude flow at a time per release. | [`start_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L529) |
 | [pollClaudeSignIn](../../../spec/openapi.json#L21100) | The step it is at (`reason`), the authorize link while it waits for the code, then complete once the kernel stored the token for this flow. | [`poll_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L617) |
-| [submitClaudeSignIn](../../../spec/openapi.json#L21216) | Hands the person's code to the Job. | [`submit_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L687) |
+| [submitClaudeSignIn](../../../spec/openapi.json#L21216) | Hands the person's code to the Job, and keeps the Claude account they say it is for (`account`), which becomes `signed_in_as`. | [`submit_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L687) |
 | [cancelClaudeSignIn](../../../spec/openapi.json#L21368) | Stops the Job, unless it is already storing. | [`cancel_claude_sign_in`](../../../src/sortyard/api/subscriptions.py#L715) |
 
 `credential_state` thresholds: a Claude token under 30 days from expiry is expiring; a Codex
@@ -173,7 +173,7 @@ four after it) are (design, not served); their schema is about GitHub write cred
 | Table | Migration | Holds |
 |---|---|---|
 | `provider_config` | [0009](../../../charts/sortyard/migrations/0009_provider_config.sql#L8) | provider, model, effort per stage (read here for the stage's provider) |
-| `sign_in_flow` | [0012](../../../charts/sortyard/migrations/0012_subscription_sign_in.sql#L17), [0013](../../../charts/sortyard/migrations/0013_claude_sign_in.sql#L8), [0032](../../../charts/sortyard/migrations/0032_credential_slot_pointer.sql#L77) | one row per sign-in; grant fields while pending, never a token; `revision`, `start_revision` |
+| `sign_in_flow` | [0012](../../../charts/sortyard/migrations/0012_subscription_sign_in.sql#L17), [0013](../../../charts/sortyard/migrations/0013_claude_sign_in.sql#L8), [0032](../../../charts/sortyard/migrations/0032_credential_slot_pointer.sql#L77) | one row per sign-in; grant fields while pending, never a token; `revision`, `start_revision`; `account` ([0060](../../../charts/sortyard/migrations/0060_sign_in_account.sql)) |
 | `credential_status` | [0012](../../../charts/sortyard/migrations/0012_subscription_sign_in.sql#L44) | who signed in, access expiry, keeper outcome; bound to the write by `revision` |
 | `credential_capacity` | [0014](../../../charts/sortyard/migrations/0014_credential_capacity.sql#L10) | out-of-capacity marks ([11](11-budget-and-capacity.md)) |
 | `model_credential` | [0029](../../../charts/sortyard/migrations/0029_credential_precedence.sql#L12) | the registry: id (= slot), scope, owner, provider, kind, expiry, revoked, pending |

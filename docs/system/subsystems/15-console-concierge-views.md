@@ -245,7 +245,7 @@ holds the registry and the schema equal.
 - **Settings > Subscriptions** ([`Subscriptions.tsx`](../../../console/src/settings/Subscriptions.tsx)),
   live since the console rework. Per provider (Claude Code, Codex), each named sign-in: whether it
   works in words, and why not; who it is signed in as (Claude's `setup-token` does not say which
-  account, and the page says so); its last success, expiry and capacity; and Sign in again and
+  account, so the page asks for it with the code and shows it as entered, not confirmed by Claude); its last success, expiry and capacity; and Sign in again and
   Remove. "Add a sign-in" starts one under a new name. A sign-in under way shows
   its step in words, who started it, and the time it has left. One that failed or ran out says why
   and offers Start again, also when the page is opened again in the same tab within the hour the API

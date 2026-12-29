@@ -12382,6 +12382,7 @@
                    ]
                   },
                   "signed_in_as": {
+                   "description": "Whose account it is: for Codex, as the issuer says; for Claude, as the person who finished the sign-in gave it (Claude does not confirm it). Null when not known.",
                    "type": [
                     "string",
                     "null"

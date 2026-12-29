@@ -142,8 +142,8 @@ and the ChatGPT account needs "Allow device code login" turned on (ChatGPT, Sett
 Security).
 
 Claude Code signs in by authorize link and code (`startClaudeSignIn`, `pollClaudeSignIn` until it
-shows `authorize_url`, `submitClaudeSignIn` with the code Claude shows, `pollClaudeSignIn` until
-complete). It needs `kernel.signIn.image`: an image that holds both `sortyard-worker` and the
+shows `authorize_url`, `submitClaudeSignIn` with the code Claude shows and, as `account`, the e-mail address of the Claude
+account, which Claude does not say itself, `pollClaudeSignIn` until complete). It needs `kernel.signIn.image`: an image that holds both `sortyard-worker` and the
 claude CLI, such as a lane's worker image built on this release, by digest. The kernel starts a
 short Job from it that runs `claude setup-token` and stages the token in the Secret
 `sortyard-sign-in-claude-staged`; the kernel stores it to `byos/claude/<name>` (as

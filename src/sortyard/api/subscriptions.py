@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
@@ -63,6 +64,7 @@ SIGNS_IN = permissions.OPERATIONS["startCodexSignIn"].roles
 _FLOW = (
     "SELECT flow_id, provider, name, state, reason, device_auth_id, user_code,"
     " authorization_code, code_verifier, interval_seconds, expires_at, revision, created_by,"
+    " account,"
     " expires_at <= clock_timestamp() AS lapsed"
     " FROM sortyard.sign_in_flow WHERE workspace_id = %s"
 )
@@ -644,8 +646,9 @@ def poll_claude_sign_in(req: Request) -> Reply:
             slot,
             revision=row["flow_id"],
             # `claude setup-token` neither prints nor keeps whose account it signed in, and its
-            # token (scope user:inference) may not read the profile: there is nothing to record.
-            signed_in_as=None,
+            # token (scope user:inference) may not read the profile: it is the account the person
+            # gave with the code, or none.
+            signed_in_as=row["account"],
             access_expires_at=stored + CLAUDE_TOKEN_LIFETIME,
         )
         store.record(
@@ -684,6 +687,19 @@ def poll_claude_sign_in(req: Request) -> Reply:
     return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
 
 
+#: An e-mail address, by its shape alone: neither an authorize code nor a token has it, so one
+#: pasted into the wrong field is refused, never kept.
+_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+
+
+def _account(value: Any) -> str:
+    """The Claude account the person says they signed in with. Refused without quoting it."""
+    account = value.strip() if isinstance(value, str) else ""
+    if len(account) > 254 or not account.isprintable() or not _EMAIL.fullmatch(account):
+        raise unprocessable("account must be the e-mail address of the Claude account")
+    return account
+
+
 @handles("submitClaudeSignIn")
 def submit_claude_sign_in(req: Request) -> Reply:
     workspace_wide(req.principal, "the workspace's subscriptions")
@@ -693,16 +709,36 @@ def submit_claude_sign_in(req: Request) -> Reply:
     channel = _channel(req)
     body = req.body
     # Refused without quoting the body: a code pasted into the wrong place stays unshown.
-    if not isinstance(body, dict) or set(body) != {"code"}:
-        raise unprocessable('the body must be exactly {"code": <the authorize code>}')
+    if not isinstance(body, dict) or not {"code"} <= set(body) <= {"code", "account"}:
+        raise unprocessable(
+            'the body must be {"code": <the authorize code>, "account": <the e-mail address of'
+            " the Claude account, optional>}"
+        )
+    account = _account(body["account"]) if "account" in body else None
     code = body["code"].strip() if isinstance(body["code"], str) else ""
     if not 4 <= len(code) <= 512 or any(ord(c) < 33 or ord(c) == 127 for c in code):
         raise unprocessable("code must be the authorize code Claude showed, 4-512 characters")
     row = _locked_flow(req, "claude")
     if row["state"] != "pending" or row["lapsed"]:
         raise conflict("this sign-in is not waiting for a code", "not_awaiting_code")
+    # Whose account this code signs in, kept only with a code that was, or may have been, taken:
+    # any other refusal below takes it back.
+    req.conn.execute(
+        "UPDATE sortyard.sign_in_flow SET account = %s WHERE workspace_id = %s AND flow_id = %s",
+        (account, req.workspace_id, row["flow_id"]),
+    )
     try:
         taken = channel.send_code(row["flow_id"], code)
+    except Unconfirmed as error:
+        failed = _channel_failed(error)
+
+        def answer() -> None:
+            raise failed
+
+        # The Job may have the code and finish with it, so the account is committed before the
+        # caller is told that the outcome is not known.
+        req.after_commit.append(answer)
+        return Reply(503, None)
     except CredentialStoreError as error:
         raise _channel_failed(error) from None
     if not taken:
@@ -816,6 +852,16 @@ def list_subscriptions(req: Request) -> Reply:
                 (req.workspace_id,),
             )
         }
+        # Of a sign-in whose token was stored but that no poll completed (the page was closed),
+        # the flow still says whose account it is: it is kept while the store holds its write.
+        accounts = {
+            r["flow_id"]: r["account"]
+            for r in cursor.execute(
+                "SELECT flow_id, account FROM sortyard.sign_in_flow"
+                " WHERE workspace_id = %s AND account IS NOT NULL",
+                (req.workspace_id,),
+            )
+        }
         clock = cursor.execute("SELECT clock_timestamp() AS now").fetchone()
     assert clock is not None
     now: datetime = clock["now"]
@@ -841,7 +887,7 @@ def list_subscriptions(req: Request) -> Reply:
         out = marked(req.conn, slots_of, now.timestamp())  # out of quota (SY-DEC-031)
         named = [
             {
-                **_subscription(kind, found, rows.get(slot), now),
+                **_subscription(kind, found, rows.get(slot), now, accounts),
                 "capacity": credentials.capacity_of(out.get(slot)),
             }
             for slot, found in slots_of.items()
@@ -888,7 +934,9 @@ def may_see_codes(req: Request) -> bool:
     return True
 
 
-def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> Doc:
+def _subscription(
+    kind: str, found: Doc, status: Doc | None, now: datetime, accounts: dict[str, str]
+) -> Doc:
     # A status describes the write of its revision: after any other write (a rotation, a
     # sign-in that did not finish its records) it describes an earlier credential.
     if status is not None and status["revision"] != found.get("revision"):
@@ -899,7 +947,9 @@ def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> D
         "updated_at": found.get("updated_at"),
         "state": state,
         "reason": reason,
-        "signed_in_as": status["signed_in_as"] if status else None,
+        "signed_in_as": (
+            status["signed_in_as"] if status else accounts.get(found.get("revision") or "")
+        ),
         "last_success": _iso(status["last_success"]) if status else None,
         "access_expires_at": _iso(status["access_expires_at"]) if status else None,
         # The slot's revision (R3): what a removal or a rotation of this value gives back.
