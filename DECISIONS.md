@@ -7334,8 +7334,10 @@ a build entry settles is listed as its open points; this record does not settle 
 - **Choice:** decided by the lead, agreed by the owner (sy-decider-reads-findings). This amends
   rule R7 of the runner doctrine for one read, `getItemFindings`, and for nothing else.
   1. To a token whose role may answer an item (`requestItemChange`: admin and operator), in a
-     project it may read, it serves each finding's key, file and text, and the reason of each
-     answer of a fixer. Every other role gets what it got before, and `words: withheld` says so.
+     project it may read, it serves each finding's key, file and text, the reason of each answer
+     of a fixer, and the reason a delivery review gave, which is a reviewer's words too (until
+     now every reader of the item was served it). Every other role gets the kinds and codes
+     alone, and `words: withheld` says so.
   2. Each of these texts goes through the one redaction (`sortyard.redaction.masked`), with every
      secret the lanes know masked too, whether or not the Job that wrote the text was given it. One
      that is empty or masks only after that is served as withheld. Each is cut to 4,000 characters,
@@ -7345,7 +7347,9 @@ a build entry settles is listed as its open points; this record does not settle 
   4. A read that served words is in the audit log (`read`, `item_findings`) with the actor and the
      item, never the words.
   5. The console shows them on the item's page and on the ask in the Inbox, as inert text marked as
-     the reviewer's or the fixer's words, and only to who is served them. They are never put in an
+     the reviewer's or the fixer's words, and only to who is served them. While one on an open page
+     is not checked yet the page reads again on its tick, and stops once it is: each read is
+     audited. An item that may no longer be read takes its words off the page. They are never put in an
      address, in browser storage or in a notification: API answers are `no-store`, and a console
      view, which may link by any field it reads, is not given them.
   6. They are data (R8): nothing in Sortyard acts on them.
@@ -7362,7 +7366,9 @@ a build entry settles is listed as its open points; this record does not settle 
   and every credential value the store still holds, replaced and removed ones until they are
   collected; and the values inside one: of a JSON document, of `name=value` pairs, of a URL's
   userinfo (the user as well as the password) and query, of a netrc file, of a base64 text of
-  these, and any opaque-looking part of another structured text. The kernel already has the right to read them (its Role
+  these, and any opaque-looking part of another structured text. A value under 8 bytes is not
+  masked by its value (it would take ordinary words out of a text and tell nothing), unless it is
+  the password of an address or of a netrc file. The kernel already has the right to read them (its Role
   in the worker namespace, by which it launches Jobs). It holds them for one pass, and writes and
   logs none. When one cannot be read nothing is copied, and the next pass tries again.
 - **What follows from that:**
@@ -7371,10 +7377,12 @@ a build entry settles is listed as its open points; this record does not settle 
     secrets yet)". So it does when the stay was written again since: the copy names the digest of
     the detail it was made from.
   - Once a replaced credential's value is deleted from the store nothing can tell it in a text.
-    The collector records that it is gone and when it was replaced (`sortyard.credential_gone`,
-    never the value), and the words of an item that began before then, unless they were copied
-    while it was known, are withheld and say so. A Job of the item may have run on it, and a later
-    one may quote it.
+    The collector records that it is gone and when (`sortyard.credential_gone`, never the value).
+    Whether words may quote it is settled by when the Job that wrote them began (the first stay of
+    the dispatch that reported them), never by when the item began: those of a Job that began
+    before then, unless they were copied while the value was known, are withheld and say so, on
+    whatever later stay they are carried; those of a Job that began after it are served, however
+    old the item is.
   - Of a lane's own Secret, changed in the cluster by hand, there is no such record: its earlier
     value is masked only where its shape is a credential's.
   - A finding's key reaches the kernel as a slug, in which a credential has lost its shape. The
@@ -7383,13 +7391,11 @@ a build entry settles is listed as its open points; this record does not settle 
     Such a slug of which nothing is said (an earlier worker's) is withheld.
   - A review's whole result and its message give a finding the same key, anchors and kind,
     unmasked: only the words are masked in it (R9).
-  - A fixer's reason was cut to 600 characters and less to fit the termination message. The message
-    now names the whole result when it was cut, as a review's does, and the copy is made from that
-    one. That result goes through the Job's log, which others than the kernel read, and the Job
-    cannot mask what it was not given: so the reasons are sealed in it (AES-GCM, under a key made
-    from the attempt's start key: `sortyard.lane.sealed`), and the kernel alone opens them. The stay keeps the short reason, which the briefs carry. A worker image older than this
-    names none.
+  - A fixer's reason is served as the stay holds it: cut to about 600 characters, and to less when
+    many must fit the termination message. The whole one is not kept.
 - **Options considered:** the API reads the lanes' Secrets and masks as it serves (the service that
   answers the network would hold every lane's credentials); mask in the Job (above); serve words no
-  one checked with the shapes alone masked (breaks 2, and nobody would see that it did).
+  one checked with the shapes alone masked (breaks 2, and nobody would see that it did); carry a
+  fix's whole reasons to the kernel sealed in its Job's log (built, and taken out the same day: a
+  key to store and a log to read, for a few more words of a reason).
 - **To reverse:** serve every role the kinds alone again; the table of copies can be dropped.
