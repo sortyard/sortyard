@@ -172,6 +172,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let counts: Record<string, number> = { p1: 1, p2: 1, quiet: 0 };
   let held: (() => void)[] | null = null;
   let itemHeld: Promise<void> | null = null;
+  let postHeld: Promise<void> | null = null;
   const heldReads: string[] = [];
   let requests: object[] = [];
   const posted: unknown[] = [];
@@ -198,6 +199,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
       return Response.json({ asks: moved && id === "big" ? [] : [open] });
     }
     if (path === "/items/big/requests" && init?.method === "POST") {
+      await postHeld;
       const body = JSON.parse(String(init.body));
       // As requestItemChange: only the stay the answer names tells a stale one from one for the
       // stay the item is in now, which would take it.
@@ -358,6 +360,28 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await unsent()).toBe("Use NATS\n\nUntil Monday");
   fireEvent.click(await button("Discard"));
   expect(screen.queryByLabelText("What you typed")).toBeNull();
+
+  // An answer is taken only after somebody else signed in: what its sender typed and did not send
+  // stays gone from this browser, and what the other person typed stays.
+  moved = false;
+  requests = [];
+  load();
+  fireEvent.click(await button("Wait"));
+  fireEvent.change(screen.getByLabelText("Add a note, if it helps"), { target: { value: "Ada's own note" } });
+  await type("Use Pulsar");
+  let postAnswers = () => {};
+  postHeld = new Promise((answer) => (postAnswers = answer));
+  fireEvent.click(await send());
+  who = { id: "ben", role: "operator" };
+  load();
+  await type("Ben's plan");
+  postAnswers();
+  await waitFor(() => expect(posted).toHaveLength(3));
+  await act(() => new Promise((r) => setTimeout(r, 50)));
+  expect(JSON.stringify({ ...localStorage })).not.toContain("Ada's own note");
+  load();
+  expect(await unsent()).toBe("Ben's plan");
+  who = { id: "ada", role: "operator" };
 
   // The ask on the page closes, and its project is known to have none before the item is read
   // again: the project's asks are not read for it.

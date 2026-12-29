@@ -171,7 +171,8 @@ holds the registry and the schema equal.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
   stays in the browser (`localStorage`) until it is sent, and is removed when another person signs in: another
   authenticated actor of `getSession`, or for a break-glass session another token (`token_id`), as
-  the tokens of one role binding share their actor and the name one was issued for is only typed. When the item moved on meanwhile the page says so, and what was typed can still be copied.
+  the tokens of one role binding share their actor and the name one was issued for is only typed. From then on only that person's pages write to it: an answer
+  of the session before that arrives late puts nothing back. When the item moved on meanwhile the page says so, and what was typed can still be copied.
 - **The Item screen** ([`ItemPage`](../../../console/src/items/ItemPage.tsx)), live: a fixed screen at
   `/console/items/<id>`, whatever a saved view's route is. It only reads: `getItem`, `listItemRuns`
   and, per tab, `getItemTimeline` or `getItemLog`.

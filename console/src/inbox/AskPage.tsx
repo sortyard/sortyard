@@ -152,6 +152,13 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const [draft, setDraft] = useState<Draft | null>(() => readDraft(session, itemId));
   // The latest one, for an answer that arrives after the page has moved on.
   const draftNow = useRef(draft);
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
   const keepDraft = (d: Draft | null) => {
     draftNow.current = d;
     setDraft(d);
@@ -322,8 +329,9 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                 onSent={(id, body) => {
                   // Only the text that was sent goes. What was typed for another answer, or for an
                   // earlier ask, can still be copied, and a draft for a later stay is left as it is.
-                  // The store is asked first: this page may have been left and opened again since.
-                  const d = readDraft(session, itemId) ?? draftNow.current;
+                  // The store is asked first: this page may have been left and opened again since. Once
+                  // left, what the store no longer has was discarded, or went with the session.
+                  const d = readDraft(session, itemId) ?? (shown.current ? draftNow.current : null);
                   if (d && sameStay(d.stay, item.entered_at)) {
                     const unsent = joined([d.earlier, ...Object.entries(d.texts).map(([a, t]) => (a === body.answer && t === live?.texts[a] ? "" : t))]);
                     keepDraft(unsent ? { stay: d.stay, answer: "", texts: {}, earlier: unsent } : null);

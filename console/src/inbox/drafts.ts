@@ -1,5 +1,7 @@
 // What a person typed for an ask and has not sent, kept in this browser so a reload does not lose it.
-// It is one person's: the store names whose it is, and signing in as anybody else empties it.
+// It is one person's: the store names whose it is, and signing in as anybody else empties it and
+// makes it theirs. Only whose it is now can write to it, so a page of a session before (an answer
+// that arrives late, another tab) puts nothing back.
 import type { Session } from "../shell/session";
 
 const KEY = "sortyard.drafts";
@@ -37,9 +39,20 @@ function stored(who: string | null): Store | null {
   }
 }
 
-/** Called once a session is known: drafts of anybody else are gone. */
+function store(s: Store): void {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(s));
+  } catch {
+    // No room, or storage refused: the text stays on the screen, only a reload would lose it.
+  }
+}
+
+/** Called once a session is known: drafts of anybody else are gone, and the store is this person's. */
 export function keepOwnDrafts(session: Session): void {
-  if (stored(whoOf(session)) === null) localStorage.removeItem(KEY);
+  const who = whoOf(session);
+  if (stored(who) !== null) return;
+  localStorage.removeItem(KEY);
+  if (who !== null) store({ who, items: {} });
 }
 
 export const readDraft = (session: Session, item: string): Draft | null => {
@@ -47,14 +60,10 @@ export const readDraft = (session: Session, item: string): Draft | null => {
   return items && Object.hasOwn(items, item) ? items[item] : null;
 };
 
-/** Keeps an item's draft, or with null drops it. */
+/** Keeps an item's draft, or with null drops it; nothing once the store is somebody else's. */
 export function writeDraft(session: Session, item: string, draft: Draft | null): void {
-  const who = whoOf(session);
-  if (who === null) return;
-  const { [item]: _, ...others } = stored(who)?.items ?? {};
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ who, items: draft ? { ...others, [item]: draft } : others } satisfies Store));
-  } catch {
-    // No room, or storage refused: the text stays on the screen, only a reload would lose it.
-  }
+  const own = stored(whoOf(session));
+  if (own === null) return;
+  const { [item]: _, ...others } = own.items;
+  store({ who: own.who, items: draft ? { ...others, [item]: draft } : others });
 }
