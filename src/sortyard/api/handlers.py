@@ -3362,6 +3362,13 @@ def _held_detail(question: Doc) -> bool:
     return _held_rule(question) == policies.FIX_DIFF_RULE
 
 
+def _held_count(question: Doc | None) -> int:
+    """How many findings the held review a question is of holds, as the item's workflow hands
+    them to the fix (`sortyard.kernel.item._held_review_findings`)."""
+    findings = _doc(_doc(question).get("detail")).get("findings")
+    return sum(isinstance(f, dict) for f in findings) if isinstance(findings, list) else 0
+
+
 def _held_rule(question: Doc, answer: str | None = None) -> str | None:
     """The rule a held review of a fix's diff was held under, when the question is one: the
     fix-diff-review rule, or the scope growth its approval did not accept, which only an
@@ -3552,18 +3559,9 @@ def request_item_change(req: Request) -> Reply:
     answer, reason = body.get("answer"), body.get("reason")
     if not isinstance(answer, str) or not answer.strip():
         raise unprocessable("answer names the decision asked for")
-    if (
-        isinstance(reason, str)
-        and answer in policies.DIRECTING
-        and len(reason) > policies.DIRECTION_LIMIT
-    ):
-        # A person's direction reaches the agent whole or not at all: never cut without notice.
+    if isinstance(reason, str) and answer in policies.DIRECTING:
         # Checked before blank text, so an oversized reason is always told its length.
-        raise unprocessable(
-            f"reason is a direction of at most {policies.DIRECTION_LIMIT} characters;"
-            f" {len(reason)} were received",
-            "reason_too_long",
-        )
+        _direction_fits(reason)
     if not isinstance(reason, str) or not reason.strip():
         raise unprocessable("reason says why the change is asked for")
     if req.signal_item is None:
@@ -3601,6 +3599,8 @@ def request_item_change(req: Request) -> Reply:
             answer_checked(req, item_id, row, offered_by, answer, reason, brought, request_id)
         )
         reply.update({k: request[k] for k in ("follow_up", "input_version") if k in request})
+        if request.get("carry_held"):  # how many go with the answer: a number, never their text
+            reply["held_findings"] = _held_count(open_question(row["detail"]))
     elif answer in policies.CLOSING:
         # A closing answer on a table that lists none (an item admitted before them). Who may
         # close a security or data-loss finding is the item's pinned decision policy's (I156),
@@ -3659,6 +3659,17 @@ def request_item_change(req: Request) -> Reply:
         reason,
     )
     return Reply(202, reply)
+
+
+def _direction_fits(reason: str) -> None:
+    """422 `reason_too_long` for a direction over the limit: a person's words reach the agent
+    whole or not at all, never cut without notice."""
+    if len(reason) > policies.DIRECTION_LIMIT:
+        raise unprocessable(
+            f"reason is a direction of at most {policies.DIRECTION_LIMIT} characters;"
+            f" {len(reason)} were received",
+            "reason_too_long",
+        )
 
 
 def _hold_stay(req: Request, item_id: str, *, links: bool) -> None:
@@ -3753,11 +3764,19 @@ def answer_checked(
             scope = scopes.of(brought.get("scope"), row["repository"])
             held = [f for f in held if scopes.inside(scope, row["repository"], f["anchor"])]
         carried["carries"] = [f["index"] for f in held]
-    elif answer == "direct" and question is not None and _held_detail(question):
+    elif (
+        question is not None
+        and _held_detail(question)
+        and (answer == "direct" or (answer in ANSWER_INPUTS and _held_count(question)))
+    ):
         # A person's words for a review the fix-diff rule held go on with that review's held
         # findings (the lead, 12-08 12:20 PM ET): the workflow hands them to the fix whole,
-        # which answers each by key. Marked on the request, so a request from before this was
-        # read replays as it was (Temporal keeps the signal's input in the history).
+        # which answers each by key. So do a change-spec, a re-scope and a relink (the lead,
+        # 2026-12-29), every finding of them: one the new input makes void is the fix's to answer
+        # so and the next review's to judge, never dropped here. Marked on the request, so a
+        # request from before this was read replays as it was (Temporal keeps the signal's input
+        # in the history).
+        _direction_fits(reason)  # a relink's reason is a direction here alone
         carried["carry_held"] = True
     elif (
         answer in policies.DIRECTING

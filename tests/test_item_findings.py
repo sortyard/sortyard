@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import pathlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -26,6 +27,7 @@ from sortyard.kernel.states import StateTable, load, one_pass_text
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.runtime_harness import Service, drive, spec, world
 from tests.verify_table import verify_table
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
@@ -314,3 +316,54 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
     for s in stays:
         assert shown(s, "Verdict") == verdicts.get(s["sequence"]), s
     assert all(s["state"] == "reviewing" for s in stays if s["verdict"] is not None)
+
+
+@requires_postgres
+@pytest.mark.parametrize("answer", ["direct", "change-spec", "relink"])
+def test_a_persons_answer_to_a_held_review_hands_the_fix_every_held_finding(
+    tmp_path: pathlib.Path, answer: str
+) -> None:
+    """sy-change-spec-keeps-findings: a review of a fix's diff holds a security finding. A
+    change-spec or a relink hands it to the next fix exactly as a direct does, its reply says how
+    many findings go with it, and the review of that fix checks them."""
+    # The shipped table, which lists no relink for a held review, as a project that adds it.
+    listed = 'unanswered-after-fix = ["direct", '
+    assert one_pass_text().count(listed) == 1
+    table = one_pass_text().replace(listed, listed + '"relink", ')
+    brings: dict[str, dict[str, Any]] = {
+        "change-spec": {"spec": spec("it counts to eleven")},
+        "relink": {"blocked_by": []},
+    }
+    actions = {
+        "build": "commit:feature.txt",
+        "fix": "commit:fix.txt",
+        "review": "review-introduce-security",
+    }
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=table, actions=actions) as w:
+            admitted = w.admit("HELD-1", needs=["secret:MODEL_API_KEY"])
+            assert admitted.status == 201, admitted.body
+
+            def briefs(mode: str) -> list[dict[str, Any]]:
+                return [b for b in w.ran if b["mode"] == mode]
+
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.path("HELD-1")[-1:] == ["escalated"], "the hold")
+                sent = {"answer": answer, "reason": "Go on.", **brings.get(answer, {})}
+                reply = w.api.ws("POST", "/items/HELD-1/requests", "operator", sent)
+                assert reply.status == 202, reply.body
+                assert reply.body["held_findings"] == 1, reply.body
+                await drive(w, service, lambda: len(briefs("review")) == 3, "the next review")
+            finally:
+                await service.kill()
+            fix = briefs("fix")[1]
+            (leak,) = fix["finding"]["findings"]
+            assert (leak["key"], leak["kind"]) == ("leak", "security"), leak
+            assert leak["text"] == "The fix logs a token."
+            assert fix["answers"] == [{"key": "leak", "kind": "security"}]
+            assert fix["finding"]["direction"] == "Go on."
+            assert '"key": "leak"' in briefs("review")[2]["text"]
+
+    asyncio.run(scenario())

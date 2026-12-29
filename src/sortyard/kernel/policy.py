@@ -232,8 +232,9 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     the head the fix left, with what it closed and the follow-up item a defer admitted; one
     that sends the item on with a person's words (continue, choose, direct, change-spec,
     re-scope) goes on from that head too, the words as the finding to fix and the findings the
-    question left open carried on (`carry`); restart starts the branch again from the base. Only
-    a request requestItemChange checked against the item's question (`via`) takes one."""
+    question left open carried on (`carry`; `carry_held` for a held review of a fix's diff, a
+    relink's too); restart starts the branch again from the base. Only a request
+    requestItemChange checked against the item's question (`via`) takes one."""
     request = question.get("request")
     if not isinstance(request, Mapping) or request.get("via") != CHECKED:
         return None
@@ -275,7 +276,10 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
             "needs": needs,
             "output": f"{why}. {request.get('reason') or ''}".strip()[:1000],
         }
-    if answer not in (*CLOSING, *DIRECTING):
+    # A relink of a held review of a fix's diff (marked `carry_held`) goes to the fix with the held
+    # findings, as a direct does; any other relink keeps the item's detail.
+    carry_held = request.get("carry_held") is True
+    if answer not in (*CLOSING, *DIRECTING) and not carry_held:
         return None
     found: dict[str, Any] = {"answered": {"answer": answer, "request": request.get("id")}}
     if isinstance(was.get("head"), str):
@@ -306,7 +310,7 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
         # The findings the question left open go on with the person's words: the workflow puts
         # them back (by their places in the fix's findings), and the fix answers each again.
         found["carry"] = [n for n in carries if isinstance(n, int)]
-    if request.get("carry_held") is True:  # a direct on a held review of a fix's diff
+    if carry_held:  # a person's words for a held review of a fix's diff
         found["carry_held"] = True
     if request.get("input_version") is not None:
         found["input_version"] = request["input_version"]

@@ -154,6 +154,9 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)
   and `@fix` (the fix after a review, else the build: [`fix_state`](../../../src/sortyard/kernel/item.py#L540)).
+  On a held review of a fix's diff, `direct`, `change-spec`, `re-scope` and `relink` all go to
+  `@fix` with every held finding (`carry_held` on the request), and the reply counts them
+  (`held_findings`).
 
 ### The shipped decision policy
 
