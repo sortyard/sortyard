@@ -1604,10 +1604,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # A person's direct, change-spec, re-scope or relink on a review the
                     # fix-diff rule held (the request marks it, so an answer from before this
                     # replays unchanged) goes on with that review's held findings, whole as the
-                    # reviewer wrote them (key, kind, text, anchor): the fix answers each by key, and one of kind security or
-                    # data-loss not settled comes back to a person. Without them the fix had
-                    # only the person's summary of one instance (12-08, two items each needed
-                    # a second person round for a narrower re-raise).
+                    # reviewer wrote them (key, kind, text, anchor): the fix answers each by
+                    # key, and one of kind security or data-loss not settled comes back to a
+                    # person. Without them the fix had only the person's summary of one instance
+                    # (12-08, two items each needed a second person round for a narrower re-raise).
                     detail["findings"] = held_found
                     with_held = True
                 elif "finding" in detail and handed and _asked_outcome(question) == UNKNOWN_NEED:
