@@ -10072,6 +10072,10 @@
                  "null"
                 ]
                },
+               "job": {
+                "description": "Whether the stay's dispatch ran a worker Job, as recorded when the Job was made or its log kept: getItemLog serves that dispatch's log. False for a stay whose owner answered with no Job, or that closed before one was made.",
+                "type": "boolean"
+               },
                "left_at": {
                 "description": "When the item left this stay; null for the current one.",
                 "format": "date-time",
@@ -10140,7 +10144,8 @@
                "action",
                "deadline",
                "detail",
-               "verdict"
+               "verdict",
+               "job"
               ],
               "type": "object"
              },
