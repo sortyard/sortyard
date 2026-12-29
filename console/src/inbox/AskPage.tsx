@@ -23,6 +23,14 @@ const FOLLOW_MS = 3_000;
 const FOLLOW_FOR_MS = 10 * 60_000;
 const PERSON = "person";
 
+/** A time as a number, to the microsecond: the API tells two stays apart by it, and writes one moment
+ * in more than one form. Date.parse alone keeps milliseconds. */
+function instant(time: string | null | undefined): number {
+  const digits = /\.(\d+)/.exec(time ?? "")?.[1] ?? "";
+  return Date.parse((time ?? "").replace(/\.\d+/, "")) * 1000 + Number(digits.slice(0, 6).padEnd(6, "0"));
+}
+const sameStay = (a: string | null, b: string | null) => a === b || instant(a) === instant(b);
+
 // A request's sender is the actor the API authenticated.
 const personId = (session: Session) => session.actor?.id;
 function byWords(by: ItemRequest["by"], session: Session): string {
@@ -40,7 +48,7 @@ function endedWords(runs: Run[], requests: ItemRequest[], session: Session): str
   if (next.cause === "limit") return `This ended by its default at ${left}.`;
   const took =
     requests.find((r) => r.delivered !== null && r.delivered.sequence === next.sequence) ??
-    requests.findLast((r) => r.delivered !== null && Date.parse(r.sent_at) >= Date.parse(stay.entered_at) && Date.parse(r.sent_at) <= Date.parse(stay.left_at ?? next.entered_at));
+    requests.findLast((r) => r.delivered !== null && instant(r.sent_at) >= instant(stay.entered_at) && instant(r.sent_at) <= instant(stay.left_at ?? next.entered_at));
   return took ? `This was answered by ${byWords(took.by, session)} at ${left}.` : `This stopped waiting on a person at ${left}.`;
 }
 
@@ -97,7 +105,7 @@ function Sent({ request, session, ended }: { request: ItemRequest; session: Sess
   );
 }
 
-/** What was typed for an answer the ask does not take now, or for an earlier ask: it can still be copied. */
+/** What was typed and not sent, for an answer the ask does not take now or before an earlier answer or ask: it can still be copied. */
 function Typed({ text, onDrop }: { text: string; onDrop: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -113,9 +121,6 @@ function Typed({ text, onDrop }: { text: string; onDrop: () => void }) {
     </div>
   );
 }
-/** The API writes one moment in more than one form. */
-const sameInstant = (a: string | null, b: string | null) => a !== null && b !== null && Date.parse(a) === Date.parse(b);
-const sameStay = (a: string | null, b: string | null) => a === b || sameInstant(a, b);
 const joined = (texts: (string | undefined)[]) => texts.filter((t) => t?.trim()).join("\n\n");
 
 export interface AskPageProps {
@@ -133,7 +138,14 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const [attempt, setAttempt] = useState(0);
   const again = () => setAttempt((n) => n + 1);
   const turn = `${tick} ${attempt}`;
-  const itemRead = useKeptRead(() => readItem(ws, itemId), itemId, turn);
+  const itemRead = useKeptRead(
+    async () => {
+      const asOf = Date.now();
+      return { item: await readItem(ws, itemId), asOf };
+    },
+    itemId,
+    turn,
+  );
   const runsRead = useKeptRead(() => readRuns(ws, itemId), itemId, turn);
   const requestsRead = useKeptRead(() => readRequests(ws, itemId), itemId, turn);
 
@@ -150,7 +162,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const [justSent, setJustSent] = useState<ItemRequest[]>([]);
   const [answerAgain, setAnswerAgain] = useState(false);
 
-  const item = itemRead.value;
+  const item = itemRead.value?.item ?? null;
   const runs = runsRead.value ?? [];
   const listed = requestsRead.value ?? [];
   const requests = [...listed, ...justSent.filter((s) => !listed.some((r) => r.id === s.id))];
@@ -172,13 +184,22 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   // Asking: in a state a person owns, or listed as an ask in the stay it is in now (one that is no
   // question of its workflow: a withdrawn blocker, no model capacity, a Job left behind).
   const projectAsks = asks.of(item?.project_id ?? "");
-  const inList: Ask | undefined = projectAsks.asks?.find((a) => a.item_id === item?.id && a.state === item.state && sameInstant(a.stay_entered_at, item.entered_at));
+  const inList: Ask | undefined = projectAsks.asks?.find((a) => a.item_id === item?.id && a.state === item.state && a.stay_entered_at !== null && sameStay(a.stay_entered_at, item.entered_at));
   const personOwned = item?.owner === PERSON && !ended;
-  // The list may be older than the item, or its project not in it: it is read once for this stay.
-  const unlisted = personOwned && inList === undefined ? item.entered_at : null;
+  // The list may be older than the item, or its project not in it: it is read once more for this
+  // stay. The item may be the older one as well (its project was just found to have no ask): then it
+  // is the item that is read first, and the list only if a person still owns it.
+  const unlisted = personOwned && inList === undefined;
+  const itemIsOlder = projectAsks.at !== null && (itemRead.value?.asOf ?? 0) <= projectAsks.at;
+  const thisStay = `${projectAsks.at === null ? "first" : "again"} ${instant(item?.entered_at)}`;
+  const [listReadFor, setListReadFor] = useState<string | null>(null);
+  const listDue = unlisted && listReadFor !== thisStay;
   useEffect(() => {
-    if (item && unlisted !== null) asks.retry(item.project_id);
-  }, [unlisted]);
+    if (!item || !listDue) return;
+    if (itemIsOlder) return again();
+    setListReadFor(thisStay);
+    asks.retry(item.project_id);
+  }, [listDue, thisStay, itemRead.value?.asOf, projectAsks.at]);
 
   if (item === null) {
     if (itemRead.failed === null) return <Loading />;
@@ -202,16 +223,15 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const stay = runs.findLast((r) => r.owner === PERSON);
   const current = personOwned && stay && stay.left_at === null ? stay : undefined;
   const left = defaultWords(inList ? inList.deadline : current?.deadline, now);
-  // Times are compared as instants: the API writes one moment in more than one form.
-  const since = asking ? Date.parse(item.entered_at ?? "") : Date.parse(stay?.entered_at ?? "");
-  const forThis = requests.filter((r) => Number.isNaN(since) || Date.parse(r.sent_at) >= since || justSent.some((s) => s.id === r.id));
+  const since = instant(asking ? item.entered_at : stay?.entered_at);
+  const forThis = requests.filter((r) => Number.isNaN(since) || instant(r.sent_at) >= since || justSent.some((s) => s.id === r.id));
   const waitingFor = asking && !answerAgain ? forThis.findLast((r) => r.delivered === null) : undefined;
 
   // A draft is for the stay it was typed in. A later ask of the item, though it takes the same
   // answers, is another question: it starts with none, and the earlier text can only be copied.
   const live = draft && sameStay(draft.stay, item.entered_at) ? draft : null;
   const earlier = live ? (live.earlier ?? "") : joined([draft?.earlier, ...Object.values(draft?.texts ?? {})]);
-  const moved = refusedAsMoved || earlier !== "";
+  const moved = refusedAsMoved || (live === null && joined(Object.values(draft?.texts ?? {})) !== "");
   const canType = asking && mayAnswer && !waitingFor;
   // What was typed for an answer that has no field now.
   const without = Object.keys(live?.texts ?? {}).filter((a) => live?.texts[a].trim() && !(canType && answers.includes(a)));
@@ -221,7 +241,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const routingUnread = (
     <p role="alert" className="flex flex-wrap items-center gap-2">
       Who can answer this could not be read, so it cannot be answered now.
-      <Button variant="outline" className="h-11" onClick={() => asks.retry(item.project_id)}>Retry</Button>
+      <Button variant="outline" className="h-11" onClick={() => (projectAsks.failed ? asks.retry(item.project_id) : setListReadFor(null))}>Retry</Button>
     </p>
   );
   const staleRead = [itemRead, runsRead, requestsRead].find((r) => r.failed !== null);
@@ -269,6 +289,8 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             {inList === undefined ? (
               projectAsks.reading || (projectAsks.asks === null && !projectAsks.failed) ? (
                 <Loading rows={1} />
+              ) : listDue && itemIsOlder && !projectAsks.failed ? (
+                itemRead.failed === null ? <Loading rows={1} /> : <p>It cannot be answered until the item is read again.</p>
               ) : (
                 routingUnread
               )
@@ -290,7 +312,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
               </p>
             ) : (
               <AnswerForm
-                key={item.entered_at}
+                key={instant(item.entered_at)}
                 session={session}
                 item={item}
                 answers={answers}
@@ -298,8 +320,14 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                 blocked={projectAsks.failed}
                 onDraft={(d) => keepDraft(earlier ? { ...d, earlier } : d)}
                 onSent={(id, body) => {
-                  // Text typed since for a later stay is not what was sent.
-                  if (draftNow.current && sameStay(draftNow.current.stay, item.entered_at)) keepDraft(null);
+                  // Only the text that was sent goes. What was typed for another answer, or for an
+                  // earlier ask, can still be copied, and a draft for a later stay is left as it is.
+                  // The store is asked first: this page may have been left and opened again since.
+                  const d = readDraft(session, itemId) ?? draftNow.current;
+                  if (d && sameStay(d.stay, item.entered_at)) {
+                    const unsent = joined([d.earlier, ...Object.entries(d.texts).map(([a, t]) => (a === body.answer && t === live?.texts[a] ? "" : t))]);
+                    keepDraft(unsent ? { stay: d.stay, answer: "", texts: {}, earlier: unsent } : null);
+                  }
                   setRefusedAsMoved(false);
                   setAnswerAgain(false);
                   setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);

@@ -171,6 +171,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let quietReads = 0;
   let counts: Record<string, number> = { p1: 1, p2: 1, quiet: 0 };
   let held: (() => void)[] | null = null;
+  let itemHeld: Promise<void> | null = null;
   const heldReads: string[] = [];
   let requests: object[] = [];
   const posted: unknown[] = [];
@@ -209,6 +210,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });
     if (path === "/items/big") {
+      await itemHeld;
       const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: asked, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
       return Response.json({ ...ITEM_FIXTURE.getItem, id: "big", project_id: "p2", title: ASKS.p2.title, question: { cause: "stuck", answers: ASKS.p2.answers }, ...now });
     }
@@ -323,22 +325,61 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect((await send()).disabled).toBe(true);
   expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
   expect(screen.getByRole("region", { name: "What stopped" })).toBeTruthy();
+  // Nor while it is read again: only its answer lets the person send.
   asksFail = false;
+  held = [];
   fireEvent.click(await button("Retry"));
+  await waitFor(() => expect(held).toHaveLength(1));
+  expect((await send()).disabled).toBe(true);
+  held.forEach((answer) => answer());
+  held = null;
   await waitFor(async () => expect((await send()).disabled).toBe(false));
 
-  // The item asks again, and takes the same answers: what was typed for the ask before is not
-  // offered for this one, and can still be copied.
-  asked = ago(5);
+  // The item asks again, less than a millisecond later, and takes the same answers: what was typed
+  // for the ask before is not offered for this one, and can still be copied.
+  asked = asked.replace("Z", "999Z");
   refresh();
   expect((await screen.findByLabelText<HTMLTextAreaElement>("What you typed")).value).toBe("Use NATS");
   fireEvent.click(await button("Give direction"));
   expect(await field()).toBe("");
   expect((await send()).disabled).toBe(true);
+  fireEvent.click(await button("Wait"));
+  fireEvent.change(screen.getByLabelText("Add a note, if it helps"), { target: { value: "Until Monday" } });
+  fireEvent.click(await button("Give direction"));
   fireEvent.change(screen.getByLabelText("Say the direction"), { target: { value: "Use Kafka" } });
   expect(screen.getByDisplayValue("Use NATS")).toBeTruthy();
   fireEvent.click(await send());
-  await waitFor(() => expect(posted[1]).toEqual({ answer: "direct", reason: "Use Kafka", stay_entered_at: asked }));
+  expect(await screen.findByText(/^This was answered by you at /)).toBeTruthy();
+  expect(posted[1]).toEqual({ answer: "direct", reason: "Use Kafka", stay_entered_at: asked });
+  // Only what was sent is gone: the rest can still be copied, also after a reload, until discarded.
+  const unsent = async () => (await screen.findByLabelText<HTMLTextAreaElement>("What you typed")).value;
+  expect(await unsent()).toBe("Use NATS\n\nUntil Monday");
+  load();
+  expect(await unsent()).toBe("Use NATS\n\nUntil Monday");
+  fireEvent.click(await button("Discard"));
+  expect(screen.queryByLabelText("What you typed")).toBeNull();
+
+  // The ask on the page closes, and its project is known to have none before the item is read
+  // again: the project's asks are not read for it.
+  moved = false;
+  requests = [];
+  load();
+  await button("Give direction");
+  let itemAnswers = () => {};
+  itemHeld = new Promise((answer) => (itemAnswers = answer));
+  counts = { p1: 1, p2: 0 };
+  held = [];
+  heldReads.length = 0;
+  refresh();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Give direction" })).toBeNull());
+  await act(() => new Promise((r) => setTimeout(r, 50)));
+  moved = true;
+  itemAnswers();
+  expect(await screen.findByText(/^It is now: /)).toBeTruthy();
+  expect(heldReads).toEqual(["p1"]);
+  held.forEach((answer) => answer());
+  heldReads.length = 0;
+  itemHeld = null;
 
   // Every ask closes while the asks are being read: an answer from before brings none back, and a
   // project whose read still waited is not read.

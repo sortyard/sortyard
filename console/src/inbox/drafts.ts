@@ -7,11 +7,11 @@ const KEY = "sortyard.drafts";
 export interface Draft {
   /** The stay of the item (its entered_at) the text was typed for. */
   stay: string | null;
-  /** The answer whose field was open. */
+  /** The answer whose field was open; "" when none was. */
   answer: string;
   /** What was typed, by answer. */
   texts: Record<string, string>;
-  /** What was typed for earlier stays: to be copied, never sent for this one. */
+  /** What was typed and not sent before, for an earlier stay or beside an answer that was sent: to be copied, never sent. */
   earlier?: string;
 }
 interface Store {
