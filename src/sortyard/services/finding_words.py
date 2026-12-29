@@ -4,16 +4,15 @@ A review's findings and a fix's answers stay on the item as their Jobs reported 
 matches a re-raised finding by its key and judges its scope by its anchor, so no mask touches
 those records (R9). This loop of the kernel service, beside the findings filer, writes a copy of
 their words (each finding's key, file and text, each answer's reason, a delivery review's reason)
-to `sortyard.finding_words`,
-and getItemFindings alone serves that copy. It is done here because this service can read what the
-lanes' secrets are (it launches their Jobs) and the API cannot: every secret a lane file, a
-provider template or the worker configuration names, each Secret imported whole and every value
-the credential store still holds, replaced ones too, is masked, whether or not the Job that wrote
-the text was given it, and so is every credential-shaped text (`sortyard.redaction`). When one of
-them cannot be read nothing is copied: the API says the words are withheld, and the next pass
-tries again. Once a replaced credential's old value is deleted, the words of a Job that began before
-then may quote it and nothing can tell: those not copied before stay withheld. When that Job began
-settles it, never when the item did (`Stays.began`).
+to `sortyard.finding_words`, and getItemFindings alone serves that copy. It is done here because
+this service can read what the lanes' secrets are (it launches their Jobs) and the API cannot: every
+secret a lane file, a provider template or the worker configuration names, each Secret imported
+whole and every value the credential store still holds, replaced ones too, is masked, whether or not
+the Job that wrote the text was given it, and so is every credential-shaped text
+(`sortyard.redaction`). When one of them cannot be read nothing is copied: the API says the words
+are withheld, and the next pass tries again. Once a replaced credential's old value is deleted, the
+words of a Job that began before then may quote it and nothing can tell: those not copied before
+stay withheld. When that Job began settles it, never when the item did (`Stays.began`).
 
 A stay recorded before this loop existed is copied like any other. Values are held for one pass
 and are never logged, raised or stored.
@@ -48,8 +47,8 @@ LISTS = ("findings", "new", "noticed", "recorded", "outside")
 OWN = ("new", "noticed", "outside")
 #: What says a detail holds a delivery review's result, whose reason is then a reviewer's words.
 DISPOSED = "disposition"
-#: What of a finding is copied, and the most characters of each text, counted once it is masked.
-WORDS, LIMIT = ("key", "file", "text"), 4000
+#: The most characters of each text, counted once it is masked.
+LIMIT = 4000
 #: The stays one pass copies: the newest first, so a stopped item never waits for the old ones.
 BATCH = 200
 #: The characters a finding's key is cut to (`sortyard.services.worker._finding`), less the most

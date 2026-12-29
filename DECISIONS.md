@@ -7349,9 +7349,9 @@ a build entry settles is listed as its open points; this record does not settle 
   5. The console shows them on the item's page and on the ask in the Inbox, as inert text marked as
      the reviewer's or the fixer's words, and only to who is served them. While one on an open page
      is not checked yet the page reads again on its tick, and stops once it is: each read is
-     audited. An item that may no longer be read takes its words off the page. They are never put in an
-     address, in browser storage or in a notification: API answers are `no-store`, and a console
-     view, which may link by any field it reads, is not given them.
+     audited. An item that may no longer be read takes its words off the page. They are never put
+     in an address, in browser storage or in a notification: API answers are `no-store`, and a
+     console view, which may link by any field it reads, is not given them.
   6. They are data (R8): nothing in Sortyard acts on them.
 - **Where the lanes' secrets are masked** (amended the same day, after the review of the first
   build): in the kernel service, by a loop beside the findings filer
@@ -7368,9 +7368,9 @@ a build entry settles is listed as its open points; this record does not settle 
   userinfo (the user as well as the password) and query, of a netrc file, of a base64 text of
   these, and any opaque-looking part of another structured text. A value under 8 bytes is not
   masked by its value (it would take ordinary words out of a text and tell nothing), unless it is
-  the password of an address or of a netrc file. The kernel already has the right to read them (its Role
-  in the worker namespace, by which it launches Jobs). It holds them for one pass, and writes and
-  logs none. When one cannot be read nothing is copied, and the next pass tries again.
+  the password of an address or of a netrc file. The kernel already has the right to read them
+  (its Role in the worker namespace, by which it launches Jobs). It holds them for one pass, and
+  writes and logs none. When one cannot be read nothing is copied, and the next pass tries again.
 - **What follows from that:**
   - Findings recorded before this change are copied by the first passes, newest first, and served.
   - Until its copy is made (one pass, seconds) a text reads "withheld (not checked for the lane's
