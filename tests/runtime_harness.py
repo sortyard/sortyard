@@ -324,12 +324,14 @@ class World:
 
     def verify(self) -> None:
         """Both fakes stayed inside their published contracts, no Secret's data was read but a
-        Job's own per-job secret (its tokens, to revoke them), and no token GitHub minted is in
-        the ledger."""
+        Job's own per-job secret (its tokens, to revoke them) and those the worker configuration
+        names for the lanes (read to mask them in a reviewer's words, SY-DEC-049), and no token
+        GitHub minted is in the ledger."""
         self.fake.verify()
         assert self.cluster.violations == []
         if not self.stored:
-            assert self.cluster.foreign_secret_reads == 0
+            named = {secret for secret, _ in self.settings().worker.secrets.values()}
+            assert self.cluster.foreign_secrets_read <= named, self.cluster.foreign_secrets_read
             assert self.cluster.secret_data_answers == 0
         with self.connect() as conn:
             row = conn.execute("SELECT coalesce(json_agg(doc), '[]')::text FROM sortyard.event")

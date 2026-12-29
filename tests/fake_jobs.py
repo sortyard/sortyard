@@ -133,6 +133,7 @@ class FakeCluster:
     # Of those reads, the ones of a Secret that is not a Job's own per-job secret (a lane's
     # secret, a stored credential): the launcher reads a per-job secret's tokens to revoke them.
     foreign_secret_reads: int = 0
+    foreign_secrets_read: set[str] = field(default_factory=set)  # the same, by name
     # Reads of a lane's own Secret (not the product's: no `sortyard-` name, not the `models`
     # Secret), by name: the launcher's R1 check reads the value of an entry no reference rule
     # left off (a deploy token, trace settings) to see that it holds no model credential.
@@ -541,6 +542,7 @@ class FakeCluster:
                 self.lane_secret_reads.append(name)
             else:
                 self.foreign_secret_reads += 1  # a stored credential, the product's own
+                self.foreign_secrets_read.add(name)
         return 200, copy.deepcopy(current)
 
     def _log(self, pod_name: str, query: dict[str, str]) -> tuple[int, Any]:
