@@ -35,6 +35,8 @@ export interface Run {
 }
 export interface Findings {
   open: number | null;
+  /** Whether what the reviewer and the fixer wrote is served to this caller. */
+  words?: string;
   rounds: FindingRound[];
 }
 export interface FindingRound {
@@ -52,6 +54,12 @@ export interface Finding {
   with?: number;
   /** A person's answer that closed it. */
   closed?: string;
+  /** What the reviewer wrote, and why the fixer answered so: another model's words, shown as inert
+   * text and nowhere else (never in an address, in storage or in a notification). */
+  key?: string;
+  file?: string;
+  text?: string;
+  reason?: string;
 }
 export interface LogLine {
   seq: number;

@@ -9589,6 +9589,11 @@
                    ],
                    "type": "string"
                   },
+                  "file": {
+                   "description": "The file the reviewer anchored it to; absent when it named none. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
+                  },
                   "fixed": {
                    "description": "A verify round's recorded finding: whether the reviewer found it fixed.",
                    "type": "boolean"
@@ -9597,6 +9602,11 @@
                    "description": "The finding's place in the round's list, from 0: the place a fix's answers name it by.",
                    "minimum": 0,
                    "type": "integer"
+                  },
+                  "key": {
+                   "description": "The reviewer's short name for the finding. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
                   },
                   "kind": {
                    "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
@@ -9609,6 +9619,16 @@
                     "string",
                     "null"
                    ]
+                  },
+                  "reason": {
+                   "description": "A fix round: why the fixer answered as it did; absent when it gave no reason. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
+                  },
+                  "text": {
+                   "description": "What the reviewer said. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
                   },
                   "with": {
                    "description": "For conflicts-with: the index of the other finding.",
@@ -9660,6 +9680,11 @@
                     "null"
                    ]
                   },
+                  "file": {
+                   "description": "The file the reviewer anchored it to; absent when it named none. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
+                  },
                   "fixed": {
                    "description": "A verify round's recorded finding: whether the reviewer found it fixed.",
                    "type": "boolean"
@@ -9668,6 +9693,11 @@
                    "description": "The finding's place in the round's list, from 0: the place a fix's answers name it by.",
                    "minimum": 0,
                    "type": "integer"
+                  },
+                  "key": {
+                   "description": "The reviewer's short name for the finding. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
                   },
                   "kind": {
                    "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
@@ -9680,6 +9710,11 @@
                     "string",
                     "null"
                    ]
+                  },
+                  "text": {
+                   "description": "What the reviewer said. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
                   },
                   "with": {
                    "description": "For conflicts-with: the index of the other finding.",
@@ -9723,6 +9758,11 @@
                     "null"
                    ]
                   },
+                  "file": {
+                   "description": "The file the reviewer anchored it to; absent when it named none. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
+                  },
                   "fixed": {
                    "description": "A verify round's recorded finding: whether the reviewer found it fixed.",
                    "type": "boolean"
@@ -9731,6 +9771,11 @@
                    "description": "The finding's place in the round's list, from 0: the place a fix's answers name it by.",
                    "minimum": 0,
                    "type": "integer"
+                  },
+                  "key": {
+                   "description": "The reviewer's short name for the finding. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
                   },
                   "kind": {
                    "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
@@ -9743,6 +9788,11 @@
                     "string",
                     "null"
                    ]
+                  },
+                  "text": {
+                   "description": "What the reviewer said. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                   "maxLength": 4000,
+                   "type": "string"
                   },
                   "with": {
                    "description": "For conflicts-with: the index of the other finding.",
@@ -9793,11 +9843,20 @@
               "type": "object"
              },
              "type": "array"
+            },
+            "words": {
+             "description": "Whether the caller is served what a reviewer and a fixer wrote (each finding's `key`, `file` and `text`, each answer's `reason`): `served` to a role that may answer the item (requestItemChange), `withheld` from every other.",
+             "enum": [
+              "served",
+              "withheld"
+             ],
+             "type": "string"
             }
            },
            "required": [
             "item_id",
             "open",
+            "words",
             "rounds"
            ],
            "type": "object"

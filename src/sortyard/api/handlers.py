@@ -30,7 +30,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from sortyard import definitions, models, principals, providers, redaction
-from sortyard.api import auth, store
+from sortyard.api import auth, permissions, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
@@ -2656,8 +2656,8 @@ def list_runs(req: Request) -> Reply:
 # review's findings are the detail of the fixing stay it sent the item to, a verify round's report
 # is kept on its reviewing stay as it closes (sortyard.kernel.item), and a fix's answers
 # (SY-DEC-043) are the detail of the stay the fix left for. Served as the listItemRuns rules
-# allow: each finding by its place and its blocking kind, an answer by its code, never a key,
-# a text or a reason a worker wrote.
+# allow: each finding by its place and its blocking kind, an answer by its code; and, to who may
+# answer the item, with the key, file, text and reason a worker wrote (SY-DEC-049, `_worded`).
 ANSWER_CODES = {
     "f": "fixed",
     "a": "already-fixed",
@@ -2673,6 +2673,47 @@ FINDING_RUNS = (
     "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
     " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
 )
+
+
+#: What of a finding a reviewer wrote is served (SY-DEC-049), and the most characters of each.
+WORDS = ("key", "file", "text")
+WORDS_LIMIT = 4000
+CLEARED = "cleared"  # sortyard.services.worker.CLEARED
+WORDS_EMPTY = "withheld (empty, or nothing but masks)"
+WORDS_UNCLEARED = "withheld (not checked for the lane's secrets)"
+
+
+def _served_text(text: Any, cleared: bool) -> str:
+    """One text a reviewer or a fixer wrote, as served to who may answer the item (SY-DEC-049):
+    through the one redaction, cut, and withheld when that leaves nothing, or when the worker
+    did not take the lane's secrets out of it (this service holds none of them to look for)."""
+    if not cleared:
+        return WORDS_UNCLEARED
+    shown = str(_masked("" if text is None else str(text)))[:WORDS_LIMIT]
+    return WORDS_EMPTY if redaction.unreadable(shown) else shown
+
+
+def _worded(detail: Any) -> Any:
+    """`redacted(detail)` with the words of its findings (`words`) and of a fix's answers
+    (`reasons`) beside them, for `finding_rounds`: getItemFindings alone reads a detail so."""
+    shown = redacted(detail)
+    if not isinstance(detail, dict) or not isinstance(shown, dict):
+        return shown
+    for name in FOUND & detail.keys():
+        if not isinstance(detail[name], list):
+            continue
+        raw = [found for found in detail[name] if isinstance(found, dict)]  # as `_found` keeps
+        for found, served in zip(raw, shown[name], strict=True):
+            clear = found.get(CLEARED) is True
+            served["words"] = {
+                k: _served_text(found.get(k), clear) for k in WORDS if k != "file" or found.get(k)
+            }
+    answers = detail.get("answers")
+    reasons = answers.get("reasons") if isinstance(answers, dict) else None
+    if isinstance(answers, dict) and isinstance(reasons, dict):
+        clear = answers.get(CLEARED) is True
+        shown["answers"]["reasons"] = {n: _served_text(said, clear) for n, said in reasons.items()}
+    return shown
 
 
 def _kind(found: Any) -> str | None:
@@ -2699,9 +2740,13 @@ def _head(detail: Mapping[str, Any]) -> str | None:
 
 
 def _listed(value: Any) -> list[dict[str, Any]]:
-    """A list of findings by place and blocking kind; anything else as none."""
+    """A list of findings by place and blocking kind, and by the words `_worded` put beside them;
+    anything else as none."""
     found = value if isinstance(value, list) else []
-    return [{"index": i, "kind": _kind(f)} for i, f in enumerate(found)]
+    return [
+        {"index": i, "kind": _kind(f), **((f.get("words") or {}) if isinstance(f, dict) else {})}
+        for i, f in enumerate(found)
+    ]
 
 
 #: The answers by which a person closes a fix's open findings (D3), as getItemFindings serves them.
@@ -2779,8 +2824,12 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             }
             if isinstance(codes, str) and ANSWER_TEXT.fullmatch(codes):
                 given = codes.split(",")
+                # There only where `_worded` put them.
+                reasons = (answers.get("reasons") if isinstance(answers, dict) else None) or {}
                 for i, found in enumerate(entry["findings"]):
                     found |= _answer(given[i] if i < len(given) else "-")
+                    if str(i) in reasons:
+                        found["reason"] = reasons[str(i)]
                 entry["open"] = sum(f["answer"] not in SETTLED for f in entry["findings"])
             rounds.append(entry)
             handed, fix = None, None
@@ -2866,18 +2915,29 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
 @handles("getItemFindings")
 def get_item_findings(req: Request) -> Reply:
     """An item's review, verify and fix rounds, each with its findings, their answers and the
-    findings left open after it: the convergence of its reviews."""
+    findings left open after it: the convergence of its reviews. Who may answer the item (the
+    roles of requestItemChange) is served the words of the findings and answers too, and such a
+    read is audited, never with the words (SY-DEC-049); anyone else is told they are withheld."""
     item_id = load_item(req)
+    answers = req.principal.role in permissions.OPERATIONS["requestItemChange"].roles
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
     # Read through the one redaction every item read uses (audit S1): the rounds are built
-    # from what listItemRuns would serve of each stay, never from more.
-    rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
+    # from what listItemRuns would serve of each stay, with the words beside it for who answers.
+    read = _worded if answers else redacted
+    rounds = finding_rounds([{**row, "detail": read(row["detail"])} for row in rows])
+    if any("text" in f for r in rounds for name in FOUND for f in r.get(name, ())):
+        store.audit_read(req.conn, req.workspace_id, req.actor, "item_findings", item_id)
     known = [r["open"] for r in rounds if r["open"] is not None]
     rounds += delivery_rounds(rows, len(rounds))
     return Reply(
         200,
-        {"item_id": item_id, "open": known[-1] if known else None, "rounds": rounds},
+        {
+            "item_id": item_id,
+            "open": known[-1] if known else None,
+            "words": "served" if answers else "withheld",
+            "rounds": rounds,
+        },
     )
 
 

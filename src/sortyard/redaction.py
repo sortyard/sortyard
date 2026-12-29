@@ -94,6 +94,12 @@ def masked(value: Any) -> Any:
     return value
 
 
+def unreadable(text: Any) -> bool:
+    """Whether a masked text says nothing: empty, or masks and punctuation only."""
+    left = str(text or "").replace(MASK, "")
+    return not any(ch.isalnum() for ch in left)
+
+
 def holds_credential(text: str) -> bool:
     """Whether `text` holds a credential by its own shape (a provider's token, a private key),
     whatever name it is under."""

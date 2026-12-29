@@ -446,10 +446,7 @@ def _redacted_text(value: Any) -> str:
     return str(redaction.masked("" if value is None else str(value)))
 
 
-def unreadable(text: Any) -> bool:
-    """Whether a finding's redacted text says nothing: empty, or masks and punctuation only."""
-    left = str(text or "").replace(redaction.MASK, "")
-    return not any(ch.isalnum() for ch in left)
+unreadable = redaction.unreadable
 
 
 def reference(finding: Mapping[str, Any]) -> dict[str, Any]:

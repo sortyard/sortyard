@@ -179,7 +179,7 @@ from typing import Any
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
-from sortyard.redaction import masked
+from sortyard.redaction import MASK, masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -221,6 +221,15 @@ _TRACE_ID, _SPAN_ID = re.compile(r"[0-9a-f]{32}"), re.compile(r"[0-9a-f]{16}")
 # The seal of the stored credential's write the launcher chose, and the one its Secret held when
 # this pod started (sortyard.lane.worker.manifest): the agent runs only on the write chosen.
 SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
+# What of the agent's container holds a secret (sortyard.lane.worker.manifest), as names alone:
+# `{"env": [variables], "files": [paths]}`. `agent` takes their values out of what a reviewer or
+# fixer wrote (`_cleared`); without it (an older kernel, a Secret imported whole) none is known.
+LANE_SECRETS_ENV = "SORTYARD_LANE_SECRETS"
+#: What a finding, and a fix's answers, carry once every secret of the lane was taken out of their
+#: words: the findings read serves no words without it (SY-DEC-049).
+CLEARED = "cleared"
+#: The least characters of a text in a credential file that is taken for a secret.
+FILE_SECRET = 16
 TERMINATION_LOG = "/dev/termination-log"
 # The kubelet keeps at most 4096 bytes of a container's termination message and 12 KiB across
 # all of a pod's containers, init containers included, shared equally (a Job has three: clone,
@@ -409,6 +418,7 @@ def _agent_env(
     Job's span."""
     limit = _agent_seconds(brief)
     env = {**_without_token(), **({LIMIT_ENV: str(limit)} if limit else {})}
+    env.pop(LANE_SECRETS_ENV, None)  # this step's own
     env.pop(DEADLINE_ENV, None)  # only the deadline this worker sets, never one it inherited
     if deadline is not None:
         env[DEADLINE_ENV] = deadline
@@ -602,7 +612,8 @@ def _verdict(
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
         count = left + _blocks(kept[-1], blocking)
         more = f"{count} more {' or '.join(dict.fromkeys(blocking))[:200]} findings did not fit"
-        kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
+        mark = {CLEARED: True} if CLEARED in kept[-1] else {}
+        kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0], **mark}
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
@@ -733,7 +744,7 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 RULE = re.compile(r"R[0-9]{1,2}")
 
 
-def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
+def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, Any]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when that is one that blocks a verify round, or a security
     or data-loss one, which no scope sets aside (audit of 2026-12-07, S3)."""
@@ -742,7 +753,7 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept = {"key": slug, "text": text.strip()[:limit]}
+    kept: dict[str, Any] = {"key": slug, "text": text.strip()[:limit]}
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
@@ -753,6 +764,8 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
         if isinstance(said, str) and said.strip() and len(json.dumps(said.strip())) <= ANCHOR_LIMIT:
             kept[anchor] = said.strip()
+    if finding.get(CLEARED) is True:  # said by `agent` alone (`_cleared`)
+        kept[CLEARED] = True
     return kept
 
 
@@ -767,11 +780,11 @@ def _blocks(finding: Mapping[str, Any], blocking: Sequence[str]) -> bool:
 
 
 def _ordered(
-    found: list[dict[str, str]],
+    found: list[dict[str, Any]],
     scope: Mapping[str, Any] | None,
     repository: str,
     blocking: Sequence[str],
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """`found` in the order it is packed: inside the scope before outside it, and in each the
     blocking ones before the others."""
     return sorted(
@@ -780,12 +793,14 @@ def _ordered(
 
 
 def _bytes(finding: Mapping[str, Any]) -> int:
-    """The bytes a verify finding's slot takes: its share, and its anchors beyond it."""
+    """The bytes a verify finding's slot takes: its share, and beyond it its anchors and its
+    mark (`CLEARED`)."""
     anchors = [f', "{a}": {json.dumps(finding[a])}' for a in ("repository", "file") if a in finding]
-    return NEW_SHARE + sum(len(a) for a in anchors)
+    mark = len(f', "{CLEARED}": true') if CLEARED in finding else 0
+    return NEW_SHARE + sum(len(a) for a in anchors) + mark
 
 
-def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
+def _unique(found: list[dict[str, Any]], taken: Sequence[str]) -> list[dict[str, Any]]:
     """`found` with each key made unique, among them and against `taken` (the recorded keys):
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
     then never stands for two findings, and a new finding never merges into a recorded one."""
@@ -837,7 +852,7 @@ def _verified(
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
-    placed: list[dict[str, str]] = []
+    placed: list[dict[str, Any]] = []
     for finding in found:  # in order, while each fits with its anchors
         if _bytes(finding) > room:
             break
@@ -1969,6 +1984,84 @@ def _deadline_said(deadline: str | None, mode: object = None) -> str:
     )
 
 
+def _file_secrets(text: bytes) -> list[bytes]:
+    """The secrets in a credential file: every long enough text in it when it is JSON, else it
+    whole."""
+    found: list[bytes] = []
+    try:
+        left = [json.loads(text)]
+    except (ValueError, RecursionError):
+        return [text]
+    while left:
+        value = left.pop()
+        if isinstance(value, dict | list):
+            left += value.values() if isinstance(value, dict) else value
+        elif isinstance(value, str) and len(value) >= FILE_SECRET:
+            found.append(value.encode("utf-8", "surrogatepass"))
+    return found
+
+
+def _lane_secrets() -> list[bytes] | None:
+    """Every form in which a text could hold a secret this container was given
+    (`command_run._forms`); None when it was not told which they are (`LANE_SECRETS_ENV`), or
+    cannot read one: nothing can be cleared."""
+    from sortyard.services import command_run
+
+    try:
+        told = json.loads(os.environ[LANE_SECRETS_ENV])
+        values = [os.environb.get(str(name).encode(), b"") for name in told["env"]]
+        for path in told["files"]:
+            values += _file_secrets(pathlib.Path(path).read_bytes())
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+    return command_run._forms(value for value in values if value)
+
+
+def _cleared(answer: str, hidden: list[bytes] | None) -> str:
+    """A review's or a fix's answer with the words of each finding and each answer less every
+    secret of the lane (`hidden`) and every credential-shaped text, and marked so (`CLEARED`).
+    It is done here, where the secrets are, and before any text is cut: half a secret is none a
+    later mask knows. Without `hidden` nothing is marked, whatever the agent wrote."""
+    from sortyard.services import command_run
+
+    def clear(text: str) -> str:
+        data = text.encode("utf-8", "surrogatepass")
+        shown = command_run._Redactor(hidden or []).feed(data, last=True)
+        return str(masked(shown.decode("utf-8", "replace")))
+
+    def mark(each: Any) -> Any:
+        if not isinstance(each, dict):
+            return each
+        said = {k: v for k, v in each.items() if k != CLEARED}
+        if hidden is None:
+            return said
+        for name in ("text", "repository", "file", "reason"):
+            if isinstance(said.get(name), str):
+                said[name] = clear(said[name])
+        if "text" in said and isinstance(said.get("key"), str):
+            # A finding's: `_finding` makes a slug of it, which would hide a secret from a mask.
+            said["key"] = clear(said["key"]).replace(MASK, "masked")
+        return {**said, CLEARED: True}
+
+    lines = answer.split("\n")
+    for n, line in enumerate(lines):
+        rest = ""
+        try:
+            said = json.loads(line)
+        except (ValueError, RecursionError):
+            said, rest = _object_then_braces(line), "}"  # as `_said` reads a fix's answers
+        if not isinstance(said, dict) or not {"findings", "new", "answers"} & said.keys():
+            continue
+        for name in ("findings", "new", "answers"):
+            given = said.get(name)
+            if isinstance(given, list):
+                said[name] = [mark(each) for each in given]
+            elif isinstance(given, dict):  # answers by key, as before
+                said[name] = {key: mark(each) for key, each in given.items()}
+        lines[n] = json.dumps(said) + rest
+    return "\n".join(lines)
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel. In the instant before the command's program
@@ -1984,6 +2077,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
     evidence_fd = _evidence_fd()
     _check_seal()
+    hidden = _lane_secrets()
     key = _key_path(work).read_text()
     _key_path(work).unlink()
     limit, grace = _budget(brief, work)
@@ -2072,6 +2166,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path, given: str | None = None
             # where the agent's paths and links exist, and sealed with the answer: push, in its
             # own container, could not resolve them (sy-build-own-clone-need).
             need = _classified(brief, status, answer, work / CLONE_DIR)
+            if brief.get("mode") in ("review", "fix"):
+                answer = _cleared(answer, hidden)
             sealed = {
                 "status": status,
                 "answer": answer,
@@ -2321,7 +2417,7 @@ def _fixed_result(
         return None
     given = _by_key(_said(answer, "answers", stray_braces=True))
     keys = [str(f["key"]) for f in handed]
-    codes, reasons, unresolved = [], {}, []
+    codes, reasons, unresolved, cleared = [], {}, [], True
     for n, finding in enumerate(handed):
         said = given.get(keys[n])
         said = said if isinstance(said, Mapping) else {}
@@ -2349,11 +2445,14 @@ def _fixed_result(
         codes.append(code)
         if reason:
             reasons[str(n)] = reason[:TEXT_LIMIT]
+            cleared = cleared and said.get(CLEARED) is True
         if finding.get("kind") in BLOCKING and kind not in SETTLED:
             unresolved.append(n)
     outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
     result: dict[str, Any] = {"outcome": outcome, "head": head}
     result["answers"] = {"codes": ",".join(codes), "reasons": reasons}
+    if reasons and cleared:
+        result["answers"][CLEARED] = True
     if unresolved:
         result["unresolved"] = unresolved
     while len(json.dumps(result).encode()) > RESULT_BUDGET and reasons:

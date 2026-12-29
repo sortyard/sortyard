@@ -196,6 +196,16 @@ export function pageUrl(url: string, cursor: string): string {
   return `${at < 0 ? url : url.slice(0, at)}?${query.toString()}`;
 }
 
+/** What a view is given of an answer: a reviewer's words (getItemFindings) stay out of it, for a
+ * view may put any field it reads in a link's address. The item's page and the Inbox show them. */
+export function withoutWords(operation: string, value: unknown): unknown {
+  if (operation !== "getItemFindings") return value;
+  const WORDS = ["key", "file", "text", "reason"];
+  const strip = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(strip) : isObject(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => !("index" in v && WORDS.includes(k))).map(([k, each]) => [k, strip(each)])) : v;
+  return strip(value);
+}
+
 const isPage = (v: unknown): v is { items: unknown[]; next_cursor?: unknown } => isObject(v) && Array.isArray(v.items);
 
 /**

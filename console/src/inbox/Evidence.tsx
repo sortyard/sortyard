@@ -77,13 +77,33 @@ function openWords({ answer, with: other }: Finding): string {
   return "the fixer gave no answer to it";
 }
 
-function OpenFindings({ workspaceId, item }: { workspaceId: string; item: Item }) {
+const Quote = ({ by, children }: { by: string; children: ReactNode }) => (
+  <figure className="my-1 min-w-0">
+    <figcaption className="text-sm text-slate-600 dark:text-slate-300">{by}</figcaption>
+    <blockquote className="max-h-80 overflow-y-auto border-l-2 border-slate-300 pl-2 [overflow-wrap:anywhere] whitespace-pre-wrap dark:border-slate-600">{children}</blockquote>
+  </figure>
+);
+
+/** What a reviewer wrote of a finding, and the fixer of its answer: marked as theirs. */
+function Words({ finding: { key, file, text, reason } }: { finding: Finding }) {
+  return (
+    <>
+      <Quote by="The reviewer's words">
+        <InertText value={key} />{file !== undefined && <> (<InertText value={file} />)</>}: <InertText value={text} />
+      </Quote>
+      {reason !== undefined && <Quote by="The fixer's words"><InertText value={reason} /></Quote>}
+    </>
+  );
+}
+
+/** The findings still open, with their words for who is served them. `turn`: read again when it changes. */
+export function OpenFindings({ workspaceId, itemId, turn }: { workspaceId: string; itemId: string; turn: unknown }) {
   const [attempt, setAttempt] = useState(0);
-  const read = useKeptRead(() => readFindings(workspaceId, item.id), item.id, `${item.entered_at} ${attempt}`);
+  const read = useKeptRead(() => readFindings(workspaceId, itemId), itemId, `${turn} ${attempt}`);
   return (
     <Section title="Open findings">
       <Read read={read} what="The findings" onRetry={() => setAttempt((n) => n + 1)}>
-        {({ open, rounds }) => {
+        {({ open, words, rounds }) => {
           // `open` counts the last round that says what it left open: that round's are the ones shown.
           const at = rounds.findLastIndex((r) => r.open !== null);
           const left = (rounds[at]?.findings ?? []).filter((f) => f.closed === undefined && !SETTLED.includes(f.answer ?? ""));
@@ -96,10 +116,12 @@ function OpenFindings({ workspaceId, item }: { workspaceId: string; item: Item }
                   {left.map((f) => (
                     <li key={f.index}>
                       Finding {f.index + 1} of round {rounds[at].round}, {(f.kind !== null && KINDS[f.kind]) || "Other"}: {openWords(f)}
+                      {words === "served" && f.text !== undefined && <Words finding={f} />}
                     </li>
                   ))}
                 </ul>
               )}
+              {left.length > 0 && words === "withheld" && <p>What the reviewer wrote is shown only to who may answer.</p>}
               {fixedSince && <p>A fix ran after that, and what it settled is not known.</p>}
             </>
           );
@@ -137,7 +159,7 @@ export function Evidence({ workspaceId, item, runs, cause }: { workspaceId: stri
   return (
     <>
       {shown.includes("checks") && <RedChecks item={item} runs={runs} />}
-      {shown.includes("findings") && <OpenFindings workspaceId={workspaceId} item={item} />}
+      {(shown.includes("findings") || runs.some((r) => r.state === "reviewing")) && <OpenFindings workspaceId={workspaceId} itemId={item.id} turn={item.entered_at} />}
       {shown.includes("log") && (
         <Section title="Last lines of the log">
           {dispatch ? <LastLines key={dispatch} workspaceId={workspaceId} item={item} dispatch={dispatch} /> : <p>No log was kept.</p>}

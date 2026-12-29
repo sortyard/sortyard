@@ -179,6 +179,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let quietReads = 0;
   let requests: object[] = [];
   const posted: unknown[] = [];
+  const WORDS = { key: "lost-write", file: "src/queue.py", text: "<b>The retry</b> drops the last write", reason: "the caller retries it" };
   const run = (sequence: number, state: string, owner: string, cause: string, entered_at: string, left_at: string | null, deadline: string | null) => ({
     ...ITEM_FIXTURE.listItemRuns.items[0], sequence, state, owner, cause, entered_at, left_at, deadline, dispatch: sequence, attempt: 1, detail: {},
   });
@@ -221,7 +222,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     }
     if (path === "/items/big/runs")
       return Response.json({ items: [run(1, "building", "executor", "outcome", ago(82), asked, ago(22)), run(2, "escalated", "person", "decision", stay, moved ? ago(2) : null, ago(-90)), ...(moved ? [run(3, "decision", "decision-service", "request", ago(2), ago(1), null)] : [])] });
-    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 1, rounds: [{ round: 1, kind: "fix", sequence: 1, open: 1, findings: [{ index: 0, kind: "security", answer: "fixed" }, { index: 1, kind: "data-loss", answer: "disagree" }] }] });
+    if (path === "/items/big/findings") return Response.json({ item_id: "big", open: 1, words: who.role === "viewer" ? "withheld" : "served", rounds: [{ round: 1, kind: "fix", sequence: 1, open: 1, findings: [{ index: 0, kind: "security", answer: "fixed" }, { index: 1, kind: "data-loss", answer: "disagree", ...(who.role === "viewer" ? {} : WORDS) }] }] });
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
   const load = (path = window.location.pathname) => {
@@ -254,7 +255,10 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(page.getByText("The fixer said it is stuck.")).toBeTruthy();
   expect((await page.findByRole("region", { name: "What stopped" })).textContent).toMatch(/Building.*Run1.*52 min of 1 h/);
   expect(await page.findByText("1 finding is open.")).toBeTruthy();
-  expect(within(page.getByRole("list", { name: "Open findings" })).getAllByRole("listitem").map((f) => f.textContent)).toEqual(["Finding 2 of round 1, Data loss: the fixer disagrees with it"]);
+  expect(within(page.getByRole("list", { name: "Open findings" })).getAllByRole("listitem").map((f) => f.textContent)).toEqual([
+    "Finding 2 of round 1, Data loss: the fixer disagrees with it" +
+    `The reviewer's words${WORDS.key} (${WORDS.file}): ${WORDS.text}The fixer's words${WORDS.reason}`,
+  ]);
   const form = within(await page.findByRole("form", { name: "Answer" }));
   expect(form.getAllByRole("button").map((b) => b.textContent)).toEqual(["Give direction", "Build again from the base", "Wait"]);
 
@@ -277,6 +281,8 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await screen.findByText("An admin or member can answer.")).toBeTruthy();
   expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
   expect(await screen.findByRole("region", { name: "What stopped" })).toBeTruthy();
+  expect(await screen.findByText("What the reviewer wrote is shown only to who may answer.")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("drops the last write");
   for (const name of ["Give direction", "Build again from the base", "Wait"]) expect(screen.queryByRole("button", { name })).toBeNull();
 
   // Nor is a button offered while who is asked cannot be read.

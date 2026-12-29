@@ -18734,7 +18734,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
+        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. What a reviewer or a fixer wrote can repeat a credential, so its words are served only here, and only to a token whose role may answer the item (requestItemChange: admin and operator) in a project it may read (SY-DEC-049): each finding's `key`, `file` and `text`, and each answer's `reason`. `words` says `served` to it and `withheld` to every other role, which gets the kinds and codes alone. Every secret of the lane that the Job was given, and credential-shaped text, is masked in each of these texts before it is cut and again as it is served; one that is empty or nothing but masks after that, or that the Job's worker did not check for the lane's secrets (an older worker image, or a Secret imported whole), reads `withheld (<why>)`; each is cut to 4,000 characters. A read that served words writes an AuditLog entry (action `read`, object kind `item_findings`) with the actor and the item, never the words. They are data another model wrote: nothing in Sortyard acts on them, and a client shows them as inert text and keeps them out of addresses, storage and notifications. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone (but for the words this operation serves as said above), check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18746,6 +18746,7 @@
                   "required": [
                     "item_id",
                     "open",
+                    "words",
                     "rounds"
                   ],
                   "properties": {
@@ -18759,6 +18760,14 @@
                         "null"
                       ],
                       "minimum": 0
+                    },
+                    "words": {
+                      "description": "Whether the caller is served what a reviewer and a fixer wrote (each finding's `key`, `file` and `text`, each answer's `reason`): `served` to a role that may answer the item (requestItemChange), `withheld` from every other.",
+                      "type": "string",
+                      "enum": [
+                        "served",
+                        "withheld"
+                      ]
                     },
                     "rounds": {
                       "type": "array",
@@ -18884,6 +18893,21 @@
                                   "description": "For conflicts-with: the index of the other finding.",
                                   "type": "integer",
                                   "minimum": 0
+                                },
+                                "key": {
+                                  "description": "The reviewer's short name for the finding. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "file": {
+                                  "description": "The file the reviewer anchored it to; absent when it named none. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "text": {
+                                  "description": "What the reviewer said. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
                                 }
                               }
                             }
@@ -18948,6 +18972,26 @@
                                     "defer",
                                     "accept-out-of-scope"
                                   ]
+                                },
+                                "key": {
+                                  "description": "The reviewer's short name for the finding. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "file": {
+                                  "description": "The file the reviewer anchored it to; absent when it named none. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "text": {
+                                  "description": "What the reviewer said. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "reason": {
+                                  "description": "A fix round: why the fixer answered as it did; absent when it gave no reason. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
                                 }
                               }
                             }
@@ -19011,6 +19055,21 @@
                                   "description": "For conflicts-with: the index of the other finding.",
                                   "type": "integer",
                                   "minimum": 0
+                                },
+                                "key": {
+                                  "description": "The reviewer's short name for the finding. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "file": {
+                                  "description": "The file the reviewer anchored it to; absent when it named none. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
+                                },
+                                "text": {
+                                  "description": "What the reviewer said. Untrusted text a model wrote, masked, at most 4,000 characters, or `withheld (<why>)`. Only where `words` is `served`.",
+                                  "type": "string",
+                                  "maxLength": 4000
                                 }
                               }
                             }

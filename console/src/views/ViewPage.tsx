@@ -10,7 +10,7 @@ import { boundPaths, failedAt, type BindingState, type FailedBinding } from "../
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
-import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, readMorePages, refreshMs, routeParamNames, truncated, viewErrors, type ViewTarget } from "./runtime";
+import { BindingError, MAX_PAGES, bindingUrl, paramsFromPositional, readAllPages, readMorePages, refreshMs, routeParamNames, truncated, viewErrors, withoutWords, type ViewTarget } from "./runtime";
 
 type Load = { state: "loading" } | { state: "failed"; message: string } | { state: "refused"; errors: string[] } | { state: "ready"; view: ConsoleView };
 
@@ -131,7 +131,7 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       }
       // A list's every page is read (next_cursor), so no row is left out unseen.
       const count = { pages: 0 };
-      readAllPages(url, (u) => apiGet<unknown>(u), limit(i), count, (soFar) => grow(i, n, soFar, count.pages)).then(
+      readAllPages(url, (u) => apiGet<unknown>(u).then((v) => withoutWords(b.operation, v)), limit(i), count, (soFar) => grow(i, n, soFar, count.pages)).then(
         (value) => settle(i, n, { ok: true, value, pages: count.pages }),
         (e) => !(e instanceof Unauthorized) && settle(i, n, { ok: false, error: describe(e) }),
       );

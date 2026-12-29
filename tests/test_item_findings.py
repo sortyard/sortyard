@@ -1,6 +1,7 @@
 """Acceptance (the plan's R1, reduced; owner's I117 addendum): an item's findings and answers,
 round by round, with the findings open after each round (getItemFindings). The convergence
-signal: open findings should fall round on round to zero.
+signal: open findings should fall round on round to zero. Who may answer the item reads what the
+reviewer and the fixer wrote as well, masked; nobody else does (SY-DEC-049).
 
 The item workflow, the engine (its test server), the ledger, the database and the API service
 are real; only the owners are scripted, with replies in the shapes the worker gives them.
@@ -11,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import pathlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -23,10 +25,15 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
+from sortyard.lane.worker import outcome_of
+from tests import test_one_redaction, worker_harness
 from tests.api_harness import ITEM, WS, Api, running_api
+from tests.fake_kernel_api import Contract
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.test_worker_entry import brief, push_branch
 from tests.verify_table import verify_table
+from tests.worker_harness import agent_command, make_remote, run_worker
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
 SECRET = "ghp_" + "Z" * 36  # what a reviewer or fixer could repeat from a check's output
@@ -188,8 +195,114 @@ def test_verify_rounds_of_the_table_before_one_pass_count_what_stays_open_until_
 def test_an_item_with_no_review_yet_has_no_rounds_and_no_open_count(api: Api) -> None:
     reply = api.ws("GET", f"/items/{ITEM}/findings", "viewer")
     assert reply.status == 200, reply.body
-    assert reply.body == {"item_id": ITEM, "open": None, "rounds": []}
+    assert reply.body == {"item_id": ITEM, "open": None, "words": "withheld", "rounds": []}
     assert api.ws("GET", "/items/no-such-item/findings", "viewer").status == 404
+
+
+def worked(tmp_path: pathlib.Path, bare: pathlib.Path, mode: str, said: Any, **over: Any) -> Any:
+    """What a review or a fix whose agent answers `said` reports: the real worker, in a Job given
+    the lane secret MODEL_API_KEY and told so as the launcher tells it."""
+    agent = agent_command(tmp_path, f"say:{json.dumps(said)}")
+    result = json.loads(run_worker(tmp_path / mode, brief(bare, mode, agent, **over))[1])
+    state = {"review": "reviewing", "fix": "fixing"}[mode]
+    reply = outcome_of(state, json.dumps(result), 0.0, over.get("stay"))
+    assert reply is not None, result
+    return reply
+
+
+@requires_postgres
+def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
+    api: Api, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CASE 1-3 of sy-decider-reads-findings (SY-DEC-049)."""
+    given = worker_harness.worker_env
+
+    def told(*args: Any, **over: Any) -> Any:
+        trusted, untrusted = given(*args, **over)
+        names = json.dumps({"env": ["MODEL_API_KEY"], "files": []})
+        return trusted, {**untrusted, "SORTYARD_LANE_SECRETS": names}
+
+    monkeypatch.setattr(worker_harness, "worker_env", told)
+    lane_secret = "model-key-for-the-agent"  # in no shape a pattern knows
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "work.txt")
+    findings = [
+        {"key": "lost write", "file": "src/queue.py", "text": "the retry drops the last write"},
+        {"key": f"leak {lane_secret}", "text": f"prints {lane_secret} and {SECRET}"},
+        {"key": "bare", "text": lane_secret, "kind": "security"},
+    ]
+    reviewed = worked(tmp_path, bare, "review", {"verdict": "findings", "findings": findings})
+    assert reviewed["outcome"] == "findings", reviewed
+    # The security finding was packed first.
+    handed = reviewed["detail"]["findings"]
+    reasons = [f"no: {lane_secret} is a test's", "the caller retries it", "documented"]
+    answers = [
+        {"key": f["key"], "answer": "disagree", "reason": why}
+        for f, why in zip(handed, reasons, strict=True)
+    ]
+    fixed = worked(tmp_path, bare, "fix", {"answers": answers}, answers=handed)
+    long = {"key": "long", "text": "x" * 5000, "cleared": True}
+    old = {"key": "old", "text": f"from a worker that checked nothing: {lane_secret}"}
+    stays = [
+        ("reviewing", {"head": A}),
+        ("fixing", reviewed["detail"]),
+        ("reviewing", fixed["detail"]),
+        ("fixing", {"head": A, "findings": [long, old]}),
+    ]
+    monkeypatch.setattr(test_one_redaction, "STAYS", stays)
+    item = "WORDS-1"  # in the harness's proj-a, its stays written as its workflow writes them
+    test_one_redaction.record(Ledger(functools.partial(psycopg.connect, api.conninfo)), item)
+
+    empty, unchecked = handlers.WORDS_EMPTY, handlers.WORDS_UNCLEARED
+    path = f"/items/{item}/findings"
+    for role in ("admin", "operator"):
+        body = api.ws("GET", path, role).body
+        assert body["words"] == "served", body
+        review_round, fix, again = body["rounds"]
+        words = [
+            {"key": "bare", "text": empty},
+            {
+                "key": "lost-write",
+                "file": "src/queue.py",
+                "text": "the retry drops the last write",
+            },
+            {"key": "leak-masked", "text": "prints *** and ***"},
+        ]
+        served = [
+            {k: f[k] for k in f if k not in ("index", "kind")} for f in review_round["findings"]
+        ]
+        assert served == words
+        assert [f["text"] for f in fix["findings"]] == [w["text"] for w in words]
+        assert [f["reason"] for f in fix["findings"]] == ["no: *** is a test's", *reasons[1:]]
+        assert [f["text"] for f in again["findings"]] == ["x" * 4000, unchecked]
+        assert Contract().response_errors(
+            Contract().operation("getItemFindings"), 200, "application/json", body
+        ) == []  # fmt: skip
+        assert not any(secret in json.dumps(body) for secret in (lane_secret, SECRET))
+    said = ("retry", "lost-write", "queue.py", "leak-masked", "documented", "xxxx", "checked")
+    for role in ("viewer", "filer", "grooming-agent", "conductor"):
+        body = api.ws("GET", path, role).body
+        assert body["words"] == "withheld", body
+        assert body["rounds"][0]["findings"] == [
+            {"index": 0, "kind": "security"},
+            {"index": 1, "kind": None},
+            {"index": 2, "kind": None},
+        ]
+        assert not any(word in json.dumps(body) for word in said), (role, body)
+    # The other reads, for who may answer; then every audit entry and Event.
+    for part in ("", "/timeline", "/runs"):
+        reply = api.ws("GET", f"/items/{item}{part}", "operator")
+        assert reply.status == 200, reply.body
+        assert not any(word in json.dumps(reply.body) for word in said), (part, reply.body)
+    with psycopg.connect(api.conninfo) as conn:
+        audited = [doc for (doc,) in conn.execute("SELECT doc FROM sortyard.audit_log")]
+        events = [doc for (doc,) in conn.execute("SELECT doc FROM sortyard.event")]
+    assert not any(word in json.dumps([audited, events]) for word in said)
+    reads = [e for e in audited if e["object"] == {"kind": "item_findings", "id": item}]
+    assert [(e["action"], e["actor"]["id"]) for e in reads] == [
+        ("read", "op-admin"),
+        ("read", "op-operator"),
+    ]
 
 
 def stay(
