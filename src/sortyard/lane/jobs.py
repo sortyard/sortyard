@@ -34,6 +34,7 @@ server gave, and never a request or response body, so no secret value can reach 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import pathlib
@@ -462,7 +463,8 @@ class KubeJobs:
                 if error.code in (absent if isinstance(absent, tuple) else (absent,)):
                     return None
                 raise JobsError(f"{what} answered {error.code} {error.reason}") from None
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            # HTTPException: an answer cut short (IncompleteRead) or broken.
             raise JobsError(f"{what} failed: {type(error).__name__}") from None
 
     def _labelled(self, path: str, label: str, value: str) -> Any:
