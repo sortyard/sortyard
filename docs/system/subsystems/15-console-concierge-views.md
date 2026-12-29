@@ -139,8 +139,8 @@ holds the registry and the schema equal.
     the most open items, each a link to the project's merges
     ([`MergedPage`](../../../console/src/home/MergedPage.tsx), `/console/v/-/home/merged/<project>`):
     the same read's number, day by day, and every item that read saw end in its window (its `ended`,
-    with the titles and times of `listRuns`, `open=true`, `since`): "Merged" for one the number counts,
-    whatever its table names that state, and its state for any other. An item that ended after the
+    with the titles and times of `listRuns`, `open=true`, `since`): "Merged" for one the number counts
+    and "Ended without a merge" for any other, whatever its table names that state. An item that ended after the
     number was computed is not listed.
   - With no open ask and nothing in work, the first two cards are one line: "Nothing is running and
     nothing waits on you." A role the API refuses these reads is told so, and nothing is read.

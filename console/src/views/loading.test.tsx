@@ -332,8 +332,8 @@ test("CASE 1-3: Home shows what waits, runs, needs a sign-in and was merged, eac
     if (path === "/item-projects") return Response.json({ items: projects });
     if (path === "/projects/p1/asks") return Response.json({ asks: [ask("a1", "Least held up", 0), ask("a2", "Choose the queue", 9), ask("a3", "Third", 2), ask("a4", "Second", 3), ask("a5", "Not yours", 99, ["admin"])] });
     if (path === "/runs" && runsFail) return Response.json({ detail: "down" }, { status: 503 });
-    // An ended item's last stay is open too. m3 was merged after the throughput was read.
-    if (path === "/runs" && of === "p1") return Response.json({ items: [stay("m3", "Merged since", "merged", "terminal", null), stay("m2", "Dropped", "abandoned", "terminal", null), stay("m1", "Merged already", "landed", "terminal", null), stay("r1", "Build the screen", "building", "work", "executor")], next_cursor: null });
+    // An ended item's last stay is open too. m2's table names its withdrawal "merged". m3 was merged after the throughput was read.
+    if (path === "/runs" && of === "p1") return Response.json({ items: [stay("m3", "Merged since", "merged", "terminal", null), stay("m2", "Dropped", "merged", "terminal", null), stay("m1", "Merged already", "landed", "terminal", null), stay("r1", "Build the screen", "building", "work", "executor")], next_cursor: null });
     if (path === "/subscriptions") await subscriptionsAnswer;
     if (path === "/subscriptions") return Response.json({ items: [{ provider: "claude", kind: "byos/claude", credentials: [{ name: "team", state, reason: null }, { name: "spare", state: "valid", reason: null }] }] });
     if (path === "/item-throughput") return Response.json({ project_id: of, days: 7, window_start: `${today}T00:00:00+00:00`, window: { merged: of === "p1" ? 4 : 0 }, daily: [{ date: today, merged: of === "p1" ? 4 : 0 }], ended: of === "p1" ? [{ item_id: "m1", merged: true }, { item_id: "m2", merged: false }] : [] });
@@ -378,7 +378,7 @@ test("CASE 1-3: Home shows what waits, runs, needs a sign-in and was merged, eac
     expect(within(screen.getByRole("list", { name: "Merged by day" })).getByText(today).parentElement!.textContent).toBe(`${today}4`);
     // Which items the number counts is said, and one merged after it was read is not listed.
     expect(links(within(screen.getByRole("list", { name: "Items that ended" })))).toEqual([
-      [expect.stringMatching(/Dropped.*Ended, /), "/console/items/m2"],
+      [expect.stringMatching(/Dropped.*Ended without a merge, /), "/console/items/m2"],
       [expect.stringMatching(/Merged already.*Merged, /), "/console/items/m1"],
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Back to Home" }));

@@ -4,9 +4,13 @@ import { InertText } from "../catalog/text";
 import { useKeptRead } from "../shell/frame-reads";
 import { itemPath } from "../shell/routes";
 import { ApiError, type Session } from "../shell/session";
-import { ITEM_STATES, exactTime, stateWords } from "../words";
+import { ITEM_STATES, exactTime } from "../words";
 import { Named, QUIET, ReadCard, RowLink } from "./Home";
 import { MERGED_DAYS, readProjectMerges } from "./reads";
+
+/** What an ended item's row says: only what the API counted it as, never its state's name. An item's
+ * own table may give any name to either end, `merged` to a withdrawal too. */
+const endedWords = (merged: boolean): string => (merged ? ITEM_STATES.merged.label : "Ended without a merge");
 
 export function MergedPage({ session, project, tick, onOpen }: {
   session: Session;
@@ -43,7 +47,7 @@ export function MergedPage({ session, project, tick, onOpen }: {
                     {ended.map((r) => (
                       <RowLink key={r.item_id} path={itemPath(r.item_id)} onOpen={onOpen}>
                         <Named id={r.item_id} project={r.project} title={r.title} />
-                        <span className={QUIET}>{r.merged ? ITEM_STATES.merged.label : stateWords(r.state, r.state_kind, r.owner).label}, {exactTime(new Date(r.entered_at))}</span>
+                        <span className={QUIET}>{endedWords(r.merged)}, {exactTime(new Date(r.entered_at))}</span>
                       </RowLink>
                     ))}
                   </ul>
