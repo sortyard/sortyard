@@ -436,7 +436,8 @@ test("a bind link's fragment is never routed: no API GET holds its notification 
 // Every built-in view the package ships, as listViews answers them.
 type View = { id: string; title: string; spec: { route: string; a2ui: { updateComponents?: { components: { component: string; text?: unknown }[] } }[] } };
 const BUILTIN = Object.values(import.meta.glob<View>("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }));
-// Two views a workspace saved: one that needs a run, and one whose route is the Inbox's plain address.
+// Three views a workspace saved: one that needs a run and a parameter every object inherits the name
+// of, one whose route is the Inbox's plain address, and one whose route takes any two segments ending in home.
 const saved = (id: string, title: string, route: string) => ({
   id,
   title,
@@ -448,18 +449,22 @@ const saved = (id: string, title: string, route: string) => ({
     ],
   },
 });
-const VIEWS: View[] = [...BUILTIN, saved("audit", "Audit", "/audit/{run_id}"), saved("mail", "Mail", "/inbox")];
+const VIEWS: View[] = [...BUILTIN, saved("audit", "Audit", "/audit/{run_id}/{constructor}"), saved("mail", "Mail", "/inbox"), saved("section", "Section", "/{section}/home")];
 // The first heading a view's own surface shows.
 const headingOf = (v: View) =>
   v.spec.a2ui.flatMap((m) => m.updateComponents?.components ?? []).find((c) => c.component === "Heading" && typeof c.text === "string")!.text as string;
 
 /** The console's real stylesheet, as a 390 px wide phone applies it (jsdom's own window is 1024 px wide). */
-function onAPhone(check: () => void) {
+async function onAPhone(check: () => Promise<void>) {
   const style = document.createElement("style");
-  style.textContent = stylesheet.replace(/@media \(width >= ([\d.]+)rem\)/g, (_, rem) => (Number(rem) * 16 <= 390 ? "@media all" : "@media not all"));
+  // jsdom's width is fixed, so every length a media query compares it with moves by the difference
+  // instead: each query, minimum, maximum or range, then answers as it does at 390 px.
+  style.textContent = stylesheet.replace(/@media[^{]*/g, (query) =>
+    query.replace(/([\d.]+)(rem|em|px)/g, (_, n, unit) => `${Number(n) * (unit === "px" ? 1 : 16) + window.innerWidth - 390}px`),
+  );
   document.head.append(style);
   try {
-    check();
+    await check();
   } finally {
     style.remove();
   }
@@ -507,32 +512,41 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     const bar = await at("/console/");
     expect(screen.getByText("Break-glass session as operator, for Ada")).toBeTruthy();
     await screen.findByText(/Sortyard is drained/);
-    onAPhone(() => {
+    await onAPhone(async () => {
       // Found by role, so only what the phone displays.
       const entries = bar.getAllByRole("button");
       expect(entries.map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Views", "Settings"]);
+      // At the bottom, and not stretched up from there.
       const place = getComputedStyle(entries[0].closest("aside")!);
-      expect([place.position, place.bottom]).toEqual(["fixed", "0px"]);
+      expect([place.position, place.bottom, place.top || "auto", place.height || "auto"]).toEqual(["fixed", "0px", "auto", "auto"]);
       // Everything to tap in the frame is 44 px high, the time in the banner included.
       expect(document.querySelector("button time")).toBeTruthy();
       for (const tap of document.querySelectorAll("button, a, select, summary"))
         expect(getComputedStyle(tap).minHeight, tap.textContent ?? "").toBe("44px");
+      // The frame reads again before the first count is in: that count still shows, on the phone.
+      await waitFor(() => expect(p2Reads).toBe(1));
+      const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
+      await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+      later.mockRestore();
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      await act(async () => answerAsks());
+      const inbox = await bar.findByRole("button", { name: "Inbox 3 waiting" });
+      for (let e: Element | null = within(inbox).getByText("3"); e; e = e.parentElement) expect(`${getComputedStyle(e).display} ${getComputedStyle(e).visibility}`).not.toMatch(/none|hidden/);
+      fireEvent.click(inbox);
+      expect((await screen.findAllByRole("link", { name: /Ask [abc]/ })).length).toBe(3);
     });
-    // The frame reads again before the first count is in: that count still shows.
-    await waitFor(() => expect(p2Reads).toBe(1));
-    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
-    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
-    later.mockRestore();
-    await act(() => new Promise((r) => setTimeout(r, 20)));
-    await act(async () => answerAsks());
-    fireEvent.click(await bar.findByRole("button", { name: "Inbox 3 waiting" }));
-    expect((await screen.findAllByRole("link", { name: /Ask [abc]/ })).length).toBe(3);
-    // The address alone names the screen: loaded again it is the Inbox, and so is the plain one, though a saved view has /inbox.
-    await at(address());
-    expect(await screen.findByRole("heading", { name: "Inbox" })).toBeTruthy();
-    const nav = await at("/console/inbox");
+    // The address alone names the screen: loaded again it is the Inbox, though a saved view has /inbox.
+    expect(address()).toBe("/console/inbox");
+    let nav = await at(address());
     expect(await screen.findByRole("heading", { name: "Inbox" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Mail body" })).toBeNull();
+    // Nor does Home's own address take one of a saved view's.
+    fireEvent.click(nav.getByRole("button", { name: "Home" }));
+    await at(address());
+    expect(await screen.findByRole("region", { name: "Home" })).toBeTruthy();
+    await at("/console/-/home");
+    expect(await screen.findByRole("heading", { name: "Section body" })).toBeTruthy();
+    nav = await at("/console/inbox");
 
     // CASE 2: every view but those of an item is listed on the Views page, and shows its content from there.
     await screen.findByRole("option", { name: "p1" });
@@ -541,14 +555,23 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       fireEvent.click(nav.getByRole("button", { name: "Views" }));
       fireEvent.click(within(screen.getByRole("region", { name: "Classic views" })).getByRole("button", { name: v.title }));
       const shown = within(screen.getByRole("region", { name: v.title }));
+      if (v.id === "section") {
+        fireEvent.change(await shown.findByLabelText("Section"), { target: { value: "-" } });
+        fireEvent.click(shown.getByRole("button", { name: "Open" }));
+      }
       if (v.id === "audit") {
         fireEvent.change(await shown.findByLabelText("Run id"), { target: { value: "run/1" } });
+        fireEvent.change(shown.getByLabelText("Constructor"), { target: { value: "c1" } });
         fireEvent.click(shown.getByRole("button", { name: "Open" }));
-        expect(address()).toBe("/console/v/audit/run%2F1");
+        expect(address()).toBe("/console/v/audit/run%2F1/c1");
       }
       expect(await shown.findByRole("heading", { name: headingOf(v) }), v.id).toBeTruthy();
     }
+    // Notifications is a person's own: a break-glass token is not offered it, their cookie session is.
     fireEvent.click(nav.getByRole("button", { name: "Settings" }));
+    expect(within(screen.getByRole("navigation", { name: "Settings" })).queryByRole("button", { name: "Notifications" })).toBeNull();
+    clearSession();
+    await at(address());
     const pages = { Providers: "providers", Subscriptions: "subscriptions", "API keys": "api-keys", Workflows: "workflows", Notifications: "notifications", Access: "access", Usage: "usage", Me: "me" };
     for (const [name, id] of Object.entries(pages)) {
       fireEvent.click(within(screen.getByRole("navigation", { name: "Settings" })).getByRole("button", { name }));
@@ -571,6 +594,8 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       expect(unknown(), old).toBeNull();
     }
 
+    setToken("sy_secret");
+
     // CASE 3: an unknown address leads to Home and to the last page as it was, from a screen without
     // the frame and its reads; an API that is down says so.
     load("/console/settings/nothing");
@@ -588,6 +613,19 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     fireEvent.click(filer.getByRole("button", { name: "Settings" }));
     expect(within(screen.getByRole("navigation", { name: "Settings" })).getAllByRole("button").map((b) => b.textContent)).toEqual(["Me"]);
     expect(reads()).toEqual(["/v1/session"]);
+    // An unknown address is unknown to it too; a page it may not open says that instead.
+    load("/console/not-a-console-page");
+    expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(screen.getByRole("link", { name: "Go to Home" })).toBeTruthy();
+    // Every shipped view's own route is such a page, as its canonical address is (an item's own page and
+    // Home, which `overview/...` opens, are not refused).
+    const shipped = BUILTIN.map((v) => `/console${v.spec.route.replace(/\{\w+\}/g, "p1")}`).filter((to) => !["/console/items/p1", "/console/overview/p1"].includes(to));
+    expect(shipped).toContain("/console/board/p1");
+    for (const refused of ["/console/inbox", "/console/v/board/p1", ...shipped]) {
+      await at(refused);
+      expect(screen.getByRole("alert").textContent, refused).toBe("Your role does not open this page.");
+    }
     cleanup();
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 503 })));
     render(<App />);

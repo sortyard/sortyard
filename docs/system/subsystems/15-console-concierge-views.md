@@ -185,28 +185,32 @@ holds the registry and the schema equal.
   and at most its project) are not in the list: they are linked above the open item's page. This
   settles the "Not verified" on [component 11](../components/11-user-interface.md).
 - **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): a fixed screen's own address is
-  under `/console/-/` (`home`, `inbox`, `views`, `settings/<page>`), which no saved view's route can
-  name, `/console/items/<id>` and its `/log` are the Item screen's, `/console/inbox` and
-  `/console/inbox/<item_id>` are the Inbox's, and
+  under `/console/v/-/` (`home`, `views`, `settings/<page>`), which no saved view can take
+  (no view's id is `-`), `/console/items/<id>` and its `/log` are the Item screen's, `/console/inbox`
+  and `/console/inbox/<item_id>` are the Inbox's, and
   `/console/v/<view_id>/<params…>` names a view outright. Any other path is matched against
   view routes, a literal segment beating a parameter
-  ([`viewTarget`](../../../console/src/views/runtime.ts#L111)), and then against the fixed screens:
-  `/console/`, `/console/views` and `/console/settings/<page>` open them unless a
+  ([`viewTarget`](../../../console/src/views/runtime.ts#L112)), and then against the fixed screens:
+  `/console/`, `/console/views`, `/console/settings/<page>` and the same screens
+  under `/console/-/` (their own address before) open them unless a
   saved view's route takes the path. The address alone decides what opens. The addresses from before
   the frame still open (`#/overview`, `#/settings`, `#/items/<id>`, `/console/decisions`).
   `#/notify/<id>` asks the person to confirm the address before it redeems the link. An address that
   names nothing gets a screen without the frame
   ([`NotFound`](../../../console/src/shell/NotFound.tsx)): "There is no page at this address." with
-  links to Home and to the last page visited, its query included.
+  links to Home and to the last page visited, its query included. A role that may not list the saved
+  views is told that its role does not open the page at the address of a view Sortyard ships
+  (`console/src/views/builtin-routes.json`, written by `console/scripts/operations.py`), and at any
+  other unknown address that, if it is a saved view, its role does not open it.
 - **Words** ([`words.ts`](../../../console/src/words.ts)): the console's words for times, item
   states, ask causes, answers and timeline events. The Inbox, an ask's page and the Item screen use
   them; the classic views do not.
 - **The view page** ([`ViewPage`](../../../console/src/views/ViewPage.tsx#L24)) calls `getView`,
   checks the spec again on the client against the catalog the renderer uses
-  ([`viewErrors`](../../../console/src/views/runtime.ts#L29)), renders, then reads each binding
-  ([`bindingUrl`](../../../console/src/views/runtime.ts#L147)) through all pages up to 20
-  ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L180)), again every `refresh_seconds`
-  (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L256)). A failed binding shows
+  ([`viewErrors`](../../../console/src/views/runtime.ts#L30)), renders, then reads each binding
+  ([`bindingUrl`](../../../console/src/views/runtime.ts#L156)) through all pages up to 20
+  ([`MAX_PAGES`](../../../console/src/views/runtime.ts#L189)), again every `refresh_seconds`
+  (minimum 5, [`refreshMs`](../../../console/src/views/runtime.ts#L265)). A failed binding shows
   its error in place; the others render. It only ever calls `apiGet`.
 - **The Overview** fixed screen is an A2UI surface built in code from the session, showing the
   workspace id ([`overviewMessages`](../../../console/src/shell/Overview.tsx#L8)).
@@ -215,7 +219,8 @@ holds the registry and the schema equal.
   and what each project used, from `listCredentials` and `getUsage`). With an ask's answer, these are the console's only writes (`apiSend`:
   provider config, credentials, subscription sign-in, definition check and adopt, notification
   addresses and choices, members and tokens). A person confined to one project is not offered
-  Providers, Subscriptions and API keys, whose addresses still open read-only.
+  Providers, Subscriptions and API keys, whose addresses still open read-only. Notifications is offered
+  only to a person's cookie session: the API refuses its reads to a token.
 - **Settings > Subscriptions** ([`Subscriptions.tsx`](../../../console/src/settings/Subscriptions.tsx)),
   live since the console rework. Per provider (Claude Code, Codex), each named sign-in: whether it
   works in words, and why not; who it is signed in as (Claude's `setup-token` does not say which

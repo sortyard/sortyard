@@ -4,6 +4,7 @@
 import { CATALOG_ID, REGISTRY } from "../catalog/registry";
 import { isValidComponent } from "../catalog/components";
 import type { Binding, ConsoleView } from "./api";
+import BUILTIN_ROUTES from "./builtin-routes.json";
 import GET_OPERATIONS from "./get-operations.json";
 
 export const REFRESH_MIN_SECONDS = 5;
@@ -108,7 +109,7 @@ export const paramsFromPositional = (route: string, segments: string[]): Record<
  * path matching a listed view's own route (`board` → the view whose route is /board) opens that
  * view. Null when the path names no view.
  */
-export function viewTarget(segments: string[], views: readonly Pick<ConsoleView, "id" | "spec">[]): ViewTarget | null {
+export function viewTarget(segments: string[], views: readonly { id: string; spec: Pick<ConsoleView["spec"], "route"> }[]): ViewTarget | null {
   // A saved route under /v/ never shadows the canonical path of a view.
   if (segments[0] === "v" && segments.length >= 2 && segments[1] !== "") {
     return { viewId: segments[1], positional: segments.slice(2) };
@@ -134,6 +135,14 @@ export function viewTarget(segments: string[], views: readonly Pick<ConsoleView,
   }
   return best?.target ?? null;
 }
+
+const BUILTIN = Object.entries(BUILTIN_ROUTES).map(([id, route]) => ({ id, spec: { route } }));
+/**
+ * Whether a path is a view's as far as the console knows without the workspace's list: it names one
+ * outright, or takes the route of a view Sortyard ships (builtin-routes.json, written by
+ * console/scripts/operations.py).
+ */
+export const isKnownViewPath = (segments: string[]): boolean => viewTarget(segments, BUILTIN) !== null;
 
 export class BindingError extends Error {}
 
