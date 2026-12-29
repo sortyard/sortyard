@@ -49,6 +49,8 @@ export interface Run {
   attempt: number | null;
   deadline: string | null;
   detail: Record<string, unknown>;
+  /** The run has a worker Job, as Sortyard recorded it. */
+  job: boolean;
 }
 
 export interface ItemEvent {

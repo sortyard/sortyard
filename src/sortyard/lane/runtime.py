@@ -42,9 +42,10 @@ Three things happen here that no single adapter owns:
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
-- **Each item's trace** (I123, the traces addendum). With a tracer, the launcher keeps each Job
-  attempt (`sortyard.lane.traces.JobTraces`), and `Runtime.exporter`, a loop beside the
-  observer, sends an item's trace once it has ended. The record step does nothing for it.
+- **Each item's trace** (I123, the traces addendum). The launcher keeps each Job attempt
+  (`sortyard.lane.traces.JobTraces`; listItemRuns' `job` reads it too), and with a tracer
+  `Runtime.exporter`, a loop beside the observer, sends an item's trace once it has ended. The
+  record step does nothing for it.
 - **The run of a model stage** (SY-DEC-028 (3), build entry 4). A transition into building,
   fixing or reviewing binds the stay's run (`stage_run`, which the kernel service gives:
   `credential_precedence.record_stage_run`, outside the counted packages: the
@@ -395,9 +396,9 @@ def build(
     reading pods through `log_jobs` (the jobs port with its own, shorter, request timeout; else
     `jobs`); without it none is kept. `tracer` sends each item's trace (I123, traces;
     `sortyard.lane.traces`): the launcher keeps each Job attempt for it, and the runtime's
-    `exporter` sends it once the item has ended; without it nothing is kept or sent. `meter`
+    `exporter` sends it once the item has ended; without it nothing is sent. `meter`
     takes the metric points the exporter counts as it sends each part (SY-DEC-036 item 13);
-    with either, Job attempts are kept and the exporter runs.
+    with either, the exporter runs. Job attempts are kept with neither.
     `stage_run` binds and resolves the run of a stay in a model stage (tenant,
     item, stage, dispatch, the granted request's actor or None) and answers what the transition
     records of it, or None when the run has no binding; none: no run is bound. `filed` reads
@@ -550,7 +551,8 @@ def build(
         redesign=getattr(items, "pending_redesign", None),
         design_revisions=getattr(items, "design_revisions", None),
         mask=mask,
-        traced=None if tracer is None and meter is None else JobTraces(connect),
+        # Kept with no tracer or meter too: listItemRuns says from it which dispatches ran a Job.
+        traced=JobTraces(connect),
         resolved=resolved_run,
         used=credential_use,
         acted=worker_acts,

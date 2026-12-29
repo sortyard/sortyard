@@ -93,7 +93,8 @@
         "action": null,
         "deadline": "2026-12-17T01:30:00Z",
         "detail": {},
-        "verdict": null
+        "verdict": null,
+        "job": false
       },
       {
         "sequence": 2,
@@ -111,7 +112,8 @@
         "action": null,
         "deadline": null,
         "detail": {},
-        "verdict": null
+        "verdict": null,
+        "job": false
       },
       {
         "sequence": 3,
@@ -137,7 +139,8 @@
             "unrunnable"
           ]
         },
-        "verdict": null
+        "verdict": null,
+        "job": true
       },
       {
         "sequence": 4,
@@ -163,7 +166,8 @@
             "red-on-base"
           ]
         },
-        "verdict": null
+        "verdict": null,
+        "job": false
       },
       {
         "sequence": 5,
@@ -205,7 +209,8 @@
           "recorded": [],
           "checks_configured": true
         },
-        "verdict": "findings"
+        "verdict": "findings",
+        "job": true
       },
       {
         "sequence": 6,
@@ -244,7 +249,8 @@
             "unrunnable"
           ]
         },
-        "verdict": null
+        "verdict": null,
+        "job": true
       }
     ]
   },
