@@ -1,5 +1,5 @@
 // One ask: the question and what matters for it, the answers it takes, and what became of the one sent.
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { InertText } from "../catalog/text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
@@ -137,7 +137,9 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const requestsRead = useKeptRead(() => readRequests(ws, itemId), itemId, turn);
 
   const [draft, setDraft] = useState<Draft | null>(() => readDraft(session, itemId));
+  const latestDraft = useRef(draft);
   const keepDraft = (d: Draft | null) => {
+    latestDraft.current = d;
     setDraft(d);
     writeDraft(session, itemId, d);
   };
@@ -203,12 +205,27 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const forThis = requests.filter((r) => Number.isNaN(since) || Date.parse(r.sent_at) >= since || justSent.some((s) => s.id === r.id));
   const waitingFor = asking && !answerAgain ? forThis.findLast((r) => r.delivered === null) : undefined;
 
-  const moved = refusedAsMoved || (hasText(draft) && draft.stay !== item.entered_at);
+  // Text typed for an earlier stay is only shown, and no form is offered until it is discarded.
+  const earlier = hasText(draft) && draft.stay !== item.entered_at;
+  const moved = refusedAsMoved || earlier;
   const canType = asking && mayAnswer && !waitingFor;
   // What was typed for an answer that has no field now.
-  const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && !(canType && answers.includes(a)));
+  const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && !(canType && !earlier && answers.includes(a)));
   const need = (item.detail.question as { detail?: { needs?: unknown } } | undefined)?.detail?.needs;
   const needs = cause === "unknown-need" && Array.isArray(need) ? need.filter((n): n is string => typeof n === "string") : [];
+  const movedWords = moved && <Alert>The item moved on while you were answering.</Alert>;
+  const typed = draft && without.length > 0 && (
+    <Typed
+      text={without.map((a) => draft.texts[a]).join("\n\n")}
+      onDrop={() => {
+        const texts = Object.fromEntries(Object.entries(draft.texts).filter(([a]) => !without.includes(a)));
+        keepDraft(Object.keys(texts).length > 0 ? { ...draft, texts } : null);
+        setRefusedAsMoved(false);
+      }}
+    />
+  );
+  // Where the form would be, when there is one to offer; else on the page as it is.
+  const inPlace = earlier && canType && answers.length > 0;
   const staleRead = [itemRead, runsRead, requestsRead].find((r) => r.failed !== null);
 
   return (
@@ -223,7 +240,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
           <Button variant="outline" className="h-11" onClick={again}>Retry</Button>
         </Alert>
       )}
-      {moved && <Alert>The item moved on while you were answering.</Alert>}
+      {!inPlace && movedWords}
 
       {asking ? (
         <>
@@ -249,6 +266,12 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             </Section>
           )}
           <Section title="Answer">
+            {inList !== undefined && projectAsks.failed && (
+              <Alert className="flex flex-wrap items-center gap-2">
+                <span>Could not refresh who can answer this, so nothing can be sent now.</span>
+                <Button variant="outline" className="h-11" onClick={() => asks.retry(item.project_id)}>Retry</Button>
+              </Alert>
+            )}
             {inList === undefined ? (
               projectAsks.reading || (projectAsks.asks === null && !projectAsks.failed) ? (
                 <Loading rows={1} />
@@ -274,15 +297,24 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                   ? "It cannot be answered here yet: change what the item waits on, or withdraw it, through the API."
                   : "There is nothing to choose here: it goes on once the cause is gone."}
               </p>
+            ) : inPlace ? (
+              <>
+                {movedWords}
+                {typed}
+              </>
             ) : (
+              // One form for each stay: what was opened or confirmed for one is not carried to the next.
               <AnswerForm
+                key={item.entered_at}
                 session={session}
                 item={item}
                 answers={answers}
-                draft={draft}
+                draft={draft?.stay === item.entered_at ? draft : null}
                 onDraft={keepDraft}
+                blocked={projectAsks.failed}
                 onSent={(id, body) => {
-                  keepDraft(null);
+                  // Not what was typed since, for a stay the item moved to while this was sent.
+                  if (latestDraft.current?.stay === item.entered_at) keepDraft(null);
                   setRefusedAsMoved(false);
                   setAnswerAgain(false);
                   setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);
@@ -306,16 +338,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
           <p>It is now: {stateWords(item.state, item.state_kind, item.owner).label}.</p>
         </Section>
       )}
-      {draft && without.length > 0 && (
-        <Typed
-          text={without.map((a) => draft.texts[a]).join("\n\n")}
-          onDrop={() => {
-            const texts = Object.fromEntries(Object.entries(draft.texts).filter(([a]) => !without.includes(a)));
-            keepDraft(Object.keys(texts).length > 0 ? { ...draft, texts } : null);
-            setRefusedAsMoved(false);
-          }}
-        />
-      )}
+      {!inPlace && typed}
       {forThis.length > 0 && (
         <Section title={forThis.length === 1 ? "The answer sent" : "The answers sent"}>
           <ul className="flex flex-col gap-2">

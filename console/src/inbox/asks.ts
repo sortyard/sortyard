@@ -55,7 +55,13 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
   const of = (project: string) => (Object.hasOwn(read, project) ? read[project] : NOT_READ);
   const put = (project: string, change: Partial<ProjectAsks>) =>
     setRead((r) => ({ ...r, [project]: { ...(Object.hasOwn(r, project) ? r[project] : NOT_READ), ...change } }));
-  const queue = useRef({ workspaceId, waiting: [] as string[], running: new Set<string>() });
+  // `latest` numbers the reads of each project: only the answer of its latest one is taken.
+  const queue = useRef({ workspaceId, waiting: [] as string[], running: new Set<string>(), latest: new Map<string, number>() });
+  const next = (project: string, { latest } = queue.current) => {
+    const number = (latest.get(project) ?? 0) + 1;
+    latest.set(project, number);
+    return number;
+  };
 
   const pump = (q = queue.current) => {
     while (q === queue.current && q.running.size < AT_ONCE) {
@@ -64,15 +70,16 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
       if (at < 0) return;
       const [project] = q.waiting.splice(at, 1);
       q.running.add(project);
+      const number = next(project, q);
       void apiGet<{ asks: Ask[] }>(`${workspacePath(q.workspaceId)}/projects/${encodeURIComponent(project)}/asks`)
         .then(
           ({ asks }) => ({ asks, at: Date.now(), failed: false }),
-          (e: unknown) => ({ failed: !(e instanceof Unauthorized) }),
+          (e: unknown) => (e instanceof Unauthorized ? {} : { failed: true }),
         )
         .then((change) => {
           q.running.delete(project);
           if (q !== queue.current) return;
-          put(project, { ...change, reading: q.waiting.includes(project) });
+          if (q.latest.get(project) === number) put(project, { ...change, reading: q.waiting.includes(project) });
           pump(q);
         });
     }
@@ -86,13 +93,17 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
 
   useEffect(() => {
     if (queue.current.workspaceId !== workspaceId) {
-      queue.current = { workspaceId, waiting: [], running: new Set() };
+      queue.current = { workspaceId, waiting: [], running: new Set(), latest: new Map() };
       setRead({});
     }
     if (projects === null) queue.current.waiting = [];
     for (const p of projects ?? []) {
-      if (p.asks === 0) put(p.project_id, { asks: [], at: Date.now(), failed: false });
-      else ask(p.project_id);
+      if (p.asks === 0) {
+        // Nothing is left to read: a read that waits is not made, and the answer of one under way is dropped.
+        queue.current.waiting = queue.current.waiting.filter((w) => w !== p.project_id);
+        next(p.project_id);
+        put(p.project_id, { asks: [], at: Date.now(), failed: false, reading: false });
+      } else ask(p.project_id);
     }
   }, [workspaceId, projects]);
 
@@ -102,7 +113,8 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
     of,
     count: known ? all.reduce((n, p) => n + (p.asks?.length ?? 0), 0) : null,
     retry: (project) => {
-      put(project, { failed: false });
+      // Asks an earlier read answered are said to be old until a read succeeds.
+      if (of(project).asks === null) put(project, { failed: false });
       ask(project);
     },
   };
