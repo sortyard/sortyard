@@ -283,7 +283,7 @@ describe("a view's bindings", () => {
       history.forward();
       await new Promise((r) => setTimeout(r, 20));
     });
-    await waitFor(() => expect(window.location.pathname).toBe("/console/-/settings"));
+    await waitFor(() => expect(window.location.pathname).toBe("/console/v/-/settings"));
     await waitFor(() => expect(within(nav).getByText("Settings").getAttribute("aria-current")).toBe("page"));
     expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/home");
   });

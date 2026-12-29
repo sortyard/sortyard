@@ -146,6 +146,8 @@ afterEach(() => {
 const confirmLink = async () => fireEvent.click(await screen.findByRole("button", { name: "Confirm this address" }));
 
 async function openNotifications() {
+  // A person's cookie session: the page is not offered to an API token.
+  sessionStorage.removeItem("sortyard.token");
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
   fireEvent.click(await screen.findByRole("button", { name: "Notifications" }));
@@ -218,7 +220,7 @@ test("CASE 5b: Accept answered 401 step_up_required offers Sign in again, postin
   expect(form.getAttribute("method")).toBe("post");
   expect(form.getAttribute("action")).toBe("/v1/auth/start");
   // The session is kept, and the binding stays proven until accepted again.
-  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+  expect(screen.queryByText("Sign in to Sortyard")).toBeNull();
   expect(within(r).getByTestId("state").textContent).toBe("proven");
   expect(screen.getByRole("region", { name: "Bindings" })).toBeTruthy();
 });

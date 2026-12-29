@@ -76,7 +76,9 @@ function GiveParams({ title, missing, projects, project, onGiven }: {
   onGiven: (values: Record<string, string>) => void;
 }) {
   const [typed, setTyped] = useState<Record<string, string>>({});
-  const values = Object.fromEntries(missing.map((n) => [n, (typed[n] ?? (n === "project_id" ? project : "")).trim()]));
+  // Own entries only: a parameter may be called "constructor", which every object inherits.
+  const typedIn = (n: string) => (Object.hasOwn(typed, n) ? typed[n] : undefined);
+  const values = Object.fromEntries(missing.map((n) => [n, (typedIn(n) ?? (n === "project_id" ? project : "")).trim()]));
   // "." and ".." are no path segments: the browser would resolve them away.
   const complete = missing.every((n) => values[n] !== "" && values[n] !== "." && values[n] !== "..");
   return (
@@ -102,7 +104,7 @@ function GiveParams({ title, missing, projects, project, onGiven }: {
               ))}
             </select>
           ) : (
-            <input value={typed[n] ?? ""} onChange={(e) => setTyped({ ...typed, [n]: e.target.value })} className={`${CONTROL} dark:bg-slate-800`} />
+            <input value={typedIn(n) ?? ""} onChange={(e) => setTyped({ ...typed, [n]: e.target.value })} className={`${CONTROL} dark:bg-slate-800`} />
           )}
         </label>
       ))}
@@ -182,8 +184,9 @@ export function Shell({
   const itemId = route.item;
   const page = screen === "settings" ? (route.page ?? settingsPages(session)[0].id) : undefined;
   const unknown = !route.bindLink && !pending && !target && !screen && itemId === undefined && notifyId === undefined;
-  // What a role the frame reads nothing for may open: Home, an item, and Settings > Me.
-  const denied = !reader && !route.bad && !route.bindLink && screen !== "overview" && page !== "me" && itemId === undefined;
+  // What a role the frame reads nothing for may open: Home, an item, and Settings > Me. Any other
+  // page is denied to it; an address that names none is unknown to it as to anyone.
+  const denied = !reader && !route.bad && !route.bindLink && screen !== "overview" && page !== "me" && itemId === undefined && (!unknown || canonical);
   // Without the list of views, an address may be one of theirs: that is what is said, not that it is no page.
   const unlisted = unknown && !route.bad && reader && listed === null;
   const notFound = unknown && !unlisted && !denied;
@@ -316,7 +319,7 @@ export function Shell({
 
   const me: MeProps = { session, theme, onTheme: () => setTheme(theme === "dark" ? "light" : "dark"), onSignOut };
 
-  if (notFound) return <NotFound onOpen={open} />;
+  if (notFound) return <NotFound onOpen={open} viewsUnread={!reader && !route.bad} />;
   return (
     <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900 md:flex-row dark:bg-slate-900 dark:text-slate-100">
       {/* One navigation: the bar at the bottom of a phone, the rail at the left of a desktop. */}
