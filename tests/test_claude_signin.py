@@ -419,14 +419,8 @@ def test_a_token_stored_in_time_completes_the_flow_after_its_deadline(api: Api) 
     thread, ended = run_job(cluster, flow, "slow")
     until(lambda: poll(api, flow).get("authorize_url"))
 
-    def taken_unanswered() -> None:
-        channel = cluster.objects[("secret", CHANNEL)]
-        channel["metadata"]["annotations"][PREFIX + "state"] = "verifying"
-        channel["data"] = {CODE_KEY: base64.b64encode(b"good-code").decode()}
-        cluster.refuse_once[("PATCH", "secret", CHANNEL)] = 503
-
-    # The code is taken, but the answer that says so is lost.
-    cluster.before[("PATCH", f"/secrets/{CHANNEL}")] = taken_unanswered
+    # The code is taken, but the answer that says so is cut short.
+    cluster.cut_once.add(("PATCH", f"/secrets/{CHANNEL}"))
     code = {"code": "good-code", "account": ACCOUNT}
     submitted = api.ws("POST", f"{START}/{flow}", "admin", code)
     assert submitted.status == 503, submitted.body

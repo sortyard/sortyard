@@ -155,6 +155,9 @@ class FakeCluster:
     # request arrives, before the cluster acts on it (another client's requests in between: a
     # concurrent sweep).
     before: dict[tuple[str, str], Callable[[], None]] = field(default_factory=dict)
+    # Scripted lost answers, once: (method, path suffix) whose first such request is acted on,
+    # its answer's body then cut short of its Content-Length.
+    cut_once: set[tuple[str, str]] = field(default_factory=set)
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -178,7 +181,10 @@ class FakeCluster:
                 self.send_header("Content-Type", "text/plain" if text else "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                cut = [c for c in cluster.cut_once if c[0] == self.command]
+                cut = [c for c in cut if self.path.partition("?")[0].endswith(c[1])]
+                cluster.cut_once.difference_update(cut)
+                self.wfile.write(payload[: len(payload) // 2] if cut else payload)
 
             do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = _serve
 
