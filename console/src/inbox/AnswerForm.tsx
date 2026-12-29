@@ -58,7 +58,10 @@ export interface AnswerFormProps {
   session: Session;
   item: Item;
   answers: string[];
+  /** What was typed for the stay the item is in now. */
   draft: Draft | null;
+  /** Whether the person may answer is not known now: they can type, and not send. */
+  blocked: boolean;
   onDraft: (draft: Draft) => void;
   /** The API took the answer. */
   onSent: (id: string, body: AnswerBody) => void;
@@ -66,7 +69,7 @@ export interface AnswerFormProps {
   onRefused: (moved: boolean) => void;
 }
 
-export function AnswerForm({ session, item, answers, draft, onDraft, onSent, onRefused }: AnswerFormProps) {
+export function AnswerForm({ session, item, answers, draft, blocked, onDraft, onSent, onRefused }: AnswerFormProps) {
   const id = useId();
   const [open, setOpen] = useState<string | null>(draft && answers.includes(draft.answer) ? draft.answer : null);
   const [confirmed, setConfirmed] = useState("");
@@ -86,7 +89,7 @@ export function AnswerForm({ session, item, answers, draft, onDraft, onSent, onR
     onDraft({ stay: item.entered_at, answer, texts: { ...draft?.texts, ...(typed === undefined ? {} : { [answer]: typed }) } });
 
   async function send() {
-    if (open === null || !ready || sending) return;
+    if (open === null || !ready || blocked || sending) return;
     const body = { ...bodyOf(open, text.trim(), item), ...(item.entered_at === null ? {} : { stay_entered_at: item.entered_at }) };
     setSending(true);
     setRefused([]);
@@ -150,7 +153,7 @@ export function AnswerForm({ session, item, answers, draft, onDraft, onSent, onR
               <Input id={`${id}-confirm`} autoComplete="off" autoCapitalize="off" value={confirmed} disabled={sending} onChange={(e) => setConfirmed(e.target.value)} className="h-11 text-base" />
             </>
           )}
-          <Button type="submit" variant={words.confirm ? "destructive" : "default"} disabled={!ready || sending} className="h-auto min-h-11 self-start whitespace-normal">
+          <Button type="submit" variant={words.confirm ? "destructive" : "default"} disabled={!ready || blocked || sending} className="h-auto min-h-11 self-start whitespace-normal">
             {sending ? "Sending…" : `Send: ${words.button}`}
           </Button>
         </div>

@@ -55,7 +55,11 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
   const of = (project: string) => (Object.hasOwn(read, project) ? read[project] : NOT_READ);
   const put = (project: string, change: Partial<ProjectAsks>) =>
     setRead((r) => ({ ...r, [project]: { ...(Object.hasOwn(r, project) ? r[project] : NOT_READ), ...change } }));
-  const queue = useRef({ workspaceId, waiting: [] as string[], running: new Set<string>() });
+  // `listed`: the projects last read. A read under way for one found since to have no ask is
+  // `superseded`: it keeps its place until it answers, and what it answers is dropped.
+  const newQueue = () => ({ workspaceId, listed: [] as string[], waiting: [] as string[], running: new Map<string, { superseded: boolean }>() });
+  const queue = useRef<ReturnType<typeof newQueue>>(null!);
+  queue.current ??= newQueue();
 
   const pump = (q = queue.current) => {
     while (q === queue.current && q.running.size < AT_ONCE) {
@@ -63,7 +67,8 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
       const at = q.waiting.findIndex((p) => !q.running.has(p));
       if (at < 0) return;
       const [project] = q.waiting.splice(at, 1);
-      q.running.add(project);
+      const mine = { superseded: false };
+      q.running.set(project, mine);
       void apiGet<{ asks: Ask[] }>(`${workspacePath(q.workspaceId)}/projects/${encodeURIComponent(project)}/asks`)
         .then(
           ({ asks }) => ({ asks, at: Date.now(), failed: false }),
@@ -72,7 +77,7 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
         .then((change) => {
           q.running.delete(project);
           if (q !== queue.current) return;
-          put(project, { ...change, reading: q.waiting.includes(project) });
+          if (!mine.superseded) put(project, { ...change, reading: q.waiting.includes(project) });
           pump(q);
         });
     }
@@ -83,16 +88,27 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
     put(project, { reading: true });
     pump();
   };
+  const noAsks = (project: string) => {
+    const q = queue.current;
+    q.waiting = q.waiting.filter((p) => p !== project);
+    const running = q.running.get(project);
+    if (running) running.superseded = true;
+    put(project, { asks: [], at: Date.now(), failed: false, reading: false });
+  };
 
   useEffect(() => {
     if (queue.current.workspaceId !== workspaceId) {
-      queue.current = { workspaceId, waiting: [], running: new Set() };
+      queue.current = newQueue();
       setRead({});
     }
     if (projects === null) queue.current.waiting = [];
-    for (const p of projects ?? []) {
-      if (p.asks === 0) put(p.project_id, { asks: [], at: Date.now(), failed: false });
-      else ask(p.project_id);
+    else {
+      // Those without an ask first, so that none of them takes a turn. One no longer listed has none.
+      const now = projects.map((p) => p.project_id);
+      for (const id of queue.current.listed) if (!now.includes(id)) noAsks(id);
+      queue.current.listed = now;
+      for (const p of projects) if (p.asks === 0) noAsks(p.project_id);
+      for (const p of projects) if (p.asks !== 0) ask(p.project_id);
     }
   }, [workspaceId, projects]);
 
@@ -102,7 +118,8 @@ export function useAsks(workspaceId: string, projects: ItemProject[] | null): As
     of,
     count: known ? all.reduce((n, p) => n + (p.asks?.length ?? 0), 0) : null,
     retry: (project) => {
-      put(project, { failed: false });
+      // What an earlier read answered is still said to be old until this one answers.
+      if (of(project).asks === null) put(project, { failed: false });
       ask(project);
     },
   };

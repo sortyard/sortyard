@@ -1,7 +1,7 @@
 // The built-in Board (src/sortyard/console/views/board.json) in the console itself: a project's
 // open items in four columns, opened from the navigation, the page's choice or the Overview. And the
 // Inbox, where a person answers what waits for them.
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import ITEM_FIXTURE from "./item-view.fixture.json";
@@ -91,6 +91,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   sessionStorage.clear();
   history.replaceState(null, "", "/");
@@ -163,11 +164,14 @@ const ASKS = {
 test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it and sees the answer arrive; a draft is theirs and survives; a moved item says so; who may not answer sees who can", async () => {
   const start = Date.now();
   const ago = (minutes: number) => new Date(start - minutes * 60_000).toISOString();
-  const asked = ago(30);
+  let asked = ago(30);
   let who = { id: "ada", role: "operator" };
   let moved = false;
   let asksFail = false;
   let quietReads = 0;
+  let counts: Record<string, number> = { p1: 1, p2: 1, quiet: 0 };
+  let held: (() => void)[] | null = null;
+  const heldReads: string[] = [];
   let requests: object[] = [];
   const posted: unknown[] = [];
   const run = (sequence: number, state: string, owner: string, cause: string, entered_at: string, left_at: string | null, deadline: string | null) => ({
@@ -179,7 +183,11 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "operator", id: "on-call" }, on_behalf_of: { kind: "human", id: "Sam" }, token_id: `tok-${who.id}`, project_id: null, expires_at: ago(-600) });
     if (path === "/views") return Response.json({ items: BUILT_IN });
     if (path === "/item-projects")
-      return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
+      return Response.json({ items: Object.entries(counts).map(([project_id, asks]) => ({ project_id, asks, counts: { queue: 0, work: 3, need: asks, decision: 0, terminal: 0 } })) });
+    if (held && path.endsWith("/asks")) {
+      heldReads.push(path.split("/")[2]);
+      await new Promise<void>((answer) => held!.push(answer));
+    }
     if (path === "/projects/quiet/asks") quietReads++;
     const project = /^\/projects\/(p1|p2)\/asks$/.exec(path)?.[1] as keyof typeof ASKS | undefined;
     if (project) {
@@ -293,5 +301,60 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await button("Copy")).toBeTruthy();
   // The stay it is in now was sent nothing.
   expect(posted).toHaveLength(1);
+
+  // The frame reads again when its page is shown after a while.
+  let later = 0;
+  const clock = Date.now.bind(Date);
+  vi.spyOn(Date, "now").mockImplementation(() => clock() + later);
+  const refresh = () => {
+    later += 11_000;
+    fireEvent(document, new Event("visibilitychange"));
+  };
+
+  // Who is asked cannot be read any more: the ask stays on the page, and nothing can be sent.
+  moved = false;
+  load();
+  expect(await field()).toBe("Use NATS");
+  const send = async () => (await button("Send: Give direction")) as HTMLButtonElement;
+  await waitFor(async () => expect((await send()).disabled).toBe(false));
+  asksFail = true;
+  refresh();
+  expect(await screen.findByText(/^Who can answer this could not be read/)).toBeTruthy();
+  expect((await send()).disabled).toBe(true);
+  expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
+  expect(screen.getByRole("region", { name: "What stopped" })).toBeTruthy();
+  asksFail = false;
+  fireEvent.click(await button("Retry"));
+  await waitFor(async () => expect((await send()).disabled).toBe(false));
+
+  // The item asks again, and takes the same answers: what was typed for the ask before is not
+  // offered for this one, and can still be copied.
+  asked = ago(5);
+  refresh();
+  expect((await screen.findByLabelText<HTMLTextAreaElement>("What you typed")).value).toBe("Use NATS");
+  fireEvent.click(await button("Give direction"));
+  expect(await field()).toBe("");
+  expect((await send()).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("Say the direction"), { target: { value: "Use Kafka" } });
+  expect(screen.getByDisplayValue("Use NATS")).toBeTruthy();
+  fireEvent.click(await send());
+  await waitFor(() => expect(posted[1]).toEqual({ answer: "direct", reason: "Use Kafka", stay_entered_at: asked }));
+
+  // Every ask closes while the asks are being read: an answer from before brings none back, and a
+  // project whose read still waited is not read.
+  moved = false;
+  counts = { p1: 1, p2: 1, a: 1, b: 1, last: 1 };
+  held = [];
+  load("/console/inbox");
+  await waitFor(() => expect(heldReads).toEqual(["p1", "p2", "a", "b"]));
+  counts = { p1: 0, p2: 0, a: 0, b: 0, last: 0 };
+  refresh();
+  expect(await screen.findByText("Nothing is waiting on a person.")).toBeTruthy();
+  await act(async () => {
+    held!.forEach((answer) => answer());
+    await new Promise((r) => setTimeout(r, 50));
+  });
+  expect(screen.getByText("Nothing is waiting on a person.")).toBeTruthy();
+  expect(heldReads).not.toContain("last");
   localStorage.clear();
 }, 30_000);

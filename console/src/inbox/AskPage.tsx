@@ -1,5 +1,5 @@
 // One ask: the question and what matters for it, the answers it takes, and what became of the one sent.
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { InertText } from "../catalog/text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
@@ -97,7 +97,7 @@ function Sent({ request, session, ended }: { request: ItemRequest; session: Sess
   );
 }
 
-/** What was typed for an answer the ask does not take now: it can still be copied. */
+/** What was typed for an answer the ask does not take now, or for an earlier ask: it can still be copied. */
 function Typed({ text, onDrop }: { text: string; onDrop: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -115,7 +115,8 @@ function Typed({ text, onDrop }: { text: string; onDrop: () => void }) {
 }
 /** The API writes one moment in more than one form. */
 const sameInstant = (a: string | null, b: string | null) => a !== null && b !== null && Date.parse(a) === Date.parse(b);
-const hasText = (d: Draft | null): d is Draft => d !== null && Object.values(d.texts).some((t) => t.trim() !== "");
+const sameStay = (a: string | null, b: string | null) => a === b || sameInstant(a, b);
+const joined = (texts: (string | undefined)[]) => texts.filter((t) => t?.trim()).join("\n\n");
 
 export interface AskPageProps {
   session: Session;
@@ -137,7 +138,10 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const requestsRead = useKeptRead(() => readRequests(ws, itemId), itemId, turn);
 
   const [draft, setDraft] = useState<Draft | null>(() => readDraft(session, itemId));
+  // The latest one, for an answer that arrives after the page has moved on.
+  const draftNow = useRef(draft);
   const keepDraft = (d: Draft | null) => {
+    draftNow.current = d;
     setDraft(d);
     writeDraft(session, itemId, d);
   };
@@ -203,12 +207,23 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const forThis = requests.filter((r) => Number.isNaN(since) || Date.parse(r.sent_at) >= since || justSent.some((s) => s.id === r.id));
   const waitingFor = asking && !answerAgain ? forThis.findLast((r) => r.delivered === null) : undefined;
 
-  const moved = refusedAsMoved || (hasText(draft) && draft.stay !== item.entered_at);
+  // A draft is for the stay it was typed in. A later ask of the item, though it takes the same
+  // answers, is another question: it starts with none, and the earlier text can only be copied.
+  const live = draft && sameStay(draft.stay, item.entered_at) ? draft : null;
+  const earlier = live ? (live.earlier ?? "") : joined([draft?.earlier, ...Object.values(draft?.texts ?? {})]);
+  const moved = refusedAsMoved || earlier !== "";
   const canType = asking && mayAnswer && !waitingFor;
   // What was typed for an answer that has no field now.
-  const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && !(canType && answers.includes(a)));
+  const without = Object.keys(live?.texts ?? {}).filter((a) => live?.texts[a].trim() && !(canType && answers.includes(a)));
   const need = (item.detail.question as { detail?: { needs?: unknown } } | undefined)?.detail?.needs;
   const needs = cause === "unknown-need" && Array.isArray(need) ? need.filter((n): n is string => typeof n === "string") : [];
+  const typed = joined([earlier, ...without.map((a) => live?.texts[a])]);
+  const routingUnread = (
+    <p role="alert" className="flex flex-wrap items-center gap-2">
+      Who can answer this could not be read, so it cannot be answered now.
+      <Button variant="outline" className="h-11" onClick={() => asks.retry(item.project_id)}>Retry</Button>
+    </p>
+  );
   const staleRead = [itemRead, runsRead, requestsRead].find((r) => r.failed !== null);
 
   return (
@@ -249,14 +264,13 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             </Section>
           )}
           <Section title="Answer">
+            {/* The list as last read still shows the ask, but who is asked may have changed since. */}
+            {inList !== undefined && projectAsks.failed && routingUnread}
             {inList === undefined ? (
               projectAsks.reading || (projectAsks.asks === null && !projectAsks.failed) ? (
                 <Loading rows={1} />
               ) : (
-                <p role="alert" className="flex flex-wrap items-center gap-2">
-                  Who can answer this could not be read, so it cannot be answered now.
-                  <Button variant="outline" className="h-11" onClick={() => asks.retry(item.project_id)}>Retry</Button>
-                </p>
+                routingUnread
               )
             ) : !mayAnswer ? (
               <>
@@ -276,13 +290,16 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
               </p>
             ) : (
               <AnswerForm
+                key={item.entered_at}
                 session={session}
                 item={item}
                 answers={answers}
-                draft={draft}
-                onDraft={keepDraft}
+                draft={live}
+                blocked={projectAsks.failed}
+                onDraft={(d) => keepDraft(earlier ? { ...d, earlier } : d)}
                 onSent={(id, body) => {
-                  keepDraft(null);
+                  // Text typed since for a later stay is not what was sent.
+                  if (draftNow.current && sameStay(draftNow.current.stay, item.entered_at)) keepDraft(null);
                   setRefusedAsMoved(false);
                   setAnswerAgain(false);
                   setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);
@@ -306,12 +323,12 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
           <p>It is now: {stateWords(item.state, item.state_kind, item.owner).label}.</p>
         </Section>
       )}
-      {draft && without.length > 0 && (
+      {typed !== "" && (
         <Typed
-          text={without.map((a) => draft.texts[a]).join("\n\n")}
+          text={typed}
           onDrop={() => {
-            const texts = Object.fromEntries(Object.entries(draft.texts).filter(([a]) => !without.includes(a)));
-            keepDraft(Object.keys(texts).length > 0 ? { ...draft, texts } : null);
+            const texts = Object.fromEntries(Object.entries(live?.texts ?? {}).filter(([a]) => !without.includes(a)));
+            keepDraft(live && Object.keys(texts).length > 0 ? { stay: live.stay, answer: live.answer, texts } : null);
             setRefusedAsMoved(false);
           }}
         />

@@ -11,6 +11,8 @@ export interface Draft {
   answer: string;
   /** What was typed, by answer. */
   texts: Record<string, string>;
+  /** What was typed for earlier stays: to be copied, never sent for this one. */
+  earlier?: string;
 }
 interface Store {
   who: string;
