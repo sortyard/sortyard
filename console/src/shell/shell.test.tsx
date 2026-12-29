@@ -454,13 +454,16 @@ const VIEWS: View[] = [...BUILTIN, saved("audit", "Audit", "/audit/{run_id}/{con
 const headingOf = (v: View) =>
   v.spec.a2ui.flatMap((m) => m.updateComponents?.components ?? []).find((c) => c.component === "Heading" && typeof c.text === "string")!.text as string;
 
-/** The console's real stylesheet, as a 390 px wide phone applies it (jsdom's own window is 1024 px wide). */
+/** The console's real stylesheet, as a phone 390 px wide and 768 px high applies it (jsdom's own window is 1024 by 768 px). */
 async function onAPhone(check: () => Promise<void>) {
   const style = document.createElement("style");
   // jsdom's width is fixed, so every length a media query compares it with moves by the difference
-  // instead: each query, minimum, maximum or range, then answers as it does at 390 px.
+  // instead: each width condition, minimum, maximum or range, then answers as it does at 390 px. Any
+  // other condition, a height above all, stays as it is: the phone is as high as jsdom's window (768 px).
   style.textContent = stylesheet.replace(/@media[^{]*/g, (query) =>
-    query.replace(/([\d.]+)(rem|em|px)/g, (_, n, unit) => `${Number(n) * (unit === "px" ? 1 : 16) + window.innerWidth - 390}px`),
+    query.replace(/\([^()]*\bwidth\b[^()]*\)/g, (condition) =>
+      condition.replace(/([\d.]+)(rem|em|px)/g, (_, n, unit) => `${Number(n) * (unit === "px" ? 1 : 16) + window.innerWidth - 390}px`),
+    ),
   );
   document.head.append(style);
   try {
