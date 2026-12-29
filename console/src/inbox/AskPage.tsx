@@ -13,7 +13,7 @@ import { ApiError, type Session } from "../shell/session";
 import { answerWords, causeWords, defaultWords, durationOf, exactTime, heldWords, questionWords, stateWords } from "../words";
 import { AnswerForm } from "./AnswerForm";
 import { askCause, isYours, whoCanAnswer, type Ask, type Asks } from "./asks";
-import { draftSession, isLive, onDraftSession, readDraft, writeDraft, type Draft } from "./drafts";
+import { draftSession, isLive, onDraftSession, outlastsReload, readDraft, writeDraft, type Draft } from "./drafts";
 import { Evidence, Section } from "./Evidence";
 import { useNow } from "./Inbox";
 import { readItem, readRequests, readRuns, type Item, type ItemRequest, type Run } from "./item-reads";
@@ -166,8 +166,8 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const keepDraft = (d: Draft | null) => {
     if (!isLive(begunIn)) return;
     draftNow.current = d;
-    setDraft(d);
     writeDraft(begunIn, itemId, d);
+    setDraft(d);
   };
   const [refusedAsMoved, setRefusedAsMoved] = useState(false);
   // The answers this page sent, shown at once: listItemRequests has them from its next read on.
@@ -244,6 +244,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const live = draft && sameStay(draft.stay, item.entered_at) ? draft : null;
   const earlier = live ? (live.earlier ?? "") : joined([draft?.earlier, ...Object.values(draft?.texts ?? {})]);
   const moved = refusedAsMoved || (live === null && joined(Object.values(draft?.texts ?? {})) !== "");
+  const unsaved = joined([draft?.earlier, ...Object.values(draft?.texts ?? {})]) !== "" && !outlastsReload(begunIn, itemId);
   const canType = asking && mayAnswer && !waitingFor;
   // What was typed for an answer that has no field now.
   const without = Object.keys(live?.texts ?? {}).filter((a) => live?.texts[a].trim() && !(canType && answers.includes(a)));
@@ -365,6 +366,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
           <p>It is now: {stateWords(item.state, item.state_kind, item.owner).label}.</p>
         </Section>
       )}
+      {unsaved && <Alert>Your browser could not save what you typed. Reloading this page would lose it.</Alert>}
       {typed !== "" && (
         <Typed
           text={typed}

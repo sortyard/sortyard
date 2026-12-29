@@ -51,33 +51,64 @@ export function onDraftSession(fn: () => void): () => void {
   };
 }
 
-function stored(): Store | null {
+function parsed(raw: string | null): Store | null {
   try {
-    const s = JSON.parse(sessionStorage.getItem(KEY) ?? "null") as Store | null;
+    const s = JSON.parse(raw ?? "null") as Store | null;
     return s && typeof s.who === "string" && typeof s.items === "object" && s.items !== null ? s : null;
   } catch {
     return null;
   }
+}
+function inStorage(): string | null {
+  try {
+    return sessionStorage.getItem(KEY);
+  } catch {
+    return null;
+  }
+}
+
+// The store as storage did not take it (no room, or refused): until a write goes through it is kept
+// here, and only a reload loses it. It counts while storage still holds what it held then: once
+// another page of this tab wrote or emptied that, it is out of date.
+let unsaved: { over: string | null; store: Store } | null = null;
+
+function stored(): Store | null {
+  const raw = inStorage();
+  return unsaved?.over === raw ? unsaved.store : parsed(raw);
 }
 const ofSession = (id: string | null): Store | null => {
   const s = isLive(id) ? stored() : null;
   return s?.id === id ? s : null;
 };
 
-function store(s: Store): void {
+/** Writes to the tab's storage; false when it did not take it, and has what it had. */
+function saved(s: Store): boolean {
   try {
     sessionStorage.setItem(KEY, JSON.stringify(s));
+    unsaved = null;
+    return true;
   } catch {
-    // No room, or storage refused: the text stays on the screen, only a reload would lose it.
+    return false;
   }
 }
+function store(s: Store): void {
+  if (!saved(s)) unsaved = { over: inStorage(), store: s };
+}
+function empty(): void {
+  unsaved = null;
+  sessionStorage.removeItem(KEY);
+}
 
-/** Called as the console starts: drafts were once kept where every tab of the browser has them. */
-export function dropSharedDrafts(): void {
+/** The version before kept drafts in localStorage, where every tab has them. The same person's are
+ * taken into this tab's store, and removed there once that is written: if it is not, they wait for
+ * the next start. Anybody else's are removed. */
+function takeShared(own: Store | null): void {
   try {
+    const shared = parsed(localStorage.getItem(KEY));
+    if (own && shared?.who === own.who && !saved({ ...own, items: { ...shared.items, ...own.items } })) return;
     localStorage.removeItem(KEY);
   } catch {
-    // Storage refused: there is nothing in it either.
+    // Storage refused: there is nothing to take.
   }
 }
 
@@ -86,19 +117,22 @@ export function beginDrafts(session: Session): void {
   const who = whoOf(session);
   const before = stored();
   const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("-");
-  sessionStorage.removeItem(KEY);
-  if (who !== null) store({ id, who, items: before?.who === who ? before.items : {} });
+  const own: Store | null = who === null ? null : { id, who, items: before?.who === who ? before.items : {} };
+  // The same person's are written over, never removed first: that write may fail.
+  if (before?.who !== who) empty();
+  if (own) store(own);
+  takeShared(own);
   become(id);
 }
 
 /** The session is over by a sign-out: nothing typed in it is left. */
 export function dropDrafts(): void {
-  sessionStorage.removeItem(KEY);
+  empty();
   become(null);
 }
 
-/** The session is over without one (it expired): the texts wait in this tab for the same person,
- * and belong to no session until they sign in. */
+/** The session expired, or a sign-out waits for its answer: the texts wait in this tab for the same
+ * person, and belong to no session until one is known again. */
 export function suspendDrafts(): void {
   const s = stored();
   if (s) store({ ...s, id: null });
@@ -117,4 +151,11 @@ export function writeDraft(id: string | null, item: string, draft: Draft | null)
   if (own === null) return;
   const { [item]: _, ...others } = own.items;
   store({ ...own, items: draft ? { ...others, [item]: draft } : others });
+}
+
+/** Whether a reload would find the item's draft as it is now. */
+export function outlastsReload(id: string | null, item: string): boolean {
+  const own = ofSession(id);
+  const kept = parsed(inStorage());
+  return own !== null && kept?.who === own.who && JSON.stringify(kept.items[item]) === JSON.stringify(own.items[item]);
 }

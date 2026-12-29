@@ -372,7 +372,6 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     fireEvent.click(await button("Sign in"));
     await button("Sign out");
   };
-  localStorage.setItem("sortyard.drafts", "Typed in an old console");
   for (const signedInAgain of [false, true]) {
     moved = false;
     requests = [];
@@ -381,7 +380,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     fireEvent.click(await button("Wait"));
     fireEvent.change(screen.getByLabelText("Add a note, if it helps"), { target: { value: "Ada's own note" } });
     await type("Use Pulsar");
-    expect(JSON.stringify({ ...localStorage })).not.toMatch(/Ada's own note|Typed in an old console/);
+    expect(JSON.stringify({ ...localStorage })).not.toContain("Ada's own note");
     let postAnswers = () => {};
     postHeld = new Promise((answer) => (postAnswers = answer));
     const before = posted.length;
@@ -410,15 +409,60 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   await signIn();
   expect(await field()).toBe("Use Kinesis");
 
+  // What the version before kept for every tab is found again by its person, not by another. While
+  // the browser takes no write it stays there, and what is typed stays on the page, which says so.
+  const old = JSON.stringify({ who: JSON.stringify(["ws-1", "token", "tok-ada"]), items: { big: { stay: asked, answer: "direct", texts: { direct: "Typed in an old console" } } } });
+  sessionStorage.removeItem("sortyard.drafts");
+  localStorage.setItem("sortyard.drafts", old);
+  who = { id: "ben", role: "operator" };
+  load(askPage);
+  await button("Give direction");
+  expect(screen.queryByDisplayValue("Typed in an old console")).toBeNull();
+  expect(inStorage()).not.toContain("Typed in an old console");
+  who = { id: "ada", role: "operator" };
+  localStorage.setItem("sortyard.drafts", old);
+  const setItem = Storage.prototype.setItem;
+  const refuseDrafts = () =>
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === "sortyard.drafts") throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+  let refusing = refuseDrafts();
+  load(askPage);
+  await button("Give direction");
+  expect(localStorage.getItem("sortyard.drafts")).toBe(old);
+  refusing.mockRestore();
+  load(askPage);
+  expect(await field()).toBe("Typed in an old console");
+  expect(localStorage.getItem("sortyard.drafts")).toBeNull();
+  const retype = (value: string) => fireEvent.change(screen.getByLabelText("Say the direction"), { target: { value } });
+  refusing = refuseDrafts();
+  retype("Use Kinesis");
+  expect(await field()).toBe("Use Kinesis");
+  expect(screen.getByText(/Reloading this page would lose it/)).toBeTruthy();
+  refusing.mockRestore();
+  retype("Use Kinesis!");
+  expect(screen.queryByText(/Reloading this page would lose it/)).toBeNull();
+
   // Signed in through the identity provider, the page stays until the API answers the sign-out, and
-  // shows the text no more.
+  // shows the text no more. Not confirmed, the person is still in and finds it again; once there is
+  // no session any more it is gone.
   sessionStorage.removeItem("sortyard.token");
   load(askPage);
-  expect(await field()).toBe("Use Kinesis");
+  expect(await field()).toBe("Use Kinesis!");
   fireEvent.click(await button("Sign out"));
   expect(screen.getByLabelText<HTMLTextAreaElement>("Say the direction").value).toBe("");
-  expect(inStorage()).not.toContain("Use Kinesis");
-  await screen.findByRole("button", { name: "Retry" });
+  fireEvent.click(await button("Retry"));
+  await button("Sign out");
+  history.replaceState(null, "", askPage);
+  load(askPage);
+  expect(await field()).toBe("Use Kinesis!");
+  expired = true;
+  fireEvent.click(await button("Sign out"));
+  fireEvent.click(await button("Retry"));
+  await screen.findByLabelText("API token");
+  expect(inStorage()).not.toContain("Use Kinesis!");
+  expired = false;
   history.replaceState(null, "", askPage);
 
   // The browser's Back shows a page as it was left, though somebody else signed in since.

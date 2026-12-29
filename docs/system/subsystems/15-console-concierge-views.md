@@ -174,8 +174,12 @@ holds the registry and the schema equal.
   whose it is and the session that may use it, a random id made each time a session is known. The
   texts stay only for the same person in the same workspace: the authenticated actor of `getSession`, or for a
   break-glass session its token (`token_id`), as the tokens of one role binding share their actor and
-  the name one was issued for is only typed. For anybody else the store is emptied. Signing out empties it at once; a session
-  that expired leaves the texts for the same person in that tab. Every write names the session it began
+  the name one was issued for is only typed. For anybody else the store is emptied. Signing out takes
+  the texts off the page at once and empties the store when the session is over; until the API confirms
+  that, and when a session expired, they wait for the same person in that tab. Drafts the version
+  before left in `localStorage` are taken into the tab of the same person once their session is known,
+  and removed there only after that write; anybody else's are removed. When the browser does not take
+  a write, the text stays in the console and the page says that a reload would lose it. Every write names the session it began
   in and does nothing once the store has another or none, so an answer that arrives late puts nothing
   back, and a page whose session ended shows no text any more.
   When the item moved on meanwhile the page says so, and what was typed can still be copied.

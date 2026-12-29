@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { beginDrafts, dropDrafts, dropSharedDrafts } from "./inbox/drafts";
+import { beginDrafts, suspendDrafts } from "./inbox/drafts";
 import { resetCredentials } from "./settings/credential-store";
 import { resetProviders } from "./settings/provider-store";
 import { Shell, initialTheme } from "./shell/Shell";
@@ -49,7 +49,6 @@ export function App() {
   // What the identity provider's sign-in reported, when it came back refused.
   const [error, setError] = useState<string | null>(readSignInError);
   useEffect(() => clearSignInError(), []);
-  useEffect(() => dropSharedDrafts(), []);
 
   // The stored theme is applied here, at the frame: the sign-in screen renders
   // before the shell exists, so a theme only the shell applies never reaches it.
@@ -64,20 +63,23 @@ export function App() {
     if (phase !== "in" && leaving.current) leavePlace();
   }, [phase]);
 
+  // The session is over by a sign-out.
+  const done = useCallback(() => {
+    leaving.current ??= {};
+    clearSession();
+    resetProviders();
+    resetCredentials();
+    fresh.current = false;
+    setSession(null);
+    setError(null);
+    setPhase("out");
+  }, []);
   const signOut = useCallback(() => {
-    dropDrafts(); // before the API answers: what is typed goes with the wish to leave
+    // No page shows or writes what is typed from here on. It is dropped once the session is over
+    // (done): if the API does not confirm that, the person may still be signed in, and finds it again.
+    suspendDrafts();
     leavePlace();
     leaving.current = {};
-    const done = () => {
-      leaving.current ??= {};
-      clearSession();
-      resetProviders();
-      resetCredentials();
-      fresh.current = false;
-      setSession(null);
-      setError(null);
-      setPhase("out");
-    };
     if (getToken() !== null) {
       done();
       return;
@@ -130,7 +132,9 @@ export function App() {
         // 401 changes nothing. With no token, a 401 means no session yet: the sign-in screen.
         if (!current()) return;
         if (e instanceof Unauthorized) {
-          if (probe) setPhase("out");
+          // No session after a sign-out that was not confirmed: it is over after all.
+          if (probe && leaving.current) done();
+          else if (probe) setPhase("out");
           return;
         }
         setPhase("unavailable");
