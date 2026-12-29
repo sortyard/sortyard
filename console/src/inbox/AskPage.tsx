@@ -1,5 +1,5 @@
 // One ask: the question and what matters for it, the answers it takes, and what became of the one sent.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { InertText } from "../catalog/text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
@@ -13,7 +13,7 @@ import { ApiError, type Session } from "../shell/session";
 import { answerWords, causeWords, defaultWords, durationOf, exactTime, heldWords, questionWords, stateWords } from "../words";
 import { AnswerForm } from "./AnswerForm";
 import { askCause, isYours, whoCanAnswer, type Ask, type Asks } from "./asks";
-import { readDraft, writeDraft, type Draft } from "./drafts";
+import { draftSession, isLive, onDraftSession, readDraft, writeDraft, type Draft } from "./drafts";
 import { Evidence, Section } from "./Evidence";
 import { useNow } from "./Inbox";
 import { readItem, readRequests, readRuns, type Item, type ItemRequest, type Run } from "./item-reads";
@@ -149,9 +149,13 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const runsRead = useKeptRead(() => readRuns(ws, itemId), itemId, turn);
   const requestsRead = useKeptRead(() => readRequests(ws, itemId), itemId, turn);
 
-  const [draft, setDraft] = useState<Draft | null>(() => readDraft(session, itemId));
+  // The session this page began in. Once it ended the page has no text any more, whoever is in next.
+  const [begunIn] = useState(draftSession);
+  const inSession = useSyncExternalStore(onDraftSession, () => isLive(begunIn));
+  const [kept, setDraft] = useState<Draft | null>(() => readDraft(begunIn, itemId));
+  const draft = inSession ? kept : null;
   // The latest one, for an answer that arrives after the page has moved on.
-  const draftNow = useRef(draft);
+  const draftNow = useRef(kept);
   const shown = useRef(false);
   useEffect(() => {
     shown.current = true;
@@ -160,9 +164,10 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
     };
   }, []);
   const keepDraft = (d: Draft | null) => {
+    if (!isLive(begunIn)) return;
     draftNow.current = d;
     setDraft(d);
-    writeDraft(session, itemId, d);
+    writeDraft(begunIn, itemId, d);
   };
   const [refusedAsMoved, setRefusedAsMoved] = useState(false);
   // The answers this page sent, shown at once: listItemRequests has them from its next read on.
@@ -324,14 +329,15 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                 item={item}
                 answers={answers}
                 draft={live}
-                blocked={projectAsks.failed}
+                blocked={projectAsks.failed || !inSession}
                 onDraft={(d) => keepDraft(earlier ? { ...d, earlier } : d)}
                 onSent={(id, body) => {
+                  if (!isLive(begunIn)) return;
                   // Only the text that was sent goes. What was typed for another answer, or for an
                   // earlier ask, can still be copied, and a draft for a later stay is left as it is.
                   // The store is asked first: this page may have been left and opened again since. Once
                   // left, what the store no longer has was discarded, or went with the session.
-                  const d = readDraft(session, itemId) ?? (shown.current ? draftNow.current : null);
+                  const d = readDraft(begunIn, itemId) ?? (shown.current ? draftNow.current : null);
                   if (d && sameStay(d.stay, item.entered_at)) {
                     const unsent = joined([d.earlier, ...Object.entries(d.texts).map(([a, t]) => (a === body.answer && t === live?.texts[a] ? "" : t))]);
                     keepDraft(unsent ? { stay: d.stay, answer: "", texts: {}, earlier: unsent } : null);

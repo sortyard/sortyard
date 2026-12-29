@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { beginDrafts, dropDrafts, dropSharedDrafts } from "./inbox/drafts";
 import { resetCredentials } from "./settings/credential-store";
 import { resetProviders } from "./settings/provider-store";
 import { Shell, initialTheme } from "./shell/Shell";
@@ -48,6 +49,7 @@ export function App() {
   // What the identity provider's sign-in reported, when it came back refused.
   const [error, setError] = useState<string | null>(readSignInError);
   useEffect(() => clearSignInError(), []);
+  useEffect(() => dropSharedDrafts(), []);
 
   // The stored theme is applied here, at the frame: the sign-in screen renders
   // before the shell exists, so a theme only the shell applies never reaches it.
@@ -63,6 +65,7 @@ export function App() {
   }, [phase]);
 
   const signOut = useCallback(() => {
+    dropDrafts(); // before the API answers: what is typed goes with the wish to leave
     leavePlace();
     leaving.current = {};
     const done = () => {
@@ -118,6 +121,7 @@ export function App() {
         fresh.current = false;
         if (leaving.current === left) leaving.current = null; // not a sign-out sent during this check
         returnToPlace(); // before the shell mounts and reads the address
+        beginDrafts(s); // before a page reads them
         setSession(s);
         setPhase("in");
       },
@@ -136,6 +140,17 @@ export function App() {
       live = false;
     };
   }, [phase, attempt]);
+
+  // The browser's Back can show this page again as it was left, after another page of this tab began
+  // a session or signed out: whose session it is now is asked again before anything typed shows.
+  useEffect(() => {
+    if (phase !== "in") return;
+    const shownAgain = (e: PageTransitionEvent) => {
+      if (e.persisted) setPhase("checking");
+    };
+    window.addEventListener("pageshow", shownAgain);
+    return () => window.removeEventListener("pageshow", shownAgain);
+  }, [phase]);
 
   // While the console is open, hidden or not, the person stays signed in: their cookie session is
   // extended once the startup check has found it and every 30 minutes after. A break-glass token

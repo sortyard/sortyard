@@ -168,6 +168,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let who = { id: "ada", role: "operator" };
   let moved = false;
   let asksFail = false;
+  let expired = false;
   let quietReads = 0;
   let counts: Record<string, number> = { p1: 1, p2: 1, quiet: 0 };
   let held: (() => void)[] | null = null;
@@ -181,6 +182,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   });
   vi.stubGlobal("fetch", vi.fn(async (u: string, init?: RequestInit) => {
     const path = new URL(u, "http://console").pathname.replace("/v1/workspaces/ws-1", "");
+    if (expired) return Response.json({ detail: "expired" }, { status: 401 });
     // Break-glass sessions of one role binding, each issued for a "Sam": only the token differs.
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "operator", id: "on-call" }, on_behalf_of: { kind: "human", id: "Sam" }, token_id: `tok-${who.id}`, project_id: null, expires_at: ago(-600) });
     if (path === "/views") return Response.json({ items: BUILT_IN });
@@ -361,26 +363,73 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   fireEvent.click(await button("Discard"));
   expect(screen.queryByLabelText("What you typed")).toBeNull();
 
-  // An answer is taken only after somebody else signed in: what its sender typed and did not send
-  // stays gone from this browser, and what the other person typed stays.
+  // Signing out takes what was typed with it: an answer that arrives after that, or after the same
+  // person signed in again, puts nothing back, and no other tab ever had it.
+  const inStorage = () => JSON.stringify([{ ...sessionStorage }, { ...localStorage }]);
+  const askPage = window.location.pathname;
+  const signIn = async () => {
+    fireEvent.change(await screen.findByLabelText("API token"), { target: { value: "sy_secret" } });
+    fireEvent.click(await button("Sign in"));
+    await button("Sign out");
+  };
+  localStorage.setItem("sortyard.drafts", "Typed in an old console");
+  for (const signedInAgain of [false, true]) {
+    moved = false;
+    requests = [];
+    sessionStorage.setItem("sortyard.token", "sy_secret");
+    load(askPage);
+    fireEvent.click(await button("Wait"));
+    fireEvent.change(screen.getByLabelText("Add a note, if it helps"), { target: { value: "Ada's own note" } });
+    await type("Use Pulsar");
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/Ada's own note|Typed in an old console/);
+    let postAnswers = () => {};
+    postHeld = new Promise((answer) => (postAnswers = answer));
+    const before = posted.length;
+    fireEvent.click(await send());
+    fireEvent.click(await button("Sign out"));
+    expect(inStorage()).not.toMatch(/Ada's own note|Use Pulsar/);
+    if (signedInAgain) await signIn();
+    postAnswers();
+    await waitFor(() => expect(posted).toHaveLength(before + 1));
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(inStorage()).not.toMatch(/Ada's own note|Use Pulsar/);
+  }
+  postHeld = null;
+
+  // A session that expired keeps it for the same person in this tab.
   moved = false;
   requests = [];
-  load();
-  fireEvent.click(await button("Wait"));
-  fireEvent.change(screen.getByLabelText("Add a note, if it helps"), { target: { value: "Ada's own note" } });
-  await type("Use Pulsar");
-  let postAnswers = () => {};
-  postHeld = new Promise((answer) => (postAnswers = answer));
-  fireEvent.click(await send());
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  load(askPage);
+  await type("Use Kinesis");
+  expired = true;
+  refresh();
+  await screen.findByLabelText("API token");
+  expect(screen.queryByDisplayValue("Use Kinesis")).toBeNull();
+  expired = false;
+  await signIn();
+  expect(await field()).toBe("Use Kinesis");
+
+  // Signed in through the identity provider, the page stays until the API answers the sign-out, and
+  // shows the text no more.
+  sessionStorage.removeItem("sortyard.token");
+  load(askPage);
+  expect(await field()).toBe("Use Kinesis");
+  fireEvent.click(await button("Sign out"));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Say the direction").value).toBe("");
+  expect(inStorage()).not.toContain("Use Kinesis");
+  await screen.findByRole("button", { name: "Retry" });
+  history.replaceState(null, "", askPage);
+
+  // The browser's Back shows a page as it was left, though somebody else signed in since.
+  load(askPage);
+  await type("Use Flink");
   who = { id: "ben", role: "operator" };
-  load();
-  await type("Ben's plan");
-  postAnswers();
-  await waitFor(() => expect(posted).toHaveLength(3));
-  await act(() => new Promise((r) => setTimeout(r, 50)));
-  expect(JSON.stringify({ ...localStorage })).not.toContain("Ada's own note");
-  load();
-  expect(await unsent()).toBe("Ben's plan");
+  fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
+  expect(screen.queryByDisplayValue("Use Flink")).toBeNull();
+  await button("Give direction");
+  expect(screen.queryByDisplayValue("Use Flink")).toBeNull();
+  expect(inStorage()).not.toContain("Use Flink");
   who = { id: "ada", role: "operator" };
 
   // The ask on the page closes, and its project is known to have none before the item is read

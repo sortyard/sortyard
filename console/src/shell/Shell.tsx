@@ -4,7 +4,6 @@ import { Home } from "../home/Home";
 import { MergedPage } from "../home/MergedPage";
 import { AskPage } from "../inbox/AskPage";
 import { useAsks } from "../inbox/asks";
-import { keepOwnDrafts } from "../inbox/drafts";
 import { Inbox } from "../inbox/Inbox";
 import { ItemPage } from "../items/ItemPage";
 import { NotifyLink } from "../settings/Notifications";
@@ -151,8 +150,6 @@ export function Shell({
   onSignOut: () => void;
 }) {
   const workspace = session.workspace_id;
-  // What somebody else typed in this browser and never sent is gone, whatever page opens.
-  useState(() => keepOwnDrafts(session));
   const [theme, setTheme] = useState(initialTheme);
   // Null until listItemProjects answers.
   const [projects, setProjects] = useState<ItemProject[] | null>(null);

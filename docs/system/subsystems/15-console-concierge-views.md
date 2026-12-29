@@ -169,10 +169,16 @@ holds the registry and the schema equal.
   `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. An
   ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
-  stays in the browser (`localStorage`) until it is sent, and is removed when another person signs in: another
-  authenticated actor of `getSession`, or for a break-glass session another token (`token_id`), as
-  the tokens of one role binding share their actor and the name one was issued for is only typed. From then on only that person's pages write to it: an answer
-  of the session before that arrives late puts nothing back. When the item moved on meanwhile the page says so, and what was typed can still be copied.
+  stays in its tab (`sessionStorage`, never `localStorage`) until it is sent, so a reload keeps it and
+  no other tab reads it. **A draft does not outlast its tab**: closing the tab loses it. The store names
+  whose it is and the session that may use it, a random id made each time a session is known. The
+  texts stay only for the same person in the same workspace: the authenticated actor of `getSession`, or for a
+  break-glass session its token (`token_id`), as the tokens of one role binding share their actor and
+  the name one was issued for is only typed. For anybody else the store is emptied. Signing out empties it at once; a session
+  that expired leaves the texts for the same person in that tab. Every write names the session it began
+  in and does nothing once the store has another or none, so an answer that arrives late puts nothing
+  back, and a page whose session ended shows no text any more.
+  When the item moved on meanwhile the page says so, and what was typed can still be copied.
 - **The Item screen** ([`ItemPage`](../../../console/src/items/ItemPage.tsx)), live: a fixed screen at
   `/console/items/<id>`, whatever a saved view's route is. It only reads: `getItem`, `listItemRuns`
   and, per tab, `getItemTimeline` or `getItemLog`.

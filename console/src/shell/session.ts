@@ -1,3 +1,4 @@
+import { dropDrafts, suspendDrafts } from "../inbox/drafts";
 import { consoleSegments, isBindLink } from "../views/runtime";
 
 // A person signed in through the identity provider holds the session as an HttpOnly cookie the
@@ -68,10 +69,21 @@ export const getToken = (): string | null => sessionStorage.getItem(TOKEN_KEY);
 let sessionEpoch = 0;
 export const getEpoch = (): number => sessionEpoch;
 export function setToken(token: string): void {
+  suspendDrafts(); // until it is known whose session the token is
   sessionEpoch++;
   sessionStorage.setItem(TOKEN_KEY, token);
 }
+/** Sign out: what was typed and not sent goes first. */
 export function clearSession(): void {
+  dropDrafts();
+  forgetSession();
+}
+/** The API ended the session (it expired): the same person finds what they typed in this tab. */
+function expireSession(): void {
+  suspendDrafts();
+  forgetSession();
+}
+function forgetSession(): void {
   sessionEpoch++;
   sessionStorage.removeItem(TOKEN_KEY);
   sessionPrincipal = null;
@@ -147,7 +159,7 @@ async function settle<T>(res: Response, epoch: number, token: string | null, pro
     // Only clear if no sign-in or sign-out happened since the request was issued: a late
     // 401 from a previous session must not erase a newer one, even with the same token.
     if (sessionEpoch === epoch && getToken() === token) {
-      clearSession();
+      expireSession();
       unauthorizedListeners.forEach((fn) => fn());
     }
     throw new Unauthorized("401");
