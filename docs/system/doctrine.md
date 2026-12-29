@@ -233,7 +233,9 @@ stay listings never serve a stay's detail.
 `getItemFindings` serves the findings' key, file and text and a fixer's reasons, masked, to the
 roles that may answer the item, and audits each such read. It serves a masked copy the kernel makes
 ([`FindingWords`](../../src/sortyard/services/finding_words.py)); the stay's own record is never
-masked, for the workflow matches findings by it (R9). Every other read and role stays as it was.
+masked, for the workflow matches findings by it (R9). Words that may quote a credential whose
+replaced value is deleted are withheld, and a fix's whole reasons cross its Job's log sealed
+([`sealed`](../../src/sortyard/lane/sealed.py)). Every other read and role stays as it was.
 
 **Tests:** [`tests/test_review_findings_filed.py`](../../tests/test_review_findings_filed.py),
 [`tests/test_item_findings.py`](../../tests/test_item_findings.py). **Status:** held.

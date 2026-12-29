@@ -7359,8 +7359,10 @@ a build entry settles is listed as its open points; this record does not settle 
   Job was not given was not masked.
 - **What is taken for a secret:** each Secret and key that a lane file, a provider template or the
   worker's `[secrets]` names (a command's own keys too), each Secret imported whole (`env-from`),
-  and each stored credential; and the values inside one: of a JSON document, of `name=value` lines,
-  of a URL, and of a base64 text of these. The kernel already has the right to read them (its Role
+  and every credential value the store still holds, replaced and removed ones until they are
+  collected; and the values inside one: of a JSON document, of `name=value` pairs, of a URL's
+  userinfo (the user as well as the password) and query, of a netrc file, of a base64 text of
+  these, and any opaque-looking part of another structured text. The kernel already has the right to read them (its Role
   in the worker namespace, by which it launches Jobs). It holds them for one pass, and writes and
   logs none. When one cannot be read nothing is copied, and the next pass tries again.
 - **What follows from that:**
@@ -7368,14 +7370,24 @@ a build entry settles is listed as its open points; this record does not settle 
   - Until its copy is made (one pass, seconds) a text reads "withheld (not checked for the lane's
     secrets yet)". So it does when the stay was written again since: the copy names the digest of
     the detail it was made from.
-  - A secret rotated away before its text was copied is no longer known, and is masked only where
-    its shape is a credential's.
+  - Once a replaced credential's value is deleted from the store nothing can tell it in a text.
+    The collector records that it is gone and when it was replaced (`sortyard.credential_gone`,
+    never the value), and the words of an item that began before then, unless they were copied
+    while it was known, are withheld and say so. A Job of the item may have run on it, and a later
+    one may quote it.
+  - Of a lane's own Secret, changed in the cluster by hand, there is no such record: its earlier
+    value is masked only where its shape is a credential's.
   - A finding's key reaches the kernel as a slug, in which a credential has lost its shape. The
     slugs of the secrets, and of the token shapes, are masked in it; and the worker says beside the
-    key how it reads masked (`shown`) when the reviewer's own key held a credential's shape.
+    key (`shown`) how it reads masked, or, of a slug that may hide a credential, that it held none.
+    Such a slug of which nothing is said (an earlier worker's) is withheld.
+  - A review's whole result and its message give a finding the same key, anchors and kind,
+    unmasked: only the words are masked in it (R9).
   - A fixer's reason was cut to 600 characters and less to fit the termination message. The message
     now names the whole result when it was cut, as a review's does, and the copy is made from that
-    one. The stay keeps the short reason, which the briefs carry. A worker image older than this
+    one. That result goes through the Job's log, which others than the kernel read, and the Job
+    cannot mask what it was not given: so the reasons are sealed in it (AES-GCM, under a key made
+    from the attempt's start key: `sortyard.lane.sealed`), and the kernel alone opens them. The stay keeps the short reason, which the briefs carry. A worker image older than this
     names none.
 - **Options considered:** the API reads the lanes' Secrets and masks as it serves (the service that
   answers the network would hold every lane's credentials); mask in the Job (above); serve words no
