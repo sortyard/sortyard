@@ -2153,8 +2153,19 @@ def get_item_log(req: Request) -> Reply:
 # (`_named`). Credential-shaped text left in the other strings is masked as well (`_masked`).
 _ITEM_RUNS = (
     "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
-    "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
-    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+    "       entered_at, left_at, dispatch, attempt, action, deadline, detail,"
+    # Whether the dispatch ran a worker Job, as recorded and never told from the stay's times or
+    # cause: the launcher's record of the Job it made, or what the collector kept of one (a Job
+    # whose record was not written). A log that is only open says nothing: a pass opens one for
+    # every open worker stay, its Job made or not.
+    "       EXISTS (SELECT 1 FROM sortyard.trace_job AS j"
+    "         WHERE (j.workspace_id, j.item_id, j.dispatch)"
+    "           = (r.workspace_id, r.item_id, r.dispatch))"
+    "       OR EXISTS (SELECT 1 FROM sortyard.job_log AS l"
+    "         WHERE (l.workspace_id, l.item_id, l.dispatch)"
+    "           = (r.workspace_id, r.item_id, r.dispatch)"
+    "         AND (l.lines > 0 OR l.drained <> '{}')) AS job"
+    " FROM sortyard.item_run AS r WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
 )
 
 

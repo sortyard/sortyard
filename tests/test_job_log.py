@@ -115,6 +115,9 @@ def test_a_jobs_log_is_followed_live_kept_masked_after_the_pod_and_linked_from_t
                 job = job_of(w)
                 assert job is not None
                 await service.collect_pass()  # the dispatch has a log before its first line
+                # Its run alone is served as one with a Job, from the Job's making on.
+                runs = w.api.ws("GET", f"/items/{ITEM}/runs", "viewer").body["items"]
+                assert [r["state"] for r in runs if r["job"]] == ["building"]
                 follow = Follow()
                 w.held.discard(ITEM)
                 running = asyncio.create_task(w.turn())  # the pod runs its worker
