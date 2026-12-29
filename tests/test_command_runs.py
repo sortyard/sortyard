@@ -635,6 +635,7 @@ def test_a_log_that_is_no_text_keeps_its_last_part(tmp_path: pathlib.Path) -> No
 
 #: Run by a command before it kills its container: wait until the entry point has read and kept
 #: the output's last line (a container killed before that loses it), or fail after 30 seconds.
+#: A piece counts once its line has ended: one read as it is being written is cut anywhere.
 WAIT_KEPT = """
 import base64, pathlib, re, sys, time
 
@@ -642,7 +643,7 @@ until = time.monotonic() + 30
 while time.monotonic() < until:
     pieces = {}
     for file in pathlib.Path(sys.argv[1]).glob("command-log-*"):
-        for found in re.finditer(rb"(?m)^([0-9]+) [0-9a-f]{64} (\\S+)$", file.read_bytes()):
+        for found in re.finditer(rb"(?m)^([0-9]+) [0-9a-f]{64} (\\S+)\\n", file.read_bytes()):
             pieces[int(found[1])] = base64.b64decode(found[2])
     if b"".join(pieces[n] for n in sorted(pieces)).endswith(b"the last line\\n"):
         sys.exit(0)
