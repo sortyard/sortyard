@@ -1,15 +1,15 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { resetProviders } from "./provider-store";
+import { exactTime } from "../words";
 import { timing } from "./subscriptions-api";
 
 // A contract-level fake of the calls Settings › Subscriptions makes, as spec/openapi.json
-// describes them: listSubscriptions, listCredentials, the Codex and Claude sign-in operations
-// and removeCredential. It keeps a credential store whose values (tokens) never appear in any
+// describes them: listSubscriptions, the Codex and Claude sign-in operations and
+// removeCredential, and no other. It keeps a credential store whose values (tokens) never appear in any
 // answer, as the API's never do, so the test can check none reaches the page.
 const WS = "/v1/workspaces/ws-1";
-const ACTOR = { kind: "operator", id: "op-admin" };
 const TOKEN = "sk-ant-oat01-NEVER-SHOWN";
 const CODE = "claude-code-from-browser#state";
 const forbidden = () =>
@@ -32,9 +32,14 @@ let flows: Record<string, Flow & { step: number; submitted?: boolean }>;
 let codexApproved: boolean;
 let claudeStart: number;
 let codes: string[];
-let startStatus: number;
+// What a start is refused with, when it is.
+let startRefusal: { status: number; reason_code: string; detail: string } | null;
+// What submitting a code answers, when not the sign-in; the code may be taken all the same.
+let submitRefusal: { status: number; reason_code: string; detail: string; taken: boolean } | null;
 // Holds the answer to a call of `method` on a sign-in until `until` settles.
 let hold: { method: string; until: Promise<void> } | null;
+
+const inMinutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString();
 
 function seed() {
   store = {
@@ -55,7 +60,8 @@ function seed() {
   codexApproved = false;
   claudeStart = 0;
   codes = [];
-  startStatus = 201;
+  startRefusal = null;
+  submitRefusal = null;
   hold = null;
 }
 
@@ -76,19 +82,7 @@ function listSubscriptions(admin: boolean) {
   return admin ? { items, pending_sign_ins: pending } : { items };
 }
 
-function listCredentials() {
-  return {
-    kinds: ["byos/claude", "byos/codex"].map((kind) => ({
-      kind,
-      keys: [kind === "byos/claude" ? "CLAUDE_CODE_OAUTH_TOKEN" : "auth.json"],
-      credentials: Object.entries(store)
-        .filter(([slot]) => slot.startsWith(`${kind}/`))
-        .map(([, v]) => ({ kind, name: v.cred.name, set: true, keys: [], updated_at: v.cred.updated_at, updated_by: ACTOR, status: null })),
-    })),
-  };
-}
-
-function signedIn(provider: string, name: string, who: string) {
+function signedIn(provider: string, name: string, who: string | null) {
   store[`byos/${provider}/${name}`] = {
     value: TOKEN,
     cred: {
@@ -103,8 +97,11 @@ function signedIn(provider: string, name: string, who: string) {
   };
 }
 
-// The Codex grant stays pending until codexApproved; the Claude Job reports its authorize URL
-// on the second poll, then takes the code and completes on the next poll.
+// The Codex grant stays pending until codexApproved; the Claude sign-in goes a step on with each
+// poll, as the API words them: its authorize URL on the third, and once it has the code, verified,
+// stored and complete. The API never learns whose Claude account it is.
+const CLAUDE_BEFORE = ["preparing the sign-in", "starting the sign-in"];
+const CLAUDE_AFTER = ["verifying the code with Claude", "storing the credential"];
 function advance(f: Flow & { step: number }) {
   f.step += 1;
   if (f.provider === "codex" && codexApproved && f.state === "pending") {
@@ -115,11 +112,16 @@ function advance(f: Flow & { step: number }) {
     delete f.interval_seconds;
   }
   if (f.provider === "claude" && f.state === "pending") {
-    if (f.submitted) {
-      signedIn("claude", f.name, "claude account");
-      Object.assign(f, { state: "complete", reason: "signed in" });
-      delete f.authorize_url;
-    } else if (f.step >= 2) f.authorize_url = "https://claude.ai/oauth/authorize?code=true&state=abc";
+    const steps = f.submitted ? CLAUDE_AFTER : CLAUDE_BEFORE;
+    if (f.step <= steps.length) f.reason = steps[f.step - 1];
+    else if (f.submitted) {
+      signedIn("claude", f.name, null);
+      Object.assign(f, { state: "complete", reason: "signed in: the token is stored, valid for about a year" });
+    } else
+      Object.assign(f, {
+        reason: "open the authorize link, sign in, and paste the code shown",
+        authorize_url: "https://claude.ai/oauth/authorize?code=true&state=abc",
+      });
   }
 }
 
@@ -136,15 +138,10 @@ function fakeApi(role: string, projectId: string | null = null) {
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
     if (url === `${WS}/subscriptions` && method === "GET") return Response.json(listSubscriptions(admin));
-    if (url === `${WS}/credentials` && method === "GET") return Response.json(listCredentials());
     const start = url.match(/^\/v1\/workspaces\/ws-1\/credentials\/byos\/(claude|codex)\/sign-in$/);
     if (start && method === "POST") {
       if (!admin) return forbidden();
-      if (startStatus !== 201)
-        return Response.json(
-          { type: "about:blank", title: "Service Unavailable", status: 503, detail: "Claude sign-in is not configured" },
-          { status: 503 },
-        );
+      if (startRefusal) return Response.json({ type: "about:blank", title: "Refused", ...startRefusal }, { status: startRefusal.status });
       expect(Object.keys(body)).toEqual(["name"]);
       expect(body.name).toMatch(/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/);
       const provider = start[1];
@@ -154,8 +151,8 @@ function fakeApi(role: string, projectId: string | null = null) {
         provider,
         name: body.name,
         state: "pending",
-        reason: null,
-        expires_at: "2026-12-03T12:15:00Z",
+        reason: provider === "claude" ? "the sign-in is requested" : null,
+        expires_at: inMinutes(15),
         step: 0,
       };
       if (provider === "codex")
@@ -176,9 +173,13 @@ function fakeApi(role: string, projectId: string | null = null) {
       }
       if (method === "POST") {
         expect(Object.keys(body)).toEqual(["code"]);
-        codes.push(body.code);
-        f.submitted = true;
-        delete f.authorize_url;
+        const refused = submitRefusal;
+        if (!refused || refused.taken) {
+          codes.push(body.code);
+          Object.assign(f, { submitted: true, step: 0, reason: CLAUDE_AFTER[0] });
+          delete f.authorize_url;
+        }
+        if (refused) return Response.json({ type: "about:blank", title: "Refused", ...refused }, { status: refused.status });
         return Response.json(view(f));
       }
       if (method === "DELETE") {
@@ -211,6 +212,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   timing.pollMs = realPoll;
 });
@@ -224,7 +226,7 @@ async function openSubscriptions(byAddress = false) {
   }
   return {
     claude: within(await screen.findByRole("region", { name: "Claude Code" })),
-    codex: within(await screen.findByRole("region", { name: "Codex (ChatGPT)" })),
+    codex: within(await screen.findByRole("region", { name: "Codex" })),
   };
 }
 
@@ -244,33 +246,31 @@ test("Codex sign-in shows the user code and completes on poll; Claude sign-in su
 
   // Keeper state: the Claude credential's refresh failed, with its reason and last refresh.
   const old = within(claude.getByRole("listitem", { name: "Claude Code old" }));
-  expect(old.getByText("Refresh failed")).toBeTruthy();
-  expect(old.getByText("the refresh token was refused")).toBeTruthy();
+  expect(old.getByText("Not working: could not be refreshed")).toBeTruthy();
+  expect(old.getByText("The refresh token was refused.")).toBeTruthy();
   expect(old.getByText("team@example.com")).toBeTruthy();
-  expect(old.getByText(new Date("2026-11-20T08:00:00Z").toLocaleString())).toBeTruthy();
-  expect(old.getByText(/by operator op-admin/)).toBeTruthy();
+  expect(old.getByText(exactTime(new Date("2026-11-20T08:00:00Z")))).toBeTruthy();
   // Codex has none: missing.
   expect(codex.getByText("Not signed in")).toBeTruthy();
 
   // Codex: the user code, large and copyable, its link and a QR code; pending until approved.
-  fireEvent.click(codex.getByRole("button", { name: "Sign in" }));
+  fireEvent.click(codex.getByRole("button", { name: "Sign in to Codex" }));
   expect((await codex.findByLabelText("User code")).textContent).toBe("ABCD-1234");
   expect(codex.getByRole("link", { name: "https://auth.openai.com/codex/device" })).toBeTruthy();
   expect(codex.getByRole("img", { name: "QR code of the sign-in link" })).toBeTruthy();
   await waitFor(() => expect(flows["codex-1"].step).toBeGreaterThan(1));
   expect(codex.getByLabelText("User code")).toBeTruthy();
   codexApproved = true;
-  expect((await codex.findByRole("status")).textContent).toContain("signed in as dev@example.com");
-  const signed = within(await codex.findByRole("listitem", { name: "Codex (ChatGPT) default" }));
+  expect((await codex.findByRole("status")).textContent).toContain("Signed in as dev@example.com.");
+  const signed = within(await codex.findByRole("listitem", { name: "Codex default" }));
   expect(signed.getByText("Working")).toBeTruthy();
   expect(signed.getByText("dev@example.com")).toBeTruthy();
   expect(codex.queryByLabelText("User code")).toBeNull();
 
-  // Claude: "Sign in again" on a credential signs that one in, not `default`. Starting, then the
+  // Claude: "Sign in again" on a credential signs that one in, not `default`. The
   // authorize link and a field for the code; the code is sent once and cleared from the page,
   // and the sign-in completes on the next poll.
   fireEvent.click(old.getByRole("button", { name: "Sign in again" }));
-  expect(await claude.findByText("Starting Claude's sign-in…")).toBeTruthy();
   const link = await claude.findByRole("link", { name: "Claude's sign-in page" });
   expect(link.getAttribute("href")).toBe("https://claude.ai/oauth/authorize?code=true&state=abc");
   fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: `  ${CODE} ` } });
@@ -280,6 +280,7 @@ test("Codex sign-in shows the user code and completes on poll; Claude sign-in su
   await waitFor(() =>
     expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Working")).toBeTruthy(),
   );
+  expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Claude does not say which account")).toBeTruthy();
   expect(claude.queryByRole("listitem", { name: "Claude Code default" })).toBeNull();
   expect(flows["claude-2"].name).toBe("old");
   const submit = fn.mock.calls.find(([u, init]) => init?.method === "POST" && String(u).endsWith("/sign-in/claude-2"));
@@ -292,11 +293,11 @@ test("a viewer sees status without actions and the page never renders a token", 
   signedIn("codex", "default", "dev@example.com");
   const fn = fakeApi("viewer");
   const { claude, codex } = await openSubscriptions();
-  expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Refresh failed")).toBeTruthy();
-  expect(within(codex.getByRole("listitem", { name: "Codex (ChatGPT) default" })).getByText("Working")).toBeTruthy();
+  expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Not working: could not be refreshed")).toBeTruthy();
+  expect(within(codex.getByRole("listitem", { name: "Codex default" })).getByText("Working")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
   expect(screen.queryByRole("button", { name: /Remove/ })).toBeNull();
-  expect(screen.getByText("Only a workspace admin or operator can sign in or remove a subscription.")).toBeTruthy();
+  expect(screen.getByText("Only an owner or admin signs a subscription in.")).toBeTruthy();
   expect(pageText()).not.toContain(TOKEN);
   // Only reads were made.
   expect(fn.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
@@ -306,32 +307,32 @@ test("an operator with neither subscription signs both in, cancels each, and rem
   store = {};
   const fn = fakeApi("operator");
   const { claude, codex } = await openSubscriptions();
-  expect(screen.queryByText(/Only a workspace admin/)).toBeNull();
+  expect(screen.queryByText(/Only an owner or admin/)).toBeNull();
   expect(claude.getByText("Not signed in")).toBeTruthy();
   expect(codex.getByText("Not signed in")).toBeTruthy();
 
   // Codex: the device code and its link, then cancelled from the page.
-  fireEvent.click(codex.getByRole("button", { name: "Sign in" }));
+  fireEvent.click(codex.getByRole("button", { name: "Sign in to Codex" }));
   expect((await codex.findByLabelText("User code")).textContent).toBe("ABCD-1234");
   expect(codex.getByRole("link", { name: "https://auth.openai.com/codex/device" })).toBeTruthy();
   fireEvent.click(codex.getByRole("button", { name: "Cancel sign-in" }));
-  expect((await codex.findByRole("alert")).textContent).toBe("cancelled by op-admin");
-  expect(codex.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  expect((await codex.findByRole("alert")).textContent).toContain("Cancelled by op-admin.");
+  expect(codex.getByRole("button", { name: "Sign in to Codex" })).toBeTruthy();
 
   // Claude: the authorize link and the code field, then cancelled from the page.
-  fireEvent.click(claude.getByRole("button", { name: "Sign in" }));
+  fireEvent.click(claude.getByRole("button", { name: "Sign in to Claude Code" }));
   const link = await claude.findByRole("link", { name: "Claude's sign-in page" });
   expect(link.getAttribute("href")).toBe("https://claude.ai/oauth/authorize?code=true&state=abc");
   expect(claude.getByLabelText("Code from Claude")).toBeTruthy();
   fireEvent.click(claude.getByRole("button", { name: "Cancel sign-in" }));
-  expect((await claude.findByRole("alert")).textContent).toBe("cancelled by op-admin");
+  expect((await claude.findByRole("alert")).textContent).toContain("Cancelled by op-admin.");
   expect(Object.values(flows).every((f) => f.state === "failed")).toBe(true);
 
   // Signed in, the operator removes it after confirming.
-  fireEvent.click(codex.getByRole("button", { name: "Sign in" }));
+  fireEvent.click(codex.getByRole("button", { name: "Sign in to Codex" }));
   await codex.findByLabelText("User code");
   codexApproved = true;
-  const signed = within(await codex.findByRole("listitem", { name: "Codex (ChatGPT) default" }));
+  const signed = within(await codex.findByRole("listitem", { name: "Codex default" }));
   fireEvent.click(signed.getByRole("button", { name: "Remove" }));
   fireEvent.click(signed.getByRole("button", { name: "Remove default" }));
   await waitFor(() => expect(store["byos/codex/default"]).toBeUndefined());
@@ -347,22 +348,19 @@ test("a project-confined operator sees status without actions", async () => {
   expect(screen.queryByRole("button", { name: "Subscriptions" })).toBeNull();
   expect(codex.getByText("Not signed in")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
-  expect(screen.getByText("Only a workspace admin or operator can sign in or remove a subscription.")).toBeTruthy();
+  expect(screen.getByText("Subscriptions are shared by the workspace.")).toBeTruthy();
 });
 
-test("a subscription out of quota says until when, in the viewer's time; one with quota says nothing", async () => {
+test("a subscription out of capacity says until when, in the viewer's time; one with room does not", async () => {
   const until = new Date(Date.now() + 2 * 3600_000);
   signedIn("codex", "default", "dev@example.com");
   store["byos/claude/old"].cred.capacity = { state: "exhausted", until: until.toISOString() };
   store["byos/codex/default"].cred.capacity = { state: "ok", until: null };
   fakeApi("viewer");
   const { claude, codex } = await openSubscriptions();
-  const time = until.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const row = claude.getByRole("listitem", { name: "Claude Code old" });
-  // The date is added when the reset is not today.
-  const said = new RegExp(`^out of quota until (.* )?${time.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
-  expect(within(row).getByText(said)).toBeTruthy();
-  expect(within(codex.getByRole("listitem", { name: "Codex (ChatGPT) default" })).queryByText(/out of quota/)).toBeNull();
+  expect(within(row).getByText(`Out until ${exactTime(until)}`)).toBeTruthy();
+  expect(within(codex.getByRole("listitem", { name: "Codex default" })).queryByText(/^Out/)).toBeNull();
 });
 
 test("an admin removes a credential only after confirming it", async () => {
@@ -388,7 +386,7 @@ test("a pending sign-in is picked up again, can be cancelled, and a refused star
     name: "default",
     state: "pending",
     reason: null,
-    expires_at: "2026-12-03T12:15:00Z",
+    expires_at: inMinutes(15),
     user_code: "WXYZ-9876",
     verification_url: "https://auth.openai.com/codex/device",
     interval_seconds: 5,
@@ -398,33 +396,35 @@ test("a pending sign-in is picked up again, can be cancelled, and a refused star
   const { claude, codex } = await openSubscriptions();
   expect((await codex.findByLabelText("User code")).textContent).toBe("WXYZ-9876");
   fireEvent.click(codex.getByRole("button", { name: "Cancel sign-in" }));
-  expect((await codex.findByRole("alert")).textContent).toBe("cancelled by op-admin");
-  expect(codex.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  expect((await codex.findByRole("alert")).textContent).toContain("Cancelled by op-admin.");
+  expect(codex.getByRole("button", { name: "Sign in to Codex" })).toBeTruthy();
 
-  startStatus = 503;
+  startRefusal = { status: 503, reason_code: "sign_in_unavailable", detail: "Claude sign-in is not configured (kernel.signIn.image)" };
   fireEvent.click(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByRole("button", { name: "Sign in again" }));
-  expect((await claude.findByRole("alert")).textContent).toBe("Not started: Claude sign-in is not configured.");
+  expect((await claude.findByRole("alert")).textContent).toContain(
+    "The sign-in did not start. Signing in to Claude Code is not set up on this installation.",
+  );
   expect(claudeStart).toBe(0);
 });
 
 test("another subscription is added under the slug of the typed name, and a taken name is refused", async () => {
   fakeApi("admin");
   const { claude } = await openSubscriptions();
-  fireEvent.click(claude.getByRole("button", { name: "Add another subscription" }));
-  const name = claude.getByLabelText("Name of the new subscription");
+  fireEvent.click(claude.getByRole("button", { name: "Add a sign-in" }));
+  const name = claude.getByLabelText("Name of the new sign-in");
   const signIn = () => claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement;
   fireEvent.change(name, { target: { value: "Old" } });
   expect(signIn().disabled).toBe(true);
-  expect(claude.getByText("A subscription named old already exists — pick another name.")).toBeTruthy();
+  expect(claude.getByText("A sign-in named old already exists. Pick another name.")).toBeTruthy();
   expect(claude.getByText("Will be stored as: old")).toBeTruthy();
   fireEvent.change(name, { target: { value: "!!!" } });
   expect(signIn().disabled).toBe(true);
-  expect(claude.getByText("That name has no letters or digits — type a name with at least one.")).toBeTruthy();
+  expect(claude.getByText("That name has no letters or digits. Type a name with at least one.")).toBeTruthy();
   fireEvent.change(name, { target: { value: "Team_B" } });
   expect(signIn().disabled).toBe(false);
   expect(claude.getByText("Will be stored as: team-b")).toBeTruthy();
   fireEvent.click(signIn());
-  expect(await claude.findByText("Writes the credential team-b.", { exact: false })).toBeTruthy();
+  expect(await claude.findByText("For the sign-in named team-b.", { exact: false })).toBeTruthy();
   expect(flows["claude-1"].name).toBe("team-b");
 });
 
@@ -443,9 +443,9 @@ test("a late answer about a cancelled sign-in does not replace the newer one", a
   );
   hold = null;
   fireEvent.click(claude.getByRole("button", { name: "Cancel sign-in" }));
-  expect((await claude.findByRole("alert")).textContent).toBe("cancelled by op-admin");
+  expect((await claude.findByRole("alert")).textContent).toContain("Cancelled by op-admin.");
   fireEvent.click(old().getByRole("button", { name: "Sign in again" }));
-  expect(await claude.findByText("Writes the credential old.", { exact: false })).toBeTruthy();
+  expect(await claude.findByText("For the sign-in named old.", { exact: false })).toBeTruthy();
   await waitFor(() => expect(Object.keys(flows)).toEqual(["claude-1", "claude-2"]));
   release();
   // The submit's answer (about claude-1) arrives; the panel still follows claude-2.
@@ -463,7 +463,7 @@ test("a sign-in the API no longer has ends, and Sign in comes back", async () =>
     name: "default",
     state: "pending",
     reason: null,
-    expires_at: "2026-12-03T12:15:00Z",
+    expires_at: inMinutes(15),
     user_code: "WXYZ-9876",
     verification_url: "https://auth.openai.com/codex/device",
     interval_seconds: 5,
@@ -474,7 +474,7 @@ test("a sign-in the API no longer has ends, and Sign in comes back", async () =>
   expect((await codex.findByLabelText("User code")).textContent).toBe("WXYZ-9876");
   delete flows["codex-9"]; // deleted an hour after it ended: the next poll is a 404
   expect((await codex.findByRole("alert")).textContent).toMatch(/no longer on record/);
-  expect(codex.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  expect(codex.getByRole("button", { name: "Sign in to Codex" })).toBeTruthy();
 });
 
 test("a removed credential leaves the page even when the next read fails, which can be retried", async () => {
@@ -493,9 +493,97 @@ test("a removed credential leaves the page even when the next read fails, which 
   fireEvent.click(row.getByRole("button", { name: "Remove old" }));
   expect((await claude.findByRole("status")).textContent).toBe("Removed old.");
   expect(claude.queryByRole("listitem", { name: "Claude Code old" })).toBeNull();
-  expect(await screen.findByText(/could not be read again: store down/)).toBeTruthy();
+  expect(await screen.findByText(/could not be read again. Store down\./)).toBeTruthy();
   failReads = false;
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(screen.queryByText(/could not be read again/)).toBeNull());
   expect(claude.queryByRole("listitem", { name: "Claude Code old" })).toBeNull();
+});
+
+test("CASE 1-3: a broken sign-in says why and is signed in again, step by step, against the time that is left", async () => {
+  // The page's own timers, wound on: the countdown and the poll are the ones a person gets.
+  timing.pollMs = realPoll;
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const pass = (seconds: number) => act(() => vi.advanceTimersByTimeAsync(seconds * 1000));
+  const fn = fakeApi("admin");
+  let { claude, codex } = await openSubscriptions();
+  const row = () => within(claude.getByRole("listitem", { name: "Claude Code old" }));
+  const left = () => {
+    const [, minutes, seconds] = claude.getByRole("timer").textContent!.match(/^(\d+):(\d\d) left$/)!;
+    return Number(minutes) * 60 + Number(seconds);
+  };
+
+  // CASE 1: it does not work, why, and what to do about it.
+  expect(row().getByText("Not working: could not be refreshed")).toBeTruthy();
+  expect(row().getByText("The refresh token was refused.")).toBeTruthy();
+
+  // CASE 3: the credential store does not answer, so nothing was changed.
+  startRefusal = { status: 503, reason_code: "credential_store", detail: "connection refused" };
+  fireEvent.click(row().getByRole("button", { name: "Sign in again" }));
+  expect((await claude.findByRole("alert")).textContent).toContain("The credential store is not answering. Nothing was changed.");
+  startRefusal = null;
+
+  // CASE 2: every step in words of its own, one poll apart, and the time left running down.
+  fireEvent.click(claude.getByRole("button", { name: "Start again" }));
+  expect(await claude.findByText("Sign-in requested")).toBeTruthy();
+  const atStart = left();
+  expect(atStart).toBeGreaterThan(14 * 60);
+  for (const step of ["Preparing the sign-in", "Starting the sign-in", "Waiting for your code"]) {
+    await pass(2);
+    expect(claude.getByText(step)).toBeTruthy();
+  }
+  expect(atStart - left()).toBeGreaterThanOrEqual(5);
+  expect(atStart - left()).toBeLessThan(30);
+  const submit = () => {
+    fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: CODE } });
+    fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
+  };
+  // A code that was refused was not taken; one that got no answer may have been, and was.
+  submitRefusal = { status: 503, reason_code: "credential_store", detail: "connection refused", taken: false };
+  submit();
+  expect(await claude.findByText("The code was not taken. The credential store is not answering. Nothing was changed.")).toBeTruthy();
+  submitRefusal = { status: 503, reason_code: "outcome_unknown", detail: "timed out", taken: true };
+  submit();
+  expect(await claude.findByText(/It is not known whether the code was taken\./)).toBeTruthy();
+  expect(claude.queryByText(/Nothing was changed/)).toBeNull();
+  expect(claude.queryByLabelText("Code from Claude")).toBeNull();
+  for (const step of ["Checking your code with Claude", "Saving the sign-in"]) {
+    await pass(2);
+    expect(claude.getByText(step)).toBeTruthy();
+  }
+  await pass(2);
+  expect(row().getByText("Working")).toBeTruthy();
+
+  // Two people sign Codex in under two names. The one asked for here is the one shown, now and
+  // when the page is opened again, not the older one.
+  const theirs = (id: string, name: string, user_code: string) => {
+    const link = { verification_url: "https://auth.openai.com/codex/device", interval_seconds: 5 };
+    const started_by = { kind: "operator", id: "jo" };
+    flows[id] = { flow_id: id, provider: "codex", name, state: "pending", reason: null, expires_at: inMinutes(15), user_code, ...link, started_by, step: 0 };
+  };
+  theirs("codex-8", "older", "OLDR-0000");
+  theirs("codex-9", "default", "MINE-1111");
+  startRefusal = { status: 409, reason_code: "sign_in_pending", detail: "a Codex sign-in is pending" };
+  fireEvent.click(codex.getByRole("button", { name: "Sign in to Codex" }));
+  expect((await codex.findByRole("alert")).textContent).toBe("A sign-in for that name is already under way. jo started it.");
+  expect(codex.getByLabelText("User code").textContent).toBe("MINE-1111");
+  startRefusal = null;
+  cleanup();
+  ({ claude, codex } = await openSubscriptions(true));
+  expect((await codex.findByLabelText("User code")).textContent).toBe("MINE-1111");
+
+  // One listed when a new tab opens runs out while the page is away: opened again, it still says so.
+  cleanup();
+  sessionStorage.removeItem("sortyard.sign-in.ws-1.codex");
+  delete flows["codex-8"];
+  await openSubscriptions(true);
+  await screen.findByLabelText("User code");
+  cleanup();
+  Object.assign(flows["codex-9"], { state: "expired", reason: "the 15-minute approval window passed without approval" });
+  ({ codex } = await openSubscriptions(true));
+  expect((await codex.findByRole("alert")).textContent).toContain("It ran out of time before it was finished.");
+  fireEvent.click(codex.getByRole("button", { name: "Start again" }));
+  expect(await codex.findByLabelText("User code")).toBeTruthy();
+  // Of the credential operations, only those of this page were called.
+  expect(fn.mock.calls.some(([u]) => u === `${WS}/credentials`)).toBe(false);
 });

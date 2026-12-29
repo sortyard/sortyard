@@ -206,6 +206,7 @@ def test_one_pending_sign_in_per_name_and_a_cancel_ends_it_with_its_reason(api: 
     for role in ("admin", "operator"):
         listed = api.ws("GET", "/subscriptions", role).body
         assert [f["flow_id"] for f in listed["pending_sign_ins"]] == [first.body["flow_id"]]
+        assert listed["pending_sign_ins"][0]["started_by"]["id"]  # whom to ask about it
     assert "pending_sign_ins" not in api.ws("GET", "/subscriptions", "viewer").body
     cancelled = api.ws("DELETE", f"{START}/{first.body['flow_id']}", "admin")
     assert cancelled.status == 200, cancelled.body

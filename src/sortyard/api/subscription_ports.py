@@ -61,7 +61,8 @@ class CodexIssuer(Protocol):
 class ClaudeChannel(Protocol):
     """The API's side of the channel Secret to the Claude sign-in Job (one flow at a time).
     It reads the channel's metadata only and writes the person's code without reading it.
-    Its writes are conditional on what the channel says, and answer whether they were made."""
+    Its writes are conditional on what the channel says, and answer whether they were made; one
+    that got no answer raises `sortyard.secrets.Unconfirmed`, any other failure made none."""
 
     def request(self, flow: str, name: str) -> bool:
         """Ask the kernel service for a sign-in Job for `flow`, writing credential `name`;

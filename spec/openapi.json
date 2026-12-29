@@ -21503,6 +21503,23 @@
                             "type": "string",
                             "format": "uri",
                             "description": "Claude, while waiting for the code: where the person signs in."
+                          },
+                          "started_by": {
+                            "description": "Who started the sign-in.",
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "id"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              },
+                              "id": {
+                                "type": "string"
+                              }
+                            }
                           }
                         }
                       }
@@ -22124,7 +22141,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin or operator, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it; complete once the store holds a token written for this sign-in (never in the answer), even when polled after the deadline; failed with a fixed reason (never the CLI's output), or cancelled; expired after 15 minutes.",
+        "description": "Admin or operator, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it, `reason` then naming the step (requested, preparing, starting, waiting for the code, verifying, storing, each in its own words; null when the step is not known); complete once the store holds a token written for this sign-in (never in the answer), even when polled after the deadline; failed with a fixed reason (never the CLI's output), or cancelled; expired after 15 minutes.",
         "responses": {
           "200": {
             "description": "OK",
@@ -22240,7 +22257,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin or operator, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. A body other than exactly `{code}` is refused (422) without naming what it held.",
+        "description": "Admin or operator, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. 503 with reason_code `credential_store` when the code was not handed over, and `outcome_unknown` when it may have been: poll the sign-in. A body other than exactly `{code}` is refused (422) without naming what it held.",
         "requestBody": {
           "required": true,
           "content": {
@@ -22392,7 +22409,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin or operator, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is. 409 (reason_code sign_in_storing) once the Job is storing the credential: too late to cancel.",
+        "description": "Admin or operator, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is. 409 (reason_code sign_in_storing) once the Job is storing the credential: too late to cancel. 503 with reason_code `credential_store` when nothing was cancelled, and `outcome_unknown` when it may have been: poll the sign-in.",
         "responses": {
           "200": {
             "description": "OK",
