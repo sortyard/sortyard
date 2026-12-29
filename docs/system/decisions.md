@@ -36,7 +36,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | Component | Decisions |
 |---|---|
 | Whole system | SY-DEC-001 (stack), SY-DEC-005 (kernel scope), SY-DEC-036 (deterministic substrate, one API, concierge and tuning outside) |
-| [1 Job runner](components/01-job-runner.md) | SY-DEC-012, SY-DEC-028 (4).1, SY-DEC-031, SY-DEC-037, SY-DEC-040, SY-DEC-044 |
+| [1 Job runner](components/01-job-runner.md) | SY-DEC-012, SY-DEC-028 (4).1, SY-DEC-031, SY-DEC-037, SY-DEC-040, SY-DEC-044, SY-DEC-049 |
 | [2 Orchestration](components/02-orchestration.md) | SY-DEC-007, SY-DEC-009, SY-DEC-010, SY-DEC-016, SY-DEC-019, SY-DEC-026, SY-DEC-040, SY-DEC-048 |
 | [3 Runtime harness](components/03-runtime-harness.md) | SY-DEC-012, SY-DEC-034, SY-DEC-037, SY-DEC-043 |
 | [4 Synthetics](components/04-synthetics.md) | SY-DEC-014, SY-DEC-018, SY-DEC-020, SY-DEC-032; `red-run-policy.md` |
@@ -44,9 +44,9 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [6 Layered persistence](components/06-layered-persistence.md) | SY-DEC-034; `layered-persistence.md` |
 | [7 Memory systems](components/07-memory-systems.md) | SY-DEC-036; `layered-persistence.md` |
 | [8 RPC](components/08-rpc.md) | SY-DEC-015, SY-DEC-042, SY-DEC-043; `steering-in-flight.md`, `concierge-routine-stops.md` |
-| [9 API control plane](components/09-api-control-plane.md) | SY-DEC-021, SY-DEC-028, SY-DEC-035, SY-DEC-036 |
+| [9 API control plane](components/09-api-control-plane.md) | SY-DEC-021, SY-DEC-028, SY-DEC-035, SY-DEC-036, SY-DEC-049 |
 | [10 Harness provider interface](components/10-harness-provider-interface.md) | SY-DEC-028 (3), SY-DEC-031, SY-DEC-033 |
-| [11 User interface](components/11-user-interface.md) | SY-DEC-023, SY-DEC-030, SY-DEC-036, SY-DEC-042; `concierge-routine-stops.md` |
+| [11 User interface](components/11-user-interface.md) | SY-DEC-023, SY-DEC-030, SY-DEC-036, SY-DEC-042, SY-DEC-049; `concierge-routine-stops.md` |
 | [12 Planner](components/12-planner.md) | SY-DEC-021, SY-DEC-039, SY-DEC-040 (I116, I117); `spec-stage.md` |
 | [13 Policy and identity](components/13-policy-and-identity.md) | SY-DEC-028, SY-DEC-035 |
 | [14 Environment provisioning](components/14-environment-provisioning.md) | SY-DEC-030, SY-DEC-044; `environments-per-job-class.md` |
@@ -103,6 +103,7 @@ describes current behaviour as far as these pages checked; it is not a line-by-l
 | [SY-DEC-043](../../DECISIONS.md#sy-dec-043--the-one-pass-workflow-local-proof-one-review-one-fix-round-that-answers-every-finding-2026-12-07) | 2026-12-07 | The one-pass workflow: local proof, one review, one fix round that answers every finding | 5 | In force |
 | [SY-DEC-044](../../DECISIONS.md#sy-dec-044--the-estate-worker-image-ghcriononcelogicwalwarden-worker-is-built-for-every-worker-touching-pin-by-a-workflow-the-follower-dispatches-2026-12-10-the-original-sy-dec-032-number-collided-with-the-product-errors-record-on-main) | 2026-12-10 | The estate worker image (ghcr.io/noncelogic/walwarden-worker) is built for every worker-touching pin, by a workflow the follower dispatches | 14, ops | Built; held on package visibility |
 | [SY-DEC-048](../../DECISIONS.md#sy-dec-048--the-kernel-is-its-import-boundary-2026-12-20) | 2026-12-20 | The kernel is its import boundary | 2, 17 | In force |
+| [SY-DEC-049](../../DECISIONS.md#sy-dec-049--who-may-answer-an-item-reads-what-its-review-found-2026-12-29) | 2026-12-29 | Who may answer an item reads what its review found | 1, 9, 11 | In force |
 
 SY-DEC-002, -003 and -025 do not appear in the log. SY-DEC-044 was first numbered SY-DEC-032,
 which collided with the product-errors record.

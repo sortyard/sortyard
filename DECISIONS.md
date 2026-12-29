@@ -7324,3 +7324,41 @@ a build entry settles is listed as its open points; this record does not settle 
   SY-DEC-026, which is withdrawn. Other limits (results, logs, briefs) are not touched.
 - **To reverse:** a new record, owner-approved, that states the payoff of the rule it brings
   back.
+
+## SY-DEC-049 — Who may answer an item reads what its review found (2026-12-29)
+
+- **Context:** the words of a review are withheld from every reader of the API and the log. The
+  person or lead who answers a stopped item saw the number and the kind of its findings, and had
+  to decide without knowing what they say. On the night of 2026-12-28 that cost Cortexplane's
+  items more than ten rounds of directions that missed the finding.
+- **Choice:** decided by the lead, agreed by the owner (sy-decider-reads-findings). This amends
+  rule R7 of the runner doctrine for one read, `getItemFindings`, and for nothing else.
+  1. To a token whose role may answer an item (`requestItemChange`: admin and operator), in a
+     project it may read, it serves each finding's key, file and text, and the reason of each
+     answer of a fixer. Every other role gets what it got before, and `words: withheld` says so.
+  2. Each of these texts goes through the one redaction (`sortyard.redaction.masked`), with every
+     secret the lane gave the Job masked too. One that is empty or masks only after that is served
+     as withheld. Each is cut to 4,000 characters.
+  3. Only that operation serves them: getItem, getItemTimeline, listItemRuns, a project's runs,
+     the log, events, notifications and errors stay as they were.
+  4. A read that served words is in the audit log (`read`, `item_findings`) with the actor and the
+     item, never the words.
+  5. The console shows them on the item's page and on the ask in the Inbox, as inert text marked as
+     the reviewer's or the fixer's words, and only to who is served them. They are never put in an
+     address, in browser storage or in a notification: API answers are `no-store`, and a console
+     view, which may link by any field it reads, is not given them.
+  6. They are data (R8): nothing in Sortyard acts on them.
+- **Where the lane's secrets are masked:** in the agent container of the review or fix Job, by the
+  worker's own entry point, as it seals the answer. That container holds the values; the API can
+  read none of them, and is not given the right to. It is done before any text is cut, so no half
+  of a secret is left. The launcher names the variables and files that hold secrets
+  (`SORTYARD_LANE_SECRETS`), and the worker marks each finding it cleared (`cleared`).
+- **What follows from that:** words without the mark read "withheld (not checked for the lane's
+  secrets)". These are the findings recorded before this change, those of a lane whose worker image
+  is older than it, and those of a Job given a Secret imported whole (`envFrom`), whose names the
+  launcher does not know. A secret the Job was not given (one marked `commands = true`, say) is
+  masked only where its shape is a credential's.
+- **Options considered:** the API reads the lane's Secrets and masks as it serves (it would hold
+  every lane's credentials, for one read); serve unmarked words with the shapes alone masked
+  (breaks 2, and nobody would see that it did).
+- **To reverse:** serve every role the kinds alone again; the mark may stay on the records.

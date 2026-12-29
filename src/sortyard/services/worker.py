@@ -2043,7 +2043,7 @@ def _cleared(answer: str, hidden: list[bytes] | None) -> str:
             said["key"] = clear(said["key"]).replace(MASK, "masked")
         return {**said, CLEARED: True}
 
-    lines = answer.split("\n")
+    lines = answer.splitlines()  # as every reader of the answer splits it: none is passed over
     for n, line in enumerate(lines):
         rest = ""
         try:
@@ -2058,7 +2058,10 @@ def _cleared(answer: str, hidden: list[bytes] | None) -> str:
                 said[name] = [mark(each) for each in given]
             elif isinstance(given, dict):  # answers by key, as before
                 said[name] = {key: mark(each) for key, each in given.items()}
-        lines[n] = json.dumps(said) + rest
+        try:
+            lines[n] = json.dumps(said) + rest
+        except RecursionError:  # nested past what is written: no answer, never one not cleared
+            lines[n] = ""
     return "\n".join(lines)
 
 

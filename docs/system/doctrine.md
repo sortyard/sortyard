@@ -229,7 +229,12 @@ An item admitted from such an entry reads the finding only through the source it
 findings path, in the same project ([`source_finding`](../../src/sortyard/services/findings_filed.py#L592)). Run and
 stay listings never serve a stay's detail.
 
-**Tests:** [`tests/test_review_findings_filed.py`](../../tests/test_review_findings_filed.py). **Status:** held.
+**Amended for one read** ([SY-DEC-049](../../DECISIONS.md#sy-dec-049--who-may-answer-an-item-reads-what-its-review-found-2026-12-29)):
+`getItemFindings` serves the findings' key, file and text and a fixer's reasons, masked, to the
+roles that may answer the item, and audits each such read. Every other read and role stays as it was.
+
+**Tests:** [`tests/test_review_findings_filed.py`](../../tests/test_review_findings_filed.py),
+[`tests/test_item_findings.py`](../../tests/test_item_findings.py). **Status:** held.
 
 ### R8. Findings are data
 
