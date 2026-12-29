@@ -49,6 +49,7 @@ from sortyard.kernel.store import Items
 from sortyard.lane.github import branch_of
 from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY, result_line
 from sortyard.lane.worker import START_KEY_ENV
+from sortyard.secrets.slots import secret_names
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
 from tests.api_harness import WS, Api, Response, running_api
@@ -331,6 +332,7 @@ class World:
         assert self.cluster.violations == []
         if not self.stored:
             named = {secret for secret, _ in self.settings().worker.secrets.values()}
+            named.update(secret_names())  # the earlier release's, read for the same masks
             assert self.cluster.foreign_secrets_read <= named, self.cluster.foreign_secrets_read
             assert self.cluster.secret_data_answers == 0
         with self.connect() as conn:

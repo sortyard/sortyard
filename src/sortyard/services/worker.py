@@ -179,7 +179,8 @@ from typing import Any
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
 from sortyard.kernel import scope as scopes
-from sortyard.redaction import MASK, masked
+from sortyard.lane import sealed
+from sortyard.redaction import MASK, masked, slug_may_hide
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -565,7 +566,7 @@ def _verdict(
     # the Job's log (FULL_MARKER), which the kernel keeps; the termination message carries the
     # packed result and the whole one's digest, and the kernel reads the whole one back.
     whole = {"outcome": "findings", "head": head, "finding": every[0]["key"], "findings": every}
-    whole = masked(whole)
+    whole = _masked_report(whole)
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -606,7 +607,7 @@ def _verdict(
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
-    if masked(result["findings"]) == whole["findings"] and result["finding"] == whole["finding"]:
+    if _masked_report(result)["findings"] == whole["findings"]:
         return result  # nothing was cut: the termination message is the whole result
     return Whole({**result, "full": digest}, whole)
 
@@ -733,6 +734,23 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 RULE = re.compile(r"R[0-9]{1,2}")
 
 
+#: A finding's `shown` when its key, read before it was made a slug, held nothing to mask.
+SHOWN_AS_IS = "="
+#: What of a finding the workflow matches, scopes and routes it by.
+IDENTITY = ("key", "repository", "file", "kind", "rule")
+
+
+def _masked_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    """A findings `report` with its words masked and what the workflow goes by as it was given:
+    the same in the termination message and in the whole result, so a finding raised again is
+    matched to its first record whichever of the two carried each (R9)."""
+    found = [
+        {**masked(finding), **{k: finding[k] for k in IDENTITY if k in finding}}
+        for finding in report["findings"]
+    ]
+    return {**masked(dict(report)), "finding": report["finding"], "findings": found}
+
+
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when that is one that blocks a verify round, or a security
@@ -746,6 +764,8 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     if masked(key) != key:  # beside the key, never in its place: findings are matched by it
         shown = re.sub(r"[^a-z0-9*]+", "-", masked(key).lower()).strip("-")
         kept["shown"] = shown[:80] or MASK
+    elif slug_may_hide(slug):  # said to be clean, as the slug alone cannot show
+        kept["shown"] = SHOWN_AS_IS
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
@@ -2367,7 +2387,8 @@ def _fixed_result(
 def _reasoned(result: dict[str, Any]) -> dict[str, Any]:
     """A fix's `result` with its reasons cut to fit the termination message, and the whole one
     beside it, each reason up to WHOLE_TEXT_LIMIT: `_packed` names that one when the message does
-    not carry every reason whole, so who may answer the item reads what the fixer wrote."""
+    not carry every reason whole, so who may answer the item reads what the fixer wrote. It is
+    printed sealed (`_packed_reasons`)."""
     codes, given = result["answers"]["codes"], result["answers"]["reasons"]
     if not given:
         return result
@@ -3008,14 +3029,21 @@ def _fit(result: dict[str, Any]) -> str:
 
 def _packed_reasons(result: Whole, text: str) -> tuple[dict[str, Any], str]:
     """A fix's result and its message `text`, which names the whole result (`full`) when it does
-    not carry each reason whole. A message with no room even for that digest goes as it is: the
-    reasons are cut then, never the outcome."""
+    not carry each reason whole. The whole reasons are in it sealed for the kernel
+    (`sortyard.lane.sealed`): it is printed to the Job's log, and this container cannot mask every
+    secret the lanes know. Without the start key they are sealed with, or with no room even for the
+    digest, the message goes as it is: the reasons are cut then, never the outcome."""
     if (
         masked((json.loads(text).get("answers") or {}).get("reasons"))
         == (result.whole["answers"]["reasons"])
     ):
         return dict(result), text
-    named = Whole({**result, "full": {"sha256": full_digest(result.whole)}}, result.whole)
+    if not (start := os.environ.get(START_KEY_ENV)):
+        return dict(result), text
+    answers = result.whole["answers"]
+    closed = sealed.closed(answers["reasons"], sealed.opening_key(start))
+    whole = {**result.whole, "answers": {"codes": answers["codes"], "sealed": closed}}
+    named = Whole({**result, "full": {"sha256": full_digest(whole)}}, whole)
     said = _fit(named)
     if json.loads(said).get("outcome") != result["outcome"]:
         return dict(result), text
@@ -3050,8 +3078,8 @@ def _packed(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
     if isinstance(result, Whole):  # `_verdict` cut it already, and named the whole one
         whole = result.whole
     else:  # nothing cut before `_fit`: the report as it stood is the whole one
-        whole = masked({k: result[k] for k in ("outcome", "head", "finding", "findings")})
-        if fits and masked(sent.get("findings")) == whole["findings"]:
+        whole = _masked_report({k: result[k] for k in ("outcome", "head", "finding", "findings")})
+        if fits and _masked_report(sent)["findings"] == whole["findings"]:
             return result, text  # the message carries the report whole
     if fits and result.get("clipped") is True and "full" in result:
         return result, text
@@ -3178,7 +3206,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Whether a review's report is whole is decided here, on the message as packed last: after
     # everything added to it (accepted scope growth, stats) and after `_fit` (R9).
     result, text = _packed(result)
-    if isinstance(result, Whole):  # a review's every finding, for the kernel to read from the log
+    if isinstance(result, Whole):  # a review's every finding, or a fix's sealed reasons, for the
+        # kernel to read from the log
         print(FULL_MARKER + full_line(result.whole), flush=True)
     print(text, flush=True)
     _send_evidence(packing_fd, {PACKED_KEY: _PACKED_AT[-1]} if _PACKED_AT else {})

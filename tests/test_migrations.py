@@ -80,6 +80,7 @@ INFRASTRUCTURE = {
     "check_rerun",
     "flake_registry",
     "finding_words",
+    "credential_gone",
     "principal",
     "workspace_member",
     "acting_identity",

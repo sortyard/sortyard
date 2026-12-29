@@ -6,10 +6,12 @@ those records (R9). This loop of the kernel service, beside the findings filer, 
 their words (each finding's key, file and text, each answer's reason) to `sortyard.finding_words`,
 and getItemFindings alone serves that copy. It is done here because this service can read what the
 lanes' secrets are (it launches their Jobs) and the API cannot: every secret a lane file, a
-provider template or the worker configuration names, each Secret imported whole and each stored
-credential is masked, whether or not the Job that wrote the text was given it, and so is every
-credential-shaped text (`sortyard.redaction`). When one of them cannot be read nothing is copied:
-the API says the words are withheld, and the next pass tries again.
+provider template or the worker configuration names, each Secret imported whole and every value
+the credential store still holds, replaced ones too, is masked, whether or not the Job that wrote
+the text was given it, and so is every credential-shaped text (`sortyard.redaction`). When one of
+them cannot be read nothing is copied: the API says the words are withheld, and the next pass
+tries again. When a credential was replaced since the item began and its old value is deleted, the
+item's words may quote it and nothing can tell: those not copied before then stay withheld.
 
 A stay recorded before this loop existed is copied like any other. Values are held for one pass
 and are never logged, raised or stored.
@@ -26,14 +28,18 @@ import logging
 import re
 import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
+from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 
 from sortyard import redaction
 from sortyard.kernel.capabilities import Lane
+from sortyard.lane import sealed
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.command_run import TELLING, _forms, _Redactor
+from sortyard.services.worker import SHOWN_AS_IS
 
 log = logging.getLogger("sortyard.finding_words")
 
@@ -50,7 +56,9 @@ KEY_CUT = 76
 #: The stays with words and no copy of them as they are now, or one made while the fix's whole
 #: result was not kept yet (looked for again for a week, then left as it is).
 _DUE = (
-    "SELECT r.workspace_id, r.item_id, r.sequence, md5(r.detail::text), r.detail"
+    "SELECT r.workspace_id, r.item_id, r.sequence, md5(r.detail::text), r.detail,"
+    "   (SELECT min(b.entered_at) FROM sortyard.item_run AS b"
+    "     WHERE (b.workspace_id, b.item_id) = (r.workspace_id, r.item_id))"
     " FROM sortyard.item_run AS r LEFT JOIN sortyard.finding_words AS w"
     "   ON (w.workspace_id, w.item_id, w.sequence) = (r.workspace_id, r.item_id, r.sequence)"
     " WHERE r.detail ?| %s"
@@ -64,6 +72,18 @@ _KEEP = (
     " ON CONFLICT (workspace_id, item_id, sequence) DO UPDATE SET"
     " made_of = excluded.made_of, words = excluded.words, whole = excluded.whole, made_at = now()"
 )
+#: The last time a credential was replaced whose old value the store holds no more.
+_GONE = "SELECT max(replaced_at) FROM sortyard.credential_gone"
+#: What stands for a stay's words that can no longer be cleared: a copy made of the same detail
+#: while they could be is kept.
+UNCLEARED = {"uncleared": True}
+_WITHHOLD = (
+    "INSERT INTO sortyard.finding_words AS w"
+    " (workspace_id, item_id, sequence, made_of, words, whole) VALUES (%s, %s, %s, %s, %s, true)"
+    " ON CONFLICT (workspace_id, item_id, sequence) DO UPDATE SET"
+    " words = CASE WHEN w.made_of = excluded.made_of THEN w.words ELSE excluded.words END,"
+    " made_of = excluded.made_of, whole = true, made_at = now()"
+)
 _RESULTS = (
     "SELECT kept.value ->> 'body' FROM sortyard.job_log AS l, jsonb_each(l.results) AS kept"
     " WHERE (l.workspace_id, l.item_id) = (%s, %s) AND kept.value ->> 'sha256' = %s"
@@ -74,6 +94,12 @@ _NAMED = re.compile(r"token|secret|passw|pwd|credential|key|auth|bearer|cookie|\
 _PAIR = re.compile(
     r"^[ \t]*(?:export )?[\"']?([\w.-]+)[\"']?[ \t]*[=:][ \t]*(\S.*?)[ \t\r]*$", re.M
 )
+#: The same wherever it stands in a line (a connection string's), and as a netrc file has it.
+_INNER_PAIR = re.compile(r"([\w.-]+)[\"']?\s*[=:]\s*[\"']?([^\s\"',;&]+)")
+_NETRC = re.compile(r"\b(login|password|account)\s+(\S+)")
+#: What parts a structured secret, and the least characters of a part that is taken for a secret
+#: by its look alone (it holds a letter and a digit).
+_APART, OPAQUE = re.compile(r"[\s\"'`=:,;@/?&#<>(){}\[\]|]+"), 12
 _BASE64 = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
 #: A token's shape in a slug (lower case, every other character a dash), and the start of one
 #: that a cut left at a text's end: too short for `redaction`'s own patterns.
@@ -91,9 +117,10 @@ _CUT_TOKEN = re.compile(
 
 def constituents(value: bytes, name: str = "", depth: int = 6) -> Iterator[bytes]:
     """The secret `value` and each secret inside it: a text quotes a login document's token, or a
-    database URL's password, on its own. Looked for in a JSON document, in `name=value` lines, in
-    a URL and in base64 of these. What is found inside counts when it is long enough to tell or
-    its name says it is a secret; `value` itself always does."""
+    database URL's password, on its own. Looked for in a JSON document, in `name=value` pairs, in
+    both parts of a `user:password@`, in a netrc file, in base64 of these and, in whatever form is
+    none of them, by what looks opaque. What is found inside counts when it is long enough to tell
+    or its name says it is a secret; `value` itself always does."""
     yield value
     try:
         text = value.decode().strip()
@@ -122,19 +149,17 @@ def constituents(value: bytes, name: str = "", depth: int = 6) -> Iterator[bytes
             elif held is not None and not isinstance(held, bool):
                 yield from inner(str(held), called)
         return
-    for called, said in _PAIR.findall(text):
+    for called, said in {*_PAIR.findall(text), *_INNER_PAIR.findall(text)}:
         yield from inner(said.strip("\"'"), called)
-    if "://" in text:
-        try:
-            at = urllib.parse.urlsplit(text)
-            user, password = at.username, at.password
-            query = urllib.parse.parse_qsl(at.query)
-        except ValueError:
-            user, password, query = None, None, []
-        for said in {password or user or "", urllib.parse.unquote(password or user or "")}:
-            yield from inner(said, "password")
-        for called, said in query:
+    for word in text.split():
+        yield from _logins(word, inner)
+    if "machine" in text or "default" in text:
+        for called, said in _NETRC.findall(text):
             yield from inner(said, called)
+    apart = _APART.split(text)
+    for part in apart if len(apart) > 1 else ():
+        if len(part) >= OPAQUE and re.search(r"[A-Za-z]", part) and re.search(r"[0-9]", part):
+            yield part.encode()
     if _BASE64.fullmatch(text):
         padded = text.rstrip("=") + "=" * (-len(text.rstrip("=")) % 4)
         try:
@@ -145,7 +170,24 @@ def constituents(value: bytes, name: str = "", depth: int = 6) -> Iterator[bytes
         if said.isprintable() or said.lstrip().startswith("{"):
             yield from inner(said, name)
             if ":" in said:  # as a registry's or a server's login is kept: `user:password`
-                yield from inner(said.partition(":")[2], "password")
+                yield from _logins(f"{said}@", inner)
+
+
+def _logins(word: str, inner: Callable[[str, str], Iterator[bytes]]) -> Iterator[bytes]:
+    """The credentials a URL, or a `user:password@host`, carries: its password, its user (a token
+    may stand there, with a password or none) and the values of its query."""
+    scheme, _, rest = word.rpartition("://")
+    # Up to the last `@` of the host's part, and of the whole: a password may hold a `/`.
+    for held in {re.split(r"[/?#]", rest, maxsplit=1)[0], rest}:
+        user, colon, password = held.rpartition("@")[0].partition(":")
+        if not colon and not scheme:
+            continue  # an address of a person, no login
+        for said in {password, urllib.parse.unquote(password)}:
+            yield from inner(said, "password")
+        for said in {user, urllib.parse.unquote(user)}:
+            yield from inner(said, "")
+    for called, said in urllib.parse.parse_qsl(rest.partition("?")[2]):
+        yield from inner(said, called)
 
 
 def _slug(text: str) -> str:
@@ -191,9 +233,14 @@ class Mask:
         return said[:LIMIT]
 
     def key(self, finding: Mapping[str, Any]) -> str:
-        """A finding's key: a slug, so its secrets are looked for as slugs. `shown` is the
-        worker's own masked form of it, when the reviewer's key held a credential's shape."""
-        given = str(finding.get("shown") or finding.get("key") or "")
+        """A finding's key: a slug, so its secrets are looked for as slugs. `shown` is what the
+        worker, which read the reviewer's own key, says of it: its masked form, or that it held
+        nothing to mask. A slug that may hide a credential's syntax and of which nothing is said
+        (an earlier worker's) cannot be cleared: a mask alone."""
+        slug, shown = str(finding.get("key") or ""), str(finding.get("shown") or "")
+        if not shown and redaction.slug_may_hide(slug):
+            return redaction.MASK
+        given = slug if shown in ("", SHOWN_AS_IS) else shown
         cut = len(given) >= KEY_CUT
         number = re.search(r"-\d+\Z", given) if cut else None  # what made a cut key unique
         base = given[: number.start()] if number else given
@@ -229,8 +276,9 @@ def lane_secrets(
     stored: Callable[[], Iterable[Mapping[str, bytes]]] = tuple,
 ) -> list[bytes]:
     """The value of every secret the lanes know. `read` gives a Secret of the worker namespace
-    (None: there is none of that name, so no Job was given it), `stored` the files of each stored
-    credential; what either raises is the caller's: with one secret unread no text is clear."""
+    (None: there is none of that name, so no Job was given it), `stored` the files of each
+    credential value the store still holds; what either raises is the caller's:
+    with one secret unread no text is clear."""
     templates = config.providers.values()
     names = {name for lane in lanes.values() for name in lane.secrets}
     names.update(config.secrets, *(template.secrets for template in templates))
@@ -262,7 +310,9 @@ class FindingWords:
                 if not due:
                     return 0  # the secrets are read only when there is a text to mask
                 mask = Mask(self._secrets())
-                return sum(self._copy(conn, mask, *stay) for stay in due)
+                # Read after the values: one deleted while they were read is among these.
+                gone = conn.execute(_GONE).fetchone()[0]
+                return sum(self._copy(conn, mask, gone, *stay) for stay in due)
         except Exception as error:  # the database or the cluster is away: the next pass
             log.warning("finding words pass failed: %s", type(error).__name__)
             return 0
@@ -271,15 +321,22 @@ class FindingWords:
         self,
         conn: Any,
         mask: Mask,
+        gone: datetime | None,
         tenant: str,
         item: str,
         sequence: int,
         made_of: str,
         detail: Any,
+        began: datetime,
     ) -> bool:
-        """Copy one stay's words; one that cannot be never holds back the others."""
+        """Copy one stay's words, or say they cannot be cleared: a credential replaced (`gone`)
+        since the item `began` may have been a Job's of it. One that cannot be copied never holds
+        back the others."""
         try:
             with conn.transaction():
+                if gone is not None and began <= gone:
+                    conn.execute(_WITHHOLD, (tenant, item, sequence, made_of, Jsonb(UNCLEARED)))
+                    return True
                 reasons, whole = self._reasons(conn, tenant, item, detail)
                 words = Jsonb(words_of(detail, reasons, mask))
                 conn.execute(_KEEP, (tenant, item, sequence, made_of, words, whole))
@@ -291,8 +348,9 @@ class FindingWords:
     @staticmethod
     def _reasons(conn: Any, tenant: str, item: str, detail: Mapping[str, Any]) -> tuple[Any, bool]:
         """A fix's reasons as its whole result has them, when its message was cut and names it
-        (`full`), and whether they are final: not while the log collector has not kept that
-        result yet. One it could not read back leaves the reasons the message carried."""
+        (`full`), sealed by the worker (`sortyard.lane.sealed`), and whether they are final: not
+        while the log collector has not kept that result yet. One it could not read back, or that
+        does not open, leaves the reasons the message carried."""
         answers = detail.get("answers")
         answers = answers if isinstance(answers, Mapping) else {}
         said, digest = answers.get("reasons"), answers.get("full")
@@ -301,7 +359,11 @@ class FindingWords:
         kept = [row[0] for row in conn.execute(_RESULTS, (tenant, item, digest)).fetchall()]
         for body in kept:
             if body is not None and hashlib.sha256(body.encode()).hexdigest() == digest:
-                return (json.loads(body).get("answers") or {}).get("reasons"), True
+                try:
+                    key = bytes.fromhex(answers["reasons_secret"])
+                    return sealed.opened(json.loads(body)["answers"]["sealed"], key), True
+                except (KeyError, TypeError, ValueError, InvalidTag):
+                    return said, True
         return said, bool(kept)
 
     async def run(

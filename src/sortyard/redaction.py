@@ -100,6 +100,20 @@ def unreadable(text: Any) -> bool:
     return not any(ch.isalnum() for ch in left)
 
 
+#: What in a slug (lower case, every other character a dash) may be all that is left of text a
+#: pattern above masks: a name naming a credential, whose `=` or `:` is gone, or a token's prefix.
+_SLUG_HIDES = re.compile(
+    r"token|secret|password|passwd|credential|api-?key|authorization|bearer|basic|private-key"
+    r"|(?<![a-z0-9])(?:(?:gh[pousr]|github-pat|glpat|sy[a-z]?|sk|xox[abposr])-|akia|asia|eyj)"
+)
+
+
+def slug_may_hide(slug: str) -> bool:
+    """Whether `slug` may hold a credential its own form no longer shows: only who had the text it
+    was made from can tell."""
+    return _SLUG_HIDES.search(slug) is not None
+
+
 def holds_credential(text: str) -> bool:
     """Whether `text` holds a credential by its own shape (a provider's token, a private key),
     whatever name it is under."""

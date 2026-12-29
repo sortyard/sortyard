@@ -120,7 +120,7 @@ from sortyard.memory.fidemra import Fidemra
 from sortyard.secrets import revision
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.secrets.revision import Slots
-from sortyard.secrets.slots import KINDS
+from sortyard.secrets.slots import KINDS, secret_names
 from sortyard.secrets.store import CredentialStoreError
 from sortyard.services import sign_in_launcher
 from sortyard.services.api import load_lanes
@@ -556,12 +556,16 @@ def finding_words(settings: Settings) -> FindingWords:
     jobs = settings.jobs()
 
     def stored() -> list[Mapping[str, bytes]]:
-        """The files of every stored credential a Job may run on (`credential_pool`)."""
+        """The files of every credential value a Job may run on, or may have run on, that is still
+        held: each the store keeps, replaced and removed ones until they are collected, and those
+        of the earlier release's shared Secrets."""
         if settings.credential_store != "kubernetes" or not isinstance(jobs, KubeJobs):
             return []
         store = KubernetesCredentialStore(jobs)
-        listed = [entry for kind in KINDS for entry in Slots(store, connect).list(kind)]
-        return [store.held(str(entry["generation"])) for entry in listed]
+        with connect() as conn:
+            refs = conn.execute("SELECT ref FROM sortyard.credential_value").fetchall()
+        shared = [jobs.secret_bytes(name) or {} for name in secret_names()]
+        return [*(store.held(str(ref)) for (ref,) in refs), *shared]
 
     def secrets() -> list[bytes]:
         assert isinstance(jobs, KubeJobs)

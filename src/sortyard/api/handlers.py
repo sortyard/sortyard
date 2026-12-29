@@ -2684,14 +2684,16 @@ FINDING_RUNS = (
 WORDS, WORDS_LIMIT = ("key", "file", "text"), 4000
 WORDS_EMPTY = "withheld (empty, or nothing but masks)"
 WORDS_UNCLEARED = "withheld (not checked for the lane's secrets yet)"
+WORDS_UNKNOWN = "withheld (it may quote a replaced credential, which can no longer be checked)"
 
 
-def _served_text(text: Any) -> str:
+def _served_text(text: Any, uncleared: str = WORDS_UNCLEARED) -> str:
     """One text a reviewer or a fixer wrote, as served to who may answer the item (SY-DEC-049):
     the masked copy of it, through the one redaction again and cut; withheld when that leaves
-    nothing, or when there is no copy yet (None): this service cannot tell a lane's secret."""
+    nothing, or when there is no copy (None; `uncleared` says why): this service cannot tell a
+    lane's secret."""
     if text is None:
-        return WORDS_UNCLEARED
+        return uncleared
     shown = str(_masked(str(text)))[:WORDS_LIMIT]
     return WORDS_EMPTY if redaction.unreadable(shown) else shown
 
@@ -2704,6 +2706,7 @@ def _worded(detail: Any, copy: Any) -> Any:
     if not isinstance(detail, dict) or not isinstance(shown, dict):
         return shown
     copy = copy if isinstance(copy, dict) else {}
+    why = WORDS_UNKNOWN if copy.get("uncleared") else WORDS_UNCLEARED
     for name in FOUND & detail.keys():
         if not isinstance(detail[name], list):
             continue
@@ -2711,12 +2714,12 @@ def _worded(detail: Any, copy: Any) -> Any:
         copied = copy.get(name) or [{}] * len(raw)
         for found, said, served in zip(raw, copied, shown[name], strict=True):
             served["words"] = {
-                k: _served_text(said.get(k)) for k in WORDS if k != "file" or found.get(k)
+                k: _served_text(said.get(k), why) for k in WORDS if k != "file" or found.get(k)
             }
     answers = detail.get("answers")
     if isinstance(answers, dict) and isinstance(answers.get("reasons"), dict):
         reasons = copy.get("reasons") or dict.fromkeys(answers["reasons"])
-        shown["answers"]["reasons"] = {n: _served_text(said) for n, said in reasons.items()}
+        shown["answers"]["reasons"] = {n: _served_text(said, why) for n, said in reasons.items()}
     return shown
 
 

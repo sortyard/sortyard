@@ -129,6 +129,7 @@ from sortyard.kernel.preflight import (
     capacity_wait,
 )
 from sortyard.kernel.states import StateTable
+from sortyard.lane import sealed
 from sortyard.lane.github import (
     BRANCH_UNKNOWN,
     CHECKS_FAILED,
@@ -5141,8 +5142,14 @@ class Launcher:
         if isinstance(answers, Mapping) and "full" in answers:
             # A fix whose reasons were cut to fit: its whole result is read from its pod and kept
             # apart now (`_whole_result`), for who reads the item. The outcome never waits for
-            # it: one that cannot be read now is the log collector's to keep.
+            # it: one that cannot be read now is the log collector's to keep. Its reasons are
+            # sealed under the attempt's start key, which goes with the Job: what opens them is
+            # kept on the item, where no read serves it (of `answers`, the codes alone).
             _bodies(self, tenant, item, dispatch, name, str(answers["full"]))
+            if start := _kept(self._jobs.get(name) or {"metadata": {}}).get(START_KEY):
+                opens = {"reasons_secret": sealed.opening_key(str(start)).hex()}
+                answers = {**answers, **opens}
+                reply = {**reply, "detail": {**reply["detail"], "answers": answers}}
         if reply["outcome"] == REFUSED:
             # A refused review (no verdict, no findings) is forwarded as an outcome only when the
             # item's pinned table, read here, routes it: its state declares `refused` and its

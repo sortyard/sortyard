@@ -300,8 +300,9 @@ Worked example (a first change): make `/v1/info` report something new.
 - **Style.** ruff (rules E, F, W, I, B, UP, SIM, RUF), line length 100, formatted by
   `ruff format`. Module docstrings explain *why*, and cite the design section.
 - **Dependencies.** Runtime: `psycopg[binary]`, `jsonschema`, `pyyaml` (the backlog command
-  line's entry files and output) and `temporalio` (imported only by `src/sortyard/engine/`). `cryptography` signs the GitHub App token and is imported only by
-  `src/sortyard/lane/github.py` (SY-DEC-008). Dev extras: `pyproject.toml`. Don't add
+  line's entry files and output) and `temporalio` (imported only by `src/sortyard/engine/`). In the kernel packages `cryptography` signs the GitHub App token
+  (`src/sortyard/lane/github.py`, SY-DEC-008) and seals a fix's whole reasons
+  (`src/sortyard/lane/sealed.py`, SY-DEC-049). Dev extras: `pyproject.toml`. Don't add
   one without a reason the change needs.
 - **Configuration.** Services read `SORTYARD_*` environment variables (documented in each
   service's docstring). The chart is the only place they are set in a deployment, from the one

@@ -281,6 +281,7 @@
           {
             "key": "token-logged",
             "text": "app.py:9 logs the token",
+            "shown": "=",
             "kind": "security"
           }
         ],

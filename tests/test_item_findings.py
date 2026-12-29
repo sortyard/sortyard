@@ -25,6 +25,8 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
+from sortyard.secrets import revision
+from sortyard.secrets.revision import Slots
 from tests import test_one_redaction
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.fake_kernel_api import Contract
@@ -32,6 +34,7 @@ from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
 from tests.runtime_harness import LANE as LANE_TEXT
 from tests.runtime_harness import Service, World, drive, world
+from tests.test_secret_store import store_for
 from tests.verify_table import verify_table
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
@@ -200,6 +203,9 @@ def test_an_item_with_no_review_yet_has_no_rounds_and_no_open_count(api: Api) ->
 
 LANE_SECRET = "the-lane-secret-value"  # what the harness's lane gives its Jobs, in no known shape
 LOGIN = "opaque-refresh-9f8e7d6c"  # inside a login document of another lane, given to no Job here
+USER = "opaque-user-5b4a3c2d"  # the user of a URL in that document, which has a password too
+REPLACED = "opaque-replaced-1f2e3d4c"  # a stored credential removed since, not yet collected
+SHAPED = "sk-" + "q" * 24  # a token whose shape a key's slug keeps
 OTHER_LANE = (
     LANE_TEXT.replace('lane = "walwarden"', 'lane = "other"')
     .replace("walwarden/app", "other/app")
@@ -214,13 +220,18 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
 ) -> None:
     """CASE 1-3 of sy-decider-reads-findings (SY-DEC-049), as deployed: the launcher's review and
     one-pass fix Jobs, the kernel service that masks a copy of their words, and the API."""
-    why = [f"no: {LOGIN} and {LANE_SECRET} are a test's. " + "y" * 3000, "in the code", "a caller"]
+    why = [f"no: {LANE_SECRET} is a test's. {'y' * 3000} {LOGIN}", "in the code", "a caller"]
     findings = [
         {"key": "lost write", "file": "src/queue.py", "text": "the retry drops the last write"},
-        {"key": f"leak {LANE_SECRET}", "text": f"prints {LANE_SECRET}, {LOGIN} and {SECRET}"},
+        # Too long for the message: the workflow reads the whole result, by the same key.
+        {
+            "key": f"leak {LANE_SECRET} {SHAPED}",
+            "text": f"prints {LANE_SECRET}, {LOGIN}, {USER}, {REPLACED}, {SECRET} " + "z" * 3000,
+        },
         {"key": f"password={SECRET}", "text": LOGIN, "kind": "security"},
     ]
-    keys = ["password-" + SECRET.lower().replace("_", "-"), "lost-write", f"leak-{LANE_SECRET}"]
+    keys = ["password-" + SECRET.lower().replace("_", "-"), "lost-write"]
+    keys.append(f"leak-{LANE_SECRET}-{SHAPED}")
     answers = [
         {"key": key, "answer": answer, "reason": reason}
         for key, answer, reason in zip(keys, ("disagree", "stale", "disagree"), why, strict=True)
@@ -230,8 +241,13 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
         "review": "say:" + json.dumps({"verdict": "findings", "findings": findings}),
         "fix": "say:" + json.dumps({"answers": answers}),
     }
-    old = "OLD-1"  # stopped before this release: its stays are as an earlier worker reported them
-    handed = [{"key": "old-one", "text": f"the log prints {LANE_SECRET} " + "x" * 5000}]
+    # Stopped before this release: their stays are as an earlier worker reported them.
+    old, late = "OLD-1", "OLD-2"
+    handed = [
+        {"key": "old-one", "text": f"the log prints {LANE_SECRET} " + "x" * 5000},
+        # An earlier worker's slug, of `password=<value>`: what it hides cannot be told any more.
+        {"key": "password-opaque-legacy-value", "text": "an old key"},
+    ]
     stays = [("reviewing", {"head": A}), ("fixing", {"head": A, "findings": handed})]
     monkeypatch.setattr(test_one_redaction, "STAYS", stays)
 
@@ -246,6 +262,11 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
         found: list[dict[str, Any]] = reply.body["rounds"]
         return found
 
+    def unknown(w: World) -> bool:
+        said = [f["text"] for f in rounds(w, late)[0]["findings"]]
+        assert set(said) <= {handlers.WORDS_UNCLEARED, handlers.WORDS_UNKNOWN}
+        return handlers.WORDS_UNKNOWN in said
+
     def served(w: World) -> bool:
         """Nothing of what was found waits to be checked, and the long reason is there whole."""
         seen = json.dumps([rounds(w, "ITEM-1"), rounds(w, old)])
@@ -255,8 +276,12 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
         lanes = {"other": OTHER_LANE}
         async with world(tmp_path, adopted=None, actions=actions, more_lanes=lanes) as w:
             w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.2"
-            document = json.dumps({"login": {"refresh": LOGIN, "expires": 1}})
+            url = f"https://{USER}:pw@mirror.invalid/simple"
+            document = json.dumps({"login": {"refresh": LOGIN, "expires": 1}, "index": url})
             w.cluster.add_secret("login-file", {"LOGIN_FILE": document})
+            slots = Slots(store_for(w.cluster), w.connect)
+            slot, value = "byok/openai/replaced", {"OPENAI_API_KEY": REPLACED.encode()}
+            slots.write(slot, WS, slots.write(slot, WS, None, value), None)
             test_one_redaction.record(Ledger(w.connect), old)
             assert rounds(w, old)[0]["findings"][0]["text"] == handlers.WORDS_UNCLEARED
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
@@ -264,6 +289,11 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
             try:
                 await drive(w, service, lambda: w.states()["ITEM-1"] == "escalated", "the stop")
                 await drive(w, service, lambda: served(w), "the words served", 30)
+                # The replaced value is deleted: what is read of an item it may be quoted in is
+                # withheld from then on, and what was cleared while it was known stays served.
+                assert revision.collect(w.connect, slots.store, grace=0) == 1
+                test_one_redaction.record(Ledger(w.connect), late)
+                await drive(w, service, lambda: unknown(w), "the words withheld", 30)
             finally:
                 await service.kill()
             check(w)
@@ -276,7 +306,7 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
                 "file": "src/queue.py",
                 "text": "the retry drops the last write",
             },
-            {"key": "leak-***", "text": "prints ***, *** and ***"},
+            {"key": "leak-***-***", "text": "prints ***, ***, ***, ***, *** " + "z" * 3000},
         ]
         for role in ("admin", "operator"):
             review_round, fix = rounds(w, "ITEM-1", role)[:2]
@@ -287,10 +317,11 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
             assert [f["text"] for f in fix["findings"]] == [f["text"] for f in words]
             # Every finding was matched to its answer by the key the reviewer gave it.
             assert [f["answer"] for f in fix["findings"]] == ["disagree", "stale", "disagree"]
-            said = "no: *** and *** are a test's. " + "y" * 3000
+            said = f"no: *** is a test's. {'y' * 3000} ***"
             assert [f["reason"] for f in fix["findings"]] == [said, *why[1:]]
-            (before,) = rounds(w, old, role)[0]["findings"]
+            before, legacy = rounds(w, old, role)[0]["findings"]
             assert before["text"] == ("the log prints *** " + "x" * 5000)[:4000]
+            assert (legacy["key"], legacy["text"]) == (handlers.WORDS_EMPTY, "an old key")
         quoted = ("last write", "lost-write", "queue.py", "in the code", "yyyy", "xxxx", "prints")
         for role in ("viewer", "filer", "grooming-agent", "conductor"):
             found = rounds(w, "ITEM-1", role)
@@ -311,8 +342,14 @@ def test_who_may_answer_reads_the_words_of_the_findings_and_nobody_else_does(
             of_reads = "SELECT doc FROM sortyard.event WHERE object_kind = 'protected_read'"
             events = [doc for (doc,) in conn.execute(of_reads)]
             copies = conn.execute("SELECT words FROM sortyard.finding_words").fetchall()
+            of_logs = "SELECT kept.value ->> 'body' FROM sortyard.job_log, jsonb_each(results) kept"
+            printed = [json.loads(body) for (body,) in conn.execute(of_logs)]
+        # The push container's log carries what the fix wrote beyond its message sealed alone.
+        (whole,) = [body["answers"] for body in printed if "answers" in body]
+        assert set(whole) == {"codes", "sealed"}
         assert events and not any(word in json.dumps([audited, events]) for word in quoted)
-        secrets = (LANE_SECRET, LOGIN, SECRET, SECRET.lower().replace("_", "-"))
+        secrets = [LANE_SECRET, LOGIN, USER, REPLACED, SHAPED, SECRET]
+        secrets.append(SECRET.lower().replace("_", "-"))
         assert not any(secret in json.dumps(copies) for secret in secrets)
         reads = [e for e in audited if e["object"] == {"kind": "item_findings", "id": "ITEM-1"}]
         assert {(e["action"], e["actor"]["id"]) for e in reads} == {
