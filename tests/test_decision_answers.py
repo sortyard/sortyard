@@ -765,7 +765,12 @@ def test_an_answer_brings_its_input_and_no_other(api: Api) -> None:
     # A new outcome alone leaves the rest of the stored spec as it is: what a reader is served
     # masked, and the design a workflow wrote. A mask is never written over what it hides.
     secret = "password=hunter2hunter2"
-    stored = {**NEW_SPEC, "decided": secret, "outcome": f"Use {secret}", "design": {"rule": "r"}}
+    stored = {
+        **NEW_SPEC,
+        "decided": secret,
+        "outcome": f"Use\n***\n{secret}",
+        "design": {"rule": "r"},
+    }
     with psycopg.connect(api.conninfo) as conn:
         conn.execute(
             "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, blocked_by,"
@@ -775,8 +780,10 @@ def test_an_answer_brings_its_input_and_no_other(api: Api) -> None:
     served = api.ws("GET", "/items/in-a", "viewer").body["spec"]
     assert "hunter2" not in str(served)
     change = {"answer": "change-spec", "reason": "x"}
-    masked = api.ws("POST", path, "operator", {**change, "outcome": served["outcome"] + "!"})
-    assert masked.status == 422 and masked.body["reason_code"] == "masked", masked.body
+    # Asterisks of the person's own beside it, kept or taken out, do not hide the mask that is left.
+    for edited in (served["outcome"] + "!", served["outcome"].replace("\n***", "", 1)):
+        masked = api.ws("POST", path, "operator", {**change, "outcome": edited})
+        assert masked.status == 422 and masked.body["reason_code"] == "masked", masked.body
     whole = {k: v for k, v in served.items() if k != "design"}
     masked = api.ws("POST", path, "operator", {**change, "spec": whole})
     assert masked.status == 422 and masked.body["reason_code"] == "masked", masked.body

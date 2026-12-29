@@ -2031,12 +2031,24 @@ CLONE = "clone"
 FULL_MARKER = "sortyard-worker: full result "
 #: What stands in a served log for a line that holds what a reviewer wrote.
 REVIEW_WITHHELD = "[withheld: what a review wrote is read with the item's findings]"
-#: The lines of a review Job's agent and push containers that are not the reviewer's: the notices
-#: of the agent command and of the worker's entry point.
-_NOTICE = re.compile(r"(?:estate-agent|sortyard-worker): |the agent command ran past its limit")
-#: A notice that goes on with the end of what the reviewing agent printed: kept up to there.
-_NOTICE_TAIL = re.compile(
-    r"(estate-agent: [a-z-]+ failed: Codex (?:exited \S+ with no result|failed \(exit [^)]*\)):).+"
+#: What is served of a line a review Job's agent or push container printed: the notices of the agent
+#: command (worker/agent.py) and of the worker's entry point, in their own fixed words and numbers.
+#: The reviewer runs commands there and Codex's words are put into notices, so a prefix says
+#: nothing of who wrote the rest: whatever follows what matches here is withheld.
+_NOTICE = re.compile(
+    r"estate-agent: progress \+[0-9]{1,6}s turn [0-9]{1,6}"
+    r"|estate-agent: (?:review|design-review|delivery-review) failed:"
+    r"(?: Codex refused the review:"
+    r"| Codex exited -?[0-9]{1,3} with no result:"
+    r"| Codex failed \(exit -?[0-9]{1,3}\):"
+    r"| Codex ran past the time limit of [0-9.e+]{1,12} s and was stopped"
+    r"| stopped by signal [0-9]{1,2}"
+    r"| the model account is out of capacity:"
+    r"| the reviewer changed the repository; its answer is not used"
+    r"| the review answer does not end with a JSON object)?"
+    r"|the agent command ran past its limit: stopped"
+    r"|the agent command could not be run:"
+    r"|the agent's entry point ended without a result"
 )
 #: A result record that names findings (a review's, or a fix's answers by their keys), in any Job.
 #: Read by its shape, not parsed: masking or a cut can leave it no JSON.
@@ -2049,19 +2061,22 @@ _REVIEW_RECORD = re.compile(
 def _log_text(container: str, text: str, review: bool) -> str:
     """One kept log entry as served (R7): each line of it a reviewer wrote, or that carries a
     review's result, is `REVIEW_WITHHELD`. The entry itself stays as stored, for the kernel to
-    recover a result from (R9). In a review's Job only known notices are shown, never what is
-    not recognised; the kernel's own lines, and the clone before the agent, are not a review's."""
+    recover a result from (R9). In a review's Job only the fixed words of known notices are shown
+    (`_NOTICE`); the kernel's own lines, and the clone before the agent, are not a review's."""
     if container in (LOG_SELF, CLONE):
         return text
     shown: list[str] = []
     for line in text.split("\n"):
-        withheld = line.startswith(FULL_MARKER) or (
-            _NOTICE.match(line) is None if review else _REVIEW_RECORD.match(line) is not None
-        )
-        if not withheld:
-            tailed = _NOTICE_TAIL.match(line) if review else None
-            shown.append(line if tailed is None else f"{tailed[1]} {REVIEW_WITHHELD}")
-        elif not shown or shown[-1] != REVIEW_WITHHELD:
+        if review:
+            notice = _NOTICE.match(line)
+            if notice is not None:
+                whole = notice.end() == len(line)
+                shown.append(line if whole else f"{notice[0]} {REVIEW_WITHHELD}")
+                continue
+        elif not line.startswith(FULL_MARKER) and _REVIEW_RECORD.match(line) is None:
+            shown.append(line)
+            continue
+        if not shown or shown[-1] != REVIEW_WITHHELD:
             shown.append(REVIEW_WITHHELD)
     return "\n".join(shown)
 
@@ -2873,7 +2888,9 @@ def get_session(req: Request) -> Reply:
     service-account token names no sign-in principal, so it carries no ``identity``.
 
     A break-glass operator token's answer carries ``on_behalf_of``, the accountable human it was
-    issued for: the console says on every screen whose break-glass session it is."""
+    issued for: the console says on every screen whose break-glass session it is; and
+    ``token_id``, the id the token is listed and revoked by (never its secret): the tokens of one
+    role binding share their actor, and a name is only typed, so it alone tells them apart."""
     principal = req.principal
     expires = principal.expires_at
     assert expires is not None
@@ -2889,6 +2906,7 @@ def get_session(req: Request) -> Reply:
         body["identity"] = identity
     if principal.break_glass and principal.on_behalf_of is not None:
         body["on_behalf_of"] = dict(principal.on_behalf_of)
+        body["token_id"] = principal.token_id
     return Reply(200, body)
 
 
@@ -4070,15 +4088,34 @@ def admitted_scope(conn: Any, tenant: str, item: str) -> Doc | None:
     return None if row is None else row[0]
 
 
+def _keeps_masks(given: Any, stored: Any) -> bool:
+    """Whether every mask in `given` is the stored text's own: each string that holds one stands,
+    unchanged, where the stored value has it. A key that holds one is never taken."""
+    if isinstance(given, str):
+        return redaction.MASK not in given or given == stored
+    if isinstance(given, Mapping):
+        had = stored if isinstance(stored, Mapping) else {}
+        return all(
+            redaction.MASK not in key and _keeps_masks(inner, had.get(key))
+            for key, inner in given.items()
+        )
+    if isinstance(given, list):
+        old = stored if isinstance(stored, list) else []
+        return all(
+            _keeps_masks(inner, old[n] if n < len(old) else None) for n, inner in enumerate(given)
+        )
+    return True
+
+
 def unmasked(name: str, given: Any, stored: Any) -> None:
-    """422 `masked` when `given` would write the mask a reader was served over a stored value it
-    stands for: the stored input holds text every read masks, and `given` has more masks than it."""
-    if _masked(stored) != stored and _json(given).count(redaction.MASK) > _json(stored).count(
-        redaction.MASK
-    ):
+    """422 `masked` when `given` could write the mask a reader was served over a stored value it
+    stands for. Where the stored input holds text every read masks, a mask in an edited text
+    cannot be told from asterisks a person wrote, so it is refused, never counted or guessed."""
+    if _masked(stored) != stored and not _keeps_masks(given, stored):
         raise unprocessable(
             f"the {name} holds text that is hidden from readers and shown as {redaction.MASK}:"
-            " write out what stands there, or leave it out",
+            f" write out what stands there, or leave it out, with no {redaction.MASK} in what"
+            " you change",
             "masked",
         )
 

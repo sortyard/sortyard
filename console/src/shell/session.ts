@@ -18,6 +18,8 @@ export interface Session {
   expires_at: string;
   /** Only on a break-glass token: the person it was issued for. */
   on_behalf_of?: { kind: string; id: string };
+  /** Only on a break-glass token: its id, which is no secret. */
+  token_id?: string;
 }
 
 // The roles the API answers the console's reads for (sortyard.api.permissions: getView, listViews,

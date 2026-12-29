@@ -17,12 +17,13 @@ interface Store {
   items: Record<string, Draft>;
 }
 
-/** Who the session is, in its workspace; null when it does not say: then nothing is kept. By the
- * actor the API authenticated, never by `on_behalf_of`: that is a name somebody typed, which two
- * people can share. */
+/** Whose the session is, in its workspace; null when it does not say: then nothing is kept. A
+ * signed-in person is the actor the API authenticated. A break-glass session is its token: the
+ * tokens of one role binding share their actor, and `on_behalf_of` is a name somebody typed. */
 function whoOf(session: Session): string | null {
-  const actor = session.actor;
-  return actor?.id ? JSON.stringify([session.workspace_id, actor.kind, actor.id]) : null;
+  const { workspace_id, actor, on_behalf_of, token_id } = session;
+  if (on_behalf_of || token_id) return token_id ? JSON.stringify([workspace_id, "token", token_id]) : null;
+  return actor?.id ? JSON.stringify([workspace_id, actor.kind, actor.id]) : null;
 }
 
 function stored(who: string | null): Store | null {

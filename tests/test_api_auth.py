@@ -258,6 +258,13 @@ def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
     assert admin.body["expires_at"]
     # A break-glass token's session names the person it was issued for (the console's banner).
     assert admin.body["on_behalf_of"]["kind"] == "human" and admin.body["on_behalf_of"]["id"]
+    # Another token of the same binding has the same actor: its id tells the two sessions apart.
+    with api.db() as conn:
+        binding = "rb-admin"
+        other = auth.issue_operator_token(conn, binding, on_behalf_of="test-operator")
+    second = api.call("GET", "/v1/session", token=other.token).body
+    assert second["actor"] == admin.body["actor"]
+    assert second["token_id"] == other.token_id != admin.body["token_id"]
     assert api.tokens["admin"] not in str(admin.body)
     assert auth.hash_token(api.tokens["admin"]) not in str(admin.body)
 
@@ -268,7 +275,7 @@ def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
     assert scoped.body["role"] == "sensor"
     assert scoped.body["actor"]["kind"] == "agent"
     assert scoped.body["project_id"] == "proj-a"
-    assert "on_behalf_of" not in scoped.body
+    assert "on_behalf_of" not in scoped.body and "token_id" not in scoped.body
 
     assert api.call("GET", "/v1/session", token="sy_unknown").status == 401
     assert api.call("GET", "/v1/session").status == 401

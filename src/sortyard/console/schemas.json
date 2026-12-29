@@ -7162,6 +7162,11 @@
              ],
              "type": "string"
             },
+            "token_id": {
+             "description": "The id a break-glass operator token is listed and revoked by, never the token or its hash: tokens of one role binding share their actor, so this tells their sessions apart. Present only for such a token.",
+             "minLength": 1,
+             "type": "string"
+            },
             "workspace_id": {
              "$ref": "common.schema.json#/$defs/id"
             }

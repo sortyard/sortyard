@@ -175,8 +175,8 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   });
   vi.stubGlobal("fetch", vi.fn(async (u: string, init?: RequestInit) => {
     const path = new URL(u, "http://console").pathname.replace("/v1/workspaces/ws-1", "");
-    // Both break-glass sessions were issued for a "Sam": a name does not say who is signed in.
-    if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "human", id: who.id }, on_behalf_of: { kind: "human", id: "Sam" }, project_id: null, expires_at: ago(-600) });
+    // Break-glass sessions of one role binding, each issued for a "Sam": only the token differs.
+    if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "operator", id: "on-call" }, on_behalf_of: { kind: "human", id: "Sam" }, token_id: `tok-${who.id}`, project_id: null, expires_at: ago(-600) });
     if (path === "/views") return Response.json({ items: BUILT_IN });
     if (path === "/item-projects")
       return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
@@ -196,7 +196,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
         return Response.json({ detail: "item 'big' has moved on since the question this answers", reason_code: "moved" }, { status: 409 });
       posted.push(body);
       moved = true;
-      requests = [{ id: "req-1", answer: "direct", reason: "Use Postgres", by: { kind: "human", id: who.id }, sent_at: ago(2), delivered: { at: ago(2), sequence: 3, to: "decision" }, picked_up: { at: ago(1), dispatch: 4 } }];
+      requests = [{ id: "req-1", answer: "direct", reason: "Use Postgres", by: { kind: "operator", id: "on-call" }, sent_at: ago(2), delivered: { at: ago(2), sequence: 3, to: "decision" }, picked_up: { at: ago(1), dispatch: 4 } }];
       return Response.json({ id: "req-1", item_id: "big", answer: "direct", reason: "Use Postgres" }, { status: 202 });
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });

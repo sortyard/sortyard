@@ -146,8 +146,9 @@ holds the registry and the schema equal.
   `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. An
   ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
-  stays in the browser (`localStorage`) until it is sent, and is removed when another person (another
-  authenticated actor of `getSession`, never the name a break-glass token was issued for) signs in. When the item moved on meanwhile the page says so, and what was typed can still be copied.
+  stays in the browser (`localStorage`) until it is sent, and is removed when another person signs in: another
+  authenticated actor of `getSession`, or for a break-glass session another token (`token_id`), as
+  the tokens of one role binding share their actor and the name one was issued for is only typed. When the item moved on meanwhile the page says so, and what was typed can still be copied.
 - **The Item screen** ([`ItemPage`](../../../console/src/items/ItemPage.tsx)), live: a fixed screen at
   `/console/items/<id>`, whatever a saved view's route is. It only reads: `getItem`, `listItemRuns`
   and, per tab, `getItemTimeline` or `getItemLog`.
