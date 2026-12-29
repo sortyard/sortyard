@@ -1790,6 +1790,7 @@ def get_item_throughput(req: Request) -> Reply:
     to_merge: dict[Any, list[float]] = {d: [] for d in dates}
     state_hours: dict[str, float] = {}
     oldest: dict[str, dict[str, Any]] = {}
+    ended: dict[str, bool] = {}  # by item: whether it is one of the window's merges
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_throughput_query(pins_ready(req.conn)), args).fetchall()
     for row in rows:
@@ -1804,6 +1805,8 @@ def get_item_throughput(req: Request) -> Reply:
             }
         else:
             day = row["at"].astimezone(UTC).date()
+            if row["merged"] or row["state_kind"] == "terminal":
+                ended[row["item_id"]] = ended.get(row["item_id"], False) or row["merged"]
             if row["merged"]:
                 counts[day]["merged"] += 1
                 to_merge[day].append(row["seconds"] / 3600)
@@ -1836,6 +1839,7 @@ def get_item_throughput(req: Request) -> Reply:
             "computed_at": now.isoformat(),
             "window": window,
             "daily": daily,
+            "ended": [{"item_id": i, "merged": merged} for i, merged in sorted(ended.items())],
             "hours_by_state": dict(sorted(state_hours.items())),
             "oldest_open": dict(sorted(oldest.items())),
         },

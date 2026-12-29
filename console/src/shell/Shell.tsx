@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { Home } from "../home/Home";
 import { MergedPage } from "../home/MergedPage";
@@ -17,7 +17,7 @@ import { ViewPage } from "../views/ViewPage";
 import { Banners } from "./Banners";
 import { NotFound } from "./NotFound";
 import { useDrain, useRead, useRefresh, useSubscriptions } from "./frame-reads";
-import { SCREEN_LABELS, routeFromHash, screenPath, writeAddress, type ScreenId } from "./routes";
+import { SCREEN_LABELS, isEveryAsk, routeFromHash, screenPath, writeAddress, type ScreenId } from "./routes";
 import {
   PROJECT_KEY,
   THEME_KEY,
@@ -249,7 +249,17 @@ export function Shell({
     setProject(id);
     if (id) sessionStorage.setItem(PROJECT_KEY, id);
     else sessionStorage.removeItem(PROJECT_KEY);
+    // The address no longer says every project once one is picked, so a reload keeps the pick.
+    if (id && isEveryAsk()) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("project");
+      history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+    }
   }
+  // Before the page is painted, so no project's asks alone are shown first.
+  useLayoutEffect(() => {
+    if (isEveryAsk()) pick("");
+  }, [route]);
   function open(path: string) {
     writeAddress(path);
     focusNext.current = true;
@@ -510,7 +520,6 @@ export function Shell({
                 projectsFailed={projectsFailed}
                 onRetryProjects={() => setProjectsAttempt((n) => n + 1)}
                 subscriptions={subscriptions}
-                onEveryProject={() => pick("")}
                 onOpen={open}
               />
             )}

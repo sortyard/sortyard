@@ -125,8 +125,9 @@ holds the registry and the schema equal.
   what an earlier read answered stays, with its age). Running now and Merged read by project, so
   they, and Waiting on you, also need `listItemProjects`:
   - **Waiting on you:** how many asks have the person's role in `asked`, and the first three in the
-    Inbox's order, each a link to its ask. Its links to the Inbox set the picker back to every
-    project, so the Inbox shows what was counted. It is the frame's own read of the asks. A viewer is never
+    Inbox's order, each a link to its ask. Its links to the Inbox say every project in
+    their address (`project=`, empty), which sets the picker back, also when the address is opened directly,
+    so the Inbox shows what was counted. It is the frame's own read of the asks. A viewer is never
     asked: their card, "Waiting on a person", has every ask.
   - **Running now:** the five newest open stays in work (`listRuns`, `open=true`: state kind `work`,
     not owned by a person), each a link to its item. Only a project that `listItemProjects` counts
@@ -137,9 +138,10 @@ holds the registry and the schema equal.
   - **Merged, last 7 days:** one number per project (`getItemThroughput`, UTC days), for the ten with
     the most open items, each a link to the project's merges
     ([`MergedPage`](../../../console/src/home/MergedPage.tsx), `/console/v/-/home/merged/<project>`):
-    the same read's number, day by day, and every item that ended since that window began
-    (`listRuns`, `open=true`, `since`), with its state. The API does not say which names of an adopted
-    table mean merged, so an item that ended in such a state is "Ended" there.
+    the same read's number, day by day, and every item that read saw end in its window (its `ended`,
+    with the titles and times of `listRuns`, `open=true`, `since`): "Merged" for one the number counts
+    and "Ended without a merge" for any other, whatever its table names that state. An item that ended after the
+    number was computed is not listed.
   - With no open ask and nothing in work, the first two cards are one line: "Nothing is running and
     nothing waits on you." A role the API refuses these reads is told so, and nothing is read.
   - Not there yet: the Setup checklist and the One owner card.

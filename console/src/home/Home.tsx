@@ -12,7 +12,7 @@ import { ranked, useNow } from "../inbox/Inbox";
 import type { Subscription } from "../settings/subscriptions-api";
 import { useKeptRead, type Kept } from "../shell/frame-reads";
 import { PageLink } from "../shell/NotFound";
-import { askPath, itemPath, mergedPath, screenPath } from "../shell/routes";
+import { askPath, everyAskPath, itemPath, mergedPath, screenPath } from "../shell/routes";
 import { canRead, type ItemProject, type Session } from "../shell/session";
 import { SUBSCRIPTION_STATES, duration, stateWords } from "../words";
 import { MERGED_DAYS, MERGED_PROJECTS, RUNNING_SHOWN, readMerged, readRunning } from "./reads";
@@ -30,8 +30,6 @@ export interface HomeProps {
   projectsFailed: boolean;
   onRetryProjects: () => void;
   subscriptions: Kept<Subscription[]>;
-  /** Shows every project again, whatever the picker at the top of the frame says. */
-  onEveryProject: () => void;
   onOpen: (path: string) => void;
 }
 
@@ -90,7 +88,7 @@ export function Home(props: HomeProps) {
   );
 }
 
-function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subscriptions, onEveryProject, onOpen }: HomeProps) {
+function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subscriptions, onOpen }: HomeProps) {
   const now = useNow();
   const ws = session.workspace_id;
   // The projects are read with each turn of the frame, and these with them.
@@ -123,11 +121,6 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
   const whom = canBeAsked ? "you" : "a person";
 
   const broken = (subscriptions.value ?? []).flatMap((s) => s.credentials.filter((c) => c.state !== "valid").map((c) => ({ ...c, provider: s.provider })));
-  // Home counts over every project, so what it leads to in the Inbox shows every project too.
-  const openInbox = (path: string) => {
-    onEveryProject();
-    onOpen(path);
-  };
 
   return (
     <>
@@ -153,9 +146,9 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
                     ))}
                   </ul>
                 )}
-                {rows.length > WAITING_SHOWN && <PageLink path={screenPath("inbox")} onOpen={openInbox}>See them all in the Inbox</PageLink>}
+                {rows.length > WAITING_SHOWN && <PageLink path={everyAskPath()} onOpen={onOpen}>See them all in the Inbox</PageLink>}
                 {complete && rows.length === 0 && elsewhere > 0 && (
-                  <PageLink path={`${screenPath("inbox")}?mine=no`} onOpen={openInbox}>
+                  <PageLink path={everyAskPath(false)} onOpen={onOpen}>
                     {elsewhere === 1 ? "1 ask waits" : `${elsewhere} asks wait`} on somebody else
                   </PageLink>
                 )}

@@ -9020,6 +9020,26 @@
              "minimum": 1,
              "type": "integer"
             },
+            "ended": {
+             "description": "The items that entered a merged or any other terminal state in the window, by id; `merged` is whether the item is one of the window's merges.",
+             "items": {
+              "additionalProperties": false,
+              "properties": {
+               "item_id": {
+                "$ref": "common.schema.json#/$defs/id"
+               },
+               "merged": {
+                "type": "boolean"
+               }
+              },
+              "required": [
+               "item_id",
+               "merged"
+              ],
+              "type": "object"
+             },
+             "type": "array"
+            },
             "hours_by_state": {
              "additionalProperties": {
               "minimum": 0,
@@ -9112,6 +9132,7 @@
             "computed_at",
             "window",
             "daily",
+            "ended",
             "hours_by_state",
             "oldest_open"
            ],

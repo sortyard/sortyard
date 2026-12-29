@@ -359,6 +359,11 @@ def test_case_1_an_adopted_tables_merges_and_withdrawals_are_counted(api: Api) -
     (today,) = body["daily"]
     assert (today["merged"], today["withdrawn"]) == (1, 1)
     assert (today["merge_hours_median"], today["merge_hours_p90"]) == (3, 3)
+    # Which of the two was counted as merged is said by item: no state name says it.
+    assert body["ended"] == [
+        {"item_id": "a-1", "merged": False},
+        {"item_id": "l-1", "merged": True},
+    ]
 
 
 @pytest.fixture
