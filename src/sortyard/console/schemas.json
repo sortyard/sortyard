@@ -12438,6 +12438,23 @@
                  "null"
                 ]
                },
+               "started_by": {
+                "additionalProperties": false,
+                "description": "Who started the sign-in.",
+                "properties": {
+                 "id": {
+                  "type": "string"
+                 },
+                 "kind": {
+                  "type": "string"
+                 }
+                },
+                "required": [
+                 "kind",
+                 "id"
+                ],
+                "type": "object"
+               },
                "state": {
                 "enum": [
                  "pending",

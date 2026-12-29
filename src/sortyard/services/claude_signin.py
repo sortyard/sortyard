@@ -50,7 +50,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
-from sortyard.secrets import CredentialStoreError
+from sortyard.secrets import CredentialStoreError, Unconfirmed
 from sortyard.secrets.kubernetes import KubernetesCredentialStore, namespace_of
 from sortyard.secrets.slots import keys_of
 
@@ -75,6 +75,10 @@ VERIFY_SECONDS = 120
 class SignInError(Exception):
     """The sign-in failed. The text is one of this module's fixed messages, shown to the
     person: never the CLI's output, which could echo the code."""
+
+
+class Unanswered(JobsError):
+    """The write to the channel was sent and failed: whether it was made is not known."""
 
 
 #: A Job serves the flow in these states; `cancelled` waits for the kernel service to stop it.
@@ -127,7 +131,8 @@ def swap(
     """Patch the channel only if `when` holds of what it says now and nobody wrote it since
     (the read's resourceVersion is the patch's precondition; on a conflict it reads again).
     The answer: whether it was patched, and the channel as read (with its data only when
-    `with_data`, which the API never asks for)."""
+    `with_data`, which the API never asks for). Unanswered when the patch itself failed; any
+    other JobsError left the channel as it was."""
     path = f"{client._core}/secrets/{CHANNEL}"
     for _ in range(_TRIES):
         found = client._call(
@@ -145,9 +150,12 @@ def swap(
         }
         if data is not None:
             patch["data"] = data
-        done = client._call(
-            "PATCH", path, patch, absent=409, accept=METADATA_ONLY, content=MERGE_PATCH
-        )
+        try:
+            done = client._call(
+                "PATCH", path, patch, absent=409, accept=METADATA_ONLY, content=MERGE_PATCH
+            )
+        except JobsError as error:
+            raise Unanswered(str(error)) from None
         if done is not None:
             return True, found
     raise JobsError("the sign-in channel kept changing under this write")
@@ -209,6 +217,8 @@ class ApiChannel:
     ) -> bool:
         try:
             done, _ = swap(self._client, when, notes, data)
+        except Unanswered as error:
+            raise Unconfirmed(str(error)) from None
         except JobsError as error:
             raise CredentialStoreError(str(error)) from None
         return done

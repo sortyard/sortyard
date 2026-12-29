@@ -25,6 +25,7 @@ credentials are not listed here: they are their owners' alone.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -44,7 +45,7 @@ from sortyard.api.subscription_ports import (
     DeviceCodeOff,
     Grant,
 )
-from sortyard.secrets import CredentialStoreError, slots
+from sortyard.secrets import CredentialStoreError, Unconfirmed, slots
 from sortyard.secrets import revision as slot_revision
 from sortyard.secrets.capacity import marked
 from sortyard.secrets.revision import Slots
@@ -61,7 +62,7 @@ SIGNS_IN = permissions.OPERATIONS["startCodexSignIn"].roles
 
 _FLOW = (
     "SELECT flow_id, provider, name, state, reason, device_auth_id, user_code,"
-    " authorization_code, code_verifier, interval_seconds, expires_at, revision,"
+    " authorization_code, code_verifier, interval_seconds, expires_at, revision, created_by,"
     " expires_at <= clock_timestamp() AS lapsed"
     " FROM sortyard.sign_in_flow WHERE workspace_id = %s"
 )
@@ -468,13 +469,17 @@ def cancel_codex_sign_in(req: Request) -> Reply:
 
 #: A setup-token is valid for a year (the legacy record of what the CLI mints).
 CLAUDE_TOKEN_LIFETIME = timedelta(days=365)
+#: Each step of a pending sign-in, by the channel's state, as `reason` answers it. The console
+#: words each one (console/src/words.ts, SIGN_IN_STEPS).
 _CLAUDE_PENDING = {
-    "requested": "starting the sign-in",
-    "admitting": "starting the sign-in",
+    "requested": "the sign-in is requested",
+    "admitting": "preparing the sign-in",
     "starting": "starting the sign-in",
     "awaiting_code": "open the authorize link, sign in, and paste the code shown",
     "verifying": "verifying the code with Claude",
     "storing": "storing the credential",
+    # The Job is done and the kernel service has not stored its token yet.
+    "complete": "storing the credential",
 }
 
 
@@ -498,10 +503,21 @@ def _store_unavailable(error: Exception) -> ApiError:
     return ApiError(503, "Service Unavailable", str(error), "credential_store")
 
 
+def _channel_failed(error: CredentialStoreError) -> ApiError:
+    """A submit's or a cancel's write to the channel failed: 503 `credential_store` when it was
+    not made, `outcome_unknown` when it may have been (a poll then says how the sign-in goes)."""
+    if isinstance(error, Unconfirmed):
+        return ApiError(503, "Service Unavailable", str(error), "outcome_unknown")
+    return _store_unavailable(error)
+
+
 def _claude_view(row: Doc, notes: dict[str, str] | None = None) -> Doc:
+    """A Claude flow as the API answers it. While pending its `reason` is the step the channel
+    says it is at, and null when the channel says nothing of it: never a step guessed."""
     view = _view(row, "")
-    if row["state"] == "pending" and notes and notes.get("flow") == row["flow_id"]:
-        view["reason"] = _CLAUDE_PENDING.get(notes.get("state", ""), view["reason"])
+    if row["state"] == "pending":
+        notes = notes if notes and notes.get("flow") == row["flow_id"] else {}
+        view["reason"] = _CLAUDE_PENDING.get(notes.get("state", ""))
         if notes.get("state") == "awaiting_code" and notes.get("authorize-url"):
             view["authorize_url"] = notes["authorize-url"]
     return view
@@ -579,7 +595,7 @@ def start_claude_sign_in(req: Request) -> Reply:
         raise _store_unavailable(error) from None
     if not free:
         raise conflict(_BUSY, "sign_in_pending")
-    return Reply(201, _claude_view(row))
+    return Reply(201, _claude_view(row, {"flow": flow_id, "state": "requested"}))
 
 
 def _claude_store(req: Request) -> Slots:
@@ -627,6 +643,8 @@ def poll_claude_sign_in(req: Request) -> Reply:
             req,
             slot,
             revision=row["flow_id"],
+            # `claude setup-token` neither prints nor keeps whose account it signed in, and its
+            # token (scope user:inference) may not read the profile: there is nothing to record.
             signed_in_as=None,
             access_expires_at=stored + CLAUDE_TOKEN_LIFETIME,
         )
@@ -657,7 +675,7 @@ def poll_claude_sign_in(req: Request) -> Reply:
         # while the revision it was given is the slot's (R3), and the poll above completes it.
         return Reply(200, _claude_view(row))
     state = notes.get("state", "")
-    if state in _CLAUDE_PENDING or state == "complete":
+    if state in _CLAUDE_PENDING:
         # complete with no write for this flow in the store yet: the next poll finds it.
         return Reply(200, _claude_view(row, notes))
     reason = notes.get("reason") or (
@@ -685,16 +703,13 @@ def submit_claude_sign_in(req: Request) -> Reply:
         raise conflict("this sign-in is not waiting for a code", "not_awaiting_code")
     try:
         taken = channel.send_code(row["flow_id"], code)
-        notes = channel.notes()
     except CredentialStoreError as error:
-        raise _store_unavailable(error) from None
+        raise _channel_failed(error) from None
     if not taken:
-        raise conflict(
-            "this sign-in is not waiting for a code now"
-            f" ({_CLAUDE_PENDING.get(notes.get('state', ''), 'it has ended')})",
-            "not_awaiting_code",
-        )
-    return Reply(200, _claude_view(row, notes))
+        raise conflict("this sign-in is not waiting for a code now", "not_awaiting_code")
+    # The write that handed the code over is what moved the flow to `verifying`. Nothing is read
+    # after it: a read that failed would report a code the Job has as one not taken.
+    return Reply(200, _claude_view(row, {"flow": row["flow_id"], "state": "verifying"}))
 
 
 @handles("cancelClaudeSignIn")
@@ -709,7 +724,7 @@ def cancel_claude_sign_in(req: Request) -> Reply:
         try:
             stopped = channel.cancel(row["flow_id"])
         except CredentialStoreError as error:
-            raise _store_unavailable(error) from None
+            raise _channel_failed(error) from None
         if not stopped:
             raise conflict(
                 "too late to cancel: the sign-in may be storing the credential (or the channel"
@@ -843,8 +858,17 @@ def list_subscriptions(req: Request) -> Reply:
             pending = cursor.execute(
                 _FLOW + " AND state = 'pending' ORDER BY created_at", (req.workspace_id,)
             ).fetchall()
+        url = creds.codex.verification_url
+        notes: dict[str, str] = {}
+        if creds.claude is not None and any(r["provider"] == "claude" for r in pending):
+            # Where the Claude sign-in is. The list answers without it: a poll says it next.
+            with contextlib.suppress(CredentialStoreError):
+                notes = creds.claude.notes()
         body["pending_sign_ins"] = [
-            _view(r, creds.codex.verification_url) if r["provider"] == "codex" else _claude_view(r)
+            {
+                **(_view(r, url) if r["provider"] == "codex" else _claude_view(r, notes)),
+                "started_by": {key: r["created_by"][key] for key in ("kind", "id")},
+            }
             for r in pending
         ]
     return Reply(200, body)

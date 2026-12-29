@@ -33,6 +33,11 @@ class CredentialStoreError(Exception):
     """A store failed or was misconfigured. Its text never carries a credential value."""
 
 
+class Unconfirmed(CredentialStoreError):
+    """A write was sent and its answer did not come: whether it was made is not known. Any other
+    `CredentialStoreError` of a write says that it was not made."""
+
+
 class RetiredCredential(CredentialStoreError):
     """A read of a credential that holds only files of its kind's earlier format
     (`slots.RETIRED`) and none of the current ones: it must be signed in again."""
