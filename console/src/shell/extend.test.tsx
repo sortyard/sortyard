@@ -23,7 +23,7 @@ function mockApi(extend: () => Response, signedIn = true) {
     if (url === "/v1/auth") return Response.json({ enabled: true, label: "Google" });
     if (url === "/v1/session") return signedIn ? Response.json(SESSION) : Response.json({}, { status: 401 });
     if (url === "/v1/auth/sign-out") return new Response(null, { status: 204 });
-    if (url.endsWith("/item-projects")) return Response.json({ items: [] });
+    if (/\/(item-projects|subscriptions)$/.test(url)) return Response.json({ items: [] });
     return Response.json({}, { status: 404 });
   });
   vi.stubGlobal("fetch", fn);

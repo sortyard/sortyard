@@ -414,7 +414,7 @@ open (SORTYARD-307).
 
 ## Built vs designed
 
-**Built:** the console shell, sign-in screen, the Inbox and an ask's page, settings pages, nine views, the catalog, both view
+**Built:** the console shell, sign-in screen, Home, the Inbox and an ask's page, settings pages, nine views, the catalog, both view
 checks, `listViews` and `getView`, single-page serving.
 
 **Designed only:**
