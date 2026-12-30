@@ -1050,9 +1050,9 @@ def test_up_ends_with_an_address_and_a_token_that_sign_in_and_no_other_replica_g
     """A stranger's way into the console: `replica.sh up` ends with an address and a token, and
     once it has returned that token, sent to that address, is a session of the replica's
     operator, though another service has port 8080. `replica.sh console`, run by itself on that
-    replica, gives a new token and an address that do the same. In a CI run no token is written, and for a
-    replica in an existing cluster `console` refuses, also when that cluster has the name and
-    namespace of the default one; no token is then issued at all."""
+    replica, gives a new token and an address that do the same. In a CI run no token
+    is written, and for a replica in an existing cluster `console` refuses, also when that cluster
+    has the name and namespace of the default one; no token is then issued at all."""
     api = replica_api
     (tmp_path / "cluster.py").write_text(CLUSTER_STUB)
     (tmp_path / "kernel.py").write_text(KERNEL_STUB)

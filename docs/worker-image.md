@@ -5,9 +5,9 @@ A build, fix or review Job (an agent Job) runs the lane's worker image in four c
 the sealed record that the agent started on a stored credential, to a place the agent cannot
 write; with no stored credential it ends at once. A command item's Job runs the same image in
 three: `clone`, then `agent` (which runs the item's command, `sortyard-worker command`, and no
-agent) and `push`; it has no witness, for it is given no stored credential. So that image needs `sortyard-worker`, `git` and the agent command. The
-Sortyard image has the first two and no agent. A worker image is the Sortyard image plus your
-agent, in one layer:
+agent) and `push`; it has no witness, for it is given no stored credential. So that image needs
+`sortyard-worker`, `git` and the agent command. The Sortyard image has the first two and no agent.
+A worker image is the Sortyard image plus your agent, in one layer:
 
 ```dockerfile
 FROM ghcr.io/sortyard/sortyard:<version>
