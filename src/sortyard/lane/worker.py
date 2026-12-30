@@ -105,6 +105,7 @@ from sortyard.kernel.item import (
     BLOCKING,
     CHECK_LOG,
     ENDED,
+    FIX_ENDED,
     FLAT_LOGS,
     JOB_STATS,
     RAISED,
@@ -871,11 +872,10 @@ FIX_DIFF_COUNTED = (
     "recorded, and does not hold the merge. The findings sent to the fix:\n"
 )
 
-# Said before it when the fix changed nothing (SY-DEC-049): there is no diff, only its answers.
+# Said before it when a fix ended and changed nothing (SY-DEC-049): there is no diff to review.
 FIX_LEFT_HEAD = (
-    " The last fix committed nothing: it answered that the findings below need no change (why, in "
-    "its own words, is under `answer`, where it gave one). No diff is under review: check each "
-    "answer against the code as it is."
+    " The last fix committed nothing, so no diff is under review: judge each finding below by "
+    "the code as it is."
 )
 
 # sy-fix-diff-judges-against-base (lead, 2026-12-20): "previously supported" and "regression"
@@ -919,9 +919,9 @@ ANSWER_RULE = (
 # The call's key for what the item's earlier attempts' reviews found, which the launcher reads from
 # the item's record for each build Job it makes (a failover's too), through the one redaction (R7).
 EARLIER_ATTEMPTS = "earlier_attempts"
-# The most bytes of a brief they take (an agent has to read it), and the shortest a finding's text
-# is cut to for that; below it, findings go by key and place.
-ATTEMPTS_SAID, ATTEMPT_TEXT = 256 * 1024, 80
+# The most bytes of a brief they take (an agent has to read it), and the characters each finding's
+# text is cut to.
+ATTEMPTS_SAID, ATTEMPT_TEXT = 256 * 1024, 1000
 
 # What a build of a later attempt is told (SY-DEC-049): the item started over.
 START_OVER_RULE = (
@@ -1310,40 +1310,22 @@ def _line_bytes(line: str) -> int:
 
 
 def _attempts_said(earlier: Sequence[Mapping[str, Any]], room: int) -> str:
-    """The earlier attempts' findings as a brief lists them, in at most `room` bytes of its
-    ConfigMap, however many there are: whole when they fit; else every one with its text cut
-    to one length, the longest that fits; else each by its key and place, as many as fit, and how
-    many are left out (they stay on the item's record). Never fewer said than fit."""
-
-    def said(cut: int) -> str:
-        shown = [
-            {**a, "findings": [{**f, "text": str(f["text"])[:cut]} if "text" in f else f
-                               for f in a["findings"]]}
-            for a in earlier
-        ]  # fmt: skip
-        return json.dumps(shown, indent=1, sort_keys=True, ensure_ascii=False)
-
-    most = max((len(str(f.get("text", ""))) for a in earlier for f in a["findings"]), default=0)
-    if _line_bytes(whole := said(most)) <= room:
-        return whole
-    low, high = 0, most  # the longest cut that fits, by halves
-    while low < high:
-        cut = (low + high + 1) // 2
-        low, high = (cut, high) if _line_bytes(said(cut)) <= room else (low, cut - 1)
-    if low >= ATTEMPT_TEXT:
-        return f"Each finding's text is cut to {low} characters.\n{said(low)}"
-    lines, left = [], room - 200  # the count's own line
-    total = sum(len(a["findings"]) for a in earlier)
-    for a in reversed(earlier):  # the latest attempt's first
+    """The earlier attempts' findings as a brief lists them, one a line, the latest attempt's
+    first, each text cut to `ATTEMPT_TEXT`: those that fit in `room` bytes of its ConfigMap, and
+    how many are left out (they stay on the item's record)."""
+    lines, left, out = [], room - 200, 0  # the count's own line
+    for a in reversed(earlier):
         for f in a["findings"]:
-            place = {k: str(f[k])[:200] for k in ("key", "kind", "file") if k in f}
-            line = json.dumps({"attempt": a["attempt"], **place}, ensure_ascii=False)
-            if (left := left - _line_bytes(line)) < 0:
-                break
+            text = {"text": str(f["text"])[:ATTEMPT_TEXT]} if "text" in f else {}
+            line = json.dumps({"attempt": a["attempt"], **f, **text}, ensure_ascii=False)
+            if (size := _line_bytes(line)) > left:
+                out += 1
+                continue
+            left -= size
             lines.append(line)
-    out = total - len(lines)
     more = f"; {out} more do not fit here and are on the item's record" if out else ""
-    return "\n".join([f"{total} findings, by key and place only{more}:", *lines])
+    head = f"{len(lines)} findings, each text cut to {ATTEMPT_TEXT} characters{more}:"
+    return "\n".join([head, *lines])
 
 
 WARNINGS_HEAD = (
@@ -2410,7 +2392,7 @@ def brief(
             if verify
             else f"Review the change on {made['branch']} against {work.base} and the spec."
             + (_diff_rule(str(since), work.base) if diff_only else "")
-            + (FIX_LEFT_HEAD if same_head else "")
+            + (FIX_LEFT_HEAD if same_head and detail.get(FIX_ENDED) is True else "")
             + (
                 (
                     FIX_DIFF_COUNTED.format(named=named or "none")
@@ -3977,7 +3959,6 @@ class Launcher:
         traced: JobRecorder | None = None,
         last_findings: Callable[[str, str], list[dict[str, Any]]] | None = None,
         fix_rounds: Callable[[str, str], list[dict[str, Any]]] | None = None,
-        fix_answers: Callable[[str, str], dict[str, str]] | None = None,
         earlier_attempts: Callable[[str, str], list[dict[str, Any]]] | None = None,
         scope_growth: Callable[[str, str], list[dict[str, Any]]] | None = None,
         scope_accepted: Callable[[str, str], bool] | None = None,
@@ -4105,7 +4086,6 @@ class Launcher:
         # The item's fix rounds since its last redesign, and the scope growth its last fix's
         # push found (sy-repeat-finding-redesign).
         self._fix_rounds = fix_rounds
-        self._fix_answers = fix_answers
         self._earlier_attempts = earlier_attempts
         self._scope_growth = scope_growth
         # Whether the item's last verdict is a person's acceptance at a scope-growth stop
@@ -4577,15 +4557,10 @@ class Launcher:
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not
                     call = {**call, "detail": {**call["detail"], "scope_growth": grown}}
             elif since and since == detail.get("head") and _judged(detail.get("outcomes")):
-                # A fix that answered and changed nothing (SY-DEC-049): the same head again, for
-                # what is open on it, with each finding the fix's own reason (`_reply` bounds it).
-                why = self._fix_answers(tenant, item) if self._fix_answers else {}
+                # The same head again (SY-DEC-049), for what is open on it, judged by the code
+                # alone: nothing the fixer said of a finding is told (`_reply` bounds it).
                 asked = self._last_findings(tenant, item) if self._last_findings else []
-                # The fixer's words only through the redaction (R7): with none, no answer is told.
-                why = {k: str(self._mask(said)) for k, said in why.items()} if self._mask else {}
-                told = [{**f, "answer": why[f["key"]]} if f["key"] in why else f for f in asked]
-                if told:
-                    call = {**call, "detail": {**detail, "earlier": told}}
+                call = {**call, "detail": {**detail, **({"earlier": asked} if asked else {})}}
         building = MODES[state] == BUILD and self._earlier_attempts is not None
         if building and (attempts := self._earlier_attempts(tenant, item)):  # type: ignore[misc]
             # Read from the item's record for every build Job, so one failed over in place is

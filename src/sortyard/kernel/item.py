@@ -443,6 +443,11 @@ QUEUE_UNREAD = 3
 # branch is named for it, and the item's reads of its reviews (sortyard.kernel.store) begin there.
 # Only a table with `attempt-over` has it; an item on any other replays unchanged.
 START_OVER = "start_over"
+# On a review stay's detail: a fix ended since the last review (`_Attempt.fixed`), so a head that is
+# still the reviewed one is one the fix left as it was (the reviewer's brief says so).
+FIX_ENDED = "fix_ended"
+# How a fix ends with an answer per finding, or a commit.
+FIX_ANSWERED = ("fixed", "replied", "unresolved")
 # On the run of a plain retry of a review after a fix (sy-plain-retry-fresh-review), which was never
 # asked what the fix left open: the blocking findings it raised. They are no count of what is open;
 # the normal review that follows is handed them beside the earlier ones (SY-DEC-049).
@@ -844,7 +849,7 @@ class _Attempt:
         #: person ended says nothing of that, so what an earlier one ended with still stands.
         self.ended_with: int | None = None
         self.open: int | None = None  # blocking findings its last review left open
-        self.fixed = False  # a fix of findings ended since that review
+        self.fixed = False  # a fix ended, with an answer or a commit, since that review
         self.over: bool = False  # that review found no progress
         if before is not None:
             self.ended_with = before.open if before.over else before.ended_with
@@ -1451,6 +1456,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         sent = detail
         if state.name in rules.review and table.version > 8:
             sent = {**detail, "blocking": list(rules.review[state.name])}
+        if tried is not None and tried.fixed and state.name in rules.review:
+            sent = {**sent, FIX_ENDED: True}
         # Its table takes it (sy-red-carries-failure; red-on-base, sy-red-on-base).
         offers = OUTPUT_UNAVAILABLE in state.next or RED_ON_BASE in state.next
         offers = offers or UNREVIEWED in state.next  # the merge adapter checks the review (T2)
@@ -1718,6 +1725,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if not requested:
                     detail["reason"] = question["detail"].get("reason")
                 recorded, last_verdict, reviewed, whole_review = None, None, False, False
+                verdict_of.clear()  # an approval was of the earlier attempt's work and spec
                 handed, failed_on = [], None  # its rounds stay: the build is told of them
                 retries_used.clear()
             if gated and _scope_growth_waived(question, detail, answer, source):
@@ -2213,8 +2221,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     deciders,
                     routes,
                 )
-            if tried is not None and state.owner == EXECUTOR and table.state(after).kind == "work":
-                tried.fixed = True  # what a review after this says is said after a fix
+            if tried is not None and state.name in FIX_MODE_STATES:
+                # What a review after this says is said after a fix: one that answered, or that
+                # stopped with a commit no review saw. One that was interrupted (capacity, a
+                # missing dependency) is none, and neither is a build that takes its place.
+                ended_at = outcome[1].get("head")
+                new = isinstance(ended_at, str) and ended_at != last_verdict
+                stopped_at_new = new and outcome[0] in ("stuck", UNRELATED)
+                tried.fixed = tried.fixed or outcome[0] in FIX_ANSWERED or stopped_at_new
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]

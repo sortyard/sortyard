@@ -351,6 +351,7 @@ export function eventWords(name: string, facts: Readonly<Record<string, unknown>
   if (name === "escalation") {
     if (facts.person_must_answer === true) return "A person was asked.";
     if (facts.need === "model-capacity") return "An operator was told that the model accounts have no room.";
+    if ("attempt_merged" in facts) return "The pull request of an attempt it had left was merged.";
     if ("job_collection_pending" in facts) return "Its Jobs' last results are not collected yet.";
     return "job_cleanup_refused" in facts ? "Its finished Jobs could not be cleaned up." : "It was reported as waiting.";
   }

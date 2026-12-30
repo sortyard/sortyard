@@ -781,26 +781,6 @@ class Items:
                 found.append(kept)
         return found
 
-    def fix_answers(self, tenant: str, item: str) -> dict[str, str]:
-        """Why the item's last fix answered each finding it was handed as it did, in its own
-        words by the finding's key: what a review of a fix that changed nothing checks."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT f.detail->'findings', r.detail->'answers'->'reasons'"
-                " FROM sortyard.item_run AS r JOIN sortyard.item_run AS f"
-                "   ON (f.workspace_id, f.item_id, f.sequence)"
-                "    = (r.workspace_id, r.item_id, r.sequence - 1)"
-                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.from_state = 'fixing'"
-                "   AND r.cause = 'outcome' AND r.sequence > " + _ATTEMPT_BEGAN + ""
-                " ORDER BY r.sequence DESC LIMIT 1",
-                {"w": tenant, "i": item},
-            ).fetchone()
-        if row is None or not isinstance(row[0], list) or not isinstance(row[1], dict):
-            return {}
-        # As the launcher listed them to the fix (`answers`): those with a key, by their place.
-        keys = [str(f["key"]) for f in row[0] if isinstance(f, dict) and f.get("key")]
-        return {keys[int(n)]: str(why) for n, why in row[1].items() if int(n) < len(keys)}
-
     def earlier_attempts(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The item's attempts before the one it is in (SY-DEC-049), oldest first: each one's
         number and every finding its reviews gave, noticed ones too, read from the stay each

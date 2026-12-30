@@ -7339,8 +7339,9 @@ a build entry settles is listed as its open points; this record does not settle 
      that fix is progress: the next fix round goes on by itself with all of them. The same number
      or more, old or new, is none: the attempt is over (`not-closer`, which the workflow gives, not
      the reviewer). None open: the item merges. A fix that leaves the reviewed head as it was is
-     reviewed too, on the fixer's answers. What the plain retry of a refused review finds is no
-     count: it is kept, and the full review that follows it is handed it.
+     reviewed too, by the code alone. A fix that was interrupted (no answer, no commit) is none.
+     What the plain retry of a refused review finds is no count: it is kept, and the full review
+     that follows it is handed it.
   2. The attempt's pull request is closed with one line that says so, its branch kept, and the
      item builds again from the base on a branch of its own (`sy/<item>@a<admission>.<attempt>`).
      That build is given the spec as it is now, every finding of the earlier attempts as data to
@@ -7366,5 +7367,6 @@ a build entry settles is listed as its open points; this record does not settle 
 - **Supersedes:** for items on a table with `attempt-over`, the hold of a review of a fix's diff
   for a person (rule fix-diff-review, SY-DEC-043 amendment T2, and the part of R9's enforcement
   that sends a grave finding open after the fix to a person) and the repeat-finding stop.
-- **To reverse:** adopt a table without `attempt-over` and `not-closer`
-  (`tests/item_states_held.toml` is the one before this), or a new record.
+- **To reverse:** adopt a table without `attempt-over` and `not-closer` (the one before this is
+  `src/sortyard/kernel/item_states.toml` at commit 7b254c258ed95415d25e954708e05390f3454164), or
+  a new record.

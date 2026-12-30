@@ -23,7 +23,7 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import StateTable, load, one_pass_text
+from sortyard.kernel.states import StateTable, load, one_pass_text, shipped_text
 from sortyard.lane.jobs import result_line
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
@@ -319,6 +319,38 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
     for s in stays:
         assert shown(s, "Verdict") == verdicts.get(s["sequence"]), s
     assert all(s["state"] == "reviewing" for s in stays if s["verdict"] is not None)
+
+
+@requires_postgres
+def test_a_fix_that_was_interrupted_ends_no_attempt_and_one_that_answered_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SY-DEC-049: a fix that ran out of capacity gave no answer and no commit, so the review of
+    the head built again after the wait finds the same one open and a fix is sent. That fix answers
+    and changes nothing, the finding is open still, and only then does the item start over."""
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")
+    one = review(A, found("leak", "security"))
+    ran = merged_run(
+        load(shipped_text()),
+        {
+            "building": [{"outcome": "built", "detail": {"head": h}} for h in (A, A, B)],
+            "checking": [green(A), green(A), green(B)],
+            "reviewing": [one, one, one, {"outcome": "approved", "detail": {"head": B}}],
+            "fixing": [
+                {"outcome": "capacity", "detail": {"need": "model-capacity"}},
+                {"outcome": "replied", "detail": {"head": A}},
+            ],
+            "waiting": [{"outcome": "closed"}],
+            "checking-after-fix": [green(A)],
+        },
+    )
+    shown = ("building", "reviewing", "fixing", "waiting", "decision", "merged")
+    stays = sorted(ran["runs"]["items"], key=lambda stay: stay["sequence"])
+    assert [s["state"] for s in stays if s["state"] in shown] == [
+        *("building", "reviewing", "fixing", "waiting"),
+        *("building", "reviewing", "fixing", "reviewing", "decision"),
+        *("building", "reviewing", "merged"),
+    ]
 
 
 # What each review finds, by item: the keys of its blocking findings, review by review, and

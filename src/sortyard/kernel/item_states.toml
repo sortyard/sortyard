@@ -100,9 +100,9 @@
 # only evidence). After each fix, the review says how many findings of a blocking kind (its
 # review.blocking) are open. Fewer than before that fix is progress: fixing again, with every
 # open finding, and no person is asked. The same number or more, old findings or new, is
-# not-closer: the attempt is over. A fix that commits nothing is judged by a review too: it reads
-# the fixer's answers against the head as it is. The decision's attempt-over says what follows,
-# with no person:
+# not-closer: the attempt is over. A fix that commits nothing is judged by a review too, by the
+# code alone. A fix that was interrupted (capacity, a missing dependency) is none. The decision's
+# attempt-over says what follows, with no person:
 #   again   the attempt ended with fewer open than the attempt before it, or is the first:
 #           restart. The pull request is closed with one line saying so, its branch is kept, and
 #           the item builds again from the base on a branch of its own, given every finding of the

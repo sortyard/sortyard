@@ -39,8 +39,6 @@ HELD_OUTCOMES = ("unanswered-after-fix", "result-unreadable")
 UNREADABLE_FALLBACKS = ("result-unreadable", "unanswered-after-fix", "unrunnable")
 #: The owner of a review state.
 REVIEWER_OWNER = "reviewer"
-#: The lifecycle a merged change records, and the outcome that brings it.
-MERGED = "merged"
 FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
@@ -783,10 +781,7 @@ def _check_attempt_over(state: State, states: Mapping[str, State]) -> None:
     """A decision's `attempt-over` (SY-DEC-049) against the rest of the table: it is there exactly
     when a review leads `not-closer` here, `stop` ends the item or waits (never more work: an
     attempt no closer than the last would go round for ever), and `again` does so too or is
-    `restart`, the one answer that starts a new attempt. Nothing merges with a blocking finding
-    open: in such a table only a stay's own `merged` outcome (the merge adapter's, or a merge GitHub
-    shows of a stay a person owns) enters a state that records one, never an answer, a wait's
-    end or a default."""
+    `restart`, the one answer that starts a new attempt. Neither records a merge."""
     brings = [
         s.name for s in states.values() if not s.decision and s.next.get(NOT_CLOSER) == state.name
     ]
@@ -796,28 +791,14 @@ def _check_attempt_over(state: State, states: Mapping[str, State]) -> None:
             f"attempt-over says what follows a review's {NOT_CLOSER}: a decision has it exactly"
             f" when a review leads {NOT_CLOSER} to it",
         )
-    for end in states.values() if state.attempt_over is not None else ():
-        if end.lifecycle != MERGED:
-            continue
-        for other in states.values():
-            fallen = other.default.to if other.default is not None else None
-            if fallen == end.name or any(
-                target == end.name and (other.decision or outcome != MERGED)
-                for outcome, target in other.next.items()
-            ):
-                raise _fail(
-                    end.name,
-                    f"is entered by {other.name!r} other than by the outcome {MERGED!r}:"
-                    " with attempt-over, no answer, wait or default records a merge",
-                )
     for when, answer in (state.attempt_over or {}).items():
         if when == "again" and answer == RESTART:
             continue
         to = states.get(state.next[answer])
-        if to is None or to.kind not in ("terminal", "need"):
+        if to is None or to.kind not in ("terminal", "need") or to.lifecycle == "merged":
             raise _fail(
                 state.name,
-                f"attempt-over: {when} = {answer!r} must end the item or wait"
+                f"attempt-over: {when} = {answer!r} must end the item unmerged or wait"
                 + (f", or be {RESTART!r}" if when == "again" else ""),
             )
 
@@ -1627,4 +1608,4 @@ def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
 
 def merged_states(table: StateTable | None = None) -> list[str]:
     """The states that mean a merged change: the only ones that clear a blocked_by link."""
-    return [s.name for s in (table or shipped()).states.values() if s.lifecycle == MERGED]
+    return [s.name for s in (table or shipped()).states.values() if s.lifecycle == "merged"]

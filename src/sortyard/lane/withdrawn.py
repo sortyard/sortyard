@@ -16,7 +16,8 @@ stays the one that ended it.
 
 The same loop closes the pull request an attempt left when its item started over (SY-DEC-049):
 the record step wrote it to `sortyard.attempt_pull` (migration 0061) with the branch and why, and
-it is closed the same way, with one line that says so. Its branch is kept too.
+it is closed the same way, with one line that says so. Its branch is kept too. One that was merged
+meanwhile put on the base what the new attempt builds again: that is escalated on the item, once.
 """
 
 from __future__ import annotations
@@ -24,8 +25,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
+from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import NOT_CLOSER
 from sortyard.lane.github import GitHub, GitHubError, branch_of
 
@@ -181,6 +184,8 @@ class PullCloser:
                         self._github.comment(token, repository, found.number, said)
                         self._set("commented_at = now()", key)
                     self._github.close_pull(token, repository, found.number)
+                elif found is not None and found.merged:
+                    self._merged(tenant, item, attempt, f"{repository}#{found.number}")
                 self._set("done_at = now(), closed = " + str(open_now).lower(), key)
                 done += 1
             except GitHubError as error:
@@ -189,6 +194,22 @@ class PullCloser:
                 why = type(error).__name__
                 log.warning("the pull request %s of %s left not closed: %s", branch, item, why)
         return done
+
+    def _merged(self, tenant: str, item: str, attempt: int, pull: str) -> None:
+        """Escalate that the pull request of an attempt the item left was merged: one Event per
+        attempt, on the item's stay as it is now, however often it is seen."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sequence, state, reason FROM sortyard.item"
+                " WHERE (workspace_id, id) = (%s, %s)",
+                (tenant, item),
+            ).fetchone()
+        now = datetime.now(UTC).isoformat()
+        stay = {"tenant": tenant, "item": item, "sequence": row[0], "state": row[1]}
+        stay |= {"reason": row[2], "entered_at": now, "cause": "escalation"}
+        said = f"attempt {attempt} was left, but its pull request {pull} was merged"
+        episode = f"attempt-merged:{item}:{attempt}"
+        Ledger(self._connect).escalate(stay, {"attempt_merged": said}, episode)
 
     def _set(self, what: str, key: tuple[Any, ...]) -> None:
         with self._connect() as conn:

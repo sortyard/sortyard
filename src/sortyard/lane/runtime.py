@@ -246,7 +246,10 @@ def leave_attempt(
     if not conn.execute("SELECT to_regclass('sortyard.attempt_pull') IS NOT NULL").fetchone()[0]:  # type: ignore[index]
         return
     detail = transition["detail"]
-    why = detail.get("reason") or "a person asked to start over"
+    # Published on the pull request, so only text of our own: of a `not-closer` its counts, which
+    # the workflow wrote, and for all else one sentence, whatever its reason quotes.
+    counted = transition["decision"]["question"]["outcome"] == states.NOT_CLOSER
+    why = (detail.get("reason") if counted else None) or "a new attempt was asked for"
     ended = int(detail[START_OVER]) - 1
     key = [transition["tenant"], transition["item"], ended]
     conn.execute(_ATTEMPT_LEFT, [*key, spec.repository, branch, str(why)])
@@ -584,7 +587,6 @@ def build(
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
         fix_rounds=getattr(items, "fix_rounds", None),
-        fix_answers=getattr(items, "fix_answers", None),
         earlier_attempts=getattr(items, "earlier_attempts", None),
         scope_growth=getattr(items, "last_scope_growth", None),
         scope_accepted=getattr(items, "scope_accepted", None),
