@@ -2195,7 +2195,7 @@ PRINTED = frozenset(
         "check_output",
         "fixer_output",
         "base_output",
-        "review_reason",  # a person-only delivery stop's reviewer prose (getItemFindings alone)
+        "review_reason",  # a person-only delivery stop's reviewer prose
     }
 )
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
@@ -2832,12 +2832,14 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 DISPOSITIONS = ("accepted", "revise", "unaccepted")
+#: What stands for a delivery review's reason: that it gave one, never its words (R7).
+REASON_WITHHELD = "withheld (a reviewer's words)"
 
 
 def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[str, Any]]:
     """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7): each review stay's
-    committed disposition and its reason, the reviewer's prose, served here alone, through the
-    one masking every item read uses (`_masked`), numbered on from the item's other rounds."""
+    committed disposition and, where it gave a reason, that it did (`REASON_WITHHELD`): the
+    reviewer's prose is served by no read. Numbered on from the item's other rounds."""
     found: list[dict[str, Any]] = []
     for n, row in enumerate(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
@@ -2854,11 +2856,11 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
             "findings": [],
             "open": None,
         }
-        # A person-only stop's reason is its fixed status message; the reviewer's prose is
-        # kept under `review_reason` (sortyard.lane.worker.REVIEW_REASON) for this read alone.
+        # A person-only stop keeps the reviewer's prose under `review_reason`
+        # (sortyard.lane.worker.REVIEW_REASON).
         reason = detail.get("review_reason") or detail.get("reason")
         if isinstance(reason, str) and reason:
-            entry["reason"] = _masked(reason[:1000])
+            entry["reason"] = REASON_WITHHELD
         found.append({"round": after + len(found) + 1, **entry})
     return found
 
