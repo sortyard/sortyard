@@ -77,6 +77,11 @@ def run(argv: list[str], cwd: pathlib.Path, env: dict[str, str], seconds: int) -
     return done.returncode, done.stdout + done.stderr
 
 
+def broke(out: str) -> bool:
+    """Whether the parallel runner itself broke down, which exits 1 as a failing test does."""
+    return "Different tests were collected" in out or "crashed while running" in out
+
+
 def last(text: str) -> str:
     return (text.strip().splitlines() or [""])[-1][:200]
 
@@ -148,12 +153,16 @@ def _pytests(
     return _verdicts(
         files,
         lambda path: run(
-            [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", path],
+            # In parallel, one process per core, as the test jobs run: one test after another, a
+            # change to a dozen large files does not end within the job's limit.
+            [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "auto", path],
             tree,
             env,
             RUN_SECONDS,
         ),
-        lambda path, code, out: code == 1 or (code == 2 and f"ERROR collecting {path}" in out),
+        lambda path, code, out: (
+            (code in (1, 2) and f"ERROR collecting {path}" in out) or (code == 1 and not broke(out))
+        ),
         base,
         said,
     )
