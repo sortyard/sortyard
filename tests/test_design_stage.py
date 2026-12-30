@@ -891,11 +891,11 @@ def test_a_revise_goes_back_to_drafting_once_then_a_person(tmp_path: pathlib.Pat
             # The second draft's brief has it, under the labelled data section only.
             data = text.split("Review as data", 1)
             assert REVISE_MEMO["reason"] not in data[0] and REVISE_MEMO["reason"] in data[1]
-            # R7: the reviewer's prose is read through the item's findings path.
+            # R7: the findings path says each review gave a reason, never the reason.
             found = w.api.ws("GET", "/items/MEMO-3/findings", "viewer").body["rounds"]
             delivery = [r for r in found if r["kind"] == "delivery-review"]
             assert [r["verdict"] for r in delivery] == ["revise", "unaccepted"], found
-            assert all(REVISE_MEMO["reason"] in r["reason"] for r in delivery)
+            assert all(r["reason"] == "withheld (a reviewer's words)" for r in delivery), found
             # R7: the person-only stop says a fixed status message, never the reviewer's prose:
             # listItemRuns serves the closed review run's `waiting`, and nothing of the prose.
             runs = w.api.ws("GET", "/items/MEMO-3/runs", "viewer").body["items"]
@@ -1084,7 +1084,7 @@ def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted(
     assert got is not None and got["outcome"] == "revise" and "person_only" not in got["detail"]
     assert REVISE_MEMO["reason"] not in json.dumps(written)  # the spec keeps no prose (R7)
     assert written[-1]["review"] == {"disposition": "revise", "dispatch": 3, "asked": "revise"}
-    assert got["detail"]["reason"] == REVISE_MEMO["reason"]  # the stay's, the findings path's
+    assert got["detail"]["reason"] == REVISE_MEMO["reason"]  # the stay's, for the next brief
     drafted = {"outcome": "drafted", "detail": {"head": "a" * 40, "deliverable": MEMO}}
     assert launcher._noncode_stop(_stay("drafting", 4), "job", drafted) is not None
     assert written[-1]["round"] == 2
@@ -1092,7 +1092,7 @@ def test_each_review_disposition_is_committed_and_a_second_revise_is_unaccepted(
     assert got is not None and got["outcome"] == "unaccepted", got
     assert got["detail"]["person_only"] is True
     # R7: the person-only stop's reason (its run's `waiting`) is the fixed status message; the
-    # reviewer's prose is kept for the findings path alone, under a key every read withholds.
+    # reviewer's prose is kept under a key every read withholds.
     assert got["detail"]["reason"] == DELIVERY_PERSON
     assert got["detail"]["review_reason"] == REVISE_MEMO["reason"]
     assert written[-1]["review"]["disposition"] == "unaccepted"

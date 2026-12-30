@@ -3405,7 +3405,7 @@ def spec_digest(spec: Mapping[str, Any]) -> str:
 #: which no redaction withholds, so it is this fixed status message alone (R7).
 DELIVERY_PERSON = "the delivery review asked for a person: see the item's findings"
 #: Where a person-only delivery stop keeps the reviewer's prose: withheld by every item read
-#: (`api.handlers.PRINTED`) and served only by the item's findings path (getItemFindings).
+#: (`api.handlers.PRINTED`); getItemFindings says only that there is one.
 REVIEW_REASON = "review_reason"
 
 
@@ -3413,7 +3413,7 @@ def _disposed(review: Mapping[str, Any], detail: Mapping[str, Any]) -> Payload:
     """A delivery review's committed disposition as its stay's outcome, with its evidence: a
     second revise (`asked` revise, disposed unaccepted) is marked person-only (CASE 6, R9), and
     its reason is the fixed `DELIVERY_PERSON`, never the reviewer's prose (R7), which it keeps
-    under `REVIEW_REASON` for the findings path alone."""
+    under `REVIEW_REASON`, which every read withholds."""
     said = {**dict(detail), "dispatch": review.get("dispatch")}
     said["disposition"] = str(review.get("disposition"))  # what getItemFindings lists (R7)
     if isinstance(said.get("reason"), str):  # the reviewer's prose, the stay's alone (R7)
@@ -4976,8 +4976,8 @@ class Launcher:
             if outcome == REVISE and int(earlier.get("round") or 1) >= 2:
                 disposition = "unaccepted"  # a second revise: the person's stop (CASE 6)
             # The spec keeps the disposition and the dispatch reference alone (R7): the
-            # reviewer's prose stays on the stay's detail, served only through the item's
-            # redacted findings path (getItemFindings) and the revision brief's data section.
+            # reviewer's prose stays on the stay's detail, which no read serves, and goes to
+            # the author in the revision brief's data section alone.
             review = {"disposition": disposition, "dispatch": dispatch, "asked": outcome}
             stamped = {**earlier, "review": review}
             if disposition == states.ACCEPTED:
