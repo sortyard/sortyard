@@ -5,6 +5,7 @@ The conductor's entry point was removed with the shadow conductor (SY-DEC-027)."
 from __future__ import annotations
 
 import importlib
+import json
 import pathlib
 import tomllib
 
@@ -62,3 +63,17 @@ def test_stub_service_runs_one_cycle_and_exits_cleanly(
     with caplog.at_level("INFO"):
         assert module.main(["--once"]) == 0
     assert f"{name}: stub service started" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "outage"),
+    [("operational", False), ("degraded_performance", False), ("partial_outage", True)],
+)
+def test_only_a_real_outage_of_actions_counts_as_one(
+    tmp_path: pathlib.Path, status: str, outage: bool
+) -> None:
+    from sortyard.services.ci_status import github_actions_outage
+
+    page = tmp_path / "components.json"
+    page.write_text(json.dumps({"components": [{"name": "Actions", "status": status}]}))
+    assert github_actions_outage(page.as_uri()) is outage
