@@ -21,7 +21,7 @@ PYPROJECT = """[project]
 name = "app"
 version = "0"
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pytest-xdist"]
 [tool.setuptools.packages.find]
 where = ["src"]
 """
