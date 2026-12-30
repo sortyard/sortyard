@@ -789,6 +789,10 @@ console_refusal() {
         return 0
     fi
     state=$(namespace_state "$NAMESPACE") || exit 1
+    if [[ $state == absent ]]; then
+        echo "there is no namespace $NAMESPACE in $CONTEXT: is the replica up? (./replica/replica.sh up)"
+        return 0
+    fi
     owns_namespace local "" "$state" ||
         echo "namespace $NAMESPACE in $CONTEXT is not a replica that up made on a kind cluster of its own, but in an existing cluster (for one with a console: SORTYARD_REPLICA_CLUSTER=<new name> ./replica/replica.sh up)"
 }
