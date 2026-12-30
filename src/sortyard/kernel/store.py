@@ -362,6 +362,17 @@ def legacy_branch(item: str) -> str:
 #: on the run aliased `{a}`: the one place every read of that acceptance goes through.
 _SCOPE_ACCEPTED_RUN = "{a}.cause = 'decision' AND {a}.detail ? 'scope_accepted'"
 
+#: A stay a review's verdict sent the item to, as an SQL condition on the run aliased `r` and its
+#: event `e`: approved, findings, or a hold of a fix's diff. A table that does not take
+#: unanswered-after-fix records that hold as another outcome (unrunnable), so there it is told by
+#: its rule; one that names no finding (its report was cut) leaves the earlier ones to check.
+_VERDICT_RUN = (
+    "r.from_state = 'reviewing' AND r.cause = 'outcome'"
+    " AND (e.doc->'facts'->>'outcome' IN ('approved', 'findings', 'unanswered-after-fix')"
+    f"  OR (r.detail->>'rule' = '{FIX_DIFF_RULE}'"
+    "    AND jsonb_path_exists(r.detail, '$.findings[*].key')))"
+)
+
 
 # Whether the ejection a merge_queue_head row `q` answered is spent: the item has entered a
 # checking stay since (migration 0053), so its head went back through its checks.
@@ -705,8 +716,9 @@ class Items:
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The findings the item's last review sent to a fix (key, kind, text), as the ledger
         recorded that transition: what a review of the fix's diff checks the fix answers (rule
-        fix-diff-review). A review that rule held counts: a person's direct sends its held
-        findings to the fix, so the review after that fix checks those. Empty when no review
+        fix-diff-review). A review that rule held counts, whatever outcome the item's table takes
+        the hold by (`_VERDICT_RUN`): a person's direct, change-spec, re-scope or relink sends its
+        held findings to the fix, so the review after that fix checks those. Empty when no review
         sent findings to a fix, or when the last verdict was an approval (commits after it are
         no fix: their review is an ordinary one). Empty too when a person's accepting answer at
         a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
@@ -718,9 +730,7 @@ class Items:
                 "  FROM sortyard.item_run AS r"
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
                 "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
-                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
-                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
-                "  'unanswered-after-fix')"
+                "    AND " + _VERDICT_RUN + ""
                 "  UNION ALL"
                 "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
@@ -781,9 +791,7 @@ class Items:
                 "  SELECT r.sequence, false AS accepted FROM sortyard.item_run AS r"
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
                 "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
-                "    AND r.from_state = 'reviewing' AND r.cause = 'outcome'"
-                "    AND e.doc->'facts'->>'outcome' IN ('approved', 'findings',"
-                "  'unanswered-after-fix')"
+                "    AND " + _VERDICT_RUN + ""
                 "  UNION ALL"
                 "  SELECT s.sequence, true FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"

@@ -1530,7 +1530,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 source, chosen = next(c for c in candidates if _is_answer(c[1], state))
             answer: str = chosen["answer"]
             reverse: str = chosen["reverse"]
-            with_held = False  # goes on with a held review's findings, for the fix to answer
+            to_fix = False  # an answer that takes a held review's findings to the fix itself
             # The question as a repetition compares it: an @ended reply's reason is for the
             # person to read, not a different question (two failures with other messages are
             # the same question asked again).
@@ -1609,7 +1609,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # person. Without them the fix had only the person's summary of one instance
                     # (12-08, two items each needed a second person round for a narrower re-raise).
                     detail["findings"] = held_found
-                    with_held = True
+                    # A direct goes where the table sends it, as it did before the others were
+                    # marked (a recorded one replays alike); the others always to the fix.
+                    to_fix = answer != DIRECT
                 elif "finding" in detail and handed and _asked_outcome(question) == UNKNOWN_NEED:
                     # A need the lane file does not declare stopped the work (G3), perhaps a fix
                     # of a review's findings: a person's words go on with every finding the last
@@ -1664,8 +1666,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 },
             }
             back = origin if origin is not None else table.state(table.initial)
-            if target == ASKED and with_held:
-                # A relink's: the held findings are the fix's, not the review's that held them.
+            if to_fix:  # wherever the table sends the answer: the held findings are the fix's
                 target = FIX
             if target == ASKED:
                 # Back to the state of the question a person answers (D3): the one the

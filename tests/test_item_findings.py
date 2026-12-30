@@ -319,17 +319,29 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
 
 
 @requires_postgres
-@pytest.mark.parametrize("answer", ["direct", "change-spec", "relink"])
+@pytest.mark.parametrize(
+    ("answer", "before"),
+    [("direct", False), ("change-spec", False), ("change-spec", True), ("relink", False)],
+)
 def test_a_persons_answer_to_a_held_review_hands_the_fix_every_held_finding(
-    tmp_path: pathlib.Path, answer: str
+    tmp_path: pathlib.Path, answer: str, before: bool
 ) -> None:
     """sy-change-spec-keeps-findings: a review of a fix's diff holds a security finding. A
     change-spec or a relink hands it to the next fix exactly as a direct does, its reply says how
-    many findings go with it, and the review of that fix checks them."""
-    # The shipped table, which lists no relink for a held review, as a project that adds it.
+    many findings go with it, and the review of that fix checks them: also on a table from
+    `before` unanswered-after-fix, which takes the hold as unrunnable, and wherever the table
+    sends a relink."""
+    # The shipped table, which lists no relink for a held review, as a project that adds it and
+    # sends it back to where the decision came from.
     listed = 'unanswered-after-fix = ["direct", '
     assert one_pass_text().count(listed) == 1
     table = one_pass_text().replace(listed, listed + '"relink", ')
+    assert table.count('relink = "@asked"') == 1
+    table = table.replace('relink = "@asked"', 'relink = "@origin"')
+    if before:
+        for named in (', unanswered-after-fix = "decision"', ', "unanswered-after-fix"'):
+            assert named in table
+            table = table.replace(named, "")
     brings: dict[str, dict[str, Any]] = {
         "change-spec": {"spec": spec("it counts to eleven")},
         "relink": {"blocked_by": []},
