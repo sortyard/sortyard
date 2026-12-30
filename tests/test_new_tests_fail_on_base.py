@@ -21,7 +21,7 @@ PYPROJECT = """[project]
 name = "app"
 version = "0"
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pytest-xdist"]
 [tool.setuptools.packages.find]
 where = ["src"]
 """
@@ -149,6 +149,19 @@ def test_a_test_file_that_collects_nothing_on_the_base_proves_nothing(
     )
     status, said = judge(repo, base)
     assert status == 1 and "gives no failure (exit 5)" in said, said
+
+
+def test_a_parallel_runner_that_breaks_down_proves_nothing(tmp_path: pathlib.Path) -> None:
+    repo, base = repo_with_base(tmp_path)
+    change(
+        repo,
+        {
+            "src/app/greet.py": "def greet(name):\n    return 'hey ' + name\n",
+            "tests/test_crash.py": "import os\n\n\ndef test_a():\n    os.abort()\n",
+        },
+    )
+    status, said = judge(repo, base)
+    assert status == 1 and "gives no failure (exit 1)" in said, said
 
 
 def test_a_deletion_of_code_is_held_and_a_contract_stays_the_bases(tmp_path: pathlib.Path) -> None:
