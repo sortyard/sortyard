@@ -148,7 +148,9 @@ def _pytests(
     return _verdicts(
         files,
         lambda path: run(
-            [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", path],
+            # In parallel, one process per core, as the test jobs run: one test after another, a
+            # change to a dozen large files does not end within the job's limit.
+            [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "auto", path],
             tree,
             env,
             RUN_SECONDS,
