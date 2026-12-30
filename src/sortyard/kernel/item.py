@@ -572,6 +572,15 @@ BASE_MERGED_FROM = "base_merged_from"
 FINDINGS_SAID = 128 * 1024
 
 
+def _cut(said: str, bound: int) -> str:
+    """`said` in at most `bound` characters. When that cuts it, its last unbroken word is left out:
+    a part of a credential is one no redaction knows any more (R7)."""
+    if len(said) <= bound:
+        return said
+    words = said[:bound].rsplit(None, 1)
+    return words[0] if len(words) == 2 else ""
+
+
 def _findings_said(detail: Mapping[str, Any], history: list[dict[str, Any]]) -> str:
     """A review's findings as the round before it records them: every one whole, never cut (a
     list cut part way reads as the whole list). When the rounds already quote `FINDINGS_SAID`
@@ -2110,7 +2119,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             elif history and "finding" in detail and "finding" not in history[-1]:
                 # What failed after the round: a check's output, or a review's findings.
                 output = detail.get("output")
-                said = str(output)[: rules.said] if output else _findings_said(detail, history)
+                said = _cut(str(output), rules.said) if output else _findings_said(detail, history)
                 history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
             # An outcome that left this head as it was, for a state. An unrelated-failure answer

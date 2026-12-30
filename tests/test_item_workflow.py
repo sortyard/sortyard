@@ -2418,7 +2418,8 @@ def test_a_fix_answering_stuck_goes_to_a_decision_with_its_reason_and_no_change_
 def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_each() -> None:
     """SY-DEC-034: a fix's call lists each earlier build and fix round (its outcome and head)
     with the finding after it and the failing check's output, or a review's findings."""
-    red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 3000}}
+    said = "E" * 980 + "\nghp_" + "Z" * 36  # the bound falls inside the token
+    red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": said}}
     fakes = Fakes(
         script={
             "building": [{"outcome": "built", "detail": {"head": "a" * 64}}],
@@ -2435,7 +2436,7 @@ def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_ea
     assert asyncio.run(scenario())["state"] == "merged"
     first_fix, second_fix = fakes.calls_for("fixing")
     built = {"state": "building", "outcome": "built", "head": "a" * 64}
-    after = {"finding": "checks failed: test", "output": "E" * 1000}  # bounded
+    after = {"finding": "checks failed: test", "output": "E" * 980}  # bounded, no part of a word
     assert first_fix["history"] == [{**built, **after}]  # a sha256-length head, kept whole
     assert "start" not in first_fix["history"][0]  # the first round began from the base
     assert second_fix["history"][0] == {**built, **after}
@@ -2887,7 +2888,7 @@ def test_the_rounds_a_build_carries_stay_bounded_by_keep_and_said() -> None:
         ("fixing-checks", "stuck"),
     ]
     assert second["history"][1]["reason"] == "r" * 12
-    assert second["history"][0]["output"] == "E" * 12
+    assert second["history"][0]["output"] == ""  # one word longer than that: left out
     # The rebuild ends a third round, checked red: its fix sees only the last two.
     _, fix = fakes.calls_for("fixing-checks")
     assert [(r["state"], r["outcome"]) for r in fix["history"]] == [

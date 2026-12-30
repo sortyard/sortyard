@@ -178,6 +178,16 @@ def test_a_persons_inputs_on_the_timeline_are_kept_whole_and_masked() -> None:
 def test_a_quoted_or_keyed_credential_is_masked_whole() -> None:
     masked = handlers._masked({f"k-{GHP}": f"run {QUOTED} then", "x": "TOKEN='a b c'"})
     assert not leaked(masked) and "a b c" not in json.dumps(masked)
+    # Escaped, a newline is a backslash and an `n` right before the token: a check's output that
+    # was cut and no longer parses, and a finding that quotes a line of JSON.
+    jwt = ".".join(["eyJ" + "a" * 12, "b" * 12, "c" * 12])
+    said = f"ran:\n{GHP}\n{PAT}\n{AWS}\n{jwt}\nBearer {OPAQUE}\n{DB}\nnext\ttask\nend"
+    cut = str({"checks": [{"log": said}]})[:-4]
+    for text in (said, cut, f"the log holds {json.dumps({'log': said})}"):
+        shown = redaction.masked(text)
+        assert not leaked(shown) and jwt not in shown, shown
+    words = json.dumps("the token\nsecretary\tbearer\nrisk-assessment-of-the-new-release\rsystem")
+    assert redaction.masked(words) == words  # ordinary words after an escape stay
 
 
 @requires_postgres

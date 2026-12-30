@@ -21,17 +21,27 @@ MASK = "***"
 # A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
 # run of name or token characters starts only where the run starts (the lookbehinds) and does not
 # give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
+# In quoted or escaped text (a line of JSON, a dict Python wrote) a newline is a backslash and an
+# `n`, which stands against the word after it: a word begins right after such an escape too.
+_ESCAPED = r"(?<=\\[abfnrtv])"
+_WORD = rf"(?:\b|{_ESCAPED})"
+# The same for a run of name or token characters, which starts only where the run does.
+_TOKEN_RUN = rf"(?:(?<![A-Za-z0-9_-])|{_ESCAPED})"
+_NAME_RUN = rf"(?:(?<![A-Za-z0-9_.-])|{_ESCAPED})"
 _CREDENTIAL_TEXT = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
+    _WORD
+    + r"(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
     r"|sy[a-z]?_[A-Za-z0-9_-]{20,}+|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
+    r"|" + _TOKEN_RUN + r"eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
     re.DOTALL,
 )
 _CREDENTIAL_PAIR = re.compile(
-    r"(?i)(\bauthorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
-    r"|(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
+    r"(?i)(" + _WORD + r"authorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
+    r"|" + _WORD + r"(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
+    r"|"
+    + _NAME_RUN
+    + r"(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
     r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+)"
     r"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|[^\s\"',;&]++)"
 )
