@@ -7338,18 +7338,23 @@ a build entry settles is listed as its open points; this record does not settle 
   1. After each fix the review says which findings are open. Fewer of a blocking kind than before
      that fix is progress: the next fix round goes on by itself with all of them. The same number
      or more, old or new, is none: the attempt is over (`not-closer`, which the workflow gives, not
-     the reviewer). None open: the item merges. A fix that leaves the reviewed head as it was with
-     blocking findings open is no progress either.
+     the reviewer). None open: the item merges. A fix that leaves the reviewed head as it was is
+     reviewed too, on the fixer's answers. What the plain retry of a refused review finds is no
+     count: it is kept, and the full review that follows it is handed it.
   2. The attempt's pull request is closed with one line that says so, its branch kept, and the
      item builds again from the base on a branch of its own (`sy/<item>@a<admission>.<attempt>`).
      That build is given the spec as it is now, every finding of the earlier attempts as data to
      design for (R8), and the instruction to make a smaller change that has no room for them.
+     The findings are read from the item's record when the brief is written, masked, and cut to
+     the room the brief has with the number left out said (R7, R9).
   3. A later attempt that ends with no fewer blocking findings open than the one before it ended
      with is withdrawn by the table with that as its reason. Its slot goes to the next item, and
      one entry (`not-closer`) stands in the Inbox until an item that `replaces` it is admitted.
   4. No finding is waived, and nothing merges with a blocking one open.
   5. A person can start an item over at any time (`restart`), with a new `spec` or `outcome` or
-     without: the same as 2.
+     without: the same as 2. The new spec is written with the start of the attempt, so a request
+     the workflow does not grant changes nothing. An attempt a person ended is not compared with
+     in 3.
   6. Both are data in the state table: the kinds that block (`review = { blocking = [...] }`) and
      what follows (`attempt-over = { again = "restart", stop = "withdraw" }` on the decision). A
      table that lists `not-closer` under `not-by-table` puts it to a person instead. No code holds

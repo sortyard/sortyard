@@ -7,7 +7,7 @@ import { Loading } from "../components/ui/loading";
 import { Time } from "../components/ui/time";
 import { useKeptRead } from "../shell/frame-reads";
 import { PageLink } from "../shell/NotFound";
-import { stopCause } from "../items/api";
+import { stopCause, underWay } from "../items/api";
 import { itemPath } from "../shell/routes";
 import { ApiError, type Session } from "../shell/session";
 import { answerWords, causeWords, defaultWords, durationOf, exactTime, heldWords, questionWords, stateWords } from "../words";
@@ -213,8 +213,8 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const earlier = hasText(draft) && draft.stay !== item.entered_at;
   const moved = refusedAsMoved || earlier;
   const canType = asking && mayAnswer && !waitingFor;
-  // While it is in work a person may start it over, with a new spec or the one it has (SY-DEC-049).
-  const mayStartOver = !asking && item.state_kind === "work" && (session.role === "admin" || session.role === "operator");
+  // Until it ends a person may start it over, with a new spec or the one it has (SY-DEC-049).
+  const mayStartOver = underWay(item, runs) && (session.role === "admin" || session.role === "operator");
   // What was typed for an answer that has no field now.
   const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && (earlier || !(mayStartOver ? a === "restart" : canType && answers.includes(a))));
   const need = (item.detail.question as { detail?: { needs?: unknown } } | undefined)?.detail?.needs;
@@ -336,6 +336,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             ) : (
               form(answers)
             )}
+            {mayStartOver && answers.length === 0 && !waitingFor && !earlier && form(["restart"])}
           </Section>
         </>
       ) : (

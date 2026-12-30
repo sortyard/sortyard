@@ -105,7 +105,7 @@ PERSON_ONLY_MARK = "person_only"
 #: the try before (sy-command-restart-from-results): on the request, and on the stay it leads to.
 FRESH = "fresh"
 #: What a restart's request leaves on the stay it leads to beside the restart itself.
-RESTARTS_WITH = ("answered", FRESH, "input_version")
+RESTARTS_WITH = ("answered", FRESH)
 
 
 def person_only(question: Mapping[str, Any]) -> bool:
@@ -239,11 +239,11 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     if not isinstance(request, Mapping) or request.get("via") != CHECKED:
         return None
     if answer == RESTART:  # a build from the base: none of the branch's work goes on
-        brought = {k: request[k] for k in (FRESH, "input_version") if request.get(k) is not None}
+        fresh = {FRESH: True} if request.get(FRESH) is True else {}
         return {
             "answered": {"answer": answer, "request": request.get("id")},
             "restart": True,
-            **brought,
+            **fresh,
         }
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held

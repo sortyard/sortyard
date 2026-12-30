@@ -168,6 +168,8 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   let who = { id: "ada", role: "operator" };
   let moved = false;
   let asksFail = false;
+  // Whether "big" waits for model capacity: listed as an ask that takes no answer.
+  let waits = false;
   // The stay "big" asks in, how many asks its project reports, and what its next read of them waits for.
   let stay = asked;
   let p2Asks = 1;
@@ -198,6 +200,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
       if (id === "big") {
         p2Reads++;
         open.stay_entered_at = stay;
+        if (waits) return Response.json({ asks: [{ ...open, state: "waiting", acting: undefined, answers: [] }] });
         await held;
       }
       return Response.json({ asks: moved && id === "big" ? [] : [open] });
@@ -216,7 +219,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     }
     if (path === "/items/big/requests") return Response.json({ items: requests });
     if (path === "/items/big") {
-      const now = moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: stay, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
+      const now = waits ? { state: "waiting", state_kind: "need", owner: "need", entered_at: stay, stop: null } : moved ? { state: "building", state_kind: "work", owner: "executor", entered_at: ago(1), stop: null } : { state: "escalated", state_kind: "need", owner: "person", entered_at: stay, stop: { phase: "building", log: null, workflow: {}, fired: { cause: "outcome", outcome: "stuck" } } };
       return Response.json({ ...ITEM_FIXTURE.getItem, id: "big", project_id: "p2", title: ASKS.p2.title, question: { cause: "stuck", answers: ASKS.p2.answers }, ...now });
     }
     if (path === "/items/big/runs")
@@ -279,7 +282,15 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await screen.findByRole("region", { name: "What stopped" })).toBeTruthy();
   for (const name of ["Give direction", "Start over", "Wait"]) expect(screen.queryByRole("button", { name })).toBeNull();
 
-  // Nor is a button offered while who is asked cannot be read.
+  // An attempt that waits for something else than an answer can be started over.
+  who = { id: "ada", role: "operator" };
+  waits = true;
+  load();
+  expect(await screen.findByText(/^There is nothing to choose here/)).toBeTruthy();
+  expect(within(await screen.findByRole("form", { name: "Answer" })).getAllByRole("button").map((b) => b.textContent)).toEqual(["Start over"]);
+  waits = false;
+
+  // No button is offered while who is asked cannot be read.
   who = { id: "ada", role: "operator" };
   asksFail = true;
   load();

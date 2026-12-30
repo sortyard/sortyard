@@ -9,7 +9,7 @@ import { useRead } from "../shell/frame-reads";
 import { askPath, itemPath, type ItemTab } from "../shell/routes";
 import { ApiError, Unauthorized, canRead, type Session } from "../shell/session";
 import { causeWords, exactTime, stateWords, timeLeft, type Tone } from "../words";
-import { askOf, getItem, getItemTimeline, listItemRuns, type Item, type Run, type Timeline as TimelineAnswer } from "./api";
+import { askOf, getItem, getItemTimeline, listItemRuns, underWay, type Item, type Run, type Timeline as TimelineAnswer } from "./api";
 import { Ask } from "./Ask";
 import { Failed } from "./Failed";
 import { LogTab } from "./LogTab";
@@ -84,7 +84,7 @@ function Header({ item, runs, now, tab, mayAnswer, onOpen }: { item: Item; runs:
           <PageLink path={itemPath(item.id, "ask")} onOpen={onOpen}>{mayAnswer ? "Answer" : "See the question"}</PageLink>
         </div>
       )}
-      {!ask && mayAnswer && item.state_kind === "work" && <PageLink path={askPath(item.id)} onOpen={onOpen} className="self-start">Start over</PageLink>}
+      {mayAnswer && underWay(item, runs.value ?? []) && <PageLink path={askPath(item.id)} onOpen={onOpen} className="self-start">Start over</PageLink>}
       <dl className="flex flex-col gap-x-6 text-sm md:flex-row md:flex-wrap md:items-center">
         <Fact label="Item"><span className="font-mono"><InertText value={item.id} /></span></Fact>
         <Fact label="Project"><InertText value={item.project_id} /></Fact>

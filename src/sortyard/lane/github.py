@@ -70,7 +70,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, ClassVar, Protocol, TypeVar
@@ -1244,19 +1244,30 @@ class PushAdapter:
                 raise
 
     def look(
-        self, adapter: _Adapter, call: Payload, target: Target, *, title: str, body: str
+        self,
+        adapter: _Adapter,
+        call: Payload,
+        target: Target,
+        *,
+        title: str,
+        body: str,
+        held: Callable[[], AbstractContextManager[Any]] = lambda: nullcontext(True),
     ) -> Observation:
         """The adapter's look at the stay, and when it found no pull request for the item's
         branch, one opened for it: the stay waits for the next look. When GitHub refuses to open
         one (no such branch, no permission: `refused`), the stay ends now, by its table's failure
         route, with a reason naming the missing pull request; it never waits out its limit for
-        one. An answer that may pass (none, a 5xx, a rate limit) waits for the next look."""
+        one. An answer that may pass (none, a 5xx, a rate limit) waits for the next look.
+        ``held`` holds the stay open around the opening; one the item has left opens none."""
         seen = adapter.observe(call)
         branch = seen.detail.get(NO_PULL)
         if seen.outcome is not None or not isinstance(branch, str):
             return seen
         try:
-            self.ensure(target.repository, branch, base=target.base, title=title, body=body)
+            with held() as open_now:
+                if not open_now:
+                    return _waiting("the item has left this stay", **{NO_PULL: branch})
+                self.ensure(target.repository, branch, base=target.base, title=title, body=body)
         except GitHubError as error:
             if not refused(error):
                 return _waiting(

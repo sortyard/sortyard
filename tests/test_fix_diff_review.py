@@ -32,23 +32,18 @@ from sortyard.kernel.states import (
     design_stage_text,
     errors,
     load,
-    shipped,
-    shipped_text,
 )
 from sortyard.report import exit_report
 from tests.api_harness import WS
-from tests.old_tables import HELD_TEXT
+from tests.old_tables import HELD_TEXT, held_table
 from tests.pg import requires_postgres
 from tests.runtime_harness import CHECK, REPO, Service, World, drive, spec, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
-pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep
-
 ENDED = {"merged", "escalated", "withdrawn"}
-# The table shipped before SY-DEC-049, which has no auto-direct (sy-fix-diff-hold-auto-direct): a
-# person at the
-# first hold of a fix's diff review (CASE 5: as before).
+# The table shipped before SY-DEC-049, which items under way keep. It has no auto-direct
+# (sy-fix-diff-hold-auto-direct): a person at the first hold of a fix's diff review (CASE 5).
 BEFORE_AUTO = HELD_TEXT
 AUTO_DIRECT = 'auto-direct = ["unanswered-after-fix"]\n'
 _ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
@@ -57,7 +52,7 @@ _ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
 def with_auto_direct(text: str | None = None) -> str:
     """A project's own table that turns auto-direct on: the shipped one (or `text`) at rules
     level 10, its decision state naming unanswered-after-fix. Off in every shipped table."""
-    text = shipped_text() if text is None else text
+    text = HELD_TEXT if text is None else text
     assert text.count("\nversion = 9\n") == 1 and text.count(_ALWAYS) == 1
     return text.replace("\nversion = 9\n", "\nversion = 10\n").replace(
         _ALWAYS, _ALWAYS + AUTO_DIRECT
@@ -1146,7 +1141,7 @@ def test_a_recheck_that_goes_red_is_still_reviewed_whole_after_the_checks_are_fi
     """The lead's new head fails a check: the fix of the checks and its way back to the checks
     keep the recheck, so the repaired head's review is a full one (no `since`), on that head."""
     fakes = _recheck_through(
-        shipped(),
+        held_table(),
         {
             "checking": [
                 {"outcome": "red", "detail": {"head": LEAD, "finding": "lint"}},
@@ -1240,7 +1235,7 @@ def test_recheck_is_offered_only_when_the_decision_a_request_is_put_to_routes_it
     """A request is put to the decision state whose name sorts first (`request_decision`), in
     whatever order the table has its states: recheck is offered for unanswered-after-fix only
     when that decision routes it, whatever another one routes."""
-    table = shipped()
+    table = held_table()
     decision = table.states["decision"]
     no_route = replace(
         decision,
@@ -1954,7 +1949,7 @@ def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_f
 
 def _approved_to_checks() -> str:
     """The shipped table with reviewing's approved outcome sent to checking-after-fix."""
-    text = shipped_text()
+    text = HELD_TEXT
     at = text.index("[states.reviewing]\n")
     route = 'next = { approved = "merging", '
     end = text.index(route, at)
@@ -1974,7 +1969,7 @@ def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_
     approves, the head is checked and fails, and the fix rounds after it add nothing: the next
     review of a fix's diff is told of no growth. CASE 2 (shipped): the same sequence, as today (the
     approved head fails its checks while merging)."""
-    adopted = _approved_to_checks() if table == "approved-to-checks" else None
+    adopted = _approved_to_checks() if table == "approved-to-checks" else BEFORE_AUTO
     actions = {
         "build": "commit:feature.txt",
         "fix": "commit-growth-once:migrations/0002_fix_attempts.sql",
@@ -2014,7 +2009,7 @@ def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_
             grown = diffs[0]["scope_growth"]
             assert {i.split(":", 1)[0] for i in grown} == {"migration", "new-table", "retry"}
             assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
-            if adopted is not None:
+            if table == "approved-to-checks":
                 at = path.index("reviewing", path.index("fixing"))
                 assert path[at + 1] == "checking-after-fix", path
 
@@ -2186,7 +2181,7 @@ def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
         ]  # fmt: skip
         item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
         assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-        offered = shipped().states["decision"].answers["unanswered-after-fix"]
+        offered = held_table().states["decision"].answers["unanswered-after-fix"]
         assert set(offered) <= set(item["question"]["answers"]), item["question"]
 
     asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=AUTO))
@@ -2197,7 +2192,7 @@ def test_a_table_without_auto_direct_escalates_at_the_first_hold(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 5. A table without the key behaves as before: the first hold reaches a person."""
-    without = shipped_text()  # no shipped table sets the key
+    without = HELD_TEXT  # no shipped table sets the key
 
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "escalated" and path.count("fixing") == 1, path
@@ -2477,9 +2472,9 @@ def test_a_shipped_table_puts_the_first_held_fix_diff_review_to_a_person(stage: 
     from sortyard.kernel import states
 
     text = {
-        "shipped": shipped_text(),
-        "spec-stage": states.spec_stage_text(),
-        "design-stage": states.design_stage_text(),
+        "shipped": HELD_TEXT,
+        "spec-stage": states.spec_stage_text(HELD_TEXT),
+        "design-stage": states.design_stage_text(HELD_TEXT),
     }[stage]
     assert "auto-direct" not in text.split("version = ", 1)[1]
     # The stage a stage table runs first ends on to building.
@@ -2516,7 +2511,7 @@ def _level_9_without_unreadable() -> StateTable:
     """A level 9 table from before result-unreadable: the shipped one with the outcome taken
     out of its reviewing state and its not-by-table list (so the lane falls back to
     unanswered-after-fix for an unreadable review result)."""
-    text = shipped_text()
+    text = HELD_TEXT
     assert "\nversion = 9\n" in text
     text = text.replace(' result-unreadable = "decision",', "")
     text = text.replace(', "result-unreadable"]', "]")
@@ -2570,16 +2565,14 @@ def test_check_definition_refuses_a_held_review_routed_on_without_the_decision()
     """R9 (review-result-lost-on-repack): checkDefinition refuses a table whose review routes
     unanswered-after-fix (or result-unreadable) to anything but a decision: straight to fixing,
     a fixer would be sent without the held findings."""
-    level_9 = shipped_text().replace(' result-unreadable = "decision",', "")
+    level_9 = HELD_TEXT.replace(' result-unreadable = "decision",', "")
     level_9 = level_9.replace(', "result-unreadable"]', "]")
     with pytest.raises(StateTableError, match="unanswered-after-fix must lead to a decision"):
         load(_routing_held_to_fixing(level_9))
-    shipped = shipped_text().replace(
-        'result-unreadable = "decision",', 'result-unreadable = "fixing",'
-    )
+    shipped = HELD_TEXT.replace('result-unreadable = "decision",', 'result-unreadable = "fixing",')
     with pytest.raises(StateTableError, match="result-unreadable must lead to a decision"):
         load(shipped)
-    assert errors(_routing_held_to_fixing(shipped_text()))
+    assert errors(_routing_held_to_fixing(HELD_TEXT))
 
 
 def test_an_unreadable_result_stops_for_a_person_whatever_the_pinned_table_routes_it_to(
@@ -2709,7 +2702,7 @@ def _review_defaulting_to_fixing(table: StateTable) -> StateTable:
 def test_check_definition_refuses_a_review_with_no_fallback_that_defaults_to_a_fix() -> None:
     """R9 (review-result-lost-on-repack): checkDefinition refuses a review that takes none of
     the lane's fallback outcomes for an unreadable result and defaults to fixing."""
-    text = shipped_text()
+    text = HELD_TEXT
     line = next(x for x in text.splitlines() if x.startswith('next = { approved = "merging"'))
     cut = line
     for gone in (
@@ -2735,7 +2728,7 @@ def test_an_unreadable_result_on_a_review_defaulting_to_fixing_stops_for_a_perso
     unreadable fix-diff result unrunnable, marked person-only. It is never passed over nor
     turned into an ordinary failure that the default sends to a fixer: the item stops at the
     decision for a person, whatever the pinned policy answers."""
-    table = _review_defaulting_to_fixing(shipped())
+    table = _review_defaulting_to_fixing(held_table())
     held = _unreadable_held(table, tmp_path, monkeypatch)
     assert held["outcome"] == "unrunnable", held
     for policy in (_DIRECTS, None):
@@ -2773,7 +2766,7 @@ def test_a_held_security_finding_never_reaches_fixing_through_unrunnable() -> No
         fakes, ended = _through_hold(table, dict(held), policy=policy)
         assert ended == "escalated", fakes.states()
         assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
-    text = shipped_text()
+    text = HELD_TEXT
     line = next(x for x in text.splitlines() if x.startswith('next = { approved = "merging"'))
     cut = line.replace(' unanswered-after-fix = "decision",', "")
     cut = cut.replace('unrunnable = "decision"', 'unrunnable = "fixing"')
@@ -2786,7 +2779,7 @@ def test_a_held_review_the_table_does_not_answer_goes_by_the_person_route() -> N
     """A held fix-diff review not eligible for auto-direct (its report not proven whole) on a
     pinned table whose on-repeat answer is rebuild: the item goes to the person (escalated) by
     the decision's person route, never to building."""
-    table = shipped()
+    table = held_table()
     decision = table.states["decision"]
     assert decision.default is not None
     default = replace(decision.default, on_repeat="rebuild")
@@ -2923,7 +2916,7 @@ def test_a_person_only_stop_by_an_on_repeat_wait_defaulting_to_fixing_outlasts_i
     defaults to fixing. A person-only hold (an unreadable result; a held security finding the
     table does not answer) goes reviewing -> decision -> that wait; the timer passes: still
     waiting, no fixer dispatched."""
-    table = shipped()
+    table = held_table()
     decision = table.states["decision"]
     assert decision.default is not None
     default = replace(decision.default, on_repeat="wait")
@@ -3147,7 +3140,7 @@ def test_a_table_default_into_fixing_with_no_findings_holds_the_item_for_a_perso
     to fix and no person's direction. A table whose waiting stay defaults to fixing when its
     timer passes, entered with an empty findings list: the item goes to the person's stop
     (escalated) and stays there past any timer; no fixer is dispatched."""
-    table = shipped()
+    table = held_table()
     table = replace(
         table,
         states={**table.states, "waiting": _timed_to_fixing(table.states["waiting"])},

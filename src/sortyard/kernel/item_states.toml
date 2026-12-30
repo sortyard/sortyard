@@ -100,8 +100,9 @@
 # only evidence). After each fix, the review says how many findings of a blocking kind (its
 # review.blocking) are open. Fewer than before that fix is progress: fixing again, with every
 # open finding, and no person is asked. The same number or more, old findings or new, is
-# not-closer: the attempt is over, and so it is when a fix left the reviewed head as it was with
-# blocking findings open. The decision's attempt-over says what follows, with no person:
+# not-closer: the attempt is over. A fix that commits nothing is judged by a review too: it reads
+# the fixer's answers against the head as it is. The decision's attempt-over says what follows,
+# with no person:
 #   again   the attempt ended with fewer open than the attempt before it, or is the first:
 #           restart. The pull request is closed with one line saying so, its branch is kept, and
 #           the item builds again from the base on a branch of its own, given every finding of the
@@ -109,8 +110,9 @@
 #   stop    it ended with no fewer: withdraw. The slot is free, and one entry stands in the Inbox
 #           until an item that replaces it is admitted.
 # No finding is waived by this, and nothing merges with a blocking one open. A person's restart
-# (Start over) at any time does the same as again, with a new spec or without. An item admitted
-# before this keeps its table (tests/item_states_held.toml is the one before).
+# (Start over) at any time does the same as again, with a new spec or without; an attempt a person
+# ended is not one that ended without progress, and is not compared with. An item admitted before
+# this keeps its table (tests/item_states_held.toml is the one before).
 #
 # Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
 # so an operator who asks for them after the review gets checks and a review again; the table's
@@ -501,8 +503,9 @@ next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = 
 # the item had its review, and before it to the build (which continues the branch and goes on to
 # the checks and the review): never to a fix before the review, whose checks lead to the merge.
 # @asked: back to the state of the question. restart is Start over: every cause but
-# unknown-need (its work waits on the need) lists it, so a person may end an attempt at any time. requestItemChange refuses any other (422); who may give
-# which is the decision policy's, by role.
+# unknown-need (its work waits on the need) lists it, so a person may end an attempt at any
+# time. requestItemChange refuses any other (422); who may give which is the decision policy's,
+# by role.
 [states.decision.answers]
 unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 no-change = ["recheck", "continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]

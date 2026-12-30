@@ -25,12 +25,13 @@ from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
 from sortyard.lane.jobs import result_line
-from sortyard.services import kernel
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
+from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive, spec, world
 from tests.verify_table import verify_table
+from tests.worker_harness import git, remote_head
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
 SECRET = "ghp_" + "Z" * 36  # what a reviewer or fixer could repeat from a check's output
@@ -321,11 +322,13 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
 
 
 # What each review finds, by item: the keys of its blocking findings, review by review, and
-# nothing once they are spent.
+# nothing once they are spent. A key may be used again for another finding.
 REVIEWS = {
+    "LEGACY": [["one"], ["two"]],
     "CLOSER": [["a", "b", "c", "d", "e"], ["a", "f"]],
-    "ROUND": [["one"], ["two"], ["three"], ["four"]],
+    "ROUND": [["one"], ["one"], ["three"], ["four"]],
 }
+TOKEN = "ghp_" + "A1b2C3d4E5" * 4  # credential-shaped
 
 
 @requires_postgres
@@ -339,22 +342,25 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
     with one line, its branch kept, and a second attempt builds from the base with both in its
     brief. CASE 3: that one ends the same way, so the item is withdrawn, its slot goes to the
     next item (AGAIN) and one Inbox entry stands. CASE 4, AGAIN: a person starts it over with a
-    changed spec."""
+    changed spec; and LEGACY, admitted on the table before this, runs by it to its end though the
+    deployment follows the shipped one by then: a person is asked."""
     monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")
     left = {item: list(rounds) for item, rounds in REVIEWS.items()}
 
     def ends(brief: dict[str, Any], text: str, status: int, agent: Any) -> Any:
-        if brief["mode"] == "review" and left.get(brief["item"]):
+        rounds = left.get(brief["item"])
+        if brief["mode"] == "review" and rounds:
             said = json.loads(result_line(text))
-            keys = left[brief["item"]].pop(0)
-            findings = [{"key": k, "text": f"{k} is lost", "kind": "data-loss"} for k in keys]
+            nth, keys = f"finding of {len(rounds)} to go", rounds.pop(0)
+            findings = [{"key": k, "text": f"{nth}: {TOKEN}", "kind": "data-loss"} for k in keys]
             said = {"outcome": "findings", "head": said["head"], "finding": keys[0]}
             text = json.dumps({**said, "findings": findings, "dropped": 0})
         return text, status, agent
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None, actions={"fix": "commit:repair.txt"}) as w:
+        async with world(tmp_path, adopted=HELD_TEXT, actions={"fix": "commit:repair.txt"}) as w:
             w.ends = ends
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.1"  # the pull request closer's pass
             service = Service(w)
 
             def asks() -> list[dict[str, Any]]:
@@ -366,13 +372,35 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
             def briefs(item: str, mode: str) -> list[dict[str, Any]]:
                 return [b for b in w.ran if (b["item"], b["mode"]) == (item, mode)]
 
-            try:
-                w.held.add("AGAIN")
-                for item in ("CLOSER", "ROUND", "AGAIN"):
+            def admit(*items: str) -> None:
+                for item in items:
                     admitted = w.admit(item, needs=["secret:MODEL_API_KEY"])
                     assert admitted.status == 201, admitted.body
-                ended = {"CLOSER": "merged", "ROUND": "withdrawn", "AGAIN": "building"}
-                await drive(w, service, lambda: w.states() == ended, "each item's end")
+
+            def closed(item: str) -> bool:
+                return not w.repo.pull_of(briefs(item, "build")[0]["branch"]).open
+
+            try:
+                admit("LEGACY")
+                shipped = {"follow": "default", "reason": "the table this deployment ships"}
+                path = "/definitions/state-table/versions"
+                assert w.api.ws("POST", path, "operator", shipped).status == 201
+                await drive(w, service, lambda: w.states()["LEGACY"] == "escalated", "a person")
+                assert [a["stop_cause"] for a in asks()] == ["unanswered-after-fix"]
+                assert w.path("LEGACY").count("fixing") == 1
+                assert w.repo.pull_of(w.branch("LEGACY")).open  # and nothing started over
+                gone = {"answer": "withdraw", "reason": "seen"}
+                assert w.api.ws("POST", "/items/LEGACY/requests", "admin", gone).status == 202
+                await drive(w, service, lambda: w.states()["LEGACY"] == "withdrawn", "its end")
+
+                # CLOSER keeps the lane's other slot until AGAIN has one: it can only be ROUND's.
+                w.held |= {"AGAIN", "CLOSER:review"}
+                admit("CLOSER", "ROUND", "AGAIN")
+                freed = {"CLOSER": "reviewing", "ROUND": "withdrawn", "AGAIN": "building"}
+                freed["LEGACY"] = "withdrawn"
+                await drive(w, service, lambda: w.states() == freed, "ROUND's slot for AGAIN")
+                w.held.discard("CLOSER:review")
+                await drive(w, service, lambda: w.states()["CLOSER"] == "merged", "its merge")
                 # CASE 4: at work in its first attempt, with no question open.
                 w.held.clear()
                 w.ci_held = True
@@ -383,10 +411,10 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
                 assert asked.status == 202, asked.body
                 w.ci_held = False
                 await drive(w, service, lambda: w.states()["AGAIN"] == "merged", "the new spec")
-                closer = kernel.assemble(w.settings()).closer
-                assert closer is not None
-                for _ in range(2):  # a second pass says nothing twice
-                    await asyncio.to_thread(closer.run_pass)
+                over = ("ROUND", "AGAIN")
+                await drive(
+                    w, service, lambda: all(map(closed, over)), "their pull requests closed"
+                )
             finally:
                 await service.kill()
 
@@ -396,17 +424,19 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
             assert not {"escalated", "decision"} & set(w.path("CLOSER"))
 
             # CASE 2: the old pull request closed with one line, its branch kept; the new build
-            # from the base, on its own branch, with both findings.
+            # from the base, on its own branch, with both findings and no credential.
             build, again = briefs("ROUND", "build")
-            assert again["branch"] == f"{build['branch']}.2" and "earlier_attempts" not in build
-            (attempt,) = again["earlier_attempts"]
-            assert [f["key"] for f in attempt["findings"]] == ["one", "two"]
-            assert "one is lost" in again["text"] and "smaller change" in again["text"]
+            assert again["branch"] == f"{build['branch']}.2"
+            for told in ("finding of 4 to go", "finding of 3 to go", "smaller change"):
+                assert told in again["text"] and told not in build["text"], told
+            assert TOKEN not in json.dumps(again)
             old, new = (w.repo.pull_of(b["branch"]) for b in (build, again))
             assert not old.open and not old.merged
             (line,) = old.comments
             assert "\n" not in line and "starts over" in line
             assert w.repo.refs[f"refs/heads/{build['branch']}"] == old.head
+            shared = git("merge-base", old.head, new.head, cwd=w.bare).strip()
+            assert shared == remote_head(w.bare, "main") != new.head
 
             # CASE 3: withdrawn by the table with that as its reason, and one entry in the Inbox.
             assert len(briefs("ROUND", "fix")) == 2 and "escalated" not in w.path("ROUND")
@@ -422,6 +452,6 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
                 "it counts to two",
             ]
             assert asked_of[1]["branch"] == f"{first}.2" == w.branch("AGAIN")
-            assert not w.repo.pull_of(first).open and w.repo.pull_of(f"{first}.2").merged
+            assert not w.repo.pull_of(first).merged and w.repo.pull_of(f"{first}.2").merged
 
     asyncio.run(scenario())

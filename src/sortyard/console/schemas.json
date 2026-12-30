@@ -9561,7 +9561,7 @@
                 "type": "integer"
                },
                "findings": {
-                "description": "A review or verify round: the findings that block, which the fix is handed (none when approved, or when the workflow stopped a repeat of work already done). A fix round: the same findings, each with the fixer's answer where the fix gave answers (SY-DEC-043); a fix that gave none (a table before SY-DEC-043, a limit passed) lists them without one.",
+                "description": "A review or verify round: the findings that block, which the fix is handed (none when approved, or when the workflow stopped a repeat of work already done). What the plain retry of a refused review raised is listed with `open` null: the full review after it says what is open. A fix round: the same findings, each with the fixer's answer where the fix gave answers (SY-DEC-043); a fix that gave none (a table before SY-DEC-043, a limit passed) lists them without one.",
                 "items": {
                  "additionalProperties": false,
                  "properties": {

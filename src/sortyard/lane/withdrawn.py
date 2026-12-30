@@ -67,13 +67,18 @@ _DONE = (
 
 # The same of the attempts that ended as their item started over.
 _ATTEMPT_LEFT = (
-    "SELECT workspace_id, item_id, attempt, repository, branch, reason, commented_at IS NOT NULL"
+    "SELECT workspace_id, item_id, attempt, repository, branch, reason, commented_at IS NOT NULL,"
+    "       left_at < now() - %s::interval"
     " FROM sortyard.attempt_pull WHERE done_at IS NULL"
     " ORDER BY attempted_at NULLS FIRST, item_id, attempt LIMIT %s"
 )
 _ATTEMPT_SET = (
     "UPDATE sortyard.attempt_pull SET {set} WHERE (workspace_id, item_id, attempt) = (%s, %s, %s)"
 )
+
+#: How long after an attempt ended a branch with no pull request is still looked at: well past any
+#: request to open one that was on its way, and GitHub's own listing of it.
+SETTLED = "15 minutes"
 
 Connect = Callable[[], Any]
 #: The one redaction (sortyard.redaction.masked), handed in by the service: text with every
@@ -156,17 +161,19 @@ class PullCloser:
         """The pull requests of the attempts that ended; how many were done."""
         try:
             with self._connect() as conn:
-                rows = conn.execute(_ATTEMPT_LEFT, (PASS_ITEMS,)).fetchall()
+                rows = conn.execute(_ATTEMPT_LEFT, (SETTLED, PASS_ITEMS)).fetchall()
         except Exception as error:  # before migration 0061, or the database is away
             log.warning("ended attempts' pull pass failed: %s", type(error).__name__)
             return 0
         done = 0
-        for tenant, item, attempt, repository, branch, reason, commented in rows:
+        for tenant, item, attempt, repository, branch, reason, commented, settled in rows:
             key = (tenant, item, attempt)
             try:
                 self._set("attempted_at = now()", key)  # a failure puts it behind the others
                 token = self._github.token(repository, {"pull_requests": "write"})
                 found = self._github.find_pull(token, repository, branch)
+                if found is None and not settled:
+                    continue  # none yet: looked at again
                 open_now = found is not None and found.open
                 if found is not None and open_now:
                     if not commented:

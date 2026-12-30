@@ -18,8 +18,8 @@ from typing import Any
 
 import pytest
 
-from sortyard.kernel.states import shipped_text
 from sortyard.lane.worker import CONFIGMAP, Work, WorkerConfig, brief, written_size
+from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 from tests.test_lane_worker import AGENTS
@@ -75,7 +75,7 @@ async def flow(
         "fix": "fix-rounds:" + json.dumps(rounds),
         "review": review,
     }
-    async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
+    async with world(tmp_path, adopted=HELD_TEXT, actions=actions) as w:
         admitted = w.admit(ITEM, needs=["secret:MODEL_API_KEY"])
         assert admitted.status == 201, admitted.body
         service = Service(w)

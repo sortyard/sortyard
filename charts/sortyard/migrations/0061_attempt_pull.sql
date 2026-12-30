@@ -5,7 +5,9 @@
 -- row here, in the same transaction: the attempt that ended, the branch it leaves (kept) and why.
 -- The kernel's loop beside the observer (sortyard.lane.withdrawn) finds that branch's pull
 -- request, comments and closes it. As in withdrawn_pull (0028), the comment is marked, so a
--- retried close never posts it twice, and a failing one goes behind the others.
+-- retried close never posts it twice, and a failing one goes behind the others. A branch with no
+-- pull request is looked at again until some time after `left_at`: one being opened as the attempt
+-- ended, or not listed by GitHub yet, is closed too.
 --
 -- Rolling back (only to undo this migration; an older kernel ignores the table):
 --   BEGIN;
@@ -19,6 +21,7 @@ CREATE TABLE sortyard.attempt_pull (
     repository text NOT NULL,
     branch text NOT NULL,
     reason text NOT NULL,
+    left_at timestamptz NOT NULL DEFAULT now(),
     commented_at timestamptz,
     done_at timestamptz,
     closed boolean,

@@ -43,6 +43,7 @@ from sortyard.kernel.states import shipped
 from sortyard.lane.traces import JobTraces
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, Response, role_binding, running_api
 from tests.kernel_harness import Owners
+from tests.old_tables import adopt_held
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive, world
 from tests.test_decision_answers import (
@@ -236,6 +237,7 @@ def delivered(api: Api, item: str, count: int) -> list[dict[str, Any]]:
 def test_the_requests_of_an_item_show_when_they_were_delivered_and_picked_up() -> None:
     def body(api: Api, running: Running, control: Callable[[str], Any]) -> None:
         held, holding = control("held"), control("holding")
+        adopt_held(api)
         admit(api, "twice")
         escalated(api, "twice")
         # CASE 2: a Job attempt recorded before the answer is delivered does not count.

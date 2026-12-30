@@ -37,10 +37,11 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel import policy as policies
 from sortyard.kernel.item import APPROVED, GRANTED_HELD, register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_text
+from sortyard.kernel.states import ASKED, FIX, ORIGIN, load
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
 from tests.kernel_db import SPEC, enter
 from tests.kernel_harness import Owners, until
+from tests.old_tables import HELD_TEXT, adopt_held, held_table
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive, world
 from tests.worker_harness import LANE
@@ -68,7 +69,7 @@ NEW_SPEC = {
 
 
 def test_each_cause_lists_the_answers_that_fit_it_and_every_answer_is_the_tables() -> None:
-    decision = shipped().states["decision"]
+    decision = held_table().states["decision"]
     assert set(CAUSES) | {"request"} == set(decision.answers)
     listed = {answer for answers in decision.answers.values() for answer in answers}
     assert set(PERSON_ANSWERS) <= listed <= set(decision.next)
@@ -87,7 +88,7 @@ def test_each_cause_lists_the_answers_that_fit_it_and_every_answer_is_the_tables
 def test_restart_is_the_only_answer_that_discards_the_branch() -> None:
     """Every answer but restart goes on from the item's branch: a fix on it, its checks, back to
     the question's state, a wait, or the end; restart alone goes to a build from the base."""
-    table = shipped()
+    table = held_table()
     decision = table.states["decision"]
     before_branch = {"admitted", "preflight", "building"}
     starts_over = [a for a in PERSON_ANSWERS if decision.next[a] in before_branch]
@@ -101,7 +102,7 @@ def test_restart_is_the_only_answer_that_discards_the_branch() -> None:
 
 
 def test_the_loader_takes_answers_only_from_a_decision_state_and_only_its_own() -> None:
-    text = shipped_text()
+    text = HELD_TEXT
     bad = text.replace('unanswered = ["withdraw", "wait"]', 'unanswered = ["withdraw", "merge"]')
     with pytest.raises(ValueError, match="merge"):
         load(bad)
@@ -284,11 +285,12 @@ def answered(
             api = await asyncio.to_thread(next, serving)
             running.conninfo = api.conninfo
             registry = Registry()
-            by_owner = {s.owner: owner for s in shipped().states.values() if s.owner}
+            by_owner = {s.owner: owner for s in held_table().states.values() if s.owner}
             record = Ledger(functools.partial(psycopg.connect, api.conninfo)).record
             register(registry, owners=by_owner, decide=running.decide, record=record)
             worker = asyncio.create_task(skipping.engine.run_worker(registry))
             try:
+                await asyncio.to_thread(adopt_held, api)
                 if before is not None:
                     await asyncio.to_thread(before, api)
                 admitted = await asyncio.to_thread(api.ws, "POST", "/items", "operator",
@@ -510,7 +512,7 @@ def test_a_direction_at_the_limit_is_kept_whole_on_the_fixing_stay_it_sent_and_i
     async def scenario() -> None:
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt",
                    "review": "review-introduce-security"}  # fmt: skip
-        async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
+        async with world(tmp_path, adopted=HELD_TEXT, actions=actions) as w:
             admitted = w.admit("LONG-FIX", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -677,6 +679,7 @@ def api() -> Iterator[Api]:
     serving = running_api(signal_item=signals, kernel=kernel)
     api = next(serving)
     holder["conninfo"] = api.conninfo
+    adopt_held(api)
     yield api
     next(serving, None)
 
@@ -707,7 +710,7 @@ def escalated_with(
 
 @requires_postgres
 def test_each_question_lists_its_answers_and_one_outside_them_is_refused_422(api: Api) -> None:
-    shipped_answers = shipped().states["decision"].answers
+    shipped_answers = held_table().states["decision"].answers
     cases = {
         "q-unproven": (escalated_with("outcome", "unproven"), "unproven"),
         "q-stuck": (escalated_with("outcome", "stuck"), "stuck"),
@@ -1042,7 +1045,7 @@ def test_a_build_or_fix_stay_opened_for_a_noncode_item_makes_no_job() -> None:
         tokens=lambda repository, permissions: "token",
         config=WorkerConfig(agents={"build": ["b"], "fix": ["f"], "review": ["r"]}),
         choose=lambda tenant, mode: ("codex", "", None),
-        pinned_table=lambda tenant, item: states.shipped(),
+        pinned_table=lambda tenant, item: held_table(),
     )
     with pytest.raises(AttributeError):
         ordinary.launch({"tenant": WS, "item": "old", "state": "building", "dispatch": 3})
@@ -1123,13 +1126,13 @@ def flaky_look(
         said = {"title": name, "summary": "1 failed"}
         fw.w.fake.check(fw.w.repo, fw.head, name, "failure", output=said, log=log, steps=steps)
     call = {"tenant": WS, "item": fw.item, "state": "checking", "dispatch": 4}
-    stay = {"outcomes": sorted(load(shipped_text()).states["checking"].next)}
+    stay = {"outcomes": sorted(held_table().states["checking"].next)}
     return fw.ci.observe({**call, "cause": "outcome", "detail": stay})
 
 
 def next_state(state: str, outcome: str | None) -> str:
     """Where the shipped workflow takes the item on `outcome` (None: it stays)."""
-    return state if outcome is None else load(shipped_text()).states[state].next[outcome]
+    return state if outcome is None else held_table().states[state].next[outcome]
 
 
 def registry_row(fw: Any) -> tuple[int, bool, str | None]:
@@ -1332,7 +1335,7 @@ def test_flake_quarantine_counts_as_passed_at_the_limit_for_a_merge_and_with_spe
         flaky_look(fw)
         assert flaky_look(fw).outcome == "green"  # quarantined, its ticket filed
         flaky_look(fw)  # failing on it still
-        stay = {"outcomes": sorted(load(shipped_text()).states["checking"].next)}
+        stay = {"outcomes": sorted(held_table().states["checking"].next)}
         limit = {"tenant": WS, "item": fw.item, "state": "checking", "dispatch": 4}
         seen = fw.ci.observe({**limit, "cause": LIMIT_STATUS, "detail": stay})
         assert seen.outcome == "green", seen.detail
@@ -1352,7 +1355,7 @@ def test_flake_quarantine_counts_as_passed_at_the_limit_for_a_merge_and_with_spe
             flakes=fw.ci._flakes,
             count=lambda call, key, head, said: UNMERGEABLE_LOOKS,
         )
-        outcomes = sorted(load(shipped_text()).states["merging"].next)
+        outcomes = sorted(held_table().states["merging"].next)
         blocked = held.observe({**merging, "detail": {**approved, "outcomes": outcomes}})
         assert blocked.outcome == "no-progress", blocked.detail
         assert next_state("merging", blocked.outcome) == "decision"
@@ -1374,7 +1377,7 @@ def test_flake_quarantine_counts_as_passed_at_the_limit_for_a_merge_and_with_spe
         # goes on, never to a fix.
         said = {"title": "test", "summary": "1 failed"}
         fw.w.fake.check(fw.w.repo, fw.head, "test", "failure", output=said, log=FLAKE_LOG)
-        stay = {"outcomes": sorted(load(shipped_text()).states["checking"].next)}
+        stay = {"outcomes": sorted(held_table().states["checking"].next)}
         limit = {"tenant": WS, "item": fw.item, "state": "checking", "dispatch": 4}
         seen = fw.ci.observe({**limit, "cause": LIMIT_STATUS, "detail": stay})
         assert registry_row(fw)[:2] == (2, True), seen.detail
@@ -1520,7 +1523,7 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
     item = "FLAKE-1"
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=None) as w:
+        async with world(tmp_path, adopted=HELD_TEXT) as w:
             w.fake.granted["walwarden"]["actions"] = "write"
             w.ci_held = True  # CI's reports on the head are this test's
             with w.connect() as conn:
@@ -1585,7 +1588,7 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
 
 def checking_limit(seconds: int) -> str:
     """The shipped table with its checking stay's limit `seconds` (a real deadline, soon)."""
-    text = shipped_text()
+    text = HELD_TEXT
     at = text.index("[states.checking]")
     at = text.index('limit = "10m"', at)
     return text[:at] + f'limit = "{seconds}s"' + text[at + len('limit = "10m"') :]
@@ -1710,7 +1713,7 @@ def test_flake_through_the_lane_an_unregistered_failure_goes_to_a_fix_then_a_per
 
     async def scenario() -> None:
         fixer = {"fix": "say:nothing to change"}  # a fix that cannot make it pass
-        async with world(tmp_path, adopted=None, actions=fixer) as w:
+        async with world(tmp_path, adopted=HELD_TEXT, actions=fixer) as w:
             w.fake.granted["walwarden"]["actions"] = "write"
             with w.connect() as conn:
                 assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
@@ -1778,7 +1781,7 @@ REPO_F = "walwarden/app"
 def without_answers(api: Api) -> None:
     """Adopt the shipped table with no answers listed, as a table from before them: an item
     admitted under it is one whose table lists none."""
-    text = shipped_text()
+    text = HELD_TEXT
     cut = text.index("[states.decision.answers]")
     text = text[:cut] + text[text.index("[states.escalated]") :]
     body = {"text": text, "reason": "a table from before answers were listed"}
@@ -1863,7 +1866,7 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_the_item(
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=HELD_TEXT, actions=actions) as w:
             adopt(looser_policy())(w.api)
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
@@ -1982,7 +1985,7 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_on_a_tabl
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=HELD_TEXT, actions=actions) as w:
             adopt(looser_policy())(w.api)
             without_answers(w.api)
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")

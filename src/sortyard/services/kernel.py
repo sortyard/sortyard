@@ -106,7 +106,7 @@ import psycopg.conninfo
 
 from sortyard import credential_precedence, definitions, layers, redaction, telemetry
 from sortyard import providers as harnesses
-from sortyard.api.handlers import PROVIDER_DEFAULTS
+from sortyard.api.handlers import PROVIDER_DEFAULTS, amend_restart
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
@@ -593,6 +593,7 @@ def assemble(
         tracer=tracer,
         meter=meter,
         filed=source_finding(connect),
+        amend=amend_restart,  # the spec a person's restart brings, written as it is taken
         # sy-project-agent-layer: each item's pinned layer stack, composed per Job mode.
         layer_stack=pinned_layer_stack(connect),
         compose=compose_layers,

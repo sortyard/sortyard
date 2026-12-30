@@ -40,6 +40,7 @@ from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
 from sortyard.kernel.item import (
+    BRINGS,
     GRANTED_HELD,
     INPUT_SIGNAL,
     ITEM_WORKFLOW,
@@ -2205,7 +2206,7 @@ PRINTED = frozenset(
 # only, and only where that is one that blocks (sortyard.services.worker.BLOCKING); its `key`
 # and `text`, like anything else the reviewer wrote into it, are withheld, as is the `finding`
 # that names one of them, and whatever such a key holds that is not a list.
-FOUND = frozenset({"findings", "new", "noticed", "recorded", "outside"})
+FOUND = frozenset({"findings", "new", "noticed", "recorded", "outside", "raised"})
 BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
 # A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
 # checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
@@ -2795,11 +2796,15 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         report = before["detail"] if isinstance(before["detail"], dict) else {}
         # A plain retry's approval (sy-plain-retry-fresh-review) is no verdict: its stay ended
         # as at its limit, with what it noticed kept on its own run, listed as its round's.
-        kept = row["cause"] == "limit" and "fixed" not in report and bool(report.get("noticed"))
+        # So is what it raised that blocks (SY-DEC-049): how many are open, the next review says.
+        noted = report.get("noticed") or report.get("raised")
+        kept = row["cause"] == "limit" and "fixed" not in report and bool(noted)
         if before["state"] != "reviewing" or not (verdict or kept or row["cause"] == NO_PROGRESS):
             continue
         plain = kept and not verdict and row["cause"] != NO_PROGRESS
         found = _listed(detail.get("findings")) if row["state"] != "merging" and not plain else []
+        if plain:
+            found = _listed(report.get("raised"))
         entry = {
             "kind": "verify" if "fixed" in report else "review",
             "sequence": before["sequence"],
@@ -2807,7 +2812,7 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "at": _when(before["left_at"]),
             "verdict": "findings" if found else "approved",
             "findings": found,
-            "open": len(found),
+            "open": None if plain and found else len(found),
         }
         if held:  # a person's closing answer that names it closes these (`_person_closed`)
             entry["_held"] = row["sequence"]
@@ -3254,8 +3259,8 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
 
 
 #: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,
-#: relink the new links. A restart may bring a new spec too, and need not
-#: (SY-DEC-049). Each is written as a new input version (migration 0022).
+#: relink the new links. Each is written as a new input version (migration 0022). A restart may
+#: bring a new spec too, and need not (SY-DEC-049): written as its workflow takes it.
 ANSWER_INPUTS = {"change-spec": "spec", "re-scope": "scope", "relink": "blocked_by"}
 #: What change-spec may bring in place of a whole spec: the new outcome alone. It is written into
 #: the item's latest stored spec here, so every field the person did not edit stays as stored (a
@@ -3589,7 +3594,7 @@ def request_item_change(req: Request) -> Reply:
         request[NEW_HEAD] = True  # the mark, so a recheck recorded before it replays as it ran)
     reply: Doc = {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason}
     brought = {key: body[key] for key in inputs if key in body}
-    if brought:
+    if brought and answer != states.RESTART:  # a restart's is written by its workflow, not here
         _hold_stay(req, item_id, links="blocked_by" in brought)
     row = _asked_row(req, item_id)
     if VIEWED_STAY in body:
@@ -3652,7 +3657,7 @@ def request_item_change(req: Request) -> Reply:
             ) from None
 
     if "input_version" in request:
-        # The input the answer brought is committed before the workflow hears of it: the work
+        # The input such an answer brought is committed before the workflow hears of it: the work
         # it starts reads the item's latest committed inputs, which must be these. Sent again
         # after a failed signal, the same input writes nothing new.
         req.after_commit.append(send)
@@ -3805,7 +3810,13 @@ def answer_checked(
         granted_closing(req, item_id, row, answer, reason, carried, closes)
     else:
         policy_granted(req, item_id, row, answer, carried)
-    if needed is not None:
+    if needed is not None and answer == states.RESTART:
+        # Checked here, and carried to the workflow: it is written with the stay the restart leads
+        # to, so one the item does not take (it ended, it moved on) leaves the spec as it is.
+        answer_inputs(req, item_id, row, needed, brought, reason, request_id, check_only=True)
+        parties = store.parties(req.conn, req.workspace_id, req.actor)
+        carried[BRINGS] = {needed: brought[needed], "on_behalf_of": parties.on_behalf_of}
+    elif needed is not None:
         carried["input_version"] = answer_inputs(
             req, item_id, row, needed, brought, reason, request_id
         )
@@ -3903,10 +3914,12 @@ def answer_inputs(
     brought: Doc,
     reason: str,
     request_id: str | None = None,
+    check_only: bool = False,
 ) -> int:
-    """Write the input a change-spec, re-scope, relink or restart brings as the item's next input
+    """Write the input a change-spec, re-scope or relink brings as the item's next input
     version (migration 0022, as amendItem writes one); the version. Its Event names the
-    request it answers (`request_id`), so the request and its amendment count as one hand."""
+    request it answers (`request_id`), so the request and its amendment count as one hand.
+    `check_only`: a restart's, refused or not here and written by its workflow's record step."""
     if not row["has_spec"]:
         raise conflict(f"item {item_id!r} was not admitted with a spec", "no_spec")
     if not inputs_ready(req.conn):
@@ -3936,6 +3949,7 @@ def answer_inputs(
         row["links"],
         transition="answer",
         request_id=request_id,
+        check_only=check_only,
     )
     return version
 
@@ -4168,11 +4182,14 @@ def write_inputs(
     links: Sequence[str],
     transition: str = "amend",
     request_id: str | None = None,
+    check_only: bool = False,
 ) -> tuple[int, Doc]:
     """Write the item's inputs `asked` changes as a new input version (migration 0022), with its
     Event (`transition`) and the previous values; the version of now and the inputs. The same
     inputs again write nothing. The caller holds the tenant's link lock when links change.
-    `asked` may give an `outcome` for the spec: the latest stored spec with that outcome."""
+    `asked` may give an `outcome` for the spec: the latest stored spec with that outcome.
+    `check_only`: refuse what would be refused, and write nothing (a restart's: `amend_restart`
+    writes it once the item's workflow takes the request)."""
     tenant = req.workspace_id
     latest = req.conn.execute(_INPUTS, (tenant, item_id)).fetchone()
     version = latest[0] if latest is not None else 1
@@ -4244,7 +4261,7 @@ def write_inputs(
     changed = {
         key: value for key, value in changed.items() if _json(value["from"]) != _json(value["to"])
     }
-    if not changed:  # the same inputs again: nothing is written
+    if not changed or check_only:  # the same inputs again: nothing is written
         return version, previous
     if "blocked_by" in changed:
         new_links = inputs["blocked_by"]
@@ -4283,7 +4300,64 @@ def write_inputs(
             )
         admission.relink(req.conn, tenant, item_id, new_links)
     by = {**req.actor, "role": req.principal.role}
-    req.conn.execute(
+    _append_input(
+        req.conn, tenant, item_id, (version, previous), inputs, changed, by, reason,
+        transition, request_id,
+    )  # fmt: skip
+    return version + 1, inputs
+
+
+def amend_restart(conn: Any, tenant: str, item_id: str, request: Mapping[str, Any]) -> None:
+    """Write the new spec or outcome a person's granted restart `brings` (checked as it was asked:
+    `answer_checked`) as the item's next input version, in the transaction that records the stay
+    its workflow took the request to (SY-DEC-049): a restart the item does not take changes
+    nothing. An outcome goes into the latest stored spec, as in `write_inputs`."""
+    row = conn.execute(
+        "SELECT spec FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item_id),
+    ).fetchone()
+    latest = conn.execute(_INPUTS, (tenant, item_id)).fetchone()
+    links = conn.execute(
+        "SELECT blocked_by FROM sortyard.item_link WHERE workspace_id = %s AND item_id = %s"
+        " ORDER BY 1",
+        (tenant, item_id),
+    ).fetchall()
+    version = latest[0] if latest is not None else 1
+    previous: Doc = {
+        "spec": latest[1] if latest is not None else row[0],
+        "scope": latest[2] if latest is not None else admitted_scope(conn, tenant, item_id),
+        "blocked_by": [link[0] for link in links],
+        "priority": latest[4] if latest is not None else None,
+    }
+    brings, stored = request[BRINGS], previous["spec"]
+    spec = brings["spec"] if "spec" in brings else {**stored, OUTCOME: brings[OUTCOME]}
+    if _json(spec) == _json(stored):
+        return
+    changed = {"spec": {"from": stored, "to": spec}}
+    by, reason = dict(request["by"]), str(request.get("reason") or "")
+    _append_input(
+        conn, tenant, item_id, (version, previous), {**previous, "spec": spec}, changed, by, reason,
+        "answer", str(request["id"]), brings["on_behalf_of"],
+    )  # fmt: skip
+
+
+def _append_input(
+    conn: Any,
+    tenant: str,
+    item_id: str,
+    latest: tuple[int, Doc],
+    inputs: Doc,
+    changed: Doc,
+    by: Doc,
+    reason: str,
+    transition: str,
+    request_id: str | None,
+    on_behalf_of: Doc | None = None,
+) -> None:
+    """Insert the input version after `latest` (its number and inputs), with its paper trail."""
+    version, previous = latest
+    actor = {key: value for key, value in by.items() if key != "role"}
+    conn.execute(
         "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
         " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
@@ -4299,9 +4373,9 @@ def write_inputs(
         ),
     )
     store.record(
-        req.conn,
+        conn,
         tenant,
-        req.actor,
+        actor,
         "item",
         item_id,
         action="update",
@@ -4318,8 +4392,8 @@ def write_inputs(
             # The request this input answers (a change-spec, re-scope or relink): one hand.
             **({"request_id": request_id} if request_id is not None else {}),
         },
+        on_behalf_of=on_behalf_of,
     )
-    return version + 1, inputs
 
 
 _ADMIT_TEXT = ("id", "project_id", "title", "lane", "repository")

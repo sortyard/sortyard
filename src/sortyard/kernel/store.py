@@ -355,6 +355,9 @@ PUSHED_BRANCH = (
 )
 
 
+# What a review says of a finding.
+_FINDING = ("key", "kind", "text", "repository", "file")
+
 # The number of the attempt the item (`i`) is in, by the stay that began it (SY-DEC-049); NULL in
 # its first.
 ATTEMPT = (
@@ -736,10 +739,12 @@ class Items:
         sent findings to a fix, or when the last verdict was an approval (commits after it are
         no fix: their review is an ordinary one). Empty too when a person's accepting answer at
         a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
-        findings were the growth, now accepted, never findings a later fix answers."""
+        findings were the growth, now accepted, never findings a later fix answers. With them
+        what a plain retry since that verdict raised that blocks (`item.RAISED`, SY-DEC-049):
+        no verdict, so the normal review after it is asked of each, under a key of its own."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT findings FROM ("
+                "SELECT findings, sequence FROM ("
                 "  SELECT r.sequence, r.detail->'findings' AS findings"
                 "  FROM sortyard.item_run AS r"
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
@@ -755,12 +760,84 @@ class Items:
                 " ORDER BY sequence DESC LIMIT 1",
                 {"w": tenant, "i": item},
             ).fetchone()
-        found = row[0] if row else None  # an approval's stay lists none: no fix round since
-        return [
-            {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
-            for f in (found if isinstance(found, list) else [])
-            if isinstance(f, dict) and f.get("key")
-        ]
+            raised = conn.execute(
+                "SELECT detail->'raised' FROM sortyard.item_run"
+                " WHERE workspace_id = %(w)s AND item_id = %(i)s AND state = 'reviewing'"
+                "   AND jsonb_typeof(detail->'raised') = 'array' AND sequence >= %(s)s"
+                "   AND sequence > " + _ATTEMPT_BEGAN + " ORDER BY sequence",
+                {"w": tenant, "i": item, "s": row[1] if row else 0},
+            ).fetchall()
+        found: list[dict[str, str]] = []
+        for listed in [row[0] if row else None, *(r[0] for r in raised)]:  # an approval's: none
+            before = {f["key"] for f in found}  # one report's keys are its own
+            for f in listed if isinstance(listed, list) else []:
+                if not isinstance(f, dict) or not f.get("key"):
+                    continue
+                kept = {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+                key, n = kept["key"], 1
+                while kept["key"] in before:
+                    n += 1
+                    kept["key"] = f"{key}#{n}"
+                found.append(kept)
+        return found
+
+    def fix_answers(self, tenant: str, item: str) -> dict[str, str]:
+        """Why the item's last fix answered each finding it was handed as it did, in its own
+        words by the finding's key: what a review of a fix that changed nothing checks."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT f.detail->'findings', r.detail->'answers'->'reasons'"
+                " FROM sortyard.item_run AS r JOIN sortyard.item_run AS f"
+                "   ON (f.workspace_id, f.item_id, f.sequence)"
+                "    = (r.workspace_id, r.item_id, r.sequence - 1)"
+                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s AND r.from_state = 'fixing'"
+                "   AND r.cause = 'outcome' AND r.sequence > " + _ATTEMPT_BEGAN + ""
+                " ORDER BY r.sequence DESC LIMIT 1",
+                {"w": tenant, "i": item},
+            ).fetchone()
+        if row is None or not isinstance(row[0], list) or not isinstance(row[1], dict):
+            return {}
+        # As the launcher listed them to the fix (`answers`): those with a key, by their place.
+        keys = [str(f["key"]) for f in row[0] if isinstance(f, dict) and f.get("key")]
+        return {keys[int(n)]: str(why) for n, why in row[1].items() if int(n) < len(keys)}
+
+    def earlier_attempts(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """The item's attempts before the one it is in (SY-DEC-049), oldest first: each one's
+        number and every finding its reviews gave, noticed ones too, read from the stay each
+        review led to and its own run. Two reviews may use one key for different problems, so
+        each finding is kept with the number of its review (`review`); only the same finding
+        given again word for word is listed once. Empty in an item's first attempt."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT (r.detail->>'start_over')::integer,"
+                "       r.from_state IS NOT DISTINCT FROM 'reviewing', r.detail->'findings',"
+                "       r.detail->'noticed', b.detail->'raised', b.detail->'noticed',"
+                "       b.detail->'outside'"
+                " FROM sortyard.item_run AS r LEFT JOIN sortyard.item_run AS b"
+                "   ON (b.workspace_id, b.item_id, b.sequence)"
+                "    = (r.workspace_id, r.item_id, r.sequence - 1)"
+                " WHERE r.workspace_id = %s AND r.item_id = %s ORDER BY r.sequence",
+                (tenant, item),
+            ).fetchall()
+        attempts: list[dict[str, Any]] = [{"attempt": 1, "findings": []}]
+        seen: list[dict[str, str]] = []
+        review = 0
+        for began, reviewed, *lists in rows:
+            if began is not None and began > attempts[-1]["attempt"]:
+                attempts.append({"attempt": began, "findings": []})
+                seen, review = [], 0
+            if not reviewed or not any(isinstance(each, list) and each for each in lists):
+                continue
+            review += 1
+            for n, listed in enumerate(lists):
+                for f in listed if isinstance(listed, list) else []:
+                    said = {k: str(f[k]) for k in _FINDING if f.get(k) is not None}
+                    if said in seen:
+                        continue
+                    seen.append(said)
+                    noticed = {"noticed": True} if n not in (0, 2) else {}
+                    attempts[-1]["findings"].append({"review": review, **said, **noticed})
+        return attempts[:-1]
 
     def fix_rounds(self, tenant: str, item: str) -> list[dict[str, Any]]:
         """The item's fix rounds of review findings since it last went back to its designer

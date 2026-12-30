@@ -29,8 +29,6 @@ from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
-pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep (SY-DEC-049)
-
 TABLE = HELD_TEXT  # with an `unresolved` question, as the tables items under way keep have
 POLICY = policy.shipped_text()
 TABLES = "/definitions/state-table"
@@ -119,6 +117,7 @@ def test_case_1_the_shipped_table_and_policy_adopt_and_follow_default_is_never_r
 
 @requires_postgres
 def test_case_2_a_policy_granting_no_counting_answer_for_a_cause_is_refused(api: Api) -> None:
+    adopt(api, TABLES, {"text": TABLE})
     refused(api, POLICIES, NO_WAIT, "unanswered")
     refused(api, POLICIES, NO_WAIT, "unanswered", "proj-a")
     assert versions(api, POLICIES) == []
@@ -197,6 +196,7 @@ def test_case_8_a_table_with_no_answer_lists_is_not_checked(api: Api) -> None:
 def test_case_9_each_adoption_is_checked_against_its_scope_and_inheriting_projects(
     api: Api,
 ) -> None:
+    adopt(api, TABLES, {"text": TABLE})
     # A policy against the scope's table: proj-a's table answers unanswered by recheck.
     adopt(api, TABLES, {"text": RECHECK}, "proj-a")
     adopt(api, POLICIES, {"text": NO_WAIT}, "proj-a")

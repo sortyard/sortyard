@@ -25,8 +25,9 @@ import pytest
 
 from sortyard import definitions
 from sortyard.kernel import item
-from sortyard.kernel.states import shipped, shipped_text, to_record
+from sortyard.kernel.states import to_record
 from sortyard.lane.github import MergeAdapter
+from tests.old_tables import HELD_TEXT, held_table
 from tests.test_item_workflow import Fakes, first, kernel, stopped_or_merged, until
 from tests.test_lane_github import BRANCH, call, world
 
@@ -82,7 +83,7 @@ def test_case_1_findings_then_a_refusal_on_the_same_head_and_an_automatic_waive_
     None
 ):
     fakes = _history([green(H)] * 4, [])
-    ended = stopped_or_merged(fakes, shipped())
+    ended = stopped_or_merged(fakes, held_table())
     states = fakes.states()
     assert ended == "escalated", states
     assert "merging" not in states and "merged" not in states, states
@@ -99,7 +100,7 @@ def test_case_1_findings_then_a_refusal_on_the_same_head_and_an_automatic_waive_
 def test_case_2_a_new_head_approved_by_its_own_review_merges_that_head() -> None:
     approval = {"outcome": "approved", "detail": {"head": H2}}
     fakes = _history([green(H2)], [approval])
-    ended = stopped_or_merged(fakes, shipped())
+    ended = stopped_or_merged(fakes, held_table())
     states = fakes.states()
     assert ended == "merged", states
     # H2, which no review saw, is reviewed before any merge stay is entered for it: for its
@@ -127,7 +128,7 @@ def test_a_later_review_s_findings_supersede_an_earlier_approval_of_the_same_hea
         },
         decisions=[WAIVE, WAIVE],
     )
-    ended = stopped_or_merged(fakes, shipped())
+    ended = stopped_or_merged(fakes, held_table())
     states = fakes.states()
     assert ended == "escalated" and "merged" not in states, states
     assert len(fakes.calls_for("merging")) == 1, states  # the first, approved stay's only
@@ -143,7 +144,7 @@ def test_a_history_from_before_the_gate_replays_as_it_ran_and_its_stay_authorize
     fakes = _history([green(H)], [])
 
     async def scenario() -> None:
-        table = shipped()
+        table = held_table()
         async with kernel(fakes, table) as k:
             arg = {
                 "item": "ITEM-1",
@@ -220,9 +221,9 @@ def test_holds_r9_the_merge_adapter_merges_only_the_recorded_approved_head() -> 
 
 
 def test_the_shipped_table_passes_the_definitions_check() -> None:
-    errors, record = definitions.check(definitions.STATE_TABLE, shipped_text())
+    errors, record = definitions.check(definitions.STATE_TABLE, HELD_TEXT)
     assert errors == [] and record is not None
-    table = shipped()
+    table = held_table()
     assert item.refusal_routed(table, "reviewing")
     assert table.states["decision"].next["waive"] == "checking-after-fix"
     assert table.states["checking-after-fix"].next["green"] == "merging"
@@ -253,7 +254,7 @@ def test_a_held_fix_diff_review_takes_back_an_earlier_approval_of_its_head() -> 
         },
         decisions=[WAIVE, WAIVE, WAIVE],
     )
-    ended = stopped_or_merged(fakes, shipped())
+    ended = stopped_or_merged(fakes, held_table())
     states = fakes.states()
     assert ended == "escalated" and "merged" not in states, states
     assert len(fakes.calls_for("merging")) == 1, states  # the first, approved stay's only

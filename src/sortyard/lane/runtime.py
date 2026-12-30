@@ -75,7 +75,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -87,6 +87,7 @@ from sortyard.kernel import admission, asks, command_ref, drain, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, Lane
 from sortyard.kernel.item import (
+    BRINGS,
     ENDED,
     JOB_ENDED,
     JOB_STATS,
@@ -222,6 +223,9 @@ _STAY_RUN = (
 #: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
 #: what the transition records of it, or None (no binding).
 StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
+#: Writes what a person's answer brings (connection, tenant, item, the granted request) as the
+#: item's next input version.
+Amend = Callable[[psycopg.Connection[Any], str, str, Mapping[str, Any]], None]
 
 
 # The pull request an attempt that ended leaves (migration 0061), for the closer beside the
@@ -415,6 +419,7 @@ def build(
     layer_stack: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     compose: worker.Compose | None = None,
     flakes: Flakes | None = None,
+    amend: Amend | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
@@ -437,6 +442,9 @@ def build(
     `flakes` is the flake registry the CI adapter re-runs a red of registered flaky tests by
     (sy-flake-two-strikes-v2; `sortyard.services.flake_registry.StoredFlakes`, given by the
     service since its ticket filing is the backlog's); none: every red is red as before.
+    `amend` writes the new spec or outcome a person's restart brings as the item's next input
+    version, in the transaction that records the stay it leads to (SY-DEC-049); none: such a
+    restart is not recorded, and its step fails, rather than build the old spec.
     `credential_use` records each worker Job attempt's use of the stored credential it was
     made with, once the Job's own result says its agent ran on it, on behalf of its stay's run
     (`worker.CredentialUse`); none: none recorded.
@@ -576,6 +584,8 @@ def build(
         serial=items.serial,
         last_findings=getattr(items, "last_findings", None),
         fix_rounds=getattr(items, "fix_rounds", None),
+        fix_answers=getattr(items, "fix_answers", None),
+        earlier_attempts=getattr(items, "earlier_attempts", None),
         scope_growth=getattr(items, "last_scope_growth", None),
         scope_accepted=getattr(items, "scope_accepted", None),
         redesign=getattr(items, "pending_redesign", None),
@@ -711,9 +721,15 @@ def build(
         findings, now the item's last verdict, make the same Job's verdict read as an approval
         of a fix's diff). Its stay has closed (its outcome and the item's move are one write),
         so this answers nothing and opens no pull request: CI never starts on a head the review
-        gave findings on."""
-        if not items.stay_open(str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])):
-            return None
+        gave findings on. The stay is held open while the pull request is opened, so an item
+        that starts over (or ends) leaves its branch only once that is done: whoever closes what
+        the branch left (`withdrawn.PullCloser`) finds it (SY-DEC-049)."""
+        with items.holding_open(
+            str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])
+        ) as open_now:
+            return _pull_opened(stay, reply) if open_now else None
+
+    def _pull_opened(stay: Payload, reply: Payload) -> Payload:
         spec = items.spec(str(stay["tenant"]), str(stay["item"]))
         if spec.repository not in lanes[spec.lane].repositories:
             # Admitted under an adopted dependency set (before audit S2): the lane file is
@@ -768,14 +784,20 @@ def build(
         return {"outcome": CHECKS_GREEN, "detail": {**reply["detail"], **green, **said}}
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:
+        """The adapter's look, which opens the pull request of a pushed head that has none, with
+        the stay held open as in `_opened`: never one for a branch the item left meanwhile."""
         tenant, item = str(stay["tenant"]), str(stay["item"])
+
+        def held() -> AbstractContextManager[Any]:
+            return items.holding_open(tenant, item, int(stay["dispatch"]))
+
         spec = items.spec(tenant, item)
         # A pushed head with no pull request is never left waiting: one is opened, or the stay
         # ends naming the missing pull request (sy-branch-reuse-after-merge). An admission whose
         # branch cannot be read from its own push records stops for a person: none is guessed.
         try:
             to = target(tenant, item)
-            now = push.look(adapter, stay, to, title=spec.title, body=pull_body(spec))
+            now = push.look(adapter, stay, to, title=spec.title, body=pull_body(spec), held=held)
         except BranchUnknown as unknown:
             return {"outcome": ENDED, "detail": {"reason": str(unknown)[:500], "route": "failure"}}
         if not now.detail.get("closed") or stay.get("cause") == LIMIT_STATUS:
@@ -783,7 +805,9 @@ def build(
         why = "pull request closed unmerged again"  # opened again once only: no third one
         try:
             if now.detail["closed"] < 2:  # closed unmerged: opened again for the next pass
-                ensure_pull(github, spec)
+                with held() as open_now:
+                    if open_now:
+                        ensure_pull(github, spec)
                 return None
         except GitHubError as error:  # GitHub will not open one (its branch is gone, say)
             if not refused(error):
@@ -994,8 +1018,14 @@ def build(
             releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
             left_spec, left_branch = left_behind(tenant, item, transition)
 
+            brings = transition.get(BRINGS)
+
             def then(conn: psycopg.Connection[Any]) -> None:
                 slot(conn, transition, releases)
+                if brings is not None:  # with the stay that begins on it, or not at all
+                    if amend is None:
+                        raise LookupError("nothing here writes the input a restart brings")
+                    amend(conn, tenant, item, transition["decision"]["question"]["request"])
                 if left_spec is not None and left_branch is not None:
                     leave_attempt(conn, transition, left_spec, left_branch)
 

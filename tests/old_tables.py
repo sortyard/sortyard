@@ -14,15 +14,29 @@ import pathlib
 import re
 import tomllib
 from dataclasses import replace
+from typing import Any
 
 from sortyard.kernel.states import Limit, StateTable, load
 
 #: The table shipped before SY-DEC-049, byte for byte: a review of a fix's diff is held for a person
 #: (`unanswered-after-fix`) or sent back to the design (`repeat-finding`). Items under way keep
-#: it; the fixture `held_table` (tests/conftest.py) runs a test on it as the shipped one.
+#: it, so a test of what it does adopts it, or gives it as its item's table, beside the shipped one.
 HELD_TEXT = (pathlib.Path(__file__).parent / "item_states_held.toml").read_text()
 
 _REPEAT = re.compile(r'by = "repeat-finding"(, rounds = \d+)?')
+
+
+def held_table() -> StateTable:
+    """The table of `HELD_TEXT`."""
+    return load(HELD_TEXT)
+
+
+def adopt_held(api: Any) -> None:
+    """The workspace of `api` adopts `HELD_TEXT`: the items admitted then are pinned to it, as
+    those under way are, while the deployment's default is the shipped table."""
+    body = {"text": HELD_TEXT, "reason": "the table items under way keep"}
+    reply = api.ws("POST", "/definitions/state-table/versions", "operator", body)
+    assert reply.status == 201, reply.body
 
 
 def old_table(text: str) -> StateTable:

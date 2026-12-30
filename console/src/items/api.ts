@@ -36,6 +36,15 @@ export function askOf(item: Item): { cause: string | null; answers: string[] } |
   return { cause: stopCause(person ? item : { stop: item.stop }), answers: item.question?.answers ?? [] };
 }
 
+/** Whether an attempt at the item is under way, whatever it waits on now, so that a person may start
+ * it over (SY-DEC-049): at work, waiting on a need that is no person's answer, or queued again for a
+ * slot after a build. */
+export function underWay(item: { state_kind: string | null; owner: string | null }, runs: { state: string }[]): boolean {
+  if (item.owner === "person") return false;
+  if (item.state_kind === "queue") return runs.some((r) => r.state === "building");
+  return item.state_kind === "work" || item.state_kind === "need";
+}
+
 /** One stay of the item in a state. The stays of one `dispatch` are one run: a stay a question
  * interrupted goes on under the same dispatch. */
 export interface Run {
