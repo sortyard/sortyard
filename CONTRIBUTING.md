@@ -8,7 +8,7 @@ change in.
 
 `replica/replica.sh up` boots the whole system on a throwaway kind cluster and drives items to
 merged against a fake GitHub, in about five minutes. `replica/replica.sh down` removes it. You
-need Docker, kind, kubectl and Helm 3 (versions in [`README.md`](README.md)). Run it before you
+need Docker, kind, kubectl, Helm 3 and curl (versions in [`AGENTS.md`](AGENTS.md#local-replica)). Run it before you
 change anything, so you know what working looks like.
 
 ## Where to start
@@ -54,7 +54,7 @@ Docs are held to the same plain-prose standard as the code they describe:
 - Present tense. A doc that describes the past is a bug; rewrite rather than append.
 - Grounded. State what the code does, and name the commit a page was checked against. Mark a
   claim you could not verify as **Not verified**.
-- Update the docs your change makes wrong in the same change: `README.md`, `AGENTS.md`, and the
+- Update the docs your change makes wrong in the same change: `README.md`, `docs/`, `AGENTS.md`, and the
   chart's `values.yaml` comments. Tests hold parts of them.
 
 ## Before you open a pull request

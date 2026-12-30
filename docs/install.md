@@ -5,7 +5,7 @@ schema migrations, the workflow engine on that Postgres, the kernel, and the wor
 kernel launches. Everything comes from this repository and public images; no cloud service,
 operator, external secret store or private registry is needed.
 
-The local replica (`./replica/replica.sh up`, README "Quickstart") is the same chart on a
+The local replica (`./replica/replica.sh up`, [README](../README.md#run-it)) is the same chart on a
 throwaway kind cluster. This page is for a cluster you keep.
 
 ## What gets installed
@@ -44,9 +44,9 @@ Every object is namespaced; nothing is cluster-wide.
   *Actions: read* (the red-main observer) and *Workflows: read and write* (only for a
   repository a lane declares `workflow-files = true` for). Note its App id and download a
   private key.
-- **A worker image** for each lane: the Sortyard image plus your agent command (README,
-  "Worker image"). The smoke test below uses the published replica worker, whose agent is a
-  script.
+- **A worker image** for each lane: the Sortyard image plus your agent command
+  ([Worker image](worker-image.md)). The smoke test below uses the published replica worker,
+  whose agent is a script.
 
 ## Images
 
@@ -81,7 +81,7 @@ reads a credential from values.
 | One per lane secret, e.g. `claude-code-oauth-token` | e.g. `CLAUDE_CODE_OAUTH_TOKEN` | A credential a lane declares under `[[secrets]]`, given to its agent | `kernel.worker.secrets` (by default the Secret is the lane secret's name in lower case with dashes, and the key is the name) |
 | Postgres password (optional) | `password` | Only for `postgres.auth.existingSecret`; otherwise the chart generates one and keeps it across upgrades | `postgres.auth.existingSecret` |
 | Engine database password (optional) | `password` | Only for an engine on its own external server | `engine.database.existingSecret` |
-| Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster; the token's Role there is yours and must grant what the README lists (Kernel service), including `get` on `configmaps`, before an upgrade | `kernel.workers.clusterSecret` |
+| Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster; the token's Role there is yours and must grant what [Kernel service](kernel.md) lists, including `get` on `configmaps`, before an upgrade | `kernel.workers.clusterSecret` |
 | Image pull secret (optional) | `.dockerconfigjson` | Only for a private mirror or a private worker image | `imagePullSecrets` (Sortyard pods); the worker Jobs' service account |
 
 ```sh
@@ -249,7 +249,8 @@ The workflow engine has no authentication of its own. Only pods of the release n
 it: if your cluster enforces NetworkPolicies, admit ingress to the `sortyard-engine` pods
 (port 7233) from this namespace only.
 
-Then make the workspace, a project per lane and the first operator (README, "First operator"):
+Then make the workspace, a project per lane and the first operator
+([First operator](operators.md#first-operator)):
 
 ```sh
 kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap - < bootstrap.toml
@@ -293,9 +294,9 @@ the review, the merge, any fix or decision); under a build, fix or review, a spa
 attempt (a credential failover is an attempt of its own), with the workflow and table version,
 the item's kind and risk tier, the provider, model, effort and time limits the Job ran with, the
 agent's measured duration and given seconds, what the agent reported of its run (turns, tool
-calls, compactions, tokens, when its command writes them; see "What an agent command may rely
-on" in the README for the stats file) and how it ended (built, fixed, stuck, approved, findings,
-`timed-out`, failed, withdrawn, interrupted). Attributes hold names, numbers and flags only:
+calls, compactions, tokens, when its command writes them; see
+[What an agent command may rely on](worker-image.md#what-an-agent-command-may-rely-on)
+for the stats file) and how it ended (built, fixed, stuck, approved, findings, `timed-out`, failed, withdrawn, interrupted). Attributes hold names, numbers and flags only:
 never log text, prompts, findings or credentials. getItem's `trace_id` is the item's trace id
 (the same whether or not tracing is on); getItemLog serves it with each dispatch's log, and each
 worker Job prints it as the first line of its log. A collector that is down or refuses costs

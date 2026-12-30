@@ -51,8 +51,8 @@ two-party audit of writes, and the bootstrap and token CLI.
    object is refused, never overwritten.
 8. **First owner** (#337): `--declare-owner` records a claim that a matching signed-in person
    takes by signing in, or by a one-time code.
-9. **Operator tokens** are break-glass: `--on-behalf-of` a named human is required, and a
-   the API refuses a token without it ([`issue_operator_token`](../../src/sortyard/api/auth.py#L187)). Migration 0033's
+9. **Operator tokens** are break-glass: `--on-behalf-of` a named human is required, and
+   the API refuses a token without it ([`issue_operator_token`](../../../src/sortyard/api/auth.py#L222)). Migration 0033's
    database check was dropped by 0034 so the release before still runs; a later migration restores it. Default lifetime 12 h.
 
 ## Built versus vision

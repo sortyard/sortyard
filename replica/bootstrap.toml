@@ -2,7 +2,7 @@
 # project, an operator and that operator's role binding. replica/replica.sh applies it with
 # `sortyard-api --bootstrap -` in the API pod; replica/admit.py then gets a token for the
 # binding (`--issue-operator-token`) and admits an item. It holds no credential.
-# The format is documented in README.md ("First operator").
+# The format is documented in docs/operators.md ("First operator").
 
 [workspace]
 id = "ws-replica-lane"

@@ -6,7 +6,7 @@ image:
   # Defaults to the chart's appVersion.
   tag: ""
   # sha256:<64 hex>. When set, every Sortyard container is named repository@digest and the tag
-  # is not rendered (README, "Published image"). A deployment names the image this way.
+  # is not rendered (docs/published-image.md). A deployment names the image this way.
   digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -257,7 +257,7 @@ kernel:
   worker:
     # The agent command (an argv) for each kind of work. All three are required unless
     # `providers` below is set: then a stage whose provider has no template and no command
-    # here fails its dispatch. The worker image of every lane must contain the command (README, "Worker image").
+    # here fails its dispatch. The worker image of every lane must contain the command (docs/worker-image.md).
     agents:
       build: []
       fix: []
