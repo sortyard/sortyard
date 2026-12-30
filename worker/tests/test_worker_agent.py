@@ -687,7 +687,7 @@ class BuildAndFix(Case):
         # must_catch: a finished build that stood still for 80 minutes on a loop it had left in
         # the background, and would have counted as failed at its limit. The command runs as it
         # is but for its five minutes, made short here.
-        quiet = 2
+        quiet = 3
         source, changed = re.subn(
             r"(?m)^SETTLED_AFTER = 300\.0$", f"SETTLED_AFTER = {quiet}", AGENT.read_text()
         )
@@ -696,13 +696,20 @@ class BuildAndFix(Case):
         short.write_text(source)
         for play, said in (
             ("settle-loop", "Done, a loop still runs."),  # a result, then silence
+            # A result, a tool call made and answered, 34 MiB of background events, then silence.
+            ("settle-late", "Done, a loop still runs."),
             ("settle-more", "Done after the tests."),  # a result, a new turn, the last result
             ("settle-tool", "Done after the tests."),  # no result while a long tool call runs
         ):
             with self.subTest(play=play), mock.patch(f"{__name__}.AGENT", short):
                 start = self.checkout("build")
-                done = self.run_agent("build", play, limit="15", FAKE_CLAUDE_QUIET=str(quiet))
+                done = self.run_agent("build", play, limit="30", FAKE_CLAUDE_QUIET=str(quiet))
+                ended = time.time()
                 self.assertEqual(done.returncode, 0, done.stderr)
+                if said == "Done, a loop still runs.":  # ended after the quiet time, not later
+                    waited = ended - (self.log / "pids").stat().st_mtime
+                    self.assertGreater(waited, quiet - 0.5)
+                    self.assertLess(waited, 2 * quiet)
                 self.assert_fake_accepted()
                 self.assertEqual(done.stdout.splitlines()[-1], said)
                 self.assertEqual(len(self.commits_since(start)), 1)

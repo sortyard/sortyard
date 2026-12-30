@@ -159,11 +159,12 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   is still found. Past the limit, when Claude Code ends, and when the command itself gets
   SIGTERM or SIGINT, every process left of the tree is killed, and the command does not wait
   for output a leftover process holds open.
-  Claude Code does not exit while a background command runs. When it has given its result, begun
-  no turn since and written no event for five minutes (`SETTLED_AFTER`), the command ends it and
-  what it left running, and the run counts as one that ended by itself: its last result is the
-  answer and its work is committed. A run with no result yet, or with a new turn begun after one,
-  is left to run, however long a command of it takes. Exit 124 past the limit, 128 + the signal number
+  Claude Code does not exit while a background command runs. When it has given its result, has
+  no tool call of the main agent open and has written no event for five minutes
+  (`SETTLED_AFTER`), the command ends it and what it left running, and the run counts as one that
+  ended by itself: its last result is the answer, however much was written after it, and its work
+  is committed. A run with no result yet, or with a tool call open, is left to run, however long
+  that takes; so is one whose last result is a failure, whose work is kept at the limit. Exit 124 past the limit, 128 + the signal number
   when stopped.
 - **Credential**: build and fix use the lane secret `CLAUDE_CODE_OAUTH_TOKEN`, from the
   environment, passed to Claude Code in the environment only. The review uses the lane secret
