@@ -43,6 +43,7 @@ from typing import Any
 import pytest
 import yaml
 
+from sortyard.api import handlers
 from sortyard.kernel import capabilities
 from sortyard.kernel.states import shipped
 from sortyard.lane.worker import Work, WorkerConfig, brief
@@ -50,7 +51,7 @@ from sortyard.services import api as api_service
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
-from tests.api_harness import running_api
+from tests.api_harness import FakeStarts, running_api
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import APP_ID, KEY, PEM
 from tests.pg import requires_postgres
@@ -870,7 +871,9 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
 # The cluster `up` drives, as its kubectl, kind, docker, helm and curl show it. What the console
 # rests on is real: namespaces keep the labels they are made with, `port-forward` binds the port
 # asked for (or fails as kubectl does) and relays to the API until it is killed, and the API pod's
-# `sortyard-api` and scripts run here, on that API's database. The rest of the boot is canned.
+# `sortyard-api` and scripts (replica/admit.py, replica/read.py) run here as they are, on that API
+# and its database. The kernel's part is played: an admitted item's stays are recorded, through to
+# merged, as its workflow records them. The rest of the boot is canned.
 CLUSTER_STUB = r"""
 import os, sys  # the rest where it is used: `up` starts this some hundred times
 
@@ -963,15 +966,16 @@ def kubectl():
         os.execv(sys.executable, [sys.executable, *command])
     if "python" in args:
         script, rest = sys.stdin.read(), args[args.index("python") + 2 :]
-        if rest and rest[0].endswith("/item-projects"):  # replica/read.py, as it is
-            import subprocess
+        if not rest:
+            return "it answered"
+        import subprocess
 
-            read = subprocess.run([sys.executable, "-", *rest], input=script, text=True)
-            sys.exit(read.returncode)
-        if rest and rest[0].startswith("replica-"):  # replica/admit.py: a new item to delete under
+        ran = subprocess.run([sys.executable, "-", *rest], input=script, text=True)
+        if ran.returncode == 0 and not rest[0].startswith("/"):  # admitted: a new item to merge
             if os.path.exists(killed):
                 os.remove(killed)
-        return '200 {"state": "merged", "runs": {"state": "checking"}}' if rest else "it answered"
+            subprocess.run([sys.executable, f"{here}/kernel.py", rest[0], rest[3]], check=True)
+        sys.exit(ran.returncode)
     if "namespace" in args or args[-3:] == ["create", "-f", "-"] or "--local" in args:
         return namespace()
     if args[-3:] == ["apply", "-f", "-"] or "--from-file=" in said or "--server-side" in args:
@@ -1015,23 +1019,50 @@ answers = {
 print(answers[tool]() or "")
 """
 
+# The kernel's part for the item it is given: every stay of its way to merged.
+KERNEL_STUB = """
+import functools, sys
+
+import psycopg
+
+from sortyard.services.api import Config
+from tests.kernel_db import enter, kept
+
+item, workspace = sys.argv[1:]
+with kept(functools.partial(psycopg.connect, Config.from_env().conninfo())) as connect:
+    for state in ("preflight", "building", "checking", "reviewing", "merging", "merged"):
+        enter(connect, item, state, tenant=workspace)
+"""
+
+
+@pytest.fixture
+def replica_api() -> Iterator[Any]:
+    """The API on the replica's own lane, as the chart gives it replica/lane.toml."""
+    text = (REPLICA / "lane.toml").read_text().replace("__WORKER_IMAGE__", WORKER_IMAGE)
+    lane = capabilities.load(text)
+    yield from running_api(kernel=handlers.Kernel({lane.name: lane}, FakeStarts()))
+
 
 @requires_postgres
 def test_up_ends_with_an_address_and_a_token_that_sign_in_and_no_other_replica_gets_one(
-    api: Any, tmp_path: pathlib.Path
+    replica_api: Any, tmp_path: pathlib.Path
 ) -> None:
     """A stranger's way into the console: `replica.sh up` ends with an address and a token, and
     once it has returned that token, sent to that address, is a session of the replica's
-    operator, though another service has port 8080. In a CI run no token is written, and for a
+    operator, though another service has port 8080. `replica.sh console`, run by itself on that
+    replica, gives a new token and an address that do the same. In a CI run no token is written, and for a
     replica in an existing cluster `console` refuses, also when that cluster has the name and
     namespace of the default one; no token is then issued at all."""
+    api = replica_api
     (tmp_path / "cluster.py").write_text(CLUSTER_STUB)
+    (tmp_path / "kernel.py").write_text(KERNEL_STUB)
     stub = f'exec {sys.executable} -S {tmp_path}/cluster.py "${{0##*/}}" "$@"'
     path = bare_path(tmp_path, {tool: stub for tool in TOOLS})
     log = tmp_path / "calls.log"
     dbname = dict(part.split("=", 1) for part in api.conninfo.split())["dbname"]
     env = {
         "STUB_DIR": str(tmp_path),
+        "PYTHONPATH": str(ROOT),
         "SORTYARD_API_PORT": api.base.rsplit(":", 1)[1],
         "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
         "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),
@@ -1050,22 +1081,27 @@ def test_up_ends_with_an_address_and_a_token_that_sign_in_and_no_other_replica_g
         assert "sy_" not in out and "--issue-operator-token" not in log.read_text(), out
         return proc
 
+    def signed_in(command: str) -> str:
+        """The token `command` printed, once it signed in at the address it printed."""
+        proc = run_script(path, command, extra=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
+        token = re.search(r"token: +(\S+)\n", proc.stdout)
+        assert address and token and "To sign in" in proc.stdout, proc.stdout
+        request = urllib.request.Request(
+            f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            session = json.load(response)
+        assert (session["workspace_id"], session["role"]) == ("ws-replica-lane", "operator")
+        return token[1]
+
     with socket.socket() as other:
         with contextlib.suppress(OSError):  # taken already: then it is another's all the same
             other.bind(("127.0.0.1", 8080))
             other.listen()
         try:
-            proc = run_script(path, "up", extra=env)
-            assert proc.returncode == 0, proc.stdout + proc.stderr
-            address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
-            token = re.search(r"token: +(\S+)\n", proc.stdout)
-            assert address and token and "To sign in" in proc.stdout, proc.stdout
-            request = urllib.request.Request(
-                f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
-            )
-            with urllib.request.urlopen(request, timeout=10) as response:
-                session = json.load(response)
-            assert (session["workspace_id"], session["role"]) == ("ws-replica-lane", "operator")
+            assert signed_in("up") != signed_in("console")  # each prints a token of its own
 
             assert refused("up", GITHUB_ACTIONS="true").returncode == 0
             assert refused("console", CI="true").returncode != 0
