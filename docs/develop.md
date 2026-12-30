@@ -87,7 +87,7 @@ with `main`). The replica boot runs nightly and on demand in
 
 | Path | What |
 |---|---|
-| `src/sortyard/services/` | The §4 services, one console script each: `sortyard-api`, `sortyard-context-assembler`, `sortyard-eval-runner`, `sortyard-sensor-runner`, `sortyard-integrator` (the conductor's was removed with the shadow conductor, SY-DEC-027), and the kernel, worker, red-main and backlog entry points. Besides the API (REST surface in `src/sortyard/api/`) and the kernel, the §4 services are stubs that start, log and idle. |
+| `src/sortyard/services/` | The §4 services, one console script each: `sortyard-api`, `sortyard-context-assembler`, `sortyard-eval-runner`, `sortyard-sensor-runner`, `sortyard-integrator` (the conductor's was removed with the shadow conductor, SY-DEC-027), and the kernel, worker, red-main and backlog entry points. The Eval Runner takes the eval runs requested through the API, runs the deterministic ones' checks, and records each verdict with a ledger event. The Context Assembler, Sensor Runner and Integrator are stubs that start, log and idle. |
 | `src/sortyard/api/` | The API's REST surface: the §7 permission matrix (`permissions.py`), tokens (`auth.py`), routing, handlers and the Postgres store with its audit/ledger writes. |
 | `src/sortyard/models/` | The §3 data models, generated from `spec/` (`codegen.py` is the generator). |
 | `charts/sortyard/` | The Helm chart: API Deployment + Service, Postgres StatefulSet + Service + Secret, the migration Job, and (opt-in) the workflow engine server on Postgres and the kernel service with its worker Role. |

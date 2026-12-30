@@ -371,7 +371,7 @@ sequenceDiagram
 decision policy grants only those two roles ([`ROLES`](../../../src/sortyard/kernel/policy.py#L35)),
 and a service-account token carries an agent role. A concierge holding a service-account token
 would get 403 `role`. The existing mechanism that fits "on behalf of the asker, rights capped" is
-an acting identity under a person's session ([`act_as`](../../../src/sortyard/api/auth.py#L539)),
+an acting identity under a person's session ([`act_as`](../../../src/sortyard/api/auth.py#L725)),
 which takes the person's role narrowed by the identity's rights. Which one the concierge uses is
 open (SORTYARD-307).
 

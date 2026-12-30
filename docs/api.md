@@ -19,8 +19,20 @@ routed operations and the roles allowed on each are `sortyard.api.permissions.OP
 held to the spec's `x-sortyard-roles` by `tests/test_api_contract.py`, which also runs every
 operation against the spec's status codes and response schemas.
 
-Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SHA-256 hashes
-(`sortyard.api_token`, migration 0002) and are confined to one workspace:
+A call says who makes it in one of two ways:
+
+- **A bearer token**: `Authorization: Bearer <token>`, for agents, scripts and the command line.
+  It is one of the tokens listed below, or a signed-in person's `sys_` session token.
+- **The console's session cookie**: a person who signs in to the console
+  ([Signing in to the console](operators.md#signing-in-to-the-console)) holds their session as
+  the HttpOnly cookie `sortyard_session`, which the API takes when a call has no bearer token.
+  Such a call, unless it is a `GET`, must also carry the header `X-Sortyard-Console` with the id
+  of the principal whose session it is, as `GET /v1/session` names it: without the header it is
+  refused with 403 (`csrf`), and with another principal's id with 401 (`session_changed`).
+
+Either way the caller has one role in one workspace, and the operation's allowed roles apply.
+The tokens are stored only as SHA-256 hashes (`sortyard.api_token`, migration 0002) and are
+confined to one workspace:
 
 - **Service accounts** (§7): an admin issues a token for an `agent-service-account`
   RoleBinding with `POST .../role-bindings/{id}/tokens {"agent_role": ...}`. A `build-worker`

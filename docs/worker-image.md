@@ -1,7 +1,9 @@
 # Worker image
 
-A worker Job runs three containers of the lane's worker image (`sortyard-worker clone`,
-`agent`, `push`), so that image needs `sortyard-worker`, `git` and the agent command. The
+A worker Job runs the lane's worker image in four containers: `sortyard-worker clone`, then
+`agent`, `push` and `witness` side by side. The witness alone writes the sealed record that the
+agent started on a stored credential, to a place the agent cannot write; with no stored
+credential it ends at once. So that image needs `sortyard-worker`, `git` and the agent command. The
 Sortyard image has the first two and no agent. A worker image is the Sortyard image plus your
 agent, in one layer:
 
@@ -202,8 +204,9 @@ And what it must not rely on:
   writes, the worker records what it knows itself: the measured `duration_ms`, the
   `agent_seconds` it gave the command, and `max_turns` and `max_tool_calls` when the brief sets
   them (these win over the file's). Turns, tool calls, compactions, context and token counts come
-  only from the command: the estate image's provider adapter (`sortyard-worker/agent.py` in
-  estate-gitops) is to write them. The direct `codex exec` template above writes none: its
+  only from the command. In the published agent worker, [`worker/agent.py`](../worker/agent.py)
+  writes them for the Claude Code runs (build and fix), not for the Codex ones (review). The
+  direct `codex exec` template above writes none: its
   standard output is the answer, and `--json` would make it the event stream, so a Job run on it
   shows the worker's numbers alone. `TRACEPARENT` names the item's trace and the Job attempt's
   span, for a command that sends spans of its own.
