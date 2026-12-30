@@ -518,11 +518,11 @@ def test_two_runs_at_once_create_each_object_once(deployment: Deployment) -> Non
     ]
 
 
-def test_the_readme_says_how_a_deployment_gets_its_first_operator_token() -> None:
-    """The README's example declaration is one the command takes, and the README names the two
-    steps: bootstrap, then --issue-operator-token."""
-    readme = (ROOT / "README.md").read_text()
-    section = readme.split("### First operator", 1)[1].split("\n## ", 1)[0]
+def test_the_docs_say_how_a_deployment_gets_its_first_operator_token() -> None:
+    """The example declaration of docs/operators.md is one the command takes, and the page names
+    the two steps: bootstrap, then --issue-operator-token."""
+    page = (ROOT / "docs" / "operators.md").read_text()
+    section = page.split("## First operator", 1)[1].split("\n## ", 1)[0]
     (example,) = re.findall(r"```toml\n(.*?)```", section, re.DOTALL)
     declaration = bootstrap.parse(example, "inst-sortyard")
     bindings = [doc["id"] for table, doc in declaration.objects if table == "role_binding"]

@@ -1,8 +1,8 @@
 # Sortyard's agent worker image
 
 A Sortyard lane names its worker image by digest, and a worker image is the Sortyard image plus
-an agent command (README, "Worker image"). This directory is Sortyard's own: the Claude Code and
-Codex agent command, the sandbox the agent's commands run in, and the Postgres 16 helper a fix
+an agent command ([Worker image](../docs/worker-image.md)). This directory is Sortyard's own: the
+Claude Code and Codex agent command, the sandbox the agent's commands run in, and the Postgres 16 helper a fix
 round uses to reproduce CI. It came from estate-gitops `sortyard-worker/` (SORTYARD-186), where it
 was the noncelogic estate's add-on; nothing in it is specific to one estate, so it lives with
 Sortyard and is published with it.

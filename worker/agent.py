@@ -53,7 +53,7 @@ credential, and its own home. When this kernel cannot make that sandbox, Claude 
 started: exit 1 with the reason.
 
 The worker attests only this command's own output, so this command attests Claude Code's in the
-same way (SORTYARD-194; sortyard README, "What an agent command may rely on"): Claude Code's
+same way (SORTYARD-194; docs/worker-image.md, "What an agent command may rely on"): Claude Code's
 standard output is `AttestedOutput` of the Sortyard worker entry point (sortyard
 src/sortyard/services/worker.py, installed in the image this command runs in), a socket of which
 only what Claude Code's own process wrote is read. Never a file or a pipe: code Claude Code runs,

@@ -6,6 +6,8 @@
 #   ./replica/replica.sh smoke     re-run the smoke test against a running replica
 #   ./replica/replica.sh lane      admit two items and see each merged (the second with the
 #                                  kernel pod deleted mid-item) against a running replica
+#   ./replica/replica.sh console   the console's address and a one-hour token to sign in with
+#                                  (`up` ends with it; only on the replica's own kind cluster)
 #   ./replica/replica.sh forward   expose the API on localhost:8080 (foreground; Ctrl-C stops)
 #   ./replica/replica.sh status    pods, jobs and the Helm release
 #   ./replica/replica.sh logs [C]  follow a component's logs (default kernel; api, engine)
@@ -83,6 +85,8 @@ LANE_BINDING=rb-replica
 # The accountable human the replica's break-glass operator tokens are issued for
 # (SY-DEC-028 (4).3): `--issue-operator-token` is refused without one.
 LANE_ON_BEHALF_OF=replica-operator
+# How long the token `console` prints is good for, in seconds.
+CONSOLE_TOKEN_TTL=3600
 
 # Tool: minimum supported version, the version CI and this script are tested with, install docs.
 KIND_MIN=0.20.0 KIND_TESTED=v0.25.0 KIND_URL=https://kind.sigs.k8s.io/docs/user/quick-start/#installation
@@ -95,8 +99,8 @@ say() { printf '==> %s\n' "$*"; }
 die() { printf 'replica: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '3,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
-    printf 'usage: %s {up|smoke|lane|forward|status|logs|down|check}\n' "$0" >&2
+    sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    printf 'usage: %s {up|smoke|lane|console|forward|status|logs|down|check}\n' "$0" >&2
     exit 2
 }
 
@@ -439,7 +443,7 @@ start_forward() {
 stop_forward() { kill "$FORWARD_PID" 2>/dev/null || true; wait "$FORWARD_PID" 2>/dev/null || true; }
 
 smoke() {
-    say "smoke: API through its Service (port-forward, as the README's quickstart does)"
+    say "smoke: API through its Service (port-forward, as docs/develop.md's quickstart does)"
     start_forward "$RELEASE-api" 8080
     local api="http://127.0.0.1:$FORWARD_PORT" ready info
     trap stop_forward EXIT
@@ -710,7 +714,58 @@ lane() {
     say "lane: two items merged, the second across a kernel pod deletion"
 }
 
+# stop_console_forward: ends the port-forward `console` left running, if there is one: this
+# user's kubectl with exactly the arguments console_forward gives it.
+stop_console_forward() {
+    if pkill -u "$(id -u)" -f -- \
+        "^kubectl --context $CONTEXT --namespace $NAMESPACE port-forward --address 127.0.0.1 svc/$RELEASE-api " \
+        2>/dev/null; then
+        sleep 1 # its port is free once it has ended
+    fi
+}
+
+# console_forward LOCAL: forward 127.0.0.1:LOCAL (empty: a free port) to the API, and leave it
+# running after this script ends; sets FORWARD_PORT, or fails when the port cannot be had.
+console_forward() {
+    local log pid _
+    log=$(mktemp)
+    FORWARD_PORT=
+    (exec nohup kubectl --context "$CONTEXT" --namespace "$NAMESPACE" port-forward \
+        --address 127.0.0.1 "svc/$RELEASE-api" "$1:8080") >"$log" 2>&1 </dev/null &
+    pid=$!
+    for _ in $(seq 1 50); do
+        FORWARD_PORT=$(grep -oE '127\.0\.0\.1:[0-9]+' "$log" | head -n 1 | cut -d: -f2 || true)
+        [[ -n $FORWARD_PORT ]] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    rm -f "$log"
+    [[ -n $FORWARD_PORT ]] && return 0
+    kill "$pid" 2>/dev/null || true
+    return 1
+}
+
+# console: the console's address and a short-lived token for the replica's operator. Only on the
+# replica's own kind cluster: in an existing cluster no operator credential is printed.
+console() {
+    $KIND || die "console is only for a replica on its own kind cluster, not one in an existing cluster ($CONTEXT): no token was issued"
+    local token
+    token=$(k exec "deployment/$RELEASE-api" -- sortyard-api \
+        --issue-operator-token "$LANE_BINDING" --on-behalf-of "$LANE_ON_BEHALF_OF" \
+        --ttl "$CONSOLE_TOKEN_TTL") ||
+        die "no token for the replica's operator: is the replica up? (./replica/replica.sh up)"
+    stop_console_forward
+    # 8080, or a free port when something else has it.
+    console_forward 8080 || console_forward "" || die "port-forward to svc/$RELEASE-api failed"
+    say "the console, with the items the replica merged"
+    echo "    address: http://127.0.0.1:$FORWARD_PORT/console/"
+    echo "    token:   $token"
+    echo "    To sign in, open the address, paste the token into \"API token\" and press \"Sign in\"."
+    echo "    The token lasts an hour; ./replica/replica.sh console prints a new one."
+}
+
 forward() {
+    if $KIND; then stop_console_forward; fi
     say "API on http://localhost:8080 (Ctrl-C stops)"
     k port-forward "svc/$RELEASE-api" 8080:8080
 }
@@ -731,13 +786,15 @@ up() {
     deploy_chart
     smoke
     lane
+    if $KIND; then
+        console
+    fi
     cat <<EOF
 
 Next:
-  ./replica/replica.sh forward                       # API on http://localhost:8080
   ./replica/replica.sh logs                          # follow the kernel
   ./replica/replica.sh up                            # after a change: rebuild + roll out
-  ./replica/replica.sh down                          # delete the cluster
+  ./replica/replica.sh down                          # delete it all
 EOF
 }
 
@@ -786,6 +843,7 @@ down() {
         return 0
     fi
     command -v kind >/dev/null 2>&1 || die "kind: not found ($KIND_URL)"
+    stop_console_forward
     say "deleting kind cluster '$CLUSTER'"
     kind delete cluster --name "$CLUSTER"
 }
@@ -794,6 +852,7 @@ case "${1:-}" in
     up) up ;;
     smoke) smoke ;;
     lane) lane ;;
+    console) console ;;
     forward) forward ;;
     status) status ;;
     logs) logs "${2:-}" ;;

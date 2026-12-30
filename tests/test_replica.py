@@ -560,6 +560,7 @@ def test_up_runs_the_lane_after_the_smoke_test_and_the_lane_checks_both_sides() 
         "deploy_chart",
         "smoke",
         "lane",
+        "console",
     ]
     assert [step for step in steps if step in wanted] == wanted
     lane = text.split("\nlane() {", 1)[1].split("\n}\n", 1)[0]
@@ -862,6 +863,60 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
         == 1
     )
     assert capsys.readouterr().out.startswith("404 ")
+
+
+@requires_postgres
+def test_console_prints_an_address_and_a_token_that_signs_in(
+    api: Any, tmp_path: pathlib.Path
+) -> None:
+    """A stranger's way into the console: `replica.sh console` prints an address and a token, and
+    that token, sent to that address, is a session of the replica's operator. For a replica in an
+    existing cluster it refuses, and asks that cluster for nothing. kubectl is a stub: `exec` runs
+    the real `sortyard-api` here and `port-forward` names the real API's port."""
+    log = tmp_path / "calls.log"
+    log.touch()
+    sortyard_api = f"{sys.executable} -m sortyard.services.api"
+    forwarded = api.base.rsplit(":", 1)[1]
+    kubectl = f"""echo "kubectl $*" >> {log}
+case "$*" in
+  *" exec "*) while [ "$1" != sortyard-api ]; do shift; done; shift; exec {sortyard_api} "$@" ;;
+  *port-forward*) echo "Forwarding from 127.0.0.1:{forwarded} -> 8080" ;;
+esac"""
+    path = bare_path(tmp_path, {"kubectl": kubectl})
+    database = {
+        "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
+        "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),
+        "SORTYARD_DATABASE_NAME": dict(part.split("=", 1) for part in api.conninfo.split())[
+            "dbname"
+        ],
+        # A cluster name of this run's own: the script ends that replica's old port-forward.
+        "SORTYARD_REPLICA_CLUSTER": tmp_path.name,
+    }
+    declared = subprocess.run(
+        [*sortyard_api.split(), "--bootstrap", str(REPLICA / "bootstrap.toml")],
+        env={**os.environ, **database},
+        capture_output=True,
+        text=True,
+    )
+    assert declared.returncode == 0, declared.stderr
+
+    proc = run_script(path, "console", extra=database)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
+    token = re.search(r"token: +(\S+)\n", proc.stdout)
+    assert address is not None and token is not None and "To sign in" in proc.stdout, proc.stdout
+    request = urllib.request.Request(
+        f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        session = json.load(response)
+    assert session["workspace_id"] == "ws-replica-lane" and session["role"] == "operator", session
+
+    log.write_text("")
+    context = {"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED}
+    proc = run_script(path, "console", extra={**database, **context})
+    assert proc.returncode != 0 and "existing cluster" in proc.stderr, proc.stdout + proc.stderr
+    assert "token:" not in proc.stdout and log.read_text() == ""
 
 
 @requires_postgres

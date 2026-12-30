@@ -1671,12 +1671,12 @@ def test_the_worker_role_grants_what_the_jobs_port_calls_in_the_worker_namespace
                 assert pod.get("serviceAccountName") != "sy-sortyard-kernel"
 
 
-def test_the_readme_tells_a_remote_worker_cluster_the_role_the_chart_grants_its_own(
+def test_the_docs_tell_a_remote_worker_cluster_the_role_the_chart_grants_its_own(
     tmp_path: pathlib.Path,
 ) -> None:
     """must_catch: a remote worker cluster's operator, who keeps the Role there by hand, told a
     list that lacks a verb the port calls (`get` on configmaps: a failover's read of the brief)."""
-    text = (ROOT / "README.md").read_text()
+    text = (ROOT / "docs" / "kernel.md").read_text()
     block = text.split("<!-- remote-worker-role -->\n```yaml\n", 1)[1].split("```", 1)[0]
     documented = granted(yaml.safe_load(block))
     role = named(render(*kernel_values(tmp_path)), "Role", "sy-sortyard-kernel")
