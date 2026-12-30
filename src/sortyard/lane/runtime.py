@@ -311,7 +311,7 @@ def _pull_at_approval(stay: Payload) -> bool:
 
 def spec_branch(spec: ItemSpec) -> str:
     """The branch the item's work is on now (`branch_of`): its admission's, or its attempt's."""
-    return branch_of(spec.item, spec.admission, spec.pushed, spec.attempt)
+    return branch_of(spec.item, spec.admission, spec.pushed)
 
 
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
@@ -474,7 +474,7 @@ def build(
         # The branch its latest push record names, else its admission's own; one that cannot be
         # read from its own push records is never guessed: no Job is made (`Launcher`).
         try:
-            branch, unknown = spec_branch(spec), False
+            branch, unknown = branch_of(item, spec.admission, spec.pushed), False
         except BranchUnknown:
             branch, unknown = None, True
         return Work(
@@ -487,7 +487,7 @@ def build(
         declared = lane.repositories[spec.repository]
         resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
         try:
-            branch, unknown = spec_branch(spec), False
+            branch, unknown = branch_of(item, spec.admission, spec.pushed), False
         except BranchUnknown:  # never guessed: every look by branch raises it (`reopened`)
             branch, unknown = None, True
         return Target(
@@ -1023,7 +1023,7 @@ def build(
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
         try:
-            branch: str | None = spec_branch(spec)
+            branch: str | None = branch_of(item, spec.admission, spec.pushed)
         except BranchUnknown:  # no branch is guessed: nothing is looked up, closed or deleted
             branch = None
         found: Any = None

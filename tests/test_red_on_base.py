@@ -95,7 +95,6 @@ def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None 
         title="t",
         admission=None,
         pushed=None,
-        attempt=None,
     )
     items = SimpleNamespace(
         spec=lambda t, i: spec,

@@ -237,11 +237,9 @@ class ItemSpec:
     #: '': that record names none (from before records named one), so its branch is unknown
     #: and never guessed (`github.BranchUnknown`). None: it has pushed nothing, and its branch
     #: is its admission's (`github.branch_of`).
+    #: Once it started over (SY-DEC-049) it is its attempt's own (`attempt_branch`), whatever an
+    #: earlier attempt pushed; a command's restart goes on from the branch it has.
     pushed: str | None = None
-    #: The attempt it is in once it started over (SY-DEC-049), from 2: its branch is that
-    #: attempt's own, whatever an earlier one pushed. None: its first, or a command's restart,
-    #: which goes on from its own branch.
-    attempt: int | None = None
 
 
 class Hold:
@@ -372,6 +370,11 @@ _ATTEMPT_BEGAN = (
 )
 
 
+def attempt_branch(item: str, admission: int, attempt: int) -> str:
+    """The branch of an item's later attempt (SY-DEC-049): its admission's, with its number."""
+    return f"sy/{item}@a{admission}.{attempt}"
+
+
 def legacy_branch(item: str) -> str:
     """The name `github.branch_of` gives with no admission known (a stand-in's)."""
     return f"sortyard/{item}"
@@ -422,8 +425,9 @@ class Items:
             row[5],
             scope,
             row[7],
-            row[8],
-            None if is_command(row[5]) else row[9],
+            row[8]
+            if row[9] is None or is_command(row[5])
+            else attempt_branch(item, int(row[7]), int(row[9])),
         )
 
     def open_stays(self) -> list[dict[str, Any]]:

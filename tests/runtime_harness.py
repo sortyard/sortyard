@@ -179,7 +179,7 @@ class World:
     def branch(self, item: str) -> str:
         """The item's branch: its admission's own, or the attempt's it is in (`branch_of`)."""
         now = Items(self.connect).spec(WS, item)
-        return branch_of(item, now.admission, attempt=now.attempt)
+        return branch_of(item, now.admission, now.pushed or None)
 
     def states(self) -> dict[str, str | None]:
         with self.connect() as conn:

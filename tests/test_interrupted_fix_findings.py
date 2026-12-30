@@ -116,7 +116,6 @@ def test_a_fix_that_died_hands_on_every_finding_with_the_persons_words(
     asyncio.run(scenario())
 
 
-@pytest.mark.usefixtures("held_table")
 @requires_postgres
 def test_a_fix_that_gave_a_result_carries_only_what_it_left_unresolved(
     tmp_path: pathlib.Path,
@@ -132,7 +131,6 @@ def test_a_fix_that_gave_a_result_carries_only_what_it_left_unresolved(
     asyncio.run(scenario())
 
 
-@pytest.mark.usefixtures("held_table")
 @requires_postgres
 def test_a_carried_data_loss_finding_stays_open_until_answered_or_closed(
     tmp_path: pathlib.Path,

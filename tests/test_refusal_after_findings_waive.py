@@ -30,8 +30,6 @@ from sortyard.lane.github import MergeAdapter
 from tests.test_item_workflow import Fakes, first, kernel, stopped_or_merged, until
 from tests.test_lane_github import BRANCH, call, world
 
-pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep (SY-DEC-049)
-
 
 @pytest.fixture(autouse=True)
 def _routed(monkeypatch: pytest.MonkeyPatch) -> None:
