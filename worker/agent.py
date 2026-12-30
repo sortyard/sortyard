@@ -76,9 +76,11 @@ where it started.
 
 Claude Code runs under a time limit that covers everything it starts: this process adopts the
 orphans of that tree, and when Claude Code ends, the limit passes or this command is told to
-stop, every process left of the tree is killed. The limit is --limit, else ESTATE_AGENT_LIMIT,
-else the seconds the worker gives the agent (SORTYARD_LIMIT_SECONDS, when it is the
-`agent_seconds` its brief names: sortyard SY-DEC-037), for a build or fix less COMMIT_MARGIN so
+stop, every process left of the tree is killed. So it is when Claude Code has given its result
+and then written no event for SETTLED_AFTER seconds, only a background command keeping it: that
+run ended by itself, with its last result as the answer. The limit is --limit, else
+ESTATE_AGENT_LIMIT, else the seconds the worker gives the agent (SORTYARD_LIMIT_SECONDS, when it
+is the `agent_seconds` its brief names: sortyard SY-DEC-037), for a build or fix less COMMIT_MARGIN so
 that what Claude Code left is committed before the worker stops this command, else
 DEFAULT_LIMIT. A stop that comes once Claude Code has ended is recorded and acted on after the
 commit, so it cannot cut the commit or its guards short.
@@ -199,6 +201,9 @@ DEFAULT_LIMIT = MAX_LIMIT
 # stopped this many seconds before, so that what it left is committed before that (half the
 # figure, when it is too short for the margin).
 WORKER_LIMIT_ENV, COMMIT_MARGIN = "SORTYARD_LIMIT_SECONDS", 60.0
+# Claude Code does not exit while a background command runs. Once it has given its result, it is
+# ended when it has written nothing for this many seconds (`Settled`).
+SETTLED_AFTER = 300.0
 GRACE = 2.0  # seconds between asking Claude Code to stop and killing its tree
 REAP = 5.0  # seconds given to killing what is left of the tree
 TAIL = 300  # characters of output quoted in a failure reason
@@ -494,7 +499,8 @@ CI_SERVICES_NOTE = (
     "localhost:5432 (export the PG* lines it prints) and helm is on PATH; set "
     "SORTYARD_REQUIRE_POSTGRES=1 and SORTYARD_REQUIRE_HELM=1 as CI does. A server left in the "
     "background may end with the command that started it, so start it in the same command as "
-    f"the tests, and only run them when it started: `{CI_SERVICES_START} && "
+    "the tests, leave no loop running for it, and only run them when it started: "
+    f"`{CI_SERVICES_START} && "
     "SORTYARD_REQUIRE_POSTGRES=1 SORTYARD_REQUIRE_HELM=1 <the CI step>` (not "
     '`eval "$(estate-ci-services start)"`, which goes on when the start failed).'
 )
@@ -1037,6 +1043,47 @@ class Tokens:
         self._usage = usage_of(message) or self._usage
 
 
+class Settled:
+    """Whether Claude Code is finished though it still runs: its last result was given, no turn
+    was begun since, and it has written nothing for `SETTLED_AFTER` seconds. Read from its
+    attested output only.
+
+    A result ends the main agent's turn, so none of its tool calls is open then. When a
+    background command ends, Claude Code begins a new turn (`system`/`init`, then the messages;
+    2.1.354): from there the run is not finished until the next result, however long a tool call
+    in it takes. A run with no result is never finished here. Other events (a background
+    task's, a subagent's) only start the wait again. Nothing here can raise into the run (R5)."""
+
+    def __init__(self) -> None:
+        self._answered, self._pending = False, b""
+        self._heard = time.monotonic()
+
+    def write(self, data: bytes) -> None:
+        self._heard = time.monotonic()
+        lines = (self._pending + data).split(b"\n")
+        self._pending = lines.pop()
+        for line in lines:
+            self._line(line)
+        if len(self._pending) > OUTPUT_LIMIT:  # too long to read: not known to be finished
+            self._answered, self._pending = False, b""
+
+    def over(self) -> bool:
+        return self._answered and time.monotonic() - self._heard >= SETTLED_AFTER
+
+    def _line(self, line: bytes) -> None:
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(event, Mapping) or event.get("parent_tool_use_id") is not None:
+            return
+        kind = event.get("type")
+        if kind == "result":
+            self._answered = True
+        elif kind in ("assistant", "user") or (kind == "system" and event.get("subtype") == "init"):
+            self._answered = False
+
+
 RESULT_LINE = re.compile(rb'\s*\{\s*"type"\s*:\s*"result"')  # how a result event begins
 
 
@@ -1326,18 +1373,20 @@ def run_attested(
     home: pathlib.Path,
     echo: Any = None,
     heard: Any = None,
+    settled: Settled | None = None,
 ) -> tuple[int, str, str]:
     """Run an agent CLI on `prompt` under the time limit: its exit status, its own attested
     standard output (the last `OUTPUT_LIMIT` bytes), and its standard error (only shown, never
     read for the answer). `heard` is written all of the attested output as it is read, however
-    the run ends; it must not raise."""
+    the run ends; it must not raise. `settled` hears the same, and says when the agent is
+    finished though it still runs: it is then ended, and counts as one that exited 0."""
     adopt_orphans()
     # The prompt and the agent's standard error are files; its answer is not (see the module
     # documentation). Neither file is read for the answer: standard error is only shown.
     with tempfile.TemporaryDirectory(dir=home / "tmp", prefix="run-") as scratch:
         files = {part: pathlib.Path(scratch) / part for part in ("in", "err")}
         files["in"].write_bytes(prompt.encode("utf-8", "replace"))
-        timed_out, said_bytes = False, b""
+        timed_out, finished, said_bytes = False, False, b""
         with (
             files["in"].open("rb") as stdin,
             files["err"].open("wb") as err,
@@ -1374,19 +1423,27 @@ def run_attested(
                             said_bytes = (said_bytes + piece)[-OUTPUT_LIMIT:]
                             if heard is not None:
                                 heard.write(piece)
+                            if settled is not None:
+                                settled.write(piece)
                         if _STOPS["signum"]:
                             raise Stopped(_STOPS["signum"])
+                        if not ended and settled is not None and settled.over():
+                            finished = ended = True
                         if not ended and left <= SLICE:
                             raise subprocess.TimeoutExpired(argv, limit)
                     _stopped(echo)
+                    if finished:
+                        print(
+                            f"estate-agent: {name} gave its result and then wrote nothing for "
+                            f"{SETTLED_AFTER:g} s: what it left running is ended",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        _end_group(child)
                 except subprocess.TimeoutExpired:
                     _stopped(echo)
                     timed_out = True
-                    try:
-                        os.killpg(child.pid, signal.SIGTERM)
-                        child.wait(timeout=GRACE)
-                    except (ProcessLookupError, subprocess.TimeoutExpired):
-                        pass
+                    _end_group(child)
             finally:
                 # Always: after the limit, after a signal, and after a normal end, when what
                 # the agent started may still be running. A stop from here on is recorded, not
@@ -1399,7 +1456,14 @@ def run_attested(
             raise TimeLimit(f"{name} ran past the time limit of {limit:g} s and was stopped")
         said = said_bytes.decode("utf-8", "replace")
         complained = files["err"].read_bytes().decode("utf-8", "replace")
-    return child.returncode, said, complained
+    return 0 if finished else child.returncode, said, complained
+
+
+def _end_group(child: subprocess.Popen[bytes]) -> None:
+    """Ask the agent's process group to stop, and give it `GRACE` seconds."""
+    with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
+        os.killpg(child.pid, signal.SIGTERM)
+        child.wait(timeout=GRACE)
 
 
 def _stopped(echo: Any) -> None:
@@ -1425,7 +1489,15 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
     progress, tokens, result = Progress(began), Tokens(), None
     try:
         status, said, complained = run_attested(
-            "Claude Code", argv, env, prompt, limit, home, echo=progress, heard=tokens
+            "Claude Code",
+            argv,
+            env,
+            prompt,
+            limit,
+            home,
+            echo=progress,
+            heard=tokens,
+            settled=Settled(),
         )
         result = result_event(said)
     finally:
