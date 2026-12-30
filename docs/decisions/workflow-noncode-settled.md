@@ -186,7 +186,8 @@ any item. Stops name their phase and pinned version (I112).
 - **Late review.** Even on a guard miss after withdrawal, the whole result is in the kept rows before
   `Launcher.release` deletes the Job, because release still requires drained.
 - **R7.** The reviewer's prose is protected evidence in the kept rows. `get_item_log` serves the
-  `agent` and result lines of `draft` and `delivery-review` dispatches as a fixed withheld notice.
+  `agent` and result lines of `draft` and `delivery-review` dispatches as a fixed withheld notice
+  (`REVIEW_TEXT_OWNERS`: an author can repeat the reason its revision brief carries).
   The review's bounded reason sits on its stay's detail, as the design review's does, and no read
   serves it: `getItemFindings` lists the review as a delivery-review round that says there is a
   reason, not the reason (lead decision 2026-12-29). The spec carries only the disposition and

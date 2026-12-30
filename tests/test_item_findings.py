@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import pathlib
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -26,6 +28,8 @@ from sortyard.kernel.states import StateTable, load, one_pass_text
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.runtime_harness import Service, drive, world
+from tests.test_design_stage import DESIGN, MEMO, NONCODE, RISKY, said
 from tests.verify_table import verify_table
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
@@ -314,3 +318,74 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
     for s in stays:
         assert shown(s, "Verdict") == verdicts.get(s["sequence"]), s
     assert all(s["state"] == "reviewing" for s in stays if s["verdict"] is not None)
+
+
+MARKER = "say why ten, not eleven"  # what the reviewer wrote
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("workflow", "spec", "revision", "review", "made"),
+    [
+        ("noncode-stage", NONCODE, "draft", "delivery-review", {"deliverable": MEMO}),
+        ("design-stage", RISKY, "design", "design-review", {"design": DESIGN}),
+    ],
+)
+def test_no_role_reads_a_reviews_reason_from_any_operation_and_its_revision_gets_it(
+    tmp_path: pathlib.Path,
+    workflow: str,
+    spec: dict[str, Any],
+    revision: str,
+    review: str,
+    made: dict[str, Any],
+) -> None:
+    """CASE 1: a delivery review (and a design review, which goes back the same way) asks for a
+    change with a marker in its reason. The revision Job is briefed with the marker and repeats
+    it in what it prints; no role reads it from any operation, that Job's log included."""
+    repeats = f"The review said: {MARKER}\n{json.dumps(made)}"
+    actions = {
+        revision: "say-each:" + json.dumps([json.dumps(made), repeats]),
+        review: said({review: "revise", "reason": MARKER}),
+    }
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            body = {"follow": workflow, "reason": "its work is reviewed before it goes on"}
+            reply = w.api.ws("POST", "/definitions/state-table/versions", "operator", body)
+            assert reply.status == 201, reply.body
+            assert w.admit("ASKED-1", spec=spec).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states().get("ASKED-1") == "escalated", "asked")
+                await service.collect_pass()
+            finally:
+                await service.kill()
+            assert [b["mode"] for b in w.ran] == [revision, review] * 2
+            assert MARKER not in w.ran[0]["text"] and MARKER in w.ran[2]["text"]
+            again = w.ran[2]["dispatch"]
+            with w.connect() as conn:  # the revision did repeat it: its kept log has it
+                kept = conn.execute(
+                    "SELECT count(*) FROM sortyard.job_log_line WHERE item_id = 'ASKED-1'"
+                    " AND dispatch = %s AND container = 'agent' AND text LIKE %s",
+                    (again, f"%{MARKER}%"),
+                ).fetchone()
+            assert kept == (1,), kept
+            # Every read of the item, its project or the workspace, and each dispatch's log.
+            spec_file = pathlib.Path(__file__).resolve().parents[1] / "spec/openapi.json"
+            scope = {"workspace_id": WS, "project_id": "proj-a", "item_id": "ASKED-1"}
+            reads = [
+                path.format(**scope)
+                for path, methods in json.loads(spec_file.read_text())["paths"].items()
+                if "get" in methods and set(re.findall(r"{(\w+)}", path)) <= set(scope)
+            ]
+            log = f"/v1/workspaces/{WS}/items/ASKED-1/log"
+            assert log in reads
+            reads += [f"{log}?dispatch={b['dispatch']}" for b in w.ran]
+            for role in w.api.tokens:
+                for path in reads:
+                    served = json.dumps(w.api.call("GET", path, role).body)
+                    assert MARKER not in served, (role, path)
+            shown = w.api.call("GET", f"{log}?dispatch={again}", "viewer").body["lines"]
+            assert any(line["text"].startswith("[withheld: ") for line in shown), shown
+
+    asyncio.run(scenario())

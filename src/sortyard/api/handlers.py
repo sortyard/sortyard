@@ -2022,12 +2022,16 @@ def log_path(workspace: str, item: str, dispatch: int) -> str:
     return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
 
 
-#: The owners whose Jobs review: what their agent writes is a reviewer's text (R7).
-REVIEW_OWNERS = frozenset(
+#: The owners whose Jobs' output is withheld as a reviewer's text (R7): those that review, and
+#: those a review's reason goes back to in their brief for a revision (the designer, the author),
+#: whose agents can repeat it in any words of their output.
+REVIEW_TEXT_OWNERS = frozenset(
     {
         states.REVIEWER_OWNER,
         admission.DESIGN_REVIEWER_OWNER,
         states.DELIVERY_REVIEWER_OWNER,
+        admission.DESIGNER_OWNER,
+        states.AUTHOR_OWNER,
     }
 )
 #: The container of a worker Job that runs before its agent, and the line its push container
@@ -2041,13 +2045,13 @@ REVIEW_WITHHELD = "[withheld: what a review wrote is read with the item's findin
 #: review's revise reason does), so `REVIEW_ASKED` is served for it until its text is listed here.
 SELF_TEXTS = frozenset({LOG_TRUNCATED})
 REVIEW_ASKED = "The review asked for a change. Its findings are listed above."
-#: What is served of a line a review Job's agent or push container printed: the notices of the agent
+#: What is served of a line such a Job's agent or push container printed: the notices of the agent
 #: command (worker/agent.py) and of the worker's entry point, in their own fixed words and numbers.
-#: The reviewer runs commands there and Codex's words are put into notices, so a prefix says
+#: The agent runs commands there and Codex's words are put into notices, so a prefix says
 #: nothing of who wrote the rest: whatever follows what matches here is withheld.
 _NOTICE = re.compile(
     r"estate-agent: progress \+[0-9]{1,6}s turn [0-9]{1,6}"
-    r"|estate-agent: (?:review|design-review|delivery-review) failed:"
+    r"|estate-agent: (?:review|design-review|delivery-review|design|draft) failed:"
     r"(?: Codex refused the review:"
     r"| Codex exited -?[0-9]{1,3} with no result:"
     r"| Codex failed \(exit -?[0-9]{1,3}\):"
@@ -2071,9 +2075,9 @@ _REVIEW_RECORD = re.compile(
 def _log_text(container: str, text: str, review: bool) -> str:
     """One kept log entry as served (R7): each line of it a reviewer wrote, or that carries a
     review's result, is `REVIEW_WITHHELD`. The entry itself stays as stored, for the kernel to
-    recover a result from (R9). In a review's Job only the fixed words of known notices are shown
-    (`_NOTICE`), and of the kernel's own lines only its fixed texts (`SELF_TEXTS`); the clone
-    before the agent is not a review's."""
+    recover a result from (R9). With `review` (`_review_text`) only the fixed words of known
+    notices are shown (`_NOTICE`), and of the kernel's own lines only its fixed texts
+    (`SELF_TEXTS`); the clone before the agent holds no reviewer's text."""
     if container == LOG_SELF:
         return text if not review or text in SELF_TEXTS else REVIEW_ASKED
     if container == CLONE:
@@ -2094,14 +2098,15 @@ def _log_text(container: str, text: str, review: bool) -> str:
     return "\n".join(shown)
 
 
-def _reviews(req: Request, item_id: str, dispatch: int) -> bool:
-    """Whether a dispatch's Jobs review: the owner of the stay it began in."""
+def _review_text(req: Request, item_id: str, dispatch: int) -> bool:
+    """Whether a dispatch's Jobs write a reviewer's text or can repeat the review reason they were
+    briefed with (`REVIEW_TEXT_OWNERS`): the owner of the stay it began in."""
     row = req.conn.execute(
         "SELECT owner FROM sortyard.item_run"
         " WHERE workspace_id = %s AND item_id = %s AND sequence = %s",
         (req.workspace_id, item_id, dispatch),
     ).fetchone()
-    return row is not None and row[0] in REVIEW_OWNERS
+    return row is not None and row[0] in REVIEW_TEXT_OWNERS
 
 
 @handles("getItemLog")
@@ -2121,7 +2126,7 @@ def get_item_log(req: Request) -> Reply:
         if dispatch is not None
         else None
     )
-    review = dispatch is not None and _reviews(req, item_id, dispatch)
+    review = dispatch is not None and _review_text(req, item_id, dispatch)
     lines = [
         {
             **line,
