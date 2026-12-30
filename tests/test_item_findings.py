@@ -487,3 +487,35 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
             assert not w.repo.pull_of(first).merged and w.repo.pull_of(f"{first}.2").merged
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_retrys_finding_under_a_key_used_before_stays_open_and_no_brief_holds_its_secret(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SY-DEC-049 (R7, R9): the review of a fix is refused, and the plain retry finds a problem
+    under the key the first review used for another. The review after it is asked of both, and says
+    that one is open by the key it was given, with no kind: it blocks as it did, so the item starts
+    over rather than merging. No worker's brief holds the credential the findings print."""
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")
+    actions = {"fix": "commit:repair.txt", "review": f"review-security-refuse-plain:again:{TOKEN}"}
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            service = Service(w)
+            try:
+                admitted = w.admit("AGAIN", needs=["secret:MODEL_API_KEY"])
+                assert admitted.status == 201, admitted.body
+                await drive(w, service, lambda: w.states().get("AGAIN") == "merged", "its merge")
+            finally:
+                await service.kill()
+            assert [b["mode"] for b in w.ran] == [
+                *("build", "review", "fix", "review", "review", "review"),
+                *("build", "review", "fix", "review"),
+            ]
+            # As told, less the fake reviewer's own command, which names what it is to print.
+            told = [json.dumps({k: v for k, v in b.items() if k != "agent"}) for b in w.ran]
+            assert "EARLIER-FINDING-TEXT" in told[2] and "The change prints" in told[5]
+            assert not [n for n, brief in enumerate(told) if TOKEN in brief]
+
+    asyncio.run(scenario())

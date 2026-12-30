@@ -178,6 +178,7 @@ from typing import Any
 
 from sortyard import layers, telemetry
 from sortyard.harness import CAPACITY, LIMIT
+from sortyard.kernel import finding_keys
 from sortyard.kernel import scope as scopes
 from sortyard.redaction import masked
 
@@ -555,11 +556,11 @@ def _verdict(
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
     found = _ordered(found, scope, repository, blocking)
-    kept = _unique(list(found), ())  # inside the scope first, the blocking ones first
+    kept = finding_keys.unique(list(found), ())  # inside the scope first, the blocking ones first
     # The whole result's findings: the same, in the same order, with texts up to WHOLE_TEXT_LIMIT
     # (the review's own words, not cut to fit a message), credential-shaped text masked.
     every = [_finding(f, WHOLE_TEXT_LIMIT, blocking) for f in findings]
-    every = _unique(_ordered(every, scope, repository, blocking), ())
+    every = finding_keys.unique(_ordered(every, scope, repository, blocking), ())
     # The whole result, every finding with its text up to TEXT_LIMIT, before any packing (the
     # lead, 12-08 10:52 AM ET: no finding is dropped silently, at any count). It is printed to
     # the Job's log (FULL_MARKER), which the kernel keeps; the termination message carries the
@@ -739,7 +740,7 @@ def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> di
     or data-loss one, which no scope sets aside (audit of 2026-12-07, S3)."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
-    slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
+    slug = finding_keys.slug(key)
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": text.strip()[:limit]}
@@ -785,21 +786,6 @@ def _bytes(finding: Mapping[str, Any]) -> int:
     return NEW_SHARE + sum(len(a) for a in anchors)
 
 
-def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
-    """`found` with each key made unique, among them and against `taken` (the recorded keys):
-    a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
-    then never stands for two findings, and a new finding never merges into a recorded one."""
-    seen = set(taken)
-    for finding in found:
-        key, n = finding["key"], 1
-        while key in seen:
-            n += 1
-            key = f"{finding['key'][: 80 - len(str(n)) - 1]}-{n}"
-        seen.add(key)
-        finding["key"] = key
-    return found
-
-
 def _clip(text: str, share: int) -> str:
     """The longest start of `text` that takes at most `share` bytes as a JSON string, quotes
     and escapes included (a character's escape is the same alone as within a string)."""
@@ -834,7 +820,7 @@ def _verified(
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
     found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
     found = _ordered(found, scope, repository, blocking_kinds)
-    for finding in _unique(found, recorded):
+    for finding in finding_keys.unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
     placed: list[dict[str, str]] = []

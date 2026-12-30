@@ -7341,7 +7341,8 @@ a build entry settles is listed as its open points; this record does not settle 
      the reviewer). None open: the item merges. A fix that leaves the reviewed head as it was is
      reviewed too, by the code alone. A fix that was interrupted (no answer, no commit) is none.
      What the plain retry of a refused review finds is no count: it is kept, and the full review
-     that follows it is handed it.
+     that follows it is handed it. Findings reach a brief masked, each under a key of its own that
+     a result carries back unchanged, so one said to be open keeps the kind it had (R7, R9).
   2. The attempt's pull request is closed with one line that says so, its branch kept, and the
      item builds again from the base on a branch of its own (`sy/<item>@a<admission>.<attempt>`).
      That build is given the spec as it is now, every finding of the earlier attempts as data to

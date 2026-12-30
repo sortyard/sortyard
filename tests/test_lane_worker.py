@@ -87,6 +87,7 @@ from sortyard.lane.worker import (
     probes,
     stored_wait,
 )
+from sortyard.redaction import masked
 from sortyard.services.worker import POLL_SECONDS
 from tests.fake_jobs import FakeCluster
 from tests.fences import rising, seed
@@ -150,8 +151,8 @@ class World:
     #: The fix brief's CI read (tenant, item), wired into the launcher when set
     #: (sy-fix-brief-carries-ci-failures).
     ci_failures: Callable[[str, str], Mapping[str, Any]] | None = None
-    #: The one redaction the service hands the kernel (sortyard.redaction.masked); unset, none.
-    mask: Callable[[Any], Any] | None = None
+    #: The one redaction, as the service hands it to the kernel; None: none.
+    mask: Callable[[Any], Any] | None = masked
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]

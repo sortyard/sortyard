@@ -667,8 +667,10 @@ elif action.startswith("review-security-refuse-plain:"):
     # a security problem; the review of the fix's diff is refused; the plain retry after it
     # (its brief says "a code review of the change") answers <plain>: approve, security (a new
     # security finding of its own), outside (one finding outside the item's scope only), or
-    # refuse (refused again). Every later review approves.
-    plain = action.split(":", 1)[1]
+    # refuse (refused again). Every later review approves. again:<secret>: every finding prints
+    # <secret>, the plain retry's own is under the key the first review used, and the review after
+    # it finds only that one open: by the key its brief gives it, with no kind.
+    plain, _, secret = action.split(":", 1)[1].partition(":")
     handed = brief()
     text = handed.get("text", "")
     approve = {"verdict": "approve", "checked": ["the change"], "evidence": ["git diff"]}
@@ -680,6 +682,10 @@ elif action.startswith("review-security-refuse-plain:"):
         if plain == "security":
             print(json.dumps({"verdict": "findings", "findings": [
                 {"key": "plain-new", "text": "The change opens a port.", "kind": "security"}]}))
+        elif plain == "again":
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": "zz-earlier-key", "text": f"The change prints {secret}.",
+                 "kind": "security"}]}))
         elif plain == "outside":  # only findings outside the item's scope: an approval
             print(json.dumps({"verdict": "findings", "findings": [
                 {"key": "infra-timeout", "text": "The ingress timeout is too short.",
@@ -696,10 +702,16 @@ elif action.startswith("review-security-refuse-plain:"):
             print("estate-agent: review failed: Codex refused the review", file=sys.stderr)
             print(json.dumps({"refused": {"reason": "flagged"}}))
             sys.exit(76)
+        if plain == "again" and runs == 1:
+            import re
+            key = re.findall(r'"key": "(zz-[^"]*)"', text)[-1]
+            print(json.dumps({"verdict": "findings", "findings": [
+                {"key": key, "text": f"It still prints {secret}."}]}))
+            sys.exit(0)
         print(json.dumps(approve))
     else:
         print(json.dumps({"verdict": "findings", "findings": [
-            {"key": "zz-earlier-key", "text": "EARLIER-FINDING-TEXT logs a token.",
+            {"key": "zz-earlier-key", "text": f"EARLIER-FINDING-TEXT logs a token. {secret}",
              "kind": "security"}]}))
 elif action.startswith("review-refuse:"):
     # review-refuse:<n>:<reason>: its first n runs are Codex refusing the review (exit 76, the

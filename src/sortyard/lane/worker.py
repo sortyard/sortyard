@@ -87,7 +87,7 @@ from typing import Any, Protocol
 
 from sortyard import providers
 from sortyard.kernel import admission as admissions
-from sortyard.kernel import drain, states, trace_ids
+from sortyard.kernel import drain, finding_keys, states, trace_ids
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
@@ -3354,6 +3354,18 @@ def _redact(value: Any, mask: Callable[[Any], Any] | None) -> Any:
     return value
 
 
+def told(
+    findings: Sequence[Mapping[str, Any]], mask: Callable[[Any], Any] | None
+) -> list[dict[str, Any]]:
+    """Review findings as a worker is told of them, in their order: through the item's redaction
+    (R7), each under a key of its own that a result carries back unchanged (R9). A key the
+    redaction altered, or one two reports used, is put in that form (`finding_keys`)."""
+    shown = [dict(_redact(dict(f), mask)) for f in findings]
+    for f in shown:
+        f["key"] = finding_keys.slug(f.get("key")) or "finding"
+    return finding_keys.unique(shown)
+
+
 def growth_accepted(
     reply: Payload | None,
     grown: Sequence[Mapping[str, Any]],
@@ -4544,7 +4556,7 @@ class Launcher:
         if MODES[state] == REVIEW and not verify and not whole and self._reviewed_commit:
             since = self._reviewed_commit(tenant, item)
             if since and _HEAD.fullmatch(since) and since != detail.get("head"):
-                earlier = self._last_findings(tenant, item) if self._last_findings else []
+                earlier = self._open_findings(tenant, item)
                 judged = bool(earlier) or self._accepted_scope(tenant, item)
                 # A fix's diff (findings sent to a fix, or a person's acceptance at a scope-growth
                 # stop) is reviewed under rule fix-diff-review; commits after an approval (a head
@@ -4559,8 +4571,17 @@ class Launcher:
             elif since and since == detail.get("head") and _judged(detail.get("outcomes")):
                 # The same head again (SY-DEC-049), for what is open on it, judged by the code
                 # alone: nothing the fixer said of a finding is told (`_reply` bounds it).
-                asked = self._last_findings(tenant, item) if self._last_findings else []
+                asked = self._open_findings(tenant, item)
                 call = {**call, "detail": {**detail, **({"earlier": asked} if asked else {})}}
+        # The findings the stay itself was handed (a fix's, a verify round's) reach its brief by
+        # the same rule as those read from the record above.
+        detail = dict(call.get("detail") or {})
+        for each in ("findings", "recorded"):
+            if isinstance(listed := detail.get(each), list) and listed:
+                detail[each] = told([f for f in listed if isinstance(f, Mapping)], self._mask)
+                if self._mask is not None and isinstance(detail.get("finding"), str):
+                    detail["finding"] = self._mask(detail["finding"])  # the first one's key
+                call = {**call, "detail": detail}
         building = MODES[state] == BUILD and self._earlier_attempts is not None
         if building and (attempts := self._earlier_attempts(tenant, item)):  # type: ignore[misc]
             # Read from the item's record for every build Job, so one failed over in place is
@@ -5329,7 +5350,7 @@ class Launcher:
             # of findings is added to them and held for a person, never sent to another fix.
             # Whether that fix round was had is read from the run history (its fix rounds), never
             # inferred from no open findings: a scope-growth waiver empties those (R9).
-            found = self._last_findings(tenant, item) if self._last_findings else []
+            found = self._open_findings(tenant, item)
             asked = stay.get("detail")
             takes = asked.get("outcomes") if isinstance(asked, Mapping) else None
             fixed = bool(self._fix_rounds(tenant, item)) if self._fix_rounds else False
@@ -5344,7 +5365,7 @@ class Launcher:
             whole = isinstance(detail, Mapping) and detail.get(policies.FULL_REVIEW) is True
             earlier = self._reviewed_commit(tenant, item) if self._reviewed_commit else None
             if not verify and not whole and earlier is not None:  # of a fix's diff (T2)
-                found = self._last_findings(tenant, item) if self._last_findings else []
+                found = self._open_findings(tenant, item)
                 takes = detail.get("outcomes") if isinstance(detail, Mapping) else None
                 # Only after a fix round (findings sent to it), or after a person's acceptance at
                 # a scope-growth stop (none sent: sy-scope-waive-carries-to-merge, CASE 2):
@@ -5362,6 +5383,13 @@ class Launcher:
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply
+
+    def _open_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
+        """What the item's last review sent to its fix, and what a plain retry raised since, as
+        the review after it is told of them (`told`). The one read of them: its brief and the
+        judging of its reply see the same keys."""
+        found = self._last_findings(tenant, item) if self._last_findings else []
+        return told(found, self._mask)
 
     def _accepted_scope(self, tenant: str, item: str) -> bool:
         """Whether the item's last verdict is a person's acceptance at a scope-growth stop."""

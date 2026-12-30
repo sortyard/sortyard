@@ -741,7 +741,8 @@ class Items:
         a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
         findings were the growth, now accepted, never findings a later fix answers. With them
         what a plain retry since that verdict raised that blocks (`item.RAISED`, SY-DEC-049):
-        no verdict, so the normal review after it is asked of each, under a key of its own."""
+        no verdict, so the normal review after it is asked of each. As the reports gave them:
+        two may use one key, and the launcher gives each its own (`Launcher._open_findings`)."""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT findings, sequence FROM ("
@@ -769,16 +770,12 @@ class Items:
             ).fetchall()
         found: list[dict[str, str]] = []
         for listed in [row[0] if row else None, *(r[0] for r in raised)]:  # an approval's: none
-            before = {f["key"] for f in found}  # one report's keys are its own
             for f in listed if isinstance(listed, list) else []:
                 if not isinstance(f, dict) or not f.get("key"):
                     continue
-                kept = {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
-                key, n = kept["key"], 1
-                while kept["key"] in before:
-                    n += 1
-                    kept["key"] = f"{key}#{n}"
-                found.append(kept)
+                found.append(
+                    {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
+                )
         return found
 
     def earlier_attempts(self, tenant: str, item: str) -> list[dict[str, Any]]:
