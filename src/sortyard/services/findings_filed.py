@@ -64,7 +64,6 @@ from sortyard.kernel import admission
 from sortyard.kernel import scope as scopes
 from sortyard.kernel import store as kstore
 from sortyard.kernel.admission import ref_safe
-from sortyard.kernel.policy import FIX_DIFF_RULE
 from sortyard.kernel.states import StateTable, shipped
 
 BLOCKING = handlers.BLOCKING
@@ -199,36 +198,32 @@ def _noticed_before(report: Mapping[str, Any]) -> int:
 _HANDING = ("approved", "findings", "unanswered-after-fix")
 
 
+#: The findings a stay lists, and the review round that recorded them.
+_Listed = tuple[list[Mapping[str, Any]], int | None]
+
+
 def _hands(stay: Mapping[str, Any]) -> bool:
     """Whether `stay` is a review's verdict, so its findings are those the next review of a
-    fix's diff numbers its `fix_diff` places by (as last_findings reads them)."""
+    fix's diff numbers its `fix_diff` places by, when its record does not name them itself
+    (`_numbered`)."""
     if stay.get("from_state") != "reviewing" or stay.get("cause", "outcome") != "outcome":
         return False
-    return stay.get("outcome", "findings") in _HANDING or _held_by_rule(stay)
+    return stay.get("outcome", "findings") in _HANDING
 
 
-def _held_by_rule(stay: Mapping[str, Any]) -> bool:
-    """Whether `stay` is a hold of a fix's diff on a table that does not take
-    unanswered-after-fix (recorded as unrunnable), told by its rule and the findings it names."""
-    detail = _mapping(stay.get("detail"))
-    return (
-        stay.get("outcome", "findings") not in _HANDING
-        and detail.get("rule") == FIX_DIFF_RULE
-        and any(f.get("key") for f in _findings(detail.get("findings")))
-    )
-
-
-def _numbers(
-    record: Mapping[str, Any], detail: Mapping[str, Any], handed: Sequence[Mapping[str, Any]]
-) -> bool:
-    """Whether a review's `fix_diff` record numbers the findings `handed`: as many of them, and
-    those it calls unanswered are the ones the review names again."""
-    if record.get("earlier") != len(handed):
-        return False
-    said = [*_findings(detail.get("findings")), *_findings(detail.get("noticed"))]
-    raised = {_key(f) for f in said}
-    again = [n for n, f in enumerate(handed) if _key(f) in raised]
-    return again == list(record.get("unanswered") or [])
+def _numbered(
+    record: Mapping[str, Any],
+    listed: Mapping[int, _Listed],
+    handed: _Listed,
+) -> list[tuple[Mapping[str, Any], int | None, int]]:
+    """The findings a `fix_diff` record numbers its places by, each with the review round that
+    recorded it and its index there: those its `baseline` names (`kstore.baseline_of`) on the
+    stays read so far (`listed`, by sequence), or, for a record from before reviews named them,
+    the findings `handed` by the last verdict (`_hands`), as it was numbered then."""
+    named = kstore.baseline_of(record)
+    if named is not None and all(s in listed and i < len(listed[s][0]) for s, i in named):
+        return [(listed[s][0][i], listed[s][1], i) for s, i in named]
+    return [(f, handed[1], i) for i, f in enumerate(handed[0])]
 
 
 def _retold(
@@ -266,11 +261,8 @@ def records(
     "finding"}` for one a later review of a fix's diff answered, and `{"op": "pull",
     "number"}`."""
     stays = list(stays)
-    handed: list[Mapping[str, Any]] = []  # the findings the next fix-diff review numbers
-    handed_run: int | None = None  # the review round that recorded them
-    # The same without the holds told by their rule alone (`_held_by_rule`), which a review
-    # recorded before those counted was checked against.
-    before_holds: tuple[list[Mapping[str, Any]], int | None] = ([], None)
+    last: _Listed = ([], None)  # what the last verdict handed on
+    listed: dict[int, _Listed] = {}  # what each stay so far lists, by its sequence
     area = scopes.of(scope, repository)
     closed: dict[int, Any] = {}
     for stay in stays:
@@ -295,25 +287,24 @@ def records(
             named = range(len(held)) if not isinstance(places, list) else places
             shut = {_key(held[p]) for p in named if type(p) is int and 0 <= p < len(held)}
         record = _mapping(detail.get("fix_diff"))
-        sent, sent_run = handed, handed_run  # what this record numbers its places by
-        if not _numbers(record, detail, sent) and _numbers(record, detail, before_holds[0]):
-            sent, sent_run = before_holds
+        numbered = _numbered(record, listed, last)
+        handed = [finding for finding, _, _ in numbered]
         # A finding a later review of a fix's diff answered is no longer open, whatever an
         # earlier one recorded of it.
         for place in record.get("answered") or []:
-            if type(place) is int and 0 <= place < len(sent):
-                yield {"op": "answered", "finding": sent[place]}
+            if type(place) is int and 0 <= place < len(handed):
+                yield {"op": "answered", "finding": handed[place]}
         reraised: dict[str, tuple[str, str, str]] = {}
         for place in record.get("unanswered") or []:
-            if type(place) is int and 0 <= place < len(sent):
-                finding = sent[place]
+            if type(place) is int and 0 <= place < len(handed):
+                finding, handed_run, index = numbered[place]
                 reraised.setdefault(_key(finding), _anchor(finding))
                 yield {
                     "op": "open",
                     "finding": finding,
                     "recorded": "unanswered",
-                    "run": sent_run,
-                    "index": place,
+                    "run": handed_run,
+                    "index": index,
                     "same": None,
                     "filed": _key(finding) not in shut,
                 }
@@ -360,16 +351,18 @@ def records(
                 for i, f in enumerate(noticed)
             ]
         places = [
-            p for p in record.get("unanswered") or [] if type(p) is int and 0 <= p < len(sent)
+            p for p in record.get("unanswered") or [] if type(p) is int and 0 <= p < len(handed)
         ]
-        for place, told in _retold(places, sent, own).items():
-            if _key(sent[place]) not in shut:
-                at = ("unanswered", sent_run, place)
-                yield {"op": "retold", "of": sent[place], "at": at, "told": told}
-        if _hands(stay):  # after its own record, which numbers the findings handed before it
-            handed, handed_run = _findings(detail.get("findings")), run_of_review
-            if not _held_by_rule(stay):
-                before_holds = (handed, handed_run)
+        for place, told in _retold(places, handed, own).items():
+            if _key(handed[place]) not in shut:
+                at = ("unanswered", *numbered[place][1:])
+                yield {"op": "retold", "of": handed[place], "at": at, "told": told}
+        # After its own record, which numbers the findings handed before it.
+        own_list: _Listed = (_findings(detail.get("findings")), run_of_review)
+        if (sequence := _sequence(stay)) is not None:
+            listed[sequence] = own_list
+        if _hands(stay):
+            last = own_list
 
 
 def open_findings(

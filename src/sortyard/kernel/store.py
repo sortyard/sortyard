@@ -366,12 +366,29 @@ _SCOPE_ACCEPTED_RUN = "{a}.cause = 'decision' AND {a}.detail ? 'scope_accepted'"
 #: event `e`: approved, findings, or a hold of a fix's diff. A table that does not take
 #: unanswered-after-fix records that hold as another outcome (unrunnable), so there it is told by
 #: its rule; one that names no finding (its report was cut) leaves the earlier ones to check.
+_REVIEWED_RUN = "r.from_state = 'reviewing' AND r.cause = 'outcome'"
+_NAMED_VERDICT = "e.doc->'facts'->>'outcome' IN ('approved', 'findings', 'unanswered-after-fix')"
+_RULE_HOLD = f"r.detail->>'rule' = '{FIX_DIFF_RULE}'"
 _VERDICT_RUN = (
-    "r.from_state = 'reviewing' AND r.cause = 'outcome'"
-    " AND (e.doc->'facts'->>'outcome' IN ('approved', 'findings', 'unanswered-after-fix')"
-    f"  OR (r.detail->>'rule' = '{FIX_DIFF_RULE}'"
-    "    AND jsonb_path_exists(r.detail, '$.findings[*].key')))"
+    f"{_REVIEWED_RUN} AND ({_NAMED_VERDICT}"
+    f"  OR ({_RULE_HOLD} AND jsonb_path_exists(r.detail, '$.findings[*].key')))"
 )
+
+
+def baseline_of(record: Any) -> list[tuple[int, int]] | None:
+    """The findings a review's `fix_diff` record numbers its places by, as it names them
+    (`baseline`): each the sequence of the stay that lists it and its index in that stay's
+    findings. None for a record that names none (one from before reviews recorded them, which
+    numbers the findings of the last verdict its table named), or not one per place."""
+    named = record.get("baseline") if isinstance(record, Mapping) else None
+    if not isinstance(named, list) or len(named) != record.get("earlier"):
+        return None
+    if not all(
+        isinstance(at, list) and len(at) == 2 and all(type(n) is int and n >= 0 for n in at)
+        for at in named
+    ):
+        return None
+    return [(at[0], at[1]) for at in named]
 
 
 # Whether the ejection a merge_queue_head row `q` answered is spent: the item has entered a
@@ -714,35 +731,65 @@ class Items:
                 )
 
     def last_findings(self, tenant: str, item: str) -> list[dict[str, Any]]:
-        """The findings the item's last review sent to a fix (key, kind, text), as the ledger
-        recorded that transition: what a review of the fix's diff checks the fix answers (rule
+        """The findings the item's last review sent to a fix (key, kind, text, and `at`: the
+        sequence of the stay that lists it and its index there), as the ledger recorded that
+        transition: what a review of the fix's diff checks the fix answers (rule
         fix-diff-review). A review that rule held counts, whatever outcome the item's table takes
-        the hold by (`_VERDICT_RUN`): a person's direct, change-spec, re-scope or relink sends its
-        held findings to the fix, so the review after that fix checks those. Empty when no review
+        the hold by (`_RULE_HOLD`): a person's direct, change-spec, re-scope or relink sends its
+        held findings to the fix, so the review after that fix checks those, and with them each
+        earlier finding the hold could not say was answered (`unknown`: its report was cut), which
+        stays open until a review answers it (R9). Empty when no review
         sent findings to a fix, or when the last verdict was an approval (commits after it are
         no fix: their review is an ordinary one). Empty too when a person's accepting answer at
         a scope-growth stop came after it (sy-scope-waive-carries-to-merge): that hold's
         findings were the growth, now accepted, never findings a later fix answers."""
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT findings FROM ("
-                "  SELECT r.sequence, r.detail->'findings' AS findings"
+            rows = conn.execute(
+                "SELECT sequence, named, findings, record FROM ("
+                f"  SELECT r.sequence, {_NAMED_VERDICT} AS named,"
+                "    r.detail->'findings' AS findings, r.detail->'fix_diff' AS record"
                 "  FROM sortyard.item_run AS r"
                 "  JOIN sortyard.event AS e ON e.id = r.event_id"
                 "  WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
-                "    AND " + _VERDICT_RUN + ""
+                f"    AND {_REVIEWED_RUN} AND ({_NAMED_VERDICT} OR {_RULE_HOLD})"
                 "  UNION ALL"
-                "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
+                "  SELECT s.sequence, true, NULL, NULL FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
                 "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
-                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                ") AS verdict ORDER BY sequence",
                 {"w": tenant, "i": item},
-            ).fetchone()
-        found = row[0] if row else None  # an approval's stay lists none: no fix round since
+            ).fetchall()
+        listed: dict[tuple[int, int], Mapping[str, Any]] = {}
+        # `by_name`: what a record that names no baseline numbers, the last verdict its table
+        # named (a hold told by its rule alone did not count then).
+        now: list[tuple[int, int]] = []
+        by_name: list[tuple[int, int]] = []
+        for sequence, named, found, record in rows:
+            given = [f for f in found if isinstance(f, Mapping)] if isinstance(found, list) else []
+            own = [(int(sequence), n) for n, f in enumerate(given) if f.get("key")]
+            listed.update({at: given[at[1]] for at in own})
+            numbered = baseline_of(record)
+            numbered = by_name if numbered is None else numbered
+            places = record.get("unknown") if isinstance(record, Mapping) else None
+            left = [
+                numbered[n]
+                for n in (places if isinstance(places, list) else [])
+                if type(n) is int and 0 <= n < len(numbered) and numbered[n] in listed
+            ]
+            if named or own or left:  # a hold that names nothing leaves the earlier ones to check
+                now = [*own, *left]
+            if named:
+                by_name = own
         return [
-            {k: str(f[k]) for k in ("key", "kind", "text") if f.get(k) is not None}
-            for f in (found if isinstance(found, list) else [])
-            if isinstance(f, dict) and f.get("key")
+            {
+                **{
+                    k: str(listed[at][k])
+                    for k in ("key", "kind", "text")
+                    if listed[at].get(k) is not None
+                },
+                "at": list(at),
+            }
+            for at in now
         ]
 
     def fix_rounds(self, tenant: str, item: str) -> list[dict[str, Any]]:

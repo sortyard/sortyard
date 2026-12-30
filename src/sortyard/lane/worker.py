@@ -2932,6 +2932,17 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
     return {**reply, "detail": detail}
 
 
+def _placed(earlier: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether every one of the findings a review checks names where it is recorded (`at`)."""
+    return bool(earlier) and all("at" in f for f in earlier)
+
+
+def _told(finding: Mapping[str, Any]) -> dict[str, Any]:
+    """A finding of `Items.last_findings` as a reviewer or a fixer is handed it: without `at`,
+    where it is recorded, which is the kernel's own."""
+    return {k: v for k, v in finding.items() if k != "at"}
+
+
 def fix_diff_bounded(
     reply: Payload | None, earlier: Sequence[Mapping[str, Any]], takes: object
 ) -> Payload | None:
@@ -2960,6 +2971,9 @@ def fix_diff_bounded(
         "answered": [] if cut else rest,
         "unanswered": [i for i, key in enumerate(keys) if key in raised],
         **({"unknown": rest} if cut else {}),
+        # Which findings those places number (`Items.last_findings`), said once, here: no later
+        # read infers it from the verdicts before this one.
+        **({"baseline": [f["at"] for f in earlier]} if _placed(earlier) else {}),
     }
     said = {k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail}
     # A security or data-loss finding holds whether the fix introduced it or left it unanswered
@@ -3082,7 +3096,7 @@ def plain_verdict(
             **{k: detail[k] for k in ("head", "dropped", WHOLE) if k in detail},
             "rule": FIX_DIFF_RULE,
             "cause": UNANSWERED_AFTER_FIX,
-            "findings": [*(dict(f) for f in found), *(dict(f) for f in held)],
+            "findings": [*(_told(f) for f in found), *(dict(f) for f in held)],
             "noticed": [dict(f) for f in noticed],
             "reason": why,
             **({policies.PERSON_ONLY_MARK: True} if outcome == UNRUNNABLE else {}),
@@ -4399,7 +4413,7 @@ class Launcher:
                 # rebuilt after planning, sy-review-before-ci CASE 3) get an ordinary review of
                 # the diff since, whose new findings block as any review's do. The reply side
                 # (`_reply`) bounds the verdict on the same condition.
-                fix_diff = {"earlier": earlier} if judged else {}
+                fix_diff = {"earlier": [_told(f) for f in earlier]} if judged else {}
                 call = {**call, "detail": {**detail, "since": since, **fix_diff}}
                 grown = self._scope_growth(tenant, item) if self._scope_growth and judged else []
                 if grown:  # CASE 2: the fix's diff grew the item; the reviewer accepts it or not

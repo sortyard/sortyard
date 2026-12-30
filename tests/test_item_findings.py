@@ -24,10 +24,11 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
+from sortyard.services.findings_filed import open_findings, stays_of
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
-from tests.runtime_harness import Service, drive, spec, world
+from tests.runtime_harness import REPO, Service, drive, spec, world
 from tests.verify_table import verify_table
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
@@ -320,17 +321,25 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
 
 @requires_postgres
 @pytest.mark.parametrize(
-    ("answer", "before"),
-    [("direct", False), ("change-spec", False), ("change-spec", True), ("relink", False)],
+    ("answer", "before", "cut"),
+    [
+        ("direct", False, False),
+        ("change-spec", False, False),
+        ("change-spec", True, False),
+        ("change-spec", True, True),
+        ("relink", False, False),
+    ],
 )
 def test_a_persons_answer_to_a_held_review_hands_the_fix_every_held_finding(
-    tmp_path: pathlib.Path, answer: str, before: bool
+    tmp_path: pathlib.Path, answer: str, before: bool, cut: bool
 ) -> None:
     """sy-change-spec-keeps-findings: a review of a fix's diff holds a security finding. A
     change-spec or a relink hands it to the next fix exactly as a direct does, its reply says how
     many findings go with it, and the review of that fix checks them: also on a table from
     `before` unanswered-after-fix, which takes the hold as unrunnable, and wherever the table
-    sends a relink."""
+    sends a relink. When the held review's report was `cut`, so that it cannot say whether the
+    first review's security finding was answered, the next review checks that one too: raised
+    again, by whatever kind, it holds for a person and is the finding left open (R9)."""
     # The shipped table, which lists no relink for a held review, as a project that adds it and
     # sends it back to where the decision came from.
     listed = 'unanswered-after-fix = ["direct", '
@@ -354,6 +363,22 @@ def test_a_persons_answer_to_a_held_review_hands_the_fix_every_held_finding(
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=table, actions=actions) as w:
+            first = {"key": "keep-me", "text": "The change opens a port."}
+            reviewed: list[str] = []
+
+            def ends(brief: Any, text: str, status: int, agent: Any) -> tuple[str, int, Any]:
+                """The reviews' results, the second as a worker that only counted what it cut."""
+                if not cut or brief["mode"] != "review":
+                    return text, status, agent
+                reviewed.append(text)
+                said = json.loads(text)
+                if len(reviewed) == 2:
+                    return json.dumps({**said, "dropped": 1}), status, agent
+                kind = "security" if len(reviewed) == 1 else "other"
+                again = {"finding": "keep-me", "findings": [{**first, "kind": kind}]}
+                return json.dumps({**said, **again}), status, agent
+
+            w.ends = ends
             admitted = w.admit("HELD-1", needs=["secret:MODEL_API_KEY"])
             assert admitted.status == 201, admitted.body
 
@@ -368,6 +393,11 @@ def test_a_persons_answer_to_a_held_review_hands_the_fix_every_held_finding(
                 assert reply.status == 202, reply.body
                 assert reply.body["held_findings"] == 1, reply.body
                 await drive(w, service, lambda: len(briefs("review")) == 3, "the next review")
+                if cut:
+                    ended = ("merged", "escalated")
+                    await drive(
+                        w, service, lambda: w.path("HELD-1")[-1] in ended, "the next verdict"
+                    )
             finally:
                 await service.kill()
             fix = briefs("fix")[1]
@@ -377,5 +407,15 @@ def test_a_persons_answer_to_a_held_review_hands_the_fix_every_held_finding(
             assert fix["answers"] == [{"key": "leak", "kind": "security"}]
             assert fix["finding"]["direction"] == "Go on."
             assert '"key": "leak"' in briefs("review")[2]["text"]
+            if cut:
+                assert '"key": "keep-me"' in briefs("review")[2]["text"]
+                assert w.path("HELD-1")[-1] == "escalated", w.path("HELD-1")
+                with w.connect() as conn:
+                    stays = stays_of(conn, WS, "HELD-1")
+                left, _ = open_findings(stays, None, REPO)
+                since = next(s["sequence"] for s in stays if s["state"] == "reviewing")
+                assert [(f["key"], f["kind"], f["run"], f["index"]) for f in left] == [
+                    ("keep-me", "security", since, 0)
+                ]
 
     asyncio.run(scenario())
