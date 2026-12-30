@@ -15,11 +15,14 @@ const FIELD =
 const HINTS: Readonly<Record<string, string>> = {
   "change-spec": "What the item should do. The rest of its spec stays as it is.",
   "re-scope": "The files or folders it may change, one on each line.",
+  restart: "What the item should do. Leave it as it is to start over from the same spec. Its pull request is closed, and a smaller change is built from the base.",
   relink: "Every item it should wait on from now on. Leave it empty and it waits on none.",
 };
+/** Whether starting over may change the spec: a command item runs its own again as it is. */
+const bringsOutcome = (answer: string, item: Item) => answer === "restart" && item.spec?.workflow !== "command";
 /** What the field of such an answer starts with: what the item has now. */
 function startOf(answer: string, item: Item): string {
-  if (answer === "change-spec") return typeof item.spec?.outcome === "string" ? item.spec.outcome : "";
+  if (answer === "change-spec" || bringsOutcome(answer, item)) return typeof item.spec?.outcome === "string" ? item.spec.outcome : "";
   if (answer === "re-scope") return Array.isArray(item.scope?.paths) ? item.scope.paths.join("\n") : "";
   return answer === "relink" ? item.blocked_by.join(", ") : "";
 }
@@ -33,6 +36,8 @@ function bodyOf(answer: string, text: string, item: Item): AnswerBody {
     return { answer, reason: "The scope was narrowed.", scope: { repositories: Array.isArray(named) && named.length ? named : [item.repository], paths: parts(text, /\n/) } };
   }
   if (answer === "relink") return { answer, reason: "What it waits on was changed.", blocked_by: parts(text, /[\s,]+/) };
+  if (bringsOutcome(answer, item))
+    return text === "" || text === startOf(answer, item).trim() ? { answer, reason: "Start over." } : { answer, reason: "Start over, with a changed spec.", outcome: text };
   // The API takes no answer without a reason: with nothing typed, the answer's own words.
   return { answer, reason: text || `${answerWords(answer).button}.` };
 }
@@ -81,6 +86,7 @@ export function AnswerForm({ session, item, answers, draft, onDraft, blocked, on
 
   const words = open === null ? null : answerWords(open);
   const text = open === null ? "" : (draft?.texts[open] ?? startOf(open, item));
+  const hint = open === null || (open === "restart" && !bringsOutcome(open, item)) ? undefined : HINTS[open];
   // An empty list of items to wait on is an answer too.
   const ready = words !== null && (words.required === null || open === "relink" || text.trim() !== "") && (!words.confirm || confirmed.trim() === item.id);
 
@@ -134,11 +140,11 @@ export function AnswerForm({ session, item, answers, draft, onDraft, blocked, on
       </div>
       {open !== null && words && (
         <div className="flex flex-col gap-2">
-          <label htmlFor={`${id}-text`}>{words.required === null ? "Add a note, if it helps" : `Say ${words.required}`}</label>
-          {HINTS[open] && <p id={`${id}-hint`} className="text-sm text-slate-600 dark:text-slate-300">{HINTS[open]}</p>}
+          <label htmlFor={`${id}-text`}>{bringsOutcome(open, item) ? "What it should do now" : words.required === null ? "Add a note, if it helps" : `Say ${words.required}`}</label>
+          {hint && <p id={`${id}-hint`} className="text-sm text-slate-600 dark:text-slate-300">{hint}</p>}
           <textarea
             id={`${id}-text`}
-            aria-describedby={HINTS[open] ? `${id}-hint` : undefined}
+            aria-describedby={hint ? `${id}-hint` : undefined}
             value={text}
             disabled={sending}
             onChange={(e) => keep(open, e.target.value)}

@@ -213,8 +213,10 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   const earlier = hasText(draft) && draft.stay !== item.entered_at;
   const moved = refusedAsMoved || earlier;
   const canType = asking && mayAnswer && !waitingFor;
+  // While it is in work a person may start it over, with a new spec or the one it has (SY-DEC-049).
+  const mayStartOver = !asking && item.state_kind === "work" && (session.role === "admin" || session.role === "operator");
   // What was typed for an answer that has no field now.
-  const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && !(canType && !earlier && answers.includes(a)));
+  const without = Object.keys(draft?.texts ?? {}).filter((a) => draft?.texts[a].trim() && (earlier || !(mayStartOver ? a === "restart" : canType && answers.includes(a))));
   const need = (item.detail.question as { detail?: { needs?: unknown } } | undefined)?.detail?.needs;
   const needs = cause === "unknown-need" && Array.isArray(need) ? need.filter((n): n is string => typeof n === "string") : [];
   const movedWords = moved && <Alert>The item moved on while you were answering.</Alert>;
@@ -230,6 +232,29 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
   );
   // Where the form would be, when there is one to offer; else on the page as it is.
   const inPlace = earlier && canType && answers.length > 0;
+  // One form for each stay: what was opened or confirmed for one is not carried to the next.
+  const form = (takes: string[]) => (
+    <AnswerForm
+      key={item.entered_at}
+      session={session}
+      item={item}
+      answers={takes}
+      draft={draft?.stay === item.entered_at ? draft : null}
+      onDraft={keepDraft}
+      blocked={projectAsks.failed}
+      onSent={(id, body) => {
+        dropSent(draft);
+        setRefusedAsMoved(false);
+        setAnswerAgain(false);
+        setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);
+        again();
+      }}
+      onRefused={(m) => {
+        setRefusedAsMoved(m);
+        again();
+      }}
+    />
+  );
   const staleRead = [itemRead, runsRead, requestsRead].find((r) => r.failed !== null);
 
   return (
@@ -299,7 +324,9 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
               <p>
                 {cause === "blocker-withdrawn"
                   ? "It cannot be answered here yet: change what the item waits on, or withdraw it, through the API."
-                  : "There is nothing to choose here: it goes on once the cause is gone."}
+                  : cause === "not-closer"
+                    ? "Nothing waits on you. To try again, admit it under a new id that replaces this one."
+                    : "There is nothing to choose here: it goes on once the cause is gone."}
               </p>
             ) : inPlace ? (
               <>
@@ -307,27 +334,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                 {typed}
               </>
             ) : (
-              // One form for each stay: what was opened or confirmed for one is not carried to the next.
-              <AnswerForm
-                key={item.entered_at}
-                session={session}
-                item={item}
-                answers={answers}
-                draft={draft?.stay === item.entered_at ? draft : null}
-                onDraft={keepDraft}
-                blocked={projectAsks.failed}
-                onSent={(id, body) => {
-                  dropSent(draft);
-                  setRefusedAsMoved(false);
-                  setAnswerAgain(false);
-                  setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);
-                  again();
-                }}
-                onRefused={(m) => {
-                  setRefusedAsMoved(m);
-                  again();
-                }}
-              />
+              form(answers)
             )}
           </Section>
         </>
@@ -339,6 +346,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
             <p className="break-words">{endedWords(runs, listed, session)}</p>
           )}
           <p>It is now: {stateWords(item.state, item.state_kind, item.owner).label}.</p>
+          {mayStartOver && !earlier && form(["restart"])}
         </Section>
       )}
       {!inPlace && typed}

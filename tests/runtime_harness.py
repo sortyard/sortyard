@@ -177,8 +177,9 @@ class World:
         return self.api.ws("POST", "/items", role, body)
 
     def branch(self, item: str) -> str:
-        """The item's branch: its admission's own (`branch_of(item, admission)`)."""
-        return branch_of(item, Items(self.connect).spec(WS, item).admission)
+        """The item's branch: its admission's own, or the attempt's it is in (`branch_of`)."""
+        now = Items(self.connect).spec(WS, item)
+        return branch_of(item, now.admission, attempt=now.attempt)
 
     def states(self) -> dict[str, str | None]:
         with self.connect() as conn:
@@ -295,9 +296,9 @@ class World:
         for pull in self.repo.pulls:
             # GitHub starts no pull_request workflow for a pull request in conflict with its base.
             if pull.open and not pull.conflict and not self.repo.runs.get(pull.head):
-                # The item's id: the branch's name less `sy/` and its `@a<admission>` (or a
-                # legacy `sortyard/<item>`).
-                item = re.sub(r"@a[0-9]+$", "", pull.branch.removeprefix("sy/"))
+                # The item's id: the branch's name less `sy/` and its `@a<admission>` with the
+                # attempt's number (or a legacy `sortyard/<item>`).
+                item = re.sub(r"@a[0-9]+(\.[0-9]+)?$", "", pull.branch.removeprefix("sy/"))
                 item = item.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
                 jobs = self.red_jobs.get(item, []) if failing else []

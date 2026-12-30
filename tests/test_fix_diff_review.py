@@ -37,15 +37,19 @@ from sortyard.kernel.states import (
 )
 from sortyard.report import exit_report
 from tests.api_harness import WS
+from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.runtime_harness import CHECK, REPO, Service, World, drive, spec, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
+pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep
+
 ENDED = {"merged", "escalated", "withdrawn"}
-# The shipped table, which has no auto-direct (sy-fix-diff-hold-auto-direct): a person at the
+# The table shipped before SY-DEC-049, which has no auto-direct (sy-fix-diff-hold-auto-direct): a
+# person at the
 # first hold of a fix's diff review (CASE 5: as before).
-BEFORE_AUTO = shipped_text()
+BEFORE_AUTO = HELD_TEXT
 AUTO_DIRECT = 'auto-direct = ["unanswered-after-fix"]\n'
 _ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
 

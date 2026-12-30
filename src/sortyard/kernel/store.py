@@ -29,6 +29,7 @@ from sortyard.kernel import trace_ids
 from sortyard.kernel.policy import CLOSING, FIX_DIFF_RULE
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 from sortyard.kernel.states import COMMAND, COMMAND_STATE
+from sortyard.kernel.states import command as is_command
 
 Conn = psycopg.Connection[Any]
 Connect = Callable[[], Conn]
@@ -237,6 +238,10 @@ class ItemSpec:
     #: and never guessed (`github.BranchUnknown`). None: it has pushed nothing, and its branch
     #: is its admission's (`github.branch_of`).
     pushed: str | None = None
+    #: The attempt it is in once it started over (SY-DEC-049), from 2: its branch is that
+    #: attempt's own, whatever an earlier one pushed. None: its first, or a command's restart,
+    #: which goes on from its own branch.
+    attempt: int | None = None
 
 
 class Hold:
@@ -352,6 +357,21 @@ PUSHED_BRANCH = (
 )
 
 
+# The number of the attempt the item (`i`) is in, by the stay that began it (SY-DEC-049); NULL in
+# its first.
+ATTEMPT = (
+    "(SELECT max((r.detail ->> 'start_over')::integer) FROM sortyard.item_run AS r"
+    " WHERE r.workspace_id = i.workspace_id AND r.item_id = i.id AND r.detail ? 'start_over')"
+)
+# Where the item's (%(w)s, %(i)s) attempt began: its reviews and fixes of before are an earlier
+# attempt's, on another branch, and say nothing of this one's.
+_ATTEMPT_BEGAN = (
+    "COALESCE((SELECT o.sequence FROM sortyard.item_run AS o"
+    " WHERE o.workspace_id = %(w)s AND o.item_id = %(i)s AND o.detail ? 'start_over'"
+    " ORDER BY (o.detail ->> 'start_over')::integer DESC, o.sequence LIMIT 1), 0)"
+)
+
+
 def legacy_branch(item: str) -> str:
     """The name `github.branch_of` gives with no admission known (a stand-in's)."""
     return f"sortyard/{item}"
@@ -381,7 +401,7 @@ class Items:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
-                f" {scope_of('s', scope_ready(conn))}, i.position, {PUSHED_BRANCH}"
+                f" {scope_of('s', scope_ready(conn))}, i.position, {PUSHED_BRANCH}, {ATTEMPT}"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
@@ -403,6 +423,7 @@ class Items:
             scope,
             row[7],
             row[8],
+            None if is_command(row[5]) else row[9],
         )
 
     def open_stays(self) -> list[dict[str, Any]]:
@@ -661,7 +682,8 @@ class Items:
                 "  SELECT s.sequence, s.detail->>'scope_accepted' FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
                 "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
-                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                ") AS verdict WHERE sequence > " + _ATTEMPT_BEGAN + ""
+                " ORDER BY sequence DESC LIMIT 1",
                 {"w": tenant, "i": item, "rule": FIX_DIFF_RULE, "closing": list(CLOSING)},
             ).fetchone()
         return None if row is None or not row[0] else str(row[0])
@@ -725,7 +747,8 @@ class Items:
                 "  SELECT s.sequence, NULL FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
                 "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
-                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                ") AS verdict WHERE sequence > " + _ATTEMPT_BEGAN + ""
+                " ORDER BY sequence DESC LIMIT 1",
                 {"w": tenant, "i": item},
             ).fetchone()
         found = row[0] if row else None  # an approval's stay lists none: no fix round since
@@ -749,6 +772,7 @@ class Items:
                 "   AND r.sequence > COALESCE((SELECT max(d.sequence) FROM sortyard.item_run AS d"
                 "     WHERE d.workspace_id = %(w)s AND d.item_id = %(i)s"
                 "       AND d.state = 'designing' AND d.from_state = 'reviewing'), 0)"
+                "   AND r.sequence > " + _ATTEMPT_BEGAN + ""
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
             ).fetchall()
@@ -788,7 +812,8 @@ class Items:
                 "  SELECT s.sequence, true FROM sortyard.item_run AS s"
                 "  WHERE s.workspace_id = %(w)s AND s.item_id = %(i)s"
                 "    AND " + _SCOPE_ACCEPTED_RUN.format(a="s") + ""
-                ") AS verdict ORDER BY sequence DESC LIMIT 1",
+                ") AS verdict WHERE sequence > " + _ATTEMPT_BEGAN + ""
+                " ORDER BY sequence DESC LIMIT 1",
                 {"w": tenant, "i": item},
             ).fetchone()
         return bool(row and row[0])
@@ -815,6 +840,7 @@ class Items:
                 "           AND EXISTS (SELECT 1 FROM sortyard.event AS e WHERE e.id = a.event_id"
                 "             AND e.doc->'facts'->>'outcome' = 'approved'))"
                 "         OR (" + _SCOPE_ACCEPTED_RUN.format(a="a") + "))), 0)"
+                "   AND r.sequence > " + _ATTEMPT_BEGAN + ""
                 " ORDER BY r.sequence",
                 {"w": tenant, "i": item},
             ).fetchall()

@@ -13,6 +13,10 @@ comment's delivery, so a retried close never posts it twice, and the end. Items 
 this existed are closed by the same pass, once. A GitHub error leaves the item for a later pass,
 behind the items not tried as recently. Nothing is added to the item's timeline: its last Event
 stays the one that ended it.
+
+The same loop closes the pull request an attempt left when its item started over (SY-DEC-049):
+the record step wrote it to `sortyard.attempt_pull` (migration 0061) with the branch and why, and
+it is closed the same way, with one line that says so. Its branch is kept too.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+from sortyard.kernel.states import NOT_CLOSER
 from sortyard.lane.github import GitHub, GitHubError, branch_of
 
 log = logging.getLogger(__name__)
@@ -60,6 +65,16 @@ _DONE = (
     " WHERE (workspace_id, item_id) = (%s, %s)"
 )
 
+# The same of the attempts that ended as their item started over.
+_ATTEMPT_LEFT = (
+    "SELECT workspace_id, item_id, attempt, repository, branch, reason, commented_at IS NOT NULL"
+    " FROM sortyard.attempt_pull WHERE done_at IS NULL"
+    " ORDER BY attempted_at NULLS FIRST, item_id, attempt LIMIT %s"
+)
+_ATTEMPT_SET = (
+    "UPDATE sortyard.attempt_pull SET {set} WHERE (workspace_id, item_id, attempt) = (%s, %s, %s)"
+)
+
 Connect = Callable[[], Any]
 #: The one redaction (sortyard.redaction.masked), handed in by the service: text with every
 #: credential-shaped string replaced. Without one, no reason text is published.
@@ -79,6 +94,9 @@ def reason_of(decision: Any, mask: Mask | None = None) -> str:
     said = _mapping(question.get("request")).get("reason")
     if isinstance(said, str) and said.strip():
         return _shown(said.strip(), mask)
+    evidence = _mapping(question.get("detail")).get("reason")
+    if question.get("outcome") == NOT_CLOSER and isinstance(evidence, str):
+        return _shown(f"no attempt came closer to merging: {evidence}.", mask)
     asked = _mapping(_mapping(question.get("detail")).get("question")) or question
     what = asked.get("outcome") or asked.get("action") or asked.get("cause") or "a decision"
     where = asked.get("state") or question.get("state") or "its last state"
@@ -102,8 +120,16 @@ def comment_of(item: str, branch: str, reason: str) -> str:
     )
 
 
+def started_over(item: str, attempt: int, branch: str, reason: str) -> str:
+    return (
+        f"Sortyard closed this pull request without merging: {reason}. Item `{item}` starts over"
+        f" from the base as attempt {attempt + 1}; the branch `{branch}` is kept."
+    )
+
+
 class PullCloser:
-    """Closes the open pull request each withdrawn item left, with a comment giving why."""
+    """Closes the open pull request each withdrawn item, and each attempt that ended as its item
+    started over, left, with a comment giving why."""
 
     def __init__(self, github: GitHub, connect: Connect, mask: Mask | None = None) -> None:
         self._github, self._connect, self._mask = github, connect, mask
@@ -124,7 +150,42 @@ class PullCloser:
                 log.warning("the pull request of %s not closed: %s", item, error)
             except Exception as error:
                 log.warning("the pull request of %s not closed: %s", item, type(error).__name__)
+        return done + self._attempts()
+
+    def _attempts(self) -> int:
+        """The pull requests of the attempts that ended; how many were done."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(_ATTEMPT_LEFT, (PASS_ITEMS,)).fetchall()
+        except Exception as error:  # before migration 0061, or the database is away
+            log.warning("ended attempts' pull pass failed: %s", type(error).__name__)
+            return 0
+        done = 0
+        for tenant, item, attempt, repository, branch, reason, commented in rows:
+            key = (tenant, item, attempt)
+            try:
+                self._set("attempted_at = now()", key)  # a failure puts it behind the others
+                token = self._github.token(repository, {"pull_requests": "write"})
+                found = self._github.find_pull(token, repository, branch)
+                open_now = found is not None and found.open
+                if found is not None and open_now:
+                    if not commented:
+                        said = started_over(item, attempt, branch, _shown(reason, self._mask))
+                        self._github.comment(token, repository, found.number, said)
+                        self._set("commented_at = now()", key)
+                    self._github.close_pull(token, repository, found.number)
+                self._set("done_at = now(), closed = " + str(open_now).lower(), key)
+                done += 1
+            except GitHubError as error:
+                log.warning("the pull request %s of %s left not closed: %s", branch, item, error)
+            except Exception as error:
+                why = type(error).__name__
+                log.warning("the pull request %s of %s left not closed: %s", branch, item, why)
         return done
+
+    def _set(self, what: str, key: tuple[Any, ...]) -> None:
+        with self._connect() as conn:
+            conn.execute(_ATTEMPT_SET.format(set=what), key)
 
     async def run(
         self, interval: float, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep

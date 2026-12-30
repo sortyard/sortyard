@@ -1331,8 +1331,9 @@ def list_project_asks(req: Request) -> Reply:
     project_id = req.params["project_id"]
     in_project_scope(req.principal, project_id)
     found = asks.open_asks(req.conn, req.workspace_id, project_id)
-    # An ask with a cause of its own (a withdrawn blocker) asks no question of the item's table:
-    # it is answered by relinking the item (amendItem, or a replacement) or withdrawing it.
+    # An ask with a cause of its own asks no question of the item's table: a withdrawn blocker is
+    # answered by relinking the item (amendItem, or a replacement) or withdrawing it, and an item
+    # withdrawn as no attempt came closer by admitting one that replaces it.
     questions = ask_questions(req, [ask["item_id"] for ask in found if ask["cause"] is None])
     return Reply(
         200,
@@ -2788,7 +2789,9 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
         # A review of a fix's diff that held findings for a person (rule fix-diff-review).
         held = row["state"] == "decision" and detail.get("rule") == policies.FIX_DIFF_RULE
-        verdict = verdict or held
+        # A review that found the attempt no closer to merging (SY-DEC-049): its findings.
+        over = row["state"] == "decision" and detail.get("rule") == states.NOT_CLOSER
+        verdict = verdict or held or over
         report = before["detail"] if isinstance(before["detail"], dict) else {}
         # A plain retry's approval (sy-plain-retry-fresh-review) is no verdict: its stay ended
         # as at its limit, with what it noticed kept on its own run, listed as its round's.
@@ -3156,12 +3159,19 @@ def _word(value: Any) -> str | None:
     return None
 
 
+def _withdrawn_no_closer(detail: Doc, facts: Doc) -> bool:
+    """Whether the item's table withdrew it as no attempt came closer to merging (SY-DEC-049)."""
+    source = _doc(facts.get("decision")).get("source")
+    return detail.get("rule") == states.NOT_CLOSER and source == "table"
+
+
 def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -> Doc | None:
     """Why the item stopped, in plain fields (owner, I112 addendum), or None while it is not
     stopped. A stop is what the project's open asks list (`kernel.asks`): a stay a decision or
-    a person owns (a decision, an escalation), a wait on model capacity the lane escalated, and
-    an ended item whose Job cleanup was refused. Each serves the phase it stopped from, the
-    workflow (the item workflow, the pinned state-table ref and its version) and what fired,
+    a person owns (a decision, an escalation), a wait on model capacity the lane escalated, an
+    ended item whose Job cleanup was refused, and one its table withdrew on evidence. Each
+    serves the phase it stopped from, the workflow (the item workflow, the pinned state-table ref
+    and its version) and what fired,
     read from the Events that entered the stay (its question, for an escalation): names only."""
     state, kind = found.get("state"), found.get("state_kind")
     rows = conn.execute(
@@ -3223,6 +3233,8 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
     elif kind == "terminal" and any("job_cleanup_refused" in f for f in escalations):
         phase = _word(state)
         fired = {"cause": "job-cleanup-refused"}
+    elif kind == "terminal" and _withdrawn_no_closer(detail, _doc(_doc(entered).get("facts"))):
+        phase, fired = "reviewing", {"cause": states.NOT_CLOSER}
     else:
         return None
     ref = (found.get("definitions") or {}).get("state-table")
@@ -3242,7 +3254,8 @@ def stop_of(conn: Conn, workspace: str, found: Mapping[str, Any], pinned: Any) -
 
 
 #: The input an answer brings with it (D3): change-spec the new spec, re-scope the new scope,
-#: relink the new links. Each is written as a new input version (migration 0022).
+#: relink the new links. A restart may bring a new spec too, and need not
+#: (SY-DEC-049). Each is written as a new input version (migration 0022).
 ANSWER_INPUTS = {"change-spec": "spec", "re-scope": "scope", "relink": "blocked_by"}
 #: What change-spec may bring in place of a whole spec: the new outcome alone. It is written into
 #: the item's latest stored spec here, so every field the person did not edit stays as stored (a
@@ -3590,7 +3603,7 @@ def request_item_change(req: Request) -> Reply:
     if policies.FRESH in body:  # a command's restart without the results of the try before
         if type(body[policies.FRESH]) is not bool:
             raise unprocessable("fresh is true or false")
-        if answer != policies.RESTART or not states.command(row["spec"]):
+        if answer != states.RESTART or not states.command(row["spec"]):
             raise unprocessable("only a restart of a command item takes fresh")
         if body[policies.FRESH]:
             request[policies.FRESH] = True
@@ -3724,6 +3737,8 @@ def answer_checked(
             {"cause": cause, "answers": list(fits)},
         )
     needed = ANSWER_INPUTS.get(answer)
+    if answer == states.RESTART and not states.command(row["spec"]):
+        needed = "spec" if {"spec", OUTCOME} & set(brought) else None  # only when it changes
     if needed == "spec" and OUTCOME in brought and "spec" not in brought:
         needed = OUTCOME
     if needed is not None and needed not in brought:
@@ -3889,7 +3904,7 @@ def answer_inputs(
     reason: str,
     request_id: str | None = None,
 ) -> int:
-    """Write the input a change-spec, re-scope or relink brings as the item's next input
+    """Write the input a change-spec, re-scope, relink or restart brings as the item's next input
     version (migration 0022, as amendItem writes one); the version. Its Event names the
     request it answers (`request_id`), so the request and its amendment count as one hand."""
     if not row["has_spec"]:

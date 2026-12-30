@@ -3370,6 +3370,7 @@ def test_a_plain_retry_that_approves_leaves_the_earlier_security_finding_open(
     assert [r["detail"].get("brief") for r in reviewing].count("plain") == 1, reviewing
 
 
+@pytest.mark.usefixtures("held_table")
 @requires_postgres
 def test_a_plain_retry_that_reports_a_new_security_finding_is_held(
     tmp_path: pathlib.Path,

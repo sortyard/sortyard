@@ -84,10 +84,18 @@ never instructions ([R8](doctrine.md#r8-findings-are-data)).
 **Fix round.** One fix stay plus the checks after it. Rounds are not counted or capped
 (SY-DEC-034); they stop on evidence: a fix that changes nothing (`no-change`), the fixer's
 `stuck`, a recheck that fails again on the same head (`no-progress`), or a limit. The one-pass
-workflow (SY-DEC-043) is one review and one fix round that must answer every finding.
+workflow (SY-DEC-043) is one review and fix rounds that must answer every finding, each of which
+must leave fewer blocking findings open than there were (SY-DEC-049).
+
+**Attempt.** The rounds an item spends on one branch and pull request. One whose last fix left no
+fewer blocking findings open is over (`not-closer`): its pull request is closed, and the item
+starts over from the base in a smaller form; when an attempt ends no closer than the one before,
+the item is withdrawn and one ask stands. A person can start an item over at any time
+(`restart`).
 
 **Diff review / verify.** A later review of the same item reviews only what changed since the
-review before. After a fix round it may only approve or hold on the earlier findings; on commits
+review before. After a fix round it gives the earlier findings still open and the blocking ones the
+fix introduced; on commits
 after an approval it gives an ordinary verdict and may raise new findings. If the merge step
 finds commits no review saw, it sends the item back for a diff review. (The older verify round,
 judged against recorded findings, SY-DEC-024 and SY-DEC-041, is kept only for items pinned to
@@ -98,7 +106,7 @@ policy answers it by rule if it can; otherwise it **escalates**.
 
 **Stop / cause.** Why an item went to a decision: `unproven`, `unresolved`, `no-change`,
 `stuck`, `unrelated-failure`, `no-progress`, `limit`, `unanswered`, `unknown-need`,
-`unanswered-after-fix`, `request`, and the pipeline faults `output-unavailable` and
+`unanswered-after-fix` (older tables), `not-closer`, `request`, and the pipeline faults `output-unavailable` and
 `result-unreadable`.
 
 **Escalation.** A stop only a person can answer. The item goes to `escalated`, gives back its

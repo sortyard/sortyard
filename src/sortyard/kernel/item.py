@@ -86,8 +86,10 @@ from sortyard.kernel.states import (
     DIRECT,
     FIX,
     FIX_MODE_STATES,
+    NOT_CLOSER,
     ORIGIN,
     PLANNER_OWNER,
+    RESTART,
     RULES_IN_TABLE,
     UNAGREED,
     Default,
@@ -435,6 +437,14 @@ QUEUED_OUTCOME = "queued"
 # How many merging limits in a row a queued stay's probe may go unread (failed, timed out, no
 # answer) before the stay is a person's (no-progress): never the limit's merge retry.
 QUEUE_UNREAD = 3
+
+
+# On the detail of the stays that begin an attempt (SY-DEC-049): its number, from 2. The attempt's
+# branch is named for it, and the item's reads of its reviews (sortyard.kernel.store) begin there.
+# Only a table with `attempt-over` has it; an item on any other replays unchanged.
+START_OVER = "start_over"
+# What a build of a later attempt is handed beside its stay: each earlier attempt's findings.
+EARLIER_ATTEMPTS = "earlier_attempts"
 
 
 def merge_gate_routes() -> bool:
@@ -814,6 +824,56 @@ def fix_state(table: StateTable, rules: Rules, question: Payload, reviewed: bool
         None,
     )
     return build if build is not None else asked_state(table, question)
+
+
+class _Attempt:
+    """The item's attempt as the evidence judges it (SY-DEC-049): what its reviews found, how many
+    blocking findings the last one left open, and what the attempts before it ended with. It
+    counts findings, never rounds or attempts."""
+
+    def __init__(self, before: _Attempt | None = None) -> None:
+        self.number: int = 1 if before is None else before.number + 1
+        #: Each attempt before this one: its number, the blocking findings it ended with (None:
+        #: no review said) and every finding its reviews gave.
+        self.earlier: list[dict[str, Any]] = [] if before is None else [*before.earlier, before.end]
+        self.ended_with: int | None = None if before is None else before.open
+        self._found: dict[str, Any] = {}  # by key: every finding its reviews gave, as last given
+        self.last: dict[str, Any] = {}  # its last review's detail, when that gave findings
+        self.open: int | None = None  # blocking findings that review left open
+        self.fixed = False  # a fix of findings ended since that review
+
+    def reviewed(
+        self, verdict: str, detail: Mapping[str, Any], kinds: tuple[str, ...]
+    ) -> str | None:
+        """Take a review's verdict: why the attempt is over, or None when it goes on. Commits
+        after an approval are no fix of findings, so the count begins again at one."""
+        found = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
+        self._found |= {str(f.get("key")): dict(f) for f in found}
+        before, fixed = self.open, self.fixed
+        self.fixed, self.last = False, dict(detail) if verdict == "findings" else {}
+        self.open = sum(f.get("kind") in kinds for f in found) if verdict == "findings" else None
+        if not fixed or before is None or not self.open or self.open < before:
+            return None
+        return (
+            f"the last fix left {self.open} blocking finding(s) open, and {before} were open"
+            " before it"
+        )
+
+    def unchanged(self) -> str | None:
+        """Why the attempt is over when a fix left the reviewed head as it was."""
+        if not self.fixed or not self.open:
+            return None
+        return f"the last fix changed nothing, and {self.open} blocking finding(s) are open"
+
+    def follows(self) -> str:
+        """Which answer of `attempt-over` follows an attempt that ended without progress."""
+        closer = self.ended_with is None or (self.open is not None and self.open < self.ended_with)
+        return "again" if closer else "stop"
+
+    @property
+    def end(self) -> dict[str, Any]:
+        found = list(self._found.values())
+        return {"attempt": self.number, "open": self.open, "findings": found}
 
 
 class _Inputs:
@@ -1257,6 +1317,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # no baseline (`since`) of an earlier verdict, whichever stays (its checks, a `moved`) lead
     # to it (sy-review-before-ci, "a rebuilt head is reviewed whole").
     whole_review = False
+    # The attempt the item is in, on a table that ends one on evidence (SY-DEC-049); else None.
+    over_at = next((s for s in deciders if s.attempt_over is not None), None)
+    tried = _Attempt() if over_at is not None else None
 
     began = ctx.now()  # when the current stay began (a `running` ceiling counts from it)
     while True:
@@ -1274,6 +1337,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             approved = valid and verdict_of.get(str(candidate)) == "approved"
             detail = {**detail, APPROVED: candidate if approved else None}
             unseen = valid and str(candidate) not in verdict_of
+            why = tried.unchanged() if tried is not None and valid and not approved else None
+            if tried is not None and why is not None and over_at is not None and not unseen:
+                # The fix left the head its review gave findings on: as many are open as before
+                # it, so the attempt is over (SY-DEC-049), with no other review to say so.
+                detail = {**tried.last, "head": candidate, "rule": NOT_CLOSER, "reason": why}
+                move = {**move, "cause": "outcome", "outcome": NOT_CLOSER}
+                state = over_at
+                continue
             if routes and not approved and unseen and UNREVIEWED in state.next:
                 # A head no review saw (a fix's, a base update's): reviewed first, for its
                 # diff since the last verdict's head, as the merge adapter's `unreviewed`
@@ -1399,6 +1470,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         # (`refusal_routed`), whatever the stay was sent; an item on an older table replays
         # unchanged.
         offers = offers or REFUSED in state.next
+        offers = offers or NOT_CLOSER in state.next  # its findings after a fix go on (SY-DEC-049)
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
@@ -1505,9 +1577,36 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and auto_fix is not None
                 else None
             )
+            # What follows an attempt that ended without progress (`attempt-over`, SY-DEC-049): the
+            # table says it, by whether this attempt ended closer than the one before. No policy
+            # or default is asked, unless the table itself puts the outcome to a person.
+            follows = None
+            if (
+                tried is not None
+                and state.attempt_over is not None
+                and question["cause"] == "outcome"
+                and question["outcome"] == NOT_CLOSER
+                and NOT_CLOSER not in rules.never_outcomes[state.name]
+            ):
+                follows = tried.follows()
+                if follows == "stop":
+                    why = f"{detail.get('reason')}; the attempt before ended with"
+                    detail = {**detail, "reason": f"{why} {tried.ended_with}"}
+                    question = {**question, "detail": detail}
             source: str
             chosen: Any
-            if auto_held:
+            if follows is not None and state.attempt_over is not None:
+                source, chosen = (
+                    "table",
+                    {
+                        "answer": state.attempt_over[follows],
+                        "reverse": "Admit the work again under a new id, with replaces naming this"
+                        " one."
+                        if follows == "stop"
+                        else "Send the item a decision request with a different answer.",
+                    },
+                )
+            elif auto_held:
                 source, chosen = (
                     "table",
                     {
@@ -1540,6 +1639,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             again = again or question["cause"] in rules.never_causes[state.name]
             again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
+            escalate = escalate and follows is None  # the evidence, whatever was answered before
             escalate = escalate and not auto_held  # the table's own direct, given once (only
             # on a cause no rule below gives a person: those are excluded from auto_held above)
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
@@ -1565,7 +1665,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             ) or noncode_stop
             escalate = escalate or (held_question and only_person)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
-            if not requested and (escalate or last_decision == [*asked, answer]):
+            repeats = follows is None and last_decision == [*asked, answer]
+            if not requested and (escalate or repeats):
                 # The same question, straight after the same answer, would go round again; and
                 # the table may not answer this one itself. Wait on a different answer instead.
                 assert default.on_repeat is not None
@@ -1615,6 +1716,18 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # or data-loss one not settled comes back to a person. Only a table with a
                     # planning stage asks this, so an item on an older table replays unchanged.
                     detail["findings"] = list(handed)
+            if tried is not None and answer == RESTART:
+                # A new attempt, whoever asked for it (SY-DEC-049): from the base, on a branch of
+                # its own, with nothing of the last one but its findings, which its builds are
+                # handed to design for (EARLIER_ATTEMPTS). Its first review is a full one.
+                tried = _Attempt(tried)
+                given = {k: detail[k] for k in policies.RESTARTS_WITH if k in detail}
+                detail = {**given, "restart": True, START_OVER: tried.number}
+                if not requested:
+                    detail["reason"] = question["detail"].get("reason")
+                recorded, last_verdict, reviewed, whole_review = None, None, False, False
+                history, handed, failed_on = [], [], None
+                retries_used.clear()
             if gated and _scope_growth_waived(question, detail, answer, source):
                 # A person's waive at a scope-growth stop (sy-scope-waive-carries-to-merge),
                 # an admin's too (checked first, so the generic granted waiver below never takes
@@ -1734,6 +1847,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             ),
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
             **({"history": history} if state.name in rules.history_to else {}),
+            # A build of a later attempt designs for what the earlier ones' reviews found.
+            **(
+                {EARLIER_ATTEMPTS: tried.earlier}
+                if tried is not None and tried.earlier and "built" in state.next
+                else {}
+            ),
             # What is left of the stay's limit: work the owner starts need not outlive it.
             "limit_seconds": None if left is None else left.total_seconds(),
             "deadline": None if deadline is None else deadline.isoformat(),
@@ -1999,6 +2118,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # open, a result not read whole): any earlier approval of it no longer counts;
                 # only a fresh approval or a checked, granted waiver of the hold authorizes it
                 verdict_of[verdict_head] = HELD_VERDICT
+            if tried is not None and state.name in rules.review and outcome[0] in VERDICTS:
+                # The evidence after each fix (SY-DEC-049), counted here from the review's
+                # findings by the kinds its table says block.
+                over = tried.reviewed(outcome[0], outcome[1], rules.review[state.name])
+                if over is not None and NOT_CLOSER in state.next:
+                    outcome = (NOT_CLOSER, {**outcome[1], "rule": NOT_CLOSER, "reason": over})
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if outcome[0] == NO_PROGRESS and state.owner == MERGE_OWNER:
                 # An owner that found no progress itself (the merge queue ejected the same head
@@ -2097,6 +2222,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     deciders,
                     routes,
                 )
+            if tried is not None and state.owner == EXECUTOR and table.state(after).kind == "work":
+                tried.fixed = True  # what a review after this says is said after a fix
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]

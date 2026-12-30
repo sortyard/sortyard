@@ -116,6 +116,7 @@ def test_a_fix_that_died_hands_on_every_finding_with_the_persons_words(
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("held_table")
 @requires_postgres
 def test_a_fix_that_gave_a_result_carries_only_what_it_left_unresolved(
     tmp_path: pathlib.Path,

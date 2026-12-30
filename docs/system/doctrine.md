@@ -253,7 +253,9 @@ finding being left open silently after the fix.
 [`FULL_MARKER`](../../src/sortyard/lane/worker.py#L204) when the termination message cannot hold it; the kernel
 recovers it whole by digest and count or sends the item to a person
 ([`Launcher._whole`](../../src/sortyard/lane/worker.py#L2030)). A security or data-loss finding still open after the
-fix goes to a person ([`fix_diff_bounded`](../../src/sortyard/lane/worker.py#L1283); cause `unanswered-after-fix`).
+fix never merges: the next fix round is handed it, or the attempt ends and the next one is given it
+([SY-DEC-049](../../DECISIONS.md)); on a table from before that it goes to a person
+([`fix_diff_bounded`](../../src/sortyard/lane/worker.py#L1283); cause `unanswered-after-fix`).
 A person's answer carries open findings forward, and only an admin may close a grave one.
 
 **Tests:** [`tests/test_review_whole_result.py`](../../tests/test_review_whole_result.py), [`tests/test_fix_diff_review.py`](../../tests/test_fix_diff_review.py).

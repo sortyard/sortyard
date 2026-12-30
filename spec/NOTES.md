@@ -159,7 +159,7 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   (HARNESS-V3 section 3.2) and have no §3 schema.
 - `stay_entered_at` (`requestItemChange`): the item's `entered_at` as `getItem` gave it with the
   question. The answer is for that stay alone: once the item has left it, 409 `moved`.
-- `outcome` (`requestItemChange`): with `change-spec`, in place of `spec`: the new outcome alone,
+- `outcome` (`requestItemChange`): with `change-spec` or `restart`, in place of `spec`: the new outcome alone,
   written into the spec as it is stored.
 - `fresh` (`requestItemChange`): with the answer `restart` on a command item, true runs the
   command without the results of the try before it, which it otherwise finds in its results

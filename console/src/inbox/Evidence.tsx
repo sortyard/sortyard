@@ -21,6 +21,7 @@ const MATTERS: Readonly<Record<string, Kind[]>> = {
   "result-unreadable": ["log"],
   refused: ["log"],
   "repeat-finding": ["findings"],
+  "not-closer": ["findings"],
   "unknown-need": [],
   "blocker-withdrawn": [],
 };

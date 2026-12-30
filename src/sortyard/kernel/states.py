@@ -62,6 +62,12 @@ AUTO_DIRECT_LEVEL = 10
 #: equal): the only states a review's `findings` may lead to, so findings are handed to a fix,
 #: never to a build that starts the work over.
 FIX_MODE_STATES = ("fixing", "fixing-checks")
+#: A review's outcome (SY-DEC-049): after a fix, no fewer findings of a blocking kind are open than
+#: before it, so the attempt is over. The workflow alone gives it, from the review's findings; a
+#: review state that takes it leads it to a decision whose `attempt-over` says what follows.
+NOT_CLOSER = "not-closer"
+#: The answer that ends the item's attempt and builds it again from the base.
+RESTART = "restart"
 _RULE_KEYS = frozenset(
     {
         "review",
@@ -74,6 +80,7 @@ _RULE_KEYS = frozenset(
         "running",
         "answers",
         "auto-direct",
+        "attempt-over",
     }
 )
 #: The answer a decision state's `auto-direct` gives (sy-fix-diff-hold-auto-direct): one more fix
@@ -188,6 +195,10 @@ class State:
     #: itself, once per item, handing the fix the held review's findings whole. A second such
     #: question on the item goes to a person as before. Empty: none (a person answers).
     auto_direct: tuple[str, ...] = ()
+    #: On a decision state (SY-DEC-049): the answers the table gives an attempt that ended without
+    #: progress (`NOT_CLOSER`). `again`: it is the first, or ended with fewer blocking findings
+    #: open than the attempt before it; `stop`: it ended with no fewer. None: no such rule.
+    attempt_over: Mapping[str, str] | None = None
 
     @property
     def kind(self) -> str:
@@ -446,18 +457,28 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
             # The table's own direct is one more fix round (R9): never a terminal, a merge or
             # anything else a direct could name.
             raise _fail(name, f"auto-direct answers {DIRECT}, which must lead to {FIX}")
-    decides = {"not_by_table", "always_person", "answers", "auto_direct"} & set(rules)
+    if "attempt-over" in raw:
+        over = raw["attempt-over"]
+        if not isinstance(over, Mapping) or set(over) != {"again", "stop"}:
+            raise _fail(name, 'attempt-over is { again = "<answer>", stop = "<answer>" }')
+        if unknown := sorted(str(a) for a in over.values() if a not in state.next):
+            raise _fail(name, f"attempt-over names {unknown}, which are not its answers")
+        rules["attempt_over"] = {str(key): str(answer) for key, answer in over.items()}
+    decides = {"not_by_table", "always_person", "answers", "auto_direct", "attempt_over"}
+    decides &= set(rules)
     if decides and not state.decision:
         raise _fail(
             name,
-            "not-by-table, always-person, answers and auto-direct are a decision state's rules",
+            "not-by-table, always-person, answers, auto-direct and attempt-over are a decision"
+            " state's rules",
         )
     if state.terminal and rules:
         raise _fail(name, "a terminal state has no rules")
     if state.decision and set(rules) - decides:
         raise _fail(
             name,
-            "a decision state takes only not-by-table, always-person, answers and auto-direct",
+            "a decision state takes only not-by-table, always-person, answers, auto-direct and"
+            " attempt-over",
         )
     return replace(state, **rules)
 
@@ -627,6 +648,14 @@ def load(text: str) -> StateTable:
                 f"a review that takes none of {', '.join(UNREADABLE_FALLBACKS)} may not default"
                 f" to {fallen!r}: a result no one read whole would send a fix without findings",
             )
+        if NOT_CLOSER in state.next:
+            judged = states.get(state.next[NOT_CLOSER])
+            if state.review is None or judged is None or not judged.decision:
+                raise _fail(
+                    state.name,
+                    f"{NOT_CLOSER} is a review state's outcome (review.blocking says what is"
+                    " counted) and leads to a decision",
+                )
         reviews = state.owner == REVIEWER_OWNER or state.review is not None
         if reviews and UNANSWERED_AFTER_FIX not in state.next:
             # A review of a fix's diff that holds a security or data-loss finding on a table
@@ -665,6 +694,7 @@ def load(text: str) -> StateTable:
             repeat_target = state.next[state.default.on_repeat]
             if repeat_target in RESOLVED or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
+            _check_attempt_over(state, states)
             # An outcome the table answers direct itself must be one the table can bring here:
             # an outcome of another state that leads to this decision.
             brought = {
@@ -745,6 +775,32 @@ def load(text: str) -> StateTable:
             if name not in seen:
                 raise _fail(name, why)
     return StateTable(version, reasons, states, initial[0], text, history)
+
+
+def _check_attempt_over(state: State, states: Mapping[str, State]) -> None:
+    """A decision's `attempt-over` (SY-DEC-049) against the rest of the table: it is there exactly
+    when a review leads `not-closer` here, `stop` ends the item or waits (never more work: an
+    attempt no closer than the last would go round for ever), and `again` does so too or is
+    `restart`, the one answer that starts a new attempt."""
+    brings = [
+        s.name for s in states.values() if not s.decision and s.next.get(NOT_CLOSER) == state.name
+    ]
+    if bool(brings) != (state.attempt_over is not None):
+        raise _fail(
+            state.name,
+            f"attempt-over says what follows a review's {NOT_CLOSER}: a decision has it exactly"
+            f" when a review leads {NOT_CLOSER} to it",
+        )
+    for when, answer in (state.attempt_over or {}).items():
+        if when == "again" and answer == RESTART:
+            continue
+        to = states.get(state.next[answer])
+        if to is None or to.kind not in ("terminal", "need"):
+            raise _fail(
+                state.name,
+                f"attempt-over: {when} = {answer!r} must end the item or wait"
+                + (f", or be {RESTART!r}" if when == "again" else ""),
+            )
 
 
 def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> State:
@@ -861,6 +917,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 }
             if state.auto_direct:  # only when set, so an earlier record reads back the same
                 states[state.name]["rules"]["auto_direct"] = list(state.auto_direct)
+            if state.attempt_over is not None:  # likewise
+                states[state.name]["rules"]["attempt_over"] = dict(state.attempt_over)
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
@@ -890,6 +948,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "release_after": _duration(raw.get("release_after")),
         "answers": {k: tuple(v) for k, v in (raw.get("answers") or {}).items()},
         "auto_direct": tuple(raw.get("auto_direct") or ()),
+        "attempt_over": raw.get("attempt_over"),
     }
 
 
@@ -1061,13 +1120,13 @@ def design_stage_text(text: str | None = None) -> str:
     text = text.replace(reasons, reasons + said, 1)
     # A finding raised again after two fix rounds (sy-repeat-finding-redesign) goes back to the
     # designer, for the smallest change that closes its class or a narrower item.
-    # The shipped table sends it to a person (it has no designer); a table pinned before it
-    # routed it at all gets the route here.
+    # The shipped table before SY-DEC-049 sent it to a person; a table before that routed it
+    # nowhere, and gets the route here. One that ends an attempt on evidence has no such stop.
     routed = ' repeat-finding = "decision", refused = "decision" }'
     reviewed = ', refused = "decision" }'
     if text.count(routed) == 1:
         text = text.replace(routed, ' repeat-finding = "designing", refused = "decision" }')
-    elif text.count(reviewed) == 1:
+    elif text.count(reviewed) == 1 and "\nattempt-over = " not in text:
         text = text.replace(reviewed, ', repeat-finding = "designing", refused = "decision" }')
     return text.replace("\n[states.building]\n", DESIGN_STAGE + "\n[states.building]\n", 1)
 

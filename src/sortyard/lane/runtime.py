@@ -93,6 +93,7 @@ from sortyard.kernel.item import (
     LIMIT_STATUS,
     PERSON_OWNER,
     PULL_AT_APPROVAL,
+    START_OVER,
     Decide,
     Owner,
     Payload,
@@ -223,6 +224,30 @@ _STAY_RUN = (
 StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
 
 
+# The pull request an attempt that ended leaves (migration 0061), for the closer beside the
+# observer (`sortyard.lane.withdrawn`). Once per attempt.
+_ATTEMPT_LEFT = (
+    "INSERT INTO sortyard.attempt_pull"
+    " (workspace_id, item_id, attempt, repository, branch, reason)"
+    " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (workspace_id, item_id, attempt) DO NOTHING"
+)
+
+
+def leave_attempt(
+    conn: psycopg.Connection[Any], transition: Payload, spec: ItemSpec, branch: str
+) -> None:
+    """Hand the pull request on `branch`, that of the attempt this stay leaves behind
+    (SY-DEC-049), to the closer: in the transaction that records the stay, so an attempt that
+    starts over never leaves one open unnoticed. Nothing on a database without migration 0061."""
+    if not conn.execute("SELECT to_regclass('sortyard.attempt_pull') IS NOT NULL").fetchone()[0]:  # type: ignore[index]
+        return
+    detail = transition["detail"]
+    why = detail.get("reason") or "a person asked to start over"
+    ended = int(detail[START_OVER]) - 1
+    key = [transition["tenant"], transition["item"], ended]
+    conn.execute(_ATTEMPT_LEFT, [*key, spec.repository, branch, str(why)])
+
+
 def slot(conn: psycopg.Connection[Any], transition: Payload, releases: bool) -> None:
     """What entering a stay does to the item's grant (`sortyard.item_slot`).
 
@@ -284,12 +309,17 @@ def _pull_at_approval(stay: Payload) -> bool:
     return isinstance(detail, Mapping) and detail.get(PULL_AT_APPROVAL) is True
 
 
+def spec_branch(spec: ItemSpec) -> str:
+    """The branch the item's work is on now (`branch_of`): its admission's, or its attempt's."""
+    return branch_of(spec.item, spec.admission, spec.pushed, spec.attempt)
+
+
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
     """Open the item's pull request unless its branch (its admission's: `branch_of`) has one
     that is open or merged."""
     PushAdapter(port).ensure(
         spec.repository,
-        branch_of(spec.item, spec.admission, spec.pushed),
+        spec_branch(spec),
         base=spec.base,
         title=spec.title,
         body=pull_body(spec),
@@ -444,7 +474,7 @@ def build(
         # The branch its latest push record names, else its admission's own; one that cannot be
         # read from its own push records is never guessed: no Job is made (`Launcher`).
         try:
-            branch, unknown = branch_of(item, spec.admission, spec.pushed), False
+            branch, unknown = spec_branch(spec), False
         except BranchUnknown:
             branch, unknown = None, True
         return Work(
@@ -457,7 +487,7 @@ def build(
         declared = lane.repositories[spec.repository]
         resolver = getattr(lane, "resolver", None)  # a fault of the pipeline's
         try:
-            branch, unknown = branch_of(item, spec.admission, spec.pushed), False
+            branch, unknown = spec_branch(spec), False
         except BranchUnknown:  # never guessed: every look by branch raises it (`reopened`)
             branch, unknown = None, True
         return Target(
@@ -700,7 +730,7 @@ def build(
         except GitHubError as error:
             if not refused(error):
                 raise  # may pass: the next look reads the ended Job again
-            missing = missing_pull(branch_of(spec.item, spec.admission, spec.pushed), error).detail
+            missing = missing_pull(spec_branch(spec), error).detail
             said = f"{missing['reason']} (the Job reported {reply['outcome']})"
             return {"outcome": ENDED, "detail": {**missing, "reason": said[:500]}}
         return reply
@@ -911,6 +941,20 @@ def build(
             return parties(ACTOR, None if row is None else row[0])
         return None
 
+    def left_behind(
+        tenant: str, item: str, transition: Payload
+    ) -> tuple[ItemSpec | None, str | None]:
+        """The branch of the attempt a stay that begins another leaves, read before that stay is
+        recorded; none for any other stay, a command (it keeps its branch), or an item whose
+        branch is not known (never guessed)."""
+        if START_OVER not in transition["detail"]:
+            return None, None
+        with suppress(LookupError, BranchUnknown):
+            spec = items.spec(tenant, item)
+            if not states.command(spec.spec):
+                return spec, spec_branch(spec)
+        return None, None
+
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
         if (
@@ -948,11 +992,14 @@ def build(
             # The table says (level 9) whether this stay gives the slot back; up to level 8 a
             # person's stay did, from version 3.
             releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
-            ledger.record(
-                transition,
-                acted_on(tenant, item, transition),
-                then=lambda conn: slot(conn, transition, releases),
-            )
+            left_spec, left_branch = left_behind(tenant, item, transition)
+
+            def then(conn: psycopg.Connection[Any]) -> None:
+                slot(conn, transition, releases)
+                if left_spec is not None and left_branch is not None:
+                    leave_attempt(conn, transition, left_spec, left_branch)
+
+            ledger.record(transition, acted_on(tenant, item, transition), then=then)
             if person and not transition["resumed"]:  # the person owner: asked by an Event
                 to = asks.resolver_of(transition["detail"])  # a pipeline fault: lane's resolver
                 ledger.escalate(
@@ -976,7 +1023,7 @@ def build(
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
         try:
-            branch: str | None = branch_of(item, spec.admission, spec.pushed)
+            branch: str | None = spec_branch(spec)
         except BranchUnknown:  # no branch is guessed: nothing is looked up, closed or deleted
             branch = None
         found: Any = None

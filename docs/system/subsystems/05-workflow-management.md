@@ -129,8 +129,11 @@ the general repeat-head guard is off; the recheck guard is not keyed on it and i
 
 The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L422)) lists:
 
-- `not-by-table` outcomes `unknown-need`, `stuck`, `no-change`, `unresolved`, `unproven`,
-  `output-unavailable`, `unrelated-failure`, `unanswered-after-fix`, `result-unreadable`, and
+- `attempt-over` (SY-DEC-049): what follows an attempt whose last fix left no fewer blocking
+  findings open (`not-closer`): `again` (`restart`), or `stop` (`withdraw`) when it ended no closer
+  than the attempt before;
+- `not-by-table` outcomes `unknown-need`, `stuck`, `no-change`, `unproven`,
+  `output-unavailable`, `unrelated-failure`, `result-unreadable`, and
   causes `no-progress`, `output-unavailable`;
 - `always-person` causes `no-progress`, `output-unavailable`;
 - no `auto-direct`: that key (sy-fix-diff-hold-auto-direct) is a rules level 10 key, set in no

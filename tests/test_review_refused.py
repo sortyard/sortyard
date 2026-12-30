@@ -30,6 +30,7 @@ from sortyard.kernel import item, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import load, shipped
 from tests.api_harness import WS
+from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -197,7 +198,7 @@ def test_a_table_with_no_refused_route_takes_a_refusal_as_a_failed_review(
     """CASE 7: the shipped table with `refused` taken out of reviewing (an item pinned to a
     table before this one): a refused review ends as a failed one does, by the owner-failed
     route to the decision, never merging and never naming the refusal as its outcome."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     older = text.replace(', refused = "decision" }', " }").replace("\nrefused = [", "\n# [")
     assert older != text and 'refused = "decision"' not in older
 
@@ -220,7 +221,7 @@ def test_a_table_taking_refused_gets_it_whatever_other_routes_its_reviewing_name
     """CASE 4 on an adopted table whose reviewing state names `refused` but not
     `unanswered-after-fix` (so its stay is sent no list of outcomes): the workflow checks the
     pinned table itself, and the refusal reaches the decision as `refused`, with its reason."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     route = ' unanswered-after-fix = "decision",'
     adopted = text.replace(route, "", 1)
     assert adopted != text and 'refused = "decision" }' in adopted
@@ -243,7 +244,7 @@ def test_a_refusal_on_a_reviewing_state_without_review_rules_never_reaches_the_m
     """CASE 6 on an adopted table whose reviewing state has no optional `review` rules: the lane
     still runs review Jobs there, and a refusal arriving goes to the decision as `refused`, never
     straight to merging; only the next review's approval leads the item on to merge."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     start = text.index("[states.reviewing]")
     meta = text.index("\nreview = { blocking", start)
     adopted = text[:meta] + text[text.index("\n", meta + 1) :]
@@ -269,7 +270,7 @@ def test_no_review_outcome_but_approved_may_lead_to_the_merge_adapter(outcome: s
     """CASE 6 at adoption: a table whose reviewing state sends a refusal (or any way a review
     ends other than an approval) to the merge adapter is refused, its merging state's
     `unreviewed` route taken out or not: the adapter would merge a head no review approved."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     start = text.index("[states.reviewing]")
     line = text.index("\nnext = {", start)
     end = text.index("}", line)
@@ -318,7 +319,7 @@ def test_an_old_pin_takes_a_refusal_as_a_failed_review_whatever_its_routes_and_p
     names `unanswered-after-fix`) or none at all. Either way the refusal ends the stay as
     owner-failed, as before this change: no `refused` outcome, so the policy's answer for one
     is never applied and the item never reaches checking-after-fix or merging."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     older = text.replace(', refused = "decision" }', " }").replace("\nrefused = [", "\n# [")
     older = older.replace(', unreviewed = "reviewing" }', " }")
     if outcomes == "none":
@@ -350,7 +351,7 @@ def test_a_new_pin_routes_a_refusal_as_it_declares_and_its_policy_answers_it(
     sends the head no review approved to a review (`unreviewed`), which approves; the merge gate
     does so before any merge stay is entered for it (sy-refusal-after-findings-waive)."""
     monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")  # the merge gate's routes (R9)
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     assert 'refused = "decision" }' in text and 'unreviewed = "reviewing" }' in text
 
     def check(w: World, path: list[str]) -> None:
@@ -387,7 +388,7 @@ def test_a_legacy_merge_table_may_not_declare_refused_at_check() -> None:
     whatever its decision answers. At rules level 9 the same table without `refused` is still
     refused, for its merging state's next not taking `unreviewed`
     (sy-review-failure-route-legacy-merge); the historical level-8 fixture passes as before."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     legacy = _legacy_refusing(text)
     errors, record = definitions.check(definitions.STATE_TABLE, legacy)
     assert record is None
@@ -438,7 +439,7 @@ def test_a_legacy_merge_table_declaring_refused_is_refused_at_adoption_with_a_wa
     """The regression of the class (R9): with a decision policy that answers a refusal `waive`
     itself, a table routing `refused` to the decision on the legacy merge path is refused at
     adoption, and nothing is adopted; the shipped table, which binds the merge, is adopted."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     legacy = _legacy_refusing(text)
 
     async def run() -> None:
@@ -474,7 +475,7 @@ def test_a_saved_legacy_pin_that_declares_refused_takes_a_refusal_as_a_failed_re
     merge path) with a decision policy that waives a refusal itself. The lane reads the pinned
     table where it would forward the refusal, and the stay ends owner-failed as before: no
     `refused` outcome, so no waive, no checking-after-fix and no merge of an unapproved head."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     legacy = _legacy_refusing(text)
     assert definitions.check(definitions.STATE_TABLE, legacy)[1] is None  # refused today
 
@@ -504,7 +505,7 @@ def test_a_refusal_is_routed_only_by_a_table_whose_merge_is_bound_to_the_reviewe
     routes a refusal from reviewing; the same table on the legacy merge path (merging takes no
     `unreviewed`), at rules level 8, without `refused`, or for a state that is not reviewing,
     does not."""
-    text = (pathlib.Path(__file__).parents[1] / "src/sortyard/kernel/item_states.toml").read_text()
+    text = HELD_TEXT
     assert item.refusal_routed(load(text), "reviewing")
     assert not item.refusal_routed(load(text), "fixing")
     assert not item.refusal_routed(load(text), "no-such-state")

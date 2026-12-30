@@ -256,7 +256,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await page.findByText("1 finding is open.")).toBeTruthy();
   expect(within(page.getByRole("list", { name: "Open findings" })).getAllByRole("listitem").map((f) => f.textContent)).toEqual(["Finding 2 of round 1, Data loss: the fixer disagrees with it"]);
   const form = within(await page.findByRole("form", { name: "Answer" }));
-  expect(form.getAllByRole("button").map((b) => b.textContent)).toEqual(["Give direction", "Build again from the base", "Wait"]);
+  expect(form.getAllByRole("button").map((b) => b.textContent)).toEqual(["Give direction", "Start over", "Wait"]);
 
   // CASE 2.
   await type("Use Redis");
@@ -277,7 +277,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   expect(await screen.findByText("An admin or member can answer.")).toBeTruthy();
   expect(screen.getByText("The fixer said it is stuck.")).toBeTruthy();
   expect(await screen.findByRole("region", { name: "What stopped" })).toBeTruthy();
-  for (const name of ["Give direction", "Build again from the base", "Wait"]) expect(screen.queryByRole("button", { name })).toBeNull();
+  for (const name of ["Give direction", "Start over", "Wait"]) expect(screen.queryByRole("button", { name })).toBeNull();
 
   // Nor is a button offered while who is asked cannot be read.
   who = { id: "ada", role: "operator" };

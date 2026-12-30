@@ -30,14 +30,15 @@
 #                       commit (no-change: a person decides), then checking again; the review
 #                       is never skipped.
 #   reviewing           one full review per item. Approved: merging. Findings: fixing.
-#   fixing              one fix round. The fixer answers every finding: fixed (committed this
+#   fixing              a fix round. The fixer answers every finding: fixed (committed this
 #                       round), already-fixed or stale (with the code that does it), disagree
 #                       (why), conflicts-with (the other finding). A commit is fixed, answers
-#                       alone are replied; both go to checking-after-fix. A finding without a
-#                       valid answer, or a security or data-loss finding not fixed, already fixed
-#                       or stale, is unresolved: a person decides. Every other answer is recorded
-#                       on the item and does not block.
-#   checking-after-fix  CI after the fix. Green: merging, no second review. Red: fixing.
+#                       alone are replied, and a round that left a finding without a valid
+#                       answer (or a blocking one unfixed) is unresolved; all three go to
+#                       checking-after-fix. What a fix settled is not the fixer's to say: the
+#                       review of its head says how many blocking findings are open.
+#   checking-after-fix  CI after the fix. Green: merging, which sends a head no review saw to
+#                       its review. Red: fixing.
 #                       Red is a red head with its failed tests and their output read: a red head
 #                       whose output the CI adapter cannot read is looked at once more, then is
 #                       output-unavailable, a fault of the pipeline (the stay's detail says so),
@@ -75,14 +76,10 @@
 #                       or that commit with merges of the base alone on top (trust T2; the
 #                       merge adapter reads it from the item's record, and the merge records
 #                       it). Anything else is unreviewed: back to reviewing, for the diff since
-#                       that commit only (rule fix-diff-review, I112/I117: it converges): it
-#                       checks only that the fix answers the findings sent to it, and raises
-#                       nothing new. Approved: merging; what it notices is recorded and holds
-#                       nothing; which earlier findings it answered and which it left
-#                       unanswered is recorded (fix_diff), and holds nothing either (I118, the
-#                       lead's 06:16 decision). A security or data-loss problem the fix
-#                       introduced: unanswered-after-fix, a person decides. Never
-#                       a second fix round, never a verify round. conflict: fixing;
+#                       that commit only (rule fix-diff-review): whether the fix answers the
+#                       findings sent to it, and what blocking problem it introduced. No
+#                       blocking finding open: approved, merging; the rest is recorded and holds
+#                       nothing. Some open: the evidence below (SY-DEC-049). conflict: fixing;
 #                       moved (an older table's: the branch was brought up to date): CI after the
 #                       fix again, then merging.
 #                       Where the base requires a merge queue (sy-merge-queue-v2) the approved
@@ -98,6 +95,22 @@
 #                       it reads the queue state the observer saved and never enqueues (a head
 #                       an operator removed is no-progress). An App not granted merge_queues:
 #                       write is no-progress too, naming the grant; nothing is enqueued.
+#
+# Attempts (SY-DEC-049; owner, 2026-12-02: no count of rounds, turns or attempts stops a fix loop,
+# only evidence). After each fix, the review says how many findings of a blocking kind (its
+# review.blocking) are open. Fewer than before that fix is progress: fixing again, with every
+# open finding, and no person is asked. The same number or more, old findings or new, is
+# not-closer: the attempt is over, and so it is when a fix left the reviewed head as it was with
+# blocking findings open. The decision's attempt-over says what follows, with no person:
+#   again   the attempt ended with fewer open than the attempt before it, or is the first:
+#           restart. The pull request is closed with one line saying so, its branch is kept, and
+#           the item builds again from the base on a branch of its own, given every finding of the
+#           earlier attempts to design for and told to make a smaller change.
+#   stop    it ended with no fewer: withdraw. The slot is free, and one entry stands in the Inbox
+#           until an item that replaces it is admitted.
+# No finding is waived by this, and nothing merges with a blocking one open. A person's restart
+# (Start over) at any time does the same as again, with a new spec or without. An item admitted
+# before this keeps its table (tests/item_states_held.toml is the one before).
 #
 # Not by the table: a decision's operator answers (recheck, rebuild) lead where they always did,
 # so an operator who asks for them after the review gets checks and a review again; the table's
@@ -312,6 +325,12 @@
 #   always-person = { causes = [..] }
 #                                  on the decision state: a person answers these, whatever
 #                                  answers first (version 8: no-progress)
+#   attempt-over = { again = "..", stop = ".." }
+#                                  on the decision state a review's not-closer leads to: the
+#                                  answers it gives an attempt that ended without progress
+#                                  (above). again: restart, or an answer that ends the item or
+#                                  waits (escalate asks a person); stop: only one of the latter.
+#                                  A review that takes not-closer needs it, and it such a review
 #   auto-direct = [..]             on the decision state, rules level 10 (version = 10) only:
 #                                  outcomes the table answers direct itself, once per item,
 #                                  handing the fix the held review's findings whole when the
@@ -396,7 +415,7 @@ review = { blocking = ["security", "data-loss"] }
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", unanswered-after-fix = "decision", result-unreadable = "decision", repeat-finding = "decision", refused = "decision" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision", not-closer = "decision", result-unreadable = "decision", refused = "decision" }
 
 [states.fixing]
 owner = "executor"
@@ -404,7 +423,7 @@ history = true
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking-after-fix", replied = "checking-after-fix", no-change = "decision", checks-green = "reviewing", unresolved = "decision", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
+next = { fixed = "checking-after-fix", replied = "checking-after-fix", unresolved = "checking-after-fix", no-change = "decision", checks-green = "reviewing", stuck = "decision", unrelated-failure = "decision", capacity = "waiting", missing-dependency = "waiting", unrunnable = "decision" }
 
 [states.fixing-checks]
 owner = "executor"
@@ -469,42 +488,37 @@ next = { operational = "checking-after-fix" }
 [states.decision]
 decision = true
 owner = "decision-service"
-not-by-table = { outcomes = ["unknown-need", "no-progress", "stuck", "no-change", "unresolved", "unproven", "output-unavailable", "unrelated-failure", "unanswered-after-fix", "repeat-finding", "result-unreadable"], causes = ["no-progress", "output-unavailable"] }
+not-by-table = { outcomes = ["unknown-need", "no-progress", "stuck", "no-change", "unproven", "output-unavailable", "unrelated-failure", "result-unreadable"], causes = ["no-progress", "output-unavailable"] }
 always-person = { causes = ["no-progress", "output-unavailable"] }
+attempt-over = { again = "restart", stop = "withdraw" }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"
-next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "@fix", direct = "@fix", waive = "checking-after-fix", defer = "checking-after-fix", accept-out-of-scope = "checking-after-fix", change-spec = "@fix", re-scope = "@fix", relink = "@asked", restart = "building", add-to-set = "waiting", proceed = "admitted" }
+next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn", continue = "@asked", choose = "@fix", direct = "@fix", change-spec = "@fix", re-scope = "@fix", relink = "@asked", restart = "building", add-to-set = "waiting", proceed = "admitted" }
 
 # The answers a person may give a question, by its cause (D3; above the state table's own
 # answers). @fix: a person's words for the work go to the fix the review's findings go to once
 # the item had its review, and before it to the build (which continues the branch and goes on to
 # the checks and the review): never to a fix before the review, whose checks lead to the merge.
-# @asked: back to the state of the question. restart alone builds from the base again. requestItemChange refuses any other (422); who may give which is the decision
-# policy's, by role.
+# @asked: back to the state of the question. restart is Start over: every cause lists it, so a
+# person may end an attempt at any time. requestItemChange refuses any other (422); who may give
+# which is the decision policy's, by role.
 [states.decision.answers]
 unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
-unresolved = ["continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 no-change = ["recheck", "continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
 stuck = ["continue", "choose", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unrelated-failure = ["recheck", "continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
-unanswered = ["withdraw", "wait"]
-unknown-need = ["add-to-set", "re-scope", "proceed", "withdraw"]
-# A review of a fix's diff the rule fix-diff-review held: a person sends one more fix (direct),
-# accepts the head as reviewed (waive: the item goes to its checks and merges), or withdraws.
-unanswered-after-fix = ["direct", "waive", "change-spec", "re-scope", "restart", "withdraw", "wait"]
+unanswered = ["restart", "withdraw", "wait"]
+unknown-need = ["add-to-set", "re-scope", "proceed", "restart", "withdraw"]
+# An attempt that ended without progress, where a workspace's attempt-over asks a person.
+not-closer = ["restart", "withdraw", "wait"]
 request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 # A review Codex refused to do (its refusal's words are the question's reason, as data): the
 # decision's default answers resume, one more review of the same head, and a second refusal
 # straight after escalates to a person, who is offered these.
 refused = ["continue", "direct", "change-spec", "re-scope", "restart", "withdraw", "wait"]
-# A finding the review of a fix's diff raised again after two fix rounds (sy-repeat-finding-
-# redesign): on a table with no designer, a person decides, never by a third fix (no answer
-# here goes to @fix): build again from the base with the smallest change that closes the class
-# (restart), narrow the item by withdrawing it for a narrower one, or wait.
-repeat-finding = ["restart", "withdraw", "wait"]
 
 [states.escalated]
 owner = "person"

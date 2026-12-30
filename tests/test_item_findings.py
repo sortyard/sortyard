@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import pathlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -23,9 +24,12 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
+from sortyard.lane.jobs import result_line
+from sortyard.services import kernel
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
+from tests.runtime_harness import Service, drive, spec, world
 from tests.verify_table import verify_table
 
 A, B, C, D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
@@ -314,3 +318,110 @@ def test_the_item_view_reads_each_stays_pull_request_checks_and_review_verdict_a
     for s in stays:
         assert shown(s, "Verdict") == verdicts.get(s["sequence"]), s
     assert all(s["state"] == "reviewing" for s in stays if s["verdict"] is not None)
+
+
+# What each review finds, by item: the keys of its blocking findings, review by review, and
+# nothing once they are spent.
+REVIEWS = {
+    "CLOSER": [["a", "b", "c", "d", "e"], ["a", "f"]],
+    "ROUND": [["one"], ["two"], ["three"], ["four"]],
+}
+
+
+@requires_postgres
+def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_then_makes_room(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sy-two-rounds-then-start-over (SY-DEC-049), on the shipped table, through the service.
+
+    CASE 1, CLOSER: five blocking findings, then two, then none: it merges, no person asked.
+    CASE 2, ROUND: its one finding is answered and a new one found: the pull request is closed
+    with one line, its branch kept, and a second attempt builds from the base with both in its
+    brief. CASE 3: that one ends the same way, so the item is withdrawn, its slot goes to the
+    next item (AGAIN) and one Inbox entry stands. CASE 4, AGAIN: a person starts it over with a
+    changed spec."""
+    monkeypatch.setenv("SORTYARD_MERGE_GATE_ROUTES", "true")
+    left = {item: list(rounds) for item, rounds in REVIEWS.items()}
+
+    def ends(brief: dict[str, Any], text: str, status: int, agent: Any) -> Any:
+        if brief["mode"] == "review" and left.get(brief["item"]):
+            said = json.loads(result_line(text))
+            keys = left[brief["item"]].pop(0)
+            findings = [{"key": k, "text": f"{k} is lost", "kind": "data-loss"} for k in keys]
+            said = {"outcome": "findings", "head": said["head"], "finding": keys[0]}
+            text = json.dumps({**said, "findings": findings, "dropped": 0})
+        return text, status, agent
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions={"fix": "commit:repair.txt"}) as w:
+            w.ends = ends
+            service = Service(w)
+
+            def asks() -> list[dict[str, Any]]:
+                found: list[dict[str, Any]] = w.api.ws(
+                    "GET", "/projects/proj-a/asks", "operator"
+                ).body["asks"]
+                return found
+
+            def briefs(item: str, mode: str) -> list[dict[str, Any]]:
+                return [b for b in w.ran if (b["item"], b["mode"]) == (item, mode)]
+
+            try:
+                w.held.add("AGAIN")
+                for item in ("CLOSER", "ROUND", "AGAIN"):
+                    admitted = w.admit(item, needs=["secret:MODEL_API_KEY"])
+                    assert admitted.status == 201, admitted.body
+                ended = {"CLOSER": "merged", "ROUND": "withdrawn", "AGAIN": "building"}
+                await drive(w, service, lambda: w.states() == ended, "each item's end")
+                # CASE 4: at work in its first attempt, with no question open.
+                w.held.clear()
+                w.ci_held = True
+                await drive(w, service, lambda: w.states()["AGAIN"] == "checking", "the checks")
+                first = w.branch("AGAIN")
+                body = {"answer": "restart", "reason": "smaller", "outcome": "it counts to two"}
+                asked = w.api.ws("POST", "/items/AGAIN/requests", "operator", body)
+                assert asked.status == 202, asked.body
+                w.ci_held = False
+                await drive(w, service, lambda: w.states()["AGAIN"] == "merged", "the new spec")
+                closer = kernel.assemble(w.settings()).closer
+                assert closer is not None
+                for _ in range(2):  # a second pass says nothing twice
+                    await asyncio.to_thread(closer.run_pass)
+            finally:
+                await service.kill()
+
+            # CASE 1: each fix was handed every finding open, and nobody was asked.
+            handed = [[f["key"] for f in b["finding"]["findings"]] for b in briefs("CLOSER", "fix")]
+            assert handed == REVIEWS["CLOSER"]
+            assert not {"escalated", "decision"} & set(w.path("CLOSER"))
+
+            # CASE 2: the old pull request closed with one line, its branch kept; the new build
+            # from the base, on its own branch, with both findings.
+            build, again = briefs("ROUND", "build")
+            assert again["branch"] == f"{build['branch']}.2" and "earlier_attempts" not in build
+            (attempt,) = again["earlier_attempts"]
+            assert [f["key"] for f in attempt["findings"]] == ["one", "two"]
+            assert "one is lost" in again["text"] and "smaller change" in again["text"]
+            old, new = (w.repo.pull_of(b["branch"]) for b in (build, again))
+            assert not old.open and not old.merged
+            (line,) = old.comments
+            assert "\n" not in line and "starts over" in line
+            assert w.repo.refs[f"refs/heads/{build['branch']}"] == old.head
+
+            # CASE 3: withdrawn by the table with that as its reason, and one entry in the Inbox.
+            assert len(briefs("ROUND", "fix")) == 2 and "escalated" not in w.path("ROUND")
+            last = w.timeline("ROUND")[-1]["facts"]["decision"]
+            assert (last["answer"], last["source"]) == ("withdraw", "table"), last
+            assert not new.open and "no attempt came closer" in new.comments[0]
+            assert [(a["item_id"], a["stop_cause"]) for a in asks()] == [("ROUND", "not-closer")]
+
+            # CASE 4: its second build is of the changed spec, and its first pull request closed.
+            asked_of = briefs("AGAIN", "build")
+            assert [b["spec"]["outcome"] for b in asked_of] == [
+                spec()["outcome"],
+                "it counts to two",
+            ]
+            assert asked_of[1]["branch"] == f"{first}.2" == w.branch("AGAIN")
+            assert not w.repo.pull_of(first).open and w.repo.pull_of(f"{first}.2").merged
+
+    asyncio.run(scenario())

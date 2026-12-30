@@ -108,8 +108,9 @@ The observer polls the pull request's checks. Green → `reviewing`. Red → `fi
 
 **State:** `reviewing`. **Owner:** `reviewer` (the same launcher, review mode; on Pegasus the
 estate agent runs Codex). The review answers approved → `merging`, or findings → `fixing`. A later review of the same
-item reviews only the diff since the last one: after a fix round it may only approve or hold on
-the earlier findings ([`fix_diff_bounded`](../../src/sortyard/lane/worker.py#L1283)); commits
+item reviews only the diff since the last one: after a fix round, whether fewer blocking findings
+are open (else the attempt is over and the item starts over, [SY-DEC-049](../../DECISIONS.md);
+[`fix_diff_bounded`](../../src/sortyard/lane/worker.py#L1283)); commits
 after an approval get an ordinary verdict, which may raise new findings.
 The review's whole result is recovered from the termination message or the kept log, or the
 item goes to a person ([R9](doctrine.md#r9-no-finding-is-dropped)). Each finding may name the
@@ -135,7 +136,8 @@ Rounds are not counted (SY-DEC-034). They stop on evidence, by separate paths:
   `fixing` → `reviewing` with that head, carrying the green record (pull request, head, passed
   checks) a person-owned merge is matched against (sy-no-change-green-to-review; the
   executor's look reads the checks through the CI adapter, read only);
-- the fixer's `stuck`, an `unresolved` finding or an `unrelated-failure` → decision;
+- the fixer's `stuck` or an `unrelated-failure` → decision; an `unresolved` finding goes on to the
+  checks, and the review after them says what is open;
 - a recheck with no new head that fails again → decision with cause `no-progress`, not another
   fix round (#323; [`item_workflow`](../../src/sortyard/kernel/item.py#L1130));
 - the stay's limit → decision.

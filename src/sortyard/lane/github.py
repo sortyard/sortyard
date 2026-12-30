@@ -1169,7 +1169,12 @@ class BranchUnknown(Exception):
         self.item = item
 
 
-def branch_of(item: str, admission: int | None = None, pushed: str | None = None) -> str:
+def branch_of(
+    item: str,
+    admission: int | None = None,
+    pushed: str | None = None,
+    attempt: int | None = None,
+) -> str:
     """The branch an item's change is pushed to; its pull request is found by this name.
 
     `pushed`: the branch the item's own latest push record names (`ItemSpec.pushed`). An item
@@ -1180,7 +1185,12 @@ def branch_of(item: str, admission: int | None = None, pushed: str | None = None
     the branch of an earlier admission's pull request, merged or closed
     (sy-branch-reuse-after-merge). No item id holds `@` and none of the earlier names starts
     `sy/`, so no other item's branch, of now or of before, ever has that name. None: no
-    admission known (a test's stand-in), the one name there was before, `sortyard/<item>`."""
+    admission known (a test's stand-in), the one name there was before, `sortyard/<item>`.
+    `attempt`: an item that started over (SY-DEC-049, `ItemSpec.attempt`) is on that attempt's own
+    branch, `sy/<item>@a<admission>.<attempt>`, whatever an earlier one pushed: that one is kept
+    as it is, and its pull request closed."""
+    if attempt is not None and admission is not None:
+        return f"sy/{item}@a{admission}.{attempt}"
     if pushed == "":
         raise BranchUnknown(item)
     if pushed:

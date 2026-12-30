@@ -23,12 +23,13 @@ import pytest
 
 from sortyard import definitions
 from sortyard.api import handlers
-from sortyard.kernel import policy, states
+from sortyard.kernel import policy
 from tests.api_harness import WS, Api, FakeStarts, running_api
+from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
-TABLE = states.shipped_text()
+TABLE = HELD_TEXT  # with an `unresolved` question, as the tables items under way keep have
 POLICY = policy.shipped_text()
 TABLES = "/definitions/state-table"
 POLICIES = "/definitions/decision-policy"

@@ -154,7 +154,8 @@ def test_a_red_check_after_the_fix_goes_to_a_fix_that_must_commit() -> None:
     assert entered_on(fakes, "decision", "no-change")
 
 
-def test_an_unresolved_finding_goes_to_a_person() -> None:
+def test_an_unresolved_finding_is_judged_by_the_review_after_the_fix() -> None:
+    """No person is asked (SY-DEC-049), and nothing merges but what a later review approved."""
     fakes = Fakes(
         script={
             "checking": [green()],
@@ -167,8 +168,8 @@ def test_an_unresolved_finding_goes_to_a_person() -> None:
             ],
         }
     )
-    assert walk(fakes)[-2:] == ["decision", "escalated"]
-    assert entered_on(fakes, "decision", "unresolved")
+    assert walk(fakes)[-4:] == ["checking-after-fix", "reviewing", "merging", "merged"]
+    assert len(fakes.calls_for("reviewing")) == 2
 
 
 def test_a_build_is_built_without_a_proof_of_the_workers_and_checked_by_ci() -> None:

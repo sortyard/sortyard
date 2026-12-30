@@ -12,7 +12,11 @@ a link (sortyard.kernel.scheduler), so it would wait for ever, and a person reli
 or a replacement admitted) or withdraws it, which closes the ask. A blocker ended withdrawn is
 terminal and not in a merged state of its own pinned table (else the image's), as the scheduler
 reads merged; only a direct blocker counts, so what waits on a withdrawn item through another one
-waits on that one's ask. It names who is asked, from SY-DEC-028's workspace roles in `ROUTE`'s
+waits on that one's ask. An
+item the table withdrew because no attempt came closer to merging (cause `not-closer`,
+SY-DEC-049) asks once, from when it ended until an item admitted to replace it answers it: a
+person decides whether the work is worth asking for in another form. Each names who is asked,
+from SY-DEC-028's workspace roles in `ROUTE`'s
 order: the workspace's operator first, and once the ask has gone unanswered for `REROUTE` the next
 role (admin) as well. It carries its held count, how many items of its project not ended wait on it
 through blocked_by links, transitively (through any project's items), and their ids (`held`): what
@@ -38,11 +42,13 @@ from psycopg.rows import dict_row
 from sortyard.kernel import policy as policies
 from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER
 from sortyard.kernel.preflight import CAPACITY_NEED
-from sortyard.kernel.states import merged_states
+from sortyard.kernel.states import NOT_CLOSER, merged_states
 from sortyard.kernel.store import Conn, pins_ready
 
 #: The cause of the ask of a queued item whose blocker ended withdrawn.
 BLOCKER_WITHDRAWN = "blocker-withdrawn"
+# The cause of the ask of an item its table withdrew on evidence is the review outcome that ended
+# its last attempt (states.NOT_CLOSER).
 
 #: Who is asked, in order (SY-DEC-028's workspace roles).
 ROUTE = ("operator", "admin")
@@ -129,7 +135,9 @@ def held(conn: Conn, tenant: str, item: str) -> list[str]:
 #   is past the cleanup's grace, not when the item ended (the date the Event carries).
 # - a queued item with a direct blocker that ended withdrawn (terminal, not merged): opened
 #   when the first of them ended; it names them (`blockers`).
-# Each row carries its cause (`kind`: only the blocker ask has one of its own; the others' is
+# - an item its table withdrew as no attempt came closer to merging (SY-DEC-049), which no item
+#   replaces yet: opened when it ended.
+# Each row carries its cause (`kind`: the blocker ask and that one have their own; the others' is
 # their question's), the withdrawn blockers (none but for the blocker ask), and when its default
 # answer applies (`deadline`: a person's stay's own; none for a stay with no limit and the others).
 _OPEN = (
@@ -186,6 +194,18 @@ _OPEN = (
     "   AND i.state_kind = 'queue' AND b.state_kind = 'terminal'"
     "   AND NOT COALESCE(b.state = ANY({merged}), false)"
     " GROUP BY i.workspace_id, i.id, i.project_id"
+    " UNION ALL "
+    "SELECT i.id, i.title, i.state, i.reason, i.entered_at, i.entered_at,"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
+    "       %(not_closer)s, ARRAY[]::text[], false, NULL::timestamptz"
+    " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    " JOIN sortyard.event AS e ON e.id = r.event_id"
+    " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
+    "   AND i.state_kind = 'terminal' AND r.detail ->> 'rule' = %(not_closer)s"
+    "   AND e.doc -> 'facts' -> 'decision' ->> 'source' = 'table'"
+    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_spec AS n"
+    "                   WHERE n.workspace_id = i.workspace_id AND n.replaces = i.id)"
 )
 
 
@@ -203,6 +223,7 @@ def _values(tenant: str) -> dict[str, Any]:
         "capacity": CAPACITY_NEED,
         "merged": merged_states(),
         "withdrawn": BLOCKER_WITHDRAWN,
+        "not_closer": NOT_CLOSER,
     }
 
 

@@ -13,8 +13,12 @@ from __future__ import annotations
 import asyncio
 import pathlib
 
+import pytest
+
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
+
+pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep (SY-DEC-049)
 
 ENDED = {"merged", "escalated", "withdrawn"}
 

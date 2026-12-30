@@ -7324,3 +7324,42 @@ a build entry settles is listed as its open points; this record does not settle 
   SY-DEC-026, which is withdrawn. Other limits (results, logs, briefs) are not touched.
 - **To reverse:** a new record, owner-approved, that states the payoff of the rule it brings
   back.
+
+## SY-DEC-049 — An attempt ends on evidence, starts over smaller, and then makes room (2026-12-30)
+
+- **Context:** on 2026-12-29 the lead decided what follows a review of a fix that still finds
+  something (sy-two-rounds-then-start-over; the id is only a name, there is no limit of two).
+  Until then a finding raised again after two fix rounds went back to its designer
+  (`repeat-finding`, which counted rounds), and a security or data-loss finding open after the
+  fix was held for a person (`unanswered-after-fix`), so items waited for hours. The owner's rules
+  this follows: no count stops a fix loop, only evidence (2026-12-02), and safeguards are a
+  workflow's data, not code (2026-12-20).
+- **Choice:**
+  1. After each fix the review says which findings are open. Fewer of a blocking kind than before
+     that fix is progress: the next fix round goes on by itself with all of them. The same number
+     or more, old or new, is none: the attempt is over (`not-closer`, which the workflow gives, not
+     the reviewer). None open: the item merges. A fix that leaves the reviewed head as it was with
+     blocking findings open is no progress either.
+  2. The attempt's pull request is closed with one line that says so, its branch kept, and the
+     item builds again from the base on a branch of its own (`sy/<item>@a<admission>.<attempt>`).
+     That build is given the spec as it is now, every finding of the earlier attempts as data to
+     design for (R8), and the instruction to make a smaller change that has no room for them.
+  3. A later attempt that ends with no fewer blocking findings open than the one before it ended
+     with is withdrawn by the table with that as its reason. Its slot goes to the next item, and
+     one entry (`not-closer`) stands in the Inbox until an item that `replaces` it is admitted.
+  4. No finding is waived, and nothing merges with a blocking one open.
+  5. A person can start an item over at any time (`restart`), with a new `spec` or `outcome` or
+     without: the same as 2.
+  6. Both are data in the state table: the kinds that block (`review = { blocking = [...] }`) and
+     what follows (`attempt-over = { again = "restart", stop = "withdraw" }` on the decision). A
+     table that lists `not-closer` under `not-by-table` puts it to a person instead. No code holds
+     a number.
+  7. Items under way keep the table they began with, and what serves only those tables
+     (`unanswered-after-fix`, `repeat-finding`) stays in the code until none is left.
+- **Limit:** a report that was cut and cannot be recovered whole still goes to a person (R9), as
+  the number open is not known. So does a fixer that says it is `stuck`.
+- **Supersedes:** for items on a table with `attempt-over`, the hold of a review of a fix's diff
+  for a person (rule fix-diff-review, SY-DEC-043 amendment T2, and the part of R9's enforcement
+  that sends a grave finding open after the fix to a person) and the repeat-finding stop.
+- **To reverse:** adopt a table without `attempt-over` and `not-closer`
+  (`tests/item_states_held.toml` is the one before this), or a new record.

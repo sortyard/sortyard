@@ -45,6 +45,8 @@ from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive, world
 from tests.worker_harness import LANE
 
+pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep (SY-DEC-049)
+
 A, B, C = ("a" * 40, "b" * 40, "c" * 40)
 PERSON_ANSWERS = (
     "continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec",

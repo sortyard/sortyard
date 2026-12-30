@@ -10,11 +10,17 @@ out) and a time bound by risk tier, with the words its limit was recorded in.
 
 from __future__ import annotations
 
+import pathlib
 import re
 import tomllib
 from dataclasses import replace
 
 from sortyard.kernel.states import Limit, StateTable, load
+
+#: The table shipped before SY-DEC-049, byte for byte: a review of a fix's diff is held for a person
+#: (`unanswered-after-fix`) or sent back to the design (`repeat-finding`). Items under way keep
+#: it; the fixture `held_table` (tests/conftest.py) runs a test on it as the shipped one.
+HELD_TEXT = (pathlib.Path(__file__).parent / "item_states_held.toml").read_text()
 
 _REPEAT = re.compile(r'by = "repeat-finding"(, rounds = \d+)?')
 

@@ -30,7 +30,7 @@ from sortyard.kernel.states import (
 )
 from sortyard.kernel.states import errors as table_errors
 from tests.api_harness import running_api
-from tests.old_tables import old_table
+from tests.old_tables import HELD_TEXT, old_table
 from tests.pg import requires_postgres
 from tests.test_item_workflow import SILENT, Fakes, decided, kernel, one_timer, until
 
@@ -520,7 +520,7 @@ _ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
 
 
 def _auto(text: str | None = None) -> str:
-    text = shipped_text() if text is None else text
+    text = HELD_TEXT if text is None else text  # one whose review holds for a person
     return text.replace("\nversion = 9\n", "\nversion = 10\n").replace(
         _ALWAYS, _ALWAYS + AUTO_DIRECT
     )

@@ -141,6 +141,7 @@ export const ASK_CAUSES: Readonly<Record<string, string>> = {
   "result-unreadable": "The agent's result could not be read.",
   refused: "The reviewer refused to review this change.",
   "repeat-finding": "The same finding came back after two fixes.",
+  "not-closer": "Its fixes brought it no closer to merging, so it was withdrawn and its slot went to the next item.",
   "blocker-withdrawn": "An item this one waits on was withdrawn.",
   "needs-spec": "It needs a spec before it can be built.",
   infeasible: "The spec writer found it cannot be done as asked.",
@@ -164,6 +165,7 @@ export const causeWords = (cause: string): string =>
 export function questionWords(cause: string | null): string {
   if (cause === "unknown-need") return "Should it get what it needs, or do without?";
   if (cause === "blocker-withdrawn") return "What should it wait on now?";
+  if (cause === "not-closer") return "Is it worth asking for in another form?";
   if (cause === "needs-direction") return "Which direction should the design take?";
   return "How should it go on?";
 }
@@ -202,7 +204,7 @@ export const ANSWERS: Readonly<Record<string, AnswerWords>> = {
   "change-spec": answer("Change the spec", "the new spec text"),
   "re-scope": answer("Narrow the scope", "the narrower scope"),
   relink: answer("Change what it waits on", "item ids"),
-  restart: answer("Build again from the base", null, true),
+  restart: answer("Start over", null, true),
   withdraw: answer("Withdraw", "why", true),
   wait: answer("Wait"),
   recheck: answer("Run the checks again"),
@@ -298,6 +300,7 @@ const OUTCOMES: Readonly<Record<string, string>> = {
   "dependency-unavailable": "CI was not available.",
   approved: "The review approved the change.",
   findings: "The review has findings.",
+  "not-closer": "The last fix brought it no closer to merging: this attempt is over.",
   moved: "The change moved on, so it is looked at again.",
   fixed: "The findings were fixed.",
   replied: "The findings were answered without a change.",

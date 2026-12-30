@@ -26,6 +26,7 @@ from typing import Any
 
 from sortyard.kernel.states import (
     ADD_TO_SET_REQUEST,
+    RESTART,
     UNAGREED,
     UNKNOWN_NEED,
     StateTable,
@@ -72,8 +73,6 @@ REDESIGN = {
     "continue": "design-review again, of the same design",
     "direct": "designing again, with the person's words as direction; the rounds start again",
 }
-#: The answer that starts the item's branch again from its base.
-RESTART = "restart"
 _RULE_KEYS = frozenset({*MATCH_KEYS, "answer", "reverse"})
 #: The answer that asks for the item's checks again (sortyard.kernel.item.RECHECK).
 RECHECK = "recheck"
@@ -105,6 +104,8 @@ PERSON_ONLY_MARK = "person_only"
 #: The key a restart of a command carries when a person asks for it to start without the results of
 #: the try before (sy-command-restart-from-results): on the request, and on the stay it leads to.
 FRESH = "fresh"
+#: What a restart's request leaves on the stay it leads to beside the restart itself.
+RESTARTS_WITH = ("answered", FRESH, "input_version")
 
 
 def person_only(question: Mapping[str, Any]) -> bool:
@@ -237,12 +238,12 @@ def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
     request = question.get("request")
     if not isinstance(request, Mapping) or request.get("via") != CHECKED:
         return None
-    if answer == RESTART:  # a build from the base: the branch's work is discarded
-        fresh = {FRESH: True} if request.get(FRESH) is True else {}
+    if answer == RESTART:  # a build from the base: none of the branch's work goes on
+        brought = {k: request[k] for k in (FRESH, "input_version") if request.get(k) is not None}
         return {
             "answered": {"answer": answer, "request": request.get("id")},
             "restart": True,
-            **fresh,
+            **brought,
         }
     held: Mapping[str, Any] = _mapping(question.get("detail"))
     asked: Mapping[str, Any] = _mapping(held.get("question")) or held
