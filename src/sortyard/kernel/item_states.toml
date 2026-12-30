@@ -500,8 +500,8 @@ next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = 
 # answers). @fix: a person's words for the work go to the fix the review's findings go to once
 # the item had its review, and before it to the build (which continues the branch and goes on to
 # the checks and the review): never to a fix before the review, whose checks lead to the merge.
-# @asked: back to the state of the question. restart is Start over: every cause lists it, so a
-# person may end an attempt at any time. requestItemChange refuses any other (422); who may give
+# @asked: back to the state of the question. restart is Start over: every cause but
+# unknown-need (its work waits on the need) lists it, so a person may end an attempt at any time. requestItemChange refuses any other (422); who may give
 # which is the decision policy's, by role.
 [states.decision.answers]
 unproven = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
@@ -511,7 +511,7 @@ unrelated-failure = ["recheck", "continue", "direct", "change-spec", "re-scope",
 no-progress = ["direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 limit = ["continue", "direct", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]
 unanswered = ["restart", "withdraw", "wait"]
-unknown-need = ["add-to-set", "re-scope", "proceed", "restart", "withdraw"]
+unknown-need = ["add-to-set", "re-scope", "proceed", "withdraw"]
 # An attempt that ended without progress, where a workspace's attempt-over asks a person.
 not-closer = ["restart", "withdraw", "wait"]
 request = ["recheck", "change-spec", "re-scope", "relink", "restart", "withdraw", "wait"]

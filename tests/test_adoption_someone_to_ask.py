@@ -29,6 +29,8 @@ from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
+pytestmark = pytest.mark.usefixtures("held_table")  # the table items under way keep (SY-DEC-049)
+
 TABLE = HELD_TEXT  # with an `unresolved` question, as the tables items under way keep have
 POLICY = policy.shipped_text()
 TABLES = "/definitions/state-table"

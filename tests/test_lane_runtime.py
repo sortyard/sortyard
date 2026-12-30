@@ -1613,6 +1613,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         title="t",
         admission=None,
         pushed=None,
+        attempt=None,
     )
     monkeypatch.setattr(
         runtime,
@@ -1719,6 +1720,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
         title="t",
         admission=None,
         pushed=None,
+        attempt=None,
     )
     monkeypatch.setattr(
         runtime,
@@ -1914,6 +1916,7 @@ def test_a_built_head_gets_its_pull_request_or_the_stay_names_the_missing_one(
         title="t",
         admission=7,
         pushed=None,
+        attempt=None,
     )
     items = MagicMock()
     items.spec = lambda t, i: spec
@@ -1991,6 +1994,7 @@ def test_a_checking_limit_with_the_status_unread_still_finds_a_branch_with_no_pu
         title="t",
         admission=7,
         pushed=None,
+        attempt=None,
     )
     items = MagicMock()
     items.spec = lambda t, i: spec

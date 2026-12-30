@@ -1726,7 +1726,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if not requested:
                     detail["reason"] = question["detail"].get("reason")
                 recorded, last_verdict, reviewed, whole_review = None, None, False, False
-                history, handed, failed_on = [], [], None
+                handed, failed_on = [], None  # its rounds stay: the build is told of them
                 retries_used.clear()
             if gated and _scope_growth_waived(question, detail, answer, source):
                 # A person's waive at a scope-growth stop (sy-scope-waive-carries-to-merge),

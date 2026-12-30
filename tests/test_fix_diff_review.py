@@ -64,7 +64,7 @@ def with_auto_direct(text: str | None = None) -> str:
     )
 
 
-AUTO = with_auto_direct()
+AUTO = with_auto_direct(HELD_TEXT)
 
 
 @pytest.fixture

@@ -232,6 +232,7 @@ def delivered(api: Api, item: str, count: int) -> list[dict[str, Any]]:
     return got
 
 
+@pytest.mark.usefixtures("held_table")
 @requires_postgres
 def test_the_requests_of_an_item_show_when_they_were_delivered_and_picked_up() -> None:
     def body(api: Api, running: Running, control: Callable[[str], Any]) -> None:
