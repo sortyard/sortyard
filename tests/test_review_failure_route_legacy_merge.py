@@ -17,10 +17,11 @@ import pytest
 from sortyard import definitions
 from sortyard.kernel import states
 from tests.api_harness import Api, running_api
+from tests.old_tables import HELD_TEXT
 from tests.pg import requires_postgres
 
 BASE = "/definitions/state-table"
-SHIPPED = states.shipped_text()
+SHIPPED = HELD_TEXT  # whose decision still sends a waived hold on to the checks
 
 LEGACY_MERGE = """
 [states.legacy-merge]
