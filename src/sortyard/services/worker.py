@@ -556,11 +556,12 @@ def _verdict(
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
     found = _ordered(found, scope, repository, blocking)
-    kept = finding_keys.unique(list(found), ())  # inside the scope first, the blocking ones first
+    # Inside the scope first, the blocking ones first.
+    kept = finding_keys.unique(list(found), (), masked)
     # The whole result's findings: the same, in the same order, with texts up to WHOLE_TEXT_LIMIT
     # (the review's own words, not cut to fit a message), credential-shaped text masked.
     every = [_finding(f, WHOLE_TEXT_LIMIT, blocking) for f in findings]
-    every = finding_keys.unique(_ordered(every, scope, repository, blocking), ())
+    every = finding_keys.unique(_ordered(every, scope, repository, blocking), (), masked)
     # The whole result, every finding with its text up to TEXT_LIMIT, before any packing (the
     # lead, 12-08 10:52 AM ET: no finding is dropped silently, at any count). It is printed to
     # the Job's log (FULL_MARKER), which the kernel keeps; the termination message carries the
@@ -649,10 +650,10 @@ def _design_result(mode: str, answer: str, head: str) -> dict[str, Any]:
         result: dict[str, Any] = {"outcome": verdict, "head": head}
         for key in ("reason", "rule"):
             if isinstance(said.get(key), str):
-                result[key] = said[key][:TEXT_LIMIT]
+                result[key] = masked(said[key])[:TEXT_LIMIT]
         if isinstance(said.get("checked"), list):
             checked = [entry for entry in said["checked"][:20] if isinstance(entry, str)]
-            result["checked"] = [entry[:TEXT_LIMIT] for entry in checked]
+            result["checked"] = [masked(entry)[:TEXT_LIMIT] for entry in checked]
         return dict(masked(result))
     if isinstance(why := said.get("needs-direction"), str) and why.strip():
         return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
@@ -684,7 +685,7 @@ def _noncode_result(mode: str, answer: str, head: str) -> dict[str, Any]:
             raise WorkerError('the delivery review answer names no "delivery-review" verdict')
         result: dict[str, Any] = {"outcome": verdict, "head": head}
         if isinstance(said.get("reason"), str):
-            result["reason"] = said["reason"][:TEXT_LIMIT]
+            result["reason"] = masked(said["reason"])[:TEXT_LIMIT]
         return dict(masked(result))
     if isinstance(why := said.get("needs-direction"), str) and why.strip():
         return {"outcome": "needs-direction", "head": head, "reason": masked(why)[:TEXT_LIMIT]}
@@ -736,14 +737,14 @@ RULE = re.compile(r"R[0-9]{1,2}")
 
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
-    `limit` characters, and its kind when that is one that blocks a verify round, or a security
-    or data-loss one, which no scope sets aside (audit of 2026-12-07, S3)."""
+    `limit` characters, each masked first in its own form (R7), and its kind when that is one that
+    blocks a verify round, or a security or data-loss one, which no scope sets aside (audit of
+    2026-12-07, S3)."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
-    slug = finding_keys.slug(key)
-    if not slug or not isinstance(text, str) or not text.strip():
+    if not finding_keys.slug(key) or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept = {"key": slug, "text": text.strip()[:limit]}
+    kept = {"key": finding_keys.named(key, masked), "text": masked(text.strip())[:limit]}
     kind = finding.get("kind") if isinstance(finding, Mapping) else None
     if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
@@ -820,7 +821,7 @@ def _verified(
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
     found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
     found = _ordered(found, scope, repository, blocking_kinds)
-    for finding in finding_keys.unique(found, recorded):
+    for finding in finding_keys.unique(found, recorded, masked):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
     placed: list[dict[str, str]] = []
@@ -876,7 +877,7 @@ def _refused(answer: str, head: str) -> dict[str, Any]:
     reason = reason.replace("\x00", "") if isinstance(reason, str) else None  # jsonb takes none
     if not isinstance(reason, str) or not reason.strip():
         raise WorkerError(f"the agent command exited {REFUSED_STATUS} with no refused line")
-    return {"outcome": "refused", "head": head, "reason": reason.strip()[-REFUSED_REASON:]}
+    return {"outcome": "refused", "head": head, "reason": masked(reason.strip())[-REFUSED_REASON:]}
 
 
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
@@ -2212,7 +2213,7 @@ def _stuck(answer: str) -> str:
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
     )
-    return reason.strip()[:TEXT_LIMIT] if isinstance(reason, str) else ""
+    return masked(reason.strip())[:TEXT_LIMIT] if isinstance(reason, str) else ""
 
 
 # The one-pass workflow (SY-DEC-043): a fix's answer per finding, by code, and those that settle a
@@ -2334,7 +2335,7 @@ def _fixed_result(
         )
         codes.append(code)
         if reason:
-            reasons[str(n)] = reason[:TEXT_LIMIT]
+            reasons[str(n)] = masked(reason)[:TEXT_LIMIT]
         if finding.get("kind") in BLOCKING and kind not in SETTLED:
             unresolved.append(n)
     outcome = "unresolved" if unresolved else "fixed" if committed else "replied"
@@ -2367,7 +2368,7 @@ def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[
         reason = reason.strip() if isinstance(reason, str) else ""
         if said.get("answer") == UNRELATED and reason:
             codes.append(ANSWERS[UNRELATED])
-            reasons[str(n)] = reason[:TEXT_LIMIT]
+            reasons[str(n)] = masked(reason)[:TEXT_LIMIT]
         else:
             codes.append("-")
     if not reasons:

@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 
+from sortyard.redaction import masked
 from sortyard.services import worker as entry
 from tests.worker_harness import (
     TOKEN,
@@ -1590,6 +1591,13 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
         "x" * 80,
         "x" * 78 + "-2",
     ]
+    # A key is masked before it is a slug, and one its number would make read as a credential is
+    # numbered from what is left: each comes through the masked result as it is (R7, R9).
+    said = ["password=hunter2", "ghp_" + "A" * 36, "sk-" + "b" * 19, "sk-" + "b" * 19]
+    findings = [{"key": key, "text": "a"} for key in said]
+    full = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
+    keys = [f["key"] for f in full["findings"]]
+    assert keys == ["password", "finding", said[2], "finding-2"] == masked(keys)
     leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
     result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"

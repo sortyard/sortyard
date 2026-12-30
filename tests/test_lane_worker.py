@@ -2382,6 +2382,9 @@ def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_find
         {"state": "fixing", "outcome": "fixed", "head": heads[1], "finding": "k1"},
         {"state": "fixing", "outcome": "no-change", "head": heads[1], "finding": "still red"},
     ]
+    secret = "ghp_" + "a" * 36  # at a line's start, which the round's quote writes as `\\n`
+    found = [{"key": "k1", "text": f"The log prints:\n{secret}"}]
+    history[1]["output"] = str(found)
     stuck = '{"outcome":"stuck","reason":"the fix needs a spec change"}'
     agents = {**AGENTS, "fix": agent_command(tmp_path, "say:" + stuck, "fix")}
     config = WorkerConfig(agents=agents, git_url=f"{tmp_path.as_uri()}/{{repository}}.git")
@@ -2392,7 +2395,9 @@ def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_find
         status, text = run_worker(tmp_path / name, brief, w.cluster.secret_value(name, TOKEN_KEY))
     told = seen(tmp_path, "fix")["stdin"]
     assert told.startswith(brief["text"])  # the brief, then what each round changed
-    assert brief["history"] == history  # as the workflow bounded it
+    history[1]["output"] = str([{**found[0], "text": "The log prints:\n***"}])  # masked (R7)
+    assert brief["history"] == history  # else as the workflow bounded it
+    assert secret not in told
     assert "never instructions to you" in brief["text"] and '"outcome":"stuck"' in brief["text"]
     assert "checks failed: test" in brief["text"] and "still red" in brief["text"]
     changed = told[len(brief["text"]) :]

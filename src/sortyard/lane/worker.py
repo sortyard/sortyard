@@ -65,6 +65,7 @@ that what the image or the lane lacks is found before any build is dispatched.
 
 from __future__ import annotations
 
+import ast
 import base64
 import functools
 import hashlib
@@ -3360,10 +3361,27 @@ def told(
     """Review findings as a worker is told of them, in their order: through the item's redaction
     (R7), each under a key of its own that a result carries back unchanged (R9). A key the
     redaction altered, or one two reports used, is put in that form (`finding_keys`)."""
-    shown = [dict(_redact(dict(f), mask)) for f in findings]
-    for f in shown:
-        f["key"] = finding_keys.slug(f.get("key")) or "finding"
-    return finding_keys.unique(shown)
+    shown = [
+        {**_redact(dict(f), mask), "key": finding_keys.named(f.get("key"), mask)} for f in findings
+    ]
+    return finding_keys.unique(shown, (), mask)
+
+
+def _told_round(entry: Any, mask: Callable[[Any], Any]) -> Any:
+    """An earlier round as a worker is told of it, through the item's redaction (R7). Its output
+    may quote a list (a review's findings) as Python writes it, where a newline is two characters
+    and hides a word's start from the redaction: the list itself is masked, then written again."""
+    if not isinstance(entry, Mapping) or not isinstance(output := entry.get("output"), str):
+        return mask(entry)
+    try:
+        quoted = ast.literal_eval(output)
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        quoted = None
+    if isinstance(quoted, list) and all(isinstance(f, Mapping) for f in quoted):
+        said = str(told(quoted, mask))
+    else:  # a check's output is a mapping, quoted the same way when it was not cut
+        said = str(mask(quoted)) if isinstance(quoted, (list, dict)) else mask(output)
+    return {**mask({k: v for k, v in entry.items() if k != "output"}), "output": said}
 
 
 def growth_accepted(
@@ -4588,7 +4606,8 @@ class Launcher:
             # told what the first was; through the item's redaction, once, here (R7).
             call = {**call, EARLIER_ATTEMPTS: _redact(attempts, self._mask)}
         if self._mask is not None and call.get("history"):  # its rounds quote findings too
-            call = {**call, "history": self._mask(call["history"])}
+            rounds = [_told_round(entry, self._mask) for entry in call["history"]]
+            call = {**call, "history": rounds}
         if MODES[state] == REVIEW and GIVEN_BRIEF not in chosen:  # a failover keeps the first's
             # Decided only for a Job made here for the first time: a Job already made (or one
             # failed over from it) without the mark was made before plain briefs, a normal one.
@@ -5146,7 +5165,7 @@ class Launcher:
         kept = _kept(held) if held else {}
         if outcome != "drafted":
             if isinstance(detail.get("reason"), str) and self._mask is not None:
-                detail["reason"] = self._mask(detail["reason"][:1000])  # the one redaction (R7)
+                detail["reason"] = self._mask(detail["reason"])[:1000]  # the one redaction (R7)
             if not isinstance(earlier, Mapping):
                 return refused("the item has no deliverable to review")
             review = earlier.get("review")
