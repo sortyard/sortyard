@@ -338,6 +338,14 @@ class World:
         assert all(token not in ledger for token in self.fake.minted())
 
 
+def _actions_operational(url: str = "", timeout: float = 0.0) -> bool | None:
+    """GitHub Actions is up: the real status page is not asked, or a test would fail with it."""
+    return False
+
+
+setattr(kernel, "github_actions_outage", _actions_operational)  # noqa: B010 (not an exported name)
+
+
 class Service:
     """The kernel service as its console script runs it (`kernel.serve`), in this process.
 

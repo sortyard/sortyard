@@ -484,8 +484,8 @@ def _unpacked(line: str) -> str | None:
 # repository's may not, so the agent runs it against both).
 LOCAL_TESTS = (
     "run the project's tests here (never a deployed environment; for Postgres 16 and helm run "
-    "`estate-ci-services start` first; docker is not available). That is your own practice, not "
-    "the evidence."
+    "`estate-ci-services start` first, in the same command as the tests, and leave no loop running "
+    "for it; docker is not available). That is your own practice, not the evidence."
 )
 # Tests do not pile up (sy-tests-do-not-pile-up; the lead, 2026-12-27): the flow's existing test
 # comes first, and the repository's own rules on tests, as its base has them, win.

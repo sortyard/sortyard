@@ -2635,6 +2635,7 @@ def test_one_pass_briefs_say_the_evidence_is_ci_and_ask_a_fix_for_an_answer_per_
         "1. Build",
         "2. Test",
         "never a deployed environment",
+        "in the same command as the tests, and leave no loop running for it",
         "3. See that a test holds the item's outcome: look first for the test the repository",
         "say so in your answer and write none",
         "by one case at most; write a new test file only when the flow is new",
