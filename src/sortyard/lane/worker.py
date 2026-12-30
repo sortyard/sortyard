@@ -2089,6 +2089,9 @@ def filed_finding(filed: Mapping[str, Any] | None) -> list[str]:
 PLAIN_BRIEF, PLAIN = "plain_brief", "plain"
 # The brief a review Job was given, on its choice annotation (`CHOSEN`): `plain` or `review`.
 GIVEN_BRIEF, REVIEW_BRIEF = "brief_given", "review"
+# The keys a review Job knows the earlier findings by, on the same annotation: a digest of them
+# (`_keys_digest`), as the redaction that made them may have changed by the time it ends.
+KEYS_GIVEN = "keys_given"
 # What a plain retry's stay detail keeps for its brief: its head, the blocking kinds and the
 # outcomes it takes; never earlier findings, a fix's diff or scope growth.
 PLAIN_KEEPS = frozenset({"head", "blocking", "outcomes"})
@@ -3367,6 +3370,11 @@ def told(
     return finding_keys.unique(shown, (), mask)
 
 
+def _keys_digest(found: Sequence[Mapping[str, Any]]) -> str:
+    """The keys of `found` (`told`), in their order, as a review Job's choice keeps them."""
+    return hashlib.sha256(json.dumps([f["key"] for f in found]).encode()).hexdigest()
+
+
 def _told_round(entry: Any, mask: Callable[[Any], Any]) -> Any:
     """An earlier round as a worker is told of it, through the item's redaction (R7). Its output
     may quote a list (a review's findings) as Python writes it, where a newline is two characters
@@ -3533,6 +3541,23 @@ def _unreadable(stay: Payload, head: Any, reason: str) -> Payload:
     # or table answers it, so the item never goes on (to a fix) without the review's findings.
     detail = {"head": head, "reason": reason, policies.PERSON_ONLY_MARK: True}
     return {"outcome": outcome, "detail": detail}
+
+
+def _keys_unknown(
+    stay: Payload, name: str, reply: Payload | None, found: Sequence[Mapping[str, Any]]
+) -> Payload:
+    """A review of a fix whose report names findings by keys that cannot be matched to the
+    `found` it was told of (`Launcher._as_told`): a person's, with all of them (R9)."""
+    said = (reply or {}).get("detail") or {}
+    held = _unreadable(
+        stay,
+        said.get("head"),
+        f"which earlier findings the review Job {name} raised again cannot be told: the keys it"
+        " was given are not known any more. All are listed as open; a person decides",
+    )
+    held["detail"]["findings"] = [*(dict(f) for f in found), *(said.get("findings") or [])]
+    held["detail"]["noticed"] = list(said.get("noticed") or [])
+    return held
 
 
 def unreadable_result(state: str, message: str, stay: Payload, name: str) -> Payload | None:
@@ -4600,6 +4625,9 @@ class Launcher:
                 if self._mask is not None and isinstance(detail.get("finding"), str):
                     detail["finding"] = self._mask(detail["finding"])  # the first one's key
                 call = {**call, "detail": detail}
+        if self._mask is not None and isinstance(detail.get("output"), (str, dict, list)):
+            detail["output"] = self._mask(detail["output"])  # a check's, in its own form
+            call = {**call, "detail": detail}
         building = MODES[state] == BUILD and self._earlier_attempts is not None
         if building and (attempts := self._earlier_attempts(tenant, item)):  # type: ignore[misc]
             # Read from the item's record for every build Job, so one failed over in place is
@@ -4608,6 +4636,8 @@ class Launcher:
         if self._mask is not None and call.get("history"):  # its rounds quote findings too
             rounds = [_told_round(entry, self._mask) for entry in call["history"]]
             call = {**call, "history": rounds}
+        if MODES[state] == REVIEW:  # this Job's own, a failover's too: its brief is made here
+            chosen[KEYS_GIVEN] = _keys_digest(self._open_findings(tenant, item))
         if MODES[state] == REVIEW and GIVEN_BRIEF not in chosen:  # a failover keeps the first's
             # Decided only for a Job made here for the first time: a Job already made (or one
             # failed over from it) without the mark was made before plain briefs, a normal one.
@@ -5392,10 +5422,16 @@ class Launcher:
                 # the rule (R9): a security or data-loss finding, or a report cut to fit, is put
                 # to a person before its growth is judged, never sent to another fix.
                 if found or self._accepted_scope(tenant, item):
+                    if (known := self._as_told(tenant, item, name, reply, found)) is None:
+                        return _keys_unknown(stay, name, reply, found)
+                    reply = known
                     bounded = fix_diff_bounded(reply, found, takes, _blocks(detail))
                     again = None
                     if found:
-                        rounds = self._fix_rounds(tenant, item) if self._fix_rounds else []
+                        rounds = [
+                            {**r, "findings": told(r.get("findings") or [], self._mask)}
+                            for r in (self._fix_rounds(tenant, item) if self._fix_rounds else [])
+                        ]
                         again = repeat_finding(reply, rounds, takes, bounded, self._mask)
                     grown = self._scope_growth(tenant, item) if self._scope_growth else []
                     reply = again or growth_accepted(bounded, grown, accepted, takes)
@@ -5409,6 +5445,46 @@ class Launcher:
         judging of its reply see the same keys."""
         found = self._last_findings(tenant, item) if self._last_findings else []
         return told(found, self._mask)
+
+    def _as_told(
+        self,
+        tenant: str,
+        item: str,
+        name: str,
+        reply: Payload | None,
+        found: Sequence[Mapping[str, Any]],
+    ) -> Payload | None:
+        """The review Job `name`'s reply with each earlier finding it raises again under its key
+        in `found` (`_open_findings`), or None when which one it means is not known (R9). A Job
+        whose choice holds the digest of these keys was given them. One with another digest was
+        given keys no one can make again. One with none is of a release before the digest, which
+        gave the keys as recorded; its report may have been masked since."""
+        detail = dict((reply or {}).get("detail") or {})
+        parts = {
+            part: [f for f in detail[part] if isinstance(f, Mapping)]
+            for part in ("findings", "noticed")
+            if isinstance(detail.get(part), list)
+        }
+        raised = {str(f.get("key")) for listed in parts.values() for f in listed}
+        if reply is None or not raised or not found:
+            return reply
+        held = self._jobs.get(name)
+        given = _kept(held).get(KEYS_GIVEN) if held else None
+        if given is not None:
+            return reply if given == _keys_digest(found) else None
+        recorded = self._last_findings(tenant, item) if self._last_findings else []
+        names: dict[str, set[str]] = {}
+        for was, now in zip(recorded, found, strict=True):
+            for key in (was["key"], _redact(was["key"], self._mask), now["key"]):
+                names.setdefault(str(key), set()).add(now["key"])
+        if any(len(names.get(key, ())) > 1 for key in raised):
+            return None
+        for part, listed in parts.items():
+            detail[part] = [
+                {**f, "key": min(names[key])} if (key := str(f.get("key"))) in names else f
+                for f in listed
+            ]
+        return {**reply, "detail": detail}
 
     def _accepted_scope(self, tenant: str, item: str) -> bool:
         """Whether the item's last verdict is a person's acceptance at a scope-growth stop."""

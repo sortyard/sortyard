@@ -7343,7 +7343,8 @@ a build entry settles is listed as its open points; this record does not settle 
      What the plain retry of a refused review finds is no count: it is kept, and the full review
      that follows it is handed it. Findings reach a brief masked in their own form, before they
      are quoted, made a key or cut, each under a key of its own that a masked result carries back
-     unchanged, so one said to be open keeps the kind it had (R7, R9).
+     unchanged, so one said to be open keeps the kind it had (R7, R9). A review Job keeps a digest
+     of the keys it was given; a report whose keys cannot be matched to them is a person's.
   2. The attempt's pull request is closed with one line that says so, its branch kept, and the
      item builds again from the base on a branch of its own (`sy/<item>@a<admission>.<attempt>`).
      That build is given the spec as it is now, every finding of the earlier attempts as data to

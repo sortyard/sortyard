@@ -3496,6 +3496,24 @@ def test_a_review_jobs_result_is_judged_by_the_brief_it_was_given_not_the_record
         assert answered is not None and answered["outcome"] == "approved", answered
         verified = launcher.observe(verify)
         assert verified is not None and verified["detail"]["fixed"] == "1", verified
+        # A Job of the release before gave the reviewer the recorded key, which the redaction now
+        # tells otherwise: raised again with no kind, it is still the security finding (R9).
+        key = "sk-" + "b" * 24
+        w.verdicts["ITEM-4"], refused["ITEM-4"] = "cd" * 20, None
+        launcher._last_findings = lambda tenant, item: [{**earlier[0], "key": key}]
+        older = call("ITEM-4", "reviewing", 6, detail={"head": HEAD, "outcomes": takes})
+        launcher.launch(older)
+        name = job_name(TENANT, "ITEM-4", 6)
+        with w.cluster._lock:
+            notes = w.cluster.objects[("job", name)]["metadata"]["annotations"]
+            chosen = json.loads(notes[CHOSEN])
+            chosen.pop("keys_given", None)
+            notes[CHOSEN] = json.dumps(chosen)
+        again = [{"key": key, "text": "still logged"}]
+        w.cluster.finish(name, result("findings", finding=key, findings=again, dropped=0))
+        held = launcher.observe(older)
+        assert held is not None and held["outcome"] == "unanswered-after-fix", held
+        assert held["detail"]["findings"][0]["kind"] == "security", held
 
 
 def test_a_plain_retrys_findings_go_on_as_a_first_reviews_do_or_join_the_open_ones() -> None:
