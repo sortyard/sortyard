@@ -430,7 +430,12 @@ def test_an_attempt_goes_on_while_fixes_bring_it_closer_and_else_starts_over_the
                 admit("CLOSER", "ROUND", "AGAIN")
                 freed = {"CLOSER": "reviewing", "ROUND": "withdrawn", "AGAIN": "building"}
                 freed["LEGACY"] = "withdrawn"
-                await drive(w, service, lambda: w.states() == freed, "ROUND's slot for AGAIN")
+
+                def settled() -> bool:  # as awaited, or ROUND put to a person: it waits for good
+                    return w.states() == freed or w.states()["ROUND"] == "escalated"
+
+                await drive(w, service, settled, "ROUND's slot for AGAIN")
+                assert w.states() == freed
                 w.held.discard("CLOSER:review")
                 await drive(w, service, lambda: w.states()["CLOSER"] == "merged", "its merge")
                 # CASE 4: at work in its first attempt, with no question open.
@@ -506,7 +511,9 @@ def test_a_retrys_finding_under_a_key_used_before_stays_open_and_no_brief_holds_
             try:
                 admitted = w.admit("AGAIN", needs=["secret:MODEL_API_KEY"])
                 assert admitted.status == 201, admitted.body
-                await drive(w, service, lambda: w.states().get("AGAIN") == "merged", "its merge")
+                ended = ("merged", "escalated", "withdrawn")
+                await drive(w, service, lambda: w.states().get("AGAIN") in ended, "its end")
+                assert w.states()["AGAIN"] == "merged"
             finally:
                 await service.kill()
             assert [b["mode"] for b in w.ran] == [
