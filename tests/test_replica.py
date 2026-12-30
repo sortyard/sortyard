@@ -22,6 +22,7 @@ hold the parts that need no cluster.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import json
@@ -54,6 +55,7 @@ from tests.api_harness import running_api
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import APP_ID, KEY, PEM
 from tests.pg import requires_postgres
+from tests.runtime_harness import World, world
 from tests.worker_harness import DIGEST, run_worker
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -100,7 +102,7 @@ def bare_path(tmp_path: pathlib.Path, stubs: dict[str, str] | None = None) -> st
 
 
 def run_script(
-    path: str, *args: str, extra: dict[str, str] | None = None
+    path: str, *args: str, extra: dict[str, str] | None = None, timeout: float = 60
 ) -> subprocess.CompletedProcess[str]:
     # BASH_ENV would let a startup file put the real tools back on PATH.
     replica = ("SORTYARD_IMAGE", "SORTYARD_REPLICA_WORKER_IMAGE", "SORTYARD_REPLICA_CONTEXT")
@@ -110,7 +112,7 @@ def run_script(
         env={**env, "PATH": path, **(extra or {})},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout,
     )
 
 
@@ -867,18 +869,20 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     assert capsys.readouterr().out.startswith("404 ")
 
 
-# The cluster `up` drives, as its kubectl, kind, docker, helm and curl show it. What the console
-# rests on is real: namespaces keep the labels they are made with, `port-forward` binds the port
-# asked for (or fails as kubectl does) and relays to the API until it is killed, and the API pod's
-# `sortyard-api` and scripts run here, on that API's database. The rest of the boot is canned.
+# The cluster `up` drives, as its kubectl, kind, docker, helm and curl show it: the tools and the
+# cluster are played, nothing of Sortyard's is. Namespaces keep the labels they are made with;
+# `port-forward` binds the port asked for (or fails as kubectl does) and relays to the API or the
+# fake GitHub until it is killed; `exec` runs the API pod's `sortyard-api` and scripts as they are
+# and asks the replica's database itself; the kernel pod is the `sortyard-kernel` process
+# `Replica` keeps running, and deleting it ends that process; the worker Jobs are those the
+# kernel made. The images, the rollouts and the engine server's own tables are canned.
 CLUSTER_STUB = r"""
 import os, sys  # the rest where it is used: `up` starts this some hundred times
 
 tool, args = sys.argv[1], sys.argv[2:]
 said = " ".join(args)
 here = os.environ["STUB_DIR"]
-api_port = int(os.environ["SORTYARD_API_PORT"])
-spaces, killed, made = (f"{here}/{n}" for n in ("namespaces.json", "kernel-killed", "cluster"))
+spaces, made = (f"{here}/{name}" for name in ("namespaces.json", "cluster"))
 with open(f"{here}/calls.log", "a") as log:
     print(tool, said, file=log)
 
@@ -906,6 +910,8 @@ def port_forward():
     import socket, threading
 
     local = int(args[-1].split(":")[0] or 0)
+    github = "svc/sortyard-fake-github" in args
+    port = int(os.environ["STUB_GITHUB_PORT" if github else "SORTYARD_API_PORT"])
     door = socket.socket()
     door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -921,7 +927,7 @@ def port_forward():
         print(os.getpid(), file=pids)
     print(f"Forwarding from 127.0.0.1:{door.getsockname()[1]} -> 8080", flush=True)
     while True:
-        near, far = door.accept()[0], socket.create_connection(("127.0.0.1", api_port))
+        near, far = door.accept()[0], socket.create_connection(("127.0.0.1", port))
         for pair in ((near, far), (far, near)):
             threading.Thread(target=relay, args=pair, daemon=True).start()
 
@@ -945,33 +951,63 @@ def namespace():
     keep({given["name"]: given["labels"]} | known())
 
 
-def sql(query):
-    if "coalesce(state" in query:
-        return "building" if "-b'" in query and not os.path.exists(killed) else "merged"
-    if "push" in query or "run_binding" in query:
-        return "0"
-    return "2" if "executions_visibility" in query else "1"
+def psql():
+    database, query = args[-3], args[-1]
+    if database == "sortyard":
+        name = os.environ["SORTYARD_DATABASE_NAME"]
+        os.execvp("psql", ["psql", "-X", "-q", "-tA", name, "-c", query])
+    if database == "temporal":
+        return "1.0"  # the schema version of the engine server's own database
+    # The item workflows named, counted by the engine itself: this one keeps no Postgres.
+    return python(COUNT_WORKFLOWS, *query.split("'")[1::2])
+
+
+COUNT_WORKFLOWS = '''
+import asyncio, os, sys
+from sortyard.engine import Engine
+
+async def main():
+    engine = await Engine.connect(os.environ["SORTYARD_ENGINE_TARGET"])
+    print(len([await engine.recorded(workflow) for workflow in sys.argv[1:]]))
+
+asyncio.run(main())
+'''
+
+
+def python(script, *rest):
+    import subprocess
+
+    sys.exit(subprocess.run([sys.executable, "-", *rest], input=script, text=True).returncode)
+
+
+def worker_jobs():
+    import json
+    from urllib.request import Request, urlopen
+
+    space = os.environ["SORTYARD_JOBS_NAMESPACE"]
+    url = f"{os.environ['SORTYARD_KUBE_URL']}/apis/batch/v1/namespaces/{space}/jobs"
+    token = open(os.environ["SORTYARD_KUBE_TOKEN_FILE"]).read().strip()
+    asked = Request(
+        f"{url}?labelSelector={args[args.index('--selector') + 1]}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urlopen(asked, timeout=10) as response:
+        jobs = json.load(response)["items"]
+    return "\n".join(str(job["status"].get("active", "")) for job in jobs)
 
 
 def kubectl():
     if "port-forward" in args:
         return port_forward()
     if "psql" in args:
-        return sql(args[-1])
+        return psql()
     if "sortyard-api" in args:
         command = ["-m", "sortyard.services.api", *args[args.index("sortyard-api") + 1 :]]
         os.execv(sys.executable, [sys.executable, *command])
     if "python" in args:
-        script, rest = sys.stdin.read(), args[args.index("python") + 2 :]
-        if rest and rest[0].endswith("/item-projects"):  # replica/read.py, as it is
-            import subprocess
-
-            read = subprocess.run([sys.executable, "-", *rest], input=script, text=True)
-            sys.exit(read.returncode)
-        if rest and rest[0].startswith("replica-"):  # replica/admit.py: a new item to delete under
-            if os.path.exists(killed):
-                os.remove(killed)
-        return '200 {"state": "merged", "runs": {"state": "checking"}}' if rest else "it answered"
+        return python(sys.stdin.read(), *args[args.index("python") + 2 :])
+    if "jobs" in args:
+        return worker_jobs()
     if "namespace" in args or args[-3:] == ["create", "-f", "-"] or "--local" in args:
         return namespace()
     if args[-3:] == ["apply", "-f", "-"] or "--from-file=" in said or "--server-side" in args:
@@ -979,12 +1015,15 @@ def kubectl():
         if given.startswith('{"name"'):
             keep({given.split('"')[3]: {}} | known())
         return "{}"
-    if "delete" in args and "pod/kernel-1" in args:
-        return open(killed, "w").close()
-    if args[-1] == "pod/kernel-1" and os.path.exists(killed):
-        sys.exit(1)
-    if "pods" in args:
-        return "pod/kernel-2" if os.path.exists(killed) else "pod/kernel-1"
+    if "pods" in args or "pod/kernel-" in said:
+        pod, pid = open(f"{here}/kernel-pod").read().split()
+        if "pods" in args:
+            return pod
+        if pod not in args:
+            sys.exit("Error from server (NotFound): pods not found")
+        if "delete" in args:
+            os.kill(int(pid), 15)  # as the kubelet ends a deleted pod
+        return pod
     return "Client Version: v1.31.4" if "version" in args else "1"
 
 
@@ -997,8 +1036,6 @@ def kind():
 
 
 def curl():
-    if "/_fake/" in args[-1]:
-        return '{"merged": true, "pushed": true, "violations": [], "pushes": 2}'
     from urllib.request import urlopen
 
     with urlopen(args[-1], timeout=10) as response:
@@ -1016,26 +1053,83 @@ print(answers[tool]() or "")
 """
 
 
+class Replica:
+    """What runs behind the stubbed tools: Sortyard as it is, on the world of the lane runtime
+    tests (tests/runtime_harness.py: the API, the engine and a cluster whose Jobs run the real
+    worker), with the replica's own lane, scripted agent and fake GitHub."""
+
+    def __init__(self, w: World, github: tuple[str, Any]) -> None:
+        self.world, (self.github, host) = w, github
+        # The fake GitHub `up` deploys is this world's; it runs no checks, as the lane has none.
+        w.fake, w.repo, w.bare = host.fake, host.repos[REPOSITORY], host.bare(REPOSITORY)
+        w.ci_held = True
+        w.env["SORTYARD_GITHUB_API_URL"] = self.github
+        w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.05"
+        script = json.dumps([sys.executable, str(REPLICA / "worker" / "agent.py")])[:-1]
+        (w.root / "worker.toml").write_text(
+            f'git-url = "{self.github}/git/{{repository}}.git"\n[agents]\n'
+            + "".join(f'{mode} = {script}, "{mode}"]\n' for mode in ("build", "fix", "review"))
+        )
+        self.pods = 0
+        self.survived: set[str] = set()  # the items there when a kernel pod was deleted
+
+    def items(self) -> set[str]:
+        with self.world.connect() as conn:
+            query = "SELECT id FROM sortyard.item WHERE workspace_id = 'ws-replica-lane'"
+            return {row[0] for row in conn.execute(query)}
+
+    def start_kernel(self) -> subprocess.Popen[bytes]:
+        self.pods += 1
+        with (self.world.root / "kernel.log").open("ab") as log:
+            kernel_pod = subprocess.Popen(
+                [sys.executable, "-m", "sortyard.services.kernel"],
+                env={**os.environ, **self.world.env},
+                stdout=log,
+                stderr=log,
+            )
+        named = self.world.root / "kernel-pod.new"
+        named.write_text(f"pod/kernel-{self.pods} {kernel_pod.pid}")
+        named.replace(self.world.root / "kernel-pod")
+        return kernel_pod
+
+    async def run_until(self, done: asyncio.Future[None]) -> None:
+        """The cluster at work: a deleted kernel pod is replaced and the Jobs' pods run, but the
+        build of each second item (`-b`) lasts until the kernel pod is deleted under it."""
+        kernel_pod = self.start_kernel()
+        try:
+            while not done.done():
+                if (ended := kernel_pod.poll()) is not None:
+                    said = (self.world.root / "kernel.log").read_text()
+                    assert ended == 0, said
+                    self.survived |= self.items()
+                    kernel_pod = self.start_kernel()
+                self.world.held = {i for i in self.items() - self.survived if i.endswith("-b")}
+                await self.world.turn()
+                await asyncio.sleep(0.05)
+        finally:
+            kernel_pod.kill()
+            kernel_pod.wait(30)
+
+
 @requires_postgres
 def test_up_ends_with_an_address_and_a_token_that_sign_in_and_no_other_replica_gets_one(
-    api: Any, tmp_path: pathlib.Path
+    github: tuple[str, Any], tmp_path: pathlib.Path
 ) -> None:
     """A stranger's way into the console: `replica.sh up` ends with an address and a token, and
     once it has returned that token, sent to that address, is a session of the replica's
-    operator, though another service has port 8080. In a CI run no token is written, and for a
-    replica in an existing cluster `console` refuses, also when that cluster has the name and
-    namespace of the default one; no token is then issued at all."""
+    operator, though another service has port 8080. `replica.sh console`, run by itself on that
+    replica, gives a new token and an address that do the same. The items `up` sees merged on the
+    way are merged by the real kernel, the second across the end of its pod. In a CI run no token
+    is written, and for a replica in an existing cluster `console` refuses, also when that cluster
+    has the name and namespace of the default one; no token is then issued at all."""
     (tmp_path / "cluster.py").write_text(CLUSTER_STUB)
     stub = f'exec {sys.executable} -S {tmp_path}/cluster.py "${{0##*/}}" "$@"'
     path = bare_path(tmp_path, {tool: stub for tool in TOOLS})
     log = tmp_path / "calls.log"
-    dbname = dict(part.split("=", 1) for part in api.conninfo.split())["dbname"]
     env = {
+        "STUB_GITHUB_PORT": github[0].rsplit(":", 1)[1],
         "STUB_DIR": str(tmp_path),
-        "SORTYARD_API_PORT": api.base.rsplit(":", 1)[1],
-        "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
-        "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),
-        "SORTYARD_DATABASE_NAME": dbname,
+        "SORTYARD_REPLICA_TIMEOUT": "120",  # each wait ends before `run_script` gives up
         # A cluster name of this run's own: the script ends that replica's old port-forward.
         "SORTYARD_REPLICA_CLUSTER": tmp_path.name,
         "CI": "",
@@ -1044,43 +1138,63 @@ def test_up_ends_with_an_address_and_a_token_that_sign_in_and_no_other_replica_g
 
     def refused(command: str, **extra: str) -> subprocess.CompletedProcess[str]:
         log.write_text("")
-        proc = run_script(path, command, extra={**env, **extra})
+        proc = run_script(path, command, extra={**env, **extra}, timeout=180)
         out = proc.stdout + proc.stderr
         assert "no console token was issued" in out and "token:" not in out, out
         assert "sy_" not in out and "--issue-operator-token" not in log.read_text(), out
         return proc
 
-    with socket.socket() as other:
-        with contextlib.suppress(OSError):  # taken already: then it is another's all the same
-            other.bind(("127.0.0.1", 8080))
-            other.listen()
-        try:
-            proc = run_script(path, "up", extra=env)
-            assert proc.returncode == 0, proc.stdout + proc.stderr
-            address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
-            token = re.search(r"token: +(\S+)\n", proc.stdout)
-            assert address and token and "To sign in" in proc.stdout, proc.stdout
-            request = urllib.request.Request(
-                f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
-            )
-            with urllib.request.urlopen(request, timeout=10) as response:
-                session = json.load(response)
-            assert (session["workspace_id"], session["role"]) == ("ws-replica-lane", "operator")
+    def signed_in(command: str) -> str:
+        """The token `command` printed, once it signed in at the address it printed."""
+        proc = run_script(path, command, extra=env, timeout=180)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
+        token = re.search(r"token: +(\S+)\n", proc.stdout)
+        assert address and token and "To sign in" in proc.stdout, proc.stdout
+        request = urllib.request.Request(
+            f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            session = json.load(response)
+        assert (session["workspace_id"], session["role"]) == ("ws-replica-lane", "operator")
+        return token[1]
 
-            assert refused("up", GITHUB_ACTIONS="true").returncode == 0
-            assert refused("console", CI="true").returncode != 0
-            existing = {"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED}
-            assert refused("console", **existing).returncode != 0
-            # As `up` labels its namespace in an existing cluster, and as a hand-made one is.
-            for labels in ({"sortyard.ai/replica": "true"}, {}):
-                (tmp_path / "namespaces.json").write_text(json.dumps({"sortyard": labels}))
-                assert refused("console").returncode != 0
-            assert refused("up").returncode == 0  # nor does `up` on that cluster make it its own
-        finally:
-            forwards = tmp_path / "forwards"
-            for pid in forwards.read_text().split() if forwards.exists() else ():
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(int(pid), signal.SIGKILL)
+    def stranger() -> None:
+        with socket.socket() as other:
+            with contextlib.suppress(OSError):  # taken already: then it is another's all the same
+                other.bind(("127.0.0.1", 8080))
+                other.listen()
+            try:
+                assert signed_in("up") != signed_in("console")  # each prints a token of its own
+
+                assert refused("up", GITHUB_ACTIONS="true").returncode == 0
+                assert refused("console", CI="true").returncode != 0
+                existing = {"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED}
+                assert refused("console", **existing).returncode != 0
+                # As `up` labels its namespace in an existing cluster, and as a hand-made one is.
+                for labels in ({"sortyard.ai/replica": "true"}, {}):
+                    (tmp_path / "namespaces.json").write_text(json.dumps({"sortyard": labels}))
+                    assert refused("console").returncode != 0
+                # Nor does `up` on that cluster make it its own.
+                assert refused("up").returncode == 0
+            finally:
+                forwards = tmp_path / "forwards"
+                for pid in forwards.read_text().split() if forwards.exists() else ():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(int(pid), signal.SIGKILL)
+
+    async def scenario() -> None:
+        lane = (REPLICA / "lane.toml").read_text().replace("__WORKER_IMAGE__", WORKER_IMAGE)
+        async with world(tmp_path, adopted=None, more_lanes={"replica": lane}) as w:
+            replica = Replica(w, github)
+            env.update(w.env, SORTYARD_API_PORT=w.api.base.rsplit(":", 1)[1])
+            said = asyncio.ensure_future(asyncio.to_thread(stranger))
+            try:
+                await replica.run_until(said)
+            finally:
+                await said
+
+    asyncio.run(scenario())
 
 
 @requires_postgres
