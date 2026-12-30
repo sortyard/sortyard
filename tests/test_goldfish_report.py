@@ -2,7 +2,8 @@
 
 The report is the deliverable. These tests hold it to the shape the task asks for: it records
 the run against every command the quickstart by hand (docs/develop.md) documents, files each
-point of friction as a finding against exactly one of the repo, the docs or the chart, and states a verdict.
+point of friction as a finding against exactly one of the repo, the docs or the chart, and
+states a verdict.
 """
 
 from __future__ import annotations

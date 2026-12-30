@@ -49,9 +49,10 @@ The command ends with an address and a token:
 ```
 
 Open the address, paste the token into "API token" and press "Sign in". The home page counts two
-merged items for the project `proj-replica`. Open it for the list, then open an item to follow it from admitted through building, checking and
-reviewing to merged, with the log of each agent run. The second one was merged although the
-service that drives it was deleted halfway through: a restart loses nothing.
+merged items for the project `proj-replica`. Open it for the list, then open an item to follow it
+from admitted through building, checking and reviewing to merged, with the log of each agent run.
+The second one was merged although the service that drives it was deleted halfway through: a
+restart loses nothing.
 
 ```sh
 ./replica/replica.sh console   # the address again, with a new token (each lasts an hour)
