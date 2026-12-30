@@ -22,12 +22,15 @@ hold the parts that need no cluster.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
 import pathlib
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -560,7 +563,6 @@ def test_up_runs_the_lane_after_the_smoke_test_and_the_lane_checks_both_sides() 
         "deploy_chart",
         "smoke",
         "lane",
-        "console",
     ]
     assert [step for step in steps if step in wanted] == wanted
     lane = text.split("\nlane() {", 1)[1].split("\n}\n", 1)[0]
@@ -865,58 +867,220 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     assert capsys.readouterr().out.startswith("404 ")
 
 
+# The cluster `up` drives, as its kubectl, kind, docker, helm and curl show it. What the console
+# rests on is real: namespaces keep the labels they are made with, `port-forward` binds the port
+# asked for (or fails as kubectl does) and relays to the API until it is killed, and the API pod's
+# `sortyard-api` and scripts run here, on that API's database. The rest of the boot is canned.
+CLUSTER_STUB = r"""
+import os, sys  # the rest where it is used: `up` starts this some hundred times
+
+tool, args = sys.argv[1], sys.argv[2:]
+said = " ".join(args)
+here = os.environ["STUB_DIR"]
+api_port = int(os.environ["SORTYARD_API_PORT"])
+spaces, killed, made = (f"{here}/{n}" for n in ("namespaces.json", "kernel-killed", "cluster"))
+with open(f"{here}/calls.log", "a") as log:
+    print(tool, said, file=log)
+
+
+def known():
+    import json
+
+    return json.load(open(spaces)) if os.path.exists(spaces) else {}
+
+
+def keep(namespaces):
+    import json
+
+    with open(spaces, "w") as file:
+        json.dump(namespaces, file)
+
+
+def relay(source, sink):
+    while data := source.recv(65536):
+        sink.sendall(data)
+    sink.shutdown(1)
+
+
+def port_forward():
+    import socket, threading
+
+    local = int(args[-1].split(":")[0] or 0)
+    door = socket.socket()
+    door.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        door.bind(("127.0.0.1", local))
+    except OSError:
+        sys.exit(
+            f"Unable to listen on port {local}: Listeners failed to create with the following "
+            f"errors: [unable to create listener: Error listen tcp4 127.0.0.1:{local}: bind: "
+            "address already in use]\nerror: unable to listen on any of the requested ports"
+        )
+    door.listen()
+    with open(f"{here}/forwards", "a") as pids:
+        print(os.getpid(), file=pids)
+    print(f"Forwarding from 127.0.0.1:{door.getsockname()[1]} -> 8080", flush=True)
+    while True:
+        near, far = door.accept()[0], socket.create_connection(("127.0.0.1", api_port))
+        for pair in ((near, far), (far, near)):
+            threading.Thread(target=relay, args=pair, daemon=True).start()
+
+
+def namespace():
+    import json
+
+    if "--dry-run=client" in args:
+        return json.dumps({"name": args[args.index("--dry-run=client") - 1], "labels": {}})
+    if "--local" in args:
+        given = json.load(sys.stdin)
+        given["labels"] |= dict(a.split("=", 1) for a in args if a.startswith("sortyard.ai/"))
+        return json.dumps(given)
+    if "get" in args:
+        if (name := args[args.index("get") + 2]) not in known():
+            sys.exit("Error from server (NotFound): namespaces not found")
+        labels = known()[name]
+        role, of = (labels.get(f"sortyard.ai/{key}", "") for key in ("replica", "replica-of"))
+        return f"{role}|{of}|uid-1"
+    given = json.load(sys.stdin)
+    keep({given["name"]: given["labels"]} | known())
+
+
+def sql(query):
+    if "coalesce(state" in query:
+        return "building" if "-b'" in query and not os.path.exists(killed) else "merged"
+    if "push" in query or "run_binding" in query:
+        return "0"
+    return "2" if "executions_visibility" in query else "1"
+
+
+def kubectl():
+    if "port-forward" in args:
+        return port_forward()
+    if "psql" in args:
+        return sql(args[-1])
+    if "sortyard-api" in args:
+        command = ["-m", "sortyard.services.api", *args[args.index("sortyard-api") + 1 :]]
+        os.execv(sys.executable, [sys.executable, *command])
+    if "python" in args:
+        script, rest = sys.stdin.read(), args[args.index("python") + 2 :]
+        if rest and rest[0].endswith("/item-projects"):  # replica/read.py, as it is
+            import subprocess
+
+            read = subprocess.run([sys.executable, "-", *rest], input=script, text=True)
+            sys.exit(read.returncode)
+        if rest and rest[0].startswith("replica-"):  # replica/admit.py: a new item to delete under
+            if os.path.exists(killed):
+                os.remove(killed)
+        return '200 {"state": "merged", "runs": {"state": "checking"}}' if rest else "it answered"
+    if "namespace" in args or args[-3:] == ["create", "-f", "-"] or "--local" in args:
+        return namespace()
+    if args[-3:] == ["apply", "-f", "-"] or "--from-file=" in said or "--server-side" in args:
+        given = "" if "--dry-run=client" in args else sys.stdin.read()
+        if given.startswith('{"name"'):
+            keep({given.split('"')[3]: {}} | known())
+        return "{}"
+    if "delete" in args and "pod/kernel-1" in args:
+        return open(killed, "w").close()
+    if args[-1] == "pod/kernel-1" and os.path.exists(killed):
+        sys.exit(1)
+    if "pods" in args:
+        return "pod/kernel-2" if os.path.exists(killed) else "pod/kernel-1"
+    return "Client Version: v1.31.4" if "version" in args else "1"
+
+
+def kind():
+    if "create" in args:
+        open(made, "w").close()
+    if "clusters" in args:
+        return os.environ["SORTYARD_REPLICA_CLUSTER"] if os.path.exists(made) else ""
+    return "kind v0.25.0"
+
+
+def curl():
+    if "/_fake/" in args[-1]:
+        return '{"merged": true, "pushed": true, "violations": [], "pushes": 2}'
+    from urllib.request import urlopen
+
+    with urlopen(args[-1], timeout=10) as response:
+        return response.read().decode()
+
+
+answers = {
+    "kubectl": kubectl,
+    "kind": kind,
+    "curl": curl,
+    "docker": lambda: "sha256:" + "a" * 64,
+    "helm": lambda: "v3.16.3+gcfd0749",
+}
+print(answers[tool]() or "")
+"""
+
+
 @requires_postgres
-def test_console_prints_an_address_and_a_token_that_signs_in(
+def test_up_ends_with_an_address_and_a_token_that_sign_in_and_no_other_replica_gets_one(
     api: Any, tmp_path: pathlib.Path
 ) -> None:
-    """A stranger's way into the console: `replica.sh console` prints an address and a token, and
-    that token, sent to that address, is a session of the replica's operator. For a replica in an
-    existing cluster it refuses, and asks that cluster for nothing. kubectl is a stub: `exec` runs
-    the real `sortyard-api` here and `port-forward` names the real API's port."""
+    """A stranger's way into the console: `replica.sh up` ends with an address and a token, and
+    once it has returned that token, sent to that address, is a session of the replica's
+    operator, though another service has port 8080. In a CI run no token is written, and for a
+    replica in an existing cluster `console` refuses, also when that cluster has the name and
+    namespace of the default one; no token is then issued at all."""
+    (tmp_path / "cluster.py").write_text(CLUSTER_STUB)
+    stub = f'exec {sys.executable} -S {tmp_path}/cluster.py "${{0##*/}}" "$@"'
+    path = bare_path(tmp_path, {tool: stub for tool in TOOLS})
     log = tmp_path / "calls.log"
-    log.touch()
-    sortyard_api = f"{sys.executable} -m sortyard.services.api"
-    forwarded = api.base.rsplit(":", 1)[1]
-    kubectl = f"""echo "kubectl $*" >> {log}
-case "$*" in
-  *" exec "*) while [ "$1" != sortyard-api ]; do shift; done; shift; exec {sortyard_api} "$@" ;;
-  *port-forward*) echo "Forwarding from 127.0.0.1:{forwarded} -> 8080" ;;
-esac"""
-    path = bare_path(tmp_path, {"kubectl": kubectl})
-    database = {
+    dbname = dict(part.split("=", 1) for part in api.conninfo.split())["dbname"]
+    env = {
+        "STUB_DIR": str(tmp_path),
+        "SORTYARD_API_PORT": api.base.rsplit(":", 1)[1],
         "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
         "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),
-        "SORTYARD_DATABASE_NAME": dict(part.split("=", 1) for part in api.conninfo.split())[
-            "dbname"
-        ],
+        "SORTYARD_DATABASE_NAME": dbname,
         # A cluster name of this run's own: the script ends that replica's old port-forward.
         "SORTYARD_REPLICA_CLUSTER": tmp_path.name,
+        "CI": "",
+        "GITHUB_ACTIONS": "",
     }
-    declared = subprocess.run(
-        [*sortyard_api.split(), "--bootstrap", str(REPLICA / "bootstrap.toml")],
-        env={**os.environ, **database},
-        capture_output=True,
-        text=True,
-    )
-    assert declared.returncode == 0, declared.stderr
 
-    proc = run_script(path, "console", extra=database)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
-    token = re.search(r"token: +(\S+)\n", proc.stdout)
-    assert address is not None and token is not None and "To sign in" in proc.stdout, proc.stdout
-    request = urllib.request.Request(
-        f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        session = json.load(response)
-    assert session["workspace_id"] == "ws-replica-lane" and session["role"] == "operator", session
+    def refused(command: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        log.write_text("")
+        proc = run_script(path, command, extra={**env, **extra})
+        out = proc.stdout + proc.stderr
+        assert "no console token was issued" in out and "token:" not in out, out
+        assert "sy_" not in out and "--issue-operator-token" not in log.read_text(), out
+        return proc
 
-    log.write_text("")
-    context = {"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED}
-    proc = run_script(path, "console", extra={**database, **context})
-    assert proc.returncode != 0 and "existing cluster" in proc.stderr, proc.stdout + proc.stderr
-    assert "token:" not in proc.stdout and log.read_text() == ""
+    with socket.socket() as other:
+        with contextlib.suppress(OSError):  # taken already: then it is another's all the same
+            other.bind(("127.0.0.1", 8080))
+            other.listen()
+        try:
+            proc = run_script(path, "up", extra=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            address = re.search(r"address: (http://\S+)/console/\n", proc.stdout)
+            token = re.search(r"token: +(\S+)\n", proc.stdout)
+            assert address and token and "To sign in" in proc.stdout, proc.stdout
+            request = urllib.request.Request(
+                f"{address[1]}/v1/session", headers={"Authorization": f"Bearer {token[1]}"}
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                session = json.load(response)
+            assert (session["workspace_id"], session["role"]) == ("ws-replica-lane", "operator")
+
+            assert refused("up", GITHUB_ACTIONS="true").returncode == 0
+            assert refused("console", CI="true").returncode != 0
+            existing = {"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED}
+            assert refused("console", **existing).returncode != 0
+            # As `up` labels its namespace in an existing cluster, and as a hand-made one is.
+            for labels in ({"sortyard.ai/replica": "true"}, {}):
+                (tmp_path / "namespaces.json").write_text(json.dumps({"sortyard": labels}))
+                assert refused("console").returncode != 0
+            assert refused("up").returncode == 0  # nor does `up` on that cluster make it its own
+        finally:
+            forwards = tmp_path / "forwards"
+            for pid in forwards.read_text().split() if forwards.exists() else ():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGKILL)
 
 
 @requires_postgres
