@@ -470,6 +470,37 @@ def play_it():
             pathlib.Path("work.txt").write_text("the work\n")
             answer("Done.")
         time.sleep(300)
+    if play.startswith("settle-"):
+        # FAKE_CLAUDE_QUIET: the seconds after which the agent command ends a finished run.
+        quiet = float(os.environ["FAKE_CLAUDE_QUIET"])
+        pathlib.Path("work.txt").write_text("the work\n")
+        if play in ("settle-loop", "settle-late"):
+            # A loop left in the background: Claude Code (2.1.354) gives its result, writes
+            # nothing more and does not exit; on SIGTERM it says so of the loop, and exits 143.
+            loop = subprocess.Popen(["sh", "-c", "while sleep 1; do :; done"])
+            print(result_lines("Done, a loop still runs."), flush=True)
+            if play == "settle-late":
+                # It goes on after its result: a tool call, made and answered, and more events
+                # of the background task than the 32 MiB kept of the output.
+                print(tool_use("msg_s0", "Bash", 6), flush=True)
+                print(tool_result(6), flush=True)
+                for _ in range(17):
+                    print(
+                        event("system", subtype="task_progress", text="x" * (2 << 20)), flush=True
+                    )
+            (LOG / "pids").write_text(f"{os.getpid()} {loop.pid}")  # from here it is silent
+            time.sleep(300)
+        if play == "settle-more":
+            # A background command ends after the first result: a new turn, with a tool call
+            # that takes longer than the quiet time, and a second result.
+            print(result_lines("Waiting for the tests."), flush=True)
+            time.sleep(quiet / 4)
+            print(event("system", subtype="task_notification", status="completed"), flush=True)
+            print(event("system", subtype="init", model="claude-opus-5-5", tools=["Bash"]))
+        print(tool_use("msg_s1", "Bash", 7, "pytest tests"), flush=True)
+        time.sleep(quiet * 2)
+        print(tool_result(7), flush=True)
+        answer("Done after the tests.")
     if play == "edit-hang":
         # Work left half done when the limit passes, or the worker stops the command.
         pathlib.Path("work.txt").write_text("half done\n")

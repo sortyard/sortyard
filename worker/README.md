@@ -158,7 +158,13 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   (it makes itself their parent), so a process that left Claude Code's session or process group
   is still found. Past the limit, when Claude Code ends, and when the command itself gets
   SIGTERM or SIGINT, every process left of the tree is killed, and the command does not wait
-  for output a leftover process holds open. Exit 124 past the limit, 128 + the signal number
+  for output a leftover process holds open.
+  Claude Code does not exit while a background command runs. When it has given its result, has
+  no tool call of the main agent open and has written no event for five minutes
+  (`SETTLED_AFTER`), the command ends it and what it left running, and the run counts as one that
+  ended by itself: its last result is the answer, however much was written after it, and its work
+  is committed. A run with no result yet, or with a tool call open, is left to run, however long
+  that takes; so is one whose last result is a failure, whose work is kept at the limit. Exit 124 past the limit, 128 + the signal number
   when stopped.
 - **Credential**: build and fix use the lane secret `CLAUDE_CODE_OAUTH_TOKEN`, from the
   environment, passed to Claude Code in the environment only. The review uses the lane secret
@@ -336,7 +342,8 @@ a fixer that ran everything it could found nothing while CI failed on six Postgr
 - **The fix prompt** (fix only) gets `CI_SERVICES_NOTE`: the services are here, how to start
   them, and to set `SORTYARD_REQUIRE_POSTGRES=1 SORTYARD_REQUIRE_HELM=1` as CI does. On the PID
   namespace path a background server ends with the command that started it, so the note says to
-  start it in the same command as the tests, and to go on only when it started:
+  start it in the same command as the tests, to leave no loop running for it (Claude Code does
+  not exit while one runs), and to go on only when it started:
   `pg="$(estate-ci-services start)" && eval "$pg" && ...` (`CI_SERVICES_START`). Not
   `eval "$(estate-ci-services start)" && ...`: that is true when the helper failed and printed
   nothing (`eval ""`), and the tests would run without a database.

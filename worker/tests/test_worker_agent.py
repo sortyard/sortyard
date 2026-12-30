@@ -683,6 +683,40 @@ class BuildAndFix(Case):
         for pid in self.fake_pids():
             self.assertTrue(self.gone(pid), f"process {pid} outlived Claude Code")
 
+    def test_a_finished_run_ends_though_a_background_command_still_runs(self):
+        # must_catch: a finished build that stood still for 80 minutes on a loop it had left in
+        # the background, and would have counted as failed at its limit. The command runs as it
+        # is but for its five minutes, made short here.
+        quiet = 3
+        source, changed = re.subn(
+            r"(?m)^SETTLED_AFTER = 300\.0$", f"SETTLED_AFTER = {quiet}", AGENT.read_text()
+        )
+        self.assertEqual(changed, 1, "agent.py ends a finished run after five minutes")
+        short = self.tmp / "agent.py"
+        short.write_text(source)
+        for play, said in (
+            ("settle-loop", "Done, a loop still runs."),  # a result, then silence
+            # A result, a tool call made and answered, 34 MiB of background events, then silence.
+            ("settle-late", "Done, a loop still runs."),
+            ("settle-more", "Done after the tests."),  # a result, a new turn, the last result
+            ("settle-tool", "Done after the tests."),  # no result while a long tool call runs
+        ):
+            with self.subTest(play=play), mock.patch(f"{__name__}.AGENT", short):
+                start = self.checkout("build")
+                done = self.run_agent("build", play, limit="30", FAKE_CLAUDE_QUIET=str(quiet))
+                ended = time.time()
+                self.assertEqual(done.returncode, 0, done.stderr)
+                if said == "Done, a loop still runs.":  # ended after the quiet time, not later
+                    waited = ended - (self.log / "pids").stat().st_mtime
+                    self.assertGreater(waited, quiet - 0.5)
+                    self.assertLess(waited, 2 * quiet)
+                self.assert_fake_accepted()
+                self.assertEqual(done.stdout.splitlines()[-1], said)
+                self.assertEqual(len(self.commits_since(start)), 1)
+                self.assertEqual(self.git("show", "HEAD:work.txt"), "the work")
+        for pid in self.fake_pids():
+            self.assertTrue(self.gone(pid), f"process {pid} outlived the finished run")
+
     def test_a_stop_signal_kills_the_whole_tree_and_exits_non_zero(self):
         for signum in (signal.SIGTERM, signal.SIGINT):
             with self.subTest(signal=signum.name):
