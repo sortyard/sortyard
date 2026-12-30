@@ -883,7 +883,7 @@ the record's earlier text is in this file's git history.*
 - **To reverse:** stop routing the six operations; the table is unread by the kernel and can
   stay or be dropped by a later migration.
 - **Landed since:** admission from an entry (SORTYARD-274, `admitBacklogEntry`) and the
-  command line `sortyard-backlog` (SORTYARD-275; README, "Backlog").
+  command line `sortyard-backlog` (SORTYARD-275; docs/backlog.md).
 
 ## SY-DEC-022 — A repository's GitHub calls are made as the App that names it (2026-12-01)
 

@@ -52,6 +52,12 @@ local CLI session still does better (context, steering mid-flight) is the
 10. **[Decisions index](decisions.md)**: where the history is, by component: why things are
    the way they are.
 
+Reference pages beside this set: [API service](../api.md),
+[operators and signing in](../operators.md),
+[backlog](../backlog.md), [kernel service](../kernel.md), [worker image](../worker-image.md),
+[data model](../data-model.md), [published image](../published-image.md),
+[install](../install.md) and [developing Sortyard](../develop.md).
+
 ## Where the truth lives
 
 | Question | Source of truth |

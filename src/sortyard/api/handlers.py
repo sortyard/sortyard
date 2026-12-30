@@ -2024,12 +2024,16 @@ def log_path(workspace: str, item: str, dispatch: int) -> str:
     return f"/v1/workspaces/{ws}/items/{it}/log?dispatch={dispatch}"
 
 
-#: The owners whose Jobs review: what their agent writes is a reviewer's text (R7).
-REVIEW_OWNERS = frozenset(
+#: The owners whose Jobs' output is withheld as a reviewer's text (R7): those that review, and
+#: those a review's reason goes back to in their brief for a revision (the designer, the author),
+#: whose agents can repeat it in any words of their output.
+REVIEW_TEXT_OWNERS = frozenset(
     {
         states.REVIEWER_OWNER,
         admission.DESIGN_REVIEWER_OWNER,
         states.DELIVERY_REVIEWER_OWNER,
+        admission.DESIGNER_OWNER,
+        states.AUTHOR_OWNER,
     }
 )
 #: The container of a worker Job that runs before its agent, and the line its push container
@@ -2043,13 +2047,13 @@ REVIEW_WITHHELD = "[withheld: what a review wrote is read with the item's findin
 #: review's revise reason does), so `REVIEW_ASKED` is served for it until its text is listed here.
 SELF_TEXTS = frozenset({LOG_TRUNCATED})
 REVIEW_ASKED = "The review asked for a change. Its findings are listed above."
-#: What is served of a line a review Job's agent or push container printed: the notices of the agent
+#: What is served of a line such a Job's agent or push container printed: the notices of the agent
 #: command (worker/agent.py) and of the worker's entry point, in their own fixed words and numbers.
-#: The reviewer runs commands there and Codex's words are put into notices, so a prefix says
+#: The agent runs commands there and Codex's words are put into notices, so a prefix says
 #: nothing of who wrote the rest: whatever follows what matches here is withheld.
 _NOTICE = re.compile(
     r"estate-agent: progress \+[0-9]{1,6}s turn [0-9]{1,6}"
-    r"|estate-agent: (?:review|design-review|delivery-review) failed:"
+    r"|estate-agent: (?:review|design-review|delivery-review|design|draft) failed:"
     r"(?: Codex refused the review:"
     r"| Codex exited -?[0-9]{1,3} with no result:"
     r"| Codex failed \(exit -?[0-9]{1,3}\):"
@@ -2073,9 +2077,9 @@ _REVIEW_RECORD = re.compile(
 def _log_text(container: str, text: str, review: bool) -> str:
     """One kept log entry as served (R7): each line of it a reviewer wrote, or that carries a
     review's result, is `REVIEW_WITHHELD`. The entry itself stays as stored, for the kernel to
-    recover a result from (R9). In a review's Job only the fixed words of known notices are shown
-    (`_NOTICE`), and of the kernel's own lines only its fixed texts (`SELF_TEXTS`); the clone
-    before the agent is not a review's."""
+    recover a result from (R9). With `review` (`_review_text`) only the fixed words of known
+    notices are shown (`_NOTICE`), and of the kernel's own lines only its fixed texts
+    (`SELF_TEXTS`); the clone before the agent holds no reviewer's text."""
     if container == LOG_SELF:
         return text if not review or text in SELF_TEXTS else REVIEW_ASKED
     if container == CLONE:
@@ -2096,14 +2100,15 @@ def _log_text(container: str, text: str, review: bool) -> str:
     return "\n".join(shown)
 
 
-def _reviews(req: Request, item_id: str, dispatch: int) -> bool:
-    """Whether a dispatch's Jobs review: the owner of the stay it began in."""
+def _review_text(req: Request, item_id: str, dispatch: int) -> bool:
+    """Whether a dispatch's Jobs write a reviewer's text or can repeat the review reason they were
+    briefed with (`REVIEW_TEXT_OWNERS`): the owner of the stay it began in."""
     row = req.conn.execute(
         "SELECT owner FROM sortyard.item_run"
         " WHERE workspace_id = %s AND item_id = %s AND sequence = %s",
         (req.workspace_id, item_id, dispatch),
     ).fetchone()
-    return row is not None and row[0] in REVIEW_OWNERS
+    return row is not None and row[0] in REVIEW_TEXT_OWNERS
 
 
 @handles("getItemLog")
@@ -2123,7 +2128,7 @@ def get_item_log(req: Request) -> Reply:
         if dispatch is not None
         else None
     )
-    review = dispatch is not None and _reviews(req, item_id, dispatch)
+    review = dispatch is not None and _review_text(req, item_id, dispatch)
     lines = [
         {
             **line,
@@ -2197,7 +2202,7 @@ PRINTED = frozenset(
         "check_output",
         "fixer_output",
         "base_output",
-        "review_reason",  # a person-only delivery stop's reviewer prose (getItemFindings alone)
+        "review_reason",  # a person-only delivery stop's reviewer prose
     }
 )
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
@@ -2840,12 +2845,14 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 DISPOSITIONS = ("accepted", "revise", "unaccepted")
+#: What stands for a delivery review's reason: that it gave one, never its words (R7).
+REASON_WITHHELD = "withheld (a reviewer's words)"
 
 
 def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[str, Any]]:
     """A non-code item's delivery reviews (sy-noncode-delivery-jobs, R7): each review stay's
-    committed disposition and its reason, the reviewer's prose, served here alone, through the
-    one masking every item read uses (`_masked`), numbered on from the item's other rounds."""
+    committed disposition and, where it gave a reason, that it did (`REASON_WITHHELD`): the
+    reviewer's prose is served by no read. Numbered on from the item's other rounds."""
     found: list[dict[str, Any]] = []
     for n, row in enumerate(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
@@ -2862,11 +2869,11 @@ def delivery_rounds(rows: Sequence[Mapping[str, Any]], after: int) -> list[dict[
             "findings": [],
             "open": None,
         }
-        # A person-only stop's reason is its fixed status message; the reviewer's prose is
-        # kept under `review_reason` (sortyard.lane.worker.REVIEW_REASON) for this read alone.
+        # A person-only stop keeps the reviewer's prose under `review_reason`
+        # (sortyard.lane.worker.REVIEW_REASON).
         reason = detail.get("review_reason") or detail.get("reason")
         if isinstance(reason, str) and reason:
-            entry["reason"] = _masked(reason[:1000])
+            entry["reason"] = REASON_WITHHELD
         found.append({"round": after + len(found) + 1, **entry})
     return found
 

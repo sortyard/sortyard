@@ -6,6 +6,8 @@
 #   ./replica/replica.sh smoke     re-run the smoke test against a running replica
 #   ./replica/replica.sh lane      admit two items and see each merged (the second with the
 #                                  kernel pod deleted mid-item) against a running replica
+#   ./replica/replica.sh console   the console's address and a one-hour token to sign in with
+#                                  (`up` ends with it; only on the replica's own kind cluster)
 #   ./replica/replica.sh forward   expose the API on localhost:8080 (foreground; Ctrl-C stops)
 #   ./replica/replica.sh status    pods, jobs and the Helm release
 #   ./replica/replica.sh logs [C]  follow a component's logs (default kernel; api, engine)
@@ -63,7 +65,9 @@ PUBLISHED_IMAGE=${SORTYARD_IMAGE:-}
 PUBLISHED_WORKER=${SORTYARD_REPLICA_WORKER_IMAGE:-}
 # The label `up` puts on a namespace it creates in an existing cluster; `down` deletes only that.
 # Its value is the namespace's role: "true" for the replica's own namespace, "credentials" for
-# its credential store, which also carries OWNED_OF_LABEL naming the replica's namespace.
+# its credential store, which also carries OWNED_OF_LABEL naming the replica's namespace. On a
+# kind cluster `up` made itself, the replica's namespace gets the value "local", which nothing
+# else gives: it is what `console` needs to see before it issues a token.
 OWNED_LABEL=sortyard.ai/replica
 OWNED_OF_LABEL=sortyard.ai/replica-of
 TIMEOUT=${SORTYARD_REPLICA_TIMEOUT:-300}
@@ -83,6 +87,8 @@ LANE_BINDING=rb-replica
 # The accountable human the replica's break-glass operator tokens are issued for
 # (SY-DEC-028 (4).3): `--issue-operator-token` is refused without one.
 LANE_ON_BEHALF_OF=replica-operator
+# How long the token `console` prints is good for, in seconds.
+CONSOLE_TOKEN_TTL=3600
 
 # Tool: minimum supported version, the version CI and this script are tested with, install docs.
 KIND_MIN=0.20.0 KIND_TESTED=v0.25.0 KIND_URL=https://kind.sigs.k8s.io/docs/user/quick-start/#installation
@@ -95,8 +101,8 @@ say() { printf '==> %s\n' "$*"; }
 die() { printf 'replica: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '3,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
-    printf 'usage: %s {up|smoke|lane|forward|status|logs|down|check}\n' "$0" >&2
+    sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    printf 'usage: %s {up|smoke|lane|console|forward|status|logs|down|check}\n' "$0" >&2
     exit 2
 }
 
@@ -242,6 +248,16 @@ owns_namespace() {
     [[ $1 != credentials || $of == "$2" ]]
 }
 
+# create_labelled_namespace NS LABEL...: NS, made with its labels in one request, so no namespace
+# is ever left unlabelled.
+create_labelled_namespace() {
+    local ns=$1
+    shift
+    say "creating namespace '$ns' in context $CONTEXT"
+    k create namespace "$ns" --dry-run=client -o yaml |
+        k label --local -f - "$@" -o yaml | k create -f - >/dev/null
+}
+
 # ensure_owned_namespace NS ROLE: NS exists, made by this script for this replica in ROLE (see
 # owns_namespace), made here if missing; any other namespace of that name stops it.
 ensure_owned_namespace() {
@@ -249,10 +265,7 @@ ensure_owned_namespace() {
     [[ $2 == credentials ]] && labels+=("$OWNED_OF_LABEL=$NAMESPACE")
     state=$(namespace_state "$1")
     if [[ $state == absent ]]; then
-        say "creating namespace '$1' in context $CONTEXT"
-        # Made with its labels in one request: no namespace is ever left unlabelled.
-        k create namespace "$1" --dry-run=client -o yaml |
-            k label --local -f - "${labels[@]}" -o yaml | k create -f - >/dev/null
+        create_labelled_namespace "$1" "${labels[@]}"
         state=$(namespace_state "$1")
     fi
     owns_namespace "$2" "$NAMESPACE" "$state" ||
@@ -266,12 +279,14 @@ ensure_cluster() {
         return 0
     fi
     if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+        # Whoever made it: a namespace made or found here is not labelled "local".
         say "kind cluster '$CLUSTER' exists"
+        k create namespace "$NAMESPACE" --dry-run=client -o yaml | k apply -f - >/dev/null
     else
         say "creating kind cluster '$CLUSTER'"
         kind create cluster --name "$CLUSTER" --config "$ROOT/replica/kind.yaml" --wait "${TIMEOUT}s"
+        create_labelled_namespace "$NAMESPACE" "$OWNED_LABEL=local"
     fi
-    k create namespace "$NAMESPACE" --dry-run=client -o yaml | k apply -f - >/dev/null
 }
 
 # build_image: builds the one Sortyard image and tags it by content, so a rebuilt image rolls
@@ -414,6 +429,12 @@ psql_value() {
     k exec "statefulset/$RELEASE-postgres" -- psql -X -q -tA -U sortyard sortyard -c "$1"
 }
 
+# forwarded_port LOG: the local port kubectl port-forward says it listens on, or nothing. Only its
+# success line counts: its errors name addresses too (the port it could not bind, the API server).
+forwarded_port() {
+    sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) -> .*/\1/p' "$1" | head -n 1
+}
+
 # start_forward SVC PORT: port-forward to a free local port; sets FORWARD_PORT, FORWARD_PID.
 start_forward() {
     local log
@@ -424,7 +445,7 @@ start_forward() {
     FORWARD_PID=$!
     local _
     for _ in $(seq 1 50); do
-        FORWARD_PORT=$(grep -oE '127\.0\.0\.1:[0-9]+' "$log" | head -n 1 | cut -d: -f2 || true)
+        FORWARD_PORT=$(forwarded_port "$log")
         [[ -n $FORWARD_PORT ]] && break
         if ! kill -0 "$FORWARD_PID" 2>/dev/null; then
             cat "$log" >&2
@@ -439,7 +460,7 @@ start_forward() {
 stop_forward() { kill "$FORWARD_PID" 2>/dev/null || true; wait "$FORWARD_PID" 2>/dev/null || true; }
 
 smoke() {
-    say "smoke: API through its Service (port-forward, as the README's quickstart does)"
+    say "smoke: API through its Service (port-forward, as docs/develop.md's quickstart does)"
     start_forward "$RELEASE-api" 8080
     local api="http://127.0.0.1:$FORWARD_PORT" ready info
     trap stop_forward EXIT
@@ -710,7 +731,94 @@ lane() {
     say "lane: two items merged, the second across a kernel pod deletion"
 }
 
+# stop_console_forward: ends the port-forward `console` left running, if there is one: this
+# user's kubectl with exactly the arguments console_forward gives it.
+stop_console_forward() {
+    if pkill -u "$(id -u)" -f -- \
+        "^kubectl --context $CONTEXT --namespace $NAMESPACE port-forward --address 127.0.0.1 svc/$RELEASE-api " \
+        2>/dev/null; then
+        sleep 1 # its port is free once it has ended
+    fi
+}
+
+# console_forward LOCAL: forward 127.0.0.1:LOCAL (empty: a free port) to the API, and leave it
+# running after this script ends; sets FORWARD_PORT, or fails when the port cannot be had or
+# Sortyard does not answer on it.
+console_forward() {
+    local log pid info _
+    log=$(mktemp)
+    FORWARD_PORT=
+    (exec nohup kubectl --context "$CONTEXT" --namespace "$NAMESPACE" port-forward \
+        --address 127.0.0.1 "svc/$RELEASE-api" "$1:8080") >"$log" 2>&1 </dev/null &
+    pid=$!
+    for _ in $(seq 1 50); do
+        FORWARD_PORT=$(forwarded_port "$log")
+        [[ -n $FORWARD_PORT ]] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    rm -f "$log"
+    # The token is pasted into what answers here: it must be Sortyard, through this very kubectl.
+    if [[ -n $FORWARD_PORT ]] &&
+        info=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$FORWARD_PORT/v1/info") &&
+        [[ $info == *'"name": "sortyard"'* ]] && kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    kill "$pid" 2>/dev/null || true
+    return 1
+}
+
+# in_ci: true when a CI system runs this script (they set CI; GitHub Actions also its own name).
+in_ci() {
+    [[ ${GITHUB_ACTIONS:-} == true ]] && return 0
+    case "${CI:-}" in "" | 0 | false) return 1 ;; esac
+}
+
+# console_refusal: why no operator token may be issued and printed here; nothing when one may.
+# One may only for a replica `up` made on a kind cluster it made itself, which the "local" label
+# on its namespace shows (the context's name does not: a cluster of that name may be anyone's),
+# and never into a CI log, which others can read while the token lives.
+console_refusal() {
+    local state
+    if ! $KIND; then
+        echo "the replica is in an existing cluster ($CONTEXT), not on its own kind cluster"
+        return 0
+    fi
+    if in_ci; then
+        echo "this is a CI run, whose log would keep the token"
+        return 0
+    fi
+    state=$(namespace_state "$NAMESPACE") || exit 1
+    if [[ $state == absent ]]; then
+        echo "there is no namespace $NAMESPACE in $CONTEXT: is the replica up? (./replica/replica.sh up)"
+        return 0
+    fi
+    owns_namespace local "" "$state" ||
+        echo "namespace $NAMESPACE in $CONTEXT is not a replica that up made on a kind cluster of its own, but in an existing cluster (for one with a console: SORTYARD_REPLICA_CLUSTER=<new name> ./replica/replica.sh up)"
+}
+
+# console: the console's address and a short-lived token for the replica's operator, unless
+# console_refusal says why not.
+console() {
+    local token why
+    why=$(console_refusal) || exit 1
+    [[ -z $why ]] || die "no console token was issued: $why"
+    token=$(k exec "deployment/$RELEASE-api" -- sortyard-api \
+        --issue-operator-token "$LANE_BINDING" --on-behalf-of "$LANE_ON_BEHALF_OF" \
+        --ttl "$CONSOLE_TOKEN_TTL") ||
+        die "no token for the replica's operator: is the replica up? (./replica/replica.sh up)"
+    stop_console_forward
+    # 8080, or a free port when something else has it.
+    console_forward 8080 || console_forward "" || die "port-forward to svc/$RELEASE-api failed"
+    say "the console, with the items the replica merged"
+    echo "    address: http://127.0.0.1:$FORWARD_PORT/console/"
+    echo "    token:   $token"
+    echo "    To sign in, open the address, paste the token into \"API token\" and press \"Sign in\"."
+    echo "    The token lasts an hour; ./replica/replica.sh console prints a new one."
+}
+
 forward() {
+    if $KIND; then stop_console_forward; fi
     say "API on http://localhost:8080 (Ctrl-C stops)"
     k port-forward "svc/$RELEASE-api" 8080:8080
 }
@@ -731,13 +839,19 @@ up() {
     deploy_chart
     smoke
     lane
+    local why
+    why=$(console_refusal) || exit 1
+    if [[ -z $why ]]; then
+        console
+    else
+        say "no console token was issued: $why"
+    fi
     cat <<EOF
 
 Next:
-  ./replica/replica.sh forward                       # API on http://localhost:8080
   ./replica/replica.sh logs                          # follow the kernel
   ./replica/replica.sh up                            # after a change: rebuild + roll out
-  ./replica/replica.sh down                          # delete the cluster
+  ./replica/replica.sh down                          # delete it all
 EOF
 }
 
@@ -786,6 +900,7 @@ down() {
         return 0
     fi
     command -v kind >/dev/null 2>&1 || die "kind: not found ($KIND_URL)"
+    stop_console_forward
     say "deleting kind cluster '$CLUSTER'"
     kind delete cluster --name "$CLUSTER"
 }
@@ -794,6 +909,7 @@ case "${1:-}" in
     up) up ;;
     smoke) smoke ;;
     lane) lane ;;
+    console) console ;;
     forward) forward ;;
     status) status ;;
     logs) logs "${2:-}" ;;

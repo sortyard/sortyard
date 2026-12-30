@@ -2,7 +2,7 @@
 # (sortyard-api, sortyard-kernel, sortyard-worker, ...). It is also the base of a lane's
 # worker image: the three containers of a worker Job run `sortyard-worker`, which needs git.
 # No agent is in this image. A worker image is this image plus the agent command the
-# deployment configures (README, "Worker image"; replica/worker/Dockerfile is an example).
+# deployment configures (docs/worker-image.md; replica/worker/Dockerfile is an example).
 
 # The console bundle is a build output, not in git (SY-DEC-030): built here from console/ and
 # the catalog schema it imports, into src/sortyard/console/static, which the Python stage

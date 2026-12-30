@@ -1,7 +1,7 @@
 """SY-V3-SCOPE-RECORDED: the repository records the kernel scope the owner decided.
 
 The owner's 2026-11-23 decision on company/HARNESS-V3.md is the SY-DEC-005 amendment in
-DECISIONS.md. A build worker reads README.md, AGENTS.md and the delivery plan before any kernel
+DECISIONS.md. A build worker reads AGENTS.md and the delivery plan before any kernel
 task, so each must point at that record at its top and none may still present the superseded
 plan (Appwrite as the core's default store, the delivery plan as the build order). These are
 planning records, so the first two tests read them directly: that is the item's acceptance, and
@@ -19,7 +19,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REQUIREMENTS = ROOT / "docs" / "requirements"
-POINTING = (ROOT / "README.md", ROOT / "AGENTS.md", REQUIREMENTS / "delivery-plan.md")
+POINTING = (ROOT / "AGENTS.md", REQUIREMENTS / "delivery-plan.md")
 # "At their top": before the first second-level heading, within the opening lines.
 TOP_LINES = 12
 SY_DEC_005_LINK = re.compile(r"\[SY-DEC-005\]\((?:\.\./)*DECISIONS\.md#sy-dec-005\)")
@@ -96,11 +96,9 @@ def test_decisions_holds_sy_dec_005_with_kernel_scope_postgres_only_and_engine_m
     assert dec_004 and "No longer applies to the Sortyard core" in dec_004.group(0)
 
 
-def test_readme_agents_and_delivery_plan_point_at_sy_dec_005_and_none_names_appwrite_default() -> (
-    None
-):
-    """README.md, AGENTS.md and the delivery plan point at SY-DEC-005 and none names Appwrite as
-    the core default."""
+def test_agents_and_delivery_plan_point_at_sy_dec_005_and_no_doc_names_appwrite_default() -> None:
+    """AGENTS.md and the delivery plan point at SY-DEC-005, and neither they nor README.md (which
+    is for strangers and names no decision) name Appwrite as the core default."""
     # The links land somewhere: the record carries the anchor they name.
     assert '<a id="sy-dec-005"></a>' in (ROOT / "DECISIONS.md").read_text()
     for path in POINTING:

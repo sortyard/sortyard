@@ -23,13 +23,13 @@ the next merge. You will be told when a fix is merged.
 
 Sortyard as it is in this repository: the API service and its permission matrix, token and
 session handling, the credential custody in `src/sortyard/secrets/`, the worker sandbox and the
-review-answer attestation (README, "What an agent command may rely on"), the Helm chart's
-posture, and the published service and worker images.
+review-answer attestation ([What an agent command may rely on](docs/worker-image.md#what-an-agent-command-may-rely-on)), the
+Helm chart's posture, and the published service and worker images.
 
 Out of scope: a vulnerability in a third-party dependency belongs upstream (tell us if Sortyard
 mishandles it); a problem that needs an operator to run a deliberately insecure configuration the
 docs warn against; and a model agent being persuaded by content under review, which the design
-treats as a finding, not a breach of the worker (README, SORTYARD-196).
+treats as a finding, not a breach of the worker ([Worker image](docs/worker-image.md)).
 
 ## Custody
 

@@ -1,8 +1,9 @@
 """Acceptance: the Phase 1 goldfish install + smoke report (corpus M1.14) is filed in the repo.
 
 The report is the deliverable. These tests hold it to the shape the task asks for: it records
-the run against every command the README quickstart documents, files each point of friction as
-a finding against exactly one of the repo, the docs or the chart, and states a verdict.
+the run against every command the quickstart by hand (docs/develop.md) documents, files each
+point of friction as a finding against exactly one of the repo, the docs or the chart, and
+states a verdict.
 """
 
 from __future__ import annotations
@@ -24,9 +25,9 @@ def report() -> str:
 
 
 def quickstart_commands() -> list[str]:
-    """The shell commands of the README quickstart block, comments stripped."""
-    readme = (ROOT / "README.md").read_text()
-    section = readme.split("## Quickstart", 1)[1]
+    """The shell commands of the quickstart block of docs/develop.md, comments stripped."""
+    page = (ROOT / "docs" / "develop.md").read_text()
+    section = page.split("## Quickstart", 1)[1]
     block = section.split("```sh", 1)[1].split("```", 1)[0]
     commands: list[str] = []
     for line in block.splitlines():
@@ -88,5 +89,5 @@ def test_verdict_is_stated_and_consistent_with_the_findings() -> None:
         assert verdict == "blocked"
 
 
-def test_readme_points_at_the_report() -> None:
-    assert "docs/goldfish/" in (ROOT / "README.md").read_text()
+def test_the_development_page_points_at_the_report() -> None:
+    assert "docs/goldfish/" in (ROOT / "docs" / "develop.md").read_text()
