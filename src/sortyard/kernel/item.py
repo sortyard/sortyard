@@ -2240,7 +2240,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 tried.fixed = tried.fixed or outcome[0] in FIX_ANSWERED or stopped_at_new
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
-                    key: _cut(str(detail[key]), bound)
+                    key: str(detail[key])[:bound]
                     for key, bound in (("head", 64), ("reason", rules.said))
                     if key in detail and (key != "head" or HEAD.fullmatch(str(detail[key])))
                 }
