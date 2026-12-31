@@ -162,6 +162,9 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   (`states.with_fix_rounds`), unless the `withdraw` of a review's own decision is missing, or
   leads to no terminal or to one that names a lifecycle (`merged`): that is no way out, and a
   person answers there as before. Another decision without one (a wait's, say) does not matter.
+  A review's own decision is the one its `unanswered-after-fix` names; without that route, the
+  first that can withdraw of those its other routes and default lead to, or, when they lead to
+  none, of the table's.
   An item under way keeps the table it is pinned to;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets

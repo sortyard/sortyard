@@ -332,11 +332,18 @@ def test_no_role_reads_a_reviews_reason_from_any_operation_and_its_revision_gets
 
 def aside(text: str) -> str:
     """`text` with a decision of its own for a wait past its limit, which cannot withdraw. Its
-    name sorts before `decision`: it is the one a person's request is put to."""
+    name sorts before `decision`: it is the one a person's request is put to. The review has no
+    route for a head it holds: only its others (repeat-finding's, say) lead to `decision`."""
     decision = text[text.index("\n[states.decision]\n") : text.index("\n[states.decision.answers]")]
     own = decision.replace("[states.decision]", "[states.aside]")
     assert own.count(' withdraw = "withdrawn",') == 1
     own = own.replace(' withdraw = "withdrawn",', "")
+    for held, without in (
+        (' unrunnable = "decision", unanswered-after-fix = "decision",', ""),
+        ('{ retry = 2, then = "decision", action = "review-failed" }', "{ redispatch = true }"),
+    ):
+        assert text.count(held) == 1, held
+        text = text.replace(held, without)
     head, waiting, rest = text.partition("\n[states.waiting]\n")
     rest = rest.replace('default = { to = "decision" }', 'default = { to = "aside" }', 1)
     return head + own + waiting + rest
@@ -353,9 +360,10 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
     the spec anew from the base, with what the person changed there (the console's part is
     board-view.test.tsx) and nothing a review wrote. ITEM-4's table would record a withdrawal
     as a merge: that is no way out, and a person is asked. ITEM-5's has a wait's own decision
-    that cannot withdraw: the review's can, so it is withdrawn too, and Start over with no edit
-    files the spec it had. CASE 3: the new item, on the shipped table, is answered within two
-    rounds, and merges."""
+    that cannot withdraw, and a review with no route for a head it holds: the decision its other
+    routes lead to can, so it is withdrawn too, and Start over with no edit files the spec it
+    had. CASE 3: the new item, on the shipped table, is answered within two rounds, and
+    merges."""
     actions = {"fix": "commit:repair.txt", "review": "review-new-security"}
     wrote = {"findings": [{"index": 0, "key": "leak-0123456789ab", "text": "REVIEWER-WROTE"}]}
 

@@ -1515,17 +1515,21 @@ def _sends_to_fix(state: State) -> bool:
 
 
 def _review_decision(table: StateTable, review: State) -> State | None:
-    """The review's own decision, where one that holds its head leads: by its route for that,
-    else by what stands in for it (unrunnable, else its default); else the table's."""
-    default = review.default
-    for name in (
-        review.next.get(UNANSWERED_AFTER_FIX) or review.next.get(UNRUNNABLE),
-        default.to if default is not None else None,
-    ):
-        found = table.states.get(name or "")
-        if found is not None and found.decision:
-            return found
-    return request_decision(table)
+    """The review's own decision, where one that holds its head leads: the one its route for that
+    names, whatever it can do. A review without that route is given it (`with_fix_rounds`): to
+    the first decision it leads to, by any route or its default, that can withdraw, and one that
+    leads to none, to the table's. When none of those can, the first of them."""
+    held = table.states.get(review.next.get(UNANSWERED_AFTER_FIX, ""))
+    if held is not None and held.decision:
+        return held
+    default = review.default.to if review.default is not None else None
+    routes = (review.next.get(UNRUNNABLE), default, review.next.get("repeat-finding"))
+    leads = [table.states.get(name or "") for name in (*routes, *sorted(_targets(review)))]
+    found = [s for s in leads if s is not None and s.decision]
+    if not found:
+        others = [table.states[name] for name in sorted(table.states)]
+        found = [s for s in (request_decision(table), *others) if s is not None and s.decision]
+    return next((s for s in found if withdraws(table, s)), found[0] if found else None)
 
 
 def way_out(table: StateTable) -> State | None:
