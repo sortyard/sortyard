@@ -33,7 +33,8 @@ PASS_ITEMS = 20
 REASON_LIMIT = 2000
 
 # The withdrawn items whose record left an open pull request and that are not done, the ones
-# never tried first, then the least recently tried.
+# never tried first, then the least recently tried. An item withdrawn with its fix rounds spent
+# is one by its rule, whatever its table calls the state.
 _OPEN_LEFT = (
     "SELECT r.workspace_id, r.item_id, r.detail->'left_open', e.doc->'facts'->'decision',"
     "       w.commented_at IS NOT NULL, r.detail->>'rule'"
@@ -43,7 +44,8 @@ _OPEN_LEFT = (
     " LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
     " LEFT JOIN sortyard.withdrawn_pull AS w"
     "   ON (w.workspace_id, w.item_id) = (i.workspace_id, i.id)"
-    " WHERE i.state = 'withdrawn' AND r.detail->'left_open'->>'pull_state' = 'open'"
+    " WHERE (i.state = 'withdrawn' OR (i.state_kind = 'terminal' AND r.detail->>'rule' = %s))"
+    "   AND r.detail->'left_open'->>'pull_state' = 'open'"
     "   AND jsonb_typeof(r.detail->'left_open'->'pull_number') = 'number'"
     "   AND w.done_at IS NULL"
     " ORDER BY w.attempted_at NULLS FIRST, r.entered_at LIMIT %s"
@@ -121,7 +123,7 @@ class PullCloser:
         """One pass; how many items were done (closed, or found closed already)."""
         try:
             with self._connect() as conn:
-                rows = conn.execute(_OPEN_LEFT, (PASS_ITEMS,)).fetchall()
+                rows = conn.execute(_OPEN_LEFT, (FIX_ROUNDS_SPENT, PASS_ITEMS)).fetchall()
         except Exception as error:  # before migration 0028, or the database is away
             log.warning("withdrawn pull pass failed: %s", type(error).__name__)
             return 0

@@ -402,7 +402,8 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
     its pull request closed, the next item admitted, and one entry stands in the Inbox. ITEM-2's
     last report left findings out: a person is asked. CASE 2: Start over files the spec anew from
     the base, with what the person changed there (the console's part is board-view.test.tsx) and
-    nothing a review wrote. CASE 3: the new item, on the shipped table, is answered within two
+    nothing a review wrote. ITEM-4's table would record a withdrawal as a merge: that is no way
+    out, and a person is asked. CASE 3: the new item, on the shipped table, is answered within two
     rounds, and merges."""
     actions = {"fix": "commit:repair.txt", "review": "review-new-security"}
     wrote = {"findings": [{"index": 0, "key": "leak-0123456789ab", "text": "REVIEWER-WROTE"}]}
@@ -454,6 +455,11 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
                 (ask,) = asks()  # one entry, a refused cleanup of its Job or not
                 assert ask["answers"] == ["start-over"]
 
+                merging = before_rounds().replace(
+                    'withdraw = "withdrawn"', 'withdraw = "merged", abandon = "withdrawn"'
+                )
+                adopt({"text": merging})
+                assert w.admit("ITEM-4").status == 201
                 adopt({"follow": "default"})
                 body = {"answer": "start-over", "reason": "Start over.", "outcome": "Do less."}
                 body["stay_entered_at"] = ask["stay_entered_at"]
@@ -466,12 +472,12 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
                 kept = {k: v for k, v in old["spec"].items() if k != "finding"}
                 assert new != "ITEM-1" and item["spec"] == {**kept, "outcome": "Do less."}
                 w.held = set()
-                both = ("ITEM-2", new)
-                await drive(w, service, lambda: all(w.states()[i] in ended for i in both), "both")
+                rest = ("ITEM-2", "ITEM-4", new)
+                await drive(w, service, lambda: all(w.states()[i] in ended for i in rest), "rest")
             finally:
                 await service.kill()
-            assert [w.states()[i] for i in both] == ["escalated", "merged"]
-            assert [w.path(i).count("fixing") for i in both] == [2, 2]
+            assert [w.states()[i] for i in rest] == ["escalated", "escalated", "merged"]
+            assert [w.path(i).count("fixing") for i in rest] == [2, 1, 2]
             build = next(b for b in w.ran if b["item"] == new)
             assert build["mode"] == "build" and build["base"] == "main"
             for served in (pull.comments, ask, item, build):

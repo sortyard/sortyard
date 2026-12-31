@@ -582,11 +582,11 @@ elif action == "review-introduce-security":
              {"key": "keep-me", "text": "Something to change.", "kind": "other"})
     print(json.dumps({"verdict": "findings", "findings": [found]}))
 elif action == "review-new-security":
-    # Every review of ITEM-1 finds a security problem of its own (its key names the head); a
+    # Every review of ITEM-1 and ITEM-4 finds a security problem of its own (its key names the head); a
     # review of any other item is review-introduce-security-then-approve's.
     handed = brief()
     text = handed.get("text", "")
-    if handed.get("item") == "ITEM-1":
+    if handed.get("item") in ("ITEM-1", "ITEM-4"):
         key = "leak-" + git("rev-parse", "HEAD").strip()[:12]
         print(json.dumps({"verdict": "findings", "findings": [
             {"key": key, "text": "REVIEWER-WROTE-THIS", "kind": "security"}]}))

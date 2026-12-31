@@ -159,7 +159,8 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   `start-over` files its spec as a new item, without the `finding` data of an item filed from
   review findings. A result nobody could read, or a report not proven whole, stays a person's
   (R9). An adopted table without the key gets it as a new item is admitted
-  (`states.with_fix_rounds`); an item under way keeps the table it is pinned to;
+  (`states.with_fix_rounds`), unless its `withdraw` leads to no terminal or to one that names a
+  lifecycle (`merged`): that is no way out, and a person answers there as before; an item under way keeps the table it is pinned to;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)

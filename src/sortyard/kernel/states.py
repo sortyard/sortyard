@@ -719,7 +719,10 @@ def load(text: str) -> StateTable:
 
     for state in states.values():
         if state.fix_rounds is not None and not _withdraws(states):
-            raise _fail(state.name, "fix-rounds needs decisions whose withdraw ends the item")
+            raise _fail(
+                state.name,
+                "fix-rounds needs decisions whose withdraw ends the item, with no lifecycle",
+            )
 
     # The non-code workflow's delivery (sy-noncode-route): a state that records `delivered` is a
     # terminal no item starts in, entered only by `accepted` from the delivery reviewer, or by
@@ -1496,15 +1499,20 @@ def one_pass_text() -> str:
 
 
 def _withdraws(states: Mapping[str, State]) -> bool:
-    """Whether every decision's withdraw ends the item: its way out once its rounds are spent."""
+    """Whether every decision's withdraw ends the item and records nothing else: its way out once
+    its rounds are spent. A terminal that names a lifecycle (merged, delivered) says the work was
+    done, and would clear the links of the items that wait on it."""
     outs = [states.get(s.next.get(WITHDRAW, "")) for s in states.values() if s.decision]
-    return bool(outs) and all(out is not None and out.terminal for out in outs)
+    return bool(outs) and all(
+        out is not None and out.terminal and out.lifecycle is None for out in outs
+    )
 
 
 def with_fix_rounds(table: StateTable) -> StateTable:
     """`table` as a new item starts on it (sy-two-rounds-then-out): an adopted table from before
     the count gets it, in place of its repeat-finding stop, on each review whose findings go to
-    a fix. One whose withdraw does not end the item has no way out, and stays as it is."""
+    a fix. One whose withdraw does not end the item, or ends it as merged, has no way out
+    (`_withdraws`), and stays as it is: a person answers its holds."""
     if not _withdraws(table.states):
         return table
     decider = next(s.name for s in table.states.values() if s.decision)
