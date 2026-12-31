@@ -145,7 +145,12 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.providers import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
-from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
+from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
+    AttestedOutput,
+    _by_key,
+    _said,
+    _stuck,
+)
 
 TOKEN_ENV = MODEL_CREDENTIAL_ENV[0]  # "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
@@ -473,7 +478,15 @@ CLAUDE_ARGS = (
     "--setting-sources",
     "user",
     "--strict-mcp-config",
+    "--disallowedTools",  # it only watches in the background (`claude_env`)
+    "Monitor",
 )
+# Said once, in the same session, to a build or a fix that ended without its result (`lacks_result`).
+ASK_AGAIN = (
+    "Nothing runs any more and nobody will wake you: run what is still needed in the foreground, "
+    "and end with what the brief asks for."
+)
+ASK_LEFT = 60.0  # seconds of the limit that must be left to ask
 # Every command Claude Code's Bash tool starts runs through this program (CLAUDE_CODE_SHELL_PREFIX):
 # in a Landlock domain the agent processes are outside of (sandbox.py, SORTYARD-195).
 SANDBOX = "/usr/local/bin/estate-sandbox"
@@ -1311,6 +1324,8 @@ def claude_env(home: pathlib.Path) -> dict[str, str]:
         COREPACK_HOME=str(home / ".cache" / "corepack"),
         TMPDIR=str(home / "tmp"),
         DISABLE_AUTOUPDATER="1",
+        # Nothing in a Job can wait for one; a timeout may be as long as the run (`run_claude`).
+        CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1",
     )
     return env
 
@@ -1505,13 +1520,21 @@ def _stopped(echo: Any) -> None:
             echo.stop()
 
 
-def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
+def answered(status: int, result: Mapping[str, Any] | None) -> str | None:
+    """The answer of a run that ended well, else None."""
+    said = None if status or not result or result.get("is_error") else result.get("result")
+    return said if isinstance(said, str) else None
+
+
+def run_claude(prompt: str, model: str, limit: float, fix: bool = False, lacks: Any = None) -> str:
     """Claude Code's answer to `prompt`, or AgentError. Never runs without a time limit. A fix
-    is told how to reproduce CI here (CI_SERVICES_NOTE, and PROC_NOTE where it applies)."""
+    is told how to reproduce CI here (CI_SERVICES_NOTE, and PROC_NOTE where it applies). An
+    answer that `lacks` its result is asked for once more (ASK_AGAIN) in what is left of the
+    limit; when that run fails, the first answer stands, so its work is not lost (R5)."""
     binary = os.environ.get("ESTATE_AGENT_CLAUDE") or "claude"
     argv = [binary, *CLAUDE_ARGS, *(("--model", model) if model else ())]
     home = agent_home()
-    env = claude_env(home)
+    env = claude_env(home) | {"BASH_MAX_TIMEOUT_MS": str(int(limit * 1000))}
     kind = check_sandbox(env)
     notes = [HISTORY_NOTE]
     if fix:
@@ -1519,6 +1542,7 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
     prompt = "\n\n".join([prompt.rstrip(), *notes]) + "\n"
     began = time.monotonic()
     progress, tokens, settled, result = Progress(began), Tokens(), Settled(), None
+    first, asked = "", False
     try:
         status, said, complained = run_attested(
             "Claude Code",
@@ -1532,6 +1556,22 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
             settled=settled,
         )
         result = settled.last()
+        text, session = answered(status, result), (result or {}).get("session_id")
+        left = limit - (time.monotonic() - began)
+        may_ask = lacks and text is not None and isinstance(session, str) and left >= ASK_LEFT
+        if may_ask and not _STOPS["signum"] and lacks(text):
+            asked = True
+            progress.say("ended without what its brief asks for: asked once more")
+            progress._ended = None  # its commands are timed again
+            tokens.write(b"\n")  # the first run's last line may have no line feed
+            again = Settled()
+            resume = [*argv, "--resume", session]
+            code, _, more = run_attested(
+                "Claude Code", resume, env, ASK_AGAIN, left, home, progress, tokens, again
+            )
+            complained += more
+            if answered(code, again.last()) is not None:
+                first, result = f"{text}\n\n", again.last()
     finally:
         # The servers estate-ci-services started were killed with the rest of the tree; their
         # clusters go too, however the run ended.
@@ -1541,7 +1581,9 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
         # However it ended (at its limit too): what was seen of the run, for the job's span.
         # Nothing here may change how the run ends (R5).
         try:
-            found = progress.stats(result, time.monotonic() - began) | tokens.total()
+            # A result event speaks of its own run alone: of two, the counts seen are kept.
+            ran = time.monotonic() - began
+            found = progress.stats(None if asked else result, ran) | tokens.total()
             progress.say(
                 f"ended: {found['tool_calls']} tool calls, {found['compactions']} compactions"
             )
@@ -1567,7 +1609,7 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
         limit_said(answer if isinstance(answer, str) else "", errors, plain_lines(said))
         shown = tail(str(answer if answer is not None else errors or result.get("subtype")))
         raise AgentError(f"Claude Code failed (exit {status}): {shown}")
-    return scrub(answer)
+    return scrub(first + answer)
 
 
 def codex_env(home: pathlib.Path, codex_home: pathlib.Path) -> dict[str, str]:
@@ -1801,6 +1843,27 @@ def holds_credential(start: str, head: str) -> bool:
     return any(form in held for form in _FORMS)
 
 
+def lacks_result(mode: str, start: str, answer: str) -> bool:
+    """Whether a build or a fix ended without the result its brief (the worker's, SORTYARD_BRIEF)
+    asks for, the answer read as the worker reads it: a fix's answers to the findings handed to
+    it; a commit, or for failed checks an answer; a build's commit, an earlier build's included.
+    A stuck and a missing dependency are results, and so is a plain fix that changed nothing."""
+    try:
+        brief = json.loads(pathlib.Path(os.environ.get(BRIEF_ENV) or "").read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(brief, Mapping) or _stuck(answer) or _said(answer, "missing-dependency"):
+        return False
+    asks = mode == "build" or brief.get("answers") or brief.get("unrelated")
+    if not asks or _by_key(_said(answer, "answers", stray_braces=True)):
+        return False
+    if mode == "fix" and brief.get("answers"):
+        return True
+    seal_git()  # git runs here after Claude Code
+    since = f"refs/remotes/origin/{brief.get('base')}" if mode == "build" else start
+    return git("rev-list", "--count", f"{since}..HEAD", check=False) == "0"
+
+
 def work(mode: str, brief: str, model: str, limit: float) -> int:
     """build or fix: run Claude Code, then make sure its work is committed on the branch."""
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)
@@ -1811,7 +1874,8 @@ def work(mode: str, brief: str, model: str, limit: float) -> int:
     keep_git()
     stopped: AgentError | None = None
     try:
-        answer = run_claude(brief, model, limit, fix=mode == "fix")
+        lacks = lambda said: lacks_result(mode, start, said)  # noqa: E731
+        answer = run_claude(brief, model, limit, fix=mode == "fix", lacks=lacks)
     except (TimeLimit, Stopped) as error:
         # Stopped before it ended: what it did is kept all the same, committed on the branch
         # for the worker to push and the next build to continue from (sortyard SY-DEC-037).

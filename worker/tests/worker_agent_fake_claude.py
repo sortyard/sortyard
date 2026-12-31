@@ -320,12 +320,22 @@ def check_claude(argv):
         "--setting-sources",
         "user",
         "--strict-mcp-config",
+        "--disallowedTools",
+        "Monitor",
     ]
     if os.environ.get("FAKE_CLAUDE_MODE") == "review":
         refuse("a review runs on Codex, never on Claude Code (owner intent I74)")
     if os.environ.get("FAKE_CLAUDE_MODEL"):
         want += ["--model", os.environ["FAKE_CLAUDE_MODEL"]]
     (LOG / "argv.json").write_text(json.dumps(argv))
+    if argv[-2:] == ["--resume", "fake"]:  # the session its events name, asked once more
+        with (LOG / "resumed").open("a") as resumed:
+            resumed.write("x")
+        again = os.environ["FAKE_CLAUDE_AGAIN"]
+        os.environ.update(FAKE_CLAUDE_PLAY="answer", FAKE_CLAUDE_ANSWER=again)
+        argv = argv[:-2]
+    if os.environ.get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") != "1":
+        refuse("background commands are not switched off")
     if argv != want:
         refuse(f"command line {argv} is not {want}")
     if not TOKEN:
