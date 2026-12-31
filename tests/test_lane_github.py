@@ -66,7 +66,7 @@ from sortyard.services.check_output import (
 )
 from sortyard.services.check_output import entry as entry_of
 from tests import runtime_harness
-from tests.fake_github import APP_ID, DROP, KEY, PEM, FakeGitHub, FakePull, FakeRepo, Fault, serving
+from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, Fault, serving
 from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
@@ -1060,7 +1060,7 @@ def test_the_repository_probe_pushes_and_deletes_a_scratch_ref() -> None:
         short = RepositoryProbe(_DropsWorkflows(w.port))
         lacking = short(Need.parse("repository:walwarden/deploy"), LANE)
         assert not lacking.passed and "workflows" in lacking.output
-        # A refused delete is a failure at once that names the ref.
+        # A scratch ref that could not be deleted is a failure that names the ref.
         stuck = RepositoryProbe(_CannotDelete(w.port))(Need.parse(f"repository:{REPO}"), LANE)
         assert not stuck.passed and "refs/heads/" in stuck.output
         # A repository the lane does not declare, a need of another kind, a repository GitHub
@@ -1080,13 +1080,18 @@ def test_a_short_network_fault_does_not_fail_the_repository_probe() -> None:
     with world() as w:
         probe = RepositoryProbe(w.port, sleep=lambda seconds: None)
         need, before = Need.parse(f"repository:{REPO}"), dict(w.repo.refs)
-        w.fake.fail_next(DROP, operation="git/create-ref")
-        w.fake.fail_next(DROP, Fault(502), operation="git/delete-ref")
+        w.fake.fail_next(Fault(), operation="git/create-ref")
+        w.fake.fail_next(Fault(), Fault(502), operation="git/delete-ref")
         assert probe(need, LANE).passed and w.repo.refs == before
-        w.fake.fail_next(*[DROP] * 4, operation="git/delete-ref")
+        w.fake.fail_next(*[Fault()] * 4, operation="git/delete-ref")
         result = probe(need, LANE)
         (left,) = w.repo.refs.keys() - before.keys()
         assert result.passed and left in result.output and not w.fake.faulted()
+        # One refusal fails the probe at once. A branch it did not push is never deleted.
+        w.fake.fail_next(Fault(403), operation="git/delete-ref")
+        assert not probe(need, LANE).passed and len(w.repo.refs) == len(before) + 2
+        taken = RepositoryProbe(w.port, unique=lambda: left.rpartition("/")[2])
+        assert not taken(need, LANE).passed and left in w.repo.refs
 
 
 class _DropsWorkflows(_Wrapped):

@@ -27,8 +27,7 @@ Built on the port:
   by the adapter's `count` and read back from the call, so it survives a restart.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that one repository, and for a repository declared with
-  workflow-files asks for, and checks it was given, the workflows permission. A write with no
-  answer is tried again; a push that worked passes even when its scratch ref could not be deleted.
+  workflow-files asks for, and checks it was given, the workflows permission.
 
 There is no webhook receiver, so everything is poll-shaped. An owner is called with the item
 workflow's call and answers at once when GitHub already knows the result; otherwise it answers
@@ -152,9 +151,7 @@ EVIDENCE_READS: Mapping[str, str] = {"actions": "read", "contents": "read"}
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
-# The tries of the repository probe's writes. The budget is the whole probe's: it runs in an owner
-# step (`sortyard.kernel.item.STEP_TIMEOUT`, 60 s), and one try may take the port's 20 s.
-PROBE_TRIES = Policy(attempts=4, first=1.0, budget=30.0)
+PROBE_TRIES = Policy(attempts=4, first=1.0, budget=30.0)  # within `item.STEP_TIMEOUT`, 60 s
 PROBE_REFUSED = (401, 403, 404)  # a delete answered so is refused: the probe fails at once
 CHECKS_FAILED = "checks failed: "
 # The fix brief's CI section (sy-fix-brief-carries-ci-failures, `CiAdapter.head_failures`): what
@@ -2814,31 +2811,38 @@ class RepositoryProbe:
             heads = self._port.refs(token, need.name, "heads")
             if not heads:
                 return ProbeResult(False, f"{need.name} has no branch to point a scratch ref at")
-            sha = heads[0].sha
-            create = lambda: self._port.create_ref(token, need.name, ref, sha)  # noqa: E731
-            self._write(create, "Reference already exists", began)
+            mine = Ref(ref, heads[0].sha)  # this probe's when the listing before did not have it
+            pushed = lambda: mine in {*self._port.refs(token, need.name, "heads")} - {*heads}  # noqa: E731
+            create = lambda: self._port.create_ref(token, need.name, ref, mine.sha)  # noqa: E731
+            self._write(create, pushed, began)
         except GitHubError as error:
             return ProbeResult(False, str(error))
         try:
             delete = lambda: self._port.delete_ref(token, need.name, ref)  # noqa: E731
-            self._write(delete, "Reference does not exist", began, *PROBE_REFUSED)
+            gone = lambda: mine not in self._port.refs(token, need.name, "heads")  # noqa: E731
+            self._write(delete, gone, began, *PROBE_REFUSED)
         except GitHubError as error:
             left = f"pushed {ref} in {need.name} but could not delete it, it is left: {error}"
             return ProbeResult(error.status not in PROBE_REFUSED, left)
         return ProbeResult(True, f"pushed and deleted {ref} in {need.name}")
 
-    def _write(self, send: Callable[[], None], done: str, began: float, *final: int) -> None:
+    def _write(
+        self, send: Callable[[], None], done: Callable[[], bool], began: float, *final: int
+    ) -> None:
         """`send`, tried again on no answer or a status that is not one of `final`, when any is
-        given. A 422 saying `done`: a try with no answer had worked (the ref is this probe's)."""
+        given. A 422 is a success only after such a try, when `done` reads that it had worked."""
+        again = False
 
         def once() -> None:
+            nonlocal again
             try:
                 send()
             except GitHubError as error:
-                if error.status == 422 and error.said == done:
+                if again and error.status == 422 and done():
                     return
                 if error.status and (not final or error.status in final):
                     raise
+                again = True
                 raise Retryable(error, what="the repository probe's write") from None
 
         left = PROBE_TRIES.budget - (time.monotonic() - began)
