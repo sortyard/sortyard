@@ -253,3 +253,15 @@ def test_a_workers_token_count_is_kept_and_every_token_is_masked() -> None:
         "input_tokens_x": "***",
         "api_token": "***",
     }
+
+
+def test_a_token_that_begins_a_line_inside_json_is_masked() -> None:
+    long = "aB3" * 10
+    prefixes = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sy_", "sys_"]
+    jwt = f"eyJ{long}.{long}.{long}"
+    for token in (*(p + long for p in [*prefixes, "sk-", "xoxb-"]), AWS, "ASIA" + AWS[4:], jwt):
+        line = json.dumps({"log": f"first\n{token}\nlast"})
+        assert redaction.masked(line) == json.dumps({"log": "first\n***\nlast"}), token
+    for words in ("task-force-for-the-coming-quarter", "risk-assessment-of-the-release", "eyJ"):
+        line = json.dumps({"log": f"first\n{words}\tlast"})
+        assert redaction.masked(line) == line
