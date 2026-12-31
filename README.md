@@ -6,7 +6,8 @@
 </p>
 
 <p align="center"><strong>Agent work, in order.</strong><br>
-AI coding agents take your written change to a merged pull request, on your own cluster.</p>
+The open-source delivery harness: AI coding agents take your written change
+to a merged pull request, on your own cluster.</p>
 
 <p align="center">
   <a href="https://github.com/sortyard/sortyard/actions/workflows/ci.yml"><img src="https://github.com/sortyard/sortyard/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
@@ -73,4 +74,18 @@ problems privately, as [`SECURITY.md`](SECURITY.md) says.
 
 ## Licence
 
-[Apache 2.0](LICENSE). Earlier versions: see [`NOTICE`](NOTICE).
+[Apache 2.0](LICENSE).
+
+<details>
+<summary>Earlier versions and third-party files</summary>
+
+Sortyard is licensed under the Apache License, Version 2.0; see
+LICENSE. Versions of this repository from commit c68a500d up to the commit that added this
+notice were published under the Functional Source License, Version 1.1, ALv2 Future License
+(FSL-1.1-ALv2); they are now also available under the Apache License, Version 2.0. The spec/
+directory stayed under the Apache License, Version 2.0 throughout. Versions published before
+commit c68a500d were published under the Apache License, Version 2.0 and remain available under
+it. Third-party files included in the repository keep their own licences, as their provenance
+records state.
+
+</details>
