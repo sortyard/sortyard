@@ -21,10 +21,13 @@ MASK = "***"
 # A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
 # run of name or token characters starts only where the run starts (the lookbehinds) and does not
 # give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
+# In a line of JSON a newline is `\n`, its letter against the token after it: a token also begins
+# right after such an escape.
 _CREDENTIAL_TEXT = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
+    r"(?:\b|(?<=\\[abfnrtv]))"
+    r"(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
     r"|sy[a-z]?_[A-Za-z0-9_-]{20,}+|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
+    r"|(?:(?<![A-Za-z0-9_-])|(?<=\\[abfnrtv]))eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
     re.DOTALL,
 )
