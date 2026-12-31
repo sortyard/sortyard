@@ -363,6 +363,10 @@ Read these before you trust a green run.
   so every replica item builds on the seed commit; and the replica's lane runs no checks
   (`checks = []`), so `checking` passes at once there. Fix and red-check paths are covered by
   `tests/test_lane_runtime.py`, not by the replica.
+- `sortyard.drain` and `sortyard.drain_moved_deadline` (migration 0036) are read by nothing: the
+  operator drain is taken out (sy-out-drain). They stay for one release, because migrations run
+  while the release before still serves, and its `getDrain` reads the table. A migration in a
+  later release drops them, after checking under a lock that the table is empty.
 - Friction found building the replica and this brief:
   `docs/findings/contributor-foundation.md`. The goldfish install run:
   `docs/goldfish/phase-1-install-smoke.md`.
