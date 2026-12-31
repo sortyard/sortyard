@@ -404,11 +404,12 @@ class BuildAndFix(Case):
         two = {"answers": [{"key": "k1"}, {"key": "k2"}]}
         merge = {"finding": {"finding": "the pull request conflicts with its base branch at head "}}
         k1, k2 = ({"key": key, "answer": "stale", "reason": "r"} for key in ("k1", "k2"))
-        one, both = json.dumps({"answers": [k1]}), json.dumps({"answers": [k1, k2]})
+        one, other, both = (json.dumps({"answers": given}) for given in ([k1], [k2], [k1, k2]))
         # CASE 1, then CASE 2. With nothing `said` the first run commits, and says "Done.".
         for brief, said, again, asked, last, env in (
             (two, "", both, "x", both, {}),
-            (two, one, "Waiting.", "x", "Waiting.", {}),
+            (two, one, other, "x", both, {}),
+            (two, one, "hang", "x", one, {"ESTATE_AGENT_LIMIT": "6"}),
             (merge, "Waiting.", stuck, "x", stuck, {}),
             (two, both, "", "", both, {}),
             (two, stuck, "", "", stuck, {}),
@@ -420,7 +421,7 @@ class BuildAndFix(Case):
                 path.write_text(json.dumps(brief))
                 start, play = self.checkout("fix"), "answer" if said else "edit-commit"
                 env |= {"FAKE_CLAUDE_ANSWER": said, "FAKE_CLAUDE_AGAIN": again}
-                done = self.run_agent("fix", play, SORTYARD_BRIEF=str(path), **env)
+                done = self.run_agent("fix", play, limit=None, SORTYARD_BRIEF=str(path), **env)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual((self.log / "resumed").read_text(), asked)
                 self.assertEqual(done.stdout.strip().splitlines()[-1], last)

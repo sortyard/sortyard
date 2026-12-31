@@ -330,8 +330,8 @@ def check_claude(argv):
     (LOG / "argv.json").write_text(json.dumps(argv))
     if argv[-2:] == ["--resume", "fake"]:  # the session its events name, asked once more
         (LOG / "resumed").open("a").write("x")
-        os.environ["FAKE_CLAUDE_PLAY"] = "answer"
-        os.environ["FAKE_CLAUDE_ANSWER"] = os.environ["FAKE_CLAUDE_AGAIN"]
+        again = os.environ["FAKE_CLAUDE_ANSWER"] = os.environ["FAKE_CLAUDE_AGAIN"]
+        os.environ["FAKE_CLAUDE_PLAY"] = "hang" if again == "hang" else "answer"
         argv = argv[:-2]
     if gone := os.environ.get("FAKE_CLAUDE_GONE"):  # it cannot be started again
         os.unlink(gone)
