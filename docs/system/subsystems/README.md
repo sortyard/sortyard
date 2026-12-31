@@ -45,7 +45,7 @@ Every operation these pages cite was checked against that set; the others are ma
 | 12 | [Definitions registry](12-definitions-registry.md) | [18](../components/18-definitions-registry.md) | **Partial**: two kinds (state table, decision policy) with pins |
 | 13 | [Environment and workspace](13-environment-and-workspace.md) | [14](../components/14-environment-provisioning.md), [6](../components/06-layered-persistence.md) | **Partial**: one image per lane, need probes, checkout plus brief; layers designed |
 | 14 | [Infrastructure integrations](14-infrastructure-integrations.md) | [4](../components/04-synthetics.md) (part), [1](../components/01-job-runner.md) (k8s side), chart | **Partial**: Jobs, RBAC, chart, OTLP traces and first metrics, kept logs (SORTYARD-330) |
-| 15 | [Console, concierge and views](15-console-concierge-views.md) | [11](../components/11-user-interface.md) | **Partial**: console and built-in views; user views and concierge designed (SORTYARD-338, 339) |
+| 15 | [Console, concierge and views](15-console-concierge-views.md) | [11](../components/11-user-interface.md) | **Partial**: console; concierge designed (SORTYARD-339) |
 
 Components [7 (memory)](../components/07-memory-systems.md), [8 (RPC)](../components/08-rpc.md),
 [12 (planner)](../components/12-planner.md) and [16 (evals)](../components/16-evals-and-tuning.md)
@@ -345,7 +345,7 @@ flowchart TD
 | [15 Console, concierge and views](15-console-concierge-views.md) | [10 Evidence and doctrine](10-evidence-and-doctrine.md) | redacted findings |
 | [15 Console, concierge and views](15-console-concierge-views.md) | [01 Model-provider gateway](01-model-provider-gateway.md) | provider config |
 | [15 Console, concierge and views](15-console-concierge-views.md) | [02 Credential manager](02-credential-manager.md) | credential writes, sign-in |
-| [15 Console, concierge and views](15-console-concierge-views.md) | [12 Definitions registry](12-definitions-registry.md) | definitions, views (designed) |
+| [15 Console, concierge and views](15-console-concierge-views.md) | [12 Definitions registry](12-definitions-registry.md) | definitions |
 | [15 Console, concierge and views](15-console-concierge-views.md) | [07 Notifications and connectors](07-notifications-and-connectors.md) | channels (designed) |
 | [15 Console, concierge and views](15-console-concierge-views.md) | [11 Budget and capacity](11-budget-and-capacity.md) | usage (designed) |
 | [15 Console, concierge and views](15-console-concierge-views.md) | [14 Infrastructure integrations](14-infrastructure-integrations.md) | bundle in image |

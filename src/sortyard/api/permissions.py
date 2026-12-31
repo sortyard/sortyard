@@ -53,9 +53,7 @@ def _op(
     )
 
 
-#: The operations that answer a stream (text/event-stream), not one JSON document: never a
-#: saved view's binding, which the console reads whole as JSON (sortyard.console.views and
-#: console/scripts/operations.py take only JSON reads).
+#: The operations that answer a stream (text/event-stream), not one JSON document.
 STREAMING = frozenset({"streamEvents"})
 
 
@@ -85,14 +83,6 @@ _OPERATIONS = [
         "listProjectAsks",
         "GET",
         "/projects/{project_id}/asks",
-        "admin operator viewer conductor grooming-agent",
-    ),
-    # The pickup preview (I96): what the scheduler grants next in a project, and why each
-    # queued item waits. A read; the project is a query parameter.
-    _op(
-        "getPickupPreview",
-        "GET",
-        "/pickup-preview",
         "admin operator viewer conductor grooming-agent",
     ),
     _op(
@@ -184,15 +174,6 @@ _OPERATIONS = [
     # value, and setCredential is admin's alone, like createSecret. removeCredential is admin's,
     # and an operator's for a subscription (byos) only: the handler refuses an operator any
     # other source (SY-DEC-033).
-    # Console views (owner intent I96): the workspace's stored views and the built-in ones.
-    _op("listViews", "GET", "/views", "admin operator viewer"),
-    _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
-    _op("saveView", "PUT", "/views/{view_id}", "admin operator"),
-    # Requests for a view (sy-api-view-requests-v2): filed by those who save views, read by
-    # every member role; answered by the kernel's view agent through the store, not here.
-    _op("listViewRequests", "GET", "/view-requests", "admin operator viewer"),
-    _op("createViewRequest", "POST", "/view-requests", "admin operator"),
-    _op("getViewRequest", "GET", "/view-requests/{request_id}", "admin operator viewer"),
     # Connections (the connector registry, ROADMAP-2026-12-11): read by every member role,
     # written by admins (a project-confined admin within its project only).
     _op("listConnections", "GET", "/connections", "admin operator viewer"),
@@ -283,7 +264,6 @@ _OPERATIONS = [
         "admin operator viewer conductor",
     ),
     _op("createEvalRun", "POST", "/evals/{eval_id}/runs", "admin operator conductor", "eval.run"),
-    _op("listEvalRuns", "GET", "/eval-runs", "admin operator viewer conductor"),
     _op("getEvalRun", "GET", "/eval-runs/{eval_run_id}", "admin operator viewer conductor"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
@@ -383,7 +363,6 @@ _OPERATIONS = [
         "admin operator viewer conductor grooming-agent",
     ),
     # Work: decisions (§3.3)
-    _op("listDecisions", "GET", "/decisions", "admin operator viewer conductor"),
     _op("createDecision", "POST", "/decisions", "admin operator conductor", "decision.create"),
     _op("getDecision", "GET", "/decisions/{decision_id}", "admin operator viewer conductor"),
     _op(

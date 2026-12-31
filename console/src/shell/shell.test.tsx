@@ -2,7 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import stylesheet from "../index.css?inline";
-import { CATALOG_ID } from "../catalog/registry";
 // Static imports: a dynamic import() inside a test is a module load at test time, which the vitest
 // mocker can fail ("chunk failed to load") on a loaded CI runner.
 import { routeFromHash } from "./Shell";
@@ -281,36 +280,18 @@ test("Retry after a stall waits its own 10 s", async () => {
   }
 });
 
-test("following an internal link opens its view, and an unknown route is reported", async () => {
-  // A view whose route takes /p/x1: the link must render it, not only leave the shell's status.
-  const create = { version: "1.0", createSurface: { surfaceId: "page", catalogId: CATALOG_ID } };
-  const components = {
-    version: "1.0",
-    updateComponents: { surfaceId: "page", components: [{ id: "root", component: "Heading", text: "Page view body", level: 1 }] },
-  };
-  const view = { id: "page", title: "Page", spec: { route: "/p/{page_id}", a2ui: [create, components], bindings: [] } };
-  const f = mockApi();
-  const inner = f.getMockImplementation()!;
-  f.mockImplementation(async (url: string, init?: RequestInit) => {
-    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
-    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views") return Response.json({ items: [view] });
-    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views/page") return Response.json(view);
-    return inner(url, init);
-  });
+test("following an internal link opens its page, and an unknown route is reported", async () => {
+  mockApi();
   render(<App />);
   await signIn();
   await screen.findByText("operator");
-  window.location.hash = "#/p/x1";
+  window.location.hash = "#/board";
   fireEvent(window, new HashChangeEvent("hashchange"));
-  // The shell shows "Loading…", then the page "Loading view…", before the view itself: wait for
-  // the view's own content, so the test fails if the view for /p/x1 is never rendered.
-  expect((await screen.findByRole("heading", { name: "Page view body" })).textContent).toBe("Page view body");
-  expect(screen.queryByRole("status")).toBeNull();
-  expect(screen.getByRole("region", { name: "Page" }).id).toBe("view-page");
+  expect(await screen.findByRole("heading", { name: "Board" })).toBeTruthy();
   window.location.hash = "#/q/x1";
   fireEvent(window, new HashChangeEvent("hashchange"));
   await waitFor(() => expect(screen.getByRole("status").textContent).toContain("There is no page at this address."));
-  expect(screen.queryByRole("heading", { name: "Page view body" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Board" })).toBeNull();
   window.location.hash = "#/overview";
   fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByText("There is no page at this address.")).toBeNull();
@@ -330,10 +311,7 @@ test("a malformed URL fragment shows the no-view state, not a blank page", async
 });
 
 test("going Home from a malformed fragment clears its no-view state", async () => {
-  // The view list has not answered yet when the late hashchange below arrives.
-  const f = mockApi();
-  const inner = f.getMockImplementation()!;
-  f.mockImplementation(async (url: string, init?: RequestInit) => (String(url).includes("/views") ? new Promise<Response>(() => {}) : inner(url, init)));
+  mockApi();
   window.location.hash = "#/overview/%";
   render(<App />);
   await signIn();
@@ -346,7 +324,7 @@ test("going Home from a malformed fragment clears its no-view state", async () =
   window.location.hash = "";
 });
 
-test("a malformed fragment behind a recognised view prefix still shows the no-view state", async () => {
+test("a malformed fragment behind a recognised prefix still shows the no-view state", async () => {
   mockApi();
   window.location.hash = "#/overview/%";
   render(<App />);
@@ -377,7 +355,7 @@ test("an item route opens an item-specific destination, ids with a slash include
   window.location.hash = "";
 });
 
-test("a Table row link under /overview keeps the Overview, not an item destination", async () => {
+test("an old address under /overview opens Home, not an item destination", async () => {
   mockApi();
   render(<App />);
   await signIn();
@@ -391,68 +369,23 @@ test("a Table row link under /overview keeps the Overview, not an item destinati
 });
 
 test("a bind link's fragment is never routed: no API GET holds its notification id", async () => {
-  // A one-segment parameterized saved view (/{page_id}) whose binding puts the parameter in a GET's
-  // path and another's query, and one whose route matches the bind link's own path: neither opens.
   const NID = "nid-secret-4f2a";
-  const create = { version: "1.0", createSurface: { surfaceId: "page", catalogId: CATALOG_ID } };
-  const components = {
-    version: "1.0",
-    updateComponents: { surfaceId: "page", components: [{ id: "root", component: "Heading", text: "Page view body", level: 1 }] },
-  };
-  const bindings = [
-    { path: "/a", operation: "getDecision", params: { decision_id: "{page_id}" } },
-    { path: "/b", operation: "getUsage", params: { probe: "{page_id}" } },
-  ];
-  const page = { id: "page", title: "Page", spec: { route: "/{page_id}", a2ui: [create, components], bindings } };
-  const links = { id: "links", title: "Links", spec: { route: "/workspaces/{w}/notify/{n}", a2ui: [create, components], bindings } };
   const f = mockApi();
-  const inner = f.getMockImplementation()!;
-  f.mockImplementation(async (url: string, init?: RequestInit) => {
-    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
-    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views") return Response.json({ items: [page, links] });
-    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views/page") return Response.json(page);
-    if (auth === "Bearer sy_secret" && url === "/v1/workspaces/ws-1/views/links") return Response.json(links);
-    return inner(url, init);
-  });
   history.pushState(null, "", `/console/workspaces/ws-1/notify/links#${NID}`);
   try {
     render(<App />);
     await signIn();
     await screen.findByText("operator");
-    await waitFor(() => expect(f.mock.calls.some(([u]) => String(u) === "/v1/workspaces/ws-1/views")).toBe(true));
     expect((await screen.findByRole("status")).textContent).toContain("confirms a notification address");
     // A late hashchange (the fragment as typed) changes nothing.
     fireEvent(window, new HashChangeEvent("hashchange"));
     await act(() => new Promise((r) => setTimeout(r, 50)));
-    expect(screen.queryByRole("heading", { name: "Page view body" })).toBeNull();
     expect(document.body.textContent).not.toContain(NID);
     for (const [url] of f.mock.calls) expect(String(url)).not.toContain(NID);
-    expect(f.mock.calls.some(([u]) => String(u).includes("/views/"))).toBe(false);
   } finally {
     history.pushState(null, "", "/");
   }
 });
-
-// Every built-in view the package ships, as listViews answers them.
-type View = { id: string; title: string; spec: { route: string; a2ui: { updateComponents?: { components: { component: string; text?: unknown }[] } }[] } };
-const BUILTIN = Object.values(import.meta.glob<View>("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }));
-// Three views a workspace saved: one that needs a run and a parameter every object inherits the name
-// of, one whose route is the Inbox's plain address, and one whose route takes any two segments ending in home.
-const saved = (id: string, title: string, route: string) => ({
-  id,
-  title,
-  spec: {
-    route,
-    a2ui: [
-      { version: "1.0", createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
-      { version: "1.0", updateComponents: { surfaceId: "s", components: [{ id: "root", component: "Heading", text: `${title} body`, level: 1 }] } },
-    ],
-  },
-});
-const VIEWS: View[] = [...BUILTIN, saved("audit", "Audit", "/audit/{run_id}/{constructor}"), saved("mail", "Mail", "/inbox"), saved("section", "Section", "/{section}/home")];
-// The first heading a view's own surface shows.
-const headingOf = (v: View) =>
-  v.spec.a2ui.flatMap((m) => m.updateComponents?.components ?? []).find((c) => c.component === "Heading" && typeof c.text === "string")!.text as string;
 
 /** The console's real stylesheet, as a phone 390 px wide and 768 px high applies it (jsdom's own window is 1024 by 768 px). */
 async function onAPhone(check: () => Promise<void>) {
@@ -473,7 +406,7 @@ async function onAPhone(check: () => Promise<void>) {
   }
 }
 
-test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and Settings; today's pages and old addresses open; the unknown and the unreachable say so", async () => {
+test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Board and Settings; today's pages and old addresses open; the unknown and the unreachable say so", async () => {
   let role = "operator";
   let answerAsks = () => {};
   const asked = new Promise<void>((r) => (answerAsks = r));
@@ -485,14 +418,12 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
   const api = vi.fn(async (url: string) => {
     const path = String(url).replace("/v1/workspaces/ws-1", "");
     if (url === "/v1/session") return Response.json({ ...SESSION, role, on_behalf_of: { kind: "human", id: "Ada" } });
-    if (path === "/views") return Response.json({ items: VIEWS });
     if (path === "/item-projects") return Response.json({ items: [{ project_id: "p1", counts: {} }, { project_id: "p2", counts: {} }] });
     const asks = /^\/projects\/(p1|p2)\/asks$/.exec(path);
     // The Inbox count needs every project's answer: p2's first comes late, and a later one never.
     if (asks?.[1] === "p2") await (p2Reads++ === 0 ? asked : new Promise(() => {}));
     if (asks) return Response.json({ asks: (asks[1] === "p1" ? ["a", "b"] : ["c"]).map(ask) });
-    const view = VIEWS.find((v) => path === `/views/${v.id}`);
-    return view ? Response.json(view) : Response.json({}, { status: 404 });
+    return Response.json({}, { status: 404 });
   });
   vi.stubGlobal("fetch", api);
   setToken("sy_secret");
@@ -516,7 +447,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     await onAPhone(async () => {
       // Found by role, so only what the phone displays.
       const entries = bar.getAllByRole("button");
-      expect(entries.map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Views", "Settings"]);
+      expect(entries.map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Board", "Settings"]);
       // At the bottom, and not stretched up from there.
       const place = getComputedStyle(entries[0].closest("aside")!);
       expect([place.position, place.bottom, place.top || "auto", place.height || "auto"]).toEqual(["fixed", "0px", "auto", "auto"]);
@@ -535,38 +466,14 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       fireEvent.click(inbox);
       expect((await screen.findAllByRole("link", { name: /Ask [abc]/ })).length).toBe(3);
     });
-    // The address alone names the screen: loaded again it is the Inbox, though a saved view has /inbox.
+    // The address alone names the screen: loaded again it is the Inbox.
     expect(address()).toBe("/console/inbox");
     let nav = await at(address());
     expect(await screen.findByRole("heading", { name: "Inbox" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Mail body" })).toBeNull();
-    // Nor does Home's own address take one of a saved view's.
     fireEvent.click(nav.getByRole("button", { name: "Home" }));
-    await at(address());
+    nav = await at(address());
     expect(await screen.findByRole("region", { name: "Home" })).toBeTruthy();
-    await at("/console/-/home");
-    expect(await screen.findByRole("heading", { name: "Section body" })).toBeTruthy();
-    nav = await at("/console/inbox");
 
-    // CASE 2: every view but those of an item is listed on the Views page, and shows its content from there.
-    await screen.findByRole("option", { name: "p1" });
-    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "p1" } });
-    for (const v of VIEWS.filter((b) => !b.spec.route.includes("{item_id}"))) {
-      fireEvent.click(nav.getByRole("button", { name: "Views" }));
-      fireEvent.click(within(screen.getByRole("region", { name: "Classic views" })).getByRole("button", { name: v.title }));
-      const shown = within(screen.getByRole("region", { name: v.title }));
-      if (v.id === "section") {
-        fireEvent.change(await shown.findByLabelText("Section"), { target: { value: "-" } });
-        fireEvent.click(shown.getByRole("button", { name: "Open" }));
-      }
-      if (v.id === "audit") {
-        fireEvent.change(await shown.findByLabelText("Run id"), { target: { value: "run/1" } });
-        fireEvent.change(shown.getByLabelText("Constructor"), { target: { value: "c1" } });
-        fireEvent.click(shown.getByRole("button", { name: "Open" }));
-        expect(address()).toBe("/console/v/audit/run%2F1/c1");
-      }
-      expect(await shown.findByRole("heading", { name: headingOf(v) }), v.id).toBeTruthy();
-    }
     // Notifications is a person's own: a break-glass token is not offered it, their cookie session is.
     fireEvent.click(nav.getByRole("button", { name: "Settings" }));
     expect(within(screen.getByRole("navigation", { name: "Settings" })).queryByRole("button", { name: "Notifications" })).toBeNull();
@@ -584,8 +491,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     for (const [old, region] of [
       ["/console/#/overview", "Home"],
       ["/console/#/settings", "Settings"],
-      ["/console/decisions", "Decisions"],
-      ["/console/#/v/runs/p1", "Runs"],
+      ["/console/decisions", "Home"],
       ["/console/board/p1", "Board"],
       ["/console/items/item-1?tab=runs", "Item"],
     ]) {
@@ -601,7 +507,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     load("/console/settings/nothing");
     expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();
-    expect(reads()).toEqual(["/v1/session", "/v1/workspaces/ws-1/views"]);
+    expect(reads()).toEqual(["/v1/session"]);
     expect(screen.getByRole("link", { name: "Go to Home" })).toBeTruthy();
     fireEvent.click(screen.getByRole("link", { name: "Go to the last page you visited" }));
     expect(address()).toBe("/console/items/item-1?tab=runs");
@@ -618,11 +524,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     expect(await screen.findByText("There is no page at this address.")).toBeTruthy();
     expect(screen.queryByRole("navigation")).toBeNull();
     expect(screen.getByRole("link", { name: "Go to Home" })).toBeTruthy();
-    // Every shipped view's own route is such a page, as its canonical address is (an item's own page and
-    // Home, which `overview/...` opens, are not refused).
-    const shipped = BUILTIN.map((v) => `/console${v.spec.route.replace(/\{\w+\}/g, "p1")}`).filter((to) => !["/console/items/p1", "/console/overview/p1"].includes(to));
-    expect(shipped).toContain("/console/board/p1");
-    for (const refused of ["/console/inbox", "/console/v/board/p1", ...shipped]) {
+    for (const refused of ["/console/inbox", "/console/board"]) {
       await at(refused);
       expect(screen.getByRole("alert").textContent, refused).toBe("Your role does not open this page.");
     }

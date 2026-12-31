@@ -21,11 +21,7 @@ from sortyard.models import codegen
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = ROOT / "spec"
-OBJECT_SCHEMAS = sorted(
-    p
-    for p in SPEC.glob("*.schema.json")
-    if p.name not in {"common.schema.json", "console-catalog.schema.json"}
-)
+OBJECT_SCHEMAS = sorted(p for p in SPEC.glob("*.schema.json") if p.name != "common.schema.json")
 
 
 def stem(path: pathlib.Path) -> str:

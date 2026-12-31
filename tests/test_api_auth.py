@@ -153,8 +153,8 @@ def test_a_project_scope_with_no_project_named_is_refused_and_never_read_as_the_
     drop_ref(api, "rb-old-op")
     for method, path, body in (
         ("POST", f"/v1/workspaces/{WS}/decisions/dec-b/answer", {"resolution": "left"}),
-        ("GET", f"/v1/workspaces/{WS}/decisions?project_id=proj-b", None),
-        ("GET", f"/v1/workspaces/{WS}/decisions", None),
+        ("GET", f"/v1/workspaces/{WS}/decisions/dec-b", None),
+        ("GET", f"/v1/workspaces/{WS}/tasks", None),
         ("POST", f"/v1/workspaces/{WS}/items", admission("item-unnamed")),
     ):
         reply = api.call(method, path, body=body, token=held)
@@ -191,9 +191,8 @@ def test_a_project_scope_with_no_project_named_is_refused_and_never_read_as_the_
 
     # A workspace-scoped binding acts on every project of its workspace.
     assert answer(api, "dec-b2", api.tokens["operator"]).status == 200
-    listed = api.ws("GET", "/decisions", "viewer")
-    assert listed.status == 200
-    assert {"proj-a", "proj-b"} <= {d["project_id"] for d in listed.body["items"]}
+    for did in ("dec-a", "dec-b"):
+        assert api.ws("GET", f"/decisions/{did}", "viewer").status == 200, did
 
 
 @requires_postgres
@@ -219,7 +218,7 @@ def test_a_disabled_operators_token_is_refused_and_none_is_issued_for_it(api: Ap
             {"answer": "withdraw", "reason": "a disabled operator asks"},
         ),
         ("GET", f"/v1/workspaces/{WS}/items/{ITEM}", None),
-        ("GET", f"/v1/workspaces/{WS}/decisions", None),
+        ("GET", f"/v1/workspaces/{WS}/tasks", None),
     ):
         reply = api.call(method, path, body=body, token=token)
         assert reply.status == 401, (method, path, reply.body)
@@ -242,7 +241,7 @@ def test_a_disabled_operators_token_is_refused_and_none_is_issued_for_it(api: Ap
 
     # Enabled again, its token is honoured again.
     set_state(api, "op-leaving", "active")
-    assert api.call("GET", f"/v1/workspaces/{WS}/decisions", token=token).status == 200
+    assert api.call("GET", f"/v1/workspaces/{WS}/tasks", token=token).status == 200
 
 
 @requires_postgres

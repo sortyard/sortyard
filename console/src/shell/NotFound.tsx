@@ -31,11 +31,7 @@ export function PageLink({ path, onOpen, children, current = false, className }:
 
 /** An address that names nothing: a screen of its own, without the frame, that reads nothing. It
  * leads to Home and to the last page this tab showed. */
-export function NotFound({ onOpen, viewsUnread }: {
-  onOpen: (path: string) => void;
-  /** The role may not list the saved views, so the address may still be one of theirs: it says so. */
-  viewsUnread: boolean;
-}) {
+export function NotFound({ onOpen }: { onOpen: (path: string) => void }) {
   const last = lastPage();
   const home = screenPath("overview");
   return (
@@ -43,7 +39,6 @@ export function NotFound({ onOpen, viewsUnread }: {
       <div role="status" className="flex flex-col items-start gap-2">
         <Mark />
         <h1 className="text-xl font-semibold">There is no page at this address.</h1>
-        {viewsUnread && <p>If it is a saved view, your role does not open it.</p>}
         <PageLink path={home} onOpen={onOpen}>Go to Home</PageLink>
         {last !== null && last !== home && last !== "/console/" && (
           <PageLink path={last} onOpen={onOpen}>Go to the last page you visited</PageLink>

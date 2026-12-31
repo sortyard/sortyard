@@ -22,14 +22,12 @@ from typing import Any
 
 import jsonschema  # type: ignore[import-untyped]
 import pytest
-from psycopg.types.json import Jsonb
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from sortyard import principals
 from sortyard.api import auth, connections, permissions
 from sortyard.auth.ports import Assertion, Principal, SecondFactor
-from sortyard.console import views
 from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
 from tests.api_harness import WS, Api, Response, running_api, task
@@ -202,8 +200,6 @@ def test_seed_documents_are_schema_valid() -> None:
 
 #: The admin's, the operator's and the viewer's signed-in sessions (the api fixture's).
 SESSIONS: dict[str, str] = {}
-#: The view request getViewRequest reads (sy-api-view-requests-v2).
-VIEW_REQUEST = "vr-" + "0" * 32
 #: The operations only a person's signed-in session reaches (sortyard.api.notify._person,
 #: sortyard.api.members._caller).
 PERSON_OPS = frozenset(
@@ -309,14 +305,6 @@ def api() -> Iterator[Api]:
                 "ran_at": "2026-12-14T00:00:00Z",
             },
         )
-        # A filed view request, for getViewRequest (sy-api-view-requests-v2).
-        with running.db() as conn:
-            conn.execute(
-                "INSERT INTO sortyard.console_view_request"
-                " (workspace_id, id, prompt, state, requested_by)"
-                " VALUES (%s, %s, 'A board', 'pending', %s)",
-                [WS, VIEW_REQUEST, Jsonb({"kind": "operator", "id": "op-operator"})],
-            )
         yield running
 
 
@@ -344,13 +332,11 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "source": "byok",
         "provider": "anthropic",
         "name": "contract",
-        "view_id": "board",
         "kind": "state-table",
         "eval_id": "eval-1",
         "eval_run_id": "er-1",
         "connection_id": "team-chat",
         "budget_id": "monthly",
-        "request_id": VIEW_REQUEST,
         "token_id": "tok-contract",
     }
     if op_id in ("getDefinitionVersion", "getDefinitionVersionOutcomes"):
@@ -374,7 +360,6 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "getEffectiveDefinition",
         "listDefinitionVersions",
         "getDefinitionVersion",
-        "getPickupPreview",
         "listRuns",
     ):
         path += "?project_id=proj-a"  # the project every project-confined token is scoped to
@@ -440,8 +425,6 @@ BODIES: dict[str, Any] = {
         "interaction": "i-1",
     },
     # The workspace's own board: a fork of the built-in one, its spec as shipped.
-    "saveView": {"title": "Our board", "spec": views.builtin_views()["board"]["spec"]},
-    "createViewRequest": {"prompt": "Our board, grouped by owner", "base_view_id": "board"},
     # A connection to the test channel adapter `fake` (installed for the scenario, below).
     "putConnection": {
         "direction": "out",
@@ -612,12 +595,6 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelCodexSignIn", "admin", 200),  # likewise
     ("setCredential", "admin", 201),
     ("listCredentials", "viewer", 200),
-    ("listViews", "viewer", 200),
-    ("getView", "operator", 200),
-    ("saveView", "operator", 201),
-    ("createViewRequest", "operator", 201),
-    ("listViewRequests", "viewer", 200),
-    ("getViewRequest", "viewer", 200),
     ("putConnection", "admin", 201),
     ("listConnections", "viewer", 200),
     ("deleteConnection", "admin", 204),
@@ -659,7 +636,6 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelClaudeSignIn", "admin", 200),  # likewise
     ("getProjectQueue", "grooming-agent", 200),
     ("listProjectAsks", "grooming-agent", 200),
-    ("getPickupPreview", "viewer", 200),
     ("listItems", "viewer", 200),
     ("getItemThroughput", "conductor", 200),
     ("getLaneRate", "viewer", 200),
@@ -713,12 +689,10 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("createEval", "operator", 201),
     ("proposeEvalVersion", "admin", 201),
     ("createEvalRun", "conductor", 202),
-    ("listEvalRuns", "viewer", 200),
     ("getEvalRun", "conductor", 200),
     ("getDefinitionVersionOutcomes", "conductor", 200),
     ("listDecisionLog", "grooming-agent", 200),
     ("getDecisionLogEntry", "viewer", 200),
-    ("listDecisions", "viewer", 200),
     ("getDecision", "conductor", 200),
     ("createDecision", "conductor", 201),
     ("answerDecision", "operator", 200),
@@ -1402,7 +1376,7 @@ def test_the_budget_operations_are_in_the_spec_and_the_permission_table() -> Non
 
 def test_the_provider_config_entry_requires_its_kinds() -> None:
     """CASE 3 (sy-provider-kinds): getProviderConfig's entry requires `kinds`, a list of
-    {provider_kind, store_kind} strings; the packaged console bundle carries the same schema,
+    {provider_kind, store_kind} strings,
     and updateProviderConfig's answer is unchanged (no kinds)."""
     _, _, op = SPEC_OPS["getProviderConfig"]
     body = op["responses"]["200"]["content"]["application/json"]["schema"]
@@ -1431,7 +1405,6 @@ def test_the_provider_config_entry_requires_its_kinds() -> None:
     assert validator.is_valid(good)
     assert not validator.is_valid({k: v for k, v in good.items() if k != "kinds"})
     assert not validator.is_valid({**good, "kinds": [{"provider_kind": "subscription"}]})
-    assert "provider_kind" in views.BUNDLE.read_text()
     _, _, update = SPEC_OPS["updateProviderConfig"]
     assert "kinds" not in json.dumps(update["responses"]["200"])
 
@@ -1508,7 +1481,7 @@ def test_the_event_routes_are_served_as_the_spec_declares_them() -> None:
         assert list(op["responses"]["200"]["content"]) == [media]
         table = permissions.OPERATIONS[op_id]
         assert (table.method, table.path, set(table.roles)) == (method, path, roles)
-    # The operations permissions.py marks streaming (never a view's JSON binding) are exactly
+    # The operations permissions.py marks streaming are exactly
     # those the spec answers as an event stream.
     streams = {
         op_id

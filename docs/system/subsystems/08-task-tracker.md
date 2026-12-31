@@ -20,7 +20,7 @@ and ask (open question)](../concepts.md#the-workflow).
 - backlog entries: create, read, update, rank, drop, admit;
 - the item record as admitted (`item`, `item_spec`, `item_link`) and its amendments
   (`item_input`);
-- the reads of work: project picker, item list, queue, pickup preview, timeline;
+- the reads of work: project picker, item list, queue, timeline;
 - the open asks list and the person-answer path (`requestItemChange`), up to the signal;
 - the older document API for Tasks, Decisions and Lanes (§3.3/§3.4), still served.
 
@@ -83,7 +83,6 @@ An item whose id is a filed finding's backlog entry must be admitted through tha
 | [listItemProjects](../../../spec/openapi.json#L15718) | [`list_item_projects`](../../../src/sortyard/api/handlers.py#L1549) | projects with items, counts by state kind and how many open asks each has; the console's project picker |
 | [listItems](../../../spec/openapi.json#L16195) | [`list_items`](../../../src/sortyard/api/handlers.py#L1516) | every item of a project, ended ones too, in creation order, paged, filter `state_kind` |
 | [getProjectQueue](../../../spec/openapi.json#L15849) | [`get_project_queue`](../../../src/sortyard/api/handlers.py#L1245) | items not done, in link order ([`ledger.queue`](../../../src/sortyard/kernel/ledger.py#L277)) |
-| [getPickupPreview](../../../spec/openapi.json#L7674) | [`get_pickup_preview`](../../../src/sortyard/api/handlers.py#L1362) | the next claims and a reason per queued item (`eligible`, `held-dependency`, `held-ended-blocker`, `lane-full`, `lane-not-run`) |
 | [getItem](../../../spec/openapi.json#L16956) | [`get_item`](../../../src/sortyard/api/handlers.py#L2681) | one item with its open question; an audited read |
 | [getItemTimeline](../../../spec/openapi.json#L17394) | [`get_item_timeline`](../../../src/sortyard/api/handlers.py#L1739) | the item's ledger events |
 
@@ -156,7 +155,7 @@ which are always inside ([`NEVER_OUTSIDE`](../../../src/sortyard/kernel/scope.py
 Served from the Phase 1 conductor design: [listTasks](../../../spec/openapi.json#L1555),
 [createTask](../../../spec/openapi.json#L1683), [claimTask](../../../spec/openapi.json#L2007),
 [advanceTask](../../../spec/openapi.json#L2100), [handBackTask](../../../spec/openapi.json#L2197)
-and the other Task transitions, [listDecisions](../../../spec/openapi.json#L3520),
+and the other Task transitions,
 [createDecision](../../../spec/openapi.json#L3618),
 [answerDecision](../../../spec/openapi.json#L3782) (handlers from
 [`list_tasks`](../../../src/sortyard/api/handlers.py#L415) to

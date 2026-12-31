@@ -973,6 +973,14 @@ the record's earlier text is in this file's git history.*
   A `<name>.gz` beside a shipped `<name>` is that file's compressed form and is not counted again.
   The 400 KiB cap is unchanged. With Settings › API keys the total is 206,989 bytes.
   `tests/test_console_bundle.py` proves that a file and its `.gz` are not both counted.
+- **Amended (2026-12-31, sy-out-classic-views): the views and their engine are taken out.** Nobody
+  had saved a view, and Home, the Inbox, the item's page and Settings show what the built-in views
+  showed. The A2UI renderer, the catalog and its schema, the view format and its checks, the
+  shipped views, and the operations that list, read, save and ask for views are gone; so are
+  `getPickupPreview`, `listDecisions` and `listEvalRuns`, which only views read. The Board stays, as
+  a screen of its own (`console/src/board/`). An old address of a view opens Home. Migration
+  0063 drops the views' tables when all are empty. The toolchain, the shadcn/ui components and the
+  bundle's cap stand.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
 
 ## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)

@@ -35,7 +35,7 @@ function fakeApi(role: string, broken = false) {
   const fn = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url === "/v1/session")
       return Response.json({ workspace_id: "ws-1", role, project_id: null, expires_at: "2027-01-01T00:00:00Z" });
-    if (url === `${WS}/item-projects` || url === `${WS}/views`) return Response.json({ items: [] });
+    if (url === `${WS}/item-projects`) return Response.json({ items: [] });
     if (broken && (url === `${WS}/credentials` || url.startsWith(`${WS}/usage?`))) {
       const detail = url.includes("/usage?") ? "the ledger is closed" : "the credential store could not be opened";
       return Response.json({ type: "about:blank", title: "Unavailable", status: 503, detail }, { status: 503 });

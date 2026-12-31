@@ -150,12 +150,6 @@ def _subject_in_scope(conn: Conn, principal: Principal, workspace_id: str, subje
     in_project_scope(principal, None if row is None else row[0])
 
 
-#: For a project-confined caller, the runs whose subject is an item of its project.
-_PROJECT_RUNS = (
-    "subject_ref IN (SELECT id FROM sortyard.item WHERE workspace_id = %s AND project_id = %s)"
-)
-
-
 @handles("createEvalRun")
 def create_eval_run(req: Request) -> Reply:
     body = object_body(req)
@@ -187,17 +181,6 @@ def create_eval_run(req: Request) -> Reply:
         },
     )
     return Reply(202, event)
-
-
-@handles("listEvalRuns")
-def list_eval_runs(req: Request) -> Reply:
-    verdict = req.query.get("verdict")
-    if verdict is not None and verdict not in ("pass", "fail", "absent"):
-        raise store.bad_request(f"unknown verdict {verdict!r}")
-    filters = {"subject_ref": req.query.get("subject_ref"), "verdict": verdict}
-    project = req.principal.project_id
-    extra = None if project is None else (_PROJECT_RUNS, [req.workspace_id, project])
-    return listing(req, "eval_run", filters, order="recorded_at, id", extra=extra)
 
 
 @handles("getEvalRun")

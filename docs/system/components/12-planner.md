@@ -18,7 +18,7 @@ specs before the gate, and the planning state that probes needs.
 - **API:** `admitItem` (admin, operator, grooming-agent); `listBacklog`, `createBacklogEntry`
   (also filer), `getBacklogEntry`, `updateBacklogEntry`, `rankBacklogEntry`,
   `dropBacklogEntry`, `admitBacklogEntry`; `amendItem`; reads `getProjectQueue`,
-  `getPickupPreview`, `listProjectAsks`.
+  `listProjectAsks`.
 - **CLI:** `sortyard-backlog` (add, list, rank, admit, drop), an API client
   ([`services/backlog.py`](../../../src/sortyard/services/backlog.py)).
 - **Tables:** `backlog_entry` (open, admitted or dropped; ranked), `item_spec`, `item_input`

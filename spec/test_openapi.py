@@ -255,8 +255,7 @@ class SpecStructureTest(unittest.TestCase):
                 reached.add(name)
                 doc = json.loads((SPEC / name).read_text())
                 todo += [r.partition("#")[0] for r in walk(doc, "$ref") if not r.startswith("#")]
-        # The console catalog (SY-DEC-023) is a view schema the console renders, not a domain object.
-        files = {p.name for p in SPEC.glob("*.schema.json")} - {"console-catalog.schema.json"}
+        files = {p.name for p in SPEC.glob("*.schema.json")}
         self.assertEqual(files - reached, set(), "§3 schemas no operation serves")
         self.assertGreater(len(direct), 40, "objects are served directly, not only embedded")
 
@@ -290,7 +289,6 @@ class SpecStructureTest(unittest.TestCase):
         paths = self.api["paths"]
         ws = "/v1/workspaces/{workspace_id}"
         for p in (
-            "/pickup-preview",
             "/decision-log",
             "/decision-log/{decision_log_id}",
             "/events",

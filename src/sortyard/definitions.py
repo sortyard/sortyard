@@ -1215,7 +1215,7 @@ def _evidence_shape(evidence: Sequence[str] | None) -> tuple[str, ...] | None:
 
 #: The eval runs of a workspace among some ids, with their verdicts; for a project-confined
 #: reader, only those whose subject is an item of its project (the eval runs' project scope,
-#: as listEvalRuns and getEvalRun apply it).
+#: as getEvalRun applies it).
 _EVIDENCE_RUNS = """
 SELECT r.id, r.verdict FROM sortyard.eval_run AS r
 WHERE r.workspace_id = %(workspace)s AND r.id = ANY(%(runs)s)

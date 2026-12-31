@@ -140,12 +140,12 @@ request by [`store.caller`](../../../src/sortyard/api/store.py#L334):
 | Service account | the agent | [`SYSTEM_PRINCIPAL`](../../../src/sortyard/api/store.py#L258) | |
 | Item workflow transition on a stage run | the run's actor | the run's bound principal, with `run_id` ([`ledger.audit_for`](../../../src/sortyard/kernel/ledger.py#L166)) | |
 
-Four reads are audited as `action: read`, naming the resource and never its content
+Three reads are audited as `action: read`, naming the resource and never its content
 ([`PROTECTED_READS`](../../../src/sortyard/api/routing.py#L250)): `getItem`, `getItemLog`,
-`getView`, `listCredentials`. Each answered one writes, in the same transaction
+`listCredentials`. Each answered one writes, in the same transaction
 ([`store.audit_read`](../../../src/sortyard/api/store.py#L509)), an AuditLog `read` entry and one
 ledger Event on a read stream of its own: object `{kind: protected_read, id: <kind>:<id>}` (for
-example `item:<item id>`, `item_log:<item id>`, `view:<view id>`, `credentials:<workspace id>`),
+example `item:<item id>`, `item_log:<item id>`, `credentials:<workspace id>`),
 transition `read`, facts `{resource: {kind, id}}` (and `break_glass` when set), refs
 `audit-log:<entry id>`, and the entry's parties. It is never on the resource's own history:
 every reader of an item (its timeline, its stop, its asks, its hand count) selects
@@ -222,7 +222,7 @@ sequenceDiagram
     H->>S: record or audit
     S->>S: parties, refuse if empty
     S->>DB: audit_log entry and event, break_glass if set
-    R->>S: audit_read for getItem, getItemLog, getView, listCredentials
+    R->>S: audit_read for getItem, getItemLog, listCredentials
     S->>DB: read entry and protected_read Event
     R-->>C: answer, then after-commit work such as an item signal
 ```

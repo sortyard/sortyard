@@ -11,7 +11,7 @@ polls every open stay for its outcome.
 ## Surface
 
 - **API:** `admitItem`, `admitBacklogEntry`, `amendItem` (queued items only), `requestItemChange`;
-  reads `getProjectQueue`, `getPickupPreview`, `listItems`, `getItem`, `getItemTimeline`,
+  reads `getProjectQueue`, `listItems`, `getItem`, `getItemTimeline`,
   `listItemRuns`, `listProjectAsks`. There is no queue or claims API for items (`claimTask`
   belongs to the older Task model). The lane CRUD operations (`listLanes`, `createLane`, …)
   serve an older lane document store that the kernel does not read.

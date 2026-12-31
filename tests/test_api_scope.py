@@ -117,11 +117,7 @@ def test_project_operator_cannot_answer_another_projects_decision(api: Api) -> N
 
 
 @requires_postgres
-def test_project_accounts_list_only_their_projects_decisions_and_log(api: Api) -> None:
-    listed = api.ws("GET", "/decisions", "a-viewer")
-    assert listed.status == 200
-    assert {d["project_id"] for d in listed.body["items"]} == {"proj-a"}
-    assert api.ws("GET", "/decisions?project_id=proj-b", "a-viewer").status == 403
+def test_project_accounts_list_only_their_projects_decision_log(api: Api) -> None:
     log = api.ws("GET", "/decision-log", "a-viewer")
     assert log.status == 200
     assert "dl-b" not in {e["id"] for e in log.body["items"]}

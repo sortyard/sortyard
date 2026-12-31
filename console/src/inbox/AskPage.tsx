@@ -1,6 +1,6 @@
 // One ask: the question and what matters for it, the answers it takes, and what became of the one sent.
 import { useEffect, useState, type ReactNode } from "react";
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Loading } from "../components/ui/loading";

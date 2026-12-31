@@ -1,14 +1,9 @@
-// The built-in Board (src/sortyard/console/views/board.json) in the console itself: a project's
-// open items in four columns, opened from the navigation, the page's choice or the Overview. And the
-// Inbox, where a person answers what waits for them.
+// The Board: the open items of every project, or of the one picked, in four columns; and the menu it is
+// in. And the Inbox, where a person answers what waits for them.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import ITEM_FIXTURE from "./item-view.fixture.json";
-
-const BUILT_IN = Object.values(
-  import.meta.glob("../../../src/sortyard/console/views/*.json", { eager: true, import: "default" }) as Record<string, { id: string; title: string; spec: { route: string } }>,
-).map((v) => ({ ...v, builtin: true, version: null, created_by: null, updated_at: null, route: v.spec.route }));
 
 const HOUR = 3_600_000;
 const item = (id: string, title: string, state: string | null, state_kind: string | null, owner: string | null, hours: number) => ({
@@ -42,11 +37,8 @@ function serve() {
     const url = new URL(u, "http://console");
     const path = url.pathname.replace("/v1/workspaces/ws-1", "");
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: "viewer", subject: "s", scope: null });
-    if (path === "/views") return Response.json({ items: BUILT_IN });
     if (path === "/item-projects")
-      return Response.json({ items: Object.keys(ITEMS).map((project_id) => ({ project_id, counts: { queue: 0, work: 0, need: 0, decision: 0 } })) });
-    const view = BUILT_IN.find((v) => path === `/views/${v.id}`);
-    if (view) return Response.json(view);
+      return Response.json({ items: Object.entries(ITEMS).map(([project_id, items]) => ({ project_id, counts: Object.fromEntries(["queue", "work", "need", "decision", "terminal"].map((k) => [k, items.filter((i) => (i.state_kind ?? "queue") === k).length])) })) });
     const project = /^\/projects\/([^/]+)\/items$/.exec(path)?.[1];
     if (project) {
       itemReads.push(url);
@@ -60,7 +52,6 @@ function serve() {
     if (opened && !part) return Response.json({ ...ITEM_FIXTURE.getItem, ...opened });
     if (opened && part === "/runs") return Response.json(ITEM_FIXTURE.listItemRuns);
     if (opened && part === "/findings") return Response.json(ITEM_FIXTURE.getItemFindings);
-    if (path === "/eval-runs") return Response.json(ITEM_FIXTURE.listEvalRuns);
     return Response.json({ detail: "not served here" }, { status: 404 });
   }));
 }
@@ -71,7 +62,7 @@ function openConsole(path: string) {
 const columns = () =>
   Object.fromEntries(
     [...document.querySelectorAll("section section")].map((s) => [
-      s.querySelector("h4 > span")!.textContent,
+      s.querySelector("h2 > span")!.textContent,
       within(s as HTMLElement).queryAllByRole("link").map((a) => a.textContent),
     ]),
   );
@@ -110,29 +101,29 @@ test("CASE 1: with a project picked, the Board shows its open items in the four 
   expect(itemReads.map((u) => u.searchParams.get("state_kind")).sort()).toEqual(["decision", "need", "queue", "work"]);
 });
 
-test("CASE 2: with no project picked, the page asks for one, and choosing opens its board", async () => {
+test("CASE 1-2: the menu is Home, Inbox, Board and Settings; the Board shows every project's work with none picked; an old view's address opens Home", async () => {
   openConsole("/console/");
+  const menu = within(await screen.findByRole("navigation", { name: "Main" }));
+  expect(menu.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Board", "Settings"]);
   fireEvent.click(await boardEntry());
-  expect(await screen.findByText("Choose a project to see this.")).toBeTruthy();
-  fireEvent.click(await screen.findByRole("button", { name: "p1" }));
-  await waitFor(() => expect(columns()).toEqual(BOARD_P1));
+  await waitFor(() => expect(columns()).toEqual({ ...BOARD_P1, "In work": [...BOARD_P1["In work"], expect.stringMatching(/other · p2.*Other project's work/)] }));
+  expect(window.location.pathname).toBe("/console/board");
+  for (const old of ["chains/p1", "decisions", "delivery/p1", "evals", "items/ask/decisions", "overview/p1", "pickup/p1", "projects/p1", "projects/p1/decisions", "requests/p1", "runs/p1", "throughput/p1", "views", "v/-/views", "v/runs/p1", "v/item/ask", "#/v/decisions"]) {
+    cleanup();
+    openConsole(`/console/${old}`);
+    expect(await screen.findByRole("heading", { level: 1, name: "Home" }), old).toBeTruthy();
+  }
 });
 
 test("CASE 3: a click on a card opens that item", async () => {
   openConsole("/console/board/p1");
   fireEvent.click(await screen.findByText("Answer the review"));
-  await waitFor(() => expect(window.location.hash).toBe("#/items/esc"));
+  await waitFor(() => expect(window.location.pathname).toBe("/console/items/esc"));
   // The item's own page, with its data: its title as the heading, its id, and no error.
   expect(await screen.findByRole("heading", { level: 1, name: "Answer the review" })).toBeTruthy();
   const page = within(screen.getByRole("region", { name: "Item" }));
   expect(page.getByText("esc")).toBeTruthy();
   expect(page.getByText("Waiting on a person")).toBeTruthy();
-});
-
-test("CASE 4: a project name on the Overview opens its board", async () => {
-  openConsole("/console/overview/p2");
-  fireEvent.click(await screen.findByRole("link", { name: "p1" }));
-  await waitFor(() => expect(columns()).toEqual(BOARD_P1));
 });
 
 test("CASE 5: a project with no open work says so", async () => {
@@ -143,17 +134,17 @@ test("CASE 5: a project with no open work says so", async () => {
 
 test("a board with a list still loading, or one that failed, never says there is no open work", async () => {
   hold = "work";
-  openConsole("/console/board/idle");
+  openConsole("/console/v/board/p2");
   await waitFor(() => expect(itemReads).toHaveLength(4));
   expect(await screen.findByText("Loading…")).toBeTruthy();
-  expect(screen.queryByText("No open work in this project")).toBeNull();
+  expect(screen.queryByText(/No open work/)).toBeNull();
   cleanup();
   hold = undefined;
   refuse = "work";
-  openConsole("/console/board/idle");
-  expect((await screen.findByRole("alert")).textContent).toContain("/work (listItems)");
-  await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
-  expect(screen.queryByText("No open work in this project")).toBeNull();
+  openConsole("/console/board/p2");
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not read the open work.");
+  expect(screen.queryByText("Loading…")).toBeNull();
+  expect(screen.queryByText(/No open work/)).toBeNull();
 });
 
 // Two items wait on a person, in two projects; an escalated item counts under `need`, never `decision`.
@@ -187,7 +178,6 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
     const path = new URL(u, "http://console").pathname.replace("/v1/workspaces/ws-1", "");
     // Break-glass sessions of one role binding, each issued for a "Sam": only the token differs.
     if (path === "/v1/session") return Response.json({ workspace_id: "ws-1", role: who.role, actor: { kind: "operator", id: "on-call" }, on_behalf_of: { kind: "human", id: "Sam" }, token_id: `tok-${who.id}`, project_id: null, expires_at: ago(-600) });
-    if (path === "/views") return Response.json({ items: BUILT_IN });
     if (path === "/item-projects" && ++projectReads)
       return Response.json({ items: [...Object.keys(ASKS).map((project_id) => ({ project_id, asks: project_id === "p2" ? p2Asks : 1, counts: { queue: 0, work: 0, need: 1, decision: 0, terminal: 0 } })), { project_id: "quiet", asks: 0, counts: { queue: 0, work: 3, need: 0, decision: 0, terminal: 0 } }] });
     if (path === "/projects/quiet/asks") quietReads++;

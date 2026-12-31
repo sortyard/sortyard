@@ -33,7 +33,6 @@ let acceptAnswer: { status: number; reason?: string } | null;
 let links: Record<string, string>;
 let next: number;
 let prefsAnswer: (() => Promise<Response>) | null;
-let views: unknown[];
 let role: string;
 let channels: { enabled: string[]; draining: string[] };
 let listGate: Promise<void> | null;
@@ -52,7 +51,6 @@ function seed() {
   links = {};
   next = 1;
   prefsAnswer = null;
-  views = [];
   role = "operator"; // what getSession says of a member
   channels = { enabled: ["email", "slack", "telegram", "webpush"], draining: ["slack-old"] };
   listGate = null;
@@ -73,7 +71,6 @@ function fakeApi() {
       return Response.json({ workspace_id: "ws-1", role, actor: { kind: "person", id: ME }, project_id: null, expires_at: "x" });
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
-    if (url.endsWith("/views")) return Response.json({ items: views });
     if (url === `${WS}/channels` && method === "GET") return Response.json({ ...channels, webpush_vapid_public_key: VAPID });
     if (url === `${WS}/bindings` && method === "GET") {
       calls.push({ op: "listAddressBindings" });
@@ -386,17 +383,6 @@ test("a binding confirmed elsewhere shows Accept when the person checks or retur
   Object.assign(bindings["b-1"], { state: "live", acting_identity_id: "ai-1" });
   fireEvent.focus(window);
   await waitFor(() => expect(within(r).getByTestId("state").textContent).toBe("live"));
-});
-
-test("a saved view routed at /notify/{id} does not take the bind link", async () => {
-  views = [{ id: "v-1", name: "Notify", spec: { route: "/notify/{notification_id}" } }];
-  add({ id: "tg", channel: "telegram", state: "proven", address: "123" });
-  links["n-1"] = "tg";
-  history.replaceState(null, "", "/#/notify/n-1");
-  render(<App />);
-  await confirmLink();
-  await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("live"));
-  expect(ops()).toEqual(["redeemBindingLink"]);
 });
 
 test("the bind link is redeemed once under StrictMode", async () => {

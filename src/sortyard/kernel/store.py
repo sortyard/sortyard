@@ -39,30 +39,14 @@ _PINS_READY = False
 
 # An open stay, oldest item first (admission position, every workspace together): the stays
 # one pass of the observer reads and asks each stay's owner about, in this order.
-_OPEN_STAY_FROM = (
-    " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
-    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
-    " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL"
-)
 _OPEN_STAYS = (
     "SELECT i.workspace_id AS tenant, i.id AS item, i.state, i.owner, r.dispatch,"
     "       r.attempt, r.action, r.detail, r.cause, i.entered_at, r.deadline"
-    + _OPEN_STAY_FROM
-    + " ORDER BY i.position"
+    " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL"
+    " ORDER BY i.position"
 )
-# The same stays, of one owner, as keys alone (workspace, item): nothing a stay's run carries
-# (its detail holds reviewer-written text) is read.
-_OPEN_STAY_KEYS = (
-    "SELECT i.workspace_id, i.id" + _OPEN_STAY_FROM + " AND i.owner = %s ORDER BY i.position"
-)
-
-
-def open_stay_keys(conn: Conn, owner: str) -> list[tuple[str, str]]:
-    """The (workspace, item) of every open stay `owner` owns, in the order the observer asks
-    about them (`Items.open_stays`), as a read inside the caller's transaction: the pickup
-    preview reads the scheduler's asks from its own snapshot. It reads ids only."""
-    rows = conn.execute(_OPEN_STAY_KEYS, (list(OPEN_KINDS), owner)).fetchall()
-    return [(str(row[0]), str(row[1])) for row in rows]
 
 
 def pins_ready(conn: Conn) -> bool:

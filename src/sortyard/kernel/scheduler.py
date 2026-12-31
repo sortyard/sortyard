@@ -118,7 +118,7 @@ CUTOFF = "SELECT clock_timestamp()"
 
 def cutoff(conn: Conn) -> datetime:
     """The one time a pass reads every window and expiry against (see CUTOFF): taken once the
-    lane's lock is held, or, for a read (the pickup preview), the time it says it computed at."""
+    lane's lock is held, or, for a read (the feeder's), one time for all it reads."""
     row = conn.execute(CUTOFF).fetchone()
     assert row is not None
     when: datetime = row[0]
@@ -142,7 +142,7 @@ def ranking(
     admission position) that its free slots take, in the order they are granted (list "now"
     first, then held-first, then admission order). A ready item past the free slots is not in
     it. It writes nothing; the scheduler grants the first of it to an item that asks, under the
-    lane's lock, and the pickup preview (getPickupPreview) shows it. Every expiry is read at
+    lane's lock. Every expiry is read at
     `at` (`cutoff`)."""
     values = {
         "at": at,
@@ -159,28 +159,6 @@ def takes(ranked: Sequence[Key], key: Key) -> bool:
     """Whether the scheduler grants `key` a slot when it asks, its lane ranked `ranked`: only
     the first of the ranking is granted (held-first holds whichever asks first)."""
     return bool(ranked) and (ranked[0][0], ranked[0][1]) == key
-
-
-def grant_order(ranked: Mapping[str, Sequence[Key]], asks: Sequence[Key]) -> list[Key]:
-    """The order in which passes of the observer get slots granted, as a read: each pass asks
-    for every item in `asks` order (the observer's: admission position, every lane together),
-    and the scheduler grants one that it `takes` from its lane's ranking. A grant takes the
-    item out of its lane's ranking and one of the lane's free slots, which the ranking was cut
-    to, and changes no held count, so the rest keep their order. Passes go on until one grants
-    nothing. It writes nothing; the pickup preview (getPickupPreview) shows it."""
-    left = {lane: [(key[0], key[1]) for key in keys] for lane, keys in ranked.items()}
-    lane_of = {key: lane for lane, keys in left.items() for key in keys}
-    order: list[Key] = []
-    granted = True
-    while granted:
-        granted = False
-        for asker in asks:
-            key = (asker[0], asker[1])
-            lane = lane_of.get(key)
-            if lane is not None and takes(left[lane], key):
-                order.append(left[lane].pop(0))
-                granted = True
-    return order
 
 
 def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:

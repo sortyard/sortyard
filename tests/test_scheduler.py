@@ -25,9 +25,10 @@ from psycopg import sql
 from sortyard.kernel.admission import Admission, Different, Refused, admit
 from sortyard.kernel.capabilities import CapabilityError, Lane, example_text, load
 from sortyard.kernel.ledger import queue
-from sortyard.kernel.scheduler import FIRST_RECORD_WINDOW, Scheduler, grant
+from sortyard.kernel.scheduler import FIRST_RECORD_WINDOW, Scheduler, cutoff, free_slots, grant
 from sortyard.lane.jobs import ITEM_LABEL
 from sortyard.lane.worker import item_label
+from sortyard.services.api import load_lanes
 from tests.api_harness import OTHER_WS, WS
 from tests.kernel_db import PROJECTS, SPEC, Connect, admitted, database, enter, record, transition
 from tests.pg import requires_postgres
@@ -598,11 +599,9 @@ def _launched(w: World, item: str) -> int:
 
 
 def _free(w: World) -> int:
-    """The lane's free slot count, as the pickup preview shows it."""
-    reply = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer")
-    assert reply.status == 200, reply.body
-    (lane,) = [lane for lane in reply.body["lanes"] if lane["lane"] == "walwarden"]
-    return int(lane["free"])
+    """The lane's free slot count, as the scheduler counts it."""
+    with w.connect() as conn:
+        return free_slots(conn, load_lanes(w.env["SORTYARD_LANES_DIR"])["walwarden"], cutoff(conn))
 
 
 async def _escalate_beside_a_queued_item(w: World, service: Service) -> None:
@@ -718,8 +717,8 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
     state through admitted with no wait there and no second grant written. The window is on a
     controlled clock, set to the window's last second when E is answered, so no real-time wait
     decides the outcome. Answered in time, no window is left on the grant: with the clock moved
-    past that window while E is still checking, E keeps the slot and X stays queued (the pickup
-    preview and the timelines show it), and when E escalates again on the same grant, its
+    past that window while E is still checking, E keeps the slot and X stays queued (the
+    lane's free slots and the timelines show it), and when E escalates again on the same grant, its
     window is that stay's own, not the one it was answered in."""
 
     async def scenario() -> None:
@@ -744,7 +743,7 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
                 assert w.states()["X"] == "admitted" and "X" not in _grants(w)
                 # Past the window E was answered in, E still checking: no deadline is left on
-                # its grant, so the slot stays E's and X stays queued, as the pickup preview
+                # its grant, so the slot stays E's and X stays queued, as the free slots
                 # and both items' timelines show.
                 _set_clock(w, end + timedelta(seconds=GRACE_SECONDS))
                 for _ in range(5):
@@ -863,8 +862,8 @@ def test_an_unanswered_window_survives_a_restart_then_releases_the_grant_to_the_
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 4: the window survives a kernel restart: E, escalated before it under a table whose
-    window is two minutes, holds its slot after it until the window ends (the pickup preview
-    shows no free slot and X stays queued, just before the boundary), and gives it back then,
+    window is two minutes, holds its slot after it until the window ends (the lane
+    has no free slot and X stays queued, just before the boundary), and gives it back then,
     with nothing in the database edited. CASE 3: then X, queued, is dispatched, and E's answer
     after the window goes through admitted and waits for a slot."""
 

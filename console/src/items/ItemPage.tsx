@@ -1,7 +1,7 @@
 // The Item screen (/console/items/<id>): what is happening in words, who acts, how long is left,
 // what happened before, and the log of its Jobs. A fixed screen: it only reads.
 import { useEffect, useState, type ReactNode } from "react";
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { Badge } from "../components/ui/badge";
 import { cn } from "../lib";
 import { PageLink } from "../shell/NotFound";

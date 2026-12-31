@@ -80,7 +80,7 @@ request threads the same calls. Design of record: [`workflow-engine.md`](../../d
 | [requestItemChange](../../../spec/openapi.json#L19248) | Signals a request to the workflow ([handler](../../../src/sortyard/api/handlers.py#L3045), [signal](../../../src/sortyard/api/handlers.py#L3083)); 503 `engine` when the engine does not answer, 409 `no_workflow` when it has ended. |
 | [amendItem](../../../spec/openapi.json#L19411) | A new input version; the next Job reads the latest. |
 | [getItem](../../../spec/openapi.json#L16956), [getItemTimeline](../../../spec/openapi.json#L17394), [listItemRuns](../../../spec/openapi.json#L17495) | The projection: state, stays, events. |
-| [getProjectQueue](../../../spec/openapi.json#L15849), [getPickupPreview](../../../spec/openapi.json#L7674) | The queue and the scheduler's grant order as a read ([`ranking`](../../../src/sortyard/kernel/scheduler.py#L100), [`grant_order`](../../../src/sortyard/kernel/scheduler.py#L122)). |
+| [getProjectQueue](../../../spec/openapi.json#L15849) | The queue, in the project's order; the scheduler grants from [`ranking`](../../../src/sortyard/kernel/scheduler.py#L100). |
 | [listProjectAsks](../../../spec/openapi.json#L16024) | Escalated items' open questions. |
 
 There is no served or design operation to pause, drain, cancel or schedule a workflow. The
@@ -230,8 +230,7 @@ so only one observer looks at a time. Required settings are listed in
 - [R6](../doctrine.md#r6-real-time): every owner call carries the stay's deadline and what is left
   of it; limits are engine timers, not process memory.
 - [R7](../doctrine.md#r7-reviewer-text-stays-with-its-item) and [R8](../doctrine.md#r8-findings-are-data):
-  findings travel only in the item's own workflow detail and history; the pickup preview reads
-  open stays as keys only, never their detail ([`_OPEN_STAY_KEYS`](../../../src/sortyard/kernel/store.py#L52)).
+  findings travel only in the item's own workflow detail and history.
 - [R9](../doctrine.md#r9-no-finding-is-dropped): a person's answer carries the handed findings on
   (`carry`), never drops them ([decision branch](../../../src/sortyard/kernel/item.py#L813)).
 

@@ -182,8 +182,8 @@ measured on the dogfood lane, and rolled back by re-adoption — with every step
 
 - A general cron or recurring-work scheduler in the product: **cut**. Temporal schedules and
   Kubernetes CronJobs cover recurrence.
-- General dashboard authoring through the API: **deferred**. Saved views stay A2UI v1.0
-  read-bound surfaces (SY-DEC-023); the already-filed `sy-console-views-write` item is
+- General dashboard authoring through the API: **deferred**. Saved views
+  were taken out on 2026-12-31 (SY-DEC-023, amended); the already-filed `sy-console-views-write` item is
   superseded by SY-DEC-036 and is not part of this sequence.
 - In-runtime self-tuning: **cut permanently** (Phase E is external by design).
 - "A state machine for customer workflows at any level" as a claim: **narrowed** (SY-DEC-040,

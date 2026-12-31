@@ -1896,19 +1896,23 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
 
 
 def _slot(w: World) -> dict[str, Any]:
-    reply = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer")
-    assert reply.status == 200, reply.body
-    (held,) = [s for s in reply.body["slots"] if s["item_id"] == "ITEM-1"]
-    return dict(held)
+    with w.connect() as conn:
+        rows = conn.execute(
+            "SELECT i.state, g.lane, g.granted_at FROM sortyard.item AS i"
+            " JOIN sortyard.item_slot AS g ON (g.workspace_id, g.item_id) = (i.workspace_id, i.id)"
+            " WHERE i.workspace_id = %s AND i.id = 'ITEM-1'",
+            [WS],
+        ).fetchall()
+    ((state, lane, granted_at),) = rows
+    return {"state": state, "lane": lane, "granted_at": granted_at}
 
 
 @requires_postgres
 def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_fix(
     tmp_path: pathlib.Path, adopts_auto: None
 ) -> None:
-    """CASE 1, as an operator reads it: the item's slot grant in the pickup preview during the
-    first fix is the very grant it holds during the fix the table's direct sends it to (no
-    re-queue, no new grant)."""
+    """CASE 1: the slot grant the item holds during the first fix is the very grant it holds
+    during the fix the table's direct sends it to (no re-queue, no new grant)."""
     actions = {
         "build": "commit:feature.txt",
         "fix": "commit:fix.txt",

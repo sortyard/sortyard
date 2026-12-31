@@ -1,6 +1,6 @@
 // The Inbox: every open ask of the projects the person may read, what holds up most first.
 import { useEffect, useState } from "react";
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { Alert } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";

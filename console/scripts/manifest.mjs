@@ -29,8 +29,6 @@ function walk(dir, skip = () => false) {
 
 const rel = (base, path) => relative(base, path).split(sep).join("/");
 
-const EXTERNAL = ["../spec/console-catalog.schema.json"];
-
 // Sources: every file under console/ that git tracks or would add (ignored files such as .DS_Store and
 // node_modules are not sources), package-lock.json included.
 // Without git (the image build copies no .git): every file but node_modules/ (what
@@ -55,8 +53,7 @@ function sourceDigest() {
   const h = createHash("sha256");
   const listed = sourceFiles().filter((f) => f && existsSync(join(consoleDir, f)));
   const files = [...new Set(listed)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
-  // Inputs outside console/ the renderer imports (twin of EXTERNAL in tests/test_console_bundle.py).
-  for (const f of [...files, ...EXTERNAL]) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
+  for (const f of files) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
   return h.digest("hex");
 }
 
@@ -74,9 +71,8 @@ function thirdPartyNotices() {
       : `No license file ships with the package; declared license: ${pkg.license}.`;
     seen.set(name, { version: pkg.version, license: pkg.license, text });
     for (const dep of Object.keys(pkg.dependencies ?? {})) visit(dep);
-    // A peer dependency ships too when the package imports it (recharts bundles react-is into the
-    // chart chunk), so every required peer is followed. An optional one (recharts' @types/react) is
-    // not: it is only there when something else installs it, and it is not shipped code.
+    // A peer dependency ships too when the package imports it, so every required peer is followed.
+    // An optional one is not: it is only there when something else installs it.
     for (const dep of Object.keys(pkg.peerDependencies ?? {})) {
       if (!pkg.peerDependenciesMeta?.[dep]?.optional) visit(dep);
     }
@@ -90,7 +86,7 @@ function thirdPartyNotices() {
     .join("\n\n");
 }
 // Source copied into console/src (not installed from npm), so thirdPartyNotices() cannot see it.
-const SHADCN_NOTICE = `shadcn/ui (components copied into console/src/components/ui: Alert, Badge, Button, Card, Code Block, Collapsible, Input, Native Select, Table, Trace) (MIT)
+const SHADCN_NOTICE = `shadcn/ui (components copied into console/src/components/ui: Alert, Badge, Button, Card, Input, Native Select, Table) (MIT)
 ${"-".repeat(40)}
 MIT License
 
@@ -114,53 +110,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 `;
-// The chevron in console/src/components/ui/icons.tsx is Lucide's (ISC), whose icons derive in part
-// from Feather (MIT); copied as an SVG path, so neither package is installed for thirdPartyNotices().
-const LUCIDE_NOTICE = `Lucide (icon copied into console/src/components/ui/icons.tsx: chevron-right) (ISC; portions from Feather, MIT)
-${"-".repeat(40)}
-ISC License
-
-Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
----
-
-The MIT License (MIT) (for portions of Lucide derived from Feather)
-
-Copyright (c) 2013-2022 Cole Bemis
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-`;
 writeFileSync(
   join(staticDir, "THIRD-PARTY-NOTICES.txt"),
-  `Third-party software in the Sortyard console bundle\n\n${thirdPartyNotices()}\n\n${SHADCN_NOTICE}\n\n${LUCIDE_NOTICE}`,
+  `Third-party software in the Sortyard console bundle\n\n${thirdPartyNotices()}\n\n${SHADCN_NOTICE}`,
 );
 
 for (const path of walk(staticDir)) {
