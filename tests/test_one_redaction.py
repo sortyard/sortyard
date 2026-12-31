@@ -30,6 +30,9 @@ from tests.api_harness import ITEM, WS, Api, running_api
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
 from tests.test_job_log import STAY, collector, launched
+from tests.test_lane_github import call as github_call
+from tests.test_lane_github import red_world
+from tests.test_lane_github import world as github_world
 from tests.test_lane_worker import TENANT, call, world
 from tests.verify_table import verify_table
 
@@ -191,18 +194,29 @@ def test_no_log_or_brief_holds_a_credential_after_an_escaped_newline(api: Api) -
     that quotes one (JSON in JSON) and a check's output that was cut and no longer parses. The
     item's log, read through the API, and the brief its fix is given, with that output as the
     failed check's and as an earlier round's, hold none of the credentials that begin a line
-    there, two `Bearer` lines in a row included, and every ordinary word."""
+    there, two `Bearer` lines in a row included, and every ordinary word. Nor does either hold a
+    part of a password with a backslash of its own, a field of JSON in JSON, or a token the check
+    reader's own cut (the real one, of a job's log and its lines) falls in."""
     jwt = ".".join(["eyJ" + "a" * 12, "b" * 12, "c" * 12])
     said = (
         f"ran:\n{GHP}\n{PAT}\n{AWS}\n{jwt}\nBearer first-{OPAQUE}\nBearer {OPAQUE}\n{DB}\n"
-        f"API_KEY=\n{DB_SECRET}\nPASSWORD=\nBearer {OPAQUE}\nnext\ttask\nend"
+        f"API_KEY=\n{DB_SECRET}\nPASSWORD=\nBearer {OPAQUE}\nBearer\t{OPAQUE}\n"
+        f"PASSWORD=ab\\new-{OPAQUE}\nnext\ttask\nend"
     )
     line = json.dumps({"log": said})
     cut = str({"checks": [{"log": said}]})[:-4]
-    words = json.dumps("the token\nsecretary\tbearer\nrisk-assessment-of-the-new-release\rsystem")
+    fields = json.dumps({"log": json.dumps({"password": f'a "b" {OPAQUE}', "user": "bob"})})
+    words = json.dumps("the token\nsecretary\tbearers\nrisk-assessment-of-the-new-release\rsystem")
     with FakeCluster() as cluster:
         job = launched(cluster)
-        printed = [line, json.dumps({"finding": line}), cut, said.splitlines()[-1], words]
+        printed = [
+            line,
+            json.dumps({"finding": line}),
+            cut,
+            fields,
+            f"PASSWORD=ab\\new-{OPAQUE}",
+            words,
+        ]
         cluster.write(job, "agent", "".join(f"{text}\n" for text in printed))
         assert collector(api, cluster, [STAY]).run_pass() == len(printed)
     read = api.ws("GET", f"/items/{ITEM}/log?dispatch=1", "viewer")
@@ -211,9 +225,24 @@ def test_no_log_or_brief_holds_a_credential_after_an_escaped_newline(api: Api) -
     assert not leaked(shown) and jwt not in str(shown), shown
     assert json.loads(shown[0])["log"].endswith(
         "\nBearer ***\nBearer ***\nDB_PASSWORD=***\nAPI_KEY=\n***\nPASSWORD=\nBearer ***"
-        "\nnext\ttask\nend"
+        "\nBearer\t***\nPASSWORD=***\nnext\ttask\nend"
     )
-    assert shown[-2:] == ["end", words]  # ordinary words, after an escape too, stay
+    assert '\\"user\\": \\"bob\\"' in shown[3]
+    # Ordinary words, after an escape too, stay.
+    assert shown[-2:] == ["PASSWORD=***", words]
+
+    # What the reader keeps of this log begins inside its token, and a line of it is cut in one.
+    printed_log = (
+        f"{'x ' * 9000}{GHP} {'y ' * 1287}z\n=== short test summary info ===\n"
+        f"FAILED a.py::t - {'w ' * 135}{GHP}\n=== 1 failed in 1s ===\n"
+    )
+    with github_world() as g:
+        ci, _ = red_world(g, ["test"], log=printed_log.encode())
+        read_red = ci(github_call("checking"))
+    assert read_red is not None
+    (entry,) = read_red["detail"]["output"]["checks"]
+    assert entry["log"].startswith("[cut] ") and entry["failure"]["failed_tests"]
+    assert "ZZ" not in json.dumps(read_red["detail"])
 
     red = {"finding": "checks failed: test", "output": cut}
     rounds = [{"state": "building", "outcome": "built", "head": H, **red}]

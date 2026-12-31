@@ -62,6 +62,7 @@ from sortyard.lane.github import (
     Token,
     _NoRedirect,
 )
+from sortyard.redaction import masked
 
 CAP, ENTRIES, WRAP = 100_000, 5, 500  # bytes of the field at most; entries; its wrapper
 TOTAL, REST = 150_000, 1_000  # bytes of the observation; of its detail besides names and field
@@ -368,8 +369,11 @@ def size(text: str) -> int:
 
 def clip(text: object, room: int, tail: bool = False) -> str:
     """`text` with no NUL (jsonb refuses it) in at most `room` bytes as JSON; a cut says so and
-    is inside `room`. `tail`: the end is kept (a log's last lines), else the start."""
+    is inside `room`. `tail`: the end is kept (a log's last lines), else the start. What is cut is
+    masked first, whole: no redaction knows a part of a credential, or one without its label."""
     text = str(text or "").replace("\0", "").encode("utf-8", "replace").decode()
+    if size(text) > room:
+        text = str(masked(text))
     text = text[-room:] if tail else text[:room]  # a character is at least a byte
     if size(text) <= room:
         return text
@@ -386,6 +390,11 @@ def clean(text: object) -> str:
     return CONTROL.sub("", ANSI.sub("", str(text))).strip()
 
 
+def line_of(text: str) -> str:
+    """`text` in at most `LINE` characters, masked first when that cuts it (as in `clip`)."""
+    return text if len(text) <= LINE else str(masked(text))[:LINE]
+
+
 def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     """The failed `steps` (by name) and the failed tests (id or name, first error line) of a
     job's `log`: pytest's short test summary and node:test's failing-tests block, read by
@@ -393,7 +402,7 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     summaries = Summaries()
     summaries.feed(log.encode(errors="replace"))
     tests = summaries.close()
-    named = [clean(step)[:LINE] for step in steps][:STEPS]
+    named = [line_of(clean(step)) for step in steps][:STEPS]
     return {"data": DATA, "failed_steps": named, "failed_tests": tests}
 
 
@@ -484,7 +493,7 @@ class Summaries:
                 self.tests.append({"test": found[1], "error": ""})
         elif self._in and found:
             if len(self.tests) < TESTS:
-                test: dict[str, Any] = {"test": found[1][:LINE], "error": (found[2] or "")[:LINE]}
+                test: dict[str, Any] = {"test": line_of(found[1]), "error": line_of(found[2] or "")}
                 if not exact(found[1], found[2], self._cut):
                     test["inexact"] = True  # the flake registry matches no such id
                 self.tests.append(test)
@@ -493,10 +502,10 @@ class Summaries:
         if not self._brief:  # node:test names are clipped as read: the brief reads pytest's
             self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
         if total:
-            self.total, self._node = inner[:LINE], {}
+            self.total, self._node = line_of(inner), {}
         elif count := NODE_COUNT.match(line):
             self._node[count[1]] = count[2]
-            self.total = ", ".join(f"{k} {v}" for k, v in self._node.items())[:LINE]
+            self.total = line_of(", ".join(f"{k} {v}" for k, v in self._node.items()))
 
     def _failing(self, bare: str, line: str, ended: bool) -> None:
         """One line read for node:test's failing-tests block: its tests and their errors. Only a
@@ -522,7 +531,7 @@ class Summaries:
             return
         if not flush:
             if self._open is not None and not self._open["error"]:
-                self._open["error"] = line[:LINE]
+                self._open["error"] = line_of(line)
             return
         self._open = None
         if at := NODE_AT.match(line):
@@ -547,7 +556,7 @@ class Summaries:
         name = f"{took[1]}{took[2] or ''}" if took else said
         self._naming = self._naming and not took and len(said) < LINE
         if self._open is not None:
-            self._open["test"] = (f"{self._place} {name}" if self._place else name)[:LINE]
+            self._open["test"] = line_of(f"{self._place} {name}" if self._place else name)
 
 
 def exact(test: str, rest: str | None, cut: bool) -> bool:
@@ -1105,7 +1114,7 @@ class CheckOutput(HttpGitHub):
             if found := list(read.get("failed_tests") or ()):
                 named += 1
             every = every and read.get(EVERY_TEST) is True and len(found) <= TESTS - len(tests)
-            name, ran = clean(each.get("name"))[:LINE], int(each["id"])
+            name, ran = line_of(clean(each.get("name"))), int(each["id"])
             # Each test with the job run it failed in (`job_id`), and each job with its own
             # failed steps: a flake is pinned to the run read, and a job that failed at a step
             # beside its tests is not one (sy-flake-two-strikes-v2).
@@ -1314,9 +1323,14 @@ class CheckOutput(HttpGitHub):
 
     @staticmethod
     def _tail(kept: str) -> str:
-        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
-        cut, lines = kept.startswith(CUT), kept.removeprefix(CUT).split("\n")
-        cut = cut or len(lines) > LINES
+        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut. What is
+        cut is masked first (as in `clip`), without the word the stream's own cut fell in."""
+        cut, kept = kept.startswith(CUT), kept.removeprefix(CUT)
+        if cut:
+            kept = re.sub(r"\A\S*+\s", "", kept)
+        if cut := cut or kept.count("\n") >= LINES:
+            kept = str(masked(kept))
+        lines = kept.split("\n")
         return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
 
     def _log(
