@@ -29,6 +29,7 @@ from sortyard.kernel.store import Items
 from sortyard.lane.worker import DELIVERY_PERSON, outcome_of
 from sortyard.services import worker as entry
 from tests.api_harness import WS
+from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 
@@ -703,7 +704,9 @@ def test_a_finding_repeated_through_two_fix_rounds_on_an_evidence_only_item_wait
             "design": said({"design": DESIGN}),
             "design-review": said(APPROVED),
         }
-        async with world(tmp_path, adopted=DESIGN_TABLE, actions=actions) as w:
+        async with world(
+            tmp_path, adopted=states.design_stage_text(before_rounds("designing")), actions=actions
+        ) as w:
             evidence = {**spec(), "holds": ["R4", "R9"]}
             needs = ["secret:MODEL_API_KEY"]
             admitted = w.admit("EVID-2", needs=needs, title="Add feature", spec=evidence)

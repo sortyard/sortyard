@@ -40,6 +40,7 @@ from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import Lane, branch_name
 from sortyard.kernel.item import (
+    FIX_ROUNDS_SPENT,
     GRANTED_HELD,
     INPUT_SIGNAL,
     ITEM_WORKFLOW,
@@ -1333,14 +1334,20 @@ def list_project_asks(req: Request) -> Reply:
     found = asks.open_asks(req.conn, req.workspace_id, project_id)
     # An ask with a cause of its own (a withdrawn blocker) asks no question of the item's table:
     # it is answered by relinking the item (amendItem, or a replacement) or withdrawing it.
+    # An item withdrawn with its fix rounds spent takes one answer: a new item with its spec.
     questions = ask_questions(req, [ask["item_id"] for ask in found if ask["cause"] is None])
+
+    def own(cause: str | None) -> Doc:
+        spent = cause == FIX_ROUNDS_SPENT
+        return {"stop_cause": cause, "answers": [policies.START_OVER] if spent else []}
+
     return Reply(
         200,
         {
             "asks": [
                 {
                     **ask,
-                    **questions.get(ask["item_id"], {"stop_cause": ask["cause"], "answers": []}),
+                    **questions.get(ask["item_id"], own(ask["cause"])),
                 }
                 for ask in found
             ]
@@ -3259,7 +3266,7 @@ OUTCOME = "outcome"
 VIEWED_STAY = "stay_entered_at"
 
 _ASKED = (
-    "SELECT i.state, i.state_kind, i.entered_at, r.detail, {table} AS table_record,"
+    "SELECT i.title, i.state, i.state_kind, i.entered_at, r.detail, {table} AS table_record,"
     "       {policy} AS policy,"
     "       s.spec, s.item_id IS NOT NULL AS has_spec, i.project_id, s.lane, s.repository,"
     "       s.base, s.needs, i.risk_tier, i.milestone_id, i.sequence,"
@@ -3573,6 +3580,8 @@ def request_item_change(req: Request) -> Reply:
         )
     if not isinstance(reason, str) or not reason.strip():
         raise unprocessable("reason says why the change is asked for")
+    if answer == policies.START_OVER:
+        return start_over(req, item_id, body, reason)
     if req.signal_item is None:
         raise ApiError(
             503, "Service Unavailable", "this service runs without a workflow engine", "engine"
@@ -3666,6 +3675,70 @@ def request_item_change(req: Request) -> Reply:
         reason,
     )
     return Reply(202, reply)
+
+
+def start_over(req: Request, item_id: str, body: Doc, reason: str) -> Reply:
+    """File an item withdrawn with its fix rounds spent anew (sy-two-rounds-then-out): admitted as
+    any item is, under a fresh id, on the base, with the spec the item had (or with the `outcome`
+    or `spec` the person gives), and `replaces` as its one link to it. Nothing a review or a
+    workflow wrote is read. Once: a second request is refused (409), and the retry of one whose
+    answer was lost takes the id it reserved."""
+    given = set(body) - {"answer", "reason", VIEWED_STAY}
+    if given not in (set(), {"spec"}, {OUTCOME}):
+        raise unprocessable("start-over brings a new spec, a new outcome, or neither", "input")
+    if OUTCOME in body:
+        non_empty_string(body, OUTCOME)
+    elif "spec" in body and not isinstance(body["spec"], dict):
+        raise unprocessable("spec must be an object", "input")
+    tenant = req.workspace_id
+    req.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"start-over:{tenant}:{item_id}",)
+    )
+    row = _asked_row(req, item_id)
+    in_project_scope(req.principal, row["project_id"])
+    if row["state_kind"] != "terminal" or (row["detail"] or {}).get("rule") != FIX_ROUNDS_SPENT:
+        raise unprocessable("only an item withdrawn with its fix rounds spent is started over")
+    if VIEWED_STAY in body:
+        _still_in(item_id, row, body[VIEWED_STAY])
+    again = req.conn.execute(
+        "SELECT item_id FROM sortyard.item_spec WHERE workspace_id = %s AND replaces = %s",
+        (tenant, item_id),
+    ).fetchone()
+    if again is not None:
+        raise conflict(f"item {item_id!r} was started over as {again[0]!r}", "started_over")
+    latest = (
+        req.conn.execute(_INPUTS, (tenant, item_id)).fetchone() if inputs_ready(req.conn) else None
+    )
+    had = latest[1] if latest is not None else row["spec"]
+    spec = {k: v for k, v in had.items() if k not in admission.RESERVED_KEYS}
+    if "spec" in body:
+        unmasked("spec", body["spec"], had)
+        spec = body["spec"]
+    elif OUTCOME in body:
+        unmasked(OUTCOME, body[OUTCOME], had.get(OUTCOME))
+        spec[OUTCOME] = body[OUTCOME]
+    reserved: list[str] = []
+    text = {
+        **{k: row[k] for k in ("project_id", "title", "lane", "repository", "base", "risk_tier")},
+        "id": admission.fresh_id(req.conn, tenant, item_id, reserved.append),
+        "milestone_id": row["milestone_id"],
+        "milestone_label": True,  # as the item carries it, not looked up again
+        "replaces": item_id,
+        "scope": latest[2] if latest is not None else admitted_scope(req.conn, tenant, item_id),
+    }
+
+    def reserve_fresh() -> None:
+        for each in reserved:
+            reserve_id(req, item_id, each)
+
+    lists = {"needs": list(row["needs"] or []), "blocked_by": []}
+    _, item = admit(req, text, lists, spec, before_start=reserve_fresh)
+    request_id, answer = store.new_id("req"), policies.START_OVER
+    said = {"item_id": item_id, "answer": answer}
+    store.audit(
+        req.conn, tenant, req.actor, "create", "item_request", request_id, None, said, reason
+    )
+    return Reply(202, {"id": request_id, **said, "reason": reason, "follow_up": item["id"]})
 
 
 def _hold_stay(req: Request, item_id: str, *, links: bool) -> None:

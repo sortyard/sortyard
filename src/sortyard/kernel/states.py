@@ -65,6 +65,7 @@ FIX_MODE_STATES = ("fixing", "fixing-checks")
 _RULE_KEYS = frozenset(
     {
         "review",
+        "fix-rounds",
         "probe",
         "history",
         "progress",
@@ -79,6 +80,8 @@ _RULE_KEYS = frozenset(
 #: The answer a decision state's `auto-direct` gives (sy-fix-diff-hold-auto-direct): one more fix
 #: round, with the held review's findings.
 DIRECT = "direct"
+#: The answer that ends an item unmerged.
+WITHDRAW = "withdraw"
 
 
 # The bounds of `slot = { release-after = "<duration>" }` (sy-escalated-slot-grace).
@@ -167,6 +170,10 @@ class State:
     #: window, the table's own limit, at which a head is first probed, so a head no run started
     #: for is found out then, not at the longer limit worked out from history.
     review: tuple[str, ...] | None = None
+    #: On a review state: the fix rounds an item has at most after its first review
+    #: (sy-two-rounds-then-out). A hold before the last is sent to its fix by the table; the
+    #: review after the last one withdraws the item. None: no such count (a table from before).
+    fix_rounds: int | None = None
     probe: bool = False
     history: bool = False
     progress: bool = False
@@ -380,6 +387,12 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
         if not isinstance(review, Mapping) or set(review) != {"blocking"}:
             raise _fail(name, 'review is { blocking = ["<finding kind>", ...] }')
         rules["review"] = _words(name, "review.blocking", review["blocking"])
+    if "fix-rounds" in raw:
+        count = raw["fix-rounds"]
+        reviews = "review" in raw or state.owner == REVIEWER_OWNER
+        if type(count) is not int or count < 1 or not reviews:
+            raise _fail(name, "fix-rounds is a whole number of at least 1, on a review state")
+        rules["fix_rounds"] = count
     for flag in ("probe", "history"):
         if flag in raw:
             if not isinstance(raw[flag], bool):
@@ -702,6 +715,12 @@ def load(text: str) -> StateTable:
                         f"that runs in fix mode: {list(FIX_MODE_STATES)})",
                     )
 
+    for state in states.values():
+        # The item's way out once its rounds are spent: the withdraw every decision takes.
+        outs = [states.get(s.next.get(WITHDRAW, "")) for s in states.values() if s.decision]
+        if state.fix_rounds is not None and not (outs and all(o and o.terminal for o in outs)):
+            raise _fail(state.name, "fix-rounds needs decisions whose withdraw ends the item")
+
     # The non-code workflow's delivery (sy-noncode-route): a state that records `delivered` is a
     # terminal no item starts in, entered only by `accepted` from the delivery reviewer, or by
     # `completed` from the command runner (sy-command-runs).
@@ -855,6 +874,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
                     else {}
                 ),
             }
+            if state.fix_rounds is not None:  # only when set, as the keys above
+                states[state.name]["rules"]["fix_rounds"] = state.fix_rounds
             if state.answers:  # D3; a record without it is what it always was
                 states[state.name]["rules"]["answers"] = {
                     k: list(v) for k, v in state.answers.items()
@@ -878,6 +899,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     review = raw.get("review")
     return {
         "review": tuple(review) if review is not None else None,
+        "fix_rounds": raw.get("fix_rounds"),
         "probe": bool(raw.get("probe")),
         "history": bool(raw.get("history")),
         "progress": bool(raw.get("progress")),
@@ -1059,16 +1081,6 @@ def design_stage_text(text: str | None = None) -> str:
     if text.count(reasons) != 1:
         raise ValueError("the table has no single [reasons] to declare the design stage's in")
     text = text.replace(reasons, reasons + said, 1)
-    # A finding raised again after two fix rounds (sy-repeat-finding-redesign) goes back to the
-    # designer, for the smallest change that closes its class or a narrower item.
-    # The shipped table sends it to a person (it has no designer); a table pinned before it
-    # routed it at all gets the route here.
-    routed = ' repeat-finding = "decision", refused = "decision" }'
-    reviewed = ', refused = "decision" }'
-    if text.count(routed) == 1:
-        text = text.replace(routed, ' repeat-finding = "designing", refused = "decision" }')
-    elif text.count(reviewed) == 1:
-        text = text.replace(reviewed, ', repeat-finding = "designing", refused = "decision" }')
     return text.replace("\n[states.building]\n", DESIGN_STAGE + "\n[states.building]\n", 1)
 
 

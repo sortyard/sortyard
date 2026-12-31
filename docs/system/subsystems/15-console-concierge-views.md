@@ -171,7 +171,9 @@ holds the registry and the schema equal.
   `listProjectAsks` has said who is asked for this very stay there are no buttons, but a Retry. When a later
   read of it fails, the question stays and the person may type, but nothing can be sent until a read succeeds. A
   project that `listItemProjects` reports with no ask is never read: Retry reads that report again. An
-  ask with no answers of its own (a withdrawn blocker) says that it is answered through the API.
+  ask with no answers of its own (a withdrawn blocker) says that it is answered through the API. An
+  item closed with its fix rounds spent has one button, Start over, beside the outcome the new item
+  starts from; pressing it opens the new item.
 - **Drafts** ([`drafts.ts`](../../../console/src/inbox/drafts.ts)): what a person typed for an ask
   stays in the browser (`localStorage`) until it is sent, and is removed when another person signs in: another
   authenticated actor of `getSession`, or for a break-glass session another token (`token_id`), as

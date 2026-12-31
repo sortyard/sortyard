@@ -75,6 +75,9 @@ REDESIGN = {
 #: The answer that starts the item's branch again from its base.
 RESTART = "restart"
 _RULE_KEYS = frozenset({*MATCH_KEYS, "answer", "reverse"})
+#: The answer to an item withdrawn with its fix rounds spent (sy-two-rounds-then-out): a new item
+#: is filed with its spec. No table lists it: the item has ended (`requestItemChange` files it).
+START_OVER = "start-over"
 #: The answer that asks for the item's checks again (sortyard.kernel.item.RECHECK).
 RECHECK = "recheck"
 #: A review of a fix's diff that held an earlier finding for a person (rule fix-diff-review), and

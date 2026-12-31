@@ -25,6 +25,7 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
+from sortyard.services import kernel
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
@@ -387,5 +388,66 @@ def test_no_role_reads_a_reviews_reason_from_any_operation_and_its_revision_gets
                     assert MARKER not in served, (role, path)
             shown = w.api.call("GET", f"{log}?dispatch={again}", "viewer").body["lines"]
             assert any(line["text"].startswith("[withheld: ") for line in shown), shown
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_starts_it_over(
+    tmp_path: pathlib.Path,
+) -> None:
+    """sy-two-rounds-then-out, on the shipped table. CASE 1: each review of ITEM-1 finds a new
+    security problem; after the review of the second fix the item is withdrawn, its pull request
+    closed, the next item admitted, and one entry stands in the Inbox. CASE 2: Start over there
+    files the same spec anew from the base, with nothing the reviews wrote. CASE 3: the new item,
+    whose findings are answered within two rounds, merges."""
+    actions = {"fix": "commit:repair.txt", "review": "review-new-security"}
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.held = {"ITEM-2", "ITEM-3"}  # their builds do not run: the lane has two slots
+            for item in ("ITEM-1", "ITEM-2", "ITEM-3"):
+                assert w.admit(item).status == 201
+
+            def asks() -> list[dict[str, Any]]:
+                found: list[dict[str, Any]] = w.api.ws(
+                    "GET", "/projects/proj-a/asks", "operator"
+                ).body["asks"]
+                return found
+
+            service = Service(w)
+            try:
+                ended = ("withdrawn", "escalated", "merged")
+                await drive(w, service, lambda: w.states()["ITEM-1"] in ended, "ITEM-1 ended")
+                assert w.states()["ITEM-1"] == "withdrawn", w.path("ITEM-1")
+                assert w.path("ITEM-1").count("fixing") == 2
+                await drive(w, service, lambda: w.states()["ITEM-3"] == "building", "the next one")
+                closer = kernel.assemble(w.settings()).closer
+                assert closer is not None
+                await asyncio.to_thread(closer.run_pass)
+                pull = w.repo.pull_of(w.branch("ITEM-1"))
+                assert not pull.open and not pull.merged and len(pull.comments) == 1
+                assert w.repo.refs.get(f"refs/heads/{w.branch('ITEM-1')}")  # the branch is kept
+                (ask,) = asks()
+                assert (ask["item_id"], ask["answers"]) == ("ITEM-1", ["start-over"])
+
+                body = {"answer": "start-over", "reason": "Start over."}
+                begun = w.api.ws("POST", "/items/ITEM-1/requests", "operator", body)
+                assert begun.status == 202, begun.body
+                new = begun.body["follow_up"]
+                assert new != "ITEM-1" and asks() == []
+                again = w.api.ws("POST", "/items/ITEM-1/requests", "operator", body)
+                assert again.status == 409, again.body  # one press, one new item
+                old, item = (w.api.ws("GET", f"/items/{i}", "viewer").body for i in ("ITEM-1", new))
+                assert item["spec"] == old["spec"]
+                w.held = set()
+                await drive(w, service, lambda: w.states()[new] in ended, "the new item ended")
+            finally:
+                await service.kill()
+            assert w.states()[new] == "merged" and w.path(new).count("fixing") == 2
+            build = next(b for b in w.ran if b["item"] == new)
+            assert build["mode"] == "build" and build["base"] == "main"
+            for served in (pull.comments, ask, item, build):
+                assert not re.search("REVIEWER-WROTE|leak-[0-9a-f]{12}", json.dumps(served))
 
     asyncio.run(scenario())

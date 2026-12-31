@@ -90,6 +90,7 @@ from sortyard.kernel.states import (
     PLANNER_OWNER,
     RULES_IN_TABLE,
     UNAGREED,
+    WITHDRAW,
     Default,
     State,
     StateTable,
@@ -981,6 +982,17 @@ def _person_only_stay(detail: Mapping[str, Any]) -> bool:
     )
 
 
+#: Why an item was withdrawn with its fix rounds spent (sy-two-rounds-then-out): all its ended
+#: stay says (`rule`), and the cause of its Inbox entry. Nothing a review wrote goes with it.
+FIX_ROUNDS_SPENT = "fix-rounds-spent"
+OUT_REVERSE = "Start it over from the Inbox: a new item with the same spec, or a changed one."
+
+
+def _fixes(state: State | None) -> bool:
+    """Whether a stay in `state` is a fixer's."""
+    return state is not None and state.owner == EXECUTOR and state.name in FIX_MODE_STATES
+
+
 def _takes(ctx: Context, state: State, outcome: tuple[str, Mapping[str, Any]] | None) -> bool:
     """Whether `state`'s stay ends on `outcome`: one its table routes, the owner's ENDED, or a
     person-only one (`_person_only`), which ends the stay at a person's stop whatever the
@@ -1197,6 +1209,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table_answered: list[list[Any]] = []  # the questions the table has answered
     # The outcomes the table has answered direct itself on this item (`auto-direct`): each once.
     auto_directed: set[str] = set()
+    # The fix rounds after the first review (sy-two-rounds-then-out): how many the table gives
+    # (None: it counts none), how many began, and whether a review that did not approve ran since
+    # the last fix, so that the next fix a review or an answer leads to is a new round.
+    round_cap = next((s.fix_rounds for s in table.states.values() if s.fix_rounds), None)
+    fix_rounds, since_review = 0, False
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
     # outcome moves the item on, so only a decision that comes straight back repeats.
@@ -1347,6 +1364,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             limit = None if deadline is None else max(deadline - entered, timedelta(0))
         else:
             attempt[state.name] = attempt.get(state.name, 0) + 1
+            if _reviews(rules, state):
+                since_review = True
+            elif _fixes(state):
+                came = table.states.get(str(move.get("from_state")))
+                # A merge conflict's fix, or a red check's, is no round of the review's.
+                if since_review and not (came and came.owner in (MERGE_OWNER, CI_OWNER)):
+                    fix_rounds += 1
+                since_review = False
             dispatch = sequence
             if not state.decision:
                 # The one place a person-only stop's stay is opened (R9): with no limit, so no
@@ -1492,11 +1517,26 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # answer (not-by-table) or always a person's (always-person), or a head the merge
             # gate held.
             auto_fix = _auto_direct_fix(table, origin)
+            spent = round_cap is not None and since_review and fix_rounds >= round_cap
+            # The review after the last round did not let the change through: the table withdraws
+            # the item, no person asked. A result no one could read stays a person's (R9).
+            out = (
+                spent
+                and question["cause"] == "outcome"
+                and not only_person
+                and origin is not None
+                and _reviews(rules, origin)
+                and question["outcome"] in ("findings", UNANSWERED_AFTER_FIX)
+            )
             auto_held = (
                 _whole_held_findings(question)
                 if not requested
                 and not only_person
-                and question["outcome"] in state.auto_direct
+                and not out
+                and (
+                    question["outcome"] in state.auto_direct
+                    or (round_cap is not None and question["outcome"] == UNANSWERED_AFTER_FIX)
+                )
                 and question["outcome"] not in auto_directed
                 and question["cause"] not in rules.never_causes[state.name]
                 and question["cause"] not in rules.always_person[state.name]
@@ -1507,7 +1547,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             )
             source: str
             chosen: Any
-            if auto_held:
+            if out:
+                source = "table"
+                chosen = {"answer": WITHDRAW, "reverse": OUT_REVERSE}
+                chosen["detail"] = {"rule": FIX_ROUNDS_SPENT}
+            elif auto_held:
                 source, chosen = (
                     "table",
                     {
@@ -1540,6 +1584,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             again = again or question["cause"] in rules.never_causes[state.name]
             again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
+            escalate = escalate and not out
             escalate = escalate and not auto_held  # the table's own direct, given once (only
             # on a cause no rule below gives a person: those are excluded from auto_held above)
             escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
@@ -1555,6 +1600,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # for such a question, so other histories replay as they ran.
             held_question = (
                 not requested
+                and not out
                 and not auto_held
                 and (
                     question["outcome"] in HELD
@@ -1671,6 +1717,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 target = auto_fix
             elif target == FIX:  # a person's words for the work (D3): never a fix before review
                 target = fix_state(table, rules, question, reviewed)
+            if spent and _fixes(table.states.get(target)):
+                # No answer, a person's direct or change-spec among them, gives a further round.
+                target, detail = state.next[WITHDRAW], {"rule": FIX_ROUNDS_SPENT}
+                ended_by = {"answer": WITHDRAW, "reverse": OUT_REVERSE, "source": "table"}
+                move["decision"] = {**move["decision"], **ended_by}
             if target == ORIGIN and requested and interrupted is not None:
                 # The request changed nothing: the stay it interrupted carries on.
                 resume = interrupted
@@ -2097,6 +2148,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     deciders,
                     routes,
                 )
+                if _reviews(rules, state) and outcome[0] == VERDICTS[0]:
+                    since_review = False  # it got through: a later fix is the checks' or a merge's
+                full = round_cap is not None and since_review and fix_rounds >= round_cap
+                if full and _reviews(rules, state) and _fixes(table.states.get(after)):
+                    after = deciders[0].name  # its rounds are spent: withdrawn there
             if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]

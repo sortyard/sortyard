@@ -23,6 +23,7 @@ const MATTERS: Readonly<Record<string, Kind[]>> = {
   "repeat-finding": ["findings"],
   "unknown-need": [],
   "blocker-withdrawn": [],
+  "fix-rounds-spent": ["findings"],
 };
 
 export function Section({ title, children }: { title: string; children: ReactNode }) {
