@@ -23,13 +23,19 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Red-main observer (optional) | Deployment | `redMain.*` |
 | Traces (optional) | Sent by the kernel to an OTLP/HTTP collector you run (SigNoz) | `observability.otlpEndpoint` |
 
-Every object is namespaced; nothing is cluster-wide.
+Nothing is cluster-wide but one more namespace, `sortyard-credentials`, which the chart makes for the
+sign-ins and API keys, with two Roles in it. Who installs needs the right to make it, or an
+administrator makes it first and `kernel.credentials.createNamespace` is set to `false`.
 
 ## Prerequisites
 
 - **A conformant Kubernetes cluster**, 1.27 or newer: k3s, kind, kubeadm or a managed one.
   About 2 CPU and 4 GiB of memory free for Sortyard itself, plus what the worker Jobs of your
   lanes need while they run.
+- **For the ready agent worker, x86-64 nodes with a recent Linux kernel.** Every command the agent
+  runs is held in a sandbox that needs Landlock (Linux 6.2 or newer) and, below Linux 6.12,
+  unprivileged user namespaces. Without them the agent refuses to start and says so
+  ([Sandbox](../worker/README.md#sandbox-sortyard-195)).
 - **A default StorageClass** (k3s ships `local-path`), or set `postgres.persistence.storageClass`.
   Or an existing Postgres 16 server: `postgres.enabled=false`, `postgres.external.host`,
   `postgres.auth.existingSecret`; its user needs `CREATEDB` for the engine's two databases
@@ -43,7 +49,7 @@ Every object is namespaced; nothing is cluster-wide.
   ([below](#the-github-app)).
 - **A Claude subscription** for the agent. Claude Code builds, fixes and reviews with it. With a
   ChatGPT subscription as well, Codex can do the reviews
-  ([The agent command](../worker/README.md#the-agent-command)); it is not needed.
+  ([below](#reviews-by-codex)); it is not needed.
 - **A worker image** for each lane. Sortyard publishes a ready one with every commit, which this
   page uses: `ghcr.io/sortyard/sortyard:worker-<commit>`, agent command `estate-agent`
   ([worker/](../worker/README.md)). For an agent of your own, see [Worker image](worker-image.md).
@@ -74,11 +80,19 @@ The `publish` workflow pushes, for every commit on `main`:
 - `ghcr.io/sortyard/sortyard-replica-worker:<commit>`: that image plus the replica's scripted
   agent, for the smoke test.
 
-Name both by digest. The digests are in the summary of the publish run of the commit you
-install (Actions, `publish`), or read them with
-`docker buildx imagetools inspect ghcr.io/sortyard/sortyard:<commit>`.
+Name each by digest. The digests are in the summary of the publish run of the commit you install
+(Actions, `publish`), or read them yourself:
 
-**Both must be pullable by your cluster.** They are meant to be public, and the `publish` run
+```sh
+for tag in sortyard:<commit> sortyard:worker-<commit> sortyard-replica-worker:<commit>; do
+  docker buildx imagetools inspect ghcr.io/sortyard/$tag | grep -m1 Digest
+done
+```
+
+The first goes to `image.digest`, the second to `kernel.signIn.image` and the lane's `worker`, the
+third to the smoke test.
+
+**All must be pullable by your cluster.** They are meant to be public, and the `publish` run
 checks that by pulling each back with no credential; its summary reports both digests only when
 that passed. Until an admin of the GitHub organisation has made the packages public (GHCR makes
 a new package private), that run fails at its pull. Then either wait for that, or give the
@@ -279,27 +293,50 @@ kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap 
 ### Open the console
 
 With the port-forward above, the console is at `http://127.0.0.1:8080/console/`. Get a token for the
-operator, choose *Break-glass: sign in with an API token* there and paste it:
+operator, choose *Break-glass: sign in with an API token* there and paste it. The commands below
+read it from `TOKEN`, in the same shell:
 
 ```sh
-kubectl -n sortyard exec deployment/sortyard-api -- \
-  sortyard-api --issue-operator-token rb-first-admin --on-behalf-of "<your name>"
+TOKEN=$(kubectl -n sortyard exec deployment/sortyard-api -- \
+  sortyard-api --issue-operator-token rb-first-admin --on-behalf-of "<your name>")
+echo "$TOKEN"
 ```
 
-It is a break-glass credential and lasts an hour. For people to sign in as themselves, set up your
+It is a break-glass credential and lasts 12 hours (`--ttl` sets another time). For people to sign in as themselves, set up your
 identity provider ([Signing in to the console](operators.md#signing-in-to-the-console)).
 
 ### Sign in to Claude
 
-1. In **Settings > Subscriptions**, start a Claude sign-in, open the link, approve, and paste back the
-   code that Claude shows. The link is good for 15 minutes.
-2. In **Settings > Providers**, set the provider of **review** to Claude. Its default is Codex, which
-   needs a ChatGPT login. The API does the same:
+1. In **Settings > Subscriptions** press **Sign in to Claude Code** and open the link. Approve there,
+   then enter the e-mail address of that Claude account and the code that Claude shows, and submit.
+   The link is good for 15 minutes.
+2. In **Settings > Providers**, under **Review**, choose the provider `claude`, the model `opus` and
+   the provider's default effort, and save. The default there is Codex, which needs a ChatGPT login.
+   The API does the same:
 
 ```sh
 curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"provider": "claude", "model": "opus"}' \
   http://127.0.0.1:8080/v1/workspaces/ws-acme/provider-config/review
+```
+
+### Reviews by Codex
+
+Optional, with a ChatGPT subscription. The ready agent reads the Codex CLI's login from a Secret, not
+from the sign-in in Settings: make one from the `auth.json` that `codex login` writes, add the values,
+upgrade the release, and leave the provider of **Review** at `codex`:
+
+```sh
+kubectl -n sortyard create secret generic codex-auth-json --from-file=CODEX_AUTH_JSON=./auth.json
+```
+
+```yaml
+kernel:
+  worker:
+    providers:
+      codex:
+        argv: ["estate-agent", "{stage}"]
+        secrets: ["CODEX_AUTH_JSON"]
 ```
 
 ### A worker Job's log
@@ -374,15 +411,16 @@ Before the items it smoke-tests the install: `/healthz`, `/readyz` and `/v1/info
 API Service, the migrations recorded, the engine answering the API pod, the kernel rolled out
 with its replica available, and an operator made by `sortyard-api --bootstrap` reading through
 the API. Each merged item is read back through the API too. It ends with `lane: two items merged, the second across a kernel pod deletion`. Each item went
-`admitted`, `preflight`, `building`, `checking`, `reviewing`, `merging`, `merged`: the review is
+`planning`, `admitted`, `building`, `checking`, `reviewing`, `merging`, `merged`: the review is
 a real worker Job running the agent's `review`.
 
 ### 2. A real lane (your install)
 
-Ask for one small change in a scratch repository the lane declares, one with a test that runs in
-its workflow. Before any build is dispatched the kernel runs one preflight probe per need of the
-item (worker image, runner pool, repository, secrets, services). With the operator's token in
-`TOKEN`:
+Ask for one small change in a scratch repository. For this one it is the repository your lane names,
+with a branch `main` that holds a `hello.py` and a `test_hello.py`, and a workflow that runs on
+`pull_request` and has a job `test` that runs the tests: the name under `checks` is the name of that
+job. Pull requests can be squash-merged there, and `main` asks for no approval by a person and no
+merge queue (with a queue the App also needs *Merge queues: read and write*). Then:
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -405,9 +443,11 @@ kubectl -n sortyard exec statefulset/sortyard-postgres -- psql -U sortyard sorty
 kubectl -n sortyard get jobs -l app.kubernetes.io/managed-by=sortyard
 ```
 
-The item reaches `reviewing` once a worker Job has pushed its branch, its pull request is open
-and the lane's checks passed; it is `merged` when the review approved. A need that fails
-preflight opens a capability-gap item naming it and the item waits.
+The item starts in `planning`, where the kernel runs one preflight probe per need of the item (worker
+image, runner pool, repository, secrets, services); a need that fails opens a capability gap that
+names it, and the item waits. It reaches `reviewing` once a worker Job has pushed its branch, its pull
+request is open and the lane's checks passed. When the review approves it goes to `merging`, and to
+`merged` once GitHub says so. A change this small takes a few minutes.
 
 ## Upgrade and removal
 
