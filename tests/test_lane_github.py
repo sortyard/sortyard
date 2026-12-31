@@ -1814,7 +1814,8 @@ def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_
     without an id: each is one entry's output, never the verdict"""
     emoji = "😀" * 44
     with world() as w:
-        ci, head = red_world(w, ["test", emoji + "a", emoji + "b"], log=b"x" * 70_000 + b"ACTUAL\n")
+        log = b"x" * 70_000 + b"\n" + b"x" * 60_000 + b"ACTUAL\n"  # a cut stream's first line goes
+        ci, head = red_world(w, ["test", emoji + "a", emoji + "b"], log=log)
         listed = 0
 
         def rerun(seen: Any) -> None:
