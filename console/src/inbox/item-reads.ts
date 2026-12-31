@@ -80,7 +80,7 @@ export const readItem = (ws: string, id: string) => apiGet<Item>(itemUrl(ws, id)
 export const readRuns = async (ws: string, id: string) => (await apiGet<{ items: Run[] }>(itemUrl(ws, id, "/runs"))).items;
 export const readRequests = async (ws: string, id: string) => (await apiGet<{ items: ItemRequest[] }>(itemUrl(ws, id, "/requests"))).items;
 export const readFindings = (ws: string, id: string) => apiGet<Findings>(itemUrl(ws, id, "/findings"));
-export const sendAnswer = (ws: string, id: string, body: AnswerBody) => apiSend<{ id: string }>("POST", itemUrl(ws, id, "/requests"), body);
+export const sendAnswer = (ws: string, id: string, body: AnswerBody) => apiSend<{ id: string; follow_up?: string }>("POST", itemUrl(ws, id, "/requests"), body);
 
 export interface AnswerBody {
   answer: string;

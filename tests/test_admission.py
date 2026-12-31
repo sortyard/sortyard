@@ -802,7 +802,7 @@ def test_the_api_service_starts_an_item_on_its_lanes_check_limit(tmp_path: pathl
 @requires_postgres
 def test_a_project_token_replaces_only_what_waits_on_it_within_its_project() -> None:
     """A token confined to proj-a may not admit a replacement that would move the link of an
-    item of proj-b: refused (403, naming that item), and no link moves. A workspace-wide
+    item of proj-b: refused (403, never naming that item), and no link moves. A workspace-wide
     operator's replacement moves every link, across projects."""
     for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, lambda *_: None)):
         assert api.ws("POST", "/items", "operator", body("OLD")).status == 201
@@ -821,7 +821,7 @@ def test_a_project_token_replaces_only_what_waits_on_it_within_its_project() -> 
         before = rows(api)
         refused = api.ws("POST", "/items", "grooming-agent", body("NEW", replaces="OLD"))
         assert (refused.status, refused.body["reason_code"]) == (403, "project_scope")
-        assert "THEIRS" in refused.body["detail"] and "MINE" not in refused.body["detail"]
+        assert "THEIRS" not in refused.body["detail"]  # an id outside the token's scope
         assert waits_on() == {"MINE": "OLD", "THEIRS": "OLD"}
         assert rows(api) == before  # nothing admitted
         assert api.ws("POST", "/items", "operator", body("NEW", replaces="OLD")).status == 201

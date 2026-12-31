@@ -22,6 +22,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+from sortyard.kernel.item import FIX_ROUNDS_SPENT
 from sortyard.lane.github import GitHub, GitHubError, branch_of
 
 log = logging.getLogger(__name__)
@@ -32,17 +33,19 @@ PASS_ITEMS = 20
 REASON_LIMIT = 2000
 
 # The withdrawn items whose record left an open pull request and that are not done, the ones
-# never tried first, then the least recently tried.
+# never tried first, then the least recently tried. An item withdrawn with its fix rounds spent
+# is one by its rule, whatever its table calls the state.
 _OPEN_LEFT = (
     "SELECT r.workspace_id, r.item_id, r.detail->'left_open', e.doc->'facts'->'decision',"
-    "       w.commented_at IS NOT NULL"
+    "       w.commented_at IS NOT NULL, r.detail->>'rule'"
     " FROM sortyard.item AS i"
     " JOIN sortyard.item_run AS r"
     "   ON (r.workspace_id, r.item_id) = (i.workspace_id, i.id) AND r.state = i.state"
     " LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
     " LEFT JOIN sortyard.withdrawn_pull AS w"
     "   ON (w.workspace_id, w.item_id) = (i.workspace_id, i.id)"
-    " WHERE i.state = 'withdrawn' AND r.detail->'left_open'->>'pull_state' = 'open'"
+    " WHERE (i.state = 'withdrawn' OR (i.state_kind = 'terminal' AND r.detail->>'rule' = %s))"
+    "   AND r.detail->'left_open'->>'pull_state' = 'open'"
     "   AND jsonb_typeof(r.detail->'left_open'->'pull_number') = 'number'"
     "   AND w.done_at IS NULL"
     " ORDER BY w.attempted_at NULLS FIRST, r.entered_at LIMIT %s"
@@ -102,6 +105,14 @@ def comment_of(item: str, branch: str, reason: str) -> str:
     )
 
 
+#: All that is said on the pull request of an item withdrawn with its fix rounds spent
+#: (sy-two-rounds-then-out): fixed words, nothing of what a review wrote.
+SPENT_COMMENT = (
+    "Sortyard closed this pull request: the change did not get through review in its fix rounds."
+    " The branch is kept."
+)
+
+
 class PullCloser:
     """Closes the open pull request each withdrawn item left, with a comment giving why."""
 
@@ -112,14 +123,14 @@ class PullCloser:
         """One pass; how many items were done (closed, or found closed already)."""
         try:
             with self._connect() as conn:
-                rows = conn.execute(_OPEN_LEFT, (PASS_ITEMS,)).fetchall()
+                rows = conn.execute(_OPEN_LEFT, (FIX_ROUNDS_SPENT, PASS_ITEMS)).fetchall()
         except Exception as error:  # before migration 0028, or the database is away
             log.warning("withdrawn pull pass failed: %s", type(error).__name__)
             return 0
         done = 0
-        for tenant, item, left, decision, commented in rows:
+        for tenant, item, left, decision, commented, rule in rows:
             try:
-                done += self.close(str(tenant), str(item), left, decision, bool(commented))
+                done += self.close(str(tenant), str(item), left, decision, bool(commented), rule)
             except GitHubError as error:
                 log.warning("the pull request of %s not closed: %s", item, error)
             except Exception as error:
@@ -133,7 +144,9 @@ class PullCloser:
             await asyncio.to_thread(self.run_pass)
             await sleep(interval)
 
-    def close(self, tenant: str, item: str, left: Any, decision: Any, commented: bool) -> int:
+    def close(
+        self, tenant: str, item: str, left: Any, decision: Any, commented: bool, rule: Any = None
+    ) -> int:
         left = _mapping(left)
         repository, number = str(left.get("repository") or ""), left.get("pull_number")
         if "/" not in repository or not isinstance(number, int):
@@ -145,7 +158,11 @@ class PullCloser:
         found = self._github.pull(token, repository, number)  # the one the item left
         if found.open:
             if not commented:
-                body = comment_of(item, branch, reason_of(decision, self._mask))
+                body = (
+                    SPENT_COMMENT
+                    if rule == FIX_ROUNDS_SPENT
+                    else comment_of(item, branch, reason_of(decision, self._mask))
+                )
                 self._github.comment(token, repository, number, body)
                 with self._connect() as conn:
                     conn.execute(_COMMENTED, (tenant, item))

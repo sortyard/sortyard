@@ -150,6 +150,17 @@ The decision state ([line 422](../../../src/sortyard/kernel/item_states.toml#L42
   `always-person` or `not-by-table`, a merge-gate hold, or a second such question on the item
   goes to a person, as do findings left out, the overflow slot, or earlier findings of unknown
   answer (R9). The checker refuses a review's `findings` that lead to no fix-mode state;
+- the way out of `reviewing`'s `fix-rounds = 2` (sy-two-rounds-then-out), which needs no level of
+  its own: an item has at most two fix rounds after its first review. The first held review of a
+  fix's diff goes to the second round by the table's own direct, under the conditions above; when
+  the review after the second still holds, or any answer would lead to a third, the item is
+  withdrawn, no person asked. Its stay says only `rule: fix-rounds-spent`, its pull request is
+  closed with one fixed line, and `listProjectAsks` lists it until `requestItemChange`
+  `start-over` files its spec as a new item, without the `finding` data of an item filed from
+  review findings. A result nobody could read, or a report not proven whole, stays a person's
+  (R9). An adopted table without the key gets it as a new item is admitted
+  (`states.with_fix_rounds`), unless its `withdraw` leads to no terminal or to one that names a
+  lifecycle (`merged`): that is no way out, and a person answers there as before; an item under way keeps the table it is pinned to;
 - the table's own default answer `resume`, with `on-repeat = "escalate"`;
 - answers by cause ([lines 438–451](../../../src/sortyard/kernel/item_states.toml#L438)), including the special targets
   `@origin` (the stay the decision came from), `@asked` (the state of the escalated question)
@@ -246,7 +257,9 @@ The request never reaches a running agent; it is a signal to the workflow betwee
 ## Doctrine it carries
 
 - [R9. No finding is dropped](../doctrine.md#r9-no-finding-is-dropped): `result-unreadable` and
-  `unanswered-after-fix` are `not-by-table`, so they reach a person; a held fix-diff review is
+  `unanswered-after-fix` are `not-by-table`, so they reach a person, but where `fix-rounds` sends
+  the hold to its next round or, its rounds spent, withdraws the item: the finding stays open on
+  the ended item and nothing merges. Any other held fix-diff review is
   escalated by the decision step whatever the policy says, and so is `result-unreadable`, which
   no policy answers (`PERSON_ONLY` in `kernel/policy.py`: its findings are not in hand, so the
   fixer is never sent without them). On a table before `result-unreadable` the lane gives the

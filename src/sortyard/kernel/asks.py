@@ -12,7 +12,9 @@ a link (sortyard.kernel.scheduler), so it would wait for ever, and a person reli
 or a replacement admitted) or withdraws it, which closes the ask. A blocker ended withdrawn is
 terminal and not in a merged state of its own pinned table (else the image's), as the scheduler
 reads merged; only a direct blocker counts, so what waits on a withdrawn item through another one
-waits on that one's ask. It names who is asked, from SY-DEC-028's workspace roles in `ROUTE`'s
+waits on that one's ask. An item withdrawn with its fix rounds spent (sy-two-rounds-then-out) asks
+too (cause `fix-rounds-spent`), from when it ended until an item that replaces it is admitted: a
+person starts it over. An ask names who is asked, from SY-DEC-028's workspace roles in `ROUTE`'s
 order: the workspace's operator first, and once the ask has gone unanswered for `REROUTE` the next
 role (admin) as well. It carries its held count, how many items of its project not ended wait on it
 through blocked_by links, transitively (through any project's items), and their ids (`held`): what
@@ -36,7 +38,7 @@ from typing import Any
 from psycopg.rows import dict_row
 
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import OUTPUT_UNAVAILABLE, PERSON_OWNER
+from sortyard.kernel.item import FIX_ROUNDS_SPENT, OUTPUT_UNAVAILABLE, PERSON_OWNER
 from sortyard.kernel.preflight import CAPACITY_NEED
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import Conn, pins_ready
@@ -129,9 +131,17 @@ def held(conn: Conn, tenant: str, item: str) -> list[str]:
 #   is past the cleanup's grace, not when the item ended (the date the Event carries).
 # - a queued item with a direct blocker that ended withdrawn (terminal, not merged): opened
 #   when the first of them ended; it names them (`blockers`).
-# Each row carries its cause (`kind`: only the blocker ask has one of its own; the others' is
+# - an item withdrawn with its fix rounds spent, until another replaces it: opened as it ended.
+#   It is its stay's one entry: a refused cleanup of its Job is listed once it is started over.
+# Each row carries its cause (`kind`: only the last two have one of their own; the others' is
 # their question's), the withdrawn blockers (none but for the blocker ask), and when its default
 # answer applies (`deadline`: a person's stay's own; none for a stay with no limit and the others).
+_SPENT = (
+    "EXISTS (SELECT 1 FROM sortyard.item_run AS o WHERE (o.workspace_id, o.item_id, o.sequence)"
+    "  = (i.workspace_id, i.id, i.sequence) AND o.detail ->> 'rule' = %(spent)s)"
+    " AND NOT EXISTS (SELECT 1 FROM sortyard.item_spec AS n"
+    "  WHERE (n.workspace_id, n.replaces) = (i.workspace_id, i.id))"
+)
 _OPEN = (
     "SELECT i.id, i.title, i.state, i.reason, i.entered_at AS stay,"
     "       COALESCE((SELECT o.entered_at FROM sortyard.item_run AS r JOIN sortyard.item_run AS o"
@@ -172,6 +182,7 @@ _OPEN = (
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
     "   AND i.state_kind = 'terminal' AND e.transition = 'escalation'"
     "   AND e.doc -> 'facts' ? 'job_cleanup_refused'"
+    f"   AND NOT ({_SPENT})"
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, i.entered_at, min(b.entered_at),"
@@ -186,6 +197,13 @@ _OPEN = (
     "   AND i.state_kind = 'queue' AND b.state_kind = 'terminal'"
     "   AND NOT COALESCE(b.state = ANY({merged}), false)"
     " GROUP BY i.workspace_id, i.id, i.project_id"
+    " UNION ALL "
+    "SELECT i.id, i.title, i.state, i.reason, i.entered_at, i.entered_at,"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
+    "       %(spent)s, ARRAY[]::text[], false, NULL::timestamptz"
+    " FROM sortyard.item AS i"
+    " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
+    f"   AND i.state_kind = 'terminal' AND {_SPENT}"
 )
 
 
@@ -203,6 +221,7 @@ def _values(tenant: str) -> dict[str, Any]:
         "capacity": CAPACITY_NEED,
         "merged": merged_states(),
         "withdrawn": BLOCKER_WITHDRAWN,
+        "spent": FIX_ROUNDS_SPENT,
     }
 
 
@@ -244,7 +263,7 @@ def open_asks(
             "held_ids": list(row["held_ids"]),
             "blockers": list(row["blockers"]),
             "deadline": None if row["deadline"] is None else row["deadline"].isoformat(),
-            # The blocker ask's own cause; None for the others, whose cause is their question's.
+            # A blocker's ask's or a spent item's; None for the others: their question's is theirs.
             "cause": row["kind"],
             # Who must act on a person's ask, by its question's cause; other asks name none.
             **({"acting": acting_of(row["detail"])} if row["person"] else {}),

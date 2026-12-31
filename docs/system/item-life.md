@@ -154,7 +154,8 @@ policy answers by rule if it can, else the item's own default, else the table's.
 table already answered once, or a cause listed as `not-by-table`, may not fall back to the
 table's answer and escalates; a cause listed as `always-person` (`no-progress`,
 `output-unavailable`) goes to a person even when the policy has an answer. `escalated` gives back the slot, shows
-in `listProjectAsks`, and withdraws by default after 24 hours.
+in `listProjectAsks`, and withdraws by default after 24 hours. An item whose review still holds
+after two fix rounds is not asked about: it is withdrawn, and its ask there takes `start-over`.
 
 A person answers with `requestItemChange`
 ([`request_item_change`](../../src/sortyard/api/handlers.py#L3046)). The API checks the answer fits the cause and

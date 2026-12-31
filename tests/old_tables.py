@@ -14,9 +14,28 @@ import re
 import tomllib
 from dataclasses import replace
 
-from sortyard.kernel.states import Limit, StateTable, load
+from sortyard.kernel.states import Limit, StateTable, load, shipped_text
 
 _REPEAT = re.compile(r'by = "repeat-finding"(, rounds = \d+)?')
+
+
+def before_rounds(repeat: str = "decision") -> str:
+    """The shipped table as it was before it counted fix rounds (sy-two-rounds-then-out), which
+    the items admitted on it keep: a person answers the first held review of a fix's diff, and a
+    finding raised again after two fixes goes to `repeat`."""
+    text = shipped_text()
+    for now, then in (
+        ("\nfix-rounds = 2\n", "\n"),
+        (', refused = "decision" }', f', repeat-finding = "{repeat}", refused = "decision" }}'),
+        (', "result-unreadable"], causes', ', "repeat-finding", "result-unreadable"], causes'),
+        (
+            "\n[states.escalated]",
+            '\nrepeat-finding = ["restart", "withdraw", "wait"]\n\n[states.escalated]',
+        ),
+    ):
+        assert text.count(now) == 1, now
+        text = text.replace(now, then)
+    return text
 
 
 def old_table(text: str) -> StateTable:

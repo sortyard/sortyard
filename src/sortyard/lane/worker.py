@@ -3225,6 +3225,13 @@ def growth_accepted(
     return {**reply, "detail": {**detail, "scope_growth": record}}
 
 
+def _whole_by_count(result: Mapping[str, Any]) -> bool:
+    """Whether a review's message proves its report whole by count: an explicit 0 left out, and
+    neither cut after packing nor naming its whole result."""
+    dropped, cut = result.get("dropped"), result.get("clipped") is not None or "full" in result
+    return type(dropped) is int and dropped == 0 and not cut
+
+
 def _verify_report(result: Mapping[str, Any]) -> bool:
     """Whether a verify report has the shape the workflow judges (`item._verified`): `fixed` a
     string of 0 and 1, `new` a list of findings (objects), the counts whole numbers or absent."""
@@ -3567,6 +3574,8 @@ def outcome_of(
             detail["checked"] = [entry[:500] for entry in checked[:20]]
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
+        if _whole_by_count(result):
+            detail[WHOLE] = WHOLE_BY_COUNT
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
@@ -3594,8 +3603,7 @@ def outcome_of(
         # back by its digest proves it (`_whole`, WHOLE_BY_DIGEST).
         if type(dropped := result.get("dropped")) is int and dropped >= 0:
             detail["dropped"] = dropped
-            cut = result.get("clipped") is not None or "full" in result
-            if dropped == 0 and not cut:
+            if _whole_by_count(result):
                 detail[WHOLE] = WHOLE_BY_COUNT
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):

@@ -197,7 +197,7 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
 
   const asking = personOwned || (inList !== undefined && inList.acting === undefined);
   const cause = personOwned ? stopCause(item) : (inList?.stop_cause ?? inList?.cause ?? null);
-  const answers = personOwned ? (item.question?.answers ?? []) : [];
+  const answers = personOwned ? (item.question?.answers ?? []) : (inList?.answers ?? []);
   // Who is asked is the list's to say, of this very stay. Until it does, nobody is offered an answer.
   const mayAnswer = inList !== undefined && isYours(session, inList.asked);
 
@@ -316,8 +316,13 @@ export function AskPage({ session, itemId, asks, tick, onOpen }: AskPageProps) {
                 draft={draft?.stay === item.entered_at ? draft : null}
                 onDraft={keepDraft}
                 blocked={projectAsks.failed}
-                onSent={(id, body) => {
+                onSent={(id, body, followUp) => {
                   dropSent(draft);
+                  // Started over: the ask is gone, and the new item is what there is to see.
+                  if (followUp !== undefined && ended) {
+                    asks.retry(item.project_id);
+                    return onOpen(itemPath(followUp));
+                  }
                   setRefusedAsMoved(false);
                   setAnswerAgain(false);
                   setJustSent((s) => [...s, { id, answer: body.answer, reason: body.reason, by: { id: personId(session) }, sent_at: new Date().toISOString(), delivered: null, picked_up: null }]);

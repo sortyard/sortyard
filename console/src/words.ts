@@ -142,6 +142,7 @@ export const ASK_CAUSES: Readonly<Record<string, string>> = {
   refused: "The reviewer refused to review this change.",
   "repeat-finding": "The same finding came back after two fixes.",
   "blocker-withdrawn": "An item this one waits on was withdrawn.",
+  "fix-rounds-spent": "It did not get through review in two fix rounds, so it was closed.",
   "needs-spec": "It needs a spec before it can be built.",
   infeasible: "The spec writer found it cannot be done as asked.",
   "needs-direction": "The design needs a direction from a person.",
@@ -164,6 +165,7 @@ export const causeWords = (cause: string): string =>
 export function questionWords(cause: string | null): string {
   if (cause === "unknown-need") return "Should it get what it needs, or do without?";
   if (cause === "blocker-withdrawn") return "What should it wait on now?";
+  if (cause === "fix-rounds-spent") return "Should it start over?";
   if (cause === "needs-direction") return "Which direction should the design take?";
   return "How should it go on?";
 }
@@ -208,6 +210,7 @@ export const ANSWERS: Readonly<Record<string, AnswerWords>> = {
   recheck: answer("Run the checks again"),
   "add-to-set": answer("Add the need to the lane's set"),
   proceed: answer("Proceed without it"),
+  "start-over": answer("Start over"),
 };
 
 /** A name of an adopted table as a person reads it: "ask-legal_team" is "Ask legal team". */

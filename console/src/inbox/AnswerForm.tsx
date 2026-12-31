@@ -11,15 +11,18 @@ import { sendAnswer, type AnswerBody, type Item } from "./item-reads";
 const FIELD =
   "min-h-24 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100";
 
+/** The one answer of an item closed with its fix rounds spent. */
+const START_OVER = "start-over";
 /** What each answer's field asks for, where the answer brings the item something new. */
 const HINTS: Readonly<Record<string, string>> = {
   "change-spec": "What the item should do. The rest of its spec stays as it is.",
   "re-scope": "The files or folders it may change, one on each line.",
+  [START_OVER]: "It is filed as a new item. Change here what it should do, or leave it as it was.",
   relink: "Every item it should wait on from now on. Leave it empty and it waits on none.",
 };
 /** What the field of such an answer starts with: what the item has now. */
 function startOf(answer: string, item: Item): string {
-  if (answer === "change-spec") return typeof item.spec?.outcome === "string" ? item.spec.outcome : "";
+  if (answer === "change-spec" || answer === START_OVER) return typeof item.spec?.outcome === "string" ? item.spec.outcome : "";
   if (answer === "re-scope") return Array.isArray(item.scope?.paths) ? item.scope.paths.join("\n") : "";
   return answer === "relink" ? item.blocked_by.join(", ") : "";
 }
@@ -28,6 +31,7 @@ const parts = (text: string, by: RegExp) => text.split(by).map((s) => s.trim()).
 function bodyOf(answer: string, text: string, item: Item): AnswerBody {
   // Only the outcome is sent: the rest of the spec, as read here, has its secrets masked.
   if (answer === "change-spec") return { answer, reason: "The spec's outcome was changed.", outcome: text };
+  if (answer === START_OVER) return { answer, reason: "Start over.", ...(text === "" || text === startOf(answer, item).trim() ? {} : { outcome: text }) };
   if (answer === "re-scope") {
     const named = item.scope?.repositories;
     return { answer, reason: "The scope was narrowed.", scope: { repositories: Array.isArray(named) && named.length ? named : [item.repository], paths: parts(text, /\n/) } };
@@ -63,14 +67,16 @@ export interface AnswerFormProps {
   /** Whether the ask is still open to the person is not known now: they may type, not send. */
   blocked: boolean;
   /** The API took the answer. */
-  onSent: (id: string, body: AnswerBody) => void;
+  onSent: (id: string, body: AnswerBody, followUp?: string) => void;
   /** It did not, or did not say: what the item is now is read again. `moved`: the item had moved on. */
   onRefused: (moved: boolean) => void;
 }
 
 export function AnswerForm({ session, item, answers, draft, onDraft, blocked, onSent, onRefused }: AnswerFormProps) {
   const id = useId();
-  const [open, setOpen] = useState<string | null>(draft && answers.includes(draft.answer) ? draft.answer : null);
+  // Start over is an ask's one answer: its field is open, and one press sends it.
+  const single = answers.length === 1 && answers[0] === START_OVER;
+  const [open, setOpen] = useState<string | null>(single ? START_OVER : draft && answers.includes(draft.answer) ? draft.answer : null);
   const [confirmed, setConfirmed] = useState("");
   const [sending, setSending] = useState(false);
   const [refused, setRefused] = useState<string[]>([]);
@@ -93,8 +99,8 @@ export function AnswerForm({ session, item, answers, draft, onDraft, blocked, on
     setSending(true);
     setRefused([]);
     try {
-      const { id: sent } = await sendAnswer(session.workspace_id, item.id, body);
-      onSent(sent, body);
+      const { id: sent, follow_up } = await sendAnswer(session.workspace_id, item.id, body);
+      onSent(sent, body, follow_up);
     } catch (e) {
       if (e instanceof Unauthorized) return;
       setRefused(refusal(e));
@@ -114,7 +120,7 @@ export function AnswerForm({ session, item, answers, draft, onDraft, blocked, on
       }}
     >
       <div className="flex flex-wrap gap-2">
-        {answers.map((a) => (
+        {!single && answers.map((a) => (
           <Button
             key={a}
             variant="outline"
@@ -134,7 +140,7 @@ export function AnswerForm({ session, item, answers, draft, onDraft, blocked, on
       </div>
       {open !== null && words && (
         <div className="flex flex-col gap-2">
-          <label htmlFor={`${id}-text`}>{words.required === null ? "Add a note, if it helps" : `Say ${words.required}`}</label>
+          <label htmlFor={`${id}-text`}>{open === START_OVER ? "What the new item should do" : words.required === null ? "Add a note, if it helps" : `Say ${words.required}`}</label>
           {HINTS[open] && <p id={`${id}-hint`} className="text-sm text-slate-600 dark:text-slate-300">{HINTS[open]}</p>}
           <textarea
             id={`${id}-text`}
@@ -153,7 +159,7 @@ export function AnswerForm({ session, item, answers, draft, onDraft, blocked, on
             </>
           )}
           <Button type="submit" variant={words.confirm ? "destructive" : "default"} disabled={!ready || blocked || sending} className="h-auto min-h-11 self-start whitespace-normal">
-            {sending ? "Sending…" : `Send: ${words.button}`}
+            {sending ? "Sending…" : single ? words.button : `Send: ${words.button}`}
           </Button>
         </div>
       )}

@@ -41,6 +41,7 @@ from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_te
 from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
 from tests.kernel_db import SPEC, enter
 from tests.kernel_harness import Owners, until
+from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, drive, world
 from tests.worker_harness import LANE
@@ -55,7 +56,6 @@ CAUSES = (
     "unrelated-failure",
     "unknown-need",  # the planning stage's question (G3): add-to-set, re-scope, proceed or withdraw
     "unanswered-after-fix",  # a review of a fix's diff held (rule fix-diff-review)
-    "repeat-finding",  # a finding raised again after two fix rounds (sy-repeat-finding-redesign)
     "refused",  # a review Codex refused, again after the resume (sy-review-refusal-outcome)
 )  # fmt: skip
 NEW_SPEC = {
@@ -510,7 +510,7 @@ def test_a_direction_at_the_limit_is_kept_whole_on_the_fixing_stay_it_sent_and_i
     async def scenario() -> None:
         actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt",
                    "review": "review-introduce-security"}  # fmt: skip
-        async with world(tmp_path, adopted=shipped_text(), actions=actions) as w:
+        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
             admitted = w.admit("LONG-FIX", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
             service = Service(w)
@@ -1776,9 +1776,9 @@ REPO_F = "walwarden/app"
 
 
 def without_answers(api: Api) -> None:
-    """Adopt the shipped table with no answers listed, as a table from before them: an item
+    """Adopt the table before fix rounds with no answers listed, as one from before them: an item
     admitted under it is one whose table lists none."""
-    text = shipped_text()
+    text = before_rounds()
     cut = text.index("[states.decision.answers]")
     text = text[:cut] + text[text.index("[states.escalated]") :]
     body = {"text": text, "reason": "a table from before answers were listed"}
@@ -1863,7 +1863,7 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_the_item(
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
             adopt(looser_policy())(w.api)
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
@@ -1982,7 +1982,7 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_on_a_tabl
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
             adopt(looser_policy())(w.api)
             without_answers(w.api)
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")

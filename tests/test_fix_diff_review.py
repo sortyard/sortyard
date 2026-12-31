@@ -37,15 +37,16 @@ from sortyard.kernel.states import (
 )
 from sortyard.report import exit_report
 from tests.api_harness import WS
+from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
 from tests.runtime_harness import CHECK, REPO, Service, World, drive, spec, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
 ENDED = {"merged", "escalated", "withdrawn"}
-# The shipped table, which has no auto-direct (sy-fix-diff-hold-auto-direct): a person at the
-# first hold of a fix's diff review (CASE 5: as before).
-BEFORE_AUTO = shipped_text()
+# The shipped table before it counted fix rounds (tests/old_tables.py), which has no auto-direct
+# (sy-fix-diff-hold-auto-direct): a person at the first hold of a fix's diff review.
+BEFORE_AUTO = before_rounds()
 AUTO_DIRECT = 'auto-direct = ["unanswered-after-fix"]\n'
 _ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
 
@@ -53,7 +54,7 @@ _ALWAYS = 'always-person = { causes = ["no-progress", "output-unavailable"] }\n'
 def with_auto_direct(text: str | None = None) -> str:
     """A project's own table that turns auto-direct on: the shipped one (or `text`) at rules
     level 10, its decision state naming unanswered-after-fix. Off in every shipped table."""
-    text = shipped_text() if text is None else text
+    text = BEFORE_AUTO if text is None else text
     assert text.count("\nversion = 9\n") == 1 and text.count(_ALWAYS) == 1
     return text.replace("\nversion = 9\n", "\nversion = 10\n").replace(
         _ALWAYS, _ALWAYS + AUTO_DIRECT
@@ -442,7 +443,7 @@ def test_a_finding_raised_again_after_two_fix_rounds_goes_to_designing_with_its_
             "design-review": "say:" + json.dumps(DESIGN_APPROVED),
         }
         async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            _follow_design(w, design_stage_text(BEFORE_AUTO))
+            _follow_design(w, design_stage_text(before_rounds("designing")))
             # Holding R1: only a credential or sandbox item is redesigned on a repeat finding
             # (sy-design-routing-narrow); it is designed before its first build as well.
             risky = {**spec(), "holds": ["R1"]}
@@ -2193,7 +2194,7 @@ def test_a_table_without_auto_direct_escalates_at_the_first_hold(
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 5. A table without the key behaves as before: the first hold reaches a person."""
-    without = shipped_text()  # no shipped table sets the key
+    without = BEFORE_AUTO  # no shipped table sets the key
 
     def check(w: World, path: list[str]) -> None:
         assert path[-1] == "escalated" and path.count("fixing") == 1, path
@@ -2473,9 +2474,9 @@ def test_a_shipped_table_puts_the_first_held_fix_diff_review_to_a_person(stage: 
     from sortyard.kernel import states
 
     text = {
-        "shipped": shipped_text(),
-        "spec-stage": states.spec_stage_text(),
-        "design-stage": states.design_stage_text(),
+        "shipped": BEFORE_AUTO,
+        "spec-stage": states.spec_stage_text(BEFORE_AUTO),
+        "design-stage": states.design_stage_text(BEFORE_AUTO),
     }[stage]
     assert "auto-direct" not in text.split("version = ", 1)[1]
     # The stage a stage table runs first ends on to building.

@@ -581,6 +581,22 @@ elif action == "review-introduce-security":
              if "fix-diff-review" in handed.get("text", "") else
              {"key": "keep-me", "text": "Something to change.", "kind": "other"})
     print(json.dumps({"verdict": "findings", "findings": [found]}))
+elif action == "review-new-security":
+    # Every review of ITEM-1 and ITEM-4 finds a security problem of its own (its key names the
+    # head); a review of any other item is review-introduce-security-then-approve's.
+    handed = brief()
+    text = handed.get("text", "")
+    if handed.get("item") in ("ITEM-1", "ITEM-4"):
+        key = "leak-" + git("rev-parse", "HEAD").strip()[:12]
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": key, "text": "REVIEWER-WROTE-THIS", "kind": "security"}]}))
+    elif "fix-diff-review" in text and '"key": "leak"' in text:
+        print(json.dumps({"verdict": "approve", "checked": ["leak"], "evidence": ["git diff"]}))
+    else:
+        key = "leak" if "fix-diff-review" in text else "keep-me"
+        kind = "security" if key == "leak" else "other"
+        print(json.dumps({"verdict": "findings", "findings": [
+            {"key": key, "text": "Something to change.", "kind": kind}]}))
 elif action in ("review-growth-accept", "review-growth-silent"):
     # The first review finds one ordinary thing; the review of the fix's diff approves, and
     # (-accept) accepts every scope growth entry its brief names, or (-silent) names none.
