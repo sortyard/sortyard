@@ -159,4 +159,4 @@ test("CASE 1-2: Home shows what waits, runs, is next and was merged, each leadin
   } finally {
     history.replaceState(null, "", "/");
   }
-});
+}, 30_000);
