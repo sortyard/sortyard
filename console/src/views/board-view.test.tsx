@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import stylesheet from "../index.css?inline";
 import ITEM_FIXTURE from "./item-view.fixture.json";
 
 const HOUR = 3_600_000;
@@ -73,6 +74,12 @@ const BOARD_P1 = {
   Queued: [expect.stringMatching(/Next in line.*admitted.*1d 2h/), expect.stringMatching(/Just filed/)],
 };
 const boardEntry = () => screen.findByRole("button", { name: "Board" });
+async function openBoardOf(project: string) {
+  openConsole("/console/board");
+  const picker = await screen.findByLabelText("Project");
+  await within(picker).findByRole("option", { name: project });
+  fireEvent.change(picker, { target: { value: project } });
+}
 
 beforeEach(() => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
@@ -104,11 +111,21 @@ test("CASE 1: with a project picked, the Board shows its open items in the four 
 test("CASE 1-2: the menu is Home, Inbox, Board and Settings; the Board shows every project's work with none picked; an old view's address opens Home", async () => {
   openConsole("/console/");
   const menu = within(await screen.findByRole("navigation", { name: "Main" }));
-  expect(menu.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Board", "Settings"]);
+  // The shipped styles, at jsdom's own width, a desktop's (shell.test.tsx has the phone's): a
+  // button is found by role only where they display it.
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  try {
+    expect(getComputedStyle(screen.getByRole("navigation", { name: "Main" })).flexDirection).toBe("column");
+    expect(menu.getAllByRole("button").map((b) => b.textContent?.trim())).toEqual(["Home", "Inbox", "Board", "Settings"]);
+  } finally {
+    style.remove();
+  }
   fireEvent.click(await boardEntry());
   await waitFor(() => expect(columns()).toEqual({ ...BOARD_P1, "In work": [...BOARD_P1["In work"], expect.stringMatching(/other · p2.*Other project's work/)] }));
   expect(window.location.pathname).toBe("/console/board");
-  for (const old of ["chains/p1", "decisions", "delivery/p1", "evals", "items/ask/decisions", "overview/p1", "pickup/p1", "projects/p1", "projects/p1/decisions", "requests/p1", "runs/p1", "throughput/p1", "views", "v/-/views", "v/runs/p1", "v/item/ask", "#/v/decisions"]) {
+  for (const old of ["board/p1", "v/board/p1", "v/board", "#/v/board/p1", "#/board/p1", "chains/p1", "decisions", "delivery/p1", "evals", "items/ask/decisions", "overview/p1", "pickup/p1", "projects/p1", "projects/p1/decisions", "requests/p1", "runs/p1", "throughput/p1", "views", "v/-/views", "v/runs/p1", "v/item/ask", "#/v/decisions"]) {
     cleanup();
     openConsole(`/console/${old}`);
     expect(await screen.findByRole("heading", { level: 1, name: "Home" }), old).toBeTruthy();
@@ -116,7 +133,7 @@ test("CASE 1-2: the menu is Home, Inbox, Board and Settings; the Board shows eve
 });
 
 test("CASE 3: a click on a card opens that item", async () => {
-  openConsole("/console/board/p1");
+  await openBoardOf("p1");
   fireEvent.click(await screen.findByText("Answer the review"));
   await waitFor(() => expect(window.location.pathname).toBe("/console/items/esc"));
   // The item's own page, with its data: its title as the heading, its id, and no error.
@@ -127,24 +144,41 @@ test("CASE 3: a click on a card opens that item", async () => {
 });
 
 test("CASE 5: a project with no open work says so", async () => {
-  openConsole("/console/board/idle");
+  await openBoardOf("idle");
   expect(await screen.findByText("No open work in this project")).toBeTruthy();
   expect(columns()).toEqual({});
 });
 
-test("a board with a list still loading, or one that failed, never says there is no open work", async () => {
+test("a board with a list still loading, or one that failed, never says there is no open work; a failed list leaves the others' cards", async () => {
   hold = "work";
-  openConsole("/console/v/board/p2");
-  await waitFor(() => expect(itemReads).toHaveLength(4));
+  await openBoardOf("p2");
+  await waitFor(() => expect(itemReads.filter((u) => u.pathname.includes("/p2/")).length).toBeGreaterThanOrEqual(4));
   expect(await screen.findByText("Loading…")).toBeTruthy();
   expect(screen.queryByText(/No open work/)).toBeNull();
   cleanup();
   hold = undefined;
   refuse = "work";
-  openConsole("/console/board/p2");
-  expect((await screen.findByRole("alert")).textContent).toContain("Could not read the open work.");
+  await openBoardOf("p2");
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not read all of the open work.");
   expect(screen.queryByText("Loading…")).toBeNull();
   expect(screen.queryByText(/No open work/)).toBeNull();
+  cleanup();
+  await openBoardOf("p1");
+  // A person's item of kind `work` is in the list that failed; every other card is there.
+  const read = { ...BOARD_P1, "Waiting on a person": BOARD_P1["Waiting on a person"].filter((_, i) => i !== 2), "In work": [] };
+  await waitFor(() => expect(columns()).toEqual(read));
+  expect(screen.getByRole("alert").textContent).toContain("Could not read all of the open work.");
+  // Read again it is whole, and what a list answered stays when a later read of it fails.
+  refuse = undefined;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(columns()).toEqual(BOARD_P1));
+  expect(screen.queryByRole("alert")).toBeNull();
+  refuse = "work";
+  const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
+  await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+  later.mockRestore();
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not read all of the open work. This was read");
+  expect(columns()).toEqual(BOARD_P1);
 });
 
 // Two items wait on a person, in two projects; an escalated item counts under `need`, never `decision`.

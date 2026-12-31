@@ -151,12 +151,6 @@ export function Shell({
   // Before the page is painted, so no project's asks alone are shown first.
   useLayoutEffect(() => {
     if (isEveryAsk()) pick("");
-    // An address of one project's Board picks that project, and is the Board's from then on.
-    if (route.boardOf !== undefined) {
-      pick(route.boardOf);
-      history.replaceState(history.state, "", screenPath("board"));
-      setRoute(routeFromHash());
-    }
   }, [route]);
   function open(path: string) {
     writeAddress(path);

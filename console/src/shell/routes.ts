@@ -17,7 +17,8 @@ const ITEM_ROUTE = "items";
 // The first segment of each address a classic view had, `v/<view>` and their list's included, and of
 // Home's own before (`#/overview`): they open Home. A view of one item was at `items/<id>/decisions`.
 const OLD_VIEWS = new Set(["v", "views", "overview", "chains", "decisions", "delivery", "evals", "pickup", "projects", "requests", "runs", "throughput"]);
-const isOldView = (s: string[]): boolean => OLD_VIEWS.has(s[0]) || (s[0] === ITEM_ROUTE && s.length === 3 && s[2] === "decisions");
+// The Board was a view of one project, at `board/<project>`: only `/console/board` itself is its screen.
+const isOldView = (s: string[]): boolean => OLD_VIEWS.has(s[0]) || (s[0] === "board" && s.length > 1) || (s[0] === ITEM_ROUTE && s.length === 3 && s[2] === "decisions");
 // The item screen's pages: the timeline at the item's own address, the log at `items/<id>/log`, and
 // what it asks a person at `items/<id>/ask`.
 export type ItemTab = "timeline" | "log" | "ask";
@@ -49,8 +50,6 @@ export interface Route {
   ask?: string;
   /** The project whose merges the address names, under Home. */
   merged?: string;
-  /** The project of an address the Board had (`board/<project>`). */
-  boardOf?: string;
   /** The id in `items/<id>`, `items/<id>/log` or `items/<id>/ask` (one encoded segment), else undefined. */
   item?: string;
   /** The tab of that item's screen. */
@@ -61,9 +60,8 @@ export interface Route {
   notify?: string;
 }
 
-function namedScreen(s: string[]): Pick<Route, "fixed" | "page" | "ask" | "boardOf"> {
+function namedScreen(s: string[]): Pick<Route, "fixed" | "page" | "ask"> {
   if (s.length === 1 && (s[0] === "inbox" || s[0] === "board" || s[0] === "settings")) return { fixed: s[0] };
-  if (s.length === 2 && s[0] === "board" && s[1] !== "") return { fixed: "board", boardOf: s[1] };
   if (s.length === 2 && s[0] === "inbox" && s[1] !== "") return { fixed: "inbox", ask: s[1] };
   const page = s.length === 2 && s[0] === "settings" ? SETTINGS_PAGES.find((p) => p.id === s[1]) : undefined;
   return page ? { fixed: "settings", page: page.id } : {};
@@ -92,8 +90,7 @@ export function routeFromHash(): Route {
     const screen = prefixedScreen(s.slice(FIXED.length));
     return { segments: s, path, bad: screen.fixed === undefined, ...screen };
   }
-  // The Board was a view: its address as one (`v/board/<project>`) opens it still.
-  const named = s[0] === FIXED_BEFORE ? prefixedScreen(s.slice(1)) : namedScreen(s[0] === "v" && s[1] === "board" ? s.slice(1) : s);
+  const named = s[0] === FIXED_BEFORE ? prefixedScreen(s.slice(1)) : namedScreen(s);
   const home = named.fixed === undefined && ((s.length === 1 && s[0] === "") || isOldView(s));
   const r: Route = { segments: s, path, bad: false, ...(home ? { fixed: "overview" } : named) };
   const tab = s.length === 2 ? "timeline" : s.length === 3 && (s[2] === "log" || s[2] === "ask") ? s[2] : undefined;

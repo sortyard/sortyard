@@ -492,7 +492,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Board and S
       ["/console/#/overview", "Home"],
       ["/console/#/settings", "Settings"],
       ["/console/decisions", "Home"],
-      ["/console/board/p1", "Board"],
+      ["/console/board", "Board"],
       ["/console/items/item-1?tab=runs", "Item"],
     ]) {
       await at(old);

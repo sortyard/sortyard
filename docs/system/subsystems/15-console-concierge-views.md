@@ -112,7 +112,8 @@ routes); its screens; serving the bundle; the design for the concierge.
   of every project the person may read, or of the one the project picker names, in four columns:
   waiting on a person (`decision`, or any open kind owned by `person`), in work, waiting on
   something else, queued. Each card leads to its item. It reads `listItems` by `state_kind` for each
-  project that `listItemProjects` counts open items in.
+  project that `listItemProjects` counts open items in. When some of those lists fail, the cards of the
+  others stay beside the error, and a failed list keeps what it answered before.
 - **The Item screen** ([`ItemPage`](../../../console/src/items/ItemPage.tsx)), live, at
   `/console/items/<id>`. It only reads: `getItem`, `listItemRuns`
   and, per tab, `getItemTimeline` or `getItemLog`.
@@ -144,8 +145,8 @@ routes); its screens; serving the bundle; the design for the concierge.
 - **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): `/console/` is Home's,
   `/console/inbox` and `/console/inbox/<item_id>` the Inbox's, `/console/board` the Board's,
   `/console/items/<id>` and its `/log` the Item screen's, and `/console/v/-/` has the others (`home`,
-  `home/merged/<project>`, `settings/<page>`). `/console/board/<project>` opens the Board with that project
-  picked. The address of a classic view, by its route or as `/console/v/<view_id>/…`, opens Home. The
+  `home/merged/<project>`, `settings/<page>`). The address of a classic view, by its route
+  (`/console/board/<project>` too) or as `/console/v/<view_id>/…`, opens Home. The
   addresses from before the frame still open (`#/settings`, `#/items/<id>`).
   `#/notify/<id>` asks the person to confirm the address before it redeems the link. An address that
   names nothing gets a screen without the frame

@@ -1,5 +1,6 @@
 // The Board: the open items of every project the person may read, or of the one picked at the top, in
 // four columns by who has to act. Read only: a card leads to its item.
+import { useRef } from "react";
 import { InertText } from "../text";
 import { Card } from "../components/ui/card";
 import { ReadBody, byProject } from "../home/Home";
@@ -8,7 +9,7 @@ import { workspacePath } from "../inbox/asks";
 import { useKeptRead } from "../shell/frame-reads";
 import { PageLink } from "../shell/NotFound";
 import { itemPath } from "../shell/routes";
-import { apiGet, type ItemProject } from "../shell/session";
+import { Unauthorized, apiGet, type ItemProject } from "../shell/session";
 
 interface BoardItem {
   id: string;
@@ -33,30 +34,54 @@ const kindOf = (i: BoardItem) => (i.owner === "person" ? "decision" : (i.state_k
 
 const enteredAt = (i: BoardItem) => (i.entered_at === null ? 0 : Date.parse(i.entered_at));
 
-/** The open items of the projects, every page of them, and never the ended ones. */
-async function readOpen(workspaceId: string, projects: ItemProject[]): Promise<BoardItem[]> {
-  const lists = await eachProject(projects.filter((p) => openItems(p) > 0), ({ project_id: project }) =>
-    Promise.all(
-      KINDS.map(async (state_kind) => {
-        const items: BoardItem[] = [];
-        let cursor: string | null = null;
-        do {
-          const query = new URLSearchParams({ state_kind, ...(cursor === null ? {} : { cursor }) });
-          const page: { items: BoardItem[]; next_cursor: string | null } = await apiGet(`${workspacePath(workspaceId)}/projects/${encodeURIComponent(project)}/items?${query}`);
-          items.push(...page.items.map((i) => ({ ...i, project })));
-          cursor = page.next_cursor;
-        } while (cursor !== null);
-        return items;
-      }),
-    ),
-  );
+/** What one list (a project's items of one kind) answered last, and when. */
+type Answered = Map<string, { items: BoardItem[]; at: number }>;
+interface OpenWork {
+  items: BoardItem[];
+  /** A list could not be read: `items` has what it answered before, if anything, and may lack some. */
+  partial: boolean;
+  /** When the oldest of those earlier answers was read. */
+  at: number | null;
+}
+
+/** The open items of the projects, every page of them, and never the ended ones. A list that fails
+ * leaves the others; the read itself fails only when there is nothing to show from any. */
+async function readOpen(workspaceId: string, projects: ItemProject[], answered: Answered): Promise<OpenWork> {
+  const errors: unknown[] = [];
+  const ages: number[] = [];
+  let some = false;
+  const readList = async (project: string, state_kind: string): Promise<BoardItem[]> => {
+    const key = JSON.stringify([project, state_kind]);
+    const items: BoardItem[] = [];
+    try {
+      let cursor: string | null = null;
+      do {
+        const query = new URLSearchParams({ state_kind, ...(cursor === null ? {} : { cursor }) });
+        const page: { items: BoardItem[]; next_cursor: string | null } = await apiGet(`${workspacePath(workspaceId)}/projects/${encodeURIComponent(project)}/items?${query}`);
+        items.push(...page.items.map((i) => ({ ...i, project })));
+        cursor = page.next_cursor;
+      } while (cursor !== null);
+      answered.set(key, { items, at: Date.now() });
+      some = true;
+      return items;
+    } catch (error) {
+      if (error instanceof Unauthorized) throw error;
+      errors.push(error);
+      const before = answered.get(key);
+      if (before) ages.push(before.at);
+      some ||= before !== undefined || items.length > 0;
+      return before?.items ?? items;
+    }
+  };
+  const lists = await eachProject(projects.filter((p) => openItems(p) > 0), (p) => Promise.all(KINDS.map((kind) => readList(p.project_id, kind))));
+  if (errors.length > 0 && !some) throw errors[0];
   // An item that moved between two reads is in both: it is shown where it was entered last.
   const byId = new Map<string, BoardItem>();
   for (const item of lists.flat(2)) {
     const had = byId.get(item.id);
     if (!had || enteredAt(item) > enteredAt(had)) byId.set(item.id, item);
   }
-  return [...byId.values()];
+  return { items: [...byId.values()], partial: errors.length > 0, at: ages.length > 0 ? Math.min(...ages) : null };
 }
 
 /** "3d 4h", "5m 2s": the two largest units of a length of time. */
@@ -92,14 +117,18 @@ export function Board({ workspaceId, projects, projectsFailed, onRetryProjects, 
 }) {
   // The projects are read with each turn of the frame, and the items with them.
   const shown = projects && projects.filter((p) => project === "" || p.project_id === project);
-  const read = useKeptRead(shown && (() => readOpen(workspaceId, shown)), workspaceId, projects);
+  const answered = useRef<Answered>(new Map());
+  const read = useKeptRead(shown && (() => readOpen(workspaceId, shown, answered.current)), workspaceId, projects);
+  const partial = read.value?.partial === true;
+  const work = partial ? { ...read, at: read.value!.at, failed: read.failed ?? true } : read;
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <h1 className="text-xl font-semibold">Board</h1>
-      <ReadBody what="the open work" read={byProject(read, projectsFailed, onRetryProjects)}>
-        {(items) =>
+      <ReadBody what={partial ? "all of the open work" : "the open work"} read={byProject(work, projectsFailed, onRetryProjects)}>
+        {({ items }) =>
           items.length === 0 ? (
-            <p>{project === "" ? "No open work" : "No open work in this project"}</p>
+            // Nothing is said of what could not be read.
+            !partial && <p>{project === "" ? "No open work" : "No open work in this project"}</p>
           ) : (
             <div className="flex items-start gap-3 overflow-x-auto">
               {COLUMNS.map(([title, kind]) => {
@@ -108,7 +137,7 @@ export function Board({ workspaceId, projects, projectsFailed, onRetryProjects, 
                   <section key={kind} aria-label={title} className="flex w-64 shrink-0 flex-col gap-2 [overflow-wrap:anywhere]">
                     <h2 className="flex items-center justify-between text-sm font-semibold">
                       <span>{title}</span>
-                      <span className="text-xs font-normal">{cards.length}</span>
+                      {!partial && <span className="text-xs font-normal">{cards.length}</span>}
                     </h2>
                     {cards.map((i) => <ItemCard key={i.id} item={i} onOpen={onOpen} />)}
                   </section>
