@@ -34,6 +34,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from unittest import mock
 
 import psycopg
 import psycopg.conninfo
@@ -42,7 +43,7 @@ from sortyard.api import handlers
 from sortyard.engine import Engine
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
-from sortyard.kernel import command_ref
+from sortyard.kernel import command_ref, states
 from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item, started_run
 from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Items
@@ -420,6 +421,8 @@ async def world(
     Jobs run in the cluster the API's credential store writes to (as the chart has it: the
     credential Secrets in the worker namespace), so the kernel's Jobs run on the stored
     credentials the API was given (SY-DEC-031); without it the two are separate fakes.
+    A table of `adopted` with no fix-rounds is kept as it is, as by the items under way on it
+    (sy-two-rounds-then-out); a new item's would get them.
     `lost_starts`: the engine takes this many first starts and the API gets no answer to them (a
     timeout); the API then reads a start back from the engine, as a deployed one does."""
     bare = make_remote(tmp_path)
@@ -465,6 +468,9 @@ async def world(
         apis = running_api(signal_item=blocking.signal, kernel=door)
         api = next(apis)
         conninfo.append(api.conninfo)
+        begun = mock.patch.object(states, "with_fix_rounds", lambda table: table)
+        if adopted is not None and "\nfix-rounds" not in adopted:
+            begun.start()
         try:
             if adopted is not None:
                 body = {"text": adopted, "reason": "the table these tests run on"}
@@ -536,5 +542,6 @@ async def world(
                 yield made
                 made.verify()
         finally:
+            begun.stop()
             blocking.close()
             next(apis, None)  # lets the API harness stop its server and drop its database

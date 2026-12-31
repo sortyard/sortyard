@@ -82,6 +82,8 @@ _RULE_KEYS = frozenset(
 DIRECT = "direct"
 #: The answer that ends an item unmerged.
 WITHDRAW = "withdraw"
+#: The most fix rounds an item has after its first review (sy-two-rounds-then-out).
+FIX_ROUNDS = 2
 
 
 # The bounds of `slot = { release-after = "<duration>" }` (sy-escalated-slot-grace).
@@ -172,7 +174,7 @@ class State:
     review: tuple[str, ...] | None = None
     #: On a review state: the fix rounds an item has at most after its first review
     #: (sy-two-rounds-then-out). A hold before the last is sent to its fix by the table; the
-    #: review after the last one withdraws the item. None: no such count (a table from before).
+    #: review after the last one withdraws the item. None: no such count (an item from before).
     fix_rounds: int | None = None
     probe: bool = False
     history: bool = False
@@ -390,8 +392,8 @@ def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
     if "fix-rounds" in raw:
         count = raw["fix-rounds"]
         reviews = "review" in raw or state.owner == REVIEWER_OWNER
-        if type(count) is not int or count < 1 or not reviews:
-            raise _fail(name, "fix-rounds is a whole number of at least 1, on a review state")
+        if type(count) is not int or not 1 <= count <= FIX_ROUNDS or not reviews:
+            raise _fail(name, f"fix-rounds is 1 to {FIX_ROUNDS}, on a review state")
         rules["fix_rounds"] = count
     for flag in ("probe", "history"):
         if flag in raw:
@@ -716,9 +718,7 @@ def load(text: str) -> StateTable:
                     )
 
     for state in states.values():
-        # The item's way out once its rounds are spent: the withdraw every decision takes.
-        outs = [states.get(s.next.get(WITHDRAW, "")) for s in states.values() if s.decision]
-        if state.fix_rounds is not None and not (outs and all(o and o.terminal for o in outs)):
+        if state.fix_rounds is not None and not _withdraws(states):
             raise _fail(state.name, "fix-rounds needs decisions whose withdraw ends the item")
 
     # The non-code workflow's delivery (sy-noncode-route): a state that records `delivered` is a
@@ -874,14 +874,14 @@ def to_record(table: StateTable) -> dict[str, Any]:
                     else {}
                 ),
             }
-            if state.fix_rounds is not None:  # only when set, as the keys above
-                states[state.name]["rules"]["fix_rounds"] = state.fix_rounds
             if state.answers:  # D3; a record without it is what it always was
                 states[state.name]["rules"]["answers"] = {
                     k: list(v) for k, v in state.answers.items()
                 }
             if state.auto_direct:  # only when set, so an earlier record reads back the same
                 states[state.name]["rules"]["auto_direct"] = list(state.auto_direct)
+        if state.fix_rounds is not None:  # only when set, at any level (`with_fix_rounds`)
+            states[state.name].setdefault("rules", {})["fix_rounds"] = state.fix_rounds
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
     if table.version >= RULES_IN_TABLE:
@@ -1493,6 +1493,29 @@ def one_pass_text() -> str:
     """The one-pass workflow's table (SY-DEC-043, owner intent I118): the shipped table since it
     became the default (sy-change-one-pass-default). Kept as a name for what adopted it."""
     return shipped_text()
+
+
+def _withdraws(states: Mapping[str, State]) -> bool:
+    """Whether every decision's withdraw ends the item: its way out once its rounds are spent."""
+    outs = [states.get(s.next.get(WITHDRAW, "")) for s in states.values() if s.decision]
+    return bool(outs) and all(out is not None and out.terminal for out in outs)
+
+
+def with_fix_rounds(table: StateTable) -> StateTable:
+    """`table` as a new item starts on it (sy-two-rounds-then-out): an adopted table from before
+    the count gets it, in place of its repeat-finding stop, on each review whose findings go to
+    a fix. One whose withdraw does not end the item has no way out, and stays as it is."""
+    if not _withdraws(table.states):
+        return table
+    decider = next(s.name for s in table.states.values() if s.decision)
+    made = dict(table.states)
+    for name, state in table.states.items():
+        reviews = state.owner == REVIEWER_OWNER or state.review is not None
+        if reviews and state.next.get("findings") in FIX_MODE_STATES:
+            routes = {k: v for k, v in state.next.items() if k != "repeat-finding"}
+            routes.setdefault(UNANSWERED_AFTER_FIX, decider)
+            made[name] = replace(state, next=routes, fix_rounds=state.fix_rounds or FIX_ROUNDS)
+    return replace(table, states=made)
 
 
 def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTable:

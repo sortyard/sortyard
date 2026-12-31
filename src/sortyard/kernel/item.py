@@ -361,6 +361,7 @@ def _verified(
     unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
     recorded += fresh  # a new one leads below, so the repeat-finding limit sees it first
     kept = {"head": detail.get("head"), "dropped": detail.get("dropped", 0)}
+    kept |= {WHOLE: detail[WHOLE]} if WHOLE in detail else {}
     notes = {**detail, "noticed": [found for found in new if found not in blocking]}
     if blocks := fresh + unfixed:
         return ("findings", {**kept, "finding": blocks[0]["key"], "findings": blocks}), notes
@@ -737,14 +738,10 @@ def _held_review_findings(question: Payload) -> list[Any] | None:
     return [f for f in held["findings"] if isinstance(f, Mapping)]
 
 
-def _whole_held_findings(question: Payload) -> list[Any] | None:
-    """The held review's findings (`_held_review_findings`) only when its report is proven whole
-    (WHOLE: read back by its digest, or counted 0 left out by a worker that counts), names no
-    overflow slot and no earlier finding whose
-    answer is unknown. A report cut to fit may have left out a finding the next fix would never
-    be handed (R9): a person answers it, as before. None when not whole or none were held."""
-    held = _held_review_findings(question)
-    detail = _asked_detail(question)
+def _whole_report(detail: Payload) -> bool:
+    """Whether a review's report is proven whole (WHOLE: read back by its digest, or counted 0
+    left out by a worker that counts), names no overflow slot and no earlier finding whose
+    answer is unknown. One cut to fit may have left out a finding (R9)."""
     dropped = detail.get("dropped")
     record = detail.get("fix_diff")
     unknown = record.get("unknown") if isinstance(record, Mapping) else None
@@ -753,10 +750,15 @@ def _whole_held_findings(question: Payload) -> list[Any] | None:
     proof = detail.get(WHOLE)
     counted = proof == WHOLE_BY_COUNT and type(dropped) is int and dropped == 0
     proven = proof == WHOLE_BY_DIGEST and not (type(dropped) is int and dropped > 0)
-    whole = (counted or proven) and not unknown and not detail.get("unknown")
-    if not held or not whole or any(f.get("key") == OVERFLOW_KEY for f in held):
-        return None
-    return held
+    named = [f for f in detail.get("findings") or [] if isinstance(f, Mapping)]
+    over = any(f.get("key") == OVERFLOW_KEY for f in named)
+    return (counted or proven) and not unknown and not detail.get("unknown") and not over
+
+
+def _whole_held_findings(question: Payload) -> list[Any] | None:
+    """The held review's findings (`_held_review_findings`) only when its report is proven whole
+    (`_whole_report`): else a person answers it, as before. None when none were held."""
+    return (_whole_report(_asked_detail(question)) or None) and _held_review_findings(question)
 
 
 def _auto_direct_fix(table: StateTable, origin: State | None) -> str | None:
@@ -1519,15 +1521,16 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             auto_fix = _auto_direct_fix(table, origin)
             spent = round_cap is not None and since_review and fix_rounds >= round_cap
             # The review after the last round did not let the change through: the table withdraws
-            # the item, no person asked. A result no one could read stays a person's (R9).
-            out = (
+            # the item, no person asked, on a report proven whole. One that may have left a
+            # finding out, or that no one could read, is a person's (R9: `held_question`).
+            last_review = (
                 spent
                 and question["cause"] == "outcome"
-                and not only_person
                 and origin is not None
                 and _reviews(rules, origin)
                 and question["outcome"] in ("findings", UNANSWERED_AFTER_FIX)
             )
+            out = last_review and not only_person and _whole_report(_asked_detail(question))
             auto_held = (
                 _whole_held_findings(question)
                 if not requested
@@ -1603,7 +1606,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and not out
                 and not auto_held
                 and (
-                    question["outcome"] in HELD
+                    last_review
+                    or question["outcome"] in HELD
                     or _asked_detail(question).get("rule") == FIX_DIFF_RULE
                     or _person_only_question(question)
                 )

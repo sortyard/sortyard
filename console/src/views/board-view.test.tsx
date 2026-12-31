@@ -177,6 +177,7 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   // What the response to an answer the API took waits for.
   let slow: Promise<void> | undefined;
   let quietReads = 0;
+  let spent = false;
   let requests: object[] = [];
   const posted: unknown[] = [];
   const run = (sequence: number, state: string, owner: string, cause: string, entered_at: string, left_at: string | null, deadline: string | null) => ({
@@ -200,8 +201,14 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
         open.stay_entered_at = stay;
         await held;
       }
+      if (id === "small" && spent) return Response.json({ asks: [{ ...open, state: "withdrawn", cause: "fix-rounds-spent", stop_cause: "fix-rounds-spent", answers: ["start-over"], acting: undefined }] });
       return Response.json({ asks: moved && id === "big" ? [] : [open] });
     }
+    if (path === "/items/small/requests" && init?.method === "POST") {
+      posted.push(JSON.parse(String(init.body)));
+      return Response.json({ id: "req-2", item_id: "small", answer: "start-over", follow_up: "small-v2" }, { status: 202 });
+    }
+    if (path === "/items/small") return Response.json({ ...ITEM_FIXTURE.getItem, id: "small", project_id: "p1", title: ASKS.p1.title, state: "withdrawn", state_kind: "terminal", owner: null, entered_at: asked, stop: null, question: null, spec: { outcome: "Do it all." } });
     if (path === "/items/big/requests" && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       // As requestItemChange: only the stay the answer names tells a stale one from one for the
@@ -389,5 +396,16 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   p2Asks = 1;
   fireEvent.click(await button("Retry"));
   expect(await field()).toBe("Use Pulsar");
+
+  // An item closed with its fix rounds spent has one button, which files it anew as changed there.
+  spent = true;
+  load("/console/inbox/small");
+  const over = within(await screen.findByRole("form", { name: "Answer" }));
+  expect(over.getAllByRole("button").map((b) => b.textContent)).toEqual(["Start over"]);
+  expect(over.getByLabelText<HTMLTextAreaElement>("What the new item should do").value).toBe("Do it all.");
+  fireEvent.change(over.getByLabelText("What the new item should do"), { target: { value: "Do less." } });
+  fireEvent.click(over.getByRole("button", { name: "Start over" }));
+  await waitFor(() => expect(window.location.hash + window.location.pathname).toContain("small-v2"));
+  expect(posted.at(-1)).toEqual({ answer: "start-over", reason: "Start over.", outcome: "Do less.", stay_entered_at: asked });
   localStorage.clear();
 }, 30_000);

@@ -132,9 +132,16 @@ def held(conn: Conn, tenant: str, item: str) -> list[str]:
 # - a queued item with a direct blocker that ended withdrawn (terminal, not merged): opened
 #   when the first of them ended; it names them (`blockers`).
 # - an item withdrawn with its fix rounds spent, until another replaces it: opened as it ended.
+#   It is its stay's one entry: a refused cleanup of its Job is listed once it is started over.
 # Each row carries its cause (`kind`: only the last two have one of their own; the others' is
 # their question's), the withdrawn blockers (none but for the blocker ask), and when its default
 # answer applies (`deadline`: a person's stay's own; none for a stay with no limit and the others).
+_SPENT = (
+    "EXISTS (SELECT 1 FROM sortyard.item_run AS o WHERE (o.workspace_id, o.item_id, o.sequence)"
+    "  = (i.workspace_id, i.id, i.sequence) AND o.detail ->> 'rule' = %(spent)s)"
+    " AND NOT EXISTS (SELECT 1 FROM sortyard.item_spec AS n"
+    "  WHERE (n.workspace_id, n.replaces) = (i.workspace_id, i.id))"
+)
 _OPEN = (
     "SELECT i.id, i.title, i.state, i.reason, i.entered_at AS stay,"
     "       COALESCE((SELECT o.entered_at FROM sortyard.item_run AS r JOIN sortyard.item_run AS o"
@@ -175,6 +182,7 @@ _OPEN = (
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
     "   AND i.state_kind = 'terminal' AND e.transition = 'escalation'"
     "   AND e.doc -> 'facts' ? 'job_cleanup_refused'"
+    f"   AND NOT ({_SPENT})"
     " GROUP BY i.workspace_id, i.id, i.project_id"
     " UNION ALL "
     "SELECT i.id, i.title, i.state, i.reason, i.entered_at, min(b.entered_at),"
@@ -193,12 +201,9 @@ _OPEN = (
     "SELECT i.id, i.title, i.state, i.reason, i.entered_at, i.entered_at,"
     f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id), NULL::jsonb,"
     "       %(spent)s, ARRAY[]::text[], false, NULL::timestamptz"
-    " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
-    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    " FROM sortyard.item AS i"
     " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
-    "   AND i.state_kind = 'terminal' AND r.detail ->> 'rule' = %(spent)s"
-    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_spec AS n"
-    "                   WHERE (n.workspace_id, n.replaces) = (i.workspace_id, i.id))"
+    f"   AND i.state_kind = 'terminal' AND {_SPENT}"
 )
 
 

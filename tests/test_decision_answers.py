@@ -1982,7 +1982,7 @@ def test_case2_an_operators_granted_waiver_of_a_held_fix_review_merges_on_a_tabl
             "fix": "commit:fix.txt",
             "review": "review-introduce-security",
         }
-        async with world(tmp_path, adopted=None, actions=actions) as w:
+        async with world(tmp_path, adopted=before_rounds(), actions=actions) as w:
             adopt(looser_policy())(w.api)
             without_answers(w.api)
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")

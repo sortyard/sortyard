@@ -3705,16 +3705,19 @@ def start_over(req: Request, item_id: str, body: Doc, reason: str) -> Reply:
         (tenant, item_id),
     ).fetchone()
     if again is not None:
-        raise conflict(f"item {item_id!r} was started over as {again[0]!r}", "started_over")
+        # Not as what: a workspace-wide caller may have replaced it in another project.
+        raise conflict(f"item {item_id!r} was started over already", "started_over")
     latest = (
         req.conn.execute(_INPUTS, (tenant, item_id)).fetchone() if inputs_ready(req.conn) else None
     )
     had = latest[1] if latest is not None else row["spec"]
-    spec = {k: v for k, v in had.items() if k not in admission.RESERVED_KEYS}
     if "spec" in body:
         unmasked("spec", body["spec"], had)
-        spec = body["spec"]
-    elif OUTCOME in body:
+    # `finding` is what reviews wrote (R7), on an item filed from findings: it stays behind, in a
+    # spec the person gives too, which may be the old one read back.
+    without = {"finding", *(() if "spec" in body else admission.RESERVED_KEYS)}
+    spec = {k: v for k, v in body.get("spec", had).items() if k not in without}
+    if OUTCOME in body:
         unmasked(OUTCOME, body[OUTCOME], had.get(OUTCOME))
         spec[OUTCOME] = body[OUTCOME]
     reserved: list[str] = []
@@ -4698,7 +4701,8 @@ def pin_for(
             422, "Unprocessable Content", "; ".join(stale), "admission", {"reasons": stale}
         )
     lane = req.kernel.lanes.get(asked.lane)  # the lane file: a dependency set's only source
-    table = checking_limit(req, asked, definitions.table_of(found[definitions.STATE_TABLE]), lane)
+    table = states.with_fix_rounds(definitions.table_of(found[definitions.STATE_TABLE]))
+    table = checking_limit(req, asked, table, lane)
     table = states.with_command_limit(table, asked.spec)  # a command's own (sy-command-runs)
     pinned = admission.Pinned(
         {kind: definition.ref() for kind, definition in found.items()},
@@ -5142,7 +5146,7 @@ def admit(
         if outside:
             raise forbidden(
                 f"this token is confined to project {req.principal.project_id!r}: replacing "
-                f"{text['replaces']!r} would move the links of {[row[0] for row in outside]}",
+                f"{text['replaces']!r} would move the links of {len(outside)} item(s) outside it",
                 "project_scope",
             )
     if req.kernel is None:

@@ -25,11 +25,12 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import StateTable, load, one_pass_text
-from sortyard.services import kernel
+from sortyard.lane.jobs import result_line
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.kernel_harness import Owners, until
+from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
-from tests.runtime_harness import Service, drive, world
+from tests.runtime_harness import Service, drive, spec, world
 from tests.test_design_stage import DESIGN, MEMO, NONCODE, RISKY, said
 from tests.verify_table import verify_table
 
@@ -396,25 +397,39 @@ def test_no_role_reads_a_reviews_reason_from_any_operation_and_its_revision_gets
 def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_starts_it_over(
     tmp_path: pathlib.Path,
 ) -> None:
-    """sy-two-rounds-then-out, on the shipped table. CASE 1: each review of ITEM-1 finds a new
-    security problem; after the review of the second fix the item is withdrawn, its pull request
-    closed, the next item admitted, and one entry stands in the Inbox. CASE 2: Start over there
-    files the same spec anew from the base, with nothing the reviews wrote. CASE 3: the new item,
-    whose findings are answered within two rounds, merges."""
+    """sy-two-rounds-then-out, for new items on a table adopted before it. CASE 1: each review of
+    ITEM-1 finds a new security problem; after the review of the second fix the item is withdrawn,
+    its pull request closed, the next item admitted, and one entry stands in the Inbox. ITEM-2's
+    last report left findings out: a person is asked. CASE 2: Start over files the spec anew from
+    the base, with what the person changed there (the console's part is board-view.test.tsx) and
+    nothing a review wrote. CASE 3: the new item, on the shipped table, is answered within two
+    rounds, and merges."""
     actions = {"fix": "commit:repair.txt", "review": "review-new-security"}
+    wrote = {"findings": [{"index": 0, "key": "leak-0123456789ab", "text": "REVIEWER-WROTE"}]}
+
+    def cut(brief: Any, text: str, status: int, agent: Any) -> tuple[str, int, Any]:
+        """ITEM-2's last review as a worker from before the count of findings left out has it."""
+        if brief["item"] == "ITEM-2" and '"approved"' in result_line(text):
+            said = {k: v for k, v in json.loads(result_line(text)).items() if k != "checked"}
+            nit = {"finding": "nit", "findings": [{"key": "nit", "text": "A nit."}], "dropped": 2}
+            text = text.replace(result_line(text), json.dumps(said | {"outcome": "findings"} | nit))
+        return text, status, agent
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=None, actions=actions) as w:
-            w.held = {"ITEM-2", "ITEM-3"}  # their builds do not run: the lane has two slots
-            for item in ("ITEM-1", "ITEM-2", "ITEM-3"):
-                assert w.admit(item).status == 201
+
+            def adopt(table: dict[str, str]) -> None:
+                path, body = "/definitions/state-table/versions", {**table, "reason": "a table"}
+                assert w.api.ws("POST", path, "operator", body).status == 201
 
             def asks() -> list[dict[str, Any]]:
-                found: list[dict[str, Any]] = w.api.ws(
-                    "GET", "/projects/proj-a/asks", "operator"
-                ).body["asks"]
-                return found
+                found = w.api.ws("GET", "/projects/proj-a/asks", "operator").body["asks"]
+                return [ask for ask in found if ask["item_id"] == "ITEM-1"]
 
+            adopt({"text": before_rounds()})
+            w.ends, w.held = cut, {"ITEM-2", "ITEM-3"}  # held: the lane has two slots
+            assert w.admit("ITEM-1", spec={**spec(), "finding": wrote}).status == 201
+            assert [w.admit(item).status for item in ("ITEM-2", "ITEM-3")] == [201, 201]
             service = Service(w)
             try:
                 ended = ("withdrawn", "escalated", "merged")
@@ -422,29 +437,41 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
                 assert w.states()["ITEM-1"] == "withdrawn", w.path("ITEM-1")
                 assert w.path("ITEM-1").count("fixing") == 2
                 await drive(w, service, lambda: w.states()["ITEM-3"] == "building", "the next one")
-                closer = kernel.assemble(w.settings()).closer
-                assert closer is not None
-                await asyncio.to_thread(closer.run_pass)
                 pull = w.repo.pull_of(w.branch("ITEM-1"))
-                assert not pull.open and not pull.merged and len(pull.comments) == 1
+                await drive(w, service, lambda: not pull.open, "its pull request closed")
+                assert not pull.merged and pull.comments == [
+                    "Sortyard closed this pull request: the change did not get through review in"
+                    " its fix rounds. The branch is kept."
+                ]
                 assert w.repo.refs.get(f"refs/heads/{w.branch('ITEM-1')}")  # the branch is kept
-                (ask,) = asks()
-                assert (ask["item_id"], ask["answers"]) == ("ITEM-1", ["start-over"])
+                old = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+                stay: dict[str, Any] = dict.fromkeys(("owner", "limit", "reason", "action"))
+                stay |= {"item": "ITEM-1", "tenant": WS, "state": "withdrawn", "sequence": 99}
+                stay |= {"kind": "terminal", "entered_at": old["entered_at"], "cause": "outcome"}
+                stay |= {"from_state": "decision", "from_kind": "decision", "detail": {}}
+                stay |= {"dispatch": 99, "attempt": 1, "deadline": None}
+                Ledger(w.connect).escalate(stay, {"job_cleanup_refused": "forbidden"})
+                (ask,) = asks()  # one entry, a refused cleanup of its Job or not
+                assert ask["answers"] == ["start-over"]
 
-                body = {"answer": "start-over", "reason": "Start over."}
+                adopt({"follow": "default"})
+                body = {"answer": "start-over", "reason": "Start over.", "outcome": "Do less."}
+                body["stay_entered_at"] = ask["stay_entered_at"]
                 begun = w.api.ws("POST", "/items/ITEM-1/requests", "operator", body)
                 assert begun.status == 202, begun.body
                 new = begun.body["follow_up"]
-                assert new != "ITEM-1" and asks() == []
                 again = w.api.ws("POST", "/items/ITEM-1/requests", "operator", body)
-                assert again.status == 409, again.body  # one press, one new item
-                old, item = (w.api.ws("GET", f"/items/{i}", "viewer").body for i in ("ITEM-1", new))
-                assert item["spec"] == old["spec"]
+                assert again.status == 409 and new not in json.dumps(again.body)  # one press
+                item = w.api.ws("GET", f"/items/{new}", "viewer").body
+                kept = {k: v for k, v in old["spec"].items() if k != "finding"}
+                assert new != "ITEM-1" and item["spec"] == {**kept, "outcome": "Do less."}
                 w.held = set()
-                await drive(w, service, lambda: w.states()[new] in ended, "the new item ended")
+                both = ("ITEM-2", new)
+                await drive(w, service, lambda: all(w.states()[i] in ended for i in both), "both")
             finally:
                 await service.kill()
-            assert w.states()[new] == "merged" and w.path(new).count("fixing") == 2
+            assert [w.states()[i] for i in both] == ["escalated", "merged"]
+            assert [w.path(i).count("fixing") for i in both] == [2, 2]
             build = next(b for b in w.ran if b["item"] == new)
             assert build["mode"] == "build" and build["base"] == "main"
             for served in (pull.comments, ask, item, build):
