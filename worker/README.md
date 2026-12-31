@@ -59,7 +59,9 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
 ```
 
 - **build, fix**: runs `claude -p --output-format stream-json --verbose
-  --dangerously-skip-permissions --setting-sources user --strict-mcp-config` on the brief (the
+  --dangerously-skip-permissions --setting-sources user --strict-mcp-config
+  --disallowedTools Monitor` on the brief, with no background commands
+  (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, `BASH_MAX_TIMEOUT_MS` the run's limit) (the
   legacy estate worker's invocation, k3s-harness `control-plane/mh_worker.py`, with no settings
   and no MCP server from the repository; see "Sandbox"). While Claude Code runs, each tool call
   and each compaction is one line on standard error, which the worker's kept log shows as it
