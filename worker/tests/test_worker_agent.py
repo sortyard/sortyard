@@ -1341,9 +1341,39 @@ class Review(Case):
             if path.is_file() and not path.is_symlink():
                 self.assertNotIn(new.encode(), path.read_bytes(), path)
 
-    def test_a_review_needs_the_codex_login_and_not_the_claude_token(self):
+    def test_with_a_claude_login_alone_claude_code_reviews(self):
         self.checkout("review")
-        for bad in ("", "{}", '{"tokens":{"access_token":"x"}}', "not json"):
+        # Holds that the editing tools are off; the rest is the strict stand-in's, as for a build.
+        (self.tmp / "bin" / "claude").write_text(
+            f"#!{sys.executable}\nimport os, sys\nassert 'CODEX_AUTH_JSON' not in os.environ\n"
+            "assert sys.argv[11:14] == ['Edit', 'Write', 'NotebookEdit']\ndel sys.argv[11:14]\n"
+            f"os.execv(sys.executable, [sys.executable, {str(FAKE)!r}, *sys.argv[1:]])\n"
+        )
+        alone = dict(CODEX_AUTH_JSON="", FAKE_CLAUDE_ANSWER=self.APPROVE, FAKE_CLAUDE_MODE="work")
+        for args in ((), ("--model", "opus")):  # the lane's own login, or a provider template's
+            done = self.run_agent(
+                "review", "answer", *args, FAKE_CLAUDE_MODEL="".join(args[1:]), **alone
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assert_fake_accepted()
+            self.assertEqual((self.log / "ran-as").read_text(), "claude")
+            self.assertIsNotNone(worker_reads(done.stdout))
+            said = json.loads(done.stdout.strip().splitlines()[-1])
+            self.assertEqual(said["evidence"][-1], "reviewer: claude claude-opus-5-5")
+            self.assertNotIn("Add commits", (self.log / "prompt.txt").read_text())
+        for play in ("review-edit", "review-commit"):
+            self.checkout("review")
+            done = self.run_agent("review", play, **alone)
+            self.assertEqual((done.returncode, done.stdout), (1, ""))
+            self.assertIn("the reviewer changed the repository", done.stderr)
+            self.git("checkout", "--quiet", "--force", "HEAD")
+        done = self.run_agent("review", "answer", CLAUDE_CODE_OAUTH_TOKEN="", **alone)
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertRegex(done.stderr, "CODEX_AUTH_JSON is not set .* or CLAUDE_CODE_OAUTH_TOKEN")
+
+    def test_a_review_with_a_codex_login_it_cannot_read_fails(self):
+        self.checkout("review")
+        for bad in ("{}", '{"tokens":{"access_token":"x"}}', "not json"):
             with self.subTest(auth=bad):
                 done = self.run_agent(
                     "review", "answer", FAKE_CLAUDE_ANSWER=self.APPROVE, CODEX_AUTH_JSON=bad

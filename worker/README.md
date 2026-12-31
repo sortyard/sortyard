@@ -98,8 +98,8 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   model credential the branch is also reset to where
   it started and the commits are pruned, so nothing holding the credential stays in the
   workspace. Files that are not valid UTF-8 are handled as bytes; they break none of this.
-- **review** (on Codex, owner intent I74: every review runs on Codex gpt-6.2-sol at reasoning
-  effort high, never on a Claude agent): runs `codex exec --json -m gpt-6.2-sol -c
+- **review** (on Codex gpt-6.2-sol at reasoning effort high, owner intent I74, wherever the Job
+  has a Codex login; with a Claude login alone, on Claude Code, see the next entry): runs `codex exec --json -m gpt-6.2-sol -c
   model_reasoning_effort=high -s read-only --skip-git-repo-check --ephemeral
   --ignore-user-config --ignore-rules --color never -c project_doc_max_bytes=0 -` (`CODEX_ARGS`)
   with the prompt on standard input: the brief, how to see the change (`git diff origin/<base>...HEAD`;
@@ -127,6 +127,14 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
   working directory (the clone) off the import path before it imports anything from Sortyard.
   Its own git commands in the clone, which run after Claude Code has ended, run with
   `core.fsmonitor` off and no hooks, whatever code Claude Code ran left in `.git/config`.
+- **review with a Claude login alone** (`CLAUDE_CODE_OAUTH_TOKEN`; and `spec`, `design`,
+  `design-review`, `draft`, `delivery-review`): with `CODEX_AUTH_JSON` empty or not set, Claude
+  Code runs as for a build, in its own session, with `Edit`, `Write` and `NotebookEdit` denied too
+  and the model `--model` or `ESTATE_AGENT_MODEL` names (else its default). The prompt, the answer
+  and how it is read are the same; the evidence entry is `reviewer: claude <the model Claude Code
+  said it ran>`. Its commands run in the build's sandbox (below), which can write the clone,
+  unlike Codex's: the check that HEAD and the tracked files are unchanged refuses a review that
+  did. A `CODEX_AUTH_JSON` that is set but is no login fails the run; so does having neither.
 - **Model capacity** (SORTYARD-258, SY-V3-MODEL-CAPACITY-WAIT): when Claude Code fails with its
   own one-line limit message (`You've hit your weekly limit · resets 12am (UTC)`, `5-hour limit
   reached ∙ resets 3pm`, `Claude AI usage limit reached|<unix time>`, `API Error: 429 ...`; the
@@ -205,8 +213,8 @@ estate-agent build|fix|review [--limit SECONDS] [--model MODEL]
 
 ## Sandbox (SORTYARD-195)
 
-This section is about build and fix (Claude Code). The review's commands run in Codex's own
-sandbox instead (below, "The review's sandbox").
+This section is about Claude Code (build, fix, a review with no Codex login). The commands of a
+review on Codex run in Codex's own sandbox instead (below, "The review's sandbox").
 
 Claude Code's Bash tool starts the repository's own code: its tests, builds and install scripts.
 That code must not be able to attach to Claude Code or to this command, signal them, or write

@@ -30,6 +30,9 @@ review       Codex (`codex exec`, model gpt-6.2-sol at reasoning effort high, re
              that moved HEAD or changed a tracked file also exits non-zero. An approve or a
              verify answer gets one more evidence entry, written here and never taken from the
              model: "reviewer: codex gpt-6.2-sol effort high".
+             With no Codex login and a Claude one, Claude Code runs this and every mode below
+             instead (`run_reader`): its own session, the build's sandbox, no editing tools, the
+             same prompt, answer and checks; the evidence names the Claude model that ran.
 spec         The spec stage (sortyard SY-DEC-045): Codex, as for review (read-only, I74), gets
              the brief (an ask) with the clone at the base, and answers with the item's spec of
              record. Its last line must be {"spec":{"outcome":..,"cases":[..],"acceptance":[..]}}
@@ -478,6 +481,8 @@ CLAUDE_ARGS = (
     "--disallowedTools",
     "Monitor",
 )
+# Added to CLAUDE_ARGS, whose last flag takes them, for a mode that only reads: no editing tools.
+CLAUDE_READS = ("Edit", "Write", "NotebookEdit")
 # Every command Claude Code's Bash tool starts runs through this program (CLAUDE_CODE_SHELL_PREFIX):
 # in a Landlock domain the agent processes are outside of (sandbox.py, SORTYARD-195).
 SANDBOX = "/usr/local/bin/estate-sandbox"
@@ -1065,6 +1070,7 @@ class Settled:
     raise into the run (R5)."""
 
     def __init__(self) -> None:
+        self.model = "of an unknown model"  # the one Claude Code says it runs, as it starts
         self._result: Mapping[str, Any] | None = None
         self._open: set[str] = set()  # the main agent's tool calls with no result yet
         self._unread = False  # a line since the last result was not read
@@ -1118,6 +1124,8 @@ class Settled:
         if not isinstance(event, Mapping):
             return
         kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init" and event.get("model"):
+            self.model = str(event["model"])
         if kind == "result":
             self._result, self._unread = event, False
             self._open.clear()
@@ -1513,20 +1521,25 @@ def _stopped(echo: Any) -> None:
             echo.stop()
 
 
-def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
+def run_claude(
+    prompt: str, model: str, limit: float, fix: bool = False, reads: Settled | None = None
+) -> str:
     """Claude Code's answer to `prompt`, or AgentError. Never runs without a time limit. A fix
-    is told how to reproduce CI here (CI_SERVICES_NOTE, and PROC_NOTE where it applies)."""
+    is told how to reproduce CI here (CI_SERVICES_NOTE, and PROC_NOTE where it applies). A mode
+    that only reads gives `reads`, which then holds the model that ran: no editing tools, and
+    the prompt as it is."""
     binary = os.environ.get("ESTATE_AGENT_CLAUDE") or "claude"
-    argv = [binary, *CLAUDE_ARGS, *(("--model", model) if model else ())]
+    denied = CLAUDE_READS if reads else ()
+    argv = [binary, *CLAUDE_ARGS, *denied, *(("--model", model) if model else ())]
     home = agent_home()
     env = claude_env(home, limit)
     kind = check_sandbox(env)
-    notes = [HISTORY_NOTE]
+    notes = [] if reads else [HISTORY_NOTE]
     if fix:
         notes += [CI_SERVICES_NOTE, *([PROC_NOTE] if "PID namespace" in kind else [])]
     prompt = "\n\n".join([prompt.rstrip(), *notes]) + "\n"
     began = time.monotonic()
-    progress, tokens, settled, result = Progress(began), Tokens(), Settled(), None
+    progress, tokens, settled, result = Progress(began), Tokens(), reads or Settled(), None
     try:
         status, said, complained = run_attested(
             "Claude Code",
@@ -1697,6 +1710,18 @@ def run_codex(prompt: str, auth: str, limit: float, refusable: bool = False) -> 
         shown = tail(failed[-1] if failed else said)
         raise AgentError(f"Codex failed (exit {status}): {shown}")
     return scrub(messages[-1])
+
+
+def run_reader(
+    prompt: str, auth: str, model: str, limit: float, refusable: bool = False
+) -> tuple[str, str]:
+    """The answer of a mode that only reads, and the reviewer that gave it: Codex, or, where the
+    Job has no Codex login, Claude Code (`main` has checked that there is one of the two)."""
+    if auth.strip():
+        return run_codex(prompt, auth, limit, refusable), REVIEWER
+    ran = Settled()
+    answer = run_claude(prompt, model, limit, reads=ran)
+    return answer, scrub(f"reviewer: claude {ran.model}")
 
 
 def limit_said(*texts: str) -> None:
@@ -1913,8 +1938,8 @@ def keep_work(mode: str, brief: str, branch: str, ref: str, start: str, wip: boo
     return 0
 
 
-def review(brief: str, auth: str, limit: float) -> int:
-    """Run Codex on the brief and the diff, and print an answer the worker can read."""
+def review(brief: str, auth: str, model: str, limit: float) -> int:
+    """Run the reviewer on the brief and the diff, and print an answer the worker can read."""
     named = re.search(r"^Base branch: (\S+?)\.(?:\s|$)", brief, re.MULTILINE)
     if not named:
         raise AgentError("the brief names no base branch")
@@ -1962,7 +1987,7 @@ def review(brief: str, auth: str, limit: float) -> int:
         ]
     )
     keep_git()
-    answer = run_codex(prompt, auth, limit, refusable=True)
+    answer, reviewer = run_reader(prompt, auth, model, limit, refusable=True)
     seal_git()
     if (
         git("rev-parse", "--verify", "HEAD^{commit}") != head
@@ -1973,7 +1998,7 @@ def review(brief: str, auth: str, limit: float) -> int:
     if reason:
         print(answer, file=sys.stderr, flush=True)
         raise AgentError(reason)
-    print(with_reviewer(answer), flush=True)
+    print(with_reviewer(answer, reviewer), flush=True)
     return 0
 
 
@@ -1994,8 +2019,8 @@ ANSWER_LINES = {
 }
 
 
-def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
-    """Run Codex on an ask (the spec stage, SY-DEC-045): it reads the repository at the base and
+def spec(brief: str, auth: str, model: str, limit: float, mode: str = "spec") -> int:
+    """Run the reader on an ask (the spec stage, SY-DEC-045): it reads the repository at the base and
     answers with the item's spec of record, or why the ask needs a person; read-only, like a
     review (I74). The design workflow's two modes (SY-DEC-046) run the same way, each with its
     own answer (`ANSWER_LINES`)."""
@@ -2014,7 +2039,7 @@ def spec(brief: str, auth: str, limit: float, mode: str = "spec") -> int:
         ]
     )
     keep_git()
-    answer = run_codex(prompt, auth, limit)
+    answer, _ = run_reader(prompt, auth, model, limit)
     seal_git()
     if (
         git("rev-parse", "--verify", "HEAD^{commit}") != head
@@ -2075,7 +2100,7 @@ def design_error(mode: str, answer: str) -> str:
     return ""
 
 
-def with_reviewer(answer: str) -> str:
+def with_reviewer(answer: str, reviewer: str) -> str:
     """`answer` (a valid review answer); an approve's or a verify answer's evidence ends with
     who reviewed, as this command ran it: the model and effort are this command's, never the
     model's own word."""
@@ -2084,7 +2109,7 @@ def with_reviewer(answer: str) -> str:
     approve = verdict.get("verdict") == "approve" and not verdict.get("findings")
     if not approve and verdict.get("verdict") != "verify":
         return answer
-    verdict["evidence"] = [*verdict["evidence"], REVIEWER]
+    verdict["evidence"] = [*verdict["evidence"], reviewer]
     return "\n".join([*lines[:-1], json.dumps(verdict, separators=(",", ":"))])
 
 
@@ -2170,24 +2195,29 @@ def main(argv: list[str] | None = None) -> int:
         # error never marks a stored Claude subscription out of quota (SY-DEC-031). Reviews run
         # on Codex at their fixed model (I74), from `agents.review`, which names none.
         # The spec stage and the design workflow read and answer as a review does: on Codex
-        # only (SY-DEC-045, SY-DEC-046, I74).
-        codex = args.mode in READ_ONLY
+        # only (SY-DEC-045, SY-DEC-046, I74). A Job with no Codex login and a Claude one runs
+        # them all on Claude Code, with the model it is given; a Codex login that is there but
+        # cannot be read is a failure, never a change of reviewer.
+        codex = args.mode in READ_ONLY and not (token and not auth.strip())
+        if codex and not codex_login(auth):
+            raise AgentError(
+                f"{CODEX_AUTH_ENV} is not set or is not a Codex ChatGPT login: {args.mode} needs"
+                f" that login, or {TOKEN_ENV} (a Claude login) and no {CODEX_AUTH_ENV}"
+            )
         if codex and any(a == "--model" or a.startswith("--model=") for a in given):
             raise AgentError(
                 f"{args.mode} runs on Codex only (I74): set the review stage to codex in"
                 " Settings > Providers"
             )
-        if codex and not codex_login(auth):
-            raise AgentError(f"{CODEX_AUTH_ENV} is not set or is not a Codex ChatGPT login")
         if not codex and not token:
             raise AgentError(f"{TOKEN_ENV} is not set")
         brief = sys.stdin.buffer.read().decode("utf-8", "replace")
         if not brief.strip():
             raise AgentError("no brief on standard input")
         if args.mode == "review":
-            return review(brief, auth, args.limit)
+            return review(brief, auth, args.model, args.limit)
         if args.mode in READ_ONLY:
-            return spec(brief, auth, args.limit, args.mode)
+            return spec(brief, auth, args.model, args.limit, args.mode)
         return work(args.mode, brief, args.model, args.limit)
     except AgentError as error:
         print(scrub(f"estate-agent: {args.mode} failed: {error}"), file=sys.stderr, flush=True)
