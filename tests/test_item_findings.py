@@ -330,18 +330,40 @@ def test_no_role_reads_a_reviews_reason_from_any_operation_and_its_revision_gets
     asyncio.run(scenario())
 
 
+def aside(text: str) -> str:
+    """`text` with a decision of its own for a wait past its limit, which cannot withdraw. Its
+    name sorts before `decision`: it is the one a person's request is put to. The review has no
+    route for a head it holds: only its others (repeat-finding's, say) lead to `decision`."""
+    decision = text[text.index("\n[states.decision]\n") : text.index("\n[states.decision.answers]")]
+    own = decision.replace("[states.decision]", "[states.aside]")
+    assert own.count(' withdraw = "withdrawn",') == 1
+    own = own.replace(' withdraw = "withdrawn",', "")
+    for held, without in (
+        (' unrunnable = "decision", unanswered-after-fix = "decision",', ""),
+        ('{ retry = 2, then = "decision", action = "review-failed" }', "{ redispatch = true }"),
+    ):
+        assert text.count(held) == 1, held
+        text = text.replace(held, without)
+    head, waiting, rest = text.partition("\n[states.waiting]\n")
+    rest = rest.replace('default = { to = "decision" }', 'default = { to = "aside" }', 1)
+    return head + own + waiting + rest
+
+
 @requires_postgres
 def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_starts_it_over(
     tmp_path: pathlib.Path,
 ) -> None:
     """sy-two-rounds-then-out, for new items on a table adopted before it. CASE 1: each review of
-    ITEM-1 finds a new security problem; after the review of the second fix the item is withdrawn,
-    its pull request closed, the next item admitted, and one entry stands in the Inbox. ITEM-2's
-    last report left findings out: a person is asked. CASE 2: Start over files the spec anew from
-    the base, with what the person changed there (the console's part is board-view.test.tsx) and
-    nothing a review wrote. ITEM-4's table would record a withdrawal as a merge: that is no way
-    out, and a person is asked. CASE 3: the new item, on the shipped table, is answered within two
-    rounds, and merges."""
+    ITEM-1 finds a new security problem; after the review of the second fix the item is
+    withdrawn, its pull request closed, the next item admitted, and one entry stands in the
+    Inbox. ITEM-2's last report left findings out: a person is asked. CASE 2: Start over files
+    the spec anew from the base, with what the person changed there (the console's part is
+    board-view.test.tsx) and nothing a review wrote. ITEM-4's table would record a withdrawal
+    as a merge: that is no way out, and a person is asked. ITEM-5's has a wait's own decision
+    that cannot withdraw, and a review with no route for a head it holds: the decision its other
+    routes lead to can, so it is withdrawn too, and Start over with no edit files the spec it
+    had. CASE 3: the new item, on the shipped table, is answered within two rounds, and
+    merges."""
     actions = {"fix": "commit:repair.txt", "review": "review-new-security"}
     wrote = {"findings": [{"index": 0, "key": "leak-0123456789ab", "text": "REVIEWER-WROTE"}]}
 
@@ -399,6 +421,8 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
                 )
                 adopt({"text": merging})
                 assert w.admit("ITEM-4").status == 201
+                adopt({"text": aside(before_rounds())})
+                assert w.admit("ITEM-5", spec={**spec(), "finding": wrote}).status == 201
                 adopt({"follow": "default"})
                 body = {"answer": "start-over", "reason": "Start over.", "outcome": "Do less."}
                 body["stay_entered_at"] = ask["stay_entered_at"]
@@ -411,12 +435,23 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
                 kept = {k: v for k, v in old["spec"].items() if k != "finding"}
                 assert new != "ITEM-1" and item["spec"] == {**kept, "outcome": "Do less."}
                 w.held = set()
-                rest = ("ITEM-2", "ITEM-4", new)
+                rest = ("ITEM-2", "ITEM-4", new, "ITEM-5")
                 await drive(w, service, lambda: all(w.states()[i] in ended for i in rest), "rest")
+                had = w.api.ws("GET", "/items/ITEM-5", "viewer").body["spec"]
+                body = {"answer": "start-over", "reason": "Start over."}  # one press, no edit
+                begun = w.api.ws("POST", "/items/ITEM-5/requests", "operator", body)
+                assert begun.status == 202, begun.body
+                same = w.api.ws("GET", f"/items/{begun.body['follow_up']}", "viewer").body
+                assert same["spec"] == {k: v for k, v in had.items() if k != "finding"}
             finally:
                 await service.kill()
-            assert [w.states()[i] for i in rest] == ["escalated", "escalated", "merged"]
-            assert [w.path(i).count("fixing") for i in rest] == [2, 1, 2]
+            assert [w.states()[i] for i in rest] == [
+                "escalated",
+                "escalated",
+                "merged",
+                "withdrawn",
+            ]
+            assert [w.path(i).count("fixing") for i in rest] == [2, 1, 2, 2]
             build = next(b for b in w.ran if b["item"] == new)
             assert build["mode"] == "build" and build["base"] == "main"
             for served in (pull.comments, ask, item, build):

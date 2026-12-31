@@ -717,11 +717,13 @@ def load(text: str) -> StateTable:
                         f"that runs in fix mode: {list(FIX_MODE_STATES)})",
                     )
 
+    made = StateTable(version, reasons, states, initial[0], text, history)
     for state in states.values():
-        if state.fix_rounds is not None and not _withdraws(states):
+        if state.fix_rounds is not None and way_out(made) is None:
             raise _fail(
                 state.name,
-                "fix-rounds needs decisions whose withdraw ends the item, with no lifecycle",
+                "fix-rounds needs a decision of each review whose withdraw ends the item, with no"
+                " lifecycle",
             )
 
     # The non-code workflow's delivery (sy-noncode-route): a state that records `delivered` is a
@@ -766,7 +768,7 @@ def load(text: str) -> StateTable:
         for name in states:
             if name not in seen:
                 raise _fail(name, why)
-    return StateTable(version, reasons, states, initial[0], text, history)
+    return made
 
 
 def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> State:
@@ -1498,30 +1500,64 @@ def one_pass_text() -> str:
     return shipped_text()
 
 
-def _withdraws(states: Mapping[str, State]) -> bool:
-    """Whether every decision's withdraw ends the item and records nothing else: its way out once
-    its rounds are spent. A terminal that names a lifecycle (merged, delivered) says the work was
-    done, and would clear the links of the items that wait on it."""
-    outs = [states.get(s.next.get(WITHDRAW, "")) for s in states.values() if s.decision]
-    return bool(outs) and all(
-        out is not None and out.terminal and out.lifecycle is None for out in outs
-    )
+def withdraws(table: StateTable, state: State) -> bool:
+    """Whether `state` is a decision whose withdraw ends the item and records nothing else: a way
+    out once its rounds are spent. A terminal that names a lifecycle (merged, delivered) says the
+    work was done, and would clear the links of the items that wait on it."""
+    out = table.states.get(state.next.get(WITHDRAW, "")) if state.decision else None
+    return out is not None and out.terminal and out.lifecycle is None
+
+
+def _sends_to_fix(state: State) -> bool:
+    """Whether `state` is a review whose findings go to a fix: one whose fix rounds count."""
+    reviews = state.owner == REVIEWER_OWNER or state.review is not None
+    return reviews and state.next.get("findings") in FIX_MODE_STATES
+
+
+def _review_decision(table: StateTable, review: State) -> State | None:
+    """The review's own decision, where one that holds its head leads: the one its route for that
+    names, whatever it can do. A review without that route is given it (`with_fix_rounds`): to
+    the first decision it leads to, by any route or its default, that can withdraw, and one that
+    leads to none, to the table's. When none of those can, the first of them."""
+    held = table.states.get(review.next.get(UNANSWERED_AFTER_FIX, ""))
+    if held is not None and held.decision:
+        return held
+    default = review.default.to if review.default is not None else None
+    routes = (review.next.get(UNRUNNABLE), default, review.next.get("repeat-finding"))
+    leads = [table.states.get(name or "") for name in (*routes, *sorted(_targets(review)))]
+    found = [s for s in leads if s is not None and s.decision]
+    if not found:
+        others = [table.states[name] for name in sorted(table.states)]
+        found = [s for s in (request_decision(table), *others) if s is not None and s.decision]
+    return next((s for s in found if withdraws(table, s)), found[0] if found else None)
+
+
+def way_out(table: StateTable) -> State | None:
+    """The decision that withdraws an item whose fix rounds are spent (sy-two-rounds-then-out):
+    the one a request is put to when it can (`withdraws`), else a review's own. None when a
+    review whose findings go to a fix has a decision of its own that cannot: a person answers its
+    holds. Another decision that cannot (a wait's, say) changes nothing."""
+    reviews = sorted((s for s in table.states.values() if _sends_to_fix(s)), key=lambda s: s.name)
+    owns = [_review_decision(table, review) for review in reviews]
+    first = request_decision(table)
+    outs = [s for s in (first, *owns) if s is not None and withdraws(table, s)]
+    if not outs or any(own is None or not withdraws(table, own) for own in owns):
+        return None
+    return outs[0]
 
 
 def with_fix_rounds(table: StateTable) -> StateTable:
     """`table` as a new item starts on it (sy-two-rounds-then-out): an adopted table from before
     the count gets it, in place of its repeat-finding stop, on each review whose findings go to
-    a fix. One whose withdraw does not end the item, or ends it as merged, has no way out
-    (`_withdraws`), and stays as it is: a person answers its holds."""
-    if not _withdraws(table.states):
+    a fix. One with no way out (`way_out`) stays as it is: a person answers its holds."""
+    if way_out(table) is None:
         return table
-    decider = next(s.name for s in table.states.values() if s.decision)
     made = dict(table.states)
     for name, state in table.states.items():
-        reviews = state.owner == REVIEWER_OWNER or state.review is not None
-        if reviews and state.next.get("findings") in FIX_MODE_STATES:
+        own = _review_decision(table, state) if _sends_to_fix(state) else None
+        if own is not None:
             routes = {k: v for k, v in state.next.items() if k != "repeat-finding"}
-            routes.setdefault(UNANSWERED_AFTER_FIX, decider)
+            routes.setdefault(UNANSWERED_AFTER_FIX, own.name)
             made[name] = replace(state, next=routes, fix_rounds=state.fix_rounds or FIX_ROUNDS)
     return replace(table, states=made)
 
