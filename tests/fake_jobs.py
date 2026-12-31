@@ -446,24 +446,29 @@ class FakeCluster:
             current["metadata"]["resourceVersion"] = str(self._serial)
             return 200, copy.deepcopy(current)
         if method == "PATCH" and resource == "job":
-            # A JSON merge patch of a Job's `spec.suspend` only, as the version read. Suspended,
-            # the Job controller makes no pod and deletes its active ones (a pod held until
-            # collected is only marked for deletion).
+            # A JSON merge patch of a Job's `spec.suspend` or `spec.activeDeadlineSeconds` only,
+            # as the version read. A shortened deadline is kept; a test has the Job end by it
+            # (`fail`). Suspended, the Job controller makes no pod and deletes its active ones (a
+            # pod held until collected is only marked for deletion).
             meta = request.get("metadata") or {}
             if (
                 set(request) - {"metadata", "spec"}
                 or set(meta) - {"resourceVersion"}
-                or set(request.get("spec") or {}) != {"suspend"}
+                or set(request.get("spec") or {}) not in ({"suspend"}, {"activeDeadlineSeconds"})
+                or self.contract.errors(
+                    "io.k8s.api.batch.v1.Job",
+                    {**current, "spec": {**current["spec"], **request["spec"]}},
+                )
             ):
                 self.violations.append(f"{what}: the patch is not one the fake applies")
                 return self._status(422, "Invalid", "patch refused")
             expected = meta.get("resourceVersion")
             if expected is not None and expected != current["metadata"].get("resourceVersion"):
                 return self._status(409, "Conflict", f'jobs "{name}": the object has been modified')
-            current["spec"]["suspend"] = bool(request["spec"]["suspend"])
+            current["spec"].update(request["spec"])
             self._serial += 1
             current["metadata"]["resourceVersion"] = str(self._serial)
-            if current["spec"]["suspend"]:
+            if current["spec"].get("suspend"):
                 uid = current["metadata"]["uid"]
                 for (kind, other), pod in list(self.objects.items()):
                     owners = pod["metadata"].get("ownerReferences") or ()

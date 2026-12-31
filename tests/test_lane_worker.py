@@ -93,6 +93,9 @@ from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
+from tests.runtime_harness import Service, drive
+from tests.runtime_harness import spec as spec_of
+from tests.runtime_harness import world as world_of
 from tests.verify_table import verify_table
 from tests.worker_harness import (
     LANE,
@@ -4151,3 +4154,92 @@ def test_a_retracted_launch_is_reported_as_before(tmp_path: pathlib.Path) -> Non
         assert "not written by the worker's entry point" in said["reason"]
         assert pod.result("witness") == {"outcome": "no-use"}
         assert (pod.root / "work" / "agent-done").read_text() == "no agent"
+
+
+@requires_postgres
+def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_still_collected(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A person changes an item's spec while its build runs: the first build's Job is given a
+    deadline that has passed, once, though the cluster refused it at first, and the second
+    build's keeps its own. The ended Job's log is kept before the Job is deleted. Withdrawn, the
+    item's second Job is ended the same way."""
+
+    async def scenario() -> None:
+        async with world_of(tmp_path, adopted=None) as w:
+
+            def builds() -> list[str]:
+                """The Jobs the item was given, in order."""
+                posts = [e for e in w.cluster.exchanges if e.method == "POST" and e.status == 201]
+                return [e.response["metadata"]["name"] for e in posts if e.path.endswith("/jobs")]
+
+            def deadline(job: str) -> int:
+                return int(w.cluster.get("job", job)["spec"]["activeDeadlineSeconds"])
+
+            def shortened(job: str) -> list[int]:
+                """The answer to each request that changed the Job's deadline."""
+                return [
+                    e.status
+                    for e in w.cluster.exchanges
+                    if e.method == "PATCH"
+                    and e.path.endswith(f"/jobs/{job}")
+                    and "activeDeadlineSeconds" in (e.request.get("spec") or {})
+                ]
+
+            def ask(answer: str, **more: Any) -> None:
+                body = {"answer": answer, "reason": "the widget counts further", **more}
+                reply = w.api.ws("POST", "/items/A/requests", "operator", body)
+                assert reply.status == 202, reply.body
+
+            async def passes(count: int = 3) -> None:
+                for _ in range(count):
+                    await service.run_pass()
+
+            w.held = {"A"}  # its Jobs run on and do not finish
+            assert w.admit("A").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: len(builds()) == 1, "the first build")
+                (old,) = builds()
+                pod = w.cluster._pod_of(old)
+                pod["spec"]["nodeName"] = "node-1"
+                pod["status"] = {"phase": "Running"}
+                await passes()
+                limit = deadline(old)
+                assert limit > 60 and shortened(old) == []  # an open stay's Job is left alone
+
+                w.cluster.refuse_named[("PATCH", "job", old)] = 500
+                ask("change-spec", spec=spec_of("the widget counts to twenty"))
+                await drive(w, service, lambda: len(builds()) == 2, "the second build")
+                await passes()
+                assert 500 in shortened(old) and deadline(old) == limit
+                del w.cluster.refuse_named[("PATCH", "job", old)]
+                await passes()
+                new = builds()[1]
+                assert deadline(old) <= 60 and shortened(old).count(200) == 1
+                assert deadline(new) > 60 and shortened(new) == []
+
+                assert old in w.cluster.names("job")  # still there: nothing deleted it
+                w.cluster.write(old, "agent", "the first build got this far\n")
+                w.cluster.fail(old)  # Kubernetes ended it at its deadline
+                await drive(
+                    w, service, lambda: old not in w.cluster.names("job"), "the first Job deleted"
+                )
+                kept = w.api.ws("GET", "/items/A/log?dispatch=" + old.rsplit("-", 1)[1], "viewer")
+                assert "the first build got this far" in [e["text"] for e in kept.body["lines"]]
+
+                pod = w.cluster._pod_of(new)
+                pod["spec"]["nodeName"] = "node-1"
+                pod["status"] = {"phase": "Running"}
+                ask("withdraw")
+                await drive(w, service, lambda: w.states()["A"] == "withdrawn", "A withdrawn")
+                await passes()
+                assert deadline(new) <= 60 and shortened(new) == [200]
+                w.cluster.fail(new)
+                await drive(
+                    w, service, lambda: new not in w.cluster.names("job"), "the second Job deleted"
+                )
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())

@@ -5471,6 +5471,21 @@ class Launcher:
             with suppress(JobsError):
                 self._collect(tenant, item, job)
 
+    def end_replaced(self, stays: Iterable[tuple[str, str, int]]) -> None:
+        """Have Kubernetes end the Jobs still running of `stays` (tenant, item, dispatch), which
+        their items left for good (`Items.replaced_stays`), each failover too: each one's
+        deadline is shortened once (`Jobs.end_early`). Nothing is deleted here: the Job ends as
+        one that ran out of time, and is collected and then deleted as such (`release`, R4). One
+        the cluster refuses is logged and tried again on the next pass."""
+        for tenant, item, dispatch in stays:
+            first = job_name(tenant, item, dispatch)
+            try:
+                for job in self._jobs.earlier(item_label(tenant, item), dispatch + 1):
+                    if job == first or job.startswith(f"{first}-f"):
+                        self._jobs.end_early(job)
+            except JobsError as error:
+                log.warning("the replaced Job %s of %s not ended yet: %s", first, item, error)
+
     def audit_ended(self, tenant: str, item: str, job: str) -> None:
         """Audit the Job `job` of the item from its containers' own results, deleting nothing,
         whatever the item's state (the log collector asks, for each Job it reads at its end:

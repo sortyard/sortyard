@@ -19,6 +19,8 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - **delete** the per-job secret alone, or a Job with everything it created, letting go only
   the pods collected as read (`delete_collected`, whose one caller is R4's rule,
   `sortyard.lane.worker.Launcher.release`).
+- **end** a running Job **early** (`end_early`): its deadline is shortened, so Kubernetes ends it
+  as one that ran out of time, its pods and results kept for collection;
 - read when a Secret's token was minted, from its metadata only, and **refresh** the token of
   a per-job secret that exists, keeping the tokens it replaced (`REPLACED_KEY`): they live on at
   GitHub until they expire or are revoked;
@@ -92,6 +94,10 @@ RELEASED = "sortyard.dev/released"
 # `Accept: text/plain` is answered 406 Not Acceptable (seen on pegasus, k3s v1.31, 12-08:
 # every log read failed), while `*/*` is answered with the text.
 LOG = "*/*"
+# The deadline a replaced stay's running Job is given (`KubeJobs.end_early`): counted from the
+# Job's start, so it has passed already, whatever this clock says, and Kubernetes ends the Job
+# at its next look as one that ran out of time.
+ENDED_DEADLINE = 1
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
@@ -223,6 +229,11 @@ class Jobs(Protocol):
         (`sortyard.lane.worker.Launcher.release`), which hands it only what it collected.
         Whether this call deleted the Job (False: gone already, or deleted by another sweep in
         between), so a release is recorded by the one sweep that made it."""
+
+    def end_early(self, name: str) -> bool:
+        """Have Kubernetes end the running Job now, as at its time limit: its deadline is
+        shortened, once, and nothing is deleted. Whether this call shortened it (False: it has
+        ended, is gone, or was shortened already)."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
@@ -865,6 +876,22 @@ class KubeJobs:
             path = f"{self._core}/pods/{meta.get('name')}"
             self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
         return job
+
+    def end_early(self, name: str) -> bool:
+        job = self.get(name)
+        if job is None or _phase(job) != RUNNING:
+            return False
+        deadline = (job.get("spec") or {}).get("activeDeadlineSeconds")
+        if deadline is not None and int(deadline) <= ENDED_DEADLINE:
+            return False
+        # As the version read: a Job that changed since (it ended, say) is read again next time.
+        version = (job.get("metadata") or {}).get("resourceVersion")
+        patch = {
+            "metadata": {"resourceVersion": version},
+            "spec": {"activeDeadlineSeconds": ENDED_DEADLINE},
+        }
+        path = f"{self._batch}/jobs/{name}"
+        return self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) is not None
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []

@@ -39,6 +39,9 @@ Three things happen here that no single adapter owns:
   (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet, or a sweep that
   failed before it collected them (its Jobs not listed), is never left: the step is retried
   until it is (escalated once past the limit too).
+- **A stay a person's request replaced** (sy-replaced-job-ends). `Runtime.end_replaced`, once a
+  pass of the observer, shortens the deadline of that stay's Job still running, so Kubernetes
+  ends it as one that ran out of time; it is collected and deleted as any other.
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
@@ -317,6 +320,8 @@ class Runtime:
     watch: drain.Watch | None = None
     #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
     sweep: Callable[[], None] | None = None
+    #: Has the Jobs of replaced stays end early (sy-replaced-job-ends), once a pass.
+    end_replaced: Callable[[], None] | None = None
     #: The commit a ref names in a repository: what admission asks for a command item
     #: (sy-command-runs), as the API holds no GitHub credential.
     commit_of: command_ref.Resolve | None = None
@@ -332,6 +337,8 @@ class Runtime:
         ticks: list[Callable[[], Any]] = []
         if self.sweep is not None:
             ticks.append(self.sweep)
+        if self.end_replaced is not None:
+            ticks.append(self.end_replaced)
         if self.watch is not None:
             ticks.append(self.watch.run_pass)
 
@@ -1194,6 +1201,7 @@ def build(
         closer,
         watch,
         scheduler.sweep,
+        lambda: launcher.end_replaced(items.replaced_stays()),
         repository.commit_of,
     )
 

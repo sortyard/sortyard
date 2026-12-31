@@ -56,6 +56,22 @@ _OPEN_STAY_KEYS = (
     "SELECT i.workspace_id, i.id" + _OPEN_STAY_FROM + " AND i.owner = %s ORDER BY i.position"
 )
 
+# The stays a person's request took their item out of for good, whose worker Job may still run
+# (its deadline is the stay's). For good: the item has since entered a stay of another dispatch
+# that is no decision; until then the answer may still carry the interrupted stay on, with the
+# same dispatch and the same Job.
+_REPLACED_STAYS = (
+    "SELECT DISTINCT r.workspace_id, r.item_id, r.dispatch"
+    " FROM sortyard.item_run AS r JOIN sortyard.item_run AS n"
+    "   ON (n.workspace_id, n.item_id, n.sequence) = (r.workspace_id, r.item_id, r.sequence + 1)"
+    " WHERE r.owner = ANY(%s) AND r.dispatch IS NOT NULL AND n.cause = 'request'"
+    "   AND COALESCE(r.deadline, r.entered_at + interval '1 day') > now()"
+    "   AND EXISTS (SELECT 1 FROM sortyard.item_run AS l"
+    "     WHERE (l.workspace_id, l.item_id) = (r.workspace_id, r.item_id)"
+    "       AND l.sequence > r.sequence AND l.state_kind <> 'decision'"
+    "       AND l.dispatch IS DISTINCT FROM r.dispatch)"
+)
+
 
 def open_stay_keys(conn: Conn, owner: str) -> list[tuple[str, str]]:
     """The (workspace, item) of every open stay `owner` owns, in the order the observer asks
@@ -423,6 +439,14 @@ class Items:
                 (tenant, item, list(OPEN_KINDS), dispatch),
             ).fetchone()
         return row is not None
+
+    def replaced_stays(self) -> list[tuple[str, str, int]]:
+        """The (workspace, item, dispatch) of every worker stay a person's request ended for good
+        (a changed spec, a withdrawal, a restart, a wait) before its own deadline, which has not
+        passed: its Job may still run."""
+        with self._connect() as conn:
+            rows = conn.execute(_REPLACED_STAYS, (list(WORKER_OWNERS),)).fetchall()
+        return [(str(tenant), str(item), int(dispatch)) for tenant, item, dispatch in rows]
 
     @contextmanager
     def holding_open(self, tenant: str, item: str, dispatch: int) -> Iterator[Hold]:
