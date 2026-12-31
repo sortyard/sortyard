@@ -34,18 +34,19 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
-from unittest import mock
 
 import psycopg
 import psycopg.conninfo
+from psycopg.types.json import Jsonb
 
+from sortyard import definitions
 from sortyard.api import handlers
 from sortyard.engine import Engine
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
-from sortyard.kernel import command_ref, states
+from sortyard.kernel import command_ref
 from sortyard.kernel.item import MERGE_GATE, merge_gate_routes, start_item, started_run
-from sortyard.kernel.states import StateTable
+from sortyard.kernel.states import StateTable, to_record
 from sortyard.kernel.store import Items
 from sortyard.lane.github import branch_of
 from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY, result_line
@@ -405,6 +406,37 @@ async def drive(
         await world.turn()
 
 
+def _before_rounds(conninfo: str, tenant: str, item: str, table: StateTable) -> StateTable:
+    """What an item admitted before fix rounds were counted runs on: `table`, as admission made
+    it, with the reviews as the version its pin names has them. The pin is corrected to it, once,
+    as to any run that started before its pin (`legacy_start`, migration 0054)."""
+    kind, key = definitions.STATE_TABLE, (tenant, item)
+    with psycopg.connect(conninfo) as conn:
+        pin = "SELECT definitions FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s"
+        row = conn.execute(pin, key).fetchone()
+        ref = row[0][kind] if row is not None else {}
+        if not isinstance(ref.get("version"), int):
+            return table  # the shipped table, which counts them
+        named = definitions.version(conn, tenant, kind, ref["version"], ref["project_id"])
+        assert named is not None
+        had = definitions.table_of(named).states
+        if named.follow or any(state.fix_rounds for state in had.values()):
+            return table
+        made = {
+            name: dataclasses.replace(state, next=had[name].next, fix_rounds=None)
+            if state.fix_rounds
+            else state
+            for name, state in table.states.items()
+        }
+        table = dataclasses.replace(table, states=made)
+        conn.execute(
+            "UPDATE sortyard.item_pin SET table_record = %s, legacy_start = true"
+            " WHERE workspace_id = %s AND item_id = %s AND NOT legacy_start",
+            (Jsonb(to_record(table)), *key),
+        )
+    return table
+
+
 @asynccontextmanager
 async def world(
     tmp_path: pathlib.Path,
@@ -421,8 +453,9 @@ async def world(
     Jobs run in the cluster the API's credential store writes to (as the chart has it: the
     credential Secrets in the worker namespace), so the kernel's Jobs run on the stored
     credentials the API was given (SY-DEC-031); without it the two are separate fakes.
-    A table of `adopted` with no fix-rounds is kept as it is, as by the items under way on it
-    (sy-two-rounds-then-out); a new item's would get them.
+    An item admitted on an `adopted` table with no fix-rounds is one under way since before they
+    were counted (sy-two-rounds-then-out): once admitted, its pin and its run are put back to the
+    reviews that table has (`_before_rounds`). A new item's would get them.
     `lost_starts`: the engine takes this many first starts and the API gets no answer to them (a
     timeout); the API then reads a start back from the engine, as a deployed one does."""
     bare = make_remote(tmp_path)
@@ -438,7 +471,11 @@ async def world(
 
         to_lose = [lost_starts]
 
+        under_way = adopted is not None and "\nfix-rounds" not in adopted
+
         def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+            if under_way:
+                table = _before_rounds(conninfo[0], tenant, item, table)
             blocking.call(
                 lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
             )
@@ -468,9 +505,6 @@ async def world(
         apis = running_api(signal_item=blocking.signal, kernel=door)
         api = next(apis)
         conninfo.append(api.conninfo)
-        begun = mock.patch.object(states, "with_fix_rounds", lambda table: table)
-        if adopted is not None and "\nfix-rounds" not in adopted:
-            begun.start()
         try:
             if adopted is not None:
                 body = {"text": adopted, "reason": "the table these tests run on"}
@@ -542,6 +576,5 @@ async def world(
                 yield made
                 made.verify()
         finally:
-            begun.stop()
             blocking.close()
             next(apis, None)  # lets the API harness stop its server and drop its database

@@ -424,9 +424,14 @@ test("CASE 1-4: the Inbox: a person opens the ask that holds up most, answers it
   // An item closed with its fix rounds spent has one button, which files it anew as changed there.
   spent = true;
   load("/console/inbox/small");
-  const over = within(await screen.findByRole("form", { name: "Answer" }));
+  let over = within(await screen.findByRole("form", { name: "Answer" }));
   expect(over.getAllByRole("button").map((b) => b.textContent)).toEqual(["Start over"]);
   expect(over.getByLabelText<HTMLTextAreaElement>("What the new item should do").value).toBe("Do it all.");
+  fireEvent.click(over.getByRole("button", { name: "Start over" })); // one press, no edit
+  await waitFor(() => expect(window.location.hash + window.location.pathname).toContain("small-v2"));
+  expect(posted.at(-1)).toEqual({ answer: "start-over", reason: "Start over.", stay_entered_at: asked });
+  load("/console/inbox/small");
+  over = within(await screen.findByRole("form", { name: "Answer" }));
   fireEvent.change(over.getByLabelText("What the new item should do"), { target: { value: "Do less." } });
   fireEvent.click(over.getByRole("button", { name: "Start over" }));
   await waitFor(() => expect(window.location.hash + window.location.pathname).toContain("small-v2"));
