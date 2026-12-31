@@ -473,6 +473,10 @@ CLAUDE_ARGS = (
     "--setting-sources",
     "user",
     "--strict-mcp-config",
+    # Nothing wakes a run that has ended, so it may not wait on work in the background: no Monitor
+    # tool here, no background commands in `claude_env`.
+    "--disallowedTools",
+    "Monitor",
 )
 # Every command Claude Code's Bash tool starts runs through this program (CLAUDE_CODE_SHELL_PREFIX):
 # in a Landlock domain the agent processes are outside of (sandbox.py, SORTYARD-195).
@@ -492,7 +496,9 @@ CI_SERVICES_START = 'pg="$(estate-ci-services start)" && eval "$pg"'
 # added to, never rewritten (a rewrite is still kept, see `work`, but as an extra commit).
 HISTORY_NOTE = (
     "Add commits on top of the branch you are on. To bring in its base branch's changes, merge "
-    "it (git merge); never rebase, reset or amend the commits already on the branch."
+    "it (git merge); never rebase, reset or amend the commits already on the branch. "
+    "Commands run in the foreground: give a long one, such as a test suite, its own `timeout`, and "
+    "end only with what the brief asks for."
 )
 CI_SERVICES_NOTE = (
     "CI's services are available here: run `estate-ci-services start` for Postgres 16 on "
@@ -1281,7 +1287,7 @@ def sandbox_program() -> str:
     return program
 
 
-def claude_env(home: pathlib.Path) -> dict[str, str]:
+def claude_env(home: pathlib.Path, limit: float) -> dict[str, str]:
     # Claude Code (build, fix) never holds the review's Codex login.
     env = {k: v for k, v in os.environ.items() if k not in (*DROPPED_ENV, CODEX_AUTH_ENV)}
     runner, shared = sandbox_dirs(home)
@@ -1311,6 +1317,8 @@ def claude_env(home: pathlib.Path) -> dict[str, str]:
         COREPACK_HOME=str(home / ".cache" / "corepack"),
         TMPDIR=str(home / "tmp"),
         DISABLE_AUTOUPDATER="1",
+        CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1",
+        BASH_MAX_TIMEOUT_MS=str(int(limit * 1000)),  # a long suite can run in the foreground
     )
     return env
 
@@ -1511,7 +1519,7 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False) -> str:
     binary = os.environ.get("ESTATE_AGENT_CLAUDE") or "claude"
     argv = [binary, *CLAUDE_ARGS, *(("--model", model) if model else ())]
     home = agent_home()
-    env = claude_env(home)
+    env = claude_env(home, limit)
     kind = check_sandbox(env)
     notes = [HISTORY_NOTE]
     if fix:

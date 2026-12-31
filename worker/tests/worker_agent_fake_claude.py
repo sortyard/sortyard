@@ -320,6 +320,8 @@ def check_claude(argv):
         "--setting-sources",
         "user",
         "--strict-mcp-config",
+        "--disallowedTools",
+        "Monitor",
     ]
     if os.environ.get("FAKE_CLAUDE_MODE") == "review":
         refuse("a review runs on Codex, never on Claude Code (owner intent I74)")

@@ -2655,6 +2655,17 @@ class Sandboxed(Case):
                 self.assertEqual(done.stdout, "")
                 self.assertFalse(self.claude_ran())
 
+    def test_a_build_and_a_fix_run_nothing_in_the_background(self):
+        for mode in ("build", "fix"):
+            with self.subTest(mode=mode):
+                self.checkout(mode)
+                done = self.run_agent(mode, "env", limit="20")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1\n", done.stdout)
+                self.assertIn("BASH_MAX_TIMEOUT_MS=20000\n", done.stdout)
+                argv = json.loads((self.log / "argv.json").read_text())
+                self.assertEqual(argv[argv.index("--disallowedTools") + 1], "Monitor")
+
     def test_claude_is_given_the_sandbox_and_its_directories(self):
         self.checkout("build")
         done = self.run_agent("build", "env")
