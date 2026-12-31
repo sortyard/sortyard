@@ -88,6 +88,7 @@ from sortyard.lane.worker import (
     stored_wait,
 )
 from sortyard.services.worker import POLL_SECONDS
+from tests.fake_github import Fault
 from tests.fake_jobs import FakeCluster
 from tests.fences import rising, seed
 from tests.gap_registry import InMemoryGapRegistry
@@ -4161,12 +4162,21 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
     tmp_path: pathlib.Path,
 ) -> None:
     """A person changes an item's spec while its build runs: the first build's Job is given a
-    deadline that has passed, once, though the cluster refused it at first, and the second
-    build's keeps its own. The ended Job's log is kept before the Job is deleted. Withdrawn, the
-    item's second Job is ended the same way."""
+    deadline that has passed, once, though the cluster refused it at first, and never while its
+    pod is not held for collection; the second build's keeps its own. What the ended Job's push
+    reported and its log are kept before the Job is deleted. Withdrawn, the item's second Job is
+    ended the same way, while GitHub cannot be read and the item's end is not recorded yet."""
+
+    from tests.test_credential_precedence import WS, _admit, _as, _people, _providers, _shared
 
     async def scenario() -> None:
-        async with world_of(tmp_path, adopted=None) as w:
+        async with world_of(tmp_path, adopted=None, stored=True) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "0.1"  # the replaced Jobs' own pass
+            # A signed-in person's item, so what its Jobs' workers report is audited.
+            w.env["SORTYARD_CREDENTIAL_WORKSPACE"] = WS
+            _providers(w, {"build": "commit:a.txt", "fix": "commit:b.txt", "review": "review"})
+            token = _people(w, ("olivia", "owner"))["olivia"][1]
+            _shared(w, token, "claude", "subscription")
 
             def builds() -> list[str]:
                 """The Jobs the item was given, in order."""
@@ -4188,57 +4198,84 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
 
             def ask(answer: str, **more: Any) -> None:
                 body = {"answer": answer, "reason": "the widget counts further", **more}
-                reply = w.api.ws("POST", "/items/A/requests", "operator", body)
+                reply = _as(w, token, "POST", "/items/A/requests", body)
                 assert reply.status == 202, reply.body
 
-            async def passes(count: int = 3) -> None:
-                for _ in range(count):
+            async def passes() -> None:
+                """Time for the kernel to look at every Job and stay several times."""
+                for _ in range(5):
                     await service.run_pass()
+                    await asyncio.sleep(0.2)
+
+            def runs(job: str) -> None:
+                """The Job's pod started, and its every container runs."""
+                steps = [c["name"] for c in w.cluster._pod_of(job)["spec"]["containers"]]
+                w.cluster.finish(job, "", running=steps)
+
+            def did(job: str) -> dict[str, Any]:
+                """What the audit log says the Job's worker reported and pushed."""
+                with w.connect() as conn:
+                    rows = conn.execute(
+                        "SELECT action, doc -> 'after' FROM sortyard.audit_log"
+                        " WHERE action IN ('report', 'push') AND doc -> 'after' ->> 'job' = %s",
+                        [job],
+                    ).fetchall()
+                return {act: after.get("outcome") or after.get("head") for act, after in rows}
+
+            async def gone(job: str, pushed: str) -> None:
+                """Kubernetes ends the Job at its deadline, its push done and its agent not; the
+                Job is deleted once its report and log are kept."""
+                assert job in w.cluster.names("job")  # still there: nothing deleted it
+                said = {"outcome": "failed", "pushed": pushed, "branch": w.branch("A")}
+                w.cluster.write(job, "agent", f"{job} got this far\n")
+                w.cluster.finish(job, json.dumps(said), running=("agent",))
+                w.cluster.fail(job)
+                await drive(w, service, lambda: job not in w.cluster.names("job"), f"{job} deleted")
+                assert did(job) == {"report": "failed", "push": pushed}
+                kept = w.api.ws("GET", "/items/A/log?dispatch=" + job.rsplit("-", 1)[1], "viewer")
+                assert f"{job} got this far" in [e["text"] for e in kept.body["lines"]]
 
             w.held = {"A"}  # its Jobs run on and do not finish
-            assert w.admit("A").status == 201
+            _admit(w, token, "A")
             service = Service(w)
             try:
                 await drive(w, service, lambda: len(builds()) == 1, "the first build")
                 (old,) = builds()
-                pod = w.cluster._pod_of(old)
-                pod["spec"]["nodeName"] = "node-1"
-                pod["status"] = {"phase": "Running"}
+                runs(old)
                 await passes()
                 limit = deadline(old)
                 assert limit > 60 and shortened(old) == []  # an open stay's Job is left alone
 
-                w.cluster.refuse_named[("PATCH", "job", old)] = 500
+                # As a Job made before pods were held until collected: its pod would be lost.
+                template = w.cluster.objects[("job", old)]["spec"]["template"]["metadata"]
+                held = template.pop("finalizers")
                 ask("change-spec", spec=spec_of("the widget counts to twenty"))
                 await drive(w, service, lambda: len(builds()) == 2, "the second build")
-                await passes()
-                assert 500 in shortened(old) and deadline(old) == limit
-                del w.cluster.refuse_named[("PATCH", "job", old)]
-                await passes()
                 new = builds()[1]
-                assert deadline(old) <= 60 and shortened(old).count(200) == 1
+                runs(new)
+                await passes()
+                assert shortened(old) == [] and deadline(old) == limit
+
+                w.cluster.refuse_named[("PATCH", "job", old)] = 500
+                template["finalizers"] = held
+                await drive(w, service, lambda: 500 in shortened(old), "a refused change", 30.0)
+                assert deadline(old) == limit
+                del w.cluster.refuse_named[("PATCH", "job", old)]
+                await drive(w, service, lambda: deadline(old) <= 60, "the first's deadline", 30.0)
+                await passes()
+                assert shortened(old).count(200) == 1
                 assert deadline(new) > 60 and shortened(new) == []
+                await gone(old, "a" * 40)
 
-                assert old in w.cluster.names("job")  # still there: nothing deleted it
-                w.cluster.write(old, "agent", "the first build got this far\n")
-                w.cluster.fail(old)  # Kubernetes ended it at its deadline
-                await drive(
-                    w, service, lambda: old not in w.cluster.names("job"), "the first Job deleted"
-                )
-                kept = w.api.ws("GET", "/items/A/log?dispatch=" + old.rsplit("-", 1)[1], "viewer")
-                assert "the first build got this far" in [e["text"] for e in kept.body["lines"]]
-
-                pod = w.cluster._pod_of(new)
-                pod["spec"]["nodeName"] = "node-1"
-                pod["status"] = {"phase": "Running"}
+                w.fake.fail_next(*[Fault(502)] * 500, operation="pulls/list")
                 ask("withdraw")
+                await drive(w, service, lambda: deadline(new) <= 60, "the second's deadline", 30.0)
+                assert w.states()["A"] != "withdrawn"  # its end waits for GitHub
+                w.fake._faults.clear()
                 await drive(w, service, lambda: w.states()["A"] == "withdrawn", "A withdrawn")
                 await passes()
-                assert deadline(new) <= 60 and shortened(new) == [200]
-                w.cluster.fail(new)
-                await drive(
-                    w, service, lambda: new not in w.cluster.names("job"), "the second Job deleted"
-                )
+                assert shortened(new) == [200]
+                await gone(new, "b" * 40)
             finally:
                 await service.kill()
 

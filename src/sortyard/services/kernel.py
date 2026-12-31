@@ -649,6 +649,10 @@ async def serve(
         tasks.append(asyncio.create_task(runtime.exporter.run(settings.interval), name="traces"))
     if runtime.closer is not None:  # a withdrawn item's open pull request, closed with why
         tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
+    if runtime.replaced is not None:  # a replaced stay's running Job, ended early
+        tasks.append(
+            asyncio.create_task(runtime.replaced.run(settings.interval), name="replaced-jobs")
+        )
     filer = finding_filer(settings)  # the findings a merged item left open, in its backlog
     tasks.append(asyncio.create_task(filer.run(settings.interval), name="findings-filed"))
     if runtime.collector is not None:

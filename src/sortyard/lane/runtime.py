@@ -39,9 +39,11 @@ Three things happen here that no single adapter owns:
   (SY-V3-CLEANUP-ESCALATES). A Job whose results are not collected yet, or a sweep that
   failed before it collected them (its Jobs not listed), is never left: the step is retried
   until it is (escalated once past the limit too).
-- **A stay a person's request replaced** (sy-replaced-job-ends). `Runtime.end_replaced`, once a
-  pass of the observer, shortens the deadline of that stay's Job still running, so Kubernetes
-  ends it as one that ran out of time; it is collected and deleted as any other.
+- **A stay a person's request replaced** (sy-replaced-job-ends). `Runtime.replaced`, a loop
+  beside the observer, shortens the deadline of that stay's Job still running, so Kubernetes ends
+  it as one that ran out of time; it is collected and deleted as any other
+  (`sortyard.lane.replaced`). An item's end counts from its record step's start, before the step
+  reads GitHub.
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
@@ -159,6 +161,7 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
 from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
+from sortyard.lane.replaced import ReplacedJobs
 from sortyard.lane.traces import JobTraces, Metrics, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
@@ -320,8 +323,8 @@ class Runtime:
     watch: drain.Watch | None = None
     #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
     sweep: Callable[[], None] | None = None
-    #: Has the Jobs of replaced stays end early (sy-replaced-job-ends), once a pass.
-    end_replaced: Callable[[], None] | None = None
+    #: Has the running Jobs of replaced stays end early (sy-replaced-job-ends).
+    replaced: ReplacedJobs | None = None
     #: The commit a ref names in a repository: what admission asks for a command item
     #: (sy-command-runs), as the API holds no GitHub credential.
     commit_of: command_ref.Resolve | None = None
@@ -337,8 +340,6 @@ class Runtime:
         ticks: list[Callable[[], Any]] = []
         if self.sweep is not None:
             ticks.append(self.sweep)
-        if self.end_replaced is not None:
-            ticks.append(self.end_replaced)
         if self.watch is not None:
             ticks.append(self.watch.run_pass)
 
@@ -1034,6 +1035,17 @@ def build(
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 
+    replaced = ReplacedJobs(jobs, items, launcher.owners())
+
+    def recorded(transition: Payload) -> None:
+        """`record`; while it records an item's end, which waits on GitHub and on the item's
+        Jobs, the Jobs of the stays the item left are ended early already."""
+        key = (str(transition["tenant"]), str(transition["item"]))
+        if transition["state_kind"] == "terminal":
+            replaced.ending.add(key)  # kept through a failed attempt: the step is retried
+        record(transition)
+        replaced.ending.discard(key)
+
     def current(look: Look) -> Look:
         def guarded(stay: Payload) -> Payload | None:
             with connect() as conn:
@@ -1192,7 +1204,7 @@ def build(
         owners,
         looks,
         decide,
-        record,
+        recorded,
         items,
         gaps,
         table,
@@ -1201,7 +1213,7 @@ def build(
         closer,
         watch,
         scheduler.sweep,
-        lambda: launcher.end_replaced(items.replaced_stays()),
+        replaced,
         repository.commit_of,
     )
 

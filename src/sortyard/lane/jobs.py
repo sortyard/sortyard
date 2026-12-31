@@ -19,8 +19,9 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - **delete** the per-job secret alone, or a Job with everything it created, letting go only
   the pods collected as read (`delete_collected`, whose one caller is R4's rule,
   `sortyard.lane.worker.Launcher.release`).
-- **end** a running Job **early** (`end_early`): its deadline is shortened, so Kubernetes ends it
-  as one that ran out of time, its pods and results kept for collection;
+- list the running Jobs that can be ended early (`endable`: their pods are held until collected)
+  and **end** one **early** (`end_early`): its deadline is shortened, so Kubernetes ends it as one
+  that ran out of time, its pods and results kept for collection;
 - read when a Secret's token was minted, from its metadata only, and **refresh** the token of
   a per-job secret that exists, keeping the tokens it replaced (`REPLACED_KEY`): they live on at
   GitHub until they expire or are revoked;
@@ -230,10 +231,16 @@ class Jobs(Protocol):
         Whether this call deleted the Job (False: gone already, or deleted by another sweep in
         between), so a release is recorded by the one sweep that made it."""
 
-    def end_early(self, name: str) -> bool:
-        """Have Kubernetes end the running Job now, as at its time limit: its deadline is
-        shortened, once, and nothing is deleted. Whether this call shortened it (False: it has
-        ended, is gone, or was shortened already)."""
+    def endable(self) -> list[Mapping[str, Any]]:
+        """Every item's running Job that `end_early` may end, as listed now: its deadline is not
+        shortened yet, and its pods are held until collected (`COLLECT_FINALIZER`). A Job made
+        before they were is never one: Kubernetes would remove its pod at the deadline with its
+        last log and results unread (R4), so it keeps the deadline it has."""
+
+    def end_early(self, job: Mapping[str, Any]) -> bool:
+        """Have Kubernetes end the running Job, as `endable` read it, now, as at its time limit:
+        its deadline is shortened, and nothing is deleted. Whether it was (False: the Job is gone
+        or changed since it was read, ended, say: it is read again on the next pass)."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs labelled with the item whose dispatch is below `dispatch`."""
@@ -877,21 +884,29 @@ class KubeJobs:
             self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH)
         return job
 
-    def end_early(self, name: str) -> bool:
-        job = self.get(name)
-        if job is None or _phase(job) != RUNNING:
-            return False
-        deadline = (job.get("spec") or {}).get("activeDeadlineSeconds")
-        if deadline is not None and int(deadline) <= ENDED_DEADLINE:
-            return False
-        # As the version read: a Job that changed since (it ended, say) is read again next time.
-        version = (job.get("metadata") or {}).get("resourceVersion")
+    def endable(self) -> list[Mapping[str, Any]]:
+        found = []
+        for job in (self._call("GET", f"{self._batch}/jobs") or {}).get("items") or ():
+            spec = job.get("spec") or {}
+            pod = (spec.get("template") or {}).get("metadata") or {}
+            deadline = spec.get("activeDeadlineSeconds")
+            if (
+                ITEM_LABEL in (job["metadata"].get("labels") or {})
+                and _phase(job) == RUNNING
+                and COLLECT_FINALIZER in (pod.get("finalizers") or ())
+                and (deadline is None or int(deadline) > ENDED_DEADLINE)
+            ):
+                found.append(job)
+        return found
+
+    def end_early(self, job: Mapping[str, Any]) -> bool:
+        meta = job["metadata"]
         patch = {
-            "metadata": {"resourceVersion": version},
+            "metadata": {"resourceVersion": meta["resourceVersion"]},
             "spec": {"activeDeadlineSeconds": ENDED_DEADLINE},
         }
-        path = f"{self._batch}/jobs/{name}"
-        return self._call("PATCH", path, patch, absent=404, content=MERGE_PATCH) is not None
+        path = f"{self._batch}/jobs/{meta['name']}"
+        return self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH) is not None
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         names = []
