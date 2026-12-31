@@ -62,6 +62,7 @@ from sortyard.lane.github import (
     Token,
     _NoRedirect,
 )
+from sortyard.redaction import masked
 
 CAP, ENTRIES, WRAP = 100_000, 5, 500  # bytes of the field at most; entries; its wrapper
 TOTAL, REST = 150_000, 1_000  # bytes of the observation; of its detail besides names and field
@@ -366,11 +367,18 @@ def size(text: str) -> int:
     return len(json.dumps(text))
 
 
+def short(text: str, room: int = LINE, tail: bool = False, by: Callable[[str], int] = len) -> str:
+    """`text` as it is when it is within `room` (it is masked whole later); a longer one is masked
+    whole, then cut to `room` characters, so that no cut leaves a part of a credential."""
+    text = text if by(text) <= room else str(masked(text))
+    return text[-room:] if tail else text[:room]
+
+
 def clip(text: object, room: int, tail: bool = False) -> str:
     """`text` with no NUL (jsonb refuses it) in at most `room` bytes as JSON; a cut says so and
     is inside `room`. `tail`: the end is kept (a log's last lines), else the start."""
     text = str(text or "").replace("\0", "").encode("utf-8", "replace").decode()
-    text = text[-room:] if tail else text[:room]  # a character is at least a byte
+    text = short(text, room, tail, size)  # a character is at least a byte
     if size(text) <= room:
         return text
     low, high = 0, len(text)
@@ -393,7 +401,7 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     summaries = Summaries()
     summaries.feed(log.encode(errors="replace"))
     tests = summaries.close()
-    named = [clean(step)[:LINE] for step in steps][:STEPS]
+    named = [short(clean(step)) for step in steps][:STEPS]
     return {"data": DATA, "failed_steps": named, "failed_tests": tests}
 
 
@@ -422,7 +430,7 @@ class Summaries:
         # node:test's failing-tests block: inside it; the place a `test at` line gave; the test
         # whose error is still to be read, and its name line's indentation.
         self._fails, self._at = False, ""
-        self._open: dict[str, str] | None = None
+        self._open: dict[str, Any] | None = None
         # The lines of a name read so far, the place given for it, and whether it runs on.
         self._said: list[str] = []
         self._place, self._naming = "", False
@@ -484,7 +492,7 @@ class Summaries:
                 self.tests.append({"test": found[1], "error": ""})
         elif self._in and found:
             if len(self.tests) < TESTS:
-                test: dict[str, Any] = {"test": found[1][:LINE], "error": (found[2] or "")[:LINE]}
+                test: dict[str, Any] = {"test": short(found[1]), "error": short(found[2] or "")}
                 if not exact(found[1], found[2], self._cut):
                     test["inexact"] = True  # the flake registry matches no such id
                 self.tests.append(test)
@@ -493,10 +501,10 @@ class Summaries:
         if not self._brief:  # node:test names are clipped as read: the brief reads pytest's
             self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
         if total:
-            self.total, self._node = inner[:LINE], {}
+            self.total, self._node = short(inner), {}
         elif count := NODE_COUNT.match(line):
             self._node[count[1]] = count[2]
-            self.total = ", ".join(f"{k} {v}" for k, v in self._node.items())[:LINE]
+            self.total = short(", ".join(f"{k} {v}" for k, v in self._node.items()))
 
     def _failing(self, bare: str, line: str, ended: bool) -> None:
         """One line read for node:test's failing-tests block: its tests and their errors. Only a
@@ -522,7 +530,7 @@ class Summaries:
             return
         if not flush:
             if self._open is not None and not self._open["error"]:
-                self._open["error"] = line[:LINE]
+                self._open["error"] = short(line)
             return
         self._open = None
         if at := NODE_AT.match(line):
@@ -547,7 +555,10 @@ class Summaries:
         name = f"{took[1]}{took[2] or ''}" if took else said
         self._naming = self._naming and not took and len(said) < LINE
         if self._open is not None:
-            self._open["test"] = (f"{self._place} {name}" if self._place else name)[:LINE]
+            whole = f"{self._place} {name}" if self._place else name
+            self._open["test"] = short(whole)
+            if self._open["test"] != whole:
+                self._open["inexact"] = True  # the flake registry matches no such id
 
 
 def exact(test: str, rest: str | None, cut: bool) -> bool:
@@ -1105,7 +1116,7 @@ class CheckOutput(HttpGitHub):
             if found := list(read.get("failed_tests") or ()):
                 named += 1
             every = every and read.get(EVERY_TEST) is True and len(found) <= TESTS - len(tests)
-            name, ran = clean(each.get("name"))[:LINE], int(each["id"])
+            name, ran = short(clean(each.get("name"))), int(each["id"])
             # Each test with the job run it failed in (`job_id`), and each job with its own
             # failed steps: a flake is pinned to the run read, and a job that failed at a step
             # beside its tests is not one (sy-flake-two-strikes-v2).
@@ -1314,10 +1325,12 @@ class CheckOutput(HttpGitHub):
 
     @staticmethod
     def _tail(kept: str) -> str:
-        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
-        cut, lines = kept.startswith(CUT), kept.removeprefix(CUT).split("\n")
+        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut.
+        A cut stream's first line goes: it can begin in the middle of a value."""
+        cut, kept = kept.startswith(CUT), kept.removeprefix(CUT).replace("\0", "")  # text: no NUL
+        lines = str(masked(kept.partition("\n")[2] if cut else kept)).split("\n")
         cut = cut or len(lines) > LINES
-        return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
+        return (CUT if cut else "") + "\n".join(lines[-LINES:])
 
     def _log(
         self,

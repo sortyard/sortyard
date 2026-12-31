@@ -619,6 +619,17 @@ def test_a_job_listing_ended_short_of_its_end_is_no_evidence_of_every_failed_tes
     assert "fixing-checks" in states and "waiting-on-base" not in states, states
 
 
+def test_no_part_of_a_credential_a_cut_falls_in_is_kept_and_every_test_is_named() -> None:
+    # The error's cut falls inside a token (CASE 1); the log's kept end begins inside one (CASE 2).
+    token, keep = b"ghp_" + b"Zq9" * 12, 65_536
+    log = _pytest_log(TEST_X, TEST_Y).replace(b"no\n", b"x" * 270 + b" " + token + b"\n", 1)
+    log += token + b'\npassword="' + (b"Zq9" * keep)[: keep - 41] + b'"\nthe end\n'
+    _sharded(("pytest (2/4)", "failure", log), gate=False)
+    said = json.dumps(_seen[0]["detail"]["output"])
+    assert "Zq9" not in said, said
+    assert TEST_X in said and TEST_Y in said and "the end" in said
+
+
 # --- the fix brief carries the head's CI failures (sy-fix-brief-carries-ci-failures) -----------
 # Whenever an item enters fixing and its head has a finished CI run, the fix brief the launcher
 # writes lists that run's failed test ids (pytest's FAILED and ERROR lines, every job, shards
