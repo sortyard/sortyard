@@ -23,11 +23,17 @@ MASK = "***"
 # give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
 # In quoted or escaped text (a line of JSON, a dict Python wrote) a newline is a backslash and an
 # `n`, which stands against the word after it: a word begins right after such an escape too.
-_ESCAPED = r"(?<=\\[abfnrtv])"
+_ESCAPED = r"(?<=\\(?-i:[abfnrtv]))"
 _WORD = rf"(?:\b|{_ESCAPED})"
 # The same for a run of name or token characters, which starts only where the run does.
 _TOKEN_RUN = rf"(?:(?<![A-Za-z0-9_-])|{_ESCAPED})"
 _NAME_RUN = rf"(?:(?<![A-Za-z0-9_.-])|{_ESCAPED})"
+# And a value ends where the next line begins: one that ran on over the escape would take the
+# next line's label (`Bearer`) with it and leave that line's credential bare. An escape between
+# a name and its value is a gap, as the newline it stands for is. (JSON in JSON doubles the
+# backslash, so a run of them is one.)
+_GAP = r"(?:\s|\\++(?-i:[abfnrtv]))*+"
+_BARE = r"(?:[^\s\"',;&\\]|\\++(?!(?-i:[abfnrtv])))++"
 _CREDENTIAL_TEXT = re.compile(
     _WORD
     + r"(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
@@ -37,13 +43,17 @@ _CREDENTIAL_TEXT = re.compile(
     re.DOTALL,
 )
 _CREDENTIAL_PAIR = re.compile(
-    r"(?i)(" + _WORD + r"authorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
+    r"(?i)("
+    + _WORD
+    + r"authorization\b[\"']?\s*+[:=]"
+    + _GAP
+    + r"[\"']?(?:(?:bearer|basic|token)\s+)?"
     r"|" + _WORD + r"(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
     r"|"
     + _NAME_RUN
     + r"(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
-    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+)"
-    r"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|[^\s\"',;&]++)"
+    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]" + _GAP + r")"
+    r"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|" + _BARE + r")"
 )
 # A key naming a credential: its value is masked whatever it is.
 _CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)

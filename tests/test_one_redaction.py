@@ -24,8 +24,10 @@ import pytest
 from sortyard import redaction
 from sortyard.api import handlers
 from sortyard.kernel.ledger import Ledger
-from tests.api_harness import WS, Api, running_api
+from tests.api_harness import ITEM, WS, Api, running_api
+from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
+from tests.test_job_log import STAY, collector, launched
 from tests.verify_table import verify_table
 
 GHP = "ghp_" + "Z" * 36
@@ -178,16 +180,35 @@ def test_a_persons_inputs_on_the_timeline_are_kept_whole_and_masked() -> None:
 def test_a_quoted_or_keyed_credential_is_masked_whole() -> None:
     masked = handlers._masked({f"k-{GHP}": f"run {QUOTED} then", "x": "TOKEN='a b c'"})
     assert not leaked(masked) and "a b c" not in json.dumps(masked)
-    # Escaped, a newline is a backslash and an `n` right before the token: a check's output that
-    # was cut and no longer parses, and a finding that quotes a line of JSON.
+
+
+@requires_postgres
+def test_the_log_of_an_item_serves_no_credential_after_an_escaped_newline(api: Api) -> None:
+    """A Job prints text in which a newline is a backslash and an `n`: a line of JSON, a finding
+    that quotes one (JSON in JSON) and a check's output that was cut and no longer parses. The
+    item's log, read through the API, holds none of the credentials that begin a line there, two
+    `Bearer` lines in a row included, and every ordinary word."""
     jwt = ".".join(["eyJ" + "a" * 12, "b" * 12, "c" * 12])
-    said = f"ran:\n{GHP}\n{PAT}\n{AWS}\n{jwt}\nBearer {OPAQUE}\n{DB}\nnext\ttask\nend"
+    said = (
+        f"ran:\n{GHP}\n{PAT}\n{AWS}\n{jwt}\nBearer first-{OPAQUE}\nBearer {OPAQUE}\n{DB}\n"
+        f"API_KEY=\n{DB_SECRET}\nnext\ttask\nend"
+    )
+    line = json.dumps({"log": said})
     cut = str({"checks": [{"log": said}]})[:-4]
-    for text in (said, cut, f"the log holds {json.dumps({'log': said})}"):
-        shown = redaction.masked(text)
-        assert not leaked(shown) and jwt not in shown, shown
     words = json.dumps("the token\nsecretary\tbearer\nrisk-assessment-of-the-new-release\rsystem")
-    assert redaction.masked(words) == words  # ordinary words after an escape stay
+    with FakeCluster() as cluster:
+        job = launched(cluster)
+        printed = [line, json.dumps({"finding": line}), cut, said.splitlines()[-1], words]
+        cluster.write(job, "agent", "".join(f"{text}\n" for text in printed))
+        assert collector(api, cluster, [STAY]).run_pass() == len(printed)
+    read = api.ws("GET", f"/items/{ITEM}/log?dispatch=1", "viewer")
+    assert read.status == 200, read.body
+    shown = [entry["text"] for entry in read.body["lines"]]
+    assert not leaked(shown) and jwt not in str(shown), shown
+    assert json.loads(shown[0])["log"].endswith(
+        "\nBearer ***\nBearer ***\nDB_PASSWORD=***\nAPI_KEY=\n***\nnext\ttask\nend"
+    )
+    assert shown[-2:] == ["end", words]  # ordinary words, after an escape too, stay
 
 
 @requires_postgres
