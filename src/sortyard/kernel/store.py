@@ -363,15 +363,6 @@ def legacy_branch(item: str) -> str:
 _SCOPE_ACCEPTED_RUN = "{a}.cause = 'decision' AND {a}.detail ? 'scope_accepted'"
 
 
-# Whether the ejection a merge_queue_head row `q` answered is spent: the item has entered a
-# checking stay since (migration 0053), so its head went back through its checks.
-_SPENT = (
-    "(q.ejected_at IS NOT NULL AND EXISTS (SELECT 1 FROM sortyard.item_run AS s"
-    " WHERE s.workspace_id = q.workspace_id AND s.item_id = q.item_id"
-    "   AND s.sequence > q.ejected_at AND s.state IN ('checking', 'checking-after-fix')))"
-)
-
-
 class Items:
     def __init__(self, connect: Connect) -> None:
         self._connect = connect
@@ -485,100 +476,6 @@ class Items:
         if kept:
             with self._connect() as conn:
                 record_durations(conn, repository, base, head, kept)
-
-    def stay_detail(self, stay: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The saved detail of the open stay `stay` names (tenant, item, dispatch), as
-        `open_stays` reads it (what `count_in_stay` wrote included); None when the item has
-        left that stay (sy-merge-queue-v3: the merging limit's probe reads the queue state the
-        observer's looks saved)."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT r.detail" + _OPEN_STAY_FROM + " AND i.workspace_id = %s AND i.id = %s"
-                " AND r.dispatch = %s",
-                (list(OPEN_KINDS), str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"])),
-            ).fetchone()
-        return None if row is None or not isinstance(row[0], dict) else dict(row[0])
-
-    def queue_head(self, tenant: str, item: str, head: str) -> dict[str, Any] | None:
-        """What the merge adapter kept of the item's `head` in GitHub's merge queue (migration
-        0053), whatever stay or dispatch kept it, or None: nothing. `queued` (the merge group's
-        commit, or None: never enqueued), `seen` (the removals GitHub had recorded at the
-        enqueue), `removed` (an operator's removal, once seen) and `spent`: an ejection of the
-        head was answered and the item has entered a checking stay since, so its enqueue is
-        spent and the head, green again, may be enqueued again (sy-merge-queue-retry-reenqueue)."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT q.queued, q.seen, q.removed, " + _SPENT + " AS spent"
-                " FROM sortyard.merge_queue_head AS q"
-                " WHERE q.workspace_id = %s AND q.item_id = %s AND q.head = %s",
-                (tenant, item, head),
-            ).fetchone()
-        if row is None:
-            return None
-        queued, seen, removed, spent = row
-        return {"queued": queued, "seen": seen, "removed": removed, "spent": bool(spent)}
-
-    def keep_queue(
-        self,
-        tenant: str,
-        item: str,
-        head: str,
-        kind: str,
-        said: str | None = None,
-        seen: int | None = None,
-    ) -> None:
-        """Keep what the merge adapter saw of the item's `head` in the merge queue (migration
-        0053), by item and head, whatever stay the item is in: `queued` (enqueued, or found in
-        the queue: `said` the merge group's commit, `seen` the removals before, kept from the
-        first enqueue unless that enqueue was spent), `removed` (an operator's removal: `said`,
-        kept for good) or `ejected` (an ejection answered, at the item's current sequence).
-
-        `enqueuing` is kept before the enqueue is sent (sy-merge-queue-retry-reenqueue): the
-        head as enqueued, its merge group not known yet ('') and `seen` the removals before, so
-        a call that runs before the enqueue's own save (a retry in a new dispatch, the sender's
-        stay closed) reads the head as enqueued and never sends it again. `refused` takes that
-        back when GitHub answered that it did not take the head (only an `enqueuing` row's)."""
-        if kind == "enqueuing":
-            kind, said = "queued", ""
-        if kind == "refused":
-            sql = (
-                "UPDATE sortyard.merge_queue_head SET queued = NULL, seen = NULL,"
-                " updated_at = now()"
-                " WHERE workspace_id = %(t)s AND item_id = %(i)s AND head = %(h)s"
-                "   AND queued = ''"
-            )
-        elif kind == "queued":
-            sql = (
-                "INSERT INTO sortyard.merge_queue_head AS q"
-                " (workspace_id, item_id, head, queued, seen) VALUES (%(t)s, %(i)s, %(h)s,"
-                " %(said)s, %(seen)s)"
-                " ON CONFLICT (workspace_id, item_id, head) DO UPDATE SET"
-                "  queued = EXCLUDED.queued,"
-                "  seen = CASE WHEN " + _SPENT + " THEN EXCLUDED.seen"
-                "         ELSE COALESCE(q.seen, EXCLUDED.seen) END,"
-                "  ejected_at = CASE WHEN " + _SPENT + " THEN NULL ELSE q.ejected_at END,"
-                "  updated_at = now()"
-            )
-        elif kind == "removed":
-            sql = (
-                "INSERT INTO sortyard.merge_queue_head AS q"
-                " (workspace_id, item_id, head, removed) VALUES (%(t)s, %(i)s, %(h)s, %(said)s)"
-                " ON CONFLICT (workspace_id, item_id, head) DO UPDATE SET"
-                "  removed = COALESCE(q.removed, EXCLUDED.removed), updated_at = now()"
-            )
-        elif kind == "ejected":
-            sql = (
-                "INSERT INTO sortyard.merge_queue_head AS q"
-                " (workspace_id, item_id, head, ejected_at)"
-                " SELECT i.workspace_id, i.id, %(h)s, i.sequence FROM sortyard.item AS i"
-                " WHERE i.workspace_id = %(t)s AND i.id = %(i)s"
-                " ON CONFLICT (workspace_id, item_id, head) DO UPDATE SET"
-                "  ejected_at = COALESCE(q.ejected_at, EXCLUDED.ejected_at), updated_at = now()"
-            )
-        else:
-            raise ValueError(f"no queue state {kind!r}")
-        with self._connect() as conn:
-            conn.execute(sql, {"t": tenant, "i": item, "h": head, "said": said, "seen": seen})
 
     def count_in_stay(
         self, stay: Mapping[str, Any], key: str, head: str, said: str | None

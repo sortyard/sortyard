@@ -51,8 +51,7 @@ FIRST = ["installation", "workspace"]
 # and the cancelled check runs the CI adapter re-ran (migration 0043), and the parts of an
 # item the kernel's meter has counted (migration 0044), and the notification outbox
 # (migration 0045), and the connector registry's connections (migration 0047), and budgets
-# (migration 0050), and requests for a console view (migration 0051), and the merge queue's
-# state of each item's heads (migration 0053).
+# (migration 0050), and requests for a console view (migration 0051).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -69,7 +68,6 @@ INFRASTRUCTURE = {
     "console_view",
     "console_view_version",
     "console_view_request",
-    "merge_queue_head",
     "provider_config",
     "sign_in_flow",
     "credential_slot",
@@ -128,8 +126,10 @@ def migration_files() -> list[pathlib.Path]:
 
 
 def created_tables() -> set[str]:
+    """The tables the migrations leave: those created and not dropped again."""
     sql = "\n".join(p.read_text() for p in migration_files())
-    return set(re.findall(r"CREATE TABLE sortyard\.(\w+)", sql))
+    dropped = re.findall(r"^\s*DROP TABLE sortyard\.(\w+);", sql, re.M)
+    return set(re.findall(r"CREATE TABLE sortyard\.(\w+)", sql)) - set(dropped)
 
 
 def ordered_examples() -> list[tuple[str, dict[str, Any]]]:
@@ -166,7 +166,7 @@ def test_generated_columns_name_real_schema_properties() -> None:
     assert blocks
     kinds = {table(k): k for k in models.MODELS}
     for name, body in blocks:
-        if name in INFRASTRUCTURE:
+        if name in INFRASTRUCTURE or name not in created_tables():
             continue
         props = set(models.MODELS[kinds[name]].json_fields())
         for key in re.findall(r"GENERATED ALWAYS AS \(doc ->> '(\w+)'\)", body):

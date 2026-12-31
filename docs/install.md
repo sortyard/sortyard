@@ -425,7 +425,7 @@ Ask for one small change in a scratch repository. For this one it is the reposit
 with a branch `main` that holds a `hello.py` and a `test_hello.py`, and a workflow that runs on
 `pull_request` and has a job `test` that runs the tests: the name under `checks` is the name of that
 job. Pull requests can be squash-merged there, and `main` asks for no approval by a person and no
-merge queue (with a queue the App also needs *Merge queues: read and write*). Then:
+merge queue. Then:
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
