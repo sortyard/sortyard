@@ -35,8 +35,7 @@ import pytest
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from sortyard.api import auth, events, permissions, store
-from sortyard.console import views
+from sortyard.api import auth, events, store
 from sortyard.kernel.ledger import Ledger
 from sortyard.secrets import slots
 from sortyard.services import api as api_service
@@ -542,17 +541,6 @@ def test_last_event_id_is_any_digit_string(api: Api, streams: list[Stream]) -> N
         b = Stream(api, **{"Last-Event-ID": bad})
         assert b.response.status == 400, bad
         b.close()
-
-
-def test_a_stream_is_never_a_views_json_binding() -> None:
-    """A saved view reads each binding whole as JSON: streamEvents is neither in the console's
-    allowlist nor accepted by the server's validator; listEvents is both."""
-    allowed = json.loads((ROOT / "console/src/views/get-operations.json").read_text())
-    assert "streamEvents" not in allowed and "listEvents" in allowed
-    for name in permissions.STREAMING:
-        binding = {"path": "/d", "operation": name, "params": {}}
-        assert views._binding_errors(0, binding, set()), name
-    assert views._binding_errors(0, {"path": "/d", "operation": "listEvents"}, set()) == []
 
 
 # --- Fix round 3: one test per finding --------------------------------------------------------

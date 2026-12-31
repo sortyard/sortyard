@@ -1,6 +1,6 @@
 // What one project merged in the last days (`/console/v/-/home/merged/<project>`): where Home's number
 // leads. It has the same merges over the same UTC days, day by day, and the items that ended in them.
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { useKeptRead } from "../shell/frame-reads";
 import { itemPath } from "../shell/routes";
 import { ApiError, type Session } from "../shell/session";

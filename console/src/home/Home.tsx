@@ -1,7 +1,7 @@
 // Home (`/console/`): what waits for the person, what runs, the subscriptions that need a look, and
 // what was merged this week. Each card reads on its own, so one that fails leaves the others.
 import type { ReactNode } from "react";
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
@@ -33,28 +33,40 @@ export interface HomeProps {
   onOpen: (path: string) => void;
 }
 
-/** A card: loading until its read answers, and what a failed read could not say. What an earlier
+/** What a read answered: loading until it does, and what a failed one could not say. What an earlier
  * read answered stays, with its age. */
-export function ReadCard<T>({ title, what, read, children }: { title: string; what: string; read: Kept<T>; children: (value: T) => ReactNode }) {
+export function ReadBody<T>({ what, read, children }: { what: string; read: Kept<T>; children: (value: T) => ReactNode }) {
+  return (
+    <>
+      {read.failed !== null && (
+        <Alert variant="destructive" className="flex flex-wrap items-center gap-2">
+          <span>
+            Could not read {what}.{read.value !== null && read.at !== null && <> This was read <Time at={new Date(read.at).toISOString()} />.</>}
+          </span>
+          <Button variant="outline" className="h-auto min-h-11" onClick={read.retry}>Retry</Button>
+        </Alert>
+      )}
+      {read.value !== null ? children(read.value) : read.failed === null && <Loading rows={1} />}
+    </>
+  );
+}
+export function ReadCard<T>({ title, ...body }: { title: string; what: string; read: Kept<T>; children: (value: T) => ReactNode }) {
   return (
     <Card role="region" aria-label={title} className="min-w-0">
       <CardHeader className="pb-2">
         <CardTitle>{title}</CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-2 text-slate-900 dark:text-slate-100">
-        {read.failed !== null && (
-          <Alert variant="destructive" className="flex flex-wrap items-center gap-2">
-            <span>
-              Could not read {what}.{read.value !== null && read.at !== null && <> This was read <Time at={new Date(read.at).toISOString()} />.</>}
-            </span>
-            <Button variant="outline" className="h-auto min-h-11" onClick={read.retry}>Retry</Button>
-          </Alert>
-        )}
-        {read.value !== null ? children(read.value) : read.failed === null && <Loading rows={1} />}
+        <ReadBody {...body} />
       </CardContent>
     </Card>
   );
 }
+/** What is read by project cannot be read, or not again, while the projects cannot. */
+export const byProject = <T,>(read: Kept<T>, projectsFailed: boolean, onRetryProjects: () => void): Kept<T> =>
+  projectsFailed
+    ? { ...read, failed: read.failed ?? true, retry: () => { onRetryProjects(); if (read.failed !== null) read.retry(); } }
+    : read;
 
 /** One line of a card, all of it the link. */
 export const RowLink = ({ path, onOpen, children }: { path: string; onOpen: (path: string) => void; children: ReactNode }) => (
@@ -94,11 +106,7 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
   // The projects are read with each turn of the frame, and these with them.
   const running = useKeptRead(projects && (() => readRunning(ws, projects)), ws, projects);
   const merged = useKeptRead(projects && (() => readMerged(ws, projects)), ws, projects);
-  /** A card that reads by project cannot be read, or not again, while the projects cannot. */
-  const byProject = <T,>(read: Kept<T>): Kept<T> =>
-    projectsFailed
-      ? { ...read, failed: read.failed ?? true, retry: () => { onRetryProjects(); if (read.failed !== null) read.retry(); } }
-      : read;
+  const ofProjects = <T,>(read: Kept<T>) => byProject(read, projectsFailed, onRetryProjects);
 
   // A viewer is never asked: like their Inbox, the card has every ask.
   const canBeAsked = session.role !== "viewer";
@@ -108,13 +116,13 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
   const open = perProject.flatMap((p) => (p.asks ?? []).map((ask) => ({ ask, project: p.id }))).sort((a, b) => ranked(a.ask, b.ask));
   const waits = canBeAsked ? open.filter(({ ask }) => isYours(session, ask.asked)) : open;
   const ages = (unanswered.length > 0 ? unanswered : perProject).flatMap((p) => (p.at === null ? [] : [p.at]));
-  const waiting = byProject<typeof waits>({
+  const waiting = ofProjects<typeof waits>({
     value: complete || (unanswered.length > 0 && waits.length > 0) ? waits : null,
     at: ages.length > 0 ? Math.min(...ages) : null,
     failed: unanswered.length > 0 ? true : null,
     retry: () => unanswered.forEach((p) => asks.retry(p.id)),
   });
-  const runs = byProject(running);
+  const runs = ofProjects(running);
 
   const quiet = complete && open.length === 0 && waiting.failed === null && runs.failed === null && runs.value?.length === 0;
   const elsewhere = open.length - waits.length;
@@ -205,7 +213,7 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
           )}
         </ReadCard>
       )}
-      <ReadCard title={`Merged, last ${MERGED_DAYS} days`} what="what was merged" read={byProject(merged)}>
+      <ReadCard title={`Merged, last ${MERGED_DAYS} days`} what="what was merged" read={ofProjects(merged)}>
         {(rows) =>
           rows.length === 0 ? (
             <p>No project has an item yet.</p>

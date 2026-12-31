@@ -45,7 +45,7 @@ two-party audit of writes, and the bootstrap and token CLI.
 6. **Audit:** writes call `store.record` (directly or through a helper), which writes one
    `audit_log` entry and one ledger event naming the actor, on-behalf-of, acting identity and run, and `break_glass: true` for an
    operator token. A write with an empty party fails before writing. Four protected reads are
-   audited too (`getItem`, `getItemLog`, `getView`, `listCredentials`); other reads are not.
+   audited too (`getItem`, `getItemLog`, `listCredentials`); other reads are not.
 7. **Bootstrap** ([`api/bootstrap.py`](../../../src/sortyard/api/bootstrap.py)) applies a TOML declaration (workspace, projects,
    operators, role bindings) in one transaction as `system/bootstrap`; a differing existing
    object is refused, never overwritten.

@@ -28,7 +28,7 @@ export interface Merged {
   merged: number;
 }
 
-async function eachProject<T>(projects: ItemProject[], read: (p: ItemProject) => Promise<T>): Promise<T[]> {
+export async function eachProject<T>(projects: ItemProject[], read: (p: ItemProject) => Promise<T>): Promise<T[]> {
   const answers: T[] = [];
   let next = 0;
   const reader = async () => {
@@ -64,7 +64,7 @@ export async function readRunning(workspaceId: string, projects: ItemProject[]):
   return found.flat().sort((a, b) => Date.parse(b.entered_at) - Date.parse(a.entered_at)).slice(0, RUNNING_SHOWN + 1);
 }
 
-const openItems = (p: ItemProject): number => Object.entries(p.counts).reduce((n, [kind, count]) => (kind === "terminal" ? n : n + count), 0);
+export const openItems = (p: ItemProject): number => Object.entries(p.counts).reduce((n, [kind, count]) => (kind === "terminal" ? n : n + count), 0);
 
 interface Throughput {
   window_start: string;

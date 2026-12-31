@@ -597,14 +597,6 @@ def _launched(w: World, item: str) -> int:
     )
 
 
-def _free(w: World) -> int:
-    """The lane's free slot count, as the pickup preview shows it."""
-    reply = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer")
-    assert reply.status == 200, reply.body
-    (lane,) = [lane for lane in reply.body["lanes"] if lane["lane"] == "walwarden"]
-    return int(lane["free"])
-
-
 async def _escalate_beside_a_queued_item(w: World, service: Service) -> None:
     """E escalates on a lane of two slots, H holding the other one and X queued behind them."""
     w.red_always, w.held = {"E"}, {"H", "X"}
@@ -713,14 +705,14 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 1: under a table whose escalated state says slot = { release-after = "30m" }, an
-    item entering escalated keeps its grant, and the lane's free slot count does not grow (X,
-    queued, is not dispatched). CASE 2: answered within the window, it goes on to the answer's
-    state through admitted with no wait there and no second grant written. The window is on a
-    controlled clock, set to the window's last second when E is answered, so no real-time wait
-    decides the outcome. Answered in time, no window is left on the grant: with the clock moved
-    past that window while E is still checking, E keeps the slot and X stays queued (the pickup
-    preview and the timelines show it), and when E escalates again on the same grant, its
-    window is that stay's own, not the one it was answered in."""
+    item entering escalated keeps its grant (X, queued, is not dispatched). CASE 2: answered
+    within the window, it goes on to the answer's state through admitted with no wait there
+    and no second grant written. The window is on a controlled clock, set to the window's last
+    second when E is answered, so no real-time wait decides the outcome. Answered in time, no
+    window is left on the grant: with the clock moved past that window while E is still
+    checking, E keeps the slot and X stays queued (the timelines show it), and when E
+    escalates again on the same grant, its window is that stay's own, not the one it was
+    answered in."""
 
     async def scenario() -> None:
         async with world(tmp_path, adopted=GRACE_TABLE) as w:
@@ -730,10 +722,9 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 await _escalate_beside_a_queued_item(w, service)
                 grants = _grants(w)
                 assert set(grants) == {"E", "H"}  # CASE 1: E keeps its grant
-                assert w.states()["X"] == "admitted" and _free(w) == 0
+                assert w.states()["X"] == "admitted"
                 end = _window_end(w, "E", GRACE_SECONDS)
                 _set_clock(w, end - timedelta(seconds=1))  # the last second of E's window
-                assert _free(w) == 0
                 # E's check is run again and has not reported: answered, E stays checking.
                 (head,) = [p.head for p in w.repo.pulls if p.branch == w.branch("E")]
                 w.ci_held = True
@@ -744,13 +735,12 @@ def test_an_item_answered_within_its_window_keeps_its_grant_and_goes_straight_ba
                 assert _grants(w)["E"] == grants["E"]  # the same grant, not a second one
                 assert w.states()["X"] == "admitted" and "X" not in _grants(w)
                 # Past the window E was answered in, E still checking: no deadline is left on
-                # its grant, so the slot stays E's and X stays queued, as the pickup preview
-                # and both items' timelines show.
+                # its grant, so the slot stays E's and X stays queued, as both items'
+                # timelines show.
                 _set_clock(w, end + timedelta(seconds=GRACE_SECONDS))
                 for _ in range(5):
                     await service.run_pass()
                     await w.turn()
-                assert _free(w) == 0
                 assert _after_escalated(w, "E") == ["decision", "admitted", "checking"]
                 assert w.path("X")[-1] == "admitted"
                 assert _grants(w)["E"] == grants["E"] and "X" not in _grants(w)
@@ -863,8 +853,8 @@ def test_an_unanswered_window_survives_a_restart_then_releases_the_grant_to_the_
     tmp_path: pathlib.Path,
 ) -> None:
     """CASE 4: the window survives a kernel restart: E, escalated before it under a table whose
-    window is two minutes, holds its slot after it until the window ends (the pickup preview
-    shows no free slot and X stays queued, just before the boundary), and gives it back then,
+    window is two minutes, holds its slot after it until the window ends (X
+    stays queued, just before the boundary), and gives it back then,
     with nothing in the database edited. CASE 3: then X, queued, is dispatched, and E's answer
     after the window goes through admitted and waits for a slot."""
 
@@ -886,7 +876,7 @@ def test_an_unanswered_window_survives_a_restart_then_releases_the_grant_to_the_
                     await second.run_pass()
                     await w.turn()
                 assert set(_grants(w)) == {"E", "H"} and w.states()["X"] == "admitted"
-                assert w.states()["E"] == "escalated" and _free(w) == 0
+                assert w.states()["E"] == "escalated"
                 assert _grant_rows(w) == kept  # the grant as it was written, untouched
                 assert _clock(w, "E") < WINDOW, "the check ran after the window ended"
                 # Not never: once the window has ended, E's grant is given back and X, next in

@@ -1,4 +1,4 @@
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { Time } from "../components/ui/time";
 import { duration, eventWords, stateWords, workflowWords } from "../words";
 import type { ItemEvent, Run, Timeline as Answer } from "./api";

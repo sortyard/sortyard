@@ -1,6 +1,6 @@
-"""The fake API the console's item view test answers with (console/src/views/runtime.test.tsx,
-sy-console-view-chain-v2) is held to the served contract: each answer is a valid 200 of its read
-in spec/openapi.json, so the view is tested against what the API can serve, not a looser shape."""
+"""The item the console's Board test opens (console/src/views/board-view.test.tsx) is held to the
+served contract: each answer is a valid 200 of its read in spec/openapi.json, so the page is
+tested against what the API can serve, not a looser shape."""
 
 from __future__ import annotations
 
@@ -27,13 +27,6 @@ def test_each_answer_of_the_item_views_fake_api_is_a_valid_served_reply(operatio
         contract.operation(operation), 200, "application/json", ANSWERS[operation]
     )
     assert errors == [], errors
-
-
-def test_the_fake_api_answers_every_read_the_item_view_binds() -> None:
-    from sortyard.console import views
-
-    bound = {b["operation"] for b in views.builtin_views()["item"]["spec"]["bindings"]}
-    assert bound == set(ANSWERS)
 
 
 # What the real reads derive, held on the fake (sy-console-acceptance-real-contract CASE 1): a
@@ -96,11 +89,8 @@ def test_each_detail_is_one_the_reads_serve_and_each_verdict_the_one_listitemrun
     }
 
 
-def test_the_header_is_the_current_stay_and_the_eval_runs_are_the_items() -> None:
+def test_the_header_is_the_current_stay() -> None:
     item, current = ANSWERS["getItem"], STAYS[-1]
     for key in ("state", "state_kind", "owner", "limit", "reason", "entered_at", "detail"):
         assert item[key] == current[key], key
     assert item["owner"] is not None
-    runs = ANSWERS["listEvalRuns"]["items"]
-    assert runs and all(r["subject_ref"] == item["id"] for r in runs)
-    assert len({r["id"] for r in runs}) == len(runs)

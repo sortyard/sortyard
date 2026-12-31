@@ -1,6 +1,6 @@
 // What matters for an ask's cause: the red checks, the open findings, the end of the log.
 import { useState, type ReactNode } from "react";
-import { InertText, safeHttpUrl } from "../catalog/text";
+import { InertText, safeHttpUrl } from "../text";
 import { Button } from "../components/ui/button";
 import { Loading } from "../components/ui/loading";
 import { useKeptRead, type Kept } from "../shell/frame-reads";

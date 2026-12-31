@@ -8,8 +8,7 @@ venv
 .mypy_cache
 .ruff_cache
 charts
-spec/*
-!spec/console-catalog.schema.json
+spec
 tests
 **/node_modules
 # A local console build: the image builds its own (Dockerfile, console stage).

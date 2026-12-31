@@ -1895,20 +1895,13 @@ def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_a
     asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=AUTO))
 
 
-def _slot(w: World) -> dict[str, Any]:
-    reply = w.api.ws("GET", "/pickup-preview?project_id=proj-a", "viewer")
-    assert reply.status == 200, reply.body
-    (held,) = [s for s in reply.body["slots"] if s["item_id"] == "ITEM-1"]
-    return dict(held)
-
-
 @requires_postgres
 def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_fix(
     tmp_path: pathlib.Path, adopts_auto: None
 ) -> None:
-    """CASE 1, as an operator reads it: the item's slot grant in the pickup preview during the
-    first fix is the very grant it holds during the fix the table's direct sends it to (no
-    re-queue, no new grant)."""
+    """CASE 1: the item keeps its slot from the first fix through the fix the table's direct
+    sends it to. H has the lane's other slot and X waits for one: X is not dispatched before the
+    item ends, though it is as soon as it has, and the item never queues again."""
     actions = {
         "build": "commit:feature.txt",
         "fix": "commit:fix.txt",
@@ -1922,11 +1915,14 @@ def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_f
         async with world(tmp_path, adopted=AUTO, actions=actions) as w:
             admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
             assert admitted.status == 201, admitted.body
+            w.held = {"H", "X"}
+            assert w.admit("H").status == 201
             service = Service(w)
             try:
+                await drive(w, service, lambda: w.states()["H"] == "building", "H dispatched")
+                assert w.admit("X").status == 201
                 await drive(w, service, lambda: _state(w) == "fixing", "the first fix")
-                first = _slot(w)
-                assert first["state"] == "fixing", first
+                assert w.path("X")[-1] == "admitted", w.path("X")
                 await drive(
                     w,
                     service,
@@ -1934,12 +1930,11 @@ def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_f
                     "the second fix",
                 )
                 assert _state(w) == "fixing", w.path("ITEM-1")
-                second = _slot(w)
-                assert second["state"] == "fixing", second
-                assert second["granted_at"] == first["granted_at"], (first, second)
-                assert second["lane"] == first["lane"], (first, second)
+                assert w.path("X")[-1] == "admitted", w.path("X")
+                assert w.path("ITEM-1").count("admitted") == 1, w.path("ITEM-1")
                 await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
                 assert _state(w) == "merged", w.path("ITEM-1")
+                await drive(w, service, lambda: w.states()["X"] == "building", "X dispatched")
             finally:
                 await service.kill()
 

@@ -56,7 +56,6 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `resequenceMilestone` | POST | `/v1/workspaces/{workspace_id}/milestones/{milestone_id}/sequence` | design | `resequence_milestone` | ✓ | ✓ |  |  |  |  |  | ✓ |  |  |
 | `listSequenceChanges` | GET | `/v1/workspaces/{workspace_id}/sequence-changes` | design | `list_sequence_changes` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
 | `getSequenceChange` | GET | `/v1/workspaces/{workspace_id}/sequence-changes/{sequence_change_id}` | design | `get_sequence_change` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
-| `listDecisions` | GET | `/v1/workspaces/{workspace_id}/decisions` | implemented | `list_decisions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `createDecision` | POST | `/v1/workspaces/{workspace_id}/decisions` | implemented | `create_decision` | ✓ | ✓ |  |  | ✓ |  |  |  |  |  |
 | `getDecision` | GET | `/v1/workspaces/{workspace_id}/decisions/{decision_id}` | implemented | `get_decision` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `answerDecision` | POST | `/v1/workspaces/{workspace_id}/decisions/{decision_id}/answer` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
@@ -93,7 +92,6 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `updateAlert` | PATCH | `/v1/workspaces/{workspace_id}/alerts/{alert_id}` | design | `update_alert` | ✓ | ✓ |  |  |  |  |  | ✓ |  |  |
 | `acknowledgeAlert` | POST | `/v1/workspaces/{workspace_id}/alerts/{alert_id}/acknowledge` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
 | `resolveAlert` | POST | `/v1/workspaces/{workspace_id}/alerts/{alert_id}/resolve` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
-| `listEvalRuns` | GET | `/v1/workspaces/{workspace_id}/eval-runs` | implemented | `list_eval_runs` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `getEvalRun` | GET | `/v1/workspaces/{workspace_id}/eval-runs/{eval_run_id}` | implemented | `get_eval_run` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `createEvalRun` | POST | `/v1/workspaces/{workspace_id}/evals/{eval_id}/runs` | implemented | `run_eval` | ✓ | ✓ |  |  | ✓ |  |  |  |  |  |
 | `listThroughputWindows` | GET | `/v1/workspaces/{workspace_id}/throughput-windows` | design | `list_throughput_windows` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
@@ -103,7 +101,6 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getEvent` | GET | `/v1/workspaces/{workspace_id}/events/{seq}` | design | `get_event` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `listDecisionLog` | GET | `/v1/workspaces/{workspace_id}/decision-log` | implemented | `read_decision_log` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
 | `getDecisionLogEntry` | GET | `/v1/workspaces/{workspace_id}/decision-log/{decision_log_id}` | implemented | `get_decision_log_entry` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
-| `getPickupPreview` | GET | `/v1/workspaces/{workspace_id}/pickup-preview` | implemented | `get_pickup_preview` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |  |
 | `listAuditLog` | GET | `/v1/workspaces/{workspace_id}/audit-log` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getAuditLogEntry` | GET | `/v1/workspaces/{workspace_id}/audit-log/{audit_log_id}` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listMirrors` | GET | `/v1/workspaces/{workspace_id}/mirrors` | design | `list_mirrors` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
@@ -236,12 +233,6 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `amendItem` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/inputs` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
 | `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | implemented | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |  |
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
-| `listViews` | GET | `/v1/workspaces/{workspace_id}/views` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
-| `getView` | GET | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
-| `saveView` | PUT | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
-| `listViewRequests` | GET | `/v1/workspaces/{workspace_id}/view-requests` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
-| `createViewRequest` | POST | `/v1/workspaces/{workspace_id}/view-requests` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |  |
-| `getViewRequest` | GET | `/v1/workspaces/{workspace_id}/view-requests/{request_id}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listConnections` | GET | `/v1/workspaces/{workspace_id}/connections` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |  |
 | `putConnection` | PUT | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |
 | `deleteConnection` | DELETE | `/v1/workspaces/{workspace_id}/connections/{connection_id}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |  |

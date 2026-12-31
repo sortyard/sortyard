@@ -188,7 +188,6 @@ def test_case_3_a_run_is_held_then_recorded_pass_with_its_evidence(api: Api) -> 
     Items(api).item("it-clean", "admitted", "building", "checking", "merging", "merged")
     run_id = run_eval(api, "it-clean")
     assert api.ws("GET", f"/eval-runs/{run_id}", "viewer").status == 404
-    assert api.ws("GET", "/eval-runs", "viewer").body["items"] == []
     assert runner_pass(api) == [run_id]
     got = api.ws("GET", f"/eval-runs/{run_id}", "viewer")
     assert got.status == 200
@@ -271,7 +270,7 @@ def test_case_8_viewer_reads_conductor_runs(api: Api) -> None:
     assert api.ws("POST", "/evals", "operator", an_eval()).status == 201
     run_id = run_eval(api, "it-nowhere")
     runner_pass(api)
-    for path in ("/evals", "/evals/eval-unattended", "/eval-runs", f"/eval-runs/{run_id}"):
+    for path in ("/evals", "/evals/eval-unattended", f"/eval-runs/{run_id}"):
         assert api.ws("GET", path, "viewer").status == 200, path
     refused = api.ws("POST", "/evals", "viewer", an_eval("eval-viewer"))
     assert refused.status == 403
@@ -286,27 +285,6 @@ def test_case_8_viewer_reads_conductor_runs(api: Api) -> None:
         token=issued.body["token"],
     )
     assert made.status == 202, made.body
-
-
-@requires_postgres
-def test_case_9_runs_filter_by_subject_and_verdict(api: Api) -> None:
-    assert api.ws("POST", "/evals", "operator", an_eval()).status == 201
-    items = Items(api)
-    items.item("it-clean", "admitted", "building", "merging", "merged")
-    items.item("it-withdrawn", "admitted", "building", "decision", "withdrawn")
-    passed, failed = recorded(api, "it-clean"), recorded(api, "it-withdrawn")
-    absent = recorded(api, "it-nowhere")
-
-    def ids(query: str) -> list[str]:
-        got = api.ws("GET", f"/eval-runs?{query}", "viewer")
-        assert got.status == 200, got.body
-        return [run["id"] for run in got.body["items"]]
-
-    assert ids("subject_ref=it-clean") == [passed["id"]]
-    assert ids("verdict=fail") == [failed["id"]]
-    assert ids("verdict=absent") == [absent["id"]]
-    assert ids("subject_ref=it-clean&verdict=fail") == []
-    assert api.ws("GET", "/eval-runs?verdict=maybe", "viewer").status == 400
 
 
 def scoped_tokens(api: Api) -> None:
@@ -333,7 +311,7 @@ def scoped_tokens(api: Api) -> None:
 
 @requires_postgres
 def test_project_scoped_callers_reach_runs_of_their_projects_items_only(api: Api) -> None:
-    """A project-confined token requests, lists and reads runs of its own project's items only,
+    """A project-confined token requests and reads runs of its own project's items only,
     as getItemTimeline serves their Events; a subject naming no item is no project's."""
     scoped_tokens(api)
     assert api.ws("POST", "/evals", "operator", an_eval()).status == 201
@@ -355,12 +333,6 @@ def test_project_scoped_callers_reach_runs_of_their_projects_items_only(api: Api
         assert api.ws("GET", f"/eval-runs/{mine}", role).status == 200
         for other in (theirs, nowhere):
             assert api.ws("GET", f"/eval-runs/{other}", role).status == 403, (role, other)
-        listed = api.ws("GET", "/eval-runs", role)
-        assert [r["id"] for r in listed.body["items"]] == [mine]
-        filtered = api.ws("GET", "/eval-runs?subject_ref=it-b", role)
-        assert filtered.status == 200 and filtered.body["items"] == []
-    everything = api.ws("GET", "/eval-runs", "viewer")
-    assert [r["id"] for r in everything.body["items"]] == [mine, theirs, nowhere]
 
 
 @requires_postgres

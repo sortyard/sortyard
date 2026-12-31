@@ -6,8 +6,7 @@ ID_PATTERN is anchored with `^…$`, and in Python `$` also matches before a tra
 ID with a trailing newline with 400 (a malformed request: no identifier carries a control
 character) and takes the same ID without it: a document's id and workspace_id (the generic
 store's check), admitItem's id and its blocked_by links, amendItem's blocked_by links, and a
-backlog entry's id and links on create, update and admit. getPickupPreview's project_id is
-tests/test_api_pickup_preview.py's.
+backlog entry's id and links on create, update and admit.
 
 And ID_PATTERN is matched in one place in src/sortyard/api (store.is_id, with re.fullmatch), so a
 new site can't bring the gap back.

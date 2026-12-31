@@ -274,27 +274,5 @@
         "open": 1
       }
     ]
-  },
-  "listEvalRuns": {
-    "items": [
-      {
-        "id": "er-1",
-        "workspace_id": "ws-1",
-        "eval": {
-          "id": "eval-tone",
-          "version": "1.0.0"
-        },
-        "subject_ref": "SY-7",
-        "verdict": "pass",
-        "evidence": [
-          {
-            "kind": "observation",
-            "ref": "event:evt-991"
-          }
-        ],
-        "ran_at": "2026-12-17T01:40:00Z"
-      }
-    ],
-    "next_cursor": null
   }
 }

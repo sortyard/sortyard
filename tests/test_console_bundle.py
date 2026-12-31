@@ -49,15 +49,10 @@ def _source_files(console: Path) -> list[str]:
     return sorted({f for f in out.split("\0") if f and (console / f).is_file()})
 
 
-# Inputs outside console/ that the bundle is built from (the renderer imports the catalog schema):
-# hashed after the console files, under their path relative to console/. The twin of EXTERNAL.
-EXTERNAL = ["../spec/console-catalog.schema.json"]
-
-
 def source_digest(console: Path = CONSOLE, files: list[str] | None = None) -> str:
     """The twin of sourceDigest() in console/scripts/manifest.mjs."""
     h = hashlib.sha256()
-    for f in [*(_source_files(console) if files is None else sorted(files)), *EXTERNAL]:
+    for f in _source_files(console) if files is None else sorted(files):
         h.update(f"{f}\0{_sha((console / f).read_bytes())}\n".encode())
     return h.hexdigest()
 
@@ -125,15 +120,9 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
     for name in names:
         (copy / name).parent.mkdir(parents=True, exist_ok=True)
         (copy / name).write_bytes((CONSOLE / name).read_bytes())
-    for ext in EXTERNAL:
-        (tmp_path / ext[3:]).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / ext[3:]).write_bytes((CONSOLE / ext).read_bytes())
     assert source_digest(copy, names) == _manifest()["source_digest"]
     (copy / "src" / "App.tsx").write_text("// changed\n", encoding="utf-8")
     assert source_digest(copy, names) != _manifest()["source_digest"]
-    (copy / "src" / "App.tsx").write_bytes((CONSOLE / "src" / "App.tsx").read_bytes())
-    (tmp_path / "spec" / "console-catalog.schema.json").write_text("{}\n", encoding="utf-8")
-    assert source_digest(copy, names) != _manifest()["source_digest"], "the schema is a build input"
 
 
 def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
@@ -148,8 +137,6 @@ def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
     (tmp_path / "console" / "a.ts").write_text("a\n", encoding="utf-8")
     git("add", ".")
     tree = tmp_path / "console"
-    (tmp_path / "spec").mkdir()
-    (tmp_path / "spec" / "console-catalog.schema.json").write_text("{}\n", encoding="utf-8")
     before = source_digest(tree)
     (tree / ".DS_Store").write_bytes(b"x")
     assert source_digest(tree) == before
@@ -207,109 +194,6 @@ def test_initial_load_is_within_the_gzip_budget() -> None:
     require_built()
     total = initial_gzip_total()
     assert total <= BUDGET, f"the initial load is {total} bytes gzipped; budget {BUDGET}"
-
-
-def _static_closure(static: Path, name: str) -> set[str]:
-    """A chunk and the chunks it imports statically (transitively): what loading it loads."""
-    found: set[str] = set()
-    todo = [name]
-    while todo:
-        n = todo.pop()
-        if n in found or not (static / n).is_file():
-            continue
-        found.add(n)
-        src = _DYNAMIC_IMPORT.sub("", (static / n).read_text())
-        todo += [f"assets/{m}" for m in _STATIC_IMPORT.findall(src)]
-    return found
-
-
-# A string only recharts' own code carries: in the lazy chart chunk, nowhere in the initial load.
-RECHARTS_MARKER = "recharts-wrapper"
-
-
-def chart_chunk_problems(static: Path = STATIC) -> list[str]:
-    """Why the chart library is not its own lazy chunk, or [] when it is: exactly one ChartView
-    chunk, outside the initial load, imported with `import()` by name from a file of the initial
-    load, and recharts' marker in what that import loads and in no initial file."""
-    chunks = sorted(
-        p.relative_to(static).as_posix()
-        for p in (static / "assets").glob("ChartView.*.js")
-        if p.is_file()
-    )
-    if len(chunks) != 1:
-        return [f"want one ChartView chunk, got {chunks}"]
-    chunk = chunks[0]
-    initial = initial_files(static)
-    problems = []
-    if chunk in initial:
-        problems.append(f"{chunk} is in the initial load")
-    initial_js = sorted(n for n in initial if n.endswith(".js"))
-    importers = [
-        n
-        for n in initial_js
-        if chunk.removeprefix("assets/") in _DYNAMIC_IMPORT.findall((static / n).read_text())
-    ]
-    if not importers:
-        problems.append(f"no file of the initial load imports {chunk} with import()")
-    for n in initial_js:
-        if RECHARTS_MARKER in (static / n).read_text():
-            problems.append(f"recharts is in the initial load ({n})")
-    lazy = _static_closure(static, chunk) - initial
-    if not any(RECHARTS_MARKER in (static / n).read_text() for n in lazy):
-        problems.append(f"recharts is not in what {chunk} loads")
-    return problems
-
-
-def test_the_chart_library_is_its_own_lazy_chunk() -> None:
-    require_built()
-    assert chart_chunk_problems() == []
-
-
-def _fake_bundle(static: Path, files: dict[str, str]) -> Path:
-    (static / "assets").mkdir(parents=True)
-    entry = '<script type="module" src="/console/assets/index.a.js"></script>'
-    (static / "index.html").write_text(entry)
-    for name, text in files.items():
-        (static / "assets" / name).write_text(text)
-    return static
-
-
-def test_the_lazy_chunk_check_accepts_a_split_bundle(tmp_path: Path) -> None:
-    static = _fake_bundle(
-        tmp_path / "s",
-        {
-            "index.a.js": 'import "./dep.a.js"; const C = () => import("./ChartView.a.js");',
-            "dep.a.js": "export const x = 1;",
-            "ChartView.a.js": 'import "./recharts.a.js";',
-            "recharts.a.js": 'const w = "recharts-wrapper";',
-        },
-    )
-    assert chart_chunk_problems(static) == []
-
-
-def test_the_lazy_chunk_check_refuses_an_unreachable_chunk(tmp_path: Path) -> None:
-    # The entry imports something else lazily; nothing imports the chart chunk.
-    static = _fake_bundle(
-        tmp_path / "s",
-        {
-            "index.a.js": 'const o = () => import("./other.a.js");',
-            "other.a.js": "export const y = 2;",
-            "ChartView.a.js": 'const w = "recharts-wrapper";',
-        },
-    )
-    assert any("imports" in p for p in chart_chunk_problems(static))
-
-
-def test_the_lazy_chunk_check_refuses_recharts_in_an_eager_dependency(tmp_path: Path) -> None:
-    static = _fake_bundle(
-        tmp_path / "s",
-        {
-            "index.a.js": 'import "./vendor.a.js"; const C = () => import("./ChartView.a.js");',
-            "vendor.a.js": 'const w = "recharts-wrapper";',
-            "ChartView.a.js": 'import "./vendor.a.js";',
-        },
-    )
-    assert any("initial load (assets/vendor.a.js)" in p for p in chart_chunk_problems(static))
 
 
 def test_shipped_total_is_bounded() -> None:

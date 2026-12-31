@@ -1,4 +1,4 @@
-import { consoleSegments, isBindLink } from "../views/runtime";
+import { consoleSegments, isBindLink } from "./address";
 
 // A person signed in through the identity provider holds the session as an HttpOnly cookie the
 // console never sees (sortyard.api.signin). A break-glass API token lives in sessionStorage only:
@@ -22,7 +22,7 @@ export interface Session {
   token_id?: string;
 }
 
-// The roles the API answers the console's reads for (sortyard.api.permissions: getView, listViews,
+// The roles the API answers the console's reads for (sortyard.api.permissions: listItems,
 // listProjectAsks, listSubscriptions, streamEvents and every Settings page's reads). Any
 // other role (a filer, a service account) opens only what reads nothing.
 const READERS: ReadonlySet<string> = new Set(["admin", "operator", "viewer"]);

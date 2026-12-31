@@ -143,8 +143,7 @@ work is tracked by. The rule, recorded in [SY-DEC-039](DECISIONS.md#sy-dec-039):
 The Task object, Chain/Run, StageRun and DecisionLog described in §3.3 belong to the retired
 conductor model; SY-DEC-039 lists the API operations the rule retires (the Task, DecisionLog
 and StageRun operations, `instructIntegrator`, the `build-worker` role, and the design-only
-Pickup Preview, whose place is taken by `getProjectQueue`), and how saved console views bound
-to a retired read are handled. No operation is renamed.
+Pickup Preview, whose place is taken by `getProjectQueue`). No operation is renamed.
 
 ### 3.3a Sequencing — the order work actually runs in (replaces “temporal buckets”)
 

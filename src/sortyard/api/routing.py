@@ -33,8 +33,6 @@ from sortyard.api import requests as _requests  # noqa: F401  (registers its han
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import tokens as _tokens  # noqa: F401  (registers its handlers)
 from sortyard.api import usage as _usage  # noqa: F401  (registers its handlers)
-from sortyard.api import view_requests as _view_requests  # noqa: F401  (registers its handlers)
-from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
 
 log = logging.getLogger("sortyard.api")
@@ -288,7 +286,6 @@ def _authorized(
 PROTECTED_READS: dict[str, tuple[str, str | None]] = {
     "getItem": ("item", "item_id"),
     "getItemLog": ("item_log", "item_id"),
-    "getView": ("view", "view_id"),
     "listCredentials": ("credentials", None),
 }
 
@@ -319,8 +316,8 @@ _BODY_REQUIRED = {
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
     "updateStageCredentialSetting", "updateItemCredentialSetting",
-    "createEval", "proposeEvalVersion", "createEvalRun", "saveView", "putConnection",
-    "putBudget", "changeMemberRole", "createViewRequest",
+    "createEval", "proposeEvalVersion", "createEvalRun", "putConnection",
+    "putBudget", "changeMemberRole",
     "startAddressBinding", "setNotifyPreferences", "recordDeliveryOutcome",
     "submitNotificationAnswer",
 }  # fmt: skip

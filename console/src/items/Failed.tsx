@@ -1,4 +1,4 @@
-import { InertText } from "../catalog/text";
+import { InertText } from "../text";
 import { Button } from "../components/ui/button";
 import { problem } from "./api";
 

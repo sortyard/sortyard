@@ -405,27 +405,6 @@ def test_read_case_2_get_item_log_adds_one_read_entry_holding_no_log_line(
     assert "the-secret-log-line" not in json.dumps(entry)
 
 
-def test_read_case_3_get_view_adds_one_read_entry_holding_none_of_the_definition(
-    api: Api, person: tuple[str, str]
-) -> None:
-    from sortyard.console import views
-
-    pid, token = person
-    view_id, definition = next(iter(sorted(views.builtin_views().items())))
-    with api.db() as conn:
-        stored = conn.execute(
-            "SELECT count(*) FROM sortyard.console_view WHERE workspace_id = %s AND id = %s",
-            [WS, view_id],
-        ).fetchone()
-    assert stored is not None and stored[0] == 0  # the built-in is what is served
-    view, entry = read_once(api, f"/views/{view_id}", token, "view", view_id, owner_parties(pid))
-    assert view == definition
-    assert parties(entry) == owner_parties(pid)
-    text = json.dumps(entry)
-    assert view["title"] not in text
-    assert json.dumps(view["spec"]) not in text and "spec" not in entry
-
-
 def test_read_case_4_list_credentials_by_break_glass_admin_names_the_human_and_the_flag(
     api: Api,
 ) -> None:
@@ -464,13 +443,9 @@ def test_read_case_6_a_refused_read_adds_no_read_entry(api: Api, person: tuple[s
         owner = p.member(conn, WS, pid)
         assert owner is not None
         starter = p.create_identity(conn, owner, "agent", "olivia-start-only", {p.START_STAGE})
-    from sortyard.console import views
-
-    view_id = min(views.builtin_views())
     for rest in (
         f"/items/{ITEM}",
         f"/items/{ITEM}/log",
-        f"/views/{view_id}",
         "/credentials",
     ):
         before = all_reads(api)  # every read entry in the test database, of any object or actor
@@ -543,9 +518,6 @@ def test_case_2_the_other_protected_reads_write_their_events_and_break_glass_is_
     status, answer = call(api, "GET", f"/items/{ITEM}/log", token)
     assert status == 200, answer
     read_trail(api, "item_log", ITEM, pid)
-    status, answer = call(api, "GET", "/views/board", token)
-    assert status == 200, answer
-    read_trail(api, "view", "board", pid)
     status, answer = call(api, "GET", "/credentials", token)
     assert status == 200, answer
     read_trail(api, "credentials", WS, pid)
@@ -576,7 +548,6 @@ def test_case_3_a_refused_protected_read_writes_neither_entry_nor_event(api: Api
         before = conn.execute(COUNTS).fetchone()
     assert call(api, "GET", f"/items/{ITEM}", scoped)[0] == 403  # project scope
     assert call(api, "GET", "/credentials", api.tokens["filer"])[0] == 403  # role
-    assert call(api, "GET", "/views/board", api.tokens["filer"])[0] == 403  # role
     assert call(api, "GET", "/items/no-such-item", api.tokens["viewer"])[0] == 404
     assert call(api, "GET", "/items/no-such-item/log", api.tokens["viewer"])[0] == 404
     with api.db() as conn:
@@ -637,7 +608,7 @@ def test_case_6_object_history_lists_each_read_of_an_item_and_none_of_another(
     assert elsewhere["workspace_id"] == OTHER_WS
 
 
-@pytest.mark.parametrize("kind", ["item", "item_log", "view", "credentials"])
+@pytest.mark.parametrize("kind", ["item", "item_log", "credentials"])
 def test_case_6_a_read_of_the_longest_id_writes_an_event_the_schema_accepts(
     api: Api, kind: str
 ) -> None:
