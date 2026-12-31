@@ -13,6 +13,7 @@ import { askOf, getItem, getItemTimeline, listItemRuns, type Item, type Run, typ
 import { Ask } from "./Ask";
 import { Failed } from "./Failed";
 import { LogTab } from "./LogTab";
+import { pullOf } from "./pull";
 import { Timeline } from "./Timeline";
 
 /** The latest answer of a read. A later failure keeps it, and says since when it is old. */
@@ -43,20 +44,6 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
     <dd className="flex min-w-0 flex-wrap items-center gap-x-3 [overflow-wrap:anywhere]">{children}</dd>
   </div>
 );
-
-/** The pull request a stay names: the one an item ended with, as read when it ended (the stay may
- * still carry an earlier one), else the one it worked on. */
-function pullIn({ detail }: Run): number | undefined {
-  const left = detail.left_open as { pull_number?: unknown } | null | undefined;
-  return [left?.pull_number, detail.pull].find((n): n is number => Number.isInteger(n));
-}
-
-/** The pull request of the newest run that has one. */
-function pullOf(item: Item, runs: Run[]): { number: number; url: string } | null {
-  const number = runs.map(pullIn).filter((n) => n !== undefined).at(-1);
-  if (number === undefined || !item.repository || !/^[\w.-]+\/[\w.-]+$/.test(item.repository)) return null;
-  return { number, url: `https://github.com/${item.repository}/pull/${number}` };
-}
 
 function Header({ item, runs, now, tab, mayAnswer, onOpen }: { item: Item; runs: Reading<Run[]>; now: Date; tab: ItemTab; mayAnswer: boolean; onOpen: (path: string) => void }) {
   const words = stateWords(item.state, item.state_kind, item.owner);

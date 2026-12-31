@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Board } from "../board/Board";
 import { Badge } from "../components/ui/badge";
 import { Home } from "../home/Home";
 import { MergedPage } from "../home/MergedPage";
+import { onHome } from "../home/reads";
 import { AskPage } from "../inbox/AskPage";
 import { useAsks } from "../inbox/asks";
 import { keepOwnDrafts } from "../inbox/drafts";
@@ -105,6 +106,10 @@ export function Shell({
   const asks = useAsks(workspace, reads ? projects : null, () => setProjectsAttempt((n) => n + 1));
   const waiting = projectsFailed ? null : asks.count;
   const subscriptions = useSubscriptions(workspace, reads, tick);
+
+  // For a person confined to one project, that one is always picked.
+  const picked = session.project_id ?? project;
+  const homeProjects = useMemo(() => projects && onHome(projects, picked), [projects, picked]);
 
   // Following an internal link, Back and Forward: the address names the screen.
   useEffect(() => {
@@ -314,15 +319,14 @@ export function Shell({
             ) : page ? (
               <Settings {...me} page={page} onPage={(id) => openScreen("settings", id)} />
             ) : route.merged !== undefined ? (
-              <MergedPage key={`${workspace} ${route.merged}`} session={session} project={route.merged} tick={tick} onOpen={open} />
+              <MergedPage key={`${workspace} ${route.merged}`} session={session} project={route.merged} projects={homeProjects} projectsFailed={projectsFailed} onRetryProjects={() => setProjectsAttempt((n) => n + 1)} tick={tick} onOpen={open} />
             ) : (
               <Home
                 session={session}
                 asks={asks}
-                projects={projects}
+                projects={homeProjects}
                 projectsFailed={projectsFailed}
                 onRetryProjects={() => setProjectsAttempt((n) => n + 1)}
-                subscriptions={subscriptions}
                 onOpen={open}
               />
             )}

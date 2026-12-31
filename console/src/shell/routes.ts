@@ -24,8 +24,8 @@ const isOldView = (s: string[]): boolean => OLD_VIEWS.has(s[0]) || (s[0] === "bo
 export type ItemTab = "timeline" | "log" | "ask";
 export const itemPath = (id: string, tab: ItemTab = "timeline"): string =>
   `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}${tab === "timeline" ? "" : `/${tab}`}`;
-/** What one project merged in the last days, under Home. */
-export const mergedPath = (project: string): string => `${screenPath("overview")}/${MERGED}/${encodeURIComponent(project)}`;
+/** What was merged, under Home, in every project; one project's is at `/<project>` under it. */
+export const mergedPath = (): string => `${screenPath("overview")}/${MERGED}`;
 /** One item's ask, under the Inbox. */
 export const askPath = (id: string): string => `${screenPath("inbox")}/${encodeURIComponent(id)}`;
 /** The Inbox over every project, whatever the project picker says: what Home counts. */
@@ -48,7 +48,7 @@ export interface Route {
   page?: SettingsPageId;
   /** The item whose ask the address names, under the Inbox. */
   ask?: string;
-  /** The project whose merges the address names, under Home. */
+  /** The project whose merges the address names, under Home; "" for every project's. */
   merged?: string;
   /** The id in `items/<id>`, `items/<id>/log` or `items/<id>/ask` (one encoded segment), else undefined. */
   item?: string;
@@ -70,6 +70,7 @@ function namedScreen(s: string[]): Pick<Route, "fixed" | "page" | "ask"> {
 function prefixedScreen(s: string[]): Pick<Route, "fixed" | "page" | "ask" | "merged"> {
   if (s.length === 1 && (s[0] === HOME || s[0] === "views")) return { fixed: "overview" };
   if (s[0] !== HOME) return namedScreen(s);
+  if (s.length === 2 && s[1] === MERGED) return { fixed: "overview", merged: "" };
   return s.length === 3 && s[1] === MERGED && s[2] !== "" ? { fixed: "overview", merged: s[2] } : {};
 }
 

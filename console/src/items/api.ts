@@ -12,6 +12,8 @@ export interface Item {
   state: string | null;
   state_kind: string | null;
   owner: string | null;
+  /** What it entered its state with. */
+  detail: Record<string, unknown>;
   question?: { cause: string; answers: string[] } | null;
   /** Why it stopped: in a decision, on a person, on model capacity an operator was told of, or
    * ended with Jobs that could not be cleaned up. */
