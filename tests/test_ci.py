@@ -830,8 +830,8 @@ def test_ci_red_checks_through_the_lane_the_fix_job_s_brief_names_tests_jobs_and
     """CASE 1, 3 and the mask: red checks send the item to a fix, and the brief its Job is given
     names the failed tests of every shard with their jobs, the timed-out job, and a test id
     that carries a credential near the cap masked whole, never a part of it;
-    nor is a part of one across the place a failed test's long error is cut at."""
-    long = "x" * 280 + " ghp_" + "A1b2C3d4" * 6
+    nor is a part of one across the place a failed test's long, colored error is cut at."""
+    long = "x" * 280 + "\x1b[31mghp_" + "A1b2C3d4" * 6
     jobs = [
         ("pytest (1/4)", "failure", _actions_log(f"FAILED {BRIEF_X} - {long}")),
         ("pytest (2/4)", "failure", _actions_log(f"ERROR {BRIEF_Y} - KeyError: 'x'")),
