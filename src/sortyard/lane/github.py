@@ -27,7 +27,8 @@ Built on the port:
   by the adapter's `count` and read back from the call, so it survives a restart.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that one repository, and for a repository declared with
-  workflow-files asks for, and checks it was given, the workflows permission.
+  workflow-files asks for, and checks it was given, the workflows permission. A write with no
+  answer is tried again; a push that worked passes even when its scratch ref could not be deleted.
 
 There is no webhook receiver, so everything is poll-shaped. An owner is called with the item
 workflow's call and answers at once when GitHub already knows the result; otherwise it answers
@@ -151,6 +152,10 @@ EVIDENCE_READS: Mapping[str, str] = {"actions": "read", "contents": "read"}
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
+# The tries of the repository probe's writes. The budget is the whole probe's: it runs in an owner
+# step (`sortyard.kernel.item.STEP_TIMEOUT`, 60 s), and one try may take the port's 20 s.
+PROBE_TRIES = Policy(attempts=4, first=1.0, budget=30.0)
+PROBE_REFUSED = (401, 403, 404)  # a delete answered so is refused: the probe fails at once
 CHECKS_FAILED = "checks failed: "
 # The fix brief's CI section (sy-fix-brief-carries-ci-failures, `CiAdapter.head_failures`): what
 # it says when the head has no finished run, and its caps (test ids, job names per list, and the
@@ -2745,8 +2750,10 @@ class RepositoryProbe:
         scratch_prefix: str = SCRATCH_PREFIX,
         unique: Callable[[], str] = lambda: secrets.token_hex(8),
         marked: Callable[[str, str], bool] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._port, self._prefix, self._unique = port, scratch_prefix, unique
+        self._sleep = sleep
         # Whether an item (tenant, item) is planned read-only: a non-code item (sy-noncode-route)
         # is never pushed, so its planning reads the repository and writes no ref.
         self._marked = marked
@@ -2798,6 +2805,7 @@ class RepositoryProbe:
             return ProbeResult(False, f"lane {lane.name} declares no repository for {need.text}")
         wanted = permissions_for({"contents": "write"}, declared.workflow_files)
         ref = self._prefix + self._unique()
+        began = time.monotonic()
         try:
             token = self._port.token(need.name, wanted)
             short = sorted(k for k, level in wanted.items() if token.permissions.get(k) != level)
@@ -2806,11 +2814,32 @@ class RepositoryProbe:
             heads = self._port.refs(token, need.name, "heads")
             if not heads:
                 return ProbeResult(False, f"{need.name} has no branch to point a scratch ref at")
-            self._port.create_ref(token, need.name, ref, heads[0].sha)
+            sha = heads[0].sha
+            create = lambda: self._port.create_ref(token, need.name, ref, sha)  # noqa: E731
+            self._write(create, "Reference already exists", began)
         except GitHubError as error:
             return ProbeResult(False, str(error))
         try:
-            self._port.delete_ref(token, need.name, ref)
+            delete = lambda: self._port.delete_ref(token, need.name, ref)  # noqa: E731
+            self._write(delete, "Reference does not exist", began, *PROBE_REFUSED)
         except GitHubError as error:
-            return ProbeResult(False, f"pushed {ref} but could not delete it: {error}")
+            left = f"pushed {ref} in {need.name} but could not delete it, it is left: {error}"
+            return ProbeResult(error.status not in PROBE_REFUSED, left)
         return ProbeResult(True, f"pushed and deleted {ref} in {need.name}")
+
+    def _write(self, send: Callable[[], None], done: str, began: float, *final: int) -> None:
+        """`send`, tried again on no answer or a status that is not one of `final`, when any is
+        given. A 422 saying `done`: a try with no answer had worked (the ref is this probe's)."""
+
+        def once() -> None:
+            try:
+                send()
+            except GitHubError as error:
+                if error.status == 422 and error.said == done:
+                    return
+                if error.status and (not final or error.status in final):
+                    raise
+                raise Retryable(error, what="the repository probe's write") from None
+
+        left = PROBE_TRIES.budget - (time.monotonic() - began)
+        retry(once, policy=replace(PROBE_TRIES, budget=left), sleep=self._sleep)

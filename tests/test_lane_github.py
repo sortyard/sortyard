@@ -66,7 +66,7 @@ from sortyard.services.check_output import (
 )
 from sortyard.services.check_output import entry as entry_of
 from tests import runtime_harness
-from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, Fault, serving
+from tests.fake_github import APP_ID, DROP, KEY, PEM, FakeGitHub, FakePull, FakeRepo, Fault, serving
 from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
 from tests.pg import requires_postgres
@@ -1060,7 +1060,7 @@ def test_the_repository_probe_pushes_and_deletes_a_scratch_ref() -> None:
         short = RepositoryProbe(_DropsWorkflows(w.port))
         lacking = short(Need.parse("repository:walwarden/deploy"), LANE)
         assert not lacking.passed and "workflows" in lacking.output
-        # A scratch ref that could not be deleted is a failure that names the ref.
+        # A refused delete is a failure at once that names the ref.
         stuck = RepositoryProbe(_CannotDelete(w.port))(Need.parse(f"repository:{REPO}"), LANE)
         assert not stuck.passed and "refs/heads/" in stuck.output
         # A repository the lane does not declare, a need of another kind, a repository GitHub
@@ -1075,6 +1075,20 @@ def test_the_repository_probe_pushes_and_deletes_a_scratch_ref() -> None:
                 assert token not in output
 
 
+def test_a_short_network_fault_does_not_fail_the_repository_probe() -> None:
+    """A write with no answer is tried again; a push whose delete never gets one passes."""
+    with world() as w:
+        probe = RepositoryProbe(w.port, sleep=lambda seconds: None)
+        need, before = Need.parse(f"repository:{REPO}"), dict(w.repo.refs)
+        w.fake.fail_next(DROP, operation="git/create-ref")
+        w.fake.fail_next(DROP, Fault(502), operation="git/delete-ref")
+        assert probe(need, LANE).passed and w.repo.refs == before
+        w.fake.fail_next(*[DROP] * 4, operation="git/delete-ref")
+        result = probe(need, LANE)
+        (left,) = w.repo.refs.keys() - before.keys()
+        assert result.passed and left in result.output and not w.fake.faulted()
+
+
 class _DropsWorkflows(_Wrapped):
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         token = self._port.token(repository, permissions)
@@ -1083,7 +1097,7 @@ class _DropsWorkflows(_Wrapped):
 
 class _CannotDelete(_Wrapped):
     def delete_ref(self, token: Token, repository: str, ref: str) -> None:
-        raise GitHubError(422, "DELETE", ref, "Reference does not exist")
+        raise GitHubError(403, "DELETE", ref, "Forbidden")
 
 
 def everything_said(error: BaseException) -> str:
