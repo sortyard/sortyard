@@ -329,11 +329,12 @@ def check_claude(argv):
         want += ["--model", os.environ["FAKE_CLAUDE_MODEL"]]
     (LOG / "argv.json").write_text(json.dumps(argv))
     if argv[-2:] == ["--resume", "fake"]:  # the session its events name, asked once more
-        with (LOG / "resumed").open("a") as resumed:
-            resumed.write("x")
-        again = os.environ["FAKE_CLAUDE_AGAIN"]
-        os.environ.update(FAKE_CLAUDE_PLAY="answer", FAKE_CLAUDE_ANSWER=again)
+        (LOG / "resumed").open("a").write("x")
+        os.environ["FAKE_CLAUDE_PLAY"] = "answer"
+        os.environ["FAKE_CLAUDE_ANSWER"] = os.environ["FAKE_CLAUDE_AGAIN"]
         argv = argv[:-2]
+    if gone := os.environ.get("FAKE_CLAUDE_GONE"):  # it cannot be started again
+        os.unlink(gone)
     if os.environ.get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") != "1":
         refuse("background commands are not switched off")
     if argv != want:

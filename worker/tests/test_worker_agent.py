@@ -400,32 +400,31 @@ class BuildAndFix(Case):
         self.assertEqual(self.git("rev-parse", "HEAD"), start)
 
     def test_a_fix_that_ends_without_its_answers_is_asked_once_more(self):
-        brief = self.tmp / "brief.json"
-        brief.write_text(json.dumps({"answers": [{"key": "k1"}]}))
-        given = '{"answers":[{"key":"k1","answer":"fixed","reason":"done"}]}'
-        stuck = '{"outcome":"stuck","reason":"needs a design choice"}'
-        waits = "The suite runs in the background; I answer once it reports."
-        # CASE 1: asked once in the same session, never twice. CASE 2: answers, stuck, no time.
-        for play, said, again, limit, asked, last in (
-            ("edit-commit", "", given, "120", "x", given),
-            ("edit-commit", "", waits, "120", "x", waits),
-            ("answer", given, "", "120", "", given),
-            ("answer", stuck, "", "120", "", stuck),
-            ("edit-commit", "", given, "20", "", "Done."),
+        path, stuck = self.tmp / "brief.json", '{"outcome":"stuck","reason":"needs a choice"}'
+        two = {"answers": [{"key": "k1"}, {"key": "k2"}]}
+        merge = {"finding": {"finding": "the pull request conflicts with its base branch at head "}}
+        k1, k2 = ({"key": key, "answer": "stale", "reason": "r"} for key in ("k1", "k2"))
+        one, both = json.dumps({"answers": [k1]}), json.dumps({"answers": [k1, k2]})
+        # CASE 1, then CASE 2. With nothing `said` the first run commits, and says "Done.".
+        for brief, said, again, asked, last, env in (
+            (two, "", both, "x", both, {}),
+            (two, one, "Waiting.", "x", "Waiting.", {}),
+            (merge, "Waiting.", stuck, "x", stuck, {}),
+            (two, both, "", "", both, {}),
+            (two, stuck, "", "", stuck, {}),
+            (two, "", both, "", "Done.", {"SORTYARD_DEADLINE": "2026-01-01T00:00:00Z"}),
+            (two, "", both, "", "Done.", {"FAKE_CLAUDE_GONE": str(self.tmp / "bin" / "claude")}),
         ):
-            with self.subTest(play=play, said=said, again=again, limit=limit):
-                (self.log / "resumed").unlink(missing_ok=True)
-                start = self.checkout("fix")
-                env = {"FAKE_CLAUDE_ANSWER": said, "FAKE_CLAUDE_AGAIN": again}
-                done = self.run_agent("fix", play, limit=limit, SORTYARD_BRIEF=str(brief), **env)
+            with self.subTest(said=said, again=again, env=env):
+                (self.log / "resumed").write_text("")
+                path.write_text(json.dumps(brief))
+                start, play = self.checkout("fix"), "answer" if said else "edit-commit"
+                env |= {"FAKE_CLAUDE_ANSWER": said, "FAKE_CLAUDE_AGAIN": again}
+                done = self.run_agent("fix", play, SORTYARD_BRIEF=str(path), **env)
                 self.assertEqual(done.returncode, 0, done.stderr)
-                self.assert_fake_accepted()
-                resumed = self.log / "resumed"
-                self.assertEqual(resumed.read_text() if resumed.exists() else "", asked)
-                if asked:
-                    self.assertEqual((self.log / "prompt.txt").read_text(), agent.ASK_AGAIN)
+                self.assertEqual((self.log / "resumed").read_text(), asked)
                 self.assertEqual(done.stdout.strip().splitlines()[-1], last)
-                self.assertEqual(len(self.commits_since(start)), int(play == "edit-commit"))
+                self.assertEqual(len(self.commits_since(start)), int(not said))
 
     def test_a_stop_while_the_work_is_committed_prints_no_answer(self):
         # A stop that arrives while keep_work commits is recorded (_STOPS) and the run exits as

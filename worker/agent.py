@@ -145,12 +145,8 @@ sys.path[:] = [
     if entry and pathlib.Path(entry).resolve() != pathlib.Path.cwd().resolve()
 ]
 from sortyard.providers import MODEL_CREDENTIAL_ENV  # noqa: E402  (the path is checked first)
-from sortyard.services.worker import (  # noqa: E402  (the path is checked first)
-    AttestedOutput,
-    _by_key,
-    _said,
-    _stuck,
-)
+from sortyard.services import worker as reader  # noqa: E402  (the path is checked first)
+from sortyard.services.worker import AttestedOutput  # noqa: E402  (the path is checked first)
 
 TOKEN_ENV = MODEL_CREDENTIAL_ENV[0]  # "CLAUDE_CODE_OAUTH_TOKEN"
 # The review runs on Codex (owner intent I74): the model, the effort, and the login, a ChatGPT
@@ -486,7 +482,6 @@ ASK_AGAIN = (
     "Nothing runs any more and nobody will wake you: run what is still needed in the foreground, "
     "and end with what the brief asks for."
 )
-ASK_LEFT = 60.0  # seconds of the limit that must be left to ask
 # Every command Claude Code's Bash tool starts runs through this program (CLAUDE_CODE_SHELL_PREFIX):
 # in a Landlock domain the agent processes are outside of (sandbox.py, SORTYARD-195).
 SANDBOX = "/usr/local/bin/estate-sandbox"
@@ -1520,17 +1515,23 @@ def _stopped(echo: Any) -> None:
             echo.stop()
 
 
-def answered(status: int, result: Mapping[str, Any] | None) -> str | None:
-    """The answer of a run that ended well, else None."""
-    said = None if status or not result or result.get("is_error") else result.get("result")
-    return said if isinstance(said, str) else None
+def answers(result: Any) -> bool:
+    return bool(result) and not result.get("is_error") and isinstance(result.get("result"), str)
+
+
+def time_left(limit: float, began: float) -> float:
+    """Seconds left of the limit, and to the deadline the worker published (R6)."""
+    left = limit - (time.monotonic() - began)
+    with contextlib.suppress(ValueError, TypeError):  # none given
+        until = datetime.fromisoformat(os.environ.get(reader.DEADLINE_ENV, ""))
+        left = min(left, (until - datetime.now(UTC)).total_seconds())
+    return left
 
 
 def run_claude(prompt: str, model: str, limit: float, fix: bool = False, lacks: Any = None) -> str:
     """Claude Code's answer to `prompt`, or AgentError. Never runs without a time limit. A fix
-    is told how to reproduce CI here (CI_SERVICES_NOTE, and PROC_NOTE where it applies). An
-    answer that `lacks` its result is asked for once more (ASK_AGAIN) in what is left of the
-    limit; when that run fails, the first answer stands, so its work is not lost (R5)."""
+    is told how to reproduce CI here (CI_SERVICES_NOTE, and PROC_NOTE where it applies).
+    An answer that `lacks` its result is asked for once more; if that fails, the first stands."""
     binary = os.environ.get("ESTATE_AGENT_CLAUDE") or "claude"
     argv = [binary, *CLAUDE_ARGS, *(("--model", model) if model else ())]
     home = agent_home()
@@ -1542,7 +1543,7 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False, lacks: 
     prompt = "\n\n".join([prompt.rstrip(), *notes]) + "\n"
     began = time.monotonic()
     progress, tokens, settled, result = Progress(began), Tokens(), Settled(), None
-    first, asked = "", False
+    first = ""
     try:
         status, said, complained = run_attested(
             "Claude Code",
@@ -1556,22 +1557,23 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False, lacks: 
             settled=settled,
         )
         result = settled.last()
-        text, session = answered(status, result), (result or {}).get("session_id")
-        left = limit - (time.monotonic() - began)
-        may_ask = lacks and text is not None and isinstance(session, str) and left >= ASK_LEFT
-        if may_ask and not _STOPS["signum"] and lacks(text):
-            asked = True
-            progress.say("ended without what its brief asks for: asked once more")
-            progress._ended = None  # its commands are timed again
-            tokens.write(b"\n")  # the first run's last line may have no line feed
-            again = Settled()
-            resume = [*argv, "--resume", session]
-            code, _, more = run_attested(
-                "Claude Code", resume, env, ASK_AGAIN, left, home, progress, tokens, again
-            )
-            complained += more
-            if answered(code, again.last()) is not None:
-                first, result = f"{text}\n\n", again.last()
+        try:
+            may_ask = lacks and not status and answers(result) and lacks(result["result"])
+            if may_ask and (left := time_left(limit, began)) > 0 and not _STOPS["signum"]:
+                progress.say("ended without what its brief asks for: asked once more")
+                progress._ended = None  # its commands are timed again
+                tokens.write(b"\n")  # the first run's last line may have no line feed
+                again, resume = Settled(), [*argv, "--resume", result["session_id"]]
+                code, _, more = run_attested(
+                    "Claude Code", resume, env, ASK_AGAIN, left, home, progress, tokens, again
+                )
+                complained += more
+                if not code and answers(again.last()):
+                    first, result = result["result"] + "\n\n", again.last()
+        except Exception as error:
+            if isinstance(error, (TimeLimit, Stopped, Outlived)) or descendants():
+                raise
+            complained += f"\nestate-agent: not asked once more: {error}"
     finally:
         # The servers estate-ci-services started were killed with the rest of the tree; their
         # clusters go too, however the run ended.
@@ -1581,9 +1583,8 @@ def run_claude(prompt: str, model: str, limit: float, fix: bool = False, lacks: 
         # However it ended (at its limit too): what was seen of the run, for the job's span.
         # Nothing here may change how the run ends (R5).
         try:
-            # A result event speaks of its own run alone: of two, the counts seen are kept.
-            ran = time.monotonic() - began
-            found = progress.stats(None if asked else result, ran) | tokens.total()
+            own = None if first else result  # of two runs, the last result knows only its own
+            found = progress.stats(own, time.monotonic() - began) | tokens.total()
             progress.say(
                 f"ended: {found['tool_calls']} tool calls, {found['compactions']} compactions"
             )
@@ -1844,24 +1845,28 @@ def holds_credential(start: str, head: str) -> bool:
 
 
 def lacks_result(mode: str, start: str, answer: str) -> bool:
-    """Whether a build or a fix ended without the result its brief (the worker's, SORTYARD_BRIEF)
-    asks for, the answer read as the worker reads it: a fix's answers to the findings handed to
-    it; a commit, or for failed checks an answer; a build's commit, an earlier build's included.
-    A stuck and a missing dependency are results, and so is a plain fix that changed nothing."""
+    """Whether a build or a fix ended without what its brief asks for, as the worker reads it: an
+    answer to every finding or failed check, or the commit. A plain fix may change nothing."""
     try:
         brief = json.loads(pathlib.Path(os.environ.get(BRIEF_ENV) or "").read_bytes())
     except (OSError, ValueError):
         return False
-    if not isinstance(brief, Mapping) or _stuck(answer) or _said(answer, "missing-dependency"):
+    if reader._stuck(answer) or reader._said(answer, "missing-dependency"):
         return False
-    asks = mode == "build" or brief.get("answers") or brief.get("unrelated")
-    if not asks or _by_key(_said(answer, "answers", stray_braces=True)):
-        return False
-    if mode == "fix" and brief.get("answers"):
-        return True
     seal_git()  # git runs here after Claude Code
     since = f"refs/remotes/origin/{brief.get('base')}" if mode == "build" else start
-    return git("rev-list", "--count", f"{since}..HEAD", check=False) == "0"
+    committed = git("rev-list", "--count", f"{since}..HEAD", check=False) != "0"
+    if mode == "build":
+        return not committed
+    left_out = [f":(exclude,glob)**/{name}/**" for name in LEFT_OUT]  # as in `keep_work`
+    changed = committed or git("status", "--porcelain", "--", ".", *left_out) != ""
+    found = reader._fixed_result(brief, answer, start, changed)
+    if found := found or (not committed and reader._unrelated_result(brief, answer, start)):
+        return "-" in found["answers"]["codes"].split(",")
+    from sortyard.lane.github import CONFLICTED, NO_RUN  # here: it loads the workflow engine
+
+    said = str((brief.get("finding") or {}).get("finding"))
+    return not committed and (bool(brief.get("unrelated")) or said.startswith((CONFLICTED, NO_RUN)))
 
 
 def work(mode: str, brief: str, model: str, limit: float) -> int:
@@ -1874,8 +1879,8 @@ def work(mode: str, brief: str, model: str, limit: float) -> int:
     keep_git()
     stopped: AgentError | None = None
     try:
-        lacks = lambda said: lacks_result(mode, start, said)  # noqa: E731
-        answer = run_claude(brief, model, limit, fix=mode == "fix", lacks=lacks)
+        again = lambda said: lacks_result(mode, start, said)  # noqa: E731
+        answer = run_claude(brief, model, limit, fix=mode == "fix", lacks=again)
     except (TimeLimit, Stopped) as error:
         # Stopped before it ended: what it did is kept all the same, committed on the branch
         # for the worker to push and the next build to continue from (sortyard SY-DEC-037).
