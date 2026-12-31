@@ -50,7 +50,7 @@ routes); its screens; serving the bundle; the design for the concierge.
   the frame reads nothing for it ([`canRead`](../../../console/src/shell/session.ts)).
 - **Home** ([`Home`](../../../console/src/home/Home.tsx), `/console/`), live since the rework's fourth
   change: a fixed screen that only reads, over all the projects the person may read, whatever the
-  picker says, but for the project `canary`: it shows only when it is picked. It has four parts, in
+  picker says, but for the project `canary`: it shows only when it is picked, and is gone as soon as it is not. It has four parts, in
   this order, each loading and failing alone ("Could not read …" with Retry; what an earlier read
   answered stays, with its age). All need `listItemProjects`, and a project it counts nothing for is
   not read:
@@ -63,16 +63,19 @@ routes); its screens; serving the bundle; the design for the concierge.
     not owned by a person), each a link to its item, with how long its step has gone on and how long
     the item has in all (since its first stay, `listItemRuns`).
   - **Next:** the first five of the queue (`getProjectQueue`: what the scheduler owns, or has no state
-    yet), by title and project: what waits on no other item first, then the longest there. The
+    yet), by title and project, each project's in the order its queue has them. Between projects, the
+    first that waits on no open item goes first, then the one longest there. The
     scheduler also puts an urgent item, and one that others wait on, before the rest: that order is
     in no read. Backlog entries not yet admitted are not in it.
-  - **Merged:** the last ten merges of the last 90 days, by title, project and when, each with a link
-    to its item and one to its pull request (`getItemThroughput` says which items merged, `listRuns`
-    when, `getItem` the pull request). The number of the last 7 UTC days leads to
+  - **Merged:** the last ten merges, however long ago, by title, project and when, each with a link
+    to its item and one to its pull request (`getItemThroughput` says which items merged in the last 90
+    days and `getItemTimeline` whether one that ended before them did, `listRuns` when, `getItem` the
+    pull request). The number of the last 7 UTC days (with none, "See all that was merged") leads to
     [`MergedPage`](../../../console/src/home/MergedPage.tsx) (`/console/v/-/home/merged`; one
     project's is at `home/merged/<project>`): that number day by day, and every item that ended in
     those days: "Merged" for one the number counts and "Ended without a merge" for any other,
     whatever its table names that state. An item that ended after the number was computed is not listed.
+    Below them are the merges before those days, ten at a time ("Show older").
   - A role the API refuses these reads is told so, and nothing is read. A subscription that stopped
     working is in the frame's banner, not on Home.
 - **The Inbox** ([`Inbox`](../../../console/src/inbox/Inbox.tsx), `/console/inbox`), live since the

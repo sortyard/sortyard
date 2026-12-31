@@ -24,7 +24,7 @@ const isOldView = (s: string[]): boolean => OLD_VIEWS.has(s[0]) || (s[0] === "bo
 export type ItemTab = "timeline" | "log" | "ask";
 export const itemPath = (id: string, tab: ItemTab = "timeline"): string =>
   `/console/${ITEM_ROUTE}/${encodeURIComponent(id)}${tab === "timeline" ? "" : `/${tab}`}`;
-/** What was merged in the last days, under Home, in every project; one project's is at `/<project>` under it. */
+/** What was merged, under Home, in every project; one project's is at `/<project>` under it. */
 export const mergedPath = (): string => `${screenPath("overview")}/${MERGED}`;
 /** One item's ask, under the Inbox. */
 export const askPath = (id: string): string => `${screenPath("inbox")}/${encodeURIComponent(id)}`;

@@ -1,8 +1,9 @@
 // What Home reads by project: listRuns (what runs now, and when what ended did), getProjectQueue (what
-// is next) and getItemThroughput (what was merged). Of the few items shown, listItemRuns says how long
-// one has gone on and getItem which pull request it was merged by.
+// is next) and getItemThroughput (what was merged; getItemTimeline says it of an item that ended before
+// the days that read covers). Of the few items shown, listItemRuns says how long one has gone on and
+// getItem which pull request it was merged by.
 import { workspacePath } from "../inbox/asks";
-import { getItem, listItemRuns } from "../items/api";
+import { getItem, getItemTimeline, listItemRuns } from "../items/api";
 import { pullOf } from "../items/pull";
 import { Unauthorized, apiGet, type ItemProject } from "../shell/session";
 
@@ -10,8 +11,8 @@ export const RUNNING_SHOWN = 5;
 export const NEXT_SHOWN = 5;
 export const MERGED_SHOWN = 10;
 export const MERGED_DAYS = 7;
-/** How far back the last merges are looked for: the most getItemThroughput answers. */
-export const MERGED_WITHIN = 90;
+/** The most days getItemThroughput answers for. */
+const COUNTED_DAYS = 90;
 /** The project whose items only prove an install: on Home it shows when it is picked. */
 const CANARY = "canary";
 /** How many projects are read at once. */
@@ -35,7 +36,12 @@ interface RunsPage {
 /** The projects Home is about, given the one picked ("" for none): picking narrows nothing else. */
 export const onHome = (projects: ItemProject[], picked: string): ItemProject[] => projects.filter((p) => p.project_id !== CANARY || picked === CANARY);
 
-export async function eachProject<T>(projects: ItemProject[], read: (p: ItemProject) => Promise<T>): Promise<T[]> {
+/** Whose answers a read over these projects has: another workspace's, or those with or without the
+ * canary, are never shown in their place. */
+export const readOf = (workspaceId: string, projects: ItemProject[] | null): string =>
+  `${workspaceId} ${projects?.some((p) => p.project_id === CANARY) ?? false}`;
+
+export async function eachProject<P, T>(projects: P[], read: (p: P) => Promise<T>): Promise<T[]> {
   const answers: T[] = [];
   let next = 0;
   const reader = async () => {
@@ -49,14 +55,15 @@ export async function eachProject<T>(projects: ItemProject[], read: (p: ItemProj
 }
 
 const working = (p: ItemProject): number => p.counts.work ?? 0;
-const withEnded = (projects: ItemProject[]): ItemProject[] => projects.filter((p) => (p.counts.terminal ?? 0) > 0);
+/** The projects in which an item has ended. */
+export const withEnded = (projects: ItemProject[]): string[] => projects.filter((p) => (p.counts.terminal ?? 0) > 0).map((p) => p.project_id);
 
 /** The current stay of each item of a project, the newest first, read page by page as they are taken.
  * An ended item's last stay is one too. */
-async function* openStays(workspaceId: string, project: string, since?: string): AsyncGenerator<OpenRun> {
+async function* openStays(workspaceId: string, project: string): AsyncGenerator<OpenRun> {
   let cursor: string | null = null;
   do {
-    const query = new URLSearchParams({ project_id: project, open: "true", ...(since === undefined ? {} : { since }), limit: String(PAGE), ...(cursor === null ? {} : { cursor }) });
+    const query = new URLSearchParams({ project_id: project, open: "true", limit: String(PAGE), ...(cursor === null ? {} : { cursor }) });
     const page: RunsPage = await apiGet(`${workspacePath(workspaceId)}/runs?${query}`);
     for (const r of page.items) yield { ...r, project };
     cursor = page.next_cursor;
@@ -105,55 +112,116 @@ interface QueueRow extends Omit<Queued, "project"> {
   owner: string | null;
   age_seconds: number;
   blocked_by: string[];
+  /** Those of `blocked_by` that ended without a merge. */
+  ended_blockers: Record<string, string>;
 }
 
-/** The first of the queue: what waits on no other item before what does, then the longest there. The
- * read has every open item: one is in the queue while the scheduler owns it, or before its first run. */
+/** The first of the queue. Each project's items keep the order its queue has them in: no time in the
+ * read says it. Between projects, one that waits on no open item goes first, then the one longest there.
+ * The read has every open item: one is in the queue while the scheduler owns it, or before its first run. */
 export async function readNext(workspaceId: string, projects: ItemProject[]): Promise<Queued[]> {
   const queues = await eachProject(projects.filter((p) => (p.counts.queue ?? 0) > 0), async (p) => {
     const { items } = await apiGet<{ items: QueueRow[] }>(`${workspacePath(workspaceId)}/projects/${encodeURIComponent(p.project_id)}/queue`);
     return items.filter((i) => i.state === null || i.owner === "scheduler").map((i) => ({ ...i, project: p.project_id }));
   });
-  const waits = (i: QueueRow) => Number(i.blocked_by.length > 0);
-  return queues.flat().sort((a, b) => waits(a) - waits(b) || b.age_seconds - a.age_seconds).slice(0, NEXT_SHOWN);
+  const waits = (i: QueueRow) => Number(i.blocked_by.some((id) => !Object.hasOwn(i.ended_blockers, id)));
+  const next: Queued[] = [];
+  while (next.length < NEXT_SHOWN) {
+    const [first] = queues.filter((q) => q.length > 0).sort(([a], [b]) => waits(a) - waits(b) || b.age_seconds - a.age_seconds);
+    if (first === undefined) break;
+    next.push(...first.splice(0, 1));
+  }
+  return next;
 }
 
 export const openItems = (p: ItemProject): number => Object.entries(p.counts).reduce((n, [kind, count]) => (kind === "terminal" ? n : n + count), 0);
 
 interface Throughput {
   window_start: string;
-  window: { merged: number };
+  /** Each UTC day of the window, the oldest first. */
   daily: { date: string; merged: number }[];
   /** Each item that ended in the window, and whether it is one of its merges. */
   ended: { item_id: string; merged: boolean }[];
 }
-const readThroughput = (workspaceId: string, project: string, days: number): Promise<Throughput> =>
-  apiGet(`${workspacePath(workspaceId)}/item-throughput?${new URLSearchParams({ project_id: project, days: String(days) })}`);
+
+/** An item that ended, and whether by a merge. */
+export interface Ended extends OpenRun {
+  merged: boolean;
+}
+
+/** Those known to have merged or not, by workspace and item: that never changes once an item ended. */
+const known = new Map<string, boolean>();
+/** Whether an item that ended was merged, by its own ledger: a state's name does not say it. */
+async function wasMerged(workspaceId: string, item: string): Promise<boolean> {
+  const key = `${workspaceId} ${item}`;
+  const before = known.get(key);
+  if (before !== undefined) return before;
+  const { items } = await getItemTimeline(workspaceId, item);
+  const merged = items.some((e) => (e.facts?.lifecycle as { kind?: unknown } | null | undefined)?.kind === "merged");
+  known.set(key, merged);
+  return merged;
+}
+
+type EndedStay = OpenRun & { merged: boolean | null };
+
+/** What ended in one project, the newest first. `merged` is null for what ended before the days the
+ * read counted. An item that ended after that read is in no number, so it is left out. */
+async function* endedStays(workspaceId: string, project: string, { window_start, ended }: Throughput): AsyncGenerator<EndedStay, undefined> {
+  const counted = new Map(ended.map((i) => [i.item_id, i.merged]));
+  const seen = new Set<string>();
+  for await (const r of openStays(workspaceId, project)) {
+    if (r.state_kind !== "terminal" || seen.has(r.item_id)) continue;
+    seen.add(r.item_id);
+    const merged = counted.get(r.item_id) ?? null;
+    if (merged !== null || Date.parse(r.entered_at) < Date.parse(window_start)) yield { ...r, merged };
+  }
+}
+
+/** The merges of the last MERGED_DAYS days by UTC day, the newest first, and all that ended in the
+ * projects, however long ago, the newest first and read only as far as it is taken. */
+async function readEnded(workspaceId: string, projects: string[]): Promise<{ days: Throughput["daily"]; ended: AsyncGenerator<Ended> }> {
+  const found = await eachProject(projects, async (project) => {
+    const counted: Throughput = await apiGet(`${workspacePath(workspaceId)}/item-throughput?${new URLSearchParams({ project_id: project, days: String(COUNTED_DAYS) })}`);
+    const stays = endedStays(workspaceId, project, counted);
+    return { daily: counted.daily.slice(-MERGED_DAYS), stays, head: (await stays.next()).value };
+  });
+  const days = new Map<string, number>();
+  for (const d of found.flatMap((f) => f.daily)) days.set(d.date, (days.get(d.date) ?? 0) + d.merged);
+
+  async function* ended(): AsyncGenerator<Ended> {
+    for (;;) {
+      const some: EndedStay[] = [];
+      while (some.length < AT_ONCE) {
+        const [first] = found.flatMap((f) => (f.head ? [{ of: f, head: f.head }] : [])).sort((a, b) => newestFirst(a.head, b.head));
+        if (first === undefined) break;
+        some.push(first.head);
+        first.of.head = (await first.of.stays.next()).value;
+      }
+      if (some.length === 0) return;
+      yield* await Promise.all(some.map(async (r) => ({ ...r, merged: r.merged ?? (await wasMerged(workspaceId, r.item_id)) })));
+    }
+  }
+  return { days: [...days].map(([date, merged]) => ({ date, merged })).sort((a, b) => b.date.localeCompare(a.date)), ended: ended() };
+}
+const inAll = (days: Throughput["daily"]): number => days.reduce((n, d) => n + d.merged, 0);
 
 export interface Merged {
   /** How many were merged in the last MERGED_DAYS days, today included. */
   lately: number;
-  /** The last ones, the newest first. */
+  /** The last ones, however long ago, the newest first. */
   last: (OpenRun & { pull: ReturnType<typeof pullOf> })[];
 }
 
 /** The last merges of all the projects together, each with its pull request, and how many the last days had. */
 export async function readMerged(workspaceId: string, projects: ItemProject[]): Promise<Merged> {
-  const found = await eachProject(withEnded(projects), async ({ project_id }) => {
-    const { window_start, daily, ended } = await readThroughput(workspaceId, project_id, MERGED_WITHIN);
-    const merged = new Set(ended.filter((i) => i.merged).map((i) => i.item_id));
-    const wanted = Math.min(MERGED_SHOWN, merged.size);
-    const last = new Map<string, OpenRun>();
-    if (wanted > 0)
-      for await (const r of openStays(workspaceId, project_id, window_start)) {
-        if (r.state_kind === "terminal" && merged.has(r.item_id) && !last.has(r.item_id)) last.set(r.item_id, r);
-        if (last.size >= wanted) break;
-      }
-    return { lately: daily.slice(-MERGED_DAYS).reduce((n, d) => n + d.merged, 0), last: [...last.values()] };
-  });
-  const last = found.flatMap((f) => f.last).sort(newestFirst).slice(0, MERGED_SHOWN);
+  const { days, ended } = await readEnded(workspaceId, withEnded(projects));
+  const last: OpenRun[] = [];
+  for await (const r of ended) {
+    if (r.merged) last.push(r);
+    if (last.length >= MERGED_SHOWN) break;
+  }
   return {
-    lately: found.reduce((n, f) => n + f.lately, 0),
+    lately: inAll(days),
     last: await Promise.all(
       last.map(async (r) => {
         const item = await orNull(getItem(workspaceId, r.item_id));
@@ -163,36 +231,29 @@ export async function readMerged(workspaceId: string, projects: ItemProject[]): 
   };
 }
 
-export interface ProjectMerges {
+export interface Merges {
+  /** How many were merged in the last MERGED_DAYS days: the same number as Home's. */
   merged: number;
-  /** Each UTC day of the window, the newest first. */
+  /** Each of those UTC days, the newest first. */
   days: { date: string; merged: number }[];
-  /** The items that ended in the window, the newest first; `merged` ones are those the number counts. */
-  ended: (OpenRun & { merged: boolean })[];
+  /** The items that ended in those days, the newest first; `merged` ones are those the number counts. */
+  ended: Ended[];
+  /** The merges before those days, the newest first, as many as were asked for. */
+  earlier: Ended[];
+  /** There are more of them. */
+  more: boolean;
 }
 
-/** One project's merges, by the same read as Home's number, and the items that read saw end. It says
- * which of them it counted: which names of an adopted table mean merged is known to the API alone.
- * An item that ended after it is not in the number, so it is not listed either. */
-export async function readProjectMerges(workspaceId: string, project: string): Promise<ProjectMerges> {
-  const { window, window_start, daily, ended: counted } = await readThroughput(workspaceId, project, MERGED_DAYS);
-  const merged = new Map(counted.map((i) => [i.item_id, i.merged]));
-  const ended = new Map<string, ProjectMerges["ended"][number]>();
-  for await (const r of openStays(workspaceId, project, window_start)) {
-    const isMerged = merged.get(r.item_id);
-    if (r.state_kind === "terminal" && isMerged !== undefined && !ended.has(r.item_id)) ended.set(r.item_id, { ...r, merged: isMerged });
+/** The merges of the projects together: those of the last days, and `wanted` of the ones before. */
+export async function readMerges(workspaceId: string, projects: string[], wanted: number): Promise<Merges> {
+  const { days, ended: all } = await readEnded(workspaceId, projects);
+  const first = days.at(-1)?.date ?? "";
+  const ended: Ended[] = [];
+  const earlier: Ended[] = [];
+  for await (const r of all) {
+    if (new Date(r.entered_at).toISOString().slice(0, 10) >= first) ended.push(r);
+    else if (r.merged) earlier.push(r);
+    if (earlier.length > wanted) break;
   }
-  return { merged: window.merged, days: [...daily].reverse(), ended: [...ended.values()] };
-}
-
-/** The merges of all the projects together. */
-export async function readMerges(workspaceId: string, projects: ItemProject[]): Promise<ProjectMerges> {
-  const all = await eachProject(withEnded(projects), (p) => readProjectMerges(workspaceId, p.project_id));
-  const days = new Map<string, number>();
-  for (const d of all.flatMap((m) => m.days)) days.set(d.date, (days.get(d.date) ?? 0) + d.merged);
-  return {
-    merged: all.reduce((n, m) => n + m.merged, 0),
-    days: [...days].map(([date, merged]) => ({ date, merged })).sort((a, b) => b.date.localeCompare(a.date)),
-    ended: all.flatMap((m) => m.ended).sort(newestFirst),
-  };
+  return { merged: inAll(days), days, ended, earlier: earlier.slice(0, wanted), more: earlier.length > wanted };
 }

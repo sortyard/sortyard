@@ -111,7 +111,8 @@ export function useRead<T>(read: (() => Promise<T>) | null, key: string, turn: u
   }, [key, turn, read === null]);
 }
 
-/** A read's latest answer, which stays when a later read fails; `failed` is why the last one did. */
+/** A read's latest answer, which stays when a later read fails; `failed` is why the last one did.
+ * What was read for another `key` is never shown for this one, not even until this one's answers. */
 export interface Kept<T> {
   value: T | null;
   at: number | null;
@@ -121,11 +122,14 @@ export interface Kept<T> {
 }
 const NOT_KEPT = { value: null, at: null, failed: null };
 export function useKeptRead<T>(read: (() => Promise<T>) | null, key: string, turn: unknown): Kept<T> {
-  const [kept, setKept] = useState<Omit<Kept<T>, "retry">>(NOT_KEPT);
+  type Answer = Omit<Kept<T>, "retry">;
+  const [held, setHeld] = useState<{ key: string; answer: Answer }>({ key, answer: NOT_KEPT });
+  const kept = held.key === key ? held.answer : NOT_KEPT;
+  const setKept = (next: (k: Answer) => Answer) => setHeld((h) => ({ key, answer: next(h.key === key ? h.answer : NOT_KEPT) }));
   const [attempt, setAttempt] = useState(0);
   useRead(read, `${key} ${attempt}`, turn, (r) => {
-    if (r === null) setKept(NOT_KEPT);
-    else if ("value" in r) setKept({ value: r.value, at: Date.now(), failed: null });
+    if (r === null) setKept(() => NOT_KEPT);
+    else if ("value" in r) setKept(() => ({ value: r.value, at: Date.now(), failed: null }));
     else if (!(r.error instanceof Unauthorized)) setKept((k) => ({ ...k, failed: r.error }));
   });
   const retry = () => {

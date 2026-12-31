@@ -14,7 +14,7 @@ import { PageLink } from "../shell/NotFound";
 import { askPath, everyAskPath, itemPath, mergedPath } from "../shell/routes";
 import { canRead, type ItemProject, type Session } from "../shell/session";
 import { duration, relativeTime, stateWords } from "../words";
-import { MERGED_DAYS, MERGED_WITHIN, RUNNING_SHOWN, readMerged, readNext, readRunning, type Merged } from "./reads";
+import { MERGED_DAYS, RUNNING_SHOWN, readMerged, readNext, readOf, readRunning, type Merged } from "./reads";
 
 const WAITING_SHOWN = 3;
 export const QUIET = "text-sm text-slate-600 dark:text-slate-300";
@@ -101,9 +101,10 @@ function Parts({ session, asks, projects, projectsFailed, onRetryProjects, onOpe
   const now = useNow();
   const ws = session.workspace_id;
   // The projects are read with each turn of the frame, and these with them.
-  const running = useKeptRead(projects && (() => readRunning(ws, projects)), ws, projects);
-  const next = useKeptRead(projects && (() => readNext(ws, projects)), ws, projects);
-  const merged = useKeptRead(projects && (() => readMerged(ws, projects)), ws, projects);
+  const of = readOf(ws, projects);
+  const running = useKeptRead(projects && (() => readRunning(ws, projects)), of, projects);
+  const next = useKeptRead(projects && (() => readNext(ws, projects)), of, projects);
+  const merged = useKeptRead(projects && (() => readMerged(ws, projects)), of, projects);
   const ofProjects = <T,>(read: Kept<T>) => byProject(read, projectsFailed, onRetryProjects);
 
   // A viewer is never asked: like their Inbox, the card has every ask.
@@ -189,7 +190,7 @@ function Parts({ session, asks, projects, projectsFailed, onRetryProjects, onOpe
       <ReadCard title="Merged" what="what was merged" read={ofProjects(merged)}>
         {({ lately, last }) => (
           <>
-            {last.length === 0 && <p>Nothing was merged in the last {MERGED_WITHIN} days.</p>}
+            {last.length === 0 && <p>Nothing was merged yet.</p>}
             {last.length > 0 && (
               <ul className="flex flex-col gap-2">
                 {last.map((r) => (
@@ -197,9 +198,9 @@ function Parts({ session, asks, projects, projectsFailed, onRetryProjects, onOpe
                 ))}
               </ul>
             )}
-            {lately > 0 && (
+            {(lately > 0 || last.length > 0) && (
               <PageLink path={mergedPath()} onOpen={onOpen}>
-                {lately} merged in the last {MERGED_DAYS} days
+                {lately > 0 ? `${lately} merged in the last ${MERGED_DAYS} days` : "See all that was merged"}
               </PageLink>
             )}
           </>
