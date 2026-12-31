@@ -1,9 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Time } from "../components/ui/time";
 import { cn } from "../lib";
 import type { Subscription } from "../settings/subscriptions-api";
 import { exactTime } from "../words";
-import type { Drain } from "./frame-reads";
 import type { Session } from "./session";
 
 /** How long before a session's end the console says so. */
@@ -27,9 +25,8 @@ function Banner({ red = false, children }: { red?: boolean; children: ReactNode 
 }
 
 /** What a person must know on every screen. A read that has not answered shows nothing. */
-export function Banners({ session, drain, subscriptions, onSubscriptions }: {
+export function Banners({ session, subscriptions, onSubscriptions }: {
   session: Session;
-  drain: Drain | null;
   subscriptions: Subscription[] | null;
   /** Opens Settings > Subscriptions; absent for a person who is not offered it. */
   onSubscriptions?: () => void;
@@ -50,13 +47,6 @@ export function Banners({ session, drain, subscriptions, onSubscriptions }: {
       {session.on_behalf_of && <Banner red>{`Break-glass session as ${session.role}, for ${session.on_behalf_of.id}`}</Banner>}
       {/* NaN (an end that cannot be read) compares false: nothing is claimed. */}
       {ends - now <= EXPIRING_MS && <Banner>{`Your session ends at ${exactTime(new Date(ends))}. Sign in again to go on after that.`}</Banner>}
-      {drain?.drained === true && (
-        <Banner>
-          Sortyard is drained: running work finishes and no new work starts.
-          {drain.reason && ` Reason: ${drain.reason}`}
-          {drain.started_at && <> (<Time at={drain.started_at} />)</>}
-        </Banner>
-      )}
       {stopped.map((s) => (
         <Banner key={s.key}>
           {s.text}

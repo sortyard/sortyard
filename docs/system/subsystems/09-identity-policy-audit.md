@@ -344,7 +344,7 @@ rules; a change only by a person's own session (an operator or break-glass token
 - **SORTYARD-319** `sy-session-cutover` (Backlog): human operator tokens are still accepted, and
   sessions still map onto the §7 roles ([`SESSION_ROLES`](../../../src/sortyard/api/auth.py#L627)).
 - **SORTYARD-312** `sy-usage-identity` (Backlog): usage attributed to principal and acting
-  identity. **SORTYARD-290** `sy-operator-drain` (Backlog): an audited drain.
+  identity.
 - **Gaps in audit coverage:** reads other than the four are not audited; starting and revoking a
   browser session leave no audit entry (no `store.record` call in
   [`start_session`](../../../src/sortyard/principals.py#L1150),

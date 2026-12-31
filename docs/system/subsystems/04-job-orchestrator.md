@@ -263,7 +263,7 @@ written to the Plane board.
   [`engine.yaml`](../../../charts/sortyard/templates/engine.yaml#L291)); anything in the cluster that reaches
   the Service can start and signal workflows ([`workflow-engine.md`](../../decisions/workflow-engine.md), "Gaps").
 - One engine replica and one kernel replica; no standing test of a server restart.
-- No drain or pause: SORTYARD-290 `sy-operator-drain` (Backlog).
+- No drain or pause.
 - No budget gate before dispatch: SORTYARD-309 (Backlog), see [budget and capacity](11-budget-and-capacity.md).
 - A kernel restart between Helm's ConfigMap and Deployment updates can pair a Job with the
   other release's worker: SORTYARD-291 (Backlog).

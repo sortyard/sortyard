@@ -430,13 +430,6 @@ notify:
     limits:
       memory: 256Mi
 
-drain:
-  # The operator drain (startDrain; sy-operator-drain). Off: startDrain answers 409
-  # drain_disabled. A stay the drain held records a history a kernel from before the drain cannot
-  # replay, and such a kernel does not read sortyard.drain, so turn it on in a later install than
-  # the first one that has the drain: then an automatic rollback goes back to a release with it.
-  enabled: false
-
 mergeGate:
   # The merge gate's routes (sy-refusal-after-findings-waive, R9): a fix's head no review saw is
   # sent from its checks straight to a review, and a head with findings to a person. Off: items

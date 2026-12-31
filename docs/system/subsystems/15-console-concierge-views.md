@@ -202,7 +202,7 @@ holds the registry and the schema equal.
   - Findings, eval runs and decisions are still classic views, linked above the screen.
 - **Banners** ([`Banners`](../../../console/src/shell/Banners.tsx)): a break-glass session (its role
   and the person it is for, `on_behalf_of` of `getSession`), a session within 15 minutes of its
-  end, a drained workspace (`getDrain`), and a subscription that expired or could not be refreshed
+  end, and a subscription that expired or could not be refreshed
   (`listSubscriptions`).
 - **The frame's reads** ([`frame-reads.ts`](../../../console/src/shell/frame-reads.ts)) run again
   when `streamEvents` says something changed (at most every 10 seconds) and every minute, while the

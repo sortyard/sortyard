@@ -5,7 +5,6 @@
  "getDefaultDefinition": "/v1/workspaces/{workspace_id}/definitions/{kind}/default",
  "getDefinitionVersion": "/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}",
  "getDefinitionVersionOutcomes": "/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}/outcomes",
- "getDrain": "/v1/workspaces/{workspace_id}/drain",
  "getEffectiveDefinition": "/v1/workspaces/{workspace_id}/definitions/{kind}",
  "getEval": "/v1/workspaces/{workspace_id}/evals/{eval_id}",
  "getEvalRun": "/v1/workspaces/{workspace_id}/eval-runs/{eval_run_id}",

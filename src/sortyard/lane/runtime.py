@@ -83,7 +83,7 @@ from typing import Any
 import psycopg
 
 from sortyard.engine import Engine, Registry
-from sortyard.kernel import admission, asks, command_ref, drain, states
+from sortyard.kernel import admission, asks, command_ref, states
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, Lane
 from sortyard.kernel.item import (
@@ -155,7 +155,7 @@ from sortyard.lane.github import (
     refused,
 )
 from sortyard.lane.joblog import READ_CAP, LogCollector, Mask
-from sortyard.lane.jobs import DISPATCH_LABEL, RUNNING, DeleteRefused, Jobs, JobsError
+from sortyard.lane.jobs import DeleteRefused, Jobs, JobsError
 from sortyard.lane.traces import JobTraces, Metrics, Spans, TraceExporter
 from sortyard.lane.withdrawn import PullCloser
 from sortyard.lane.worker import (
@@ -313,8 +313,6 @@ class Runtime:
     exporter: TraceExporter | None = None
     #: Closes the open pull request a withdrawn item left, with the reason (12-08 trial).
     closer: PullCloser | None = None
-    #: Whether each drained workspace is quiet (sy-operator-drain), once per observer pass.
-    watch: drain.Watch | None = None
     #: Gives back the grants whose window has ended (sy-escalated-slot-grace), once a pass.
     sweep: Callable[[], None] | None = None
     #: The commit a ref names in a repository: what admission asks for a command item
@@ -332,8 +330,6 @@ class Runtime:
         ticks: list[Callable[[], Any]] = []
         if self.sweep is not None:
             ticks.append(self.sweep)
-        if self.watch is not None:
-            ticks.append(self.watch.run_pass)
 
         def tick() -> None:
             failed: Exception | None = None
@@ -419,12 +415,6 @@ def build(
     project agent layer when they compose it (sy-project-agent-layer); none: no Job gets it."""
     items, gaps = Items(connect), PgGapRegistry(connect)
     push = PushAdapter(github)  # the pull request of a pushed head (sy-branch-reuse-after-merge)
-    # An operator drain in a workspace (sortyard.kernel.drain): no new worker Job there.
-    paused = drain.in_force(connect)
-    # Held around every worker Job's create (the launcher's and the planner's probes): refused
-    # while a drain is in force, and serialized with startDrain, so a start that returned is
-    # the dispatch boundary.
-    gate = drain.gate(connect)
 
     def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
         return lanes[spec.lane]  # the lane file: a dependency set's only source (audit S2)
@@ -564,7 +554,6 @@ def build(
             tenant, item, dispatch, job, status
         ),
         collected=lambda tenant, item, dispatch, job: log_collected(tenant, item, dispatch, job),
-        gate=gate,
         write_spec=write_spec,
         write_design=write_design,
         write_deliverable=write_deliverable,
@@ -612,7 +601,6 @@ def build(
                 config,
                 credentials,
                 choose=lambda tenant: launcher.choice(tenant, BUILD),
-                gate=gate,
             ),
             **probes,
         },
@@ -782,12 +770,7 @@ def build(
             waited = {k: detail[k] for k in ("head", "base_head") if k in detail}
             return {"outcome": "operational", "detail": {BASE_GREEN: waited}}
         if detail.get("need") != DEPENDENCY:
-            if paused(str(stay["tenant"])):  # its probes are Jobs: none while drained
-                return drain.held() if dispatched else None
-            try:
-                return preflight.wait(stay if dispatched else {**stay, "action": None})
-            except drain.Drained:  # a drain started since the read: its probe Job not made
-                return drain.held() if dispatched else None
+            return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
     def collecting(look: Look) -> Look:
@@ -815,8 +798,7 @@ def build(
         return observe_external_merge(github, to, to.branch_of(item), head, checked)
 
     looks: dict[str, Look] = {
-        # No slot is granted while drained: queued items keep their places (their usual order).
-        SCHEDULER_OWNER: drain.waiting(scheduler, paused),
+        SCHEDULER_OWNER: scheduler,
         NEED_OWNER: waiting,
         # A worker Job's outcome is given only once the Job has ended (JOB_ENDED): one the
         # item's table does not take for the state then ends the stay as a failure.
@@ -837,10 +819,9 @@ def build(
         PERSON_OWNER: manual_merge,
     }
     owners: dict[str, Owner] = {
-        SCHEDULER_OWNER: drain.waiting(scheduler, paused),
-        # The planner's probes are Jobs: held while drained.
-        **{name: drain.holding(owner, paused) for name, owner in preflight.owners().items()},
-        CHECKER_OWNER: drain.holding(preflight.check, paused),
+        SCHEDULER_OWNER: scheduler,
+        **preflight.owners(),
+        CHECKER_OWNER: preflight.check,
         # The owner's dispatch too, so a linked gap does not end the CI wait; with its action.
         NEED_OWNER: lambda stay: waiting(stay, dispatched=True),
         **launcher.owners(),
@@ -849,18 +830,6 @@ def build(
         PERSON_OWNER: lambda call: None,
     }
 
-    def moving(owner: Owner) -> Owner:
-        """`owner`, its call's deadline saved on the stay's run first when the stay was held by
-        a drain (`drain.extend`): what the runs API shows and the observer reads is the moved
-        deadline of the dispatch the owner makes."""
-
-        def moved(call: Payload) -> Any:
-            drain.extend(connect, call)
-            return owner(call)
-
-        return moved
-
-    owners = {name: moving(owner) for name, owner in owners.items()}
     ledger = Ledger(connect)
 
     def bound(tenant: str, item: str, transition: Payload) -> Payload:
@@ -1152,34 +1121,6 @@ def build(
             return False
         return JobLogs(connect).collected(tenant, item, dispatch, job)
 
-    def job_state(tenant: str, item: str, name: str) -> str | None:
-        """A Job of the item as a drain's look reads it: active (not ended), collecting (ended,
-        and its outcome not taken yet, or not yet audited and its log read to its end by the
-        collector), or None (done, gone). It reads only: it collects nothing."""
-        status = jobs.status(name)
-        if status is None:
-            return None
-        if status.phase == RUNNING:
-            return "active"
-        labels = (jobs.get(name) or {}).get("metadata", {}).get("labels") or {}
-        number = str(labels.get(DISPATCH_LABEL, ""))
-        dispatch = int(number) if number.isdigit() else None
-        if dispatch is not None and items.stay_open(tenant, item, dispatch):
-            return "collecting"
-        # Collected only on the evidence the collector (or a sweep) writes once the Job's final
-        # push, report and use were audited and its log read to its end (`drained` on its kept
-        # log): read, never written, here, so this look takes no part in collection (R4).
-        if collector is not None and (
-            dispatch is None or name not in JobLogs(connect).state(tenant, item, dispatch).drained
-        ):
-            return "collecting"
-        return None
-
-    watch = drain.Watch(
-        connect,
-        lambda tenant, item: jobs.earlier(worker.item_label(tenant, item), 2**31),
-        job_state,
-    )
     closer = PullCloser(github, connect, mask)  # the reason published through the redaction
     return Runtime(
         owners,
@@ -1192,7 +1133,6 @@ def build(
         collector,
         exporter,
         closer,
-        watch,
         scheduler.sweep,
         repository.commit_of,
     )

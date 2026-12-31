@@ -25,7 +25,6 @@
    "project_id"
   ],
   "getDeploymentConfig": [],
-  "getDrain": [],
   "getEffectiveDefinition": [
    "project_id"
   ],
@@ -8283,91 +8282,6 @@
          "application/json": {
           "schema": {
            "$ref": "#/components/schemas/DefinitionOutcomes"
-          }
-         }
-        },
-        "description": "OK"
-       }
-      }
-     }
-    },
-    "/v1/workspaces/{workspace_id}/drain": {
-     "get": {
-      "operationId": "getDrain",
-      "responses": {
-       "200": {
-        "content": {
-         "application/json": {
-          "schema": {
-           "additionalProperties": false,
-           "properties": {
-            "checked_at": {
-             "description": "When the kernel last looked, since the drain started; null when it has not.",
-             "format": "date-time",
-             "type": [
-              "string",
-              "null"
-             ]
-            },
-            "drained": {
-             "description": "Whether a drain is in force in the workspace.",
-             "type": "boolean"
-            },
-            "jobs": {
-             "description": "The worker Jobs of the workspace not done yet, as the kernel last looked.",
-             "items": {
-              "additionalProperties": false,
-              "properties": {
-               "item": {
-                "$ref": "common.schema.json#/$defs/id"
-               },
-               "job": {
-                "description": "The Job's name.",
-                "type": "string"
-               },
-               "state": {
-                "description": "active: not ended; collecting: ended, and its outcome not taken or its log not read to its end yet.",
-                "enum": [
-                 "active",
-                 "collecting"
-                ],
-                "type": "string"
-               }
-              },
-              "required": [
-               "job",
-               "item",
-               "state"
-              ],
-              "type": "object"
-             },
-             "type": "array"
-            },
-            "quiet": {
-             "description": "While drained: true once the kernel looked after the drain started and found no worker Job active and none being collected; false otherwise (not looked yet included). null when no drain is in force.",
-             "type": [
-              "boolean",
-              "null"
-             ]
-            },
-            "reason": {
-             "type": "string"
-            },
-            "started_at": {
-             "format": "date-time",
-             "type": "string"
-            },
-            "started_by": {
-             "description": "Who started it: the actor, with the role the token carried.",
-             "type": "object"
-            }
-           },
-           "required": [
-            "drained",
-            "quiet",
-            "jobs"
-           ],
-           "type": "object"
           }
          }
         },

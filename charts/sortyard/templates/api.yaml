@@ -116,12 +116,6 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
-            {{- if .Values.drain.enabled }}
-            # The operator drain may be started (sortyard.api.drain): on only once the release an
-            # automatic rollback would go back to has the drain too.
-            - name: SORTYARD_DRAIN_ENABLED
-              value: "true"
-            {{- end }}
             {{- if (.Values.mergeGate | default dict).routes }}
             # Items start with the merge gate's routes (sortyard.kernel.item.MERGE_GATE_ENV): on
             # only once the release an automatic rollback would go back to has the gate too.

@@ -25,7 +25,6 @@ from sortyard.api import auth, credentials, events, handlers, permissions, signi
 from sortyard.api import budgets as _budgets  # noqa: F401  (registers its handlers)
 from sortyard.api import connections as _connections  # noqa: F401  (registers its handlers)
 from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
-from sortyard.api import drain as _drain  # noqa: F401  (registers its handlers)
 from sortyard.api import evals as _evals  # noqa: F401  (registers its handlers)
 from sortyard.api import members as _members  # noqa: F401  (registers its handlers)
 from sortyard.api import model_credentials as _model_credentials  # noqa: F401  (registers its handlers)
@@ -319,7 +318,7 @@ _BODY_REQUIRED = {
     "createAdhocJob",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
     "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition", "setPersonalCredential",
-    "updateStageCredentialSetting", "updateItemCredentialSetting", "startDrain", "resumeDrain",
+    "updateStageCredentialSetting", "updateItemCredentialSetting",
     "createEval", "proposeEvalVersion", "createEvalRun", "saveView", "putConnection",
     "putBudget", "changeMemberRole", "createViewRequest",
     "startAddressBinding", "setNotifyPreferences", "recordDeliveryOutcome",

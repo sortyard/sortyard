@@ -1,6 +1,7 @@
 """The item workflow as it ran before the merge gate's routes (R9): a frozen copy.
 
-Copied unchanged (but for this docstring) from src/sortyard/kernel/item.py at commit 5496dcb8,
+Copied unchanged (but for this docstring, and the operator drain's hold, which no recorded
+history entered, taken out with the drain) from src/sortyard/kernel/item.py at commit 5496dcb8,
 the release before 0017a5a4 (#376) and the one a rollback from it goes back to.
 tests/test_merge_gate_rollback.py replays histories recorded under the current code with it, as
 a rollback to that release would.
@@ -16,7 +17,6 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
-from sortyard.kernel import drain
 from sortyard.kernel import policy as policies
 from sortyard.kernel.states import (
     ASKED,
@@ -934,29 +934,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         elif not repeated:
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
-                held_from, held_for = ctx.now(), timedelta(0)
-                while drain.is_held(reply):
-                    # An operator drain holds the dispatch (sortyard.kernel.drain): the stay
-                    # waits for resume, then asks its owner again. The stage timer is paused
-                    # until a reply that is not held: the deadline moves on by all the time
-                    # held, the owner's asks included, which run with no limit armed (a kernel
-                    # slow to serve one is not a limit passing). The call says so (`MOVED`), so
-                    # the moved deadline is saved on the run. Only a held reply leads here, and
-                    # no release before the drain gave one, so earlier items replay alike.
-                    with suppress(TimeoutError):
-                        await ctx.wait_signal(drain.RESUME_SIGNAL, timeout=drain.LOOK_AGAIN)
-                    if deadline is not None:
-                        now = ctx.now()
-                        deadline += now - held_from
-                        held_for += now - held_from
-                        held_from, left = now, deadline - now
-                        call = {
-                            **call,
-                            "limit_seconds": left.total_seconds(),
-                            "deadline": deadline.isoformat(),
-                            drain.MOVED: held_for.total_seconds(),
-                        }
-                    reply = await ctx.step(OWNER_STEP, call)
             except (LimitPassed, StepFailed) as error:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:

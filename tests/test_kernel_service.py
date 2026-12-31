@@ -322,8 +322,8 @@ def test_the_decision_policy_answers_what_a_rule_covers_and_nothing_else() -> No
     answered by its limit (below), then a person's answers by role (D3), and answers nothing
     else.
     A file that cannot be read in full is refused."""
-    # 3, and D3's: 13 answers an operator, 15 an admin; and the drain's start and resume, for each
-    assert len(policy.shipped().rules) == 35
+    # 3, and D3's: 13 answers an operator, 15 an admin
+    assert len(policy.shipped().rules) == 31
     assert policy.shipped().decide({"state": "building", "cause": "limit"}) is None
     loaded = policy.load(
         """

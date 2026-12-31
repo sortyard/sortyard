@@ -51,8 +51,7 @@ polls every open stay for its outcome.
 
 ## Built versus vision
 
-- **No drain or pause switch.** Nothing stops new dispatches while letting running work finish
-  (SORTYARD-290 `sy-operator-drain`).
+- **No drain or pause switch.** Nothing stops new dispatches while letting running work finish.
 - **No budget gate.** The scheduler does not look at spend (see [15](15-budget-and-capacity.md)).
 - **Installs are outside.** An item's workflow ends at `merged`; following `main` and installing
   is the estate follower ([Operations](../operations.md#the-follower-and-pins)), not this repo.
@@ -71,5 +70,5 @@ R4: a merged or withdrawn item's Jobs are collected before its end is recorded, 
 
 - SY-DEC-007 ([`workflow-engine.md`](../../decisions/workflow-engine.md)), SY-DEC-009, SY-DEC-016,
   SY-DEC-017, SY-DEC-019, SY-DEC-021, SY-DEC-031, SY-DEC-040 (held-first ranking), SY-DEC-044.
-- Board: SORTYARD-290 `sy-operator-drain`, SORTYARD-293 `sy-install-as-merge`, SORTYARD-291
+- Board: SORTYARD-293 `sy-install-as-merge`, SORTYARD-291
   `sy-worker-from-kernel-release`, SORTYARD-334 `sy-job-definitions-triggers`.
