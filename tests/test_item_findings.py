@@ -440,7 +440,9 @@ def test_a_change_not_through_review_in_two_rounds_is_closed_and_one_press_start
                 await drive(w, service, lambda: w.states()["ITEM-3"] == "building", "the next one")
                 pull = w.repo.pull_of(w.branch("ITEM-1"))
                 await drive(w, service, lambda: not pull.open, "its pull request closed")
-                assert not pull.merged and pull.comments == [
+                # Beside the comment of its reviews (sortyard.services.review_comment).
+                closing = [c for c in pull.comments if "**Sortyard reviewed" not in c]
+                assert not pull.merged and closing == [
                     "Sortyard closed this pull request: the change did not get through review in"
                     " its fix rounds. The branch is kept."
                 ]

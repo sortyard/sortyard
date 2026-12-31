@@ -3,9 +3,9 @@
 `GitHub` is the port: mint an installation token scoped to one repository with named permissions and
 revoke one, find and open the pull request of a branch, read the required checks of a base branch
 and the check runs of a head commit, update a pull request branch, merge with the head commit
-matched, add, edit and find a comment, read a commit's parents and whether a commit is on a branch, and list, create and delete
-refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web token signed with
-`cryptography`: SY-DEC-008).
+matched, add, edit and find a comment, read a commit's parents and whether a commit is on a
+branch, and list, create and delete refs. `HttpGitHub` is the real client
+(standard library HTTP, the App's JSON web token signed with `cryptography`: SY-DEC-008).
 
 Built on the port:
 
