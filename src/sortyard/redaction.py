@@ -28,11 +28,19 @@ _WORD = rf"(?:\b|{_ESCAPED})"
 # The same for a run of name or token characters, which starts only where the run does.
 _TOKEN_RUN = rf"(?:(?<![A-Za-z0-9_-])|{_ESCAPED})"
 _NAME_RUN = rf"(?:(?<![A-Za-z0-9_.-])|{_ESCAPED})"
+# The label a credential follows: a scheme, or a name with its `=` or `:`.
+_SCHEME = r"(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
+_AUTHORIZATION = r"authorization\b[\"']?\s*+[:=]"
+_NAMED = (
+    r"(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
+    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]"
+)
 # And a value ends where the next line begins: one that ran on over the escape would take the
 # next line's label (`Bearer`) with it and leave that line's credential bare. An escape between
-# a name and its value is a gap, as the newline it stands for is. (JSON in JSON doubles the
-# backslash, so a run of them is one.)
-_GAP = r"(?:\s|\\++(?-i:[abfnrtv]))*+"
+# a name and its value is a gap, as the newline it stands for is, unless a label of its own
+# follows it. (JSON in JSON doubles the backslash, so a run of them is one.)
+_ESCAPE = r"\\++(?-i:[abfnrtv])"
+_GAP = rf"(?:\s|{_ESCAPE}(?!\s*+(?:{_SCHEME}|{_AUTHORIZATION}|{_NAMED})))"
 _BARE = r"(?:[^\s\"',;&\\]|\\++(?!(?-i:[abfnrtv])))++"
 _CREDENTIAL_TEXT = re.compile(
     _WORD
@@ -43,17 +51,10 @@ _CREDENTIAL_TEXT = re.compile(
     re.DOTALL,
 )
 _CREDENTIAL_PAIR = re.compile(
-    r"(?i)("
-    + _WORD
-    + r"authorization\b[\"']?\s*+[:=]"
-    + _GAP
-    + r"[\"']?(?:(?:bearer|basic|token)\s+)?"
-    r"|" + _WORD + r"(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
-    r"|"
-    + _NAME_RUN
-    + r"(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
-    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]" + _GAP + r")"
-    r"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|" + _BARE + r")"
+    rf"(?i)({_WORD}{_AUTHORIZATION}{_GAP}*+[\"']?(?:(?:bearer|basic|token){_GAP}++)?"
+    rf"|{_WORD}{_SCHEME}"
+    rf"|{_NAME_RUN}{_NAMED}{_GAP}*+)"
+    rf"(?!\*\*\*)(\"[^\"]*+\"?|'[^']*+'?|{_BARE})"
 )
 # A key naming a credential: its value is masked whatever it is.
 _CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)

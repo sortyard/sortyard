@@ -4229,6 +4229,20 @@ class Launcher:
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
 
+    def _checks_masked(self, call: Payload) -> Payload:
+        """`call` with what its brief quotes of a check's output (the earlier rounds', and the
+        failed check's its fix is for) through the one redaction (R7), before any of it is
+        rendered or kept beside the Job: a first launch and a failover both come through here."""
+        if self._mask is None:
+            return call
+        made = dict(call)
+        if made.get("history"):
+            made["history"] = self._mask(list(made["history"]))
+        if isinstance(detail := made.get("detail"), Mapping):
+            said = {"output", CHECK_LOG, FLAT_LOGS[CHECK_LOG]} & detail.keys()
+            made["detail"] = {**detail, **{key: self._mask(detail[key]) for key in said}}
+        return made
+
     def _ci_read(self, tenant: str, item: str) -> dict[str, Any]:
         """The fix brief's CI section: what `CiAdapter.head_failures` read, masked whole by the
         one redaction other brief data goes through, and only then capped (`ci_section`), so no
@@ -4378,6 +4392,7 @@ class Launcher:
         # This attempt's own start key, which its credential-use record is sealed with: kept on
         # the Job's choice (an annotation the pod cannot read) and given to clone and push only.
         chosen = {**chosen, START_KEY: tokens.token_hex(32)}
+        call = self._checks_masked(call)
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         if PROJECT_AGENT_KEY not in chosen:  # composed once; a failover keeps the first's
             chosen[PROJECT_AGENT_KEY] = self._project_agent(tenant, item, MODES[state])

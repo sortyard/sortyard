@@ -24,10 +24,12 @@ import pytest
 from sortyard import redaction
 from sortyard.api import handlers
 from sortyard.kernel.ledger import Ledger
+from sortyard.lane.worker import BRIEF_KEY, job_name
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
 from tests.test_job_log import STAY, collector, launched
+from tests.test_lane_worker import TENANT, call, world
 from tests.verify_table import verify_table
 
 GHP = "ghp_" + "Z" * 36
@@ -183,15 +185,16 @@ def test_a_quoted_or_keyed_credential_is_masked_whole() -> None:
 
 
 @requires_postgres
-def test_the_log_of_an_item_serves_no_credential_after_an_escaped_newline(api: Api) -> None:
+def test_no_log_or_brief_holds_a_credential_after_an_escaped_newline(api: Api) -> None:
     """A Job prints text in which a newline is a backslash and an `n`: a line of JSON, a finding
     that quotes one (JSON in JSON) and a check's output that was cut and no longer parses. The
-    item's log, read through the API, holds none of the credentials that begin a line there, two
-    `Bearer` lines in a row included, and every ordinary word."""
+    item's log, read through the API, and the brief its fix is given, with that output as the
+    failed check's and as an earlier round's, hold none of the credentials that begin a line
+    there, two `Bearer` lines in a row included, and every ordinary word."""
     jwt = ".".join(["eyJ" + "a" * 12, "b" * 12, "c" * 12])
     said = (
         f"ran:\n{GHP}\n{PAT}\n{AWS}\n{jwt}\nBearer first-{OPAQUE}\nBearer {OPAQUE}\n{DB}\n"
-        f"API_KEY=\n{DB_SECRET}\nnext\ttask\nend"
+        f"API_KEY=\n{DB_SECRET}\nPASSWORD=\nBearer {OPAQUE}\nnext\ttask\nend"
     )
     line = json.dumps({"log": said})
     cut = str({"checks": [{"log": said}]})[:-4]
@@ -206,9 +209,21 @@ def test_the_log_of_an_item_serves_no_credential_after_an_escaped_newline(api: A
     shown = [entry["text"] for entry in read.body["lines"]]
     assert not leaked(shown) and jwt not in str(shown), shown
     assert json.loads(shown[0])["log"].endswith(
-        "\nBearer ***\nBearer ***\nDB_PASSWORD=***\nAPI_KEY=\n***\nnext\ttask\nend"
+        "\nBearer ***\nBearer ***\nDB_PASSWORD=***\nAPI_KEY=\n***\nPASSWORD=\nBearer ***"
+        "\nnext\ttask\nend"
     )
     assert shown[-2:] == ["end", words]  # ordinary words, after an escape too, stay
+
+    red = {"finding": "checks failed: test", "output": cut}
+    rounds = [{"state": "building", "outcome": "built", "head": H, **red}]
+    with world() as w:
+        w.mask = redaction.masked  # as the service hands it in (services/kernel.py)
+        w.launcher().launch(call("ITEM-1", "fixing", 2, detail=red, history=rounds))
+        held = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 2))["data"][BRIEF_KEY]
+    given = json.loads(held)
+    assert not leaked(held) and jwt not in held, held
+    for output in (given["finding"]["output"], given["history"][0]["output"]):
+        assert output == shown[2] and json.dumps(output)[1:-1] in given["text"]
 
 
 @requires_postgres
