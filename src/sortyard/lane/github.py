@@ -3,9 +3,9 @@
 `GitHub` is the port: mint an installation token scoped to one repository with named permissions and
 revoke one, find and open the pull request of a branch, read the required checks of a base branch
 and the check runs of a head commit, update a pull request branch, merge with the head commit
-matched, read a commit's parents and whether a commit is on a branch, and list, create and delete
-refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web token signed with
-`cryptography`: SY-DEC-008).
+matched, add, edit and find a comment, read a commit's parents and whether a commit is on a
+branch, and list, create and delete refs. `HttpGitHub` is the real client
+(standard library HTTP, the App's JSON web token signed with `cryptography`: SY-DEC-008).
 
 Built on the port:
 
@@ -489,8 +489,20 @@ class GitHub(Protocol):
     def pull(self, token: Token, repository: str, number: int) -> Pull:
         """The pull request of that number."""
 
-    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
-        """Add a comment to the pull request (an issue comment)."""
+    def comment(self, token: Token, repository: str, number: int, body: str) -> int:
+        """Add a comment to the pull request (an issue comment); its id."""
+        ...
+
+    def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
+        """Write the whole body of the comment of this id again."""
+
+    def find_comment(
+        self, token: Token, repository: str, number: int, marker: str, known: int | None = None
+    ) -> int | None:
+        """The id of the pull request's comment `known`, when it is still there; else of the
+        first one this App itself made there whose body begins with `marker`. For a comment
+        whose create got no answer, or whose edit was answered as if it were gone."""
+        ...
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         """Close the pull request without merging it; its branch is kept."""
@@ -662,6 +674,7 @@ class HttpGitHub:
         self._sleep, self._retries = sleep, retries
         self._opener = urllib.request.build_opener(_NoRedirect)
         self._installations: dict[str, int] = {}
+        self._logins: dict[str, str] = {}  # the App's own login, by repository (`_login`)
         # The tokens this port minted, the newest `KNOWN_TOKENS`: never in an error or a log.
         self._minted: deque[str] = deque(maxlen=KNOWN_TOKENS)
 
@@ -808,8 +821,12 @@ class HttpGitHub:
         installation = self._installations.get(repository)
         if installation is None:
             path = f"/repos/{repository}/installation"
-            installation = self._read(lambda r: int(r["id"]), "GET", path, app)
+            installation, slug = self._read(
+                lambda r: (int(r["id"]), r.get("app_slug")), "GET", path, app
+            )
             self._installations[repository] = installation
+            if slug:
+                self._logins[repository] = f"{slug}[bot]"
         path = f"/app/installations/{installation}/access_tokens"
         body = {"repositories": [repository.split("/", 1)[1]], "permissions": dict(permissions)}
 
@@ -921,10 +938,49 @@ class HttpGitHub:
     def pull(self, token: Token, repository: str, number: int) -> Pull:
         return self._read(_pull, "GET", f"/repos/{repository}/pulls/{number}", token)
 
-    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
-        self._call(
-            "POST", f"/repos/{repository}/issues/{number}/comments", token.value, {"body": body}
-        )
+    def comment(self, token: Token, repository: str, number: int, body: str) -> int:
+        path = f"/repos/{repository}/issues/{number}/comments"
+        return self._read(lambda r: int(r["id"]), "POST", path, token, body={"body": body})
+
+    def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
+        path = f"/repos/{repository}/issues/comments/{comment}"
+        self._call("PATCH", path, token.value, {"body": body})
+
+    def _login(self, repository: str) -> str:
+        """The login this App comments under on a repository (its slug and `[bot]`), as `token`
+        read it with the installation."""
+        if repository not in self._logins:
+            app, path = Token(self._app_token(), "", {}), f"/repos/{repository}/installation"
+            slug = self._read(lambda r: str(r["app_slug"]), "GET", path, app)
+            self._logins[repository] = f"{slug}[bot]"
+        return self._logins[repository]
+
+    def find_comment(
+        self, token: Token, repository: str, number: int, marker: str, known: int | None = None
+    ) -> int | None:
+        login = self._login(repository)
+
+        def shape(reply: Any) -> tuple[int, list[tuple[int, bool]]]:
+            return len(reply), [
+                (
+                    int(each["id"]),
+                    (each.get("user") or {}).get("login") == login
+                    and str(each.get("body") or "").startswith(marker),
+                )
+                for each in reply
+            ]
+
+        path, page = f"/repos/{repository}/issues/{number}/comments", 1
+        ours: list[int] = []
+        while True:
+            query = {"per_page": 100, "page": page}
+            size, found = self._read(shape, "GET", path, token, query=query)
+            if known is not None and known in [comment for comment, _ in found]:
+                return known
+            ours += [comment for comment, own in found if own]
+            if size < 100 or (ours and known is None):
+                return ours[0] if ours else None
+            page += 1
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         path = f"/repos/{repository}/pulls/{number}"

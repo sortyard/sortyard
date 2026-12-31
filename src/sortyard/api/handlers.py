@@ -2180,7 +2180,9 @@ _ITEM_RUNS = (
     "       OR EXISTS (SELECT 1 FROM sortyard.job_log AS l"
     "         WHERE (l.workspace_id, l.item_id, l.dispatch)"
     "           = (r.workspace_id, r.item_id, r.dispatch)"
-    "         AND (l.lines > 0 OR l.drained <> '{}')) AS job"
+    "         AND (l.lines > 0 OR l.drained <> '{}')) AS job,"
+    "       (SELECT e.doc->'facts'->>'outcome' FROM sortyard.event AS e"
+    "         WHERE e.id = r.event_id) AS outcome"
     " FROM sortyard.item_run AS r WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
 )
 
@@ -2498,7 +2500,7 @@ def list_item_runs(req: Request) -> Reply:
     }
     runs = [
         {
-            **row,
+            **{key: value for key, value in row.items() if key != "outcome"},
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
@@ -2681,10 +2683,26 @@ SETTLED = frozenset({"fixed", "already-fixed", "stale"})  # sortyard.services.wo
 CONFLICTS = re.compile(r"c(\d+)")
 # A fix's `answers.codes` as the worker writes them: one code per finding, by comma.
 ANSWER_TEXT = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
-FINDING_RUNS = (
-    "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
-    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+# `outcome`: what the stay before it ended with, as the ledger recorded the transition (a fixed
+# word of the state table), which alone tells an approval from a head that moved.
+_FINDING_RUNS = (
+    "SELECT r.sequence, r.state, r.from_state, r.cause, r.entered_at, r.left_at, r.dispatch,"
+    "       r.detail, e.doc->'facts'->>'outcome' AS outcome"
+    " FROM sortyard.item_run AS r LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
+    " WHERE r.workspace_id = %s AND r.item_id = %s ORDER BY r.sequence"
 )
+#: The review outcomes that are a verdict (sortyard.kernel.item.VERDICTS), and the states a
+#: verdict leads to on a stay with no recorded outcome.
+APPROVED, VERDICTS = "approved", ("approved", "findings")
+VERDICT_STATES = ("fixing", "merging", "checking-after-fix")
+
+
+def finding_stays(conn: Conn, tenant: str, item: str) -> list[dict[str, Any]]:
+    """An item's stays in order, each detail `redacted`, for `finding_rounds`: the item's
+    findings path (R7) for a reader inside Sortyard, with what getItemFindings reads."""
+    with conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_FINDING_RUNS, (tenant, item)).fetchall()
+    return [{**row, "detail": redacted(row["detail"])} for row in rows]
 
 
 def _kind(found: Any) -> str | None:
@@ -2752,9 +2770,10 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     findings and how many were open after it.
 
     A review round ends a reviewing stay with a verdict: the item goes on to fixing (findings)
-    or merging (approved), or to the decision when the workflow stops a repeat of work already
-    done (no-progress), which keeps the review's findings on that stay. A fix round is the work
-    of the fixing stay those findings went to, followed by its dispatch: a person's request
+    or merging (approved; the checks, on a table that reviews before CI), or to the decision
+    when the workflow stops a repeat of work already done (no-progress), which keeps the
+    review's findings on that stay. A fix round is the work of the fixing stay those findings
+    went to, followed by its dispatch: a person's request
     interrupts a stay without ending the work, and a resume carries it on in a new stay of the
     same dispatch. The fix ends with the first stay its work leaves for by any other cause; its
     answers (SY-DEC-043) are on that stay."""
@@ -2797,7 +2816,14 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             rounds.append(entry)
             handed, fix = None, None
             continue
-        verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
+        # An approval may lead to the checks (a table that reviews before CI), not to the merge.
+        said = row.get("outcome")
+        verdict = row["cause"] == "outcome" and (
+            said in VERDICTS
+            or row["state"] in (VERDICT_STATES if said is None else ("fixing", "merging"))
+        )
+        approved = row["state"] == "merging" or said == APPROVED
+        approved = approved or (said is None and row["state"] == "checking-after-fix")
         # A review of a fix's diff that held findings for a person (rule fix-diff-review).
         held = row["state"] == "decision" and detail.get("rule") == policies.FIX_DIFF_RULE
         verdict = verdict or held
@@ -2808,7 +2834,7 @@ def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         if before["state"] != "reviewing" or not (verdict or kept or row["cause"] == NO_PROGRESS):
             continue
         plain = kept and not verdict and row["cause"] != NO_PROGRESS
-        found = _listed(detail.get("findings")) if row["state"] != "merging" and not plain else []
+        found = _listed(detail.get("findings")) if not approved and not plain else []
         entry = {
             "kind": "verify" if "fixed" in report else "review",
             "sequence": before["sequence"],
@@ -2883,7 +2909,7 @@ def get_item_findings(req: Request) -> Reply:
     findings left open after it: the convergence of its reviews."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        rows = cursor.execute(FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
+        rows = cursor.execute(_FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
     # Read through the one redaction every item read uses (audit S1): the rounds are built
     # from what listItemRuns would serve of each stay, never from more.
     rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])

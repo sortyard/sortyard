@@ -95,7 +95,7 @@ _PATTERNS = {REPOSITORY: _REPOSITORY_NAME, DATA: _PATH, CREDENTIAL: _CREDENTIAL}
 _FORMS = {REPOSITORY: "owner/name", DATA: "an absolute path", CREDENTIAL: "a variable name"}
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"runners", "acceptance"}
+    | {"runners", "acceptance", "review-comment-off"}
     | {"repositories", "secrets", "services", "projects", "bases", "ci", "check-limit", "env"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
@@ -306,6 +306,9 @@ class Lane:
     #: Who runs the test an item's spec names (`acceptance`): with `by-hand` the briefs ask for no
     #: CI run of it (`sortyard.lane.worker.BY_HAND`).
     acceptance: str = ACCEPTANCE_CI
+    #: The projects whose items get no comment of their reviews on their pull requests
+    #: (`review-comment-off`; sortyard.services.review_comment); none named, every one's do.
+    review_comment_off: tuple[str, ...] = ()
 
     def declares(self, need: Need) -> bool:
         if need.kind in IN_WORKER:
@@ -450,6 +453,14 @@ def load(text: str) -> Lane:
     ids = [p if isinstance(p, str) else "" for p in projects] if isinstance(projects, list) else []
     if projects != () and (not ids or len({*ids}) < len(ids) or not all(map(_id, ids))):
         raise _fail("malformed-file", lane, f"projects must be distinct project ids: {projects!r}")
+    quiet = raw.get("review-comment-off", [])  # distinct project ids; left out, none
+    if (
+        not isinstance(quiet, list)
+        or not all(isinstance(p, str) and _id(p) for p in quiet)
+        or len({*quiet}) < len(quiet)
+    ):
+        why = f"review-comment-off must be distinct project ids: {quiet!r}"
+        raise _fail("malformed-file", lane, why)
     bases = raw.get("bases", ())  # when given, distinct branch names, at least one
     names = [b if isinstance(b, str) else "" for b in bases] if isinstance(bases, list) else []
     if bases != () and (not names or len({*names}) < len(names) or not all(map(_branch, names))):
@@ -507,6 +518,7 @@ def load(text: str) -> Lane:
         runners=tuple(runners),
         command_secrets=command_secrets,
         acceptance=acceptance,
+        review_comment_off=tuple(quiet),
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):

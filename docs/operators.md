@@ -99,6 +99,12 @@ kernel:
       claims: '{"id_token": {"amr": {"essential": true}}}'
 ```
 
+The comment Sortyard keeps on each reviewed pull request links to the item's page in the console:
+at `kernel.consoleUrl`, which needs no identity provider; left empty, at `publicUrl`; with neither,
+at the port-forward of the [install guide](install.md#open-the-console)
+(`http://127.0.0.1:8080`). That comment holds counts, states and commit ids, never a word of a
+finding. A project's is turned off in the lane file: `review-comment-off = ["<project id>"]`.
+
 There is no default evidence rule, and none that accepts a sign-in without a second factor
 unless the deployer says so. Google sends `amr` only when "Authentication strength claims" is
 enabled for the client (Google Auth Platform, Settings, Advanced; the app must be in production

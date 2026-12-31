@@ -172,6 +172,13 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     closed = port.find_pull(token, REPO, "sortyard/ITEM-2")
     assert closed is not None and not closed.open and not closed.merged
     assert repo.pull_of("sortyard/ITEM-2").comments == ["withdrawn: the reason"]
+    # The comment of an item's reviews: made once, found by what it begins with, written again.
+    made = port.comment(token, REPO, second.number, "<!-- mark --> one")
+    assert port.find_comment(token, REPO, second.number, "<!-- mark -->") == made
+    assert port.find_comment(token, REPO, second.number, "<!-- other -->") is None
+    port.edit_comment(token, REPO, made, "<!-- mark --> two")
+    assert repo.pull_of("sortyard/ITEM-2").comments[1:] == ["<!-- mark --> two"]
+    assert refused(lambda: port.edit_comment(token, REPO, 999, "x")) == 404
     assert repo.refs.get("refs/heads/sortyard/ITEM-2")
     assert refused(lambda: port.close_pull(token, REPO, opened.number)) == 422  # merged
     assert refused(lambda: port.comment(token, REPO, 999, "x")) == 404

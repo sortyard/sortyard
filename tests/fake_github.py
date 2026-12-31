@@ -88,6 +88,8 @@ NEEDS = {
     "pulls/update": ("pull_requests", "write"),
     # A comment on a pull request takes Issues or Pull requests write; the App asks the latter.
     "issues/create-comment": ("pull_requests", "write"),
+    "issues/update-comment": ("pull_requests", "write"),
+    "issues/list-comments": ("pull_requests", "read"),
     "repos/get-branch": ("contents", "read"),
     "checks/list-for-ref": ("checks", "read"),
     "git/list-matching-refs": ("contents", "read"),
@@ -318,6 +320,8 @@ class FakePull:
     removed: list[tuple[str, str, str]] = field(default_factory=list)
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
+    # Who wrote a comment that is not the App's own, by its place in `comments`.
+    commenters: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -1080,16 +1084,39 @@ class FakeGitHub:
         """A comment on a pull request (an issue number that is one); 404 for any other."""
         pull = self._find(repo, {**params, "pull_number": params["issue_number"]})
         pull.comments.append(str(body["body"]))
-        n = sum(len(p.comments) for p in repo.pulls)
+        return 201, self._comment(repo, pull, len(pull.comments) - 1)
+
+    def _issues_update_comment(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
+    ) -> Any:
+        """The comment of an id, on whichever pull request it is; 404 for an unknown one."""
+        number, place = divmod(int(params["comment_id"]), 1000)
+        pull = self._find(repo, {**params, "pull_number": str(number)})
+        if not 0 < place <= len(pull.comments):
+            raise Refused(404, "Not Found")
+        pull.comments[place - 1] = str(body["body"])
+        return 200, self._comment(repo, pull, place - 1)
+
+    def _issues_list_comments(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        pull = self._find(repo, {**params, "pull_number": params["issue_number"]})
+        size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
+        places = range(len(pull.comments))[(page - 1) * size : page * size]
+        return 200, [self._comment(repo, pull, place) for place in places]
+
+    def _comment(self, repo: FakeRepo, pull: FakePull, place: int) -> dict[str, Any]:
+        """A comment as GitHub shows it; its id names its pull request and its place there."""
+        n = pull.number * 1000 + place + 1
         url = f"{self.url}/repos/{repo.full_name}/issues"
-        return 201, {
+        return {
             "id": n,
             "node_id": f"IC_{n}",
             "url": f"{url}/comments/{n}",
             "html_url": f"https://github.com/{repo.full_name}/pull/{pull.number}#issuecomment-{n}",
             "issue_url": f"{url}/{pull.number}",
-            "body": body["body"],
-            "user": self._user("sortyard[bot]"),
+            "body": pull.comments[place],
+            "user": {**self._user(pull.commenters.get(place, "sortyard[bot]")), "type": "Bot"},
             "created_at": "2026-12-08T00:00:00Z",
             "updated_at": "2026-12-08T00:00:00Z",
             "author_association": "NONE",

@@ -213,6 +213,11 @@ kernel:
   # staging Secret, nothing else.
   signIn:
     image: ""
+  # The origin people open the console at, with or without sign-in through an identity provider
+  # (scheme, host and port; no path): the comment Sortyard keeps on each reviewed pull request
+  # links to the item's page there. Empty: auth.publicUrl below, else http://127.0.0.1:8080, the
+  # port-forward docs/install.md opens the console with.
+  consoleUrl: ""
   # People sign in to the console through an identity provider (src/sortyard/api/signin.py,
   # SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session cookie. On when
   # publicUrl is set: the origin the browser reaches the API at (https; the redirect URI to
