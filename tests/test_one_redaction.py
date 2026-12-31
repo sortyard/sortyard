@@ -24,7 +24,8 @@ import pytest
 from sortyard import redaction
 from sortyard.api import handlers
 from sortyard.kernel.ledger import Ledger
-from sortyard.lane.worker import BRIEF_KEY, job_name
+from sortyard.lane.jobs import BRIEF_KEY
+from sortyard.lane.worker import job_name
 from tests.api_harness import ITEM, WS, Api, running_api
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
