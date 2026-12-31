@@ -21,7 +21,6 @@ import pytest
 from sortyard.engine import Recorded
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import item as current_item
-from sortyard.kernel.item import start_item
 from sortyard.lane.worker import job_name
 from tests import item_pre_job_stats, kernel_db
 from tests.api_harness import WS
@@ -246,7 +245,8 @@ def test_only_the_last_job_of_a_dispatch_gives_its_stay_its_stats() -> None:
 
 
 def test_case_4_a_workflow_started_before_this_change_replays_the_same() -> None:
-    """Built and reviewed under the release before this change, each Job's outcome a signal
+    """Started by the release before this change, with the marks it set (`merge_queue` among
+    them, on every item), and built and reviewed under it, each Job's outcome a signal
     without stats, as that release's observer sent it (the first build's one its state does not
     take, so it was dispatched again). A new worker on the current code replays that history: the
     engine accepts it, no step runs again and no transition is recorded anew or altered."""
@@ -272,7 +272,9 @@ def test_case_4_a_workflow_started_before_this_change_replays_the_same() -> None
                 )
 
             async with serving(engine, fakes, old):
-                identifier = await start_item(engine, "OLD", tenant="acme", table=verify_table())
+                identifier = await old.start_item(
+                    engine, "OLD", tenant="acme", table=verify_table()
+                )
                 await kernel.idle_in(identifier, "building")
                 await job_said("building", "approved")
                 await until(lambda: _calls(fakes, "building"), lambda n: n == 2, "the second build")
