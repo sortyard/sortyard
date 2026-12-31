@@ -95,6 +95,7 @@ INFRASTRUCTURE = {
     "trace_part_sent",
     "metric_part_counted",
     "withdrawn_pull",
+    "review_comment",
     "model_credential",
     "credential_setting",
     "run_binding",

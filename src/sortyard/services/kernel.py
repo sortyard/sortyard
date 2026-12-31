@@ -33,6 +33,10 @@ optional credentials.
                                               (sortyard.services.github_apps); the rest use
                                               the App above
   SORTYARD_GITHUB_API_URL                     (default https://api.github.com)
+  SORTYARD_CONSOLE_URL                        the origin people open the console at; the comment
+                                              of an item's reviews on its pull request links to
+                                              it (sortyard.services.review_comment). Unset: no
+                                              link
   SORTYARD_JOBS_NAMESPACE           required  the namespace worker Jobs run in
   SORTYARD_KUBE_URL                           the Kubernetes API; unset, the pod's own service
   SORTYARD_KUBE_TOKEN_FILE                    account is used (in-cluster). Set, the token
@@ -130,6 +134,7 @@ from sortyard.services.credential_pool import StoreCredentialPool
 from sortyard.services.findings_filed import FindingFiler, source_finding, web_of
 from sortyard.services.flake_registry import StoredFlakes
 from sortyard.services.github_apps import App, Apps, apps_from
+from sortyard.services.review_comment import ReviewCommenter
 
 log = logging.getLogger("sortyard.kernel")
 SERVICE = "sortyard-kernel"  # the service.name of its spans
@@ -324,6 +329,9 @@ class Settings:
     # The workspace the store's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): Jobs
     # never run on a credential the registry holds as personal or as another workspace's.
     credential_workspace: str | None = None
+    # The origin the console is opened at (SORTYARD_CONSOLE_URL), for the links Sortyard
+    # publishes; none: no link.
+    console_url: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -360,6 +368,9 @@ class Settings:
             raise SettingsError("SORTYARD_LANES_DIR holds no lane capability file (*.toml)")
         if interval <= 0:
             raise SettingsError("SORTYARD_OBSERVER_INTERVAL_SECONDS must be above 0")
+        console_url = env.get("SORTYARD_CONSOLE_URL", "").strip().rstrip("/")
+        if console_url and not re.fullmatch(r"https?://[A-Za-z0-9.:\[\]-]+", console_url):
+            raise SettingsError("SORTYARD_CONSOLE_URL is an http(s) origin (no path, no user)")
         proxy = telemetry.proxy_of(env)
         try:  # each error names no URL's user information (telemetry._split)
             telemetry.proxy_host(proxy)
@@ -395,6 +406,7 @@ class Settings:
             otlp_proxy=proxy,
             otlp_metrics_endpoint=otlp_metrics_endpoint,
             credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
+            console_url=console_url or None,
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:
@@ -548,6 +560,12 @@ def finding_filer(settings: Settings) -> FindingFiler:
     return FindingFiler(connect, web_of(settings.github_api_url))
 
 
+def review_commenter(settings: Settings) -> ReviewCommenter:
+    """Writes what an item's reviews found, in counts alone, on its pull request."""
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    return ReviewCommenter(github_apps(settings), connect, settings.lanes, settings.console_url)
+
+
 def assemble(
     settings: Settings,
     tracer: telemetry.Tracer | None = None,
@@ -651,6 +669,8 @@ async def serve(
         tasks.append(asyncio.create_task(runtime.closer.run(settings.interval), name="withdrawn"))
     filer = finding_filer(settings)  # the findings a merged item left open, in its backlog
     tasks.append(asyncio.create_task(filer.run(settings.interval), name="findings-filed"))
+    commenter = review_commenter(settings)  # each item's reviews, in counts, on its pull request
+    tasks.append(asyncio.create_task(commenter.run(settings.interval), name="review-comment"))
     if runtime.collector is not None:
         tasks.append(
             asyncio.create_task(

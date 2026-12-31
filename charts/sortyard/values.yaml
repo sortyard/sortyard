@@ -216,7 +216,8 @@ kernel:
   # People sign in to the console through an identity provider (src/sortyard/api/signin.py,
   # SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session cookie. On when
   # publicUrl is set: the origin the browser reaches the API at (https; the redirect URI to
-  # register at the provider is publicUrl + /v1/auth/callback). `workspace` is the workspace a
+  # register at the provider is publicUrl + /v1/auth/callback; the kernel's
+  # review comment on a pull request links to the item's page there). `workspace` is the workspace a
   # session is in. `provider` names the adapter (SORTYARD_AUTH_PROVIDER; empty: oidc). The
   # generic OIDC adapter's settings are under `oidc`: the issuer, the client id (or the
   # `client-id` key of existingSecret), the client secret (the `client-secret` key of

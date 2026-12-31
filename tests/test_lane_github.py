@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import pathlib
 import random
 import threading
 import time
@@ -54,6 +55,7 @@ from sortyard.lane.github import (
 )
 from sortyard.lane.retry import Policy
 from sortyard.services import check_output
+from sortyard.services import kernel as kernel_service
 from sortyard.services.check_output import (
     CAP,
     ENTRIES,
@@ -66,6 +68,7 @@ from sortyard.services.check_output import (
     field,
 )
 from sortyard.services.check_output import entry as entry_of
+from tests import runtime_harness
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
@@ -2860,3 +2863,67 @@ def test_without_a_merge_queue_the_merge_adapter_keeps_no_queue_state() -> None:
         assert _enqueues(fake) == 0 and items.queue_head(QUEUE_TENANT, "ITEM-1", pull.head) is None
         with opener() as conn:
             assert conn.execute("SELECT count(*) FROM sortyard.merge_queue_head").fetchone() == (0,)
+
+
+@requires_postgres
+def test_a_pull_request_shows_its_reviews_in_one_comment_with_no_word_of_a_finding(
+    tmp_path: pathlib.Path,
+) -> None:
+    """What a pull request's reader sees of its reviews (sy-review-result-on-the-pull): one
+    comment with the counts and a link, edited after each review. GitHub refuses one item's first
+    comment: the item goes on, and its next one is whole."""
+    review = "review-introduce-security-then-approve"  # one other; after the fix, one security
+    actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt", "review": review}
+    items = ("ITEM-1", "ITEM-2")
+
+    async def scenario() -> None:
+        async with runtime_harness.world(tmp_path, adopted=None, actions=actions) as w:
+            # The service's own loop passes once at start; the passes below are the test's.
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = "3600"
+            w.env["SORTYARD_CONSOLE_URL"] = "https://sortyard.example"
+            for item in items:
+                assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
+            commenter = kernel_service.review_commenter(w.settings())
+            service = runtime_harness.Service(w)
+
+            async def until(state: str, held: str) -> None:
+                w.held = {f"{item}:{held}" for item in items}
+                reached = lambda: {w.states()[i] for i in items} == {state}  # noqa: E731
+                await runtime_harness.drive(w, service, reached, f"both items {state}")
+
+            try:
+                await until("fixing", "fix")
+                refused = w.fake.refuse_once("issues/create-comment", 403)
+                await asyncio.to_thread(commenter.run_pass)
+                pulls = {item: w.repo.pull_of(w.branch(item)) for item in items}
+                assert refused() and sorted(len(p.comments) for p in pulls.values()) == [0, 1]
+                item, pull = next((i, p) for i, p in pulls.items() if p.comments)
+                built = pull.head
+                first = f"- Review 1 of {built}: 1 finding (1 other)."
+                link = f"(https://sortyard.example/console/items/{item})"
+                assert first in pull.comments[0] and link in pull.comments[0]
+                assert "Review 2" not in pull.comments[0]
+
+                await until("reviewing", "review")
+                await until("fixing", "fix")
+                await asyncio.to_thread(commenter.run_pass)
+                for item, pull in pulls.items():
+                    (said,) = pull.comments
+                    assert "- Review 1 of " in said and f"/console/items/{item})" in said
+                    second = f"- Review 2 of {pull.head}: 1 finding (1 security); after the fix"
+                    assert f"{second} 1 answered, 1 still open (1 security)." in said
+                    assert "It goes on" in said
+
+                await until("merged", "nothing")
+                await asyncio.to_thread(commenter.run_pass)
+                for pull in pulls.values():
+                    (said,) = pull.comments
+                    assert "no findings; after the fix 1 answered, 0 still open." in said
+                    assert said.count("- Review ") == 3 and "Merged." in said
+                    # Each finding's key, text and file, as the reviewer wrote them.
+                    for word in ("keep-me", "Something", "leak", "token", "fix.txt"):
+                        assert word not in said
+            finally:
+                await service.kill()
+
+    asyncio.run(scenario())

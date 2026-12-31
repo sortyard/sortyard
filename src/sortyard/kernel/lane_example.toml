@@ -53,6 +53,13 @@ runner-pool = "example-runners"
 # The tests and the replica admit items of their own projects on this lane, so it names none.
 # projects = ["example"]
 
+# Optional: the projects, by id, whose pull requests get no comment of their reviews. Every other
+# project's do: one comment on each pull request, with the counts of each review's findings by
+# kind, how many a fix answered and how many are open, whether the item goes on, waits for a
+# person or merged, and a link to it in the console; never a word of a finding. Left out, as
+# here, no project has it off.
+# review-comment-off = ["example"]
+
 # Optional: the only base branches the lane's items may name (an item's base defaults to main).
 # Admission refuses an item on any other base (undeclared-base): merging into another branch
 # could start that branch's own workflows, on runners the lane's runner-pool does not choose.

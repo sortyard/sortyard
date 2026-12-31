@@ -3,7 +3,7 @@
 `GitHub` is the port: mint an installation token scoped to one repository with named permissions and
 revoke one, find and open the pull request of a branch, read the required checks of a base branch
 and the check runs of a head commit, update a pull request branch, merge with the head commit
-matched, read a commit's parents and whether a commit is on a branch, and list, create and delete
+matched, add, edit and find a comment, read a commit's parents and whether a commit is on a branch, and list, create and delete
 refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web token signed with
 `cryptography`: SY-DEC-008).
 
@@ -489,8 +489,17 @@ class GitHub(Protocol):
     def pull(self, token: Token, repository: str, number: int) -> Pull:
         """The pull request of that number."""
 
-    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
-        """Add a comment to the pull request (an issue comment)."""
+    def comment(self, token: Token, repository: str, number: int, body: str) -> int:
+        """Add a comment to the pull request (an issue comment); its id."""
+        ...
+
+    def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
+        """Write the whole body of the comment of this id again."""
+
+    def find_comment(self, token: Token, repository: str, number: int, marker: str) -> int | None:
+        """The id of the first comment an App made on the pull request whose body begins with
+        `marker`: only for a comment whose create got no answer."""
+        ...
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         """Close the pull request without merging it; its branch is kept."""
@@ -921,10 +930,31 @@ class HttpGitHub:
     def pull(self, token: Token, repository: str, number: int) -> Pull:
         return self._read(_pull, "GET", f"/repos/{repository}/pulls/{number}", token)
 
-    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
-        self._call(
-            "POST", f"/repos/{repository}/issues/{number}/comments", token.value, {"body": body}
-        )
+    def comment(self, token: Token, repository: str, number: int, body: str) -> int:
+        path = f"/repos/{repository}/issues/{number}/comments"
+        return self._read(lambda r: int(r["id"]), "POST", path, token, body={"body": body})
+
+    def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
+        path = f"/repos/{repository}/issues/comments/{comment}"
+        self._call("PATCH", path, token.value, {"body": body})
+
+    def find_comment(self, token: Token, repository: str, number: int, marker: str) -> int | None:
+        def shape(reply: Any) -> tuple[int, list[int]]:
+            ours = [
+                int(each["id"])
+                for each in reply
+                if (each.get("user") or {}).get("type") == "Bot"
+                and str(each.get("body") or "").startswith(marker)
+            ]
+            return len(reply), ours
+
+        path, page = f"/repos/{repository}/issues/{number}/comments", 1
+        while True:
+            query = {"per_page": 100, "page": page}
+            size, ours = self._read(shape, "GET", path, token, query=query)
+            if ours or size < 100:
+                return ours[0] if ours else None
+            page += 1
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         path = f"/repos/{repository}/pulls/{number}"

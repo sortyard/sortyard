@@ -168,8 +168,14 @@ class Apps(Generic[C]):
     def pull(self, token: Token, repository: str, number: int) -> Pull:
         return self.of(repository).pull(token, repository, number)
 
-    def comment(self, token: Token, repository: str, number: int, body: str) -> None:
-        self.of(repository).comment(token, repository, number, body)
+    def comment(self, token: Token, repository: str, number: int, body: str) -> int:
+        return self.of(repository).comment(token, repository, number, body)
+
+    def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
+        self.of(repository).edit_comment(token, repository, comment, body)
+
+    def find_comment(self, token: Token, repository: str, number: int, marker: str) -> int | None:
+        return self.of(repository).find_comment(token, repository, number, marker)
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         self.of(repository).close_pull(token, repository, number)

@@ -7276,6 +7276,7 @@
       "in": "path",
       "name": "job_id",
       "schema": {
+       "format": "int64",
        "type": "integer"
       }
      }
@@ -7284,6 +7285,10 @@
      "nullable": true,
      "properties": {
       "enable_debug_logging": {
+       "default": false,
+       "type": "boolean"
+      },
+      "enable_debugger": {
        "default": false,
        "type": "boolean"
       }
@@ -7413,6 +7418,9 @@
        "jobs"
       ],
       "type": "object"
+     },
+     "404": {
+      "$ref": "#/components/schemas/basic-error"
      }
     }
    }
@@ -8116,7 +8124,122 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/issues/comments/{comment_id}": {
+   "patch": {
+    "operationId": "issues/update-comment",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "comment_id",
+      "schema": {
+       "format": "int64",
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": {
+     "properties": {
+      "body": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "body"
+     ],
+     "type": "object"
+    },
+    "requestBodyRequired": true,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/issue-comment"
+     },
+     "422": {
+      "$ref": "#/components/schemas/validation-error"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/issues/{issue_number}/comments": {
+   "get": {
+    "operationId": "issues/list-comments",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "issue_number",
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "since",
+      "schema": {
+       "format": "date-time",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "per_page",
+      "schema": {
+       "default": 30,
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "page",
+      "schema": {
+       "default": 1,
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "items": {
+       "$ref": "#/components/schemas/issue-comment"
+      },
+      "type": "array"
+     },
+     "404": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "410": {
+      "$ref": "#/components/schemas/basic-error"
+     }
+    }
+   },
    "post": {
     "operationId": "issues/create-comment",
     "parameters": [

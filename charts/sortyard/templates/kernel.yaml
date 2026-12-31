@@ -236,6 +236,11 @@ spec:
             - name: SORTYARD_GITHUB_API_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with $k.auth.publicUrl }}
+            # Where people open the console: the review comment on a pull request links there.
+            - name: SORTYARD_CONSOLE_URL
+              value: {{ . | quote }}
+            {{- end }}
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ $workerNamespace | quote }}
             {{- with $k.worker.lessons }}
