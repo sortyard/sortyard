@@ -174,8 +174,10 @@ class Apps(Generic[C]):
     def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
         self.of(repository).edit_comment(token, repository, comment, body)
 
-    def find_comment(self, token: Token, repository: str, number: int, marker: str) -> int | None:
-        return self.of(repository).find_comment(token, repository, number, marker)
+    def find_comment(
+        self, token: Token, repository: str, number: int, marker: str, known: int | None = None
+    ) -> int | None:
+        return self.of(repository).find_comment(token, repository, number, marker, known)
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
         self.of(repository).close_pull(token, repository, number)

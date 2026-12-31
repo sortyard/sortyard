@@ -302,8 +302,13 @@ TOKEN=$(kubectl -n sortyard exec deployment/sortyard-api -- \
 echo "$TOKEN"
 ```
 
-It is a break-glass credential and lasts 12 hours (`--ttl` sets another time). For people to sign in as themselves, set up your
-identity provider ([Signing in to the console](operators.md#signing-in-to-the-console)).
+It is a break-glass credential and lasts 12 hours (`--ttl` sets another time).
+
+Sortyard's comment on each reviewed pull request links to the item in the console, at this address
+until you set another: `kernel.consoleUrl`, the origin you reach the console at.
+
+For people to sign in as themselves, set up your identity provider
+([Signing in to the console](operators.md#signing-in-to-the-console)).
 
 ### Sign in to Claude
 

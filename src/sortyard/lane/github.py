@@ -496,9 +496,12 @@ class GitHub(Protocol):
     def edit_comment(self, token: Token, repository: str, comment: int, body: str) -> None:
         """Write the whole body of the comment of this id again."""
 
-    def find_comment(self, token: Token, repository: str, number: int, marker: str) -> int | None:
-        """The id of the first comment an App made on the pull request whose body begins with
-        `marker`: only for a comment whose create got no answer."""
+    def find_comment(
+        self, token: Token, repository: str, number: int, marker: str, known: int | None = None
+    ) -> int | None:
+        """The id of the pull request's comment `known`, when it is still there; else of the
+        first one this App itself made there whose body begins with `marker`. For a comment
+        whose create got no answer, or whose edit was answered as if it were gone."""
         ...
 
     def close_pull(self, token: Token, repository: str, number: int) -> None:
@@ -671,6 +674,7 @@ class HttpGitHub:
         self._sleep, self._retries = sleep, retries
         self._opener = urllib.request.build_opener(_NoRedirect)
         self._installations: dict[str, int] = {}
+        self._logins: dict[str, str] = {}  # the App's own login, by repository (`_login`)
         # The tokens this port minted, the newest `KNOWN_TOKENS`: never in an error or a log.
         self._minted: deque[str] = deque(maxlen=KNOWN_TOKENS)
 
@@ -817,8 +821,12 @@ class HttpGitHub:
         installation = self._installations.get(repository)
         if installation is None:
             path = f"/repos/{repository}/installation"
-            installation = self._read(lambda r: int(r["id"]), "GET", path, app)
+            installation, slug = self._read(
+                lambda r: (int(r["id"]), r.get("app_slug")), "GET", path, app
+            )
             self._installations[repository] = installation
+            if slug:
+                self._logins[repository] = f"{slug}[bot]"
         path = f"/app/installations/{installation}/access_tokens"
         body = {"repositories": [repository.split("/", 1)[1]], "permissions": dict(permissions)}
 
@@ -938,21 +946,39 @@ class HttpGitHub:
         path = f"/repos/{repository}/issues/comments/{comment}"
         self._call("PATCH", path, token.value, {"body": body})
 
-    def find_comment(self, token: Token, repository: str, number: int, marker: str) -> int | None:
-        def shape(reply: Any) -> tuple[int, list[int]]:
-            ours = [
-                int(each["id"])
+    def _login(self, repository: str) -> str:
+        """The login this App comments under on a repository (its slug and `[bot]`), as `token`
+        read it with the installation."""
+        if repository not in self._logins:
+            app, path = Token(self._app_token(), "", {}), f"/repos/{repository}/installation"
+            slug = self._read(lambda r: str(r["app_slug"]), "GET", path, app)
+            self._logins[repository] = f"{slug}[bot]"
+        return self._logins[repository]
+
+    def find_comment(
+        self, token: Token, repository: str, number: int, marker: str, known: int | None = None
+    ) -> int | None:
+        login = self._login(repository)
+
+        def shape(reply: Any) -> tuple[int, list[tuple[int, bool]]]:
+            return len(reply), [
+                (
+                    int(each["id"]),
+                    (each.get("user") or {}).get("login") == login
+                    and str(each.get("body") or "").startswith(marker),
+                )
                 for each in reply
-                if (each.get("user") or {}).get("type") == "Bot"
-                and str(each.get("body") or "").startswith(marker)
             ]
-            return len(reply), ours
 
         path, page = f"/repos/{repository}/issues/{number}/comments", 1
+        ours: list[int] = []
         while True:
             query = {"per_page": 100, "page": page}
-            size, ours = self._read(shape, "GET", path, token, query=query)
-            if ours or size < 100:
+            size, found = self._read(shape, "GET", path, token, query=query)
+            if known is not None and known in [comment for comment, _ in found]:
+                return known
+            ours += [comment for comment, own in found if own]
+            if size < 100 or (ours and known is None):
                 return ours[0] if ours else None
             page += 1
 

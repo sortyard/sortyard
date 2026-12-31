@@ -236,8 +236,9 @@ spec:
             - name: SORTYARD_GITHUB_API_URL
               value: {{ . | quote }}
             {{- end }}
-            {{- with $k.auth.publicUrl }}
+            {{- with $k.consoleUrl | default $k.auth.publicUrl }}
             # Where people open the console: the review comment on a pull request links there.
+            # Neither set: the kernel's own default, the port-forward of docs/install.md.
             - name: SORTYARD_CONSOLE_URL
               value: {{ . | quote }}
             {{- end }}

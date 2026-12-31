@@ -55,7 +55,6 @@ import secrets
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from sortyard import definitions, redaction
@@ -790,11 +789,7 @@ def source_finding(connect: Connect) -> Callable[[str, str], Mapping[str, Any] |
             if not admitted[0] == mine[0] == theirs[0]:
                 return None  # the same project only
             spec_row = conn.execute(_ADMITTED_SPEC, (tenant, item)).fetchone()
-            with conn.cursor(row_factory=dict_row) as cursor:
-                rows = cursor.execute(handlers.FINDING_RUNS, (tenant, source)).fetchall()
-        rounds = handlers.finding_rounds(
-            [{**row, "detail": handlers.redacted(row["detail"])} for row in rows]
-        )
+            rounds = handlers.finding_rounds(handlers.finding_stays(conn, tenant, source))
 
         def served(each: Mapping[str, Any]) -> dict[str, Any] | None:
             listed = "findings" if each.get("recorded") == "unanswered" else "noticed"

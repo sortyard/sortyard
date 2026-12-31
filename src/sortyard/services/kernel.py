@@ -35,8 +35,9 @@ optional credentials.
   SORTYARD_GITHUB_API_URL                     (default https://api.github.com)
   SORTYARD_CONSOLE_URL                        the origin people open the console at; the comment
                                               of an item's reviews on its pull request links to
-                                              it (sortyard.services.review_comment). Unset: no
-                                              link
+                                              it (sortyard.services.review_comment). Default
+                                              http://127.0.0.1:8080, the port-forward of
+                                              docs/install.md
   SORTYARD_JOBS_NAMESPACE           required  the namespace worker Jobs run in
   SORTYARD_KUBE_URL                           the Kubernetes API; unset, the pod's own service
   SORTYARD_KUBE_TOKEN_FILE                    account is used (in-cluster). Set, the token
@@ -138,6 +139,8 @@ from sortyard.services.review_comment import ReviewCommenter
 
 log = logging.getLogger("sortyard.kernel")
 SERVICE = "sortyard-kernel"  # the service.name of its spans
+#: Where the console is on an install that names no address: the port-forward of docs/install.md.
+CONSOLE_URL = "http://127.0.0.1:8080"
 
 # Seconds one request of the log collector to the cluster may take (I123).
 LOG_TIMEOUT = 5.0
@@ -330,8 +333,8 @@ class Settings:
     # never run on a credential the registry holds as personal or as another workspace's.
     credential_workspace: str | None = None
     # The origin the console is opened at (SORTYARD_CONSOLE_URL), for the links Sortyard
-    # publishes; none: no link.
-    console_url: str | None = None
+    # publishes.
+    console_url: str = CONSOLE_URL
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -406,7 +409,7 @@ class Settings:
             otlp_proxy=proxy,
             otlp_metrics_endpoint=otlp_metrics_endpoint,
             credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
-            console_url=console_url or None,
+            console_url=console_url or CONSOLE_URL,
         )
 
     def jobs(self, timeout: float = 15.0) -> Jobs:

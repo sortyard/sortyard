@@ -320,6 +320,8 @@ class FakePull:
     removed: list[tuple[str, str, str]] = field(default_factory=list)
     updates: int = 0  # update-branch calls GitHub carried out
     comments: list[str] = field(default_factory=list)  # the bodies of its comments, in order
+    # Who wrote a comment that is not the App's own, by its place in `comments`.
+    commenters: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -1114,7 +1116,7 @@ class FakeGitHub:
             "html_url": f"https://github.com/{repo.full_name}/pull/{pull.number}#issuecomment-{n}",
             "issue_url": f"{url}/{pull.number}",
             "body": pull.comments[place],
-            "user": {**self._user("sortyard[bot]"), "type": "Bot"},
+            "user": {**self._user(pull.commenters.get(place, "sortyard[bot]")), "type": "Bot"},
             "created_at": "2026-12-08T00:00:00Z",
             "updated_at": "2026-12-08T00:00:00Z",
             "author_association": "NONE",
