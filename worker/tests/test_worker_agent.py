@@ -1343,7 +1343,13 @@ class Review(Case):
 
     def test_with_a_claude_login_alone_claude_code_reviews(self):
         self.checkout("review")
-        alone = {"CODEX_AUTH_JSON": "", "FAKE_CLAUDE_ANSWER": self.APPROVE}
+        # Holds that the editing tools are off; the rest is the strict stand-in's, as for a build.
+        (self.tmp / "bin" / "claude").write_text(
+            f"#!{sys.executable}\nimport os, sys\nassert 'CODEX_AUTH_JSON' not in os.environ\n"
+            "assert sys.argv[11:14] == ['Edit', 'Write', 'NotebookEdit']\ndel sys.argv[11:14]\n"
+            f"os.execv(sys.executable, [sys.executable, {str(FAKE)!r}, *sys.argv[1:]])\n"
+        )
+        alone = dict(CODEX_AUTH_JSON="", FAKE_CLAUDE_ANSWER=self.APPROVE, FAKE_CLAUDE_MODE="work")
         for args in ((), ("--model", "opus")):  # the lane's own login, or a provider template's
             done = self.run_agent(
                 "review", "answer", *args, FAKE_CLAUDE_MODEL="".join(args[1:]), **alone
