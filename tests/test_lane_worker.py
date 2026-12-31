@@ -4163,9 +4163,11 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
 ) -> None:
     """A person changes an item's spec while its build runs: the first build's Job is given a
     deadline that has passed, once, though the cluster refused it at first, and never while its
-    pod is not held for collection; the second build's keeps its own. What the ended Job's push
-    reported and its log are kept before the Job is deleted. Withdrawn, the item's second Job is
-    ended the same way, while GitHub cannot be read and the item's end is not recorded yet."""
+    pod is not held for collection, nor before what it printed is in the item's log (the kubelet
+    may remove a deleted pod's logs, held or not); the second build's keeps its own. What the
+    ended Job's push reported and its log are kept before the Job is deleted. Withdrawn, the
+    item's second Job is ended the same way, while GitHub cannot be read and the item's end is
+    not recorded yet."""
 
     from tests.test_credential_precedence import WS, _admit, _as, _people, _providers, _shared
 
@@ -4208,9 +4210,15 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
                     await asyncio.sleep(0.2)
 
             def runs(job: str) -> None:
-                """The Job's pod started, and its every container runs."""
+                """The Job's pod started, and its every container runs; its agent has printed."""
                 steps = [c["name"] for c in w.cluster._pod_of(job)["spec"]["containers"]]
                 w.cluster.finish(job, "", running=steps)
+                w.cluster.write(job, "agent", f"{job} started\n")
+
+            def logged(job: str) -> list[str]:
+                """What a person reads in the log of the Job's dispatch."""
+                kept = w.api.ws("GET", "/items/A/log?dispatch=" + job.rsplit("-", 1)[1], "viewer")
+                return [line["text"] for line in kept.body["lines"]]
 
             def did(job: str) -> dict[str, Any]:
                 """What the audit log says the Job's worker reported and pushed."""
@@ -4232,8 +4240,7 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
                 w.cluster.fail(job)
                 await drive(w, service, lambda: job not in w.cluster.names("job"), f"{job} deleted")
                 assert did(job) == {"report": "failed", "push": pushed}
-                kept = w.api.ws("GET", "/items/A/log?dispatch=" + job.rsplit("-", 1)[1], "viewer")
-                assert f"{job} got this far" in [e["text"] for e in kept.body["lines"]]
+                assert logged(job) == [f"{job} started", f"{job} got this far"]
 
             w.held = {"A"}  # its Jobs run on and do not finish
             _admit(w, token, "A")
@@ -4256,12 +4263,20 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
                 await passes()
                 assert shortened(old) == [] and deadline(old) == limit
 
-                w.cluster.refuse_named[("PATCH", "job", old)] = 500
+                # Held, but the kubelet cannot give its log now: it would be lost as well.
+                agent = (w.cluster._pod_of(old)["metadata"]["name"], "agent")
+                w.cluster.unreadable.add(agent)
                 template["finalizers"] = held
+                await passes()
+                assert shortened(old) == [] and deadline(old) == limit
+
+                w.cluster.refuse_named[("PATCH", "job", old)] = 500
+                w.cluster.unreadable.remove(agent)
                 await drive(w, service, lambda: 500 in shortened(old), "a refused change", 30.0)
                 assert deadline(old) == limit
                 del w.cluster.refuse_named[("PATCH", "job", old)]
                 await drive(w, service, lambda: deadline(old) <= 60, "the first's deadline", 30.0)
+                assert logged(old) == [f"{old} started"]  # kept before its pod is deleted
                 await passes()
                 assert shortened(old).count(200) == 1
                 assert deadline(new) > 60 and shortened(new) == []
@@ -4270,6 +4285,7 @@ def test_a_replaced_stays_running_job_is_ended_early_once_and_its_results_are_st
                 w.fake.fail_next(*[Fault(502)] * 500, operation="pulls/list")
                 ask("withdraw")
                 await drive(w, service, lambda: deadline(new) <= 60, "the second's deadline", 30.0)
+                assert logged(new) == [f"{new} started"]
                 assert w.states()["A"] != "withdrawn"  # its end waits for GitHub
                 w.fake._faults.clear()
                 await drive(w, service, lambda: w.states()["A"] == "withdrawn", "A withdrawn")

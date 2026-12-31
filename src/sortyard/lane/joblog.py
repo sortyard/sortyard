@@ -302,6 +302,50 @@ class LogCollector:
             self._logs.end(tenant, item, dispatch, incomplete=not whole)
         return kept
 
+    def read_so_far(self, tenant: str, item: str, dispatch: int, job: str) -> bool:
+        """Before the running Job is ended early (`sortyard.lane.replaced`): what each container
+        of its every pod printed until now is read into the kept log. At its deadline Kubernetes
+        marks the pod for deletion, and the kubelet may then remove its containers' logs as
+        soon as they have ended, though the pod itself is held (`COLLECT_FINALIZER`). Opens the
+        dispatch's log, whichever owner's its stay was, so each pass reads on from here to the
+        Job's end. Whether all of it was read and kept (as `final_read`, but for the last lines
+        held back until their rest is printed): False when a container that started did not
+        have its log read."""
+        self._logs.open(tenant, item, dispatch)
+        status = self._results(job)
+        if status is None:
+            return False
+        for pod in status.pods:  # none: nothing was printed
+            reached: dict[str, Cursor] = {}
+            answered: set[str] = set()
+            seen: list[str] = []
+            read = self._read_pod(
+                tenant,
+                item,
+                dispatch,
+                job,
+                pod.name,
+                final=False,
+                into=reached,
+                answered=answered,
+                seen=seen,
+            )
+            self._keep_seen(tenant, item, dispatch, job, status, {pod.name: seen})
+            if (
+                read is None
+                or not (pod.final or set(status.live) <= answered)
+                or not self._read_whole(tenant, item, dispatch, job, pod, answered, reached)
+            ):
+                return False
+        return True
+
+    def read_on(self, tenant: str, item: str, dispatch: int) -> bool:
+        """Read on the dispatch's log now, between passes. Whether that is all: each of its Jobs
+        still there was read to its end, or its log takes no more."""
+        self.collect(tenant, item, dispatch, stay_open=True)  # a pass ends the log
+        state = self._logs.state(tenant, item, dispatch)
+        return state.done or set(self._chain(tenant, item, dispatch)) <= {*state.drained}
+
     def final_read(
         self, tenant: str, item: str, dispatch: int, job: str, status: JobStatus
     ) -> bool:

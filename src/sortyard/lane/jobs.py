@@ -239,7 +239,9 @@ class Jobs(Protocol):
 
     def end_early(self, job: Mapping[str, Any]) -> bool:
         """Have Kubernetes end the running Job, as `endable` read it, now, as at its time limit:
-        its deadline is shortened, and nothing is deleted. Whether it was (False: the Job is gone
+        its deadline is shortened, and nothing is deleted. Its containers' logs may go once they
+        have ended, held pod or not: what they printed is read first
+        (`sortyard.lane.replaced`). Whether it was (False: the Job is gone
         or changed since it was read, ended, say: it is read again on the next pass)."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:

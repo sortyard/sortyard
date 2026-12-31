@@ -40,10 +40,10 @@ Three things happen here that no single adapter owns:
   failed before it collected them (its Jobs not listed), is never left: the step is retried
   until it is (escalated once past the limit too).
 - **A stay a person's request replaced** (sy-replaced-job-ends). `Runtime.replaced`, a loop
-  beside the observer, shortens the deadline of that stay's Job still running, so Kubernetes ends
-  it as one that ran out of time; it is collected and deleted as any other
-  (`sortyard.lane.replaced`). An item's end counts from its record step's start, before the step
-  reads GitHub.
+  beside the observer, shortens the deadline of that stay's Job still running, once its log so
+  far is kept, so Kubernetes ends it as one that ran out of time; it is collected and deleted as
+  any other (`sortyard.lane.replaced`). An item's end counts from its record step's start, before
+  the step reads GitHub.
 - **A withdrawn item's open pull request** (12-08 trial). `Runtime.closer`, a loop beside the
   observer, comments on it with why the item was withdrawn and closes it, once
   (`sortyard.lane.withdrawn`); items withdrawn before it are closed by the same pass.
@@ -1035,8 +1035,6 @@ def build(
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 
-    replaced = ReplacedJobs(jobs, items, launcher.owners())
-
     def recorded(transition: Payload) -> None:
         """`record`; while it records an item's end, which waits on GitHub and on the item's
         Jobs, the Jobs of the stays the item left are ended early already."""
@@ -1108,6 +1106,7 @@ def build(
             audit=launcher.audit_ended,
         )
     )
+    replaced = ReplacedJobs(jobs, items, launcher.owners(), collector)
     exporter = None if tracer is None and meter is None else TraceExporter(tracer, connect, meter)
 
     def full_log(tenant: str, item: str, dispatch: int, job: str) -> list[tuple[str, str]] | None:
