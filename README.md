@@ -11,7 +11,7 @@ AI coding agents take your written change to a merged pull request, on your own 
 <p align="center">
   <a href="https://github.com/sortyard/sortyard/actions/workflows/ci.yml"><img src="https://github.com/sortyard/sortyard/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-EFA63C" alt="Licence: Apache 2.0"></a>
-  <a href="https://github.com/orgs/sortyard/discussions"><img src="https://img.shields.io/badge/ask-Discussions-56626A" alt="Ask in Discussions"></a>
+  <a href="https://github.com/sortyard/sortyard/issues"><img src="https://img.shields.io/badge/report-Issues-56626A" alt="Report in Issues"></a>
 </p>
 
 <p align="center">
@@ -30,11 +30,11 @@ AI coding agents take your written change to a merged pull request, on your own 
 
 ## Why Sortyard
 
-- **A second agent reviews every change.** The one that wrote it never approves it.
-- **You decide what agents can't.** Questions they cannot settle come to you.
-- **Everything is on record.** Every step, log and decision is kept.
-- **Restarts lose nothing.** Work picks up where it stopped.
-- **Your cluster, your account.** Runs on Kubernetes with your Claude or OpenAI subscription or key.
+- **A second agent reviews the work.** The one that built a change does not review it.
+- **You settle the hard questions.** Decisions the agents hand up wait in the console.
+- **Every item has a record.** Its steps, decisions and agent logs stay with it.
+- **Restarts are safe.** The service that drives the work resumes from saved state.
+- **Your cluster, your account.** Runs on Kubernetes; a Claude subscription is enough to start.
 
 ## Try it
 
@@ -45,9 +45,11 @@ and curl.
 
 ```sh
 git clone https://github.com/sortyard/sortyard.git && cd sortyard
-./replica/replica.sh up      # about five minutes; prints the console's address and a token
-./replica/replica.sh down    # removes all of it
+./replica/replica.sh up
 ```
+
+After about five minutes it prints an address and a token: open the console to see two merged
+items. `./replica/replica.sh down` deletes the demo's kind cluster, named `sortyard`.
 
 It runs on your machine with a stand-in GitHub and agent, so it needs no accounts. For real work,
 follow the [install guide](docs/install.md).
