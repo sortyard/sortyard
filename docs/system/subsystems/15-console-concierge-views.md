@@ -50,30 +50,31 @@ routes); its screens; serving the bundle; the design for the concierge.
   the frame reads nothing for it ([`canRead`](../../../console/src/shell/session.ts)).
 - **Home** ([`Home`](../../../console/src/home/Home.tsx), `/console/`), live since the rework's fourth
   change: a fixed screen that only reads, over all the projects the person may read, whatever the
-  picker says. Its cards, in this order, each load and fail alone ("Could not read …" with Retry;
-  what an earlier read answered stays, with its age). Running now and Merged read by project, so
-  they, and Waiting on you, also need `listItemProjects`:
+  picker says, but for the project `canary`: it shows only when it is picked. It has four parts, in
+  this order, each loading and failing alone ("Could not read …" with Retry; what an earlier read
+  answered stays, with its age). All need `listItemProjects`, and a project it counts nothing for is
+  not read:
   - **Waiting on you:** how many asks have the person's role in `asked`, and the first three in the
     Inbox's order, each a link to its ask. Its links to the Inbox say every project in
-    their address (`project=`, empty), which sets the picker back, also when the address is opened directly,
-    so the Inbox shows what was counted. It is the frame's own read of the asks. A viewer is never
-    asked: their card, "Waiting on a person", has every ask.
+    their address (`project=`, empty), which sets the picker back, also when the address is opened directly.
+    The Inbox and its count in the navigation have the canary's asks too. It is the frame's own read of the
+    asks. A viewer is never asked: their card, "Waiting on a person", has every ask.
   - **Running now:** the five newest open stays in work (`listRuns`, `open=true`: state kind `work`,
-    not owned by a person), each a link to its item. Only a project that `listItemProjects` counts
-    work for is read, page by page until as many are found.
-  - **Subscriptions:** only when one is not `valid` (or while that is not known: loading, or a failed
-    read), naming it and its state. A person confined to one project always has the card, and it
-    says only "Set by the workspace's admins."
-  - **Merged, last 7 days:** one number per project (`getItemThroughput`, UTC days), for the ten with
-    the most open items, each a link to the project's merges
-    ([`MergedPage`](../../../console/src/home/MergedPage.tsx), `/console/v/-/home/merged/<project>`):
-    the same read's number, day by day, and every item that read saw end in its window (its `ended`,
-    with the titles and times of `listRuns`, `open=true`, `since`): "Merged" for one the number counts
-    and "Ended without a merge" for any other, whatever its table names that state. An item that ended after the
-    number was computed is not listed.
-  - With no open ask and nothing in work, the first two cards are one line: "Nothing is running and
-    nothing waits on you." A role the API refuses these reads is told so, and nothing is read.
-  - Not there yet: the Setup checklist and the One owner card.
+    not owned by a person), each a link to its item, with how long its step has gone on and how long
+    the item has in all (since its first stay, `listItemRuns`).
+  - **Next:** the first five of the queue (`getProjectQueue`: what the scheduler owns, or has no state
+    yet), by title and project: what waits on no other item first, then the longest there. The
+    scheduler also puts an urgent item, and one that others wait on, before the rest: that order is
+    in no read. Backlog entries not yet admitted are not in it.
+  - **Merged:** the last ten merges of the last 90 days, by title, project and when, each with a link
+    to its item and one to its pull request (`getItemThroughput` says which items merged, `listRuns`
+    when, `getItem` the pull request). The number of the last 7 UTC days leads to
+    [`MergedPage`](../../../console/src/home/MergedPage.tsx) (`/console/v/-/home/merged`; one
+    project's is at `home/merged/<project>`): that number day by day, and every item that ended in
+    those days: "Merged" for one the number counts and "Ended without a merge" for any other,
+    whatever its table names that state. An item that ended after the number was computed is not listed.
+  - A role the API refuses these reads is told so, and nothing is read. A subscription that stopped
+    working is in the frame's banner, not on Home.
 - **The Inbox** ([`Inbox`](../../../console/src/inbox/Inbox.tsx), `/console/inbox`), live since the
   rework's second change: the open asks of every project the person may read, the one that holds up
   most items first, then the oldest. A row has the item, its cause in words, how many items it
@@ -145,7 +146,7 @@ routes); its screens; serving the bundle; the design for the concierge.
 - **Routes** ([`routes.ts`](../../../console/src/shell/routes.ts)): `/console/` is Home's,
   `/console/inbox` and `/console/inbox/<item_id>` the Inbox's, `/console/board` the Board's,
   `/console/items/<id>` and its `/log` the Item screen's, and `/console/v/-/` has the others (`home`,
-  `home/merged/<project>`, `settings/<page>`). The address of a classic view, by its route
+  `home/merged`, `home/merged/<project>`, `settings/<page>`). The address of a classic view, by its route
   (`/console/board/<project>` too) or as `/console/v/<view_id>/…`, opens Home. The
   addresses from before the frame still open (`#/settings`, `#/items/<id>`).
   `#/notify/<id>` asks the person to confirm the address before it redeems the link. An address that

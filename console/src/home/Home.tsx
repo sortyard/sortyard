@@ -1,7 +1,7 @@
-// Home (`/console/`): what waits for the person, what runs, the subscriptions that need a look, and
-// what was merged this week. Each card reads on its own, so one that fails leaves the others.
+// Home (`/console/`): what waits for the person, what runs, what is next and what was merged. Each part
+// reads on its own, so one that is slow or fails leaves the others.
 import type { ReactNode } from "react";
-import { InertText } from "../text";
+import { InertText, safeHttpUrl } from "../text";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
@@ -9,27 +9,24 @@ import { Loading } from "../components/ui/loading";
 import { Time } from "../components/ui/time";
 import { askCause, isYours, type Asks } from "../inbox/asks";
 import { ranked, useNow } from "../inbox/Inbox";
-import type { Subscription } from "../settings/subscriptions-api";
 import { useKeptRead, type Kept } from "../shell/frame-reads";
 import { PageLink } from "../shell/NotFound";
-import { askPath, everyAskPath, itemPath, mergedPath, screenPath } from "../shell/routes";
+import { askPath, everyAskPath, itemPath, mergedPath } from "../shell/routes";
 import { canRead, type ItemProject, type Session } from "../shell/session";
-import { SUBSCRIPTION_STATES, duration, stateWords } from "../words";
-import { MERGED_DAYS, MERGED_PROJECTS, RUNNING_SHOWN, readMerged, readRunning } from "./reads";
+import { duration, relativeTime, stateWords } from "../words";
+import { MERGED_DAYS, MERGED_WITHIN, RUNNING_SHOWN, readMerged, readNext, readRunning, type Merged } from "./reads";
 
 const WAITING_SHOWN = 3;
-const PROVIDER = { claude: "Claude", codex: "Codex" };
 export const QUIET = "text-sm text-slate-600 dark:text-slate-300";
 
 export interface HomeProps {
   session: Session;
   asks: Asks;
-  /** Null until listItemProjects answers. */
+  /** Those Home is about (`onHome`); null until listItemProjects answers. */
   projects: ItemProject[] | null;
   /** The latest read of the projects failed. */
   projectsFailed: boolean;
   onRetryProjects: () => void;
-  subscriptions: Kept<Subscription[]>;
   onOpen: (path: string) => void;
 }
 
@@ -95,16 +92,17 @@ export function Home(props: HomeProps) {
     <div className="flex max-w-3xl min-w-0 flex-col gap-3 [overflow-wrap:anywhere]">
       <h1 className="text-xl font-semibold">Home</h1>
       {/* A role the API refuses these reads is asked for none of them. */}
-      {canRead(props.session) ? <Cards {...props} /> : <p>Your role does not read this workspace's work.</p>}
+      {canRead(props.session) ? <Parts {...props} /> : <p>Your role does not read this workspace's work.</p>}
     </div>
   );
 }
 
-function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subscriptions, onOpen }: HomeProps) {
+function Parts({ session, asks, projects, projectsFailed, onRetryProjects, onOpen }: HomeProps) {
   const now = useNow();
   const ws = session.workspace_id;
   // The projects are read with each turn of the frame, and these with them.
   const running = useKeptRead(projects && (() => readRunning(ws, projects)), ws, projects);
+  const next = useKeptRead(projects && (() => readNext(ws, projects)), ws, projects);
   const merged = useKeptRead(projects && (() => readMerged(ws, projects)), ws, projects);
   const ofProjects = <T,>(read: Kept<T>) => byProject(read, projectsFailed, onRetryProjects);
 
@@ -122,121 +120,109 @@ function Cards({ session, asks, projects, projectsFailed, onRetryProjects, subsc
     failed: unanswered.length > 0 ? true : null,
     retry: () => unanswered.forEach((p) => asks.retry(p.id)),
   });
-  const runs = ofProjects(running);
-
-  const quiet = complete && open.length === 0 && waiting.failed === null && runs.failed === null && runs.value?.length === 0;
   const elsewhere = open.length - waits.length;
   const whom = canBeAsked ? "you" : "a person";
 
-  const broken = (subscriptions.value ?? []).flatMap((s) => s.credentials.filter((c) => c.state !== "valid").map((c) => ({ ...c, provider: s.provider })));
-
   return (
     <>
-      {quiet ? (
-        <Card className="flex flex-col gap-1 p-4">
-          <p>Nothing is running and nothing waits on you.</p>
-          {canBeAsked && <p className={QUIET}>File work with the <code>sortyard-backlog</code> command.</p>}
-        </Card>
-      ) : (
-        <>
-          <ReadCard title={`Waiting on ${whom}`} what={`what waits on ${whom}`} read={waiting}>
-            {(rows) => (
-              <>
-                {/* A count is said only once every project has answered. */}
-                {complete && <p>{rows.length === 0 ? `Nothing waits on ${whom}.` : `${rows.length} ${rows.length === 1 ? "ask waits" : "asks wait"} on ${whom}.`}</p>}
-                {rows.length > 0 && (
-                  <ul className="flex flex-col gap-2">
-                    {rows.slice(0, WAITING_SHOWN).map(({ ask, project }) => (
-                      <RowLink key={`${project} ${ask.item_id}`} path={askPath(ask.item_id)} onOpen={onOpen}>
-                        <Named id={ask.item_id} project={project} title={ask.title} />
-                        <span className={QUIET}>{askCause(ask)}</span>
-                      </RowLink>
-                    ))}
-                  </ul>
-                )}
-                {rows.length > WAITING_SHOWN && <PageLink path={everyAskPath()} onOpen={onOpen}>See them all in the Inbox</PageLink>}
-                {complete && rows.length === 0 && elsewhere > 0 && (
-                  <PageLink path={everyAskPath(false)} onOpen={onOpen}>
-                    {elsewhere === 1 ? "1 ask waits" : `${elsewhere} asks wait`} on somebody else
-                  </PageLink>
-                )}
-              </>
+      <ReadCard title={`Waiting on ${whom}`} what={`what waits on ${whom}`} read={waiting}>
+        {(rows) => (
+          <>
+            {/* A count is said only once every project has answered. */}
+            {complete && <p>{rows.length === 0 ? `Nothing waits on ${whom}.` : `${rows.length} ${rows.length === 1 ? "ask waits" : "asks wait"} on ${whom}.`}</p>}
+            {rows.length > 0 && (
+              <ul className="flex flex-col gap-2">
+                {rows.slice(0, WAITING_SHOWN).map(({ ask, project }) => (
+                  <RowLink key={`${project} ${ask.item_id}`} path={askPath(ask.item_id)} onOpen={onOpen}>
+                    <Named id={ask.item_id} project={project} title={ask.title} />
+                    <span className={QUIET}>{askCause(ask)}</span>
+                  </RowLink>
+                ))}
+              </ul>
             )}
-          </ReadCard>
-          <ReadCard title="Running now" what="what is running" read={runs}>
-            {(rows) =>
-              rows.length === 0 ? (
-                <p>Nothing is running.</p>
-              ) : (
-                <>
-                  <ul className="flex flex-col gap-2">
-                    {rows.slice(0, RUNNING_SHOWN).map((r) => (
-                      <RowLink key={r.item_id} path={itemPath(r.item_id)} onOpen={onOpen}>
-                        <Named id={r.item_id} project={r.project} title={r.title} />
-                        <span className={QUIET}>
-                          {stateWords(r.state, r.state_kind, r.owner).label}, for {duration(now.getTime() - Date.parse(r.entered_at))}
-                        </span>
-                      </RowLink>
-                    ))}
-                  </ul>
-                  {rows.length > RUNNING_SHOWN && <p className={QUIET}>The {RUNNING_SHOWN} newest are shown.</p>}
-                </>
-              )
-            }
-          </ReadCard>
-        </>
-      )}
-      {/* The subscriptions are the workspace's: a person confined to one project is told whose they are.
-       * For anyone else there is no card once a read has said that every one is valid. */}
-      {session.project_id !== null ? (
-        <Card role="region" aria-label="Subscriptions" className="min-w-0">
-          <CardHeader className="pb-2">
-            <CardTitle>Subscriptions</CardTitle>
-          </CardHeader>
-          <CardContent>Set by the workspace's admins.</CardContent>
-        </Card>
-      ) : (subscriptions.value === null || subscriptions.failed !== null || broken.length > 0) && (
-        <ReadCard title="Subscriptions" what="the subscriptions" read={subscriptions}>
-          {() => (
-            <>
-              {broken.length > 0 && (
-                <ul className="flex flex-col gap-2">
-                  {broken.map((c) => (
-                    <li key={`${c.provider}/${c.name}`}>
-                      <span className="font-medium">{PROVIDER[c.provider] ?? c.provider}, <InertText value={c.name} /></span>: {SUBSCRIPTION_STATES[c.state]?.label ?? SUBSCRIPTION_STATES.unknown.label}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <PageLink path={screenPath("settings", "subscriptions")} onOpen={onOpen}>Open Subscriptions</PageLink>
-            </>
-          )}
-        </ReadCard>
-      )}
-      <ReadCard title={`Merged, last ${MERGED_DAYS} days`} what="what was merged" read={ofProjects(merged)}>
+            {rows.length > WAITING_SHOWN && <PageLink path={everyAskPath()} onOpen={onOpen}>See them all in the Inbox</PageLink>}
+            {complete && rows.length === 0 && elsewhere > 0 && (
+              <PageLink path={everyAskPath(false)} onOpen={onOpen}>
+                {elsewhere === 1 ? "1 ask waits" : `${elsewhere} asks wait`} on somebody else
+              </PageLink>
+            )}
+          </>
+        )}
+      </ReadCard>
+      <ReadCard title="Running now" what="what is running" read={ofProjects(running)}>
         {(rows) =>
           rows.length === 0 ? (
-            <p>No project has an item yet.</p>
+            <p>Nothing is running.</p>
           ) : (
             <>
               <ul className="flex flex-col gap-2">
-                {rows.map((r) => (
-                  <RowLink key={r.project} path={mergedPath(r.project)} onOpen={onOpen}>
-                    <span className="flex items-center justify-between gap-3">
-                      <InertText value={r.project} />
-                      <span className="shrink-0 text-lg font-semibold">{r.merged}</span>
+                {rows.slice(0, RUNNING_SHOWN).map((r) => (
+                  <RowLink key={r.item_id} path={itemPath(r.item_id)} onOpen={onOpen}>
+                    <Named id={r.item_id} project={r.project} title={r.title} />
+                    <span className={QUIET}>
+                      {stateWords(r.state, r.state_kind, r.owner).label}, for {duration(now.getTime() - Date.parse(r.entered_at))}
+                      {r.began_at !== null && <> ({duration(now.getTime() - Date.parse(r.began_at))} in all)</>}
                     </span>
                   </RowLink>
                 ))}
               </ul>
-              <p className={QUIET}>
-                Days are counted in UTC.
-                {(projects?.length ?? 0) > MERGED_PROJECTS && ` The ${MERGED_PROJECTS} projects with the most open items are shown.`}
-              </p>
+              {rows.length > RUNNING_SHOWN && <p className={QUIET}>The {RUNNING_SHOWN} newest are shown.</p>}
             </>
           )
         }
       </ReadCard>
+      <ReadCard title="Next" what="what is next" read={ofProjects(next)}>
+        {(rows) =>
+          rows.length === 0 ? (
+            <p>Nothing is queued.</p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {rows.map((r) => (
+                <RowLink key={r.id} path={itemPath(r.id)} onOpen={onOpen}>
+                  <Named id={r.id} project={r.project} title={r.title} />
+                </RowLink>
+              ))}
+            </ul>
+          )
+        }
+      </ReadCard>
+      <ReadCard title="Merged" what="what was merged" read={ofProjects(merged)}>
+        {({ lately, last }) => (
+          <>
+            {last.length === 0 && <p>Nothing was merged in the last {MERGED_WITHIN} days.</p>}
+            {last.length > 0 && (
+              <ul className="flex flex-col gap-2">
+                {last.map((r) => (
+                  <MergedRow key={r.item_id} row={r} now={now} onOpen={onOpen} />
+                ))}
+              </ul>
+            )}
+            {lately > 0 && (
+              <PageLink path={mergedPath()} onOpen={onOpen}>
+                {lately} merged in the last {MERGED_DAYS} days
+              </PageLink>
+            )}
+          </>
+        )}
+      </ReadCard>
     </>
+  );
+}
+
+/** Two links side by side: the item, and the pull request it was merged by. */
+function MergedRow({ row, now, onOpen }: { row: Merged["last"][number]; now: Date; onOpen: (path: string) => void }) {
+  const url = row.pull && safeHttpUrl(row.pull.url);
+  return (
+    <li className="flex items-center gap-3 rounded border border-slate-200 px-3 py-2 dark:border-slate-700">
+      <PageLink path={itemPath(row.item_id)} onOpen={onOpen} className="flex min-w-0 flex-1 flex-col items-stretch justify-center gap-1 no-underline">
+        <Named id={row.item_id} project={row.project} title={row.title} />
+        <span className={QUIET}>{relativeTime(new Date(row.entered_at), now)}</span>
+      </PageLink>
+      {row.pull && url && (
+        <a href={url} target="_blank" rel="noreferrer" aria-label={`Pull request #${row.pull.number}`} className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center underline">
+          #{row.pull.number}
+        </a>
+      )}
+    </li>
   );
 }
