@@ -38,8 +38,7 @@ class Observer:
         tick: Callable[[], None] | None = None,
     ) -> None:
         self._engine, self._stays, self._looks = engine, stays, dict(looks)
-        # Run once at the end of each pass (a drain's look, sortyard.kernel.drain); its failure
-        # is logged and stops nothing.
+        # Run once at the end of each pass; its failure is logged and stops nothing.
         self._tick = tick
 
     async def look(self, stay: Payload) -> str | None:

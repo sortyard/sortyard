@@ -1,7 +1,8 @@
 """The item workflow as it ran before a finished stay kept its Job's stats
 (sy-item-run-keeps-job-stats): a frozen copy.
 
-Copied unchanged (but for this docstring) from src/sortyard/kernel/item.py on main at ef953c3d,
+Copied unchanged (but for this docstring, and the operator drain's hold, which no recorded
+history entered, taken out with the drain) from src/sortyard/kernel/item.py on main at ef953c3d,
 the release this change follows. tests/test_item_run_stats.py records histories of Job outcome
 signals with it and replays them under the current code."""
 
@@ -16,8 +17,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed, WorkflowNotFound
-from sortyard.kernel import drain, states
 from sortyard.kernel import policy as policies
+from sortyard.kernel import states
 from sortyard.kernel.states import (
     ASKED,
     DIRECT,
@@ -1630,29 +1631,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         elif not repeated:
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
-                held_from, held_for = ctx.now(), timedelta(0)
-                while drain.is_held(reply):
-                    # An operator drain holds the dispatch (sortyard.kernel.drain): the stay
-                    # waits for resume, then asks its owner again. The stage timer is paused
-                    # until a reply that is not held: the deadline moves on by all the time
-                    # held, the owner's asks included, which run with no limit armed (a kernel
-                    # slow to serve one is not a limit passing). The call says so (`MOVED`), so
-                    # the moved deadline is saved on the run. Only a held reply leads here, and
-                    # no release before the drain gave one, so earlier items replay alike.
-                    with suppress(TimeoutError):
-                        await ctx.wait_signal(drain.RESUME_SIGNAL, timeout=drain.LOOK_AGAIN)
-                    if deadline is not None:
-                        now = ctx.now()
-                        deadline += now - held_from
-                        held_for += now - held_from
-                        held_from, left = now, deadline - now
-                        call = {
-                            **call,
-                            "limit_seconds": left.total_seconds(),
-                            "deadline": deadline.isoformat(),
-                            drain.MOVED: held_for.total_seconds(),
-                        }
-                    reply = await ctx.step(OWNER_STEP, call)
             except (LimitPassed, StepFailed) as error:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:

@@ -65,20 +65,11 @@ FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
 # The lane's queued items that hold no grant and whose blockers are all merged, the one most
 # others wait on first, then oldest first; an admitted item that has not recorded its first
 # state within the window counts as queued.
-# An item of a workspace an operator drain is in force in (sy-operator-drain) is not ready: no
-# slot is granted to it, so it does not head the ranking ahead of another workspace's item that
-# could take the slot. Its row and position are untouched: after resume it ranks as it did.
 # An item whose spec of now (its latest amended input version, else what it was admitted with)
 # says list "now" (an urgent fix: a security or red-main fix) ranks before every one that does
 # not (sy-scheduler-urgent-first); within each group the order is held-first, then position.
-def _ready(pinned: bool, drains: bool = False, inputs: bool = False) -> str:
+def _ready(pinned: bool, inputs: bool = False) -> str:
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
-    undrained = (
-        "   AND NOT EXISTS (SELECT 1 FROM sortyard.drain AS d"
-        "                   WHERE d.workspace_id = i.workspace_id)"
-        if drains
-        else ""
-    )
     return (
         "SELECT i.workspace_id, i.id, i.state_kind, i.position FROM sortyard.item AS i"
         " JOIN sortyard.item_spec AS s"
@@ -95,7 +86,6 @@ def _ready(pinned: bool, drains: bool = False, inputs: bool = False) -> str:
         "                     ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
         "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
         f"                     AND NOT COALESCE(b.state = ANY({merged}), false))"
-        f"{undrained}"
         " ORDER BY COALESCE(v.spec, s.spec)->>'list' IS NOT DISTINCT FROM 'now' DESC,"
         f" (SELECT count(*) FROM ({HELD}) AS held) DESC, i.position LIMIT %(free)s"
     )
@@ -161,9 +151,7 @@ def ranking(
         "window": FIRST_RECORD_WINDOW,
         "free": free_slots(conn, lane, at),
     }
-    drains = conn.execute("SELECT to_regclass('sortyard.drain') IS NOT NULL").fetchone()
-    query = _ready(pins_ready(conn), bool(drains and drains[0]), inputs_ready(conn))
-    rows = conn.execute(query, values)
+    rows = conn.execute(_ready(pins_ready(conn), inputs_ready(conn)), values)
     return [(row[0], row[1], row[2], int(row[3])) for row in rows]
 
 

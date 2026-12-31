@@ -23,7 +23,7 @@ export interface Session {
 }
 
 // The roles the API answers the console's reads for (sortyard.api.permissions: getView, listViews,
-// listProjectAsks, getDrain, listSubscriptions, streamEvents and every Settings page's reads). Any
+// listProjectAsks, listSubscriptions, streamEvents and every Settings page's reads). Any
 // other role (a filer, a service account) opens only what reads nothing.
 const READERS: ReadonlySet<string> = new Set(["admin", "operator", "viewer"]);
 export const canRead = (session: Session): boolean => READERS.has(session.role);

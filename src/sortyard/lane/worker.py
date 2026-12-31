@@ -78,7 +78,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -87,9 +87,9 @@ from typing import Any, Protocol
 
 from sortyard import providers
 from sortyard.kernel import admission as admissions
-from sortyard.kernel import drain, states, trace_ids
 from sortyard.kernel import policy as policies
 from sortyard.kernel import scope as scopes
+from sortyard.kernel import states, trace_ids
 from sortyard.kernel.capabilities import (
     ACCEPTANCE_BY_HAND,
     IN_WORKER,
@@ -3829,7 +3829,6 @@ class Launcher:
         drained: Callable[..., bool] | None = None,
         whole_result: WholeResult | None = None,
         collected: Collected | None = None,
-        gate: drain.Gate | None = None,
         write_spec: SpecWriter | None = None,
         write_design: DesignWriter | None = None,
         write_deliverable: DeliverableWriter | None = None,
@@ -3878,12 +3877,6 @@ class Launcher:
         # text), masked there: a design review's objection, for a person reading the item's log
         # (SY-DEC-046). None: nothing is written.
         self._note = note
-        # Held around every Job this launcher makes (sortyard.kernel.drain): it refuses the
-        # create while an operator drain is in force in the workspace, and holds the drain's
-        # lock shared until the create is done, so no Job lands after a drain's start returned.
-        # A refused dispatch is answered held, and its stay waits. None: no drain is read (no
-        # kernel behind the launcher).
-        self._gate = gate
         # What the stay's stage run resolved to (tenant, item, stage, dispatch): its Job runs on
         # that credential and no other, or is not made (SY-DEC-028 (3)). None: no run is bound,
         # and a Job runs on the pool's choice.
@@ -4186,10 +4179,6 @@ class Launcher:
             # Its admission pushed and its own push records name no branch: none is guessed, and
             # no Job is made (nothing pushed or reset, no Job deleted); a person restarts it.
             return {"outcome": UNRUNNABLE, "detail": {"finding": BRANCH_UNKNOWN}}
-        if not self._may_create(tenant, name):
-            # An operator drain is in force: no new Job. The stay waits, held, until resume; a
-            # Job this dispatch made already runs on, and is observed and collected as usual.
-            return drain.held()
         work, mint = self._mint(tenant, item, state)
         # Each earlier Job's tokens are revoked, then its secret deleted only as the version read
         # (a refresh written after the read is read and revoked first), whether or not the item's
@@ -4223,8 +4212,6 @@ class Launcher:
                 self._start_command(call, name, work, mint)
             else:
                 self._start(call, name, chosen, work, mint, fresh)
-        except drain.Drained:  # a drain started since the look above: held all the same
-            return drain.held()
         except NoBinding as unbound:  # R1: the final manifest binds none, or more than one
             return _noncode_person(call, None, str(unbound))
         except NotOneCredential as error:  # R1: said on the item, as any launch refusal
@@ -4261,22 +4248,6 @@ class Launcher:
             return {"unread": [str(why)[:CI_TEXT] for why in masked["unread"]]}
         # Masked always, by the runtime's one redaction.
         return ci_section(dict(_redact(said, self._mask)))
-
-    def _creating(self, tenant: str, name: str) -> AbstractContextManager[None]:
-        """Held around the create of the Job `name` (`drain.Gate`): raises `drain.Drained` while
-        a drain is in force in the workspace, unless the Job is there already (made before)."""
-        if self._gate is None or self._jobs.get(name):
-            return nullcontext()
-        return self._gate(tenant)
-
-    def _may_create(self, tenant: str, name: str) -> bool:
-        """Whether the Job `name` may be made now (no drain in force, or it is there), read
-        before any work towards it; its create is checked again under the gate (`_start`)."""
-        try:
-            with self._creating(tenant, name):
-                return True
-        except drain.Drained:
-            return False
 
     def _on_run(
         self, tenant: str, item: str, state: str, dispatch: int, name: str
@@ -4536,15 +4507,14 @@ class Launcher:
             )
         if made.get("brief") == PLAIN and fresh and self._briefed is not None:  # before its Job
             self._briefed(tenant, item, dispatch, PLAIN)
-        with self._creating(tenant, name):  # no Job while a drain is in force (raises)
-            self._jobs.launch(
-                job,
-                brief=text,
-                token=mint,
-                stamp=str(int(self._clock())),
-                credential=self._credential_files,
-                history=history,
-            )
+        self._jobs.launch(
+            job,
+            brief=text,
+            token=mint,
+            stamp=str(int(self._clock())),
+            credential=self._credential_files,
+            history=history,
+        )
         if self._traced is not None:
             harness = {k: chosen.get(k) for k in ("provider", "model", "effort") if chosen.get(k)}
             facts = {"mode": MODES[state], "limit_seconds": made["limit_seconds"], **harness}
@@ -4586,13 +4556,12 @@ class Launcher:
         }
         clean = secret_check(self._config, self._jobs)
         job = command_manifest(name, work.lane, self._config, command, labels, clean, bool(earlier))
-        with self._creating(tenant, name):  # no Job while a drain is in force (raises)
-            self._jobs.launch(
-                job,
-                brief=json.dumps(made, ensure_ascii=False),
-                token=mint,
-                stamp=str(int(self._clock())),
-            )
+        self._jobs.launch(
+            job,
+            brief=json.dumps(made, ensure_ascii=False),
+            token=mint,
+            stamp=str(int(self._clock())),
+        )
         if self._traced is not None:
             facts = {"mode": COMMAND, "limit_seconds": made["limit_seconds"]}
             facts["agent_seconds"] = seconds
@@ -5599,11 +5568,6 @@ class Launcher:
         if self._closed(tenant, item, int(stay["dispatch"])):
             return None  # a closed stay's dispatch makes no Job (and mints no token)
         replacement = f"{first}-f{handed + 1}"
-        if not self._may_create(tenant, replacement):
-            # An operator drain: no new Job, not even in place on another credential. The
-            # replacement is held in this stage, its stay open with no outcome: a look after
-            # resume makes it (this Job still reads as out of capacity then).
-            return None
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}
         # The rounds this Job's brief carried, from its own Secret (a Job made before they were
@@ -5614,8 +5578,7 @@ class Launcher:
             call["history"] = kept["history"]
         again = {key: value for key, value in kept.items() if key != "history"}
         try:
-            with suppress(drain.Drained):  # a drain started since: held as above
-                self._start(call, replacement, {**again, "credential": nxt}, work, mint)
+            self._start(call, replacement, {**again, "credential": nxt}, work, mint)
         except NoBinding as unbound:  # R1: `_start`'s last-moment count, on this path too
             return _noncode_person(stay, None, str(unbound))
         return None
@@ -5720,7 +5683,6 @@ def probes(
     get: Callable[[str, float], int] = _http_status,
     timeout: float = 5.0,
     choose: Callable[[str], Mapping[str, Any] | None] | None = None,
-    gate: drain.Gate | None = None,
 ) -> dict[str, Probe]:
     """The `secret`, `service` and `worker-image` probes of the preflight.
 
@@ -5766,9 +5728,7 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    in_worker = WorkerProbe(
-        jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None), gate=gate
-    )
+    in_worker = WorkerProbe(jobs, config, choose=choose, fetch=getattr(credentials, "fetch", None))
     return {
         SECRET: ForTenant(secret),
         SERVICE: service,
@@ -5897,15 +5857,11 @@ class WorkerProbe:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         fetch: Callable[[str], Mapping[str, bytes]] | None = None,
-        gate: drain.Gate | None = None,
     ) -> None:
         self._jobs, self._config, self._choose = jobs, config, choose
         # Reads the value a stored credential was chosen on, copied into the probe's own
         # Secret at launch (`chosen_value`).
         self._fetch = fetch
-        # Held around the probe Job's create (sortyard.kernel.drain): `drain.Drained` while a
-        # drain is in force in the item's workspace, raised to the planner's owner (held).
-        self._gate = gate
         self._wait, self._interval, self._sleep, self._clock = wait, interval, sleep, clock
 
     def __call__(self, need: Need, lane: Lane) -> ProbeResult:
@@ -5940,20 +5896,14 @@ class WorkerProbe:
         def failed(why: str) -> dict[Need, ProbeResult]:
             return {need: ProbeResult(False, why) for need in needs}
 
-        gated = (
-            self._gate(tenant)
-            if self._gate is not None and tenant and not self._jobs.get(name)
-            else nullcontext()
-        )
         try:
-            with gated:  # raises drain.Drained: no probe Job while a drain is in force
-                self._jobs.launch(
-                    job,
-                    brief=json.dumps(made),
-                    token=lambda: "",
-                    stamp=datetime.now(UTC).isoformat(),
-                    credential=lambda held: chosen_value(self._fetch, held, self._config),
-                )
+            self._jobs.launch(
+                job,
+                brief=json.dumps(made),
+                token=lambda: "",
+                stamp=datetime.now(UTC).isoformat(),
+                credential=lambda held: chosen_value(self._fetch, held, self._config),
+            )
         except JobsError as error:
             return failed(f"the probe Job {name} could not be launched: {error}")
         until = self._clock() + self._wait

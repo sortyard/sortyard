@@ -16,7 +16,7 @@ import { isKnownViewPath, paramsFromPositional, routeParamNames, viewTarget } fr
 import { ViewPage } from "../views/ViewPage";
 import { Banners } from "./Banners";
 import { NotFound } from "./NotFound";
-import { useDrain, useRead, useRefresh, useSubscriptions } from "./frame-reads";
+import { useRead, useRefresh, useSubscriptions } from "./frame-reads";
 import { SCREEN_LABELS, isEveryAsk, routeFromHash, screenPath, writeAddress, type ScreenId } from "./routes";
 import {
   PROJECT_KEY,
@@ -205,7 +205,6 @@ export function Shell({
   const tick = useRefresh(workspace, reads);
   const asks = useAsks(workspace, reads ? projects : null, () => setProjectsAttempt((n) => n + 1));
   const waiting = projectsFailed ? null : asks.count;
-  const drain = useDrain(workspace, reads, tick);
   const subscriptions = useSubscriptions(workspace, reads, tick);
 
   // The classic views are the workspace's (listViews), read once; a failed read is tried again.
@@ -380,7 +379,6 @@ export function Shell({
       <div className="flex min-w-0 flex-1 flex-col pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pb-0">
         <Banners
           session={session}
-          drain={drain}
           subscriptions={subscriptions.failed === null ? subscriptions.value : null}
           onSubscriptions={settingsPages(session).some((p) => p.id === "subscriptions") ? () => openScreen("settings", "subscriptions") : undefined}
         />

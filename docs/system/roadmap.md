@@ -86,7 +86,7 @@ to the component pages.
 
 | Component | Entries |
 |---|---|
-| [2 Orchestration](components/02-orchestration.md) | SORTYARD-290 `sy-operator-drain`; SORTYARD-293 `sy-install-as-merge`; SORTYARD-291 `sy-worker-from-kernel-release` |
+| [2 Orchestration](components/02-orchestration.md) | SORTYARD-293 `sy-install-as-merge`; SORTYARD-291 `sy-worker-from-kernel-release` |
 | [3 Runtime harness](components/03-runtime-harness.md) | SORTYARD-336 `sy-harness-adapters`; SORTYARD-287 `sy-review-can-run-tests`; SORTYARD-288 `sy-review-refusal-outcome`; SORTYARD-289 `sy-builder-ci-parity` |
 | [4 Synthetics](components/04-synthetics.md) | SORTYARD-330 `sy-observability-export`; SORTYARD-300 `sy-hand-actions-metric`; SORTYARD-314 `sy-lane-hour-rate` |
 | [5 Workflow system](components/05-workflow-system.md) | SORTYARD-284 `sy-workflow-design`; SORTYARD-299 `sy-workflow-noncode` |

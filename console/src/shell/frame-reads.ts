@@ -1,5 +1,5 @@
-// What the frame shows of the workspace around every screen: whether the workspace is drained (how
-// many asks wait is in ../inbox/asks.ts), and the subscriptions that stopped working. Each read stands alone: until it
+// What the frame shows of the workspace around every screen: the subscriptions that stopped working
+// (how many asks wait is in ../inbox/asks.ts). Each read stands alone: until it
 // answers, and after it fails, its element is left out (never a zero that may be wrong), and it is
 // read again quietly: when an event says something changed, and every minute.
 import { useEffect, useRef, useState } from "react";
@@ -12,12 +12,6 @@ const EVENTS_MS = 10_000;
 const RECONNECT_MS = 5_000;
 
 const ws = (workspaceId: string) => `/v1/workspaces/${encodeURIComponent(workspaceId)}`;
-
-export interface Drain {
-  drained: boolean;
-  started_at?: string;
-  reason?: string;
-}
 
 /** Counts up each time the frame should read again, only while the page is visible and the frame
  * reads at all (`on`). */
@@ -140,16 +134,6 @@ export function useKeptRead<T>(read: (() => Promise<T>) | null, key: string, tur
   };
   return { ...kept, retry };
 }
-
-/** The latest answer of a read; null until it answers, and after it fails. */
-function useQuietRead<T>(read: (() => Promise<T>) | null, key: string, turn: unknown): T | null {
-  const [value, setValue] = useState<T | null>(null);
-  useRead(read, key, turn, (r) => setValue(r && "value" in r ? r.value : null));
-  return value;
-}
-
-export const useDrain = (workspaceId: string, on: boolean, tick: number): Drain | null =>
-  useQuietRead(on ? () => apiGet<Drain>(`${ws(workspaceId)}/drain`) : null, workspaceId, tick);
 
 export const useSubscriptions = (workspaceId: string, on: boolean, tick: number): Kept<Subscription[]> =>
   useKeptRead(

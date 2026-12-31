@@ -401,7 +401,7 @@ test("a bind link's fragment is never routed: no API GET holds its notification 
   };
   const bindings = [
     { path: "/a", operation: "getDecision", params: { decision_id: "{page_id}" } },
-    { path: "/b", operation: "getDrain", params: { probe: "{page_id}" } },
+    { path: "/b", operation: "getUsage", params: { probe: "{page_id}" } },
   ];
   const page = { id: "page", title: "Page", spec: { route: "/{page_id}", a2ui: [create, components], bindings } };
   const links = { id: "links", title: "Links", spec: { route: "/workspaces/{w}/notify/{n}", a2ui: [create, components], bindings } };
@@ -486,7 +486,6 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     const path = String(url).replace("/v1/workspaces/ws-1", "");
     if (url === "/v1/session") return Response.json({ ...SESSION, role, on_behalf_of: { kind: "human", id: "Ada" } });
     if (path === "/views") return Response.json({ items: VIEWS });
-    if (path === "/drain") return Response.json({ drained: true, started_at: "2026-12-20T14:02:00Z" });
     if (path === "/item-projects") return Response.json({ items: [{ project_id: "p1", counts: {} }, { project_id: "p2", counts: {} }] });
     const asks = /^\/projects\/(p1|p2)\/asks$/.exec(path);
     // The Inbox count needs every project's answer: p2's first comes late, and a later one never.
@@ -514,7 +513,6 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
     // CASE 1: the bar's four entries at the bottom of the phone, and no count until it is known.
     const bar = await at("/console/");
     expect(screen.getByText("Break-glass session as operator, for Ada")).toBeTruthy();
-    await screen.findByText(/Sortyard is drained/);
     await onAPhone(async () => {
       // Found by role, so only what the phone displays.
       const entries = bar.getAllByRole("button");
@@ -522,8 +520,7 @@ test("CASE 1-3: a phone's bottom bar has Home, Inbox with its count, Views and S
       // At the bottom, and not stretched up from there.
       const place = getComputedStyle(entries[0].closest("aside")!);
       expect([place.position, place.bottom, place.top || "auto", place.height || "auto"]).toEqual(["fixed", "0px", "auto", "auto"]);
-      // Everything to tap in the frame is 44 px high, the time in the banner included.
-      expect(document.querySelector("button time")).toBeTruthy();
+      // Everything to tap in the frame is 44 px high.
       for (const tap of document.querySelectorAll("button, a, select, summary"))
         expect(getComputedStyle(tap).minHeight, tap.textContent ?? "").toBe("44px");
       // The frame reads again before the first count is in: that count still shows, on the phone.

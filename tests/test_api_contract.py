@@ -412,8 +412,6 @@ BODIES: dict[str, Any] = {
     },
     "createAdhocJob": {"project_id": "proj-a", "lane": "example", "prompt": "What is ten?"},
     "requestItemChange": {"answer": "resume", "reason": "the contract test asks"},
-    "startDrain": {"reason": "the contract test drains"},
-    "resumeDrain": {"reason": "the contract test resumes"},
     "amendItem": {"priority": 5, "reason": "the contract test amends"},
     "createBacklogEntry": {
         "id": "bl-contract",
@@ -675,9 +673,6 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getItemFindings", "viewer", 200),
     ("getItemLog", "filer", 200),
     ("requestItemChange", "operator", 202),
-    ("getDrain", "viewer", 200),
-    ("startDrain", "operator", 201),
-    ("resumeDrain", "admin", 200),
     ("admitItem", "grooming-agent", 201),
     ("createAdhocJob", "operator", 201),  # run after the loop, under the non-code stage
     ("amendItem", "operator", 200),
@@ -1167,7 +1162,6 @@ def notify_flow(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_every_operation_succeeds_as_the_spec_says(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("SORTYARD_DRAIN_ENABLED", "true")  # chart drain.enabled: startDrain runs
     install_fake_channel(monkeypatch)  # putConnection names an installed adapter
     monkeypatch.setenv("SORTYARD_NOTIFY_CHANNELS", "email,slack")  # the chart's notify.channels
     flow = claude = ""
