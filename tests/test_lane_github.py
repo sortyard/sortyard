@@ -1075,6 +1075,25 @@ def test_the_repository_probe_pushes_and_deletes_a_scratch_ref() -> None:
                 assert token not in output
 
 
+def test_a_short_network_fault_does_not_fail_the_repository_probe() -> None:
+    """A write with no answer is tried again; a push whose delete never gets one passes."""
+    with world() as w:
+        probe = RepositoryProbe(w.port, sleep=lambda seconds: None)
+        need, before = Need.parse(f"repository:{REPO}"), dict(w.repo.refs)
+        w.fake.fail_next(Fault(), operation="git/create-ref")
+        w.fake.fail_next(Fault(), Fault(502), operation="git/delete-ref")
+        assert probe(need, LANE).passed and w.repo.refs == before
+        w.fake.fail_next(*[Fault()] * 4, operation="git/delete-ref")
+        result = probe(need, LANE)
+        (left,) = w.repo.refs.keys() - before.keys()
+        assert result.passed and left in result.output and not w.fake.faulted()
+        # One refusal fails the probe at once. A branch it did not push is never deleted.
+        w.fake.fail_next(Fault(403), operation="git/delete-ref")
+        assert not probe(need, LANE).passed and len(w.repo.refs) == len(before) + 2
+        taken = RepositoryProbe(w.port, unique=lambda: left.rpartition("/")[2])
+        assert not taken(need, LANE).passed and left in w.repo.refs
+
+
 class _DropsWorkflows(_Wrapped):
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         token = self._port.token(repository, permissions)
@@ -1083,7 +1102,7 @@ class _DropsWorkflows(_Wrapped):
 
 class _CannotDelete(_Wrapped):
     def delete_ref(self, token: Token, repository: str, ref: str) -> None:
-        raise GitHubError(422, "DELETE", ref, "Reference does not exist")
+        raise GitHubError(403, "DELETE", ref, "Forbidden")
 
 
 def everything_said(error: BaseException) -> str:
