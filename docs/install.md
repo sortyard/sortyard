@@ -23,13 +23,19 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Red-main observer (optional) | Deployment | `redMain.*` |
 | Traces (optional) | Sent by the kernel to an OTLP/HTTP collector you run (SigNoz) | `observability.otlpEndpoint` |
 
-Every object is namespaced; nothing is cluster-wide.
+Nothing is cluster-wide but one more namespace, `sortyard-credentials`, which the chart makes for the
+sign-ins and API keys, with two Roles in it. Who installs needs the right to make it, or an
+administrator makes it first and `kernel.credentials.createNamespace` is set to `false`.
 
 ## Prerequisites
 
 - **A conformant Kubernetes cluster**, 1.27 or newer: k3s, kind, kubeadm or a managed one.
   About 2 CPU and 4 GiB of memory free for Sortyard itself, plus what the worker Jobs of your
   lanes need while they run.
+- **For the ready agent worker, x86-64 nodes with a recent Linux kernel.** Every command the agent
+  runs is held in a sandbox that needs Landlock (Linux 6.2 or newer) and, below Linux 6.12,
+  unprivileged user namespaces. Without them the agent refuses to start and says so
+  ([Sandbox](../worker/README.md#sandbox-sortyard-195)).
 - **A default StorageClass** (k3s ships `local-path`), or set `postgres.persistence.storageClass`.
   Or an existing Postgres 16 server: `postgres.enabled=false`, `postgres.external.host`,
   `postgres.auth.existingSecret`; its user needs `CREATEDB` for the engine's two databases
@@ -39,28 +45,54 @@ Every object is namespaced; nothing is cluster-wide.
   model API). A cluster with no Internet route can mirror the images and set
   `image.repository`, `postgres.image`, `engine.image` and `engine.toolsImage`.
 - **On your workstation:** `kubectl` and Helm 3.12 or newer, and a clone of this repository.
-- **A GitHub App** installed on every repository a lane works in, with the repository
-  permissions *Contents: read and write*, *Pull requests: read and write*, *Checks: read*,
-  *Actions: read* (the red-main observer) and *Workflows: read and write* (only for a
-  repository a lane declares `workflow-files = true` for). Note its App id and download a
-  private key.
-- **A worker image** for each lane: the Sortyard image plus your agent command
-  ([Worker image](worker-image.md)). The smoke test below uses the published replica worker,
-  whose agent is a script.
+- **A GitHub App** of your own, installed on every repository a lane works in
+  ([below](#the-github-app)).
+- **A Claude subscription** for the agent. Claude Code builds, fixes and reviews with it. With a
+  ChatGPT subscription as well, Codex can do the reviews
+  ([below](#reviews-by-codex)); it is not needed.
+- **A worker image** for each lane. Sortyard publishes a ready one with every commit, which this
+  page uses: `ghcr.io/sortyard/sortyard:worker-<commit>`, agent command `estate-agent`
+  ([worker/](../worker/README.md)). For an agent of your own, see [Worker image](worker-image.md).
+
+## The GitHub App
+
+Make it where the repositories are: **Settings > Developer settings > GitHub Apps > New GitHub
+App** of your account, or the same page of your organisation's settings.
+
+1. Give it any free name and any homepage URL. Under *Webhook*, clear **Active**: Sortyard asks
+   GitHub and receives nothing from it.
+2. Under *Repository permissions* choose **Contents: read and write**, **Pull requests: read and
+   write**, **Checks: read** and **Actions: read**. Add **Workflows: read and write** only for a
+   repository whose lane declares `workflow-files = true`.
+3. Leave *Only on this account* chosen and press **Create GitHub App**. Note the **App ID**.
+4. Under *Private keys* press **Generate a private key**. Keep the file as `github-app.pem`,
+   readable by you alone.
+5. Under *Install App*, install it on the account, with **Only select repositories** and the
+   repositories your lanes work in.
 
 ## Images
 
 The `publish` workflow pushes, for every commit on `main`:
 
 - `ghcr.io/sortyard/sortyard:<commit>`: every Sortyard service, and the base of a worker image;
+- `ghcr.io/sortyard/sortyard:worker-<commit>`: that image plus the ready agent (`estate-agent`,
+  with Claude Code and Codex), for your lanes;
 - `ghcr.io/sortyard/sortyard-replica-worker:<commit>`: that image plus the replica's scripted
   agent, for the smoke test.
 
-Name both by digest. The digests are in the summary of the publish run of the commit you
-install (Actions, `publish`), or read them with
-`docker buildx imagetools inspect ghcr.io/sortyard/sortyard:<commit>`.
+Name each by digest. The digests are in the summary of the publish run of the commit you install
+(Actions, `publish`), or read them yourself:
 
-**Both must be pullable by your cluster.** They are meant to be public, and the `publish` run
+```sh
+for tag in sortyard:<commit> sortyard:worker-<commit> sortyard-replica-worker:<commit>; do
+  docker buildx imagetools inspect ghcr.io/sortyard/$tag | grep -m1 Digest
+done
+```
+
+The first goes to `image.digest`, the second to `kernel.signIn.image` and the lane's `worker`, the
+third to the smoke test.
+
+**All must be pullable by your cluster.** They are meant to be public, and the `publish` run
 checks that by pulling each back with no credential; its summary reports both digests only when
 that passed. Until an admin of the GitHub organisation has made the packages public (GHCR makes
 a new package private), that run fails at its pull. Then either wait for that, or give the
@@ -78,7 +110,7 @@ reads a credential from values.
 | Secret (name is yours) | Key | What | Named in |
 |---|---|---|---|
 | `sortyard-github-app` | `private-key.pem` | The GitHub App's private key (PEM) | `kernel.github.appKeySecret` (and `appKeySecretKey` for another key) |
-| One per lane secret, e.g. `claude-code-oauth-token` | e.g. `CLAUDE_CODE_OAUTH_TOKEN` | A credential a lane declares under `[[secrets]]`, given to its agent | `kernel.worker.secrets` (by default the Secret is the lane secret's name in lower case with dashes, and the key is the name) |
+| One per lane secret, e.g. `my-deploy-token` (none for Claude: you [sign in](#sign-in-to-claude) after the install) | e.g. `MY_DEPLOY_TOKEN` | A credential a lane declares under `[[secrets]]`, given to its agent | `kernel.worker.secrets` (by default the Secret is the lane secret's name in lower case with dashes, and the key is the name) |
 | Postgres password (optional) | `password` | Only for `postgres.auth.existingSecret`; otherwise the chart generates one and keeps it across upgrades | `postgres.auth.existingSecret` |
 | Engine database password (optional) | `password` | Only for an engine on its own external server | `engine.database.existingSecret` |
 | Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster; the token's Role there is yours and must grant what [Kernel service](kernel.md) lists, including `get` on `configmaps`, before an upgrade | `kernel.workers.clusterSecret` |
@@ -89,8 +121,6 @@ kubectl create namespace sortyard
 umask 077
 kubectl -n sortyard create secret generic sortyard-github-app \
   --from-file=private-key.pem=./github-app.pem
-kubectl -n sortyard create secret generic claude-code-oauth-token \
-  --from-file=CLAUDE_CODE_OAUTH_TOKEN=./claude-code-oauth-token
 ```
 
 `--from-file` keeps the value off the command line and out of your shell history.
@@ -98,8 +128,8 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 ### Model credentials
 
 The workspace's model credentials (Claude and Codex sign-ins, Anthropic and OpenAI API keys)
-are not Secrets you create. They are written through the API, and the console's Settings
-screens will use the same API. They are kept in the credential store (`kernel.credentialStore`,
+are not Secrets you create. They are written through the API, which the console's Settings
+screens use. They are kept in the credential store (`kernel.credentialStore`,
 default `kubernetes`). Each kind (`byos/claude`, `byos/codex`, `byok/anthropic`,
 `byok/openai`) holds any number of named credentials.
 
@@ -160,8 +190,9 @@ the code Claude shows), sees the pending ones in `listSubscriptions`, and remove
 A project-confined token is refused (403) by the sign-in operations; its `listSubscriptions`
 answers each subscription's state without the pending sign-ins.
 
-Worker Jobs do not read the store yet; the console's Settings > Subscriptions page will start and
-show these sign-ins.
+The console's Settings > Subscriptions page starts and shows these sign-ins. A worker Job runs on a
+stored credential when its provider's template names the credential's kind (`credentials`, as in
+the values under [Install](#install)).
 
 ## Lanes and their checks
 
@@ -202,15 +233,20 @@ engine:
 kernel:
   enabled: true
   github:
-    appId: "<App id>"
+    appId: "<App ID>"
     appKeySecret: sortyard-github-app
+  credentialWorkspace: ws-acme            # the workspace you make below
+  signIn:
+    image: ghcr.io/sortyard/sortyard@sha256:<the digest of worker-<commit>>
   worker:
     agents:
-      build: ["<agent>", "build"]
-      fix: ["<agent>", "fix"]
-      review: ["<agent>", "review"]
-    secrets:
-      CLAUDE_CODE_OAUTH_TOKEN: {secret: claude-code-oauth-token, key: CLAUDE_CODE_OAUTH_TOKEN}
+      build: ["estate-agent", "build"]
+      fix: ["estate-agent", "fix"]
+      review: ["estate-agent", "review"]
+    providers:
+      claude:                             # run on the Claude sign-in kept in Settings
+        argv: ["estate-agent", "{stage}", "--model", "{model}"]
+        credentials: ["byos/claude"]
   lanes:
     app: |
       version = 1
@@ -219,14 +255,11 @@ kernel:
       runner-pool = "github-hosted"
       ci = "checks"
       slots = 1
-      defaults = ["secret:CLAUDE_CODE_OAUTH_TOKEN"]
       [images]
-      worker = "<your worker image>@sha256:<digest>"
+      worker = "ghcr.io/sortyard/sortyard@sha256:<the digest of worker-<commit>>"
       [[repositories]]
       name = "<owner>/<repository>"
-      checks = ["test"]
-      [[secrets]]
-      name = "CLAUDE_CODE_OAUTH_TOKEN"
+      checks = ["test"]                   # the name of a job of its workflow
 ```
 
 Then, from the repository root at the commit you install:
@@ -237,7 +270,8 @@ kubectl -n sortyard get pods
 ```
 
 Helm returns once the migration Job has run. The engine waits for its schema Job, and the kernel
-for the engine, so give the first start a few minutes. All of `sortyard-api`, `sortyard-postgres`,
+for the engine, so give the first start a few minutes. Until the migrations have run, the kernel
+logs that relations do not exist; that ends by itself. All of `sortyard-api`, `sortyard-postgres`,
 `sortyard-engine` and `sortyard-kernel` are then Ready:
 
 ```sh
@@ -249,11 +283,60 @@ The workflow engine has no authentication of its own. Only pods of the release n
 it: if your cluster enforces NetworkPolicies, admit ingress to the `sortyard-engine` pods
 (port 7233) from this namespace only.
 
-Then make the workspace, a project per lane and the first operator
-([First operator](operators.md#first-operator)):
+Then make the workspace, a project per lane and the first operator. `bootstrap.toml` is the
+example of [First operator](operators.md#first-operator), whose names this page uses:
 
 ```sh
 kubectl -n sortyard exec -i deployment/sortyard-api -- sortyard-api --bootstrap - < bootstrap.toml
+```
+
+### Open the console
+
+With the port-forward above, the console is at `http://127.0.0.1:8080/console/`. Get a token for the
+operator, choose *Break-glass: sign in with an API token* there and paste it. The commands below
+read it from `TOKEN`, in the same shell:
+
+```sh
+TOKEN=$(kubectl -n sortyard exec deployment/sortyard-api -- \
+  sortyard-api --issue-operator-token rb-first-admin --on-behalf-of "<your name>")
+echo "$TOKEN"
+```
+
+It is a break-glass credential and lasts 12 hours (`--ttl` sets another time). For people to sign in as themselves, set up your
+identity provider ([Signing in to the console](operators.md#signing-in-to-the-console)).
+
+### Sign in to Claude
+
+1. In **Settings > Subscriptions** press **Sign in to Claude Code** and open the link. Approve there,
+   then enter the e-mail address of that Claude account and the code that Claude shows, and submit.
+   The link is good for 15 minutes.
+2. In **Settings > Providers**, under **Review**, choose the provider `claude`, the model `opus` and
+   the provider's default effort, and save. The default there is Codex, which needs a ChatGPT login.
+   The API does the same:
+
+```sh
+curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider": "claude", "model": "opus"}' \
+  http://127.0.0.1:8080/v1/workspaces/ws-acme/provider-config/review
+```
+
+### Reviews by Codex
+
+Optional, with a ChatGPT subscription. The ready agent reads the Codex CLI's login from a Secret, not
+from the sign-in in Settings: make one from the `auth.json` that `codex login` writes, add the values,
+upgrade the release, and leave the provider of **Review** at `codex`:
+
+```sh
+kubectl -n sortyard create secret generic codex-auth-json --from-file=CODEX_AUTH_JSON=./auth.json
+```
+
+```yaml
+kernel:
+  worker:
+    providers:
+      codex:
+        argv: ["estate-agent", "{stage}"]
+        secrets: ["CODEX_AUTH_JSON"]
 ```
 
 ### A worker Job's log
@@ -283,7 +366,7 @@ The kernel sends one trace per item to an OTLP/HTTP collector, SigNoz's ingest f
 
 ```sh
 helm upgrade sortyard charts/sortyard -n sortyard --reuse-values \
-  --set observability.otlpEndpoint=https://signoz.ts.noncelogic.com
+  --set observability.otlpEndpoint=https://signoz.example.com
 ```
 
 An item's trace is sent once the item has ended (merged or withdrawn), from what the kernel
@@ -328,30 +411,43 @@ Before the items it smoke-tests the install: `/healthz`, `/readyz` and `/v1/info
 API Service, the migrations recorded, the engine answering the API pod, the kernel rolled out
 with its replica available, and an operator made by `sortyard-api --bootstrap` reading through
 the API. Each merged item is read back through the API too. It ends with `lane: two items merged, the second across a kernel pod deletion`. Each item went
-`admitted`, `preflight`, `building`, `checking`, `reviewing`, `merging`, `merged`: the review is
+`planning`, `admitted`, `building`, `checking`, `reviewing`, `merging`, `merged`: the review is
 a real worker Job running the agent's `review`.
 
 ### 2. A real lane (your install)
 
-Admit one test item in a scratch repository the lane declares, as an operator of the lane's
-project. Before any build is dispatched the kernel runs one preflight probe per need of the item
-(worker image, runner pool, repository, secrets, services):
+Ask for one small change in a scratch repository. For this one it is the repository your lane names,
+with a branch `main` that holds a `hello.py` and a `test_hello.py`, and a workflow that runs on
+`pull_request` and has a job `test` that runs the tests: the name under `checks` is the name of that
+job. Pull requests can be squash-merged there, and `main` asks for no approval by a person and no
+merge queue (with a queue the App also needs *Merge queues: read and write*). Then:
 
 ```sh
-# Admit one item (ITEM REPOSITORY LANE WORKSPACE PROJECT ROLE_BINDING), the way the smoke test does:
-kubectl -n sortyard exec -i deployment/sortyard-api -- \
-  python - smoke-1 <owner>/<scratch repository> app <workspace> <project> <operator binding> \
-  < replica/admit.py
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:8080/v1/workspaces/ws-acme/items -d @- <<'EOF'
+{"id": "first-1", "project_id": "proj-app", "lane": "app", "risk_tier": "low",
+ "repository": "<owner>/<scratch repository>",
+ "title": "Greet the world when no name is given",
+ "spec": {"runner": "platform",
+          "outcome": "greet() in hello.py, called without a name, returns Hello, world!",
+          "acceptance": [{"test": "test_hello.py", "name": "greets the world when no name is given"}]}}
+EOF
+```
 
-# Follow it to review and merge:
+Say in `outcome` what is true afterwards, and in `acceptance` which test shows it. Follow the item
+in the console, or here:
+
+```sh
 kubectl -n sortyard exec statefulset/sortyard-postgres -- psql -U sortyard sortyard -tAc \
-  "SELECT state FROM sortyard.item WHERE id = 'smoke-1'"
+  "SELECT state FROM sortyard.item WHERE id = 'first-1'"
 kubectl -n sortyard get jobs -l app.kubernetes.io/managed-by=sortyard
 ```
 
-The item reaches `reviewing` once a worker Job has pushed its branch, its pull request is open
-and the lane's checks passed; it is `merged` when the review approved. A need that fails
-preflight opens a capability-gap item naming it and the item waits.
+The item starts in `planning`, where the kernel runs one preflight probe per need of the item (worker
+image, runner pool, repository, secrets, services); a need that fails opens a capability gap that
+names it, and the item waits. It reaches `reviewing` once a worker Job has pushed its branch, its pull
+request is open and the lane's checks passed. When the review approves it goes to `merging`, and to
+`merged` once GitHub says so. A change this small takes a few minutes.
 
 ## Upgrade and removal
 
