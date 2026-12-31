@@ -323,8 +323,10 @@ def check_claude(argv):
         "--disallowedTools",
         "Monitor",
     ]
-    if os.environ.get("FAKE_CLAUDE_MODE") == "review":
-        refuse("a review runs on Codex, never on Claude Code (owner intent I74)")
+    if os.environ.get("FAKE_CLAUDE_MODE") == "review":  # a Job with no Codex login
+        want += ["Edit", "Write", "NotebookEdit"]
+        if "CODEX_AUTH_JSON" in os.environ:
+            refuse("a review runs on Codex where there is a Codex login (owner intent I74)")
     if os.environ.get("FAKE_CLAUDE_MODEL"):
         want += ["--model", os.environ["FAKE_CLAUDE_MODEL"]]
     (LOG / "argv.json").write_text(json.dumps(argv))
