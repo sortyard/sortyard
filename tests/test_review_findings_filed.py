@@ -30,12 +30,23 @@ ENDED = {"merged", "escalated", "withdrawn"}
 # What review-reraise-anchored writes: an unlabeled lowercase credential-shaped string in its key
 # and its file anchor.
 SECRET = "q7vl2mx9pr4tw8zk1nb5cd3fg6hj0ae2iu7oy4st"
-#: What a filed entry's `spec.finding` carries besides its references, of a finding not of a
-#: security kind: the reviewer's words, redacted (sy-followup-carries-finding-text, runner
-#: doctrine R7's exception).
+#: The references a filed entry's `spec.finding` holds of each finding.
+REFERENCES = {"item_id", "review_run", "recorded", "index", "kind", "pull_request"}
+#: What it carries besides, of a finding not of a security kind: the reviewer's words, redacted
+#: (sy-followup-carries-finding-text, runner doctrine R7's exception).
 TEXT = {"text", "key", "repository", "file"}
 # Short, so the service's filing loop passes many times while a test drives it.
 INTERVAL = "0.1"
+
+
+def _ref(entry: dict[str, Any]) -> dict[str, Any]:
+    """The references of an entry filed from one open finding: the source item, its pull
+    request and the one finding it lists (sy-findings-filed-groomed: one entry per pull request
+    lists every finding)."""
+    finding = entry["spec"]["finding"]
+    assert set(finding) == {"item_id", "pull_request", "findings"}, finding
+    (one,) = finding["findings"]
+    return {"item_id": finding["item_id"], "pull_request": finding["pull_request"], **one}
 
 
 def _entries(w: World, state: str | None = None) -> list[dict[str, Any]]:
@@ -139,6 +150,47 @@ def test_case_2_a_filed_entry_or_item_of_another_project_is_refused(
 
 
 @requires_postgres
+def test_case_5_a_failed_filing_is_made_by_a_later_pass_and_the_merge_is_unaffected(
+    tmp_path: pathlib.Path,
+) -> None:
+    """CASE 5: the backlog refuses every write while the item merges (injected); the running
+    service files it once the failure clears."""
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=None, actions=_actions("review-reraise")) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            with w.connect() as conn:
+                conn.execute(
+                    "CREATE FUNCTION sortyard.refuse_backlog() RETURNS trigger LANGUAGE plpgsql"
+                    " AS $$ BEGIN RAISE EXCEPTION 'injected: the backlog refuses writes'; END $$"
+                )
+                conn.execute(
+                    "CREATE TRIGGER refuse_backlog BEFORE INSERT ON sortyard.backlog_entry"
+                    " FOR EACH ROW EXECUTE FUNCTION sortyard.refuse_backlog()"
+                )
+            _admit(w, "ITEM-1")
+            service = Service(w)
+            try:
+                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")  # merged all the same
+                await _passes(w, service)  # its filing loop tried, and failed
+                assert _entries(w) == []
+                with w.connect() as conn:
+                    conn.execute("DROP TRIGGER refuse_backlog ON sortyard.backlog_entry")
+                await _until(
+                    w, service, lambda: len(_entries(w)) >= 1, "filed after the failure", FILED
+                )
+                await _passes(w, service)
+            finally:
+                await service.kill()
+            (entry,) = _entries(w)
+            assert entry["source"].startswith("finding:ITEM-1:")
+            assert _ref(entry)["recorded"] == "unanswered"
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_case_6_a_withdrawn_item_with_findings_noticed_files_nothing(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -174,6 +226,35 @@ def test_case_6_a_withdrawn_item_with_findings_noticed_files_nothing(
                 ).fetchone()
             assert row is not None and row[0] >= 1  # recorded on the item
             assert _of(w, "ITEM-1") == []
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_case_4_a_finding_recorded_both_ways_is_one_entry(tmp_path: pathlib.Path) -> None:
+    """CASE 4: the review of the fix's diff re-raises the earlier finding (unanswered) anchored
+    outside the scope (noticed): one entry, through the backlog read."""
+
+    async def scenario() -> None:
+        actions = _actions("review-reraise-outside")
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            w.env["SORTYARD_OBSERVER_INTERVAL_SECONDS"] = INTERVAL
+            _admit(w, "ITEM-1")
+            service = Service(w)
+            try:
+                await _until(w, service, _merged(w, "ITEM-1"), "ended")
+                assert w.states()["ITEM-1"] == "merged", w.path("ITEM-1")
+                await _until(w, service, lambda: len(_entries(w)) >= 1, "filed", FILED)
+                await _passes(w, service)
+            finally:
+                await service.kill()
+            (entry,) = _entries(w)
+            finding = _ref(entry)
+            assert set(finding) == REFERENCES | TEXT and finding["recorded"] == "unanswered"
+            assert (finding["key"], finding["text"]) == (
+                "dual-finding",
+                "The retry count is wrong.",
+            )
 
     asyncio.run(scenario())
 
@@ -642,6 +723,10 @@ def test_race_case_2_a_filer_pass_interleaved_with_the_finding_writes_files_it_h
             assert "security" in spec["held"], spec
             kinds = {f["index"]: f["kind"] for f in spec["finding"]["findings"]}
             assert kinds[2] == "security", kinds
+            # sy-followup-carries-finding-text CASE 3: a security finding stays a reference.
+            (held,) = [f for f in spec["finding"]["findings"] if f["kind"] == "security"]
+            assert set(held) == {"review_run", "recorded", "index", "kind"}, held
+            assert "The probe port is wrong." not in str(entry) and "probe.tf" not in str(entry)
             assert _listed(entry) == _served(w, "ITEM-1") and len(_listed(entry)) == 3
             # Another pass of the kernel's filer files nothing more; pickup skips the held entry.
             assert await asyncio.to_thread(built(w.settings()).run_pass) == 0

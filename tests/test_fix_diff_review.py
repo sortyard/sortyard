@@ -145,6 +145,8 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
     escalated = fix_diff_bounded({"outcome": "findings", "detail": risky}, earlier, ["x"])
     assert escalated is not None and escalated["outcome"] == "unrunnable"
     assert escalated["detail"]["rule"] == "fix-diff-review"
+    # Marked person-only, so no route the pinned table gives unrunnable sends it to a fix (R9).
+    assert escalated["detail"][policies.PERSON_ONLY_MARK] is True, escalated
     assert "leak" not in escalated["detail"]["reason"]  # finding keys are withheld from reads
     # An earlier finding of a blocking kind, re-raised, holds for a person (the lead, 12-08
     # 10:00 AM ET): a fixer that answered it "fixed" without fixing it does not merge it.
@@ -1205,12 +1207,15 @@ _LEGACY_UNREADABLE = {
 }
 
 
-def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_fires_after() -> (
-    None
-):
+@pytest.mark.parametrize(
+    "held", [_held(dropped=None), dict(_LEGACY_UNREADABLE)], ids=["held", "legacy-unreadable"]
+)
+def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_fires_after(
+    held: dict[str, Any],
+) -> None:
     """R9 (review-result-lost-on-repack), checked at expiry: a level 9 item whose fix's diff
-    review is person-only (the legacy form of an unreadable result, unrunnable with only its
-    head and reason) entered its on-repeat wait under the base code
+    review is person-only (a held security finding; the legacy form of an unreadable result,
+    unrunnable with only its head and reason) entered its on-repeat wait under the base code
     (tests/item_pre_person_stop), its timer armed, defaulting to fixing. The current code is
     deployed, and the timer fires: the item is held for a person, no second fixer is dispatched
     and no request is made on its behalf. The history replays with no defect."""
@@ -1225,10 +1230,10 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
         script={
             "reviewing": [
                 {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                dict(_LEGACY_UNREADABLE),
+                held,
                 # The legacy unreadable result: the base answers it resume (back to the review)
                 # and reaches the on-repeat wait when the review gives it again.
-                dict(_LEGACY_UNREADABLE),
+                *([dict(held)] if held["outcome"] == "unrunnable" else []),
             ],
             "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
         }
@@ -1249,10 +1254,11 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
     assert recorded.defect is None, recorded
     assert recorded.status == "running", recorded
     states = fakes.states()
-    # Still held for a person: in the wait (a marked person-only stop, held at expiry), or at
-    # the person's stop the fix's dispatch sends it to (the legacy form, which the expiry does
-    # not classify: its default's fix has nothing to fix, so it is held at dispatch).
-    assert states[-1] in ("waiting", "escalated"), states
+    # Still held for a person: in the wait (a held review, held at expiry), or at the person's
+    # stop the fix's dispatch sends it to (the legacy form, which the expiry does not classify:
+    # its default's fix has nothing to fix, so it is held at dispatch).
+    stop = "escalated" if held["outcome"] == "unrunnable" else "waiting"
+    assert states[-1] == stop, states
     assert len(fakes.calls_for("fixing")) == 1  # only the first fix: no second fixer
     assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
 
