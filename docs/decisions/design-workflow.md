@@ -154,8 +154,7 @@ loop did not converge (I112). Two changes:
 - **Only credential and sandbox items are designed first.** The designer routes an item to a
   design Job only when its holds include R1, R2, R3 or R10 (`admission.design_holds`). An item
   holding only other rules (R4, R9 ...) passes `designing` as `not-risky` and builds directly,
-  held to the doctrine in its brief. A repeat finding on such an item is never designed: it
-  stops `needs-direction` for a person, person-only, with the repeated finding kept.
+  held to the doctrine in its brief.
 - **A second unagreed review ends the loop.** The revise of the last design round stops
   `unagreed` for a person once, marked person-only: no policy, item default or table answers it,
   so no third design round runs automatically. A person's `continue` or `direct` is unchanged.

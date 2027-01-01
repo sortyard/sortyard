@@ -20,7 +20,6 @@ const MATTERS: Readonly<Record<string, Kind[]>> = {
   "output-unavailable": ["checks"],
   "result-unreadable": ["log"],
   refused: ["log"],
-  "repeat-finding": ["findings"],
   "unknown-need": [],
   "blocker-withdrawn": [],
   "fix-rounds-spent": ["findings"],

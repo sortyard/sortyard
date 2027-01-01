@@ -719,24 +719,6 @@ class Items:
                 seen[key] = {**e, "id": key}
         return list(seen.values())
 
-    def pending_redesign(self, tenant: str, item: str) -> dict[str, Any] | None:
-        """The detail a review's `repeat-finding` sent the item back to its designer with
-        (sy-repeat-finding-redesign, CASE 1), while that redesign is not yet built: the item has
-        not entered building since. None otherwise. What keeps a revised redesign a redesign."""
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT r.detail FROM sortyard.item_run AS r"
-                " WHERE r.workspace_id = %(w)s AND r.item_id = %(i)s"
-                "   AND r.state = 'designing' AND r.from_state = 'reviewing'"
-                "   AND r.detail->>'rule' = 'repeat-finding'"
-                "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_run AS b"
-                "     WHERE b.workspace_id = r.workspace_id AND b.item_id = r.item_id"
-                "       AND b.state = 'building' AND b.sequence > r.sequence)"
-                " ORDER BY r.sequence DESC LIMIT 1",
-                {"w": tenant, "i": item},
-            ).fetchone()
-        return dict(row[0]) if row and isinstance(row[0], dict) else None
-
     def design_revisions(self, tenant: str, item: str) -> list[int]:
         """The dispatches of the item's design reviews that asked for a revision (a stay of
         `design-review` left on its outcome for `designing`), oldest first, since its rounds last
