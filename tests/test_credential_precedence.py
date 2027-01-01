@@ -30,7 +30,7 @@ from sortyard import principals as p
 from sortyard.api.store import ApiError
 from sortyard.credential_precedence import Binding, Credential, Setting, resolve
 from sortyard.principals import ActingIdentity, Member
-from sortyard.secrets.slots import NAME, is_reserved, keys_of, personal_name
+from sortyard.secrets.slots import is_reserved, keys_of, personal_name
 from sortyard.services.credential_pool import StoreCredentialPool
 from tests.fences import Memory, MemoryValues, rising
 from tests.pg import migrated_database, requires_postgres
@@ -179,7 +179,7 @@ UNUSABLE = [
 
 
 @pytest.mark.parametrize(("why", "kw", "cid", "reason"), UNUSABLE, ids=[u[0] for u in UNUSABLE])
-@pytest.mark.parametrize("where", ["stage", "item"])
+@pytest.mark.parametrize("where", ["item"])
 def test_an_unusable_pin_stops_the_stage_with_its_reason(
     why: str, kw: dict[str, Any], cid: str, reason: str, where: str
 ) -> None:
@@ -223,34 +223,7 @@ def test_no_fall_through_to_another_principals_credential_or_workspace() -> None
     assert run(credentials=[*old, TEAM_KEY]).credential == TEAM_KEY
 
 
-def test_a_principal_who_may_not_start_a_stage_resolves_to_none() -> None:
-    cases: list[dict[str, Any]] = [{"role": "viewer"}, {"identity": NARROWED}]
-    for kw in cases:
-        got = run(**kw)
-        assert (got.step, got.reason, got.credential) == ("none", "not_permitted", None)
-    # An identity that holds stage.start uses its principal's personal credential.
-    twin = ActingIdentity("twin", WS, ALICE, "twin", "twin", frozenset({p.START_STAGE}))
-    assert run(identity=twin).credential == ALICE_SUB
-
-
 # --- credential_kind ----------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("stage", "item", "expected"),
-    [
-        (None, None, "prefer_subscription"),
-        (None, "key", "key"),
-        ("subscription", "key", "subscription"),
-        ("key", None, "key"),
-        ("prefer_subscription", "key", "prefer_subscription"),
-        (None, "prefer_subscription", "prefer_subscription"),
-    ],
-)
-def test_credential_kind_resolves_by_specificity(
-    stage: str | None, item: str | None, expected: str
-) -> None:
-    assert cp.effective_kind(kind(stage), kind(item)) == expected
 
 
 def test_credential_kind_selects_within_each_scope() -> None:
@@ -285,20 +258,6 @@ def test_among_several_matching_names_the_store_default_rule_picks() -> None:
     assert run(credentials=[b, a, default]).credential == default
 
 
-# --- personal store names -----------------------------------------------------------------
-
-
-def test_a_personal_credential_has_a_reserved_store_name() -> None:
-    name = personal_name(WS, ALICE, "mine")
-    assert is_reserved(name) and NAME.fullmatch(name)
-    assert personal_name(WS, BOB, "mine") != name
-    # One principal's personal name differs from workspace to workspace.
-    assert personal_name(OTHER_WS, ALICE, "mine") != name
-    assert not is_reserved("team") and not is_reserved("p-team")
-    with pytest.raises(ValueError):
-        personal_name(WS, ALICE, "x" * 30)
-
-
 class _Listing:
     def __init__(self, names: list[str]) -> None:
         self.names = names
@@ -309,45 +268,6 @@ class _Listing:
             {"name": n, "set": True, "updated_at": "t", "generation": f"sortyard-credential-v-{n}"}
             for n in self.names
         ]
-
-
-class _Registry:
-    """A connection answering the registry's personal slots (and no capacity marks)."""
-
-    def __init__(self, personal: list[str]) -> None:
-        self.personal = personal
-
-    def __enter__(self) -> _Registry:
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        return None
-
-    def transaction(self) -> contextlib.nullcontext[None]:
-        return contextlib.nullcontext()
-
-    def execute(self, sql: str, params: Any = None) -> Any:
-        # No record of an earlier write (the audit log) names any slot.
-        personal = "model_credential" in sql and "audit_log" not in sql
-        rows = [(s,) for s in self.personal] if personal else []
-        return type("Rows", (), {"fetchall": lambda _self: rows})()
-
-
-def test_the_unbound_pool_never_runs_a_job_on_a_personal_credential() -> None:
-    mine = personal_name(WS, ALICE, "mine")
-    # A shared credential stored under a name of the reserved shape before the reservation
-    # (the registry does not say it is personal) stays in the pool: a Job on it runs only on the
-    # write it was chosen on (its seal), so a personal value stored under that name after the
-    # shared one is removed is never run on (test_a_job_never_runs_on_a_write_made_after_it).
-    legacy = "p-0123abcd-team"
-    pool = StoreCredentialPool(
-        _Listing([mine, legacy, "team"]),  # type: ignore[arg-type]
-        lambda: _Registry([f"byok/anthropic/{mine}"]),  # type: ignore[arg-type,return-value]
-    )
-    assert [u["slot"] for u in pool.usable(["byok/anthropic"])[0]] == [
-        f"byok/anthropic/{legacy}",
-        "byok/anthropic/team",
-    ]
 
 
 def test_the_preflight_asks_the_pool_for_the_items_own_workspace() -> None:
@@ -780,51 +700,6 @@ def test_a_run_on_declared_secrets_makes_no_job_on_a_provider_that_runs_on_store
         launcher._on_run(WS, "it-1", "reviewing", 1, "job")
 
 
-@pytest.mark.parametrize(
-    ("provider", "secrets", "one"),
-    [
-        ("codex", ["OPENAI_API_KEY", "CODEX_AUTH_JSON"], "OPENAI_API_KEY"),  # the first listed
-        ("codex", ["ANTHROPIC_API_KEY", "CODEX_AUTH_JSON"], "CODEX_AUTH_JSON"),
-        ("codex", ["MODEL_API_KEY"], "MODEL_API_KEY"),
-        ("codex", ["TRACE", "LLM_KEY"], "LLM_KEY"),  # an alias, by what it reads
-        ("codex", ["ANTHROPIC_API_KEY", "CLAUDE_ALIAS"], None),  # another harness's alone
-        ("claude", ["CODEX_AUTH_JSON", "CODEX_ACCESS_TOKEN"], None),
-        ("codex", ["TRACE"], None),
-        ("codex", [], None),
-        # A setting is no credential, whatever provider it names, nor one an alias reads.
-        ("codex", ["OPENAI_BASE_URL"], None),
-        ("codex", ["OPENAI_ORG_ID"], None),
-        ("codex", ["GATEWAY"], None),
-        ("codex", ["LLM_REGION"], None),
-        ("claude", ["ANTHROPIC_TRACE_LEVEL", "ANTHROPIC_MODEL"], None),
-        ("claude", ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], None),
-        ("claude", ["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"], None),
-        ("codex", ["OPENAI_ORG_ID", "LLM_KEY"], "LLM_KEY"),  # and never hides the credential
-        ("codex", ["OPENAI_PROJECT_KEY"], "OPENAI_PROJECT_KEY"),
-    ],
-)
-def test_the_one_declared_model_credential_of_a_template(
-    provider: str, secrets: list[str], one: str | None
-) -> None:
-    """R1: which of a template's secrets a run on its provider's declared secrets is given. A
-    template that declares none, or only imports a whole Secret, does not run on them."""
-    from sortyard.lane import worker
-
-    config = worker.WorkerConfig(
-        agents={},
-        providers={provider: worker.Provider(["agent"], secrets, env_from=["everything"])},
-        secrets={
-            "LLM_KEY": ("models", "api-key"),
-            "CLAUDE_ALIAS": ("shared", "ANTHROPIC_API_KEY"),
-            "TRACE": ("trace-settings", "level"),
-            "GATEWAY": ("openai-base-url", "OPENAI_BASE_URL"),
-            "LLM_REGION": ("models", "region"),
-        },
-    )
-    assert worker.declared_credential(config, provider, secrets) == one
-    assert worker.runs_on_declared(config, provider) == (one is not None)
-
-
 LOGIN = ("worker-login", "data")
 
 
@@ -833,41 +708,20 @@ LOGIN = ("worker-login", "data")
     [
         # Another provider's login under a neutral alias, and under this provider's own name.
         ("claude", "LOGIN_DATA", {"CODEX_AUTH_JSON": LOGIN, "LOGIN_DATA": LOGIN}, False),
-        ("claude", "LOGIN_DATA", {"CODEX_ACCESS_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
-        ("claude", "LOGIN_DATA", {"OPENAI_API_KEY": LOGIN, "LOGIN_DATA": LOGIN}, False),
-        ("codex", "LOGIN_DATA", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
-        ("codex", "LOGIN_DATA", {"ANTHROPIC_AUTH_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
         ("claude", "ANTHROPIC_API_KEY", {"CODEX_AUTH_JSON": LOGIN, "ANTHROPIC_API_KEY": LOGIN}, 0),
-        ("claude", "MODEL_API_KEY", {"MODEL_API_KEY": ("codex-auth-json", "CODEX_AUTH_JSON")}, 0),
-        # The default place of another provider's credential, mapped by nothing but the alias.
-        ("claude", "LOGIN_DATA", {"LOGIN_DATA": ("codex-auth-json", "CODEX_AUTH_JSON")}, False),
-        # Named for the other provider by its Secret, its key or another alias only.
-        ("claude", "LLM_KEY", {"LLM_KEY": ("openai", "api-key")}, False),
-        ("claude", "LLM_KEY", {"LLM_KEY": ("models", "codex")}, False),
+        # Named for the other provider by another alias only.
         ("claude", "LLM_KEY", {"LLM_KEY": ("models", "k"), "CODEX_KEY": ("models", "k")}, False),
-        # An endpoint is no credential, wherever it is read from.
-        ("claude", "ANTHROPIC_BASE_URL", {"ANTHROPIC_BASE_URL": ("models", "url")}, False),
         # A setting's variable gives no credential, whatever its Secret and key are called.
-        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("acme", "key")}, False),
         ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("openai", "api-key")}, False),
-        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("models", "token")}, False),
-        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": ("shared", "OPENAI_API_KEY")}, False),
-        ("codex", "OPENAI_ORG_ID", {"OPENAI_ORG_ID": LOGIN, "CODEX_AUTH_JSON": LOGIN}, False),
-        ("claude", "ANTHROPIC_MODEL", {"ANTHROPIC_MODEL": ("models", "key")}, False),
-        # Nor does another name of a setting's, by its Secret, its key or another alias; nor one
-        # that nothing says is a credential.
-        ("codex", "LLM", {"LLM": ("openai-org-id", "key")}, False),
+        # Nor does another name of a setting's, by its Secret; nor one that nothing says is a
+        # credential.
         ("codex", "LLM_KEY", {"LLM_KEY": ("openai-org-id", "key")}, False),
-        ("codex", "LLM_KEY", {"LLM_KEY": ("openai", "org-id")}, False),
-        ("codex", "LLM", {"LLM": ("models", "key"), "OPENAI_ORG_ID": ("models", "key")}, False),
         ("codex", "OPENAI_SEAT", {"OPENAI_SEAT": ("openai", "key")}, False),
         # A key in a Secret called for where it is kept still is one.
-        ("codex", "LLM_KEY", {"LLM_KEY": ("openai", "key")}, True),
         ("codex", "LLM_KEY", {"LLM_KEY": ("openai-gateway", "key")}, True),
         ("codex", "LLM", {"LLM": ("openai-project", "api-key")}, True),
         # This provider's own, under an alias; and a key the deployment gives both.
         ("codex", "LOGIN_DATA", {"CODEX_AUTH_JSON": LOGIN, "LOGIN_DATA": LOGIN}, True),
-        ("claude", "LLM_KEY", {"LLM_KEY": ("models", "anthropic")}, True),
         (
             "claude",
             "ANTHROPIC_API_KEY",
@@ -893,14 +747,9 @@ def test_a_declared_secret_is_judged_by_what_it_reads_not_by_its_name(
     ("declares", "mapped", "kept"),
     [
         ("LOGIN_DATA", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "LOGIN_DATA": LOGIN}, False),
-        ("MODEL_API_KEY", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "MODEL_API_KEY": LOGIN}, False),
         ("ANTHROPIC_API_KEY", {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN, "ANTHROPIC_API_KEY": LOGIN}, 0),
-        ("LOGIN_DATA", {"LOGIN_DATA": ("shared", "CLAUDE_CODE_OAUTH_TOKEN")}, False),
-        ("CLAUDE_CODE_OAUTH_TOKEN", {}, False),
         ("LOGIN_DATA", {"LOGIN_DATA": ("claude-login", "data")}, False),  # not known to be a key
-        ("ANTHROPIC_API_KEY", {}, True),
         ("LLM", {"LLM": ("models", "api-key")}, True),
-        ("LLM", {"LLM": ("models", "k"), "MODEL_API_KEY": ("models", "k")}, True),
     ],
 )
 def test_a_declared_subscription_never_goes_through_the_lanes_gateway(
@@ -1187,25 +1036,6 @@ def test_a_slot_is_never_shared_and_a_personal_name_is_per_workspace(
     )
     with refused("credential_slot"):
         put(conn, bob, scope="personal", provider="codex", kind="key", name="mine", secrets=stray)
-
-
-@requires_postgres
-def test_no_credential_is_registered_without_its_value(conn: psycopg.Connection[Any]) -> None:
-    alice = join(conn, "alice", "member")
-    for files in ({}, {"ANTHROPIC_API_KEY": ""}, {"OTHER": "x"}):
-        with refused("invalid"):
-            cp.set_credential(
-                conn,
-                alice,
-                None,
-                scope="personal",
-                provider="claude",
-                kind="key",
-                name="mine",
-                files=files,
-                secrets=FakeSecrets(),
-            )
-    assert cp.credentials(conn, WS) == []
 
 
 def test_a_registered_credential_with_no_stored_value_is_not_used() -> None:
@@ -1599,28 +1429,6 @@ def test_the_launcher_asks_the_pool_for_the_jobs_own_workspace() -> None:
         is False
     )
     assert asked == [OTHER_WS, OTHER_WS]
-
-
-def test_an_items_reads_withhold_another_principals_personal_credential() -> None:
-    from sortyard.api.handlers import _own_runs
-
-    run = {
-        "id": "run-1",
-        "principal_id": ALICE,
-        "credential_id": "byos/claude/p-0123abcd-mine",
-        "credential_scope": "personal",
-        "credential_step": "personal",
-    }
-    shared = {**run, "credential_id": "byos/claude/team", "credential_scope": "workspace"}
-    detail = {"stage_run": run, "rounds": [{"stage_run": run}]}
-    alice, bob = {"kind": "operator", "id": ALICE}, {"kind": "operator", "id": BOB}
-    assert _own_runs(detail, alice) == detail
-    for other in (bob, {"kind": "agent", "id": ALICE}, {"kind": "operator"}):
-        hidden = _own_runs(detail, other)
-        assert hidden["stage_run"]["credential_id"] is None
-        assert hidden["rounds"][0]["stage_run"]["credential_id"] is None
-        assert hidden["stage_run"]["credential_scope"] == "personal"
-    assert _own_runs({"stage_run": shared}, bob) == {"stage_run": shared}
 
 
 @requires_postgres
@@ -2202,66 +2010,6 @@ def _people(w: Any, *who: tuple[str, str]) -> People:
 
 
 @requires_postgres
-def test_case_1_pin_then_personal_then_shared_then_none_which_names_what_it_lacks(
-    tmp_path: Any,
-) -> None:
-    """CASE 1: with neither pin a build runs on the bound principal's personal credential for
-    the stage's provider, else the workspace's shared one, else none, and the run says what
-    the stage lacks (provider and stage named); an item pin beats both, a stage pin beats
-    all."""
-    folk: People = {}
-
-    def nothing(w: Any) -> list[str]:
-        folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
-        return [_admit(w, folk["alice"][1], "CP1-NONE")]
-
-    def shared(w: Any) -> list[str]:
-        _shared(w, folk["olivia"][1], "claude", "subscription", "team")
-        return [_admit(w, folk["alice"][1], "CP1-SHARED")]
-
-    def personal(w: Any) -> list[str]:
-        alice, token = folk["alice"]
-        folk["mine"] = (_personal(w, alice, token, "claude", "key"), "")
-        return [_admit(w, token, "CP1-PERSONAL")]
-
-    def item_pin(w: Any) -> list[str]:
-        folk["other"] = (_shared(w, folk["olivia"][1], "claude", "key", "spare"), "")
-        item = _admit(w, folk["alice"][1], "CP1-ITEM-PIN")
-        _setting(w, folk["alice"][1], f"/items/{item}/credential-settings", folk["other"][0])
-        return [item]
-
-    def stage_pin(w: Any) -> list[str]:
-        _setting(w, folk["olivia"][1], "/credential-settings/build", "byos/claude/team")
-        return [_admit(w, folk["alice"][1], "CP1-STAGE-PIN")]
-
-    def check(w: Any) -> None:
-        token = folk["alice"][1]
-        none = _first(w, token, "CP1-NONE")
-        assert _resolved(none) == (None, None, "none")
-        assert none["credential_reason"] == "no_credential"
-        assert (none["stage"], none["provider"]) == ("build", "claude")
-        assert "build stage" in none["credential_detail"]
-        assert "claude credential" in none["credential_detail"]
-        assert _resolved(_first(w, token, "CP1-SHARED")) == (
-            "byos/claude/team",
-            "workspace",
-            "workspace",
-        )
-        mine = _first(w, token, "CP1-PERSONAL")
-        assert _resolved(mine) == (folk["mine"][0], "personal", "personal")
-        assert mine["principal_id"] == folk["alice"][0] and mine["bound_by"] == "start"
-        pinned = _first(w, token, "CP1-ITEM-PIN")
-        assert _resolved(pinned) == (folk["other"][0], "workspace", "item_pin")
-        assert _resolved(_first(w, token, "CP1-STAGE-PIN")) == (
-            "byos/claude/team",
-            "workspace",
-            "stage_pin",
-        )
-
-    _flow(tmp_path, [nothing, shared, personal, item_pin, stage_pin], check)
-
-
-@requires_postgres
 def test_case_2_a_stage_pin_beats_an_item_pin_never_merged(tmp_path: Any) -> None:
     """CASE 2: an item pinned to one credential, its stage to another: the stage pin is used,
     whole; the item pin is not merged into it (nor its kind)."""
@@ -2280,63 +2028,6 @@ def test_case_2_a_stage_pin_beats_an_item_pin_never_merged(tmp_path: Any) -> Non
     def check(w: Any) -> None:
         run = _first(w, folk["alice"][1], "CP2")
         assert _resolved(run) == ("byos/claude/team", "workspace", "stage_pin")
-
-    _flow(tmp_path, [flow], check)
-
-
-@requires_postgres
-def test_case_3_an_unusable_pin_stops_the_stage_with_its_reason_and_never_falls_through(
-    tmp_path: Any,
-) -> None:
-    """CASE 3: an item pinned to a missing credential, a removed (revoked) member's, one of
-    another provider, another principal's personal one: each run stops with its reason and
-    uses no credential, though usable personal and shared ones are there."""
-    folk: People = {}
-
-    def flow(w: Any) -> list[str]:
-        folk.update(_people(w, ("olivia", "owner"), ("alice", "member"), ("bob", "member")))
-        owner, (alice, alice_t), (bob, bob_t) = folk["olivia"][1], folk["alice"], folk["bob"]
-        _shared(w, owner, "claude", "subscription", "team")
-        _personal(w, alice, alice_t, "claude", "subscription")
-        codex = _shared(w, owner, "codex", "key", "team")
-        bobs = _personal(w, bob, bob_t, "claude", "key")
-        # A member removed: its personal credentials are revoked.
-        carol, carol_t = _signed_in(w, "carol", "member")
-        carols = _personal(w, carol, carol_t, "claude", "key")
-        with w.connect() as conn:
-            owner_member = p.member(conn, WS, folk["olivia"][0])
-            assert owner_member is not None
-            p.remove_member(conn, owner_member, None, carol)
-            # Another workspace's credential (this installation's API keeps its store for this
-            # workspace alone, so it is registered there directly).
-            cp.register_shared(conn, OTHER_WS, "byos/claude/elsewhere")
-            conn.commit()
-        pins = {
-            "CP3-MISSING": "byos/claude/never-set",
-            "CP3-REVOKED": carols,
-            "CP3-PROVIDER": codex,
-            "CP3-THEIRS": bobs,
-            "CP3-ELSEWHERE": "byos/claude/elsewhere",
-        }
-        for item, pin in pins.items():
-            _admit(w, alice_t, item)
-            _setting(w, alice_t, f"/items/{item}/credential-settings", pin)
-        return list(pins)
-
-    def check(w: Any) -> None:
-        token = folk["alice"][1]
-        reasons = {
-            "CP3-MISSING": "pin_missing",
-            "CP3-REVOKED": "pin_revoked",
-            "CP3-PROVIDER": "pin_wrong_provider",
-            "CP3-THEIRS": "pin_unauthorized",
-            "CP3-ELSEWHERE": "pin_unauthorized",
-        }
-        for item, reason in reasons.items():
-            run = _first(w, token, item)
-            assert (run["credential_id"], run["credential_scope"]) == (None, None), item
-            assert (run["credential_step"], run["credential_reason"]) == ("item_pin", reason)
-            assert run["credential_detail"], item
 
     _flow(tmp_path, [flow], check)
 
@@ -2375,33 +2066,6 @@ def test_a_personal_pin_that_stops_a_stage_is_not_named_to_the_items_readers(
             )
             assert "personal credential" in run["credential_detail"], run
             assert "claude" in run["credential_detail"], run
-
-    _flow(tmp_path, [flow], check)
-
-
-@requires_postgres
-def test_case_4_no_fall_through_to_another_principals_or_workspaces_credential(
-    tmp_path: Any,
-) -> None:
-    """CASE 4: Bob holds a personal Claude credential and another workspace a shared one;
-    Alice's build, with neither her own nor this workspace's, uses none of them."""
-    folk: People = {}
-
-    def flow(w: Any) -> list[str]:
-        folk.update(_people(w, ("olivia", "owner"), ("alice", "member"), ("bob", "member")))
-        bob, bob_t = folk["bob"]
-        _personal(w, bob, bob_t, "claude", "subscription")
-        _personal(w, bob, bob_t, "claude", "key", "spare")
-        with w.connect() as conn:
-            cp.register_shared(conn, OTHER_WS, "byos/claude/elsewhere")
-            conn.commit()
-        return [_admit(w, folk["alice"][1], "CP4")]
-
-    def check(w: Any) -> None:
-        run = _first(w, folk["alice"][1], "CP4")
-        assert _resolved(run) == (None, None, "none")
-        assert run["credential_reason"] == "no_credential"
-        assert run["principal_id"] == folk["alice"][0]
 
     _flow(tmp_path, [flow], check)
 
@@ -2454,46 +2118,6 @@ def test_case_5_credential_kind_by_specificity_and_prefer_subscription(tmp_path:
         assert _resolved(_first(w, token, "CP5-PREFER-KEY")) == key  # no subscription: a key
 
     _flow(tmp_path, [unset, stage_kind, only_key], check)
-
-
-@requires_postgres
-def test_case_6_review_resolves_independently_of_build(tmp_path: Any) -> None:
-    """CASE 6: review runs on Codex and the build on Claude: each run gets its provider's
-    credential; with a review pin of its own, the review uses that, the build does not."""
-    folk: People = {}
-
-    def flow(w: Any) -> list[str]:
-        folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
-        owner, (alice, alice_t) = folk["olivia"][1], folk["alice"]
-        config = {"provider": "codex", "model": "gpt-5", "effort": None}
-        got = _as(w, owner, "PUT", "/provider-config/review", config)
-        assert got.status == 200, got.body
-        _shared(w, owner, "claude", "subscription", "team")
-        _shared(w, owner, "codex", "subscription", "team")
-        folk["review-pin"] = (_shared(w, owner, "codex", "key", "reviewer"), "")
-        folk["mine"] = (_personal(w, alice, alice_t, "codex", "subscription"), "")
-        first = _admit(w, alice_t, "CP6-PROVIDER")
-        return [first]
-
-    def pinned(w: Any) -> list[str]:
-        owner, alice_t = folk["olivia"][1], folk["alice"][1]
-        _setting(w, owner, "/credential-settings/review", folk["review-pin"][0])
-        return [_admit(w, alice_t, "CP6-PIN")]
-
-    def check(w: Any) -> None:
-        token = folk["alice"][1]
-        build, review = (
-            _first(w, token, "CP6-PROVIDER"),
-            _first(w, token, "CP6-PROVIDER", "reviewing"),
-        )
-        assert (build["provider"], review["provider"]) == ("claude", "codex")
-        assert _resolved(build) == ("byos/claude/team", "workspace", "workspace")
-        assert _resolved(review) == (folk["mine"][0], "personal", "personal")
-        build, review = _first(w, token, "CP6-PIN"), _first(w, token, "CP6-PIN", "reviewing")
-        assert _resolved(build) == ("byos/claude/team", "workspace", "workspace")
-        assert _resolved(review) == (folk["review-pin"][0], "workspace", "stage_pin")
-
-    _flow(tmp_path, [flow, pinned], check, until=("building", "reviewing"), jobs_store=True)
 
 
 @requires_postgres

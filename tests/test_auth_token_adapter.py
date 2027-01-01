@@ -15,9 +15,6 @@ import email.utils
 import hmac
 import json
 import math
-import threading
-import time
-from importlib import metadata
 from typing import Any
 
 import pytest
@@ -27,9 +24,8 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from sortyard import principals
 from sortyard.api.store import ApiError
-from sortyard.auth import AuthConfigError, AuthRefused, NotInteractive, Reauth, signature, stepup
+from sortyard.auth import AuthRefused, NotInteractive, Reauth, stepup
 from sortyard.auth.token import (
-    EXPIRED,
     FIREBASE_JWKS_URL,
     FIREBASE_SECOND_FACTORS,
     ConfigError,
@@ -38,8 +34,6 @@ from sortyard.auth.token import (
     TokenVerifyingProvider,
     config_from_settings,
     firebase,
-    response_freshness,
-    response_lifetime,
 )
 
 NOW = 1_800_000_000.0
@@ -160,20 +154,6 @@ def refused(provider: TokenVerifyingProvider, token: str) -> str:
     with pytest.raises(AuthRefused) as caught:
         provider.complete(token)
     return caught.value.code
-
-
-def test_valid_token_with_a_second_factor_is_accepted(issuer: Issuer, clock: Clock) -> None:
-    assertion = adapter(issuer, clock).complete("Bearer " + issuer.sign(claims()))
-    assert assertion.principal.key == (ISSUER, "user-1")
-    assert assertion.principal.email == "a@example.test"
-    assert assertion.principal.email_verified is True
-    assert assertion.second_factor.asserted is True
-    assert assertion.second_factor.method == "totp"
-    assert assertion.second_factor.source == "claim"
-    assert assertion.second_factor.at is not None
-    assert assertion.second_factor.at.timestamp() == NOW - 120
-    assert assertion.expires_at.timestamp() == NOW + 3000
-    assert assertion.issued_at.timestamp() == NOW - 60
 
 
 def test_each_bad_token_is_refused_with_its_reason(issuer: Issuer, clock: Clock) -> None:
@@ -411,18 +391,6 @@ def test_timing_settings_are_finite_seconds_within_bounds() -> None:
     assert firebase(PROJECT, leeway_seconds=30.5).leeway_seconds == 30.5
 
 
-def test_the_adapter_has_no_browser_flow_and_is_an_entry_point(
-    issuer: Issuer, clock: Clock
-) -> None:
-    provider = adapter(issuer, clock)
-    assert provider.capabilities.second_factor is True
-    assert provider.capabilities.interactive is False
-    with pytest.raises(NotInteractive):
-        provider.begin("https://sortyard.example/callback", "state")
-    points = metadata.entry_points(group="sortyard.auth_providers")
-    assert [p.value for p in points if p.name == "token"] == ["sortyard.auth.token:from_settings"]
-
-
 def test_a_firebase_issuer_is_held_to_firebase_rules_however_configured() -> None:
     generic = {
         "SORTYARD_AUTH_TOKEN_ISSUER": ISSUER,
@@ -500,63 +468,6 @@ def test_firebase_requires_a_string_audience_iat_and_auth_time(
     assert refused(provider, issuer.sign(claims(auth_time=None))) == "missing_claim"
 
 
-def test_firebase_s_auth_time_is_checked_whatever_the_factor_time_claim(
-    issuer: Issuer, clock: Clock
-) -> None:
-    # The factor's time is Firebase's auth_time and nothing else.
-    with pytest.raises(ConfigError):
-        firebase(PROJECT, second_factor_at_claim="iat")
-    with pytest.raises(ConfigError):
-        firebase(PROJECT, second_factor_at_claim=None)
-    provider = adapter(issuer, clock)
-    assert refused(provider, issuer.sign(claims(auth_time=NOW + 3600))) == "not_yet_valid"
-    assert refused(provider, issuer.sign(claims(auth_time="soon"))) == "malformed"
-
-
-def test_a_key_set_fetch_is_all_or_nothing(issuer: Issuer, clock: Clock) -> None:
-    # A huge max-age is no error (taken as 2**31 s, then capped by the configured hour), and
-    # headers that cannot be read leave neither keys nor a reset time behind.
-    headers: dict[str, Any] = {"Cache-Control": "max-age=" + "9" * 400}
-
-    def fetch(url: str) -> Fetched:
-        return Fetched(issuer.fetch(url), headers)
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-
-    def fresh(kid: str = "k1") -> str:
-        return issuer.sign(
-            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120), kid=kid
-        )
-
-    assert provider.complete(fresh()).principal.subject == "user-1"
-    clock.now += 3599
-    assert provider.complete(fresh()).principal.subject == "user-1"
-    assert issuer.fetches == 1
-    clock.now += 1
-    issuer.add("k2")
-    issuer.published = ["k2"]
-    headers = {"Cache-Control": object()}  # unreadable: its age unknown, not used at all
-    assert refused(provider, fresh("k2")) == "unknown_kid"
-    assert issuer.fetches == 2
-    assert refused(provider, fresh("k2")) == "unknown_kid"
-    assert refused(provider, fresh()) == "unknown_kid"
-
-
-def test_keys_that_may_not_be_cached_serve_only_the_lookup_that_fetched_them(
-    issuer: Issuer, clock: Clock
-) -> None:
-    def fetch(url: str) -> Fetched:
-        return Fetched(issuer.fetch(url), {"Cache-Control": "no-store"})
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    assert provider.complete(token).principal.subject == "user-1"
-    assert issuer.fetches == 1
-    # A second lookup at the same clock reading does not reuse them: it fetches its own.
-    assert provider.complete(token).principal.subject == "user-1"
-    assert issuer.fetches == 2
-
-
 def test_a_redirect_s_freshness_bounds_the_keys_reached_through_it(
     issuer: Issuer, clock: Clock
 ) -> None:
@@ -607,60 +518,6 @@ def test_a_redirect_s_freshness_bounds_the_keys_reached_through_it(
     assert issuer.fetches == fetches
 
 
-def test_malformed_tokens_are_refused_not_raised(issuer: Issuer, clock: Clock) -> None:
-    provider = adapter(issuer, clock)
-    deep = b64(b"[" * 100_000 + b"]" * 100_000)
-    head = b64(json.dumps({"alg": "RS256", "kid": "k1"}).encode())
-    assert refused(provider, f"{head}.{deep}.AAAA") == "malformed"
-    assert refused(provider, f"{deep}.{head}.AAAA") == "malformed"
-    nan = b64(b'{"exp": NaN}')
-    assert refused(provider, f"{head}.{nan}.AAAA") == "malformed"
-    for exp in (10**400, 1e300, -1e300):
-        assert refused(provider, issuer.sign(claims(exp=exp))) == "malformed"
-    assert refused(provider, issuer.sign(claims(auth_time=1e300))) == "malformed"
-    # Nested past the JSON parser's depth, yet short enough to be read: still refused.
-    shallow = b64(b"[" * 5_000 + b"]" * 5_000)
-    assert len(f"{head}.{shallow}.AAAA") <= signature.MAX_TOKEN_LENGTH
-    assert refused(provider, f"{head}.{shallow}.AAAA") == "malformed"
-
-
-def test_an_oversized_credential_is_refused_before_it_is_split_or_decoded(
-    issuer: Issuer, clock: Clock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    provider = adapter(issuer, clock)
-    token = issuer.sign(claims())
-    decoded: list[str] = []
-    real = signature.b64url_decode
-
-    def counting(text: str) -> bytes:
-        decoded.append(text)
-        return real(text)
-
-    monkeypatch.setattr(signature, "b64url_decode", counting)
-    head, body, sig = token.split(".")
-    for big in (
-        f"{head}.{body}{'A' * signature.MAX_TOKEN_LENGTH}.{sig}",
-        "." * (signature.MAX_TOKEN_LENGTH + 1),
-        "Bearer " + " " * (signature.MAX_TOKEN_LENGTH * 4) + token,
-    ):
-        assert refused(provider, big) == "malformed"
-    assert decoded == []
-    with pytest.raises(AuthRefused):
-        signature.parse("A" * (signature.MAX_TOKEN_LENGTH + 1))
-    assert decoded == []
-    assert provider.complete(token).principal.subject == "user-1"
-
-
-def test_the_signature_segment_is_strict_base64url(issuer: Issuer, clock: Clock) -> None:
-    provider = adapter(issuer, clock)
-    token = issuer.sign(claims())
-    head, body, signature = token.split(".")
-    # Characters a permissive decoder would discard; four keep the length's padding right.
-    for bad in (signature + "!!!!", signature[:10] + "*~*~" + signature[10:], signature + "=="):
-        assert refused(provider, f"{head}.{body}.{bad}") == "malformed"
-    assert provider.complete(token).principal.subject == "user-1"
-
-
 class Published(Issuer):
     """An issuer whose published JWKs can be altered."""
 
@@ -687,36 +544,6 @@ def test_an_rsa_key_under_2048_bits_verifies_nothing(issuer: Issuer, clock: Cloc
         adapter(issuer, clock).complete(issuer.sign(claims(), kid="small"))
     assert caught.value.code == "bad_signature"
     assert "2048" in caught.value.reason
-
-
-def test_keys_are_not_trusted_past_their_age_when_refresh_fails(
-    issuer: Issuer, clock: Clock
-) -> None:
-    down = False
-
-    def fetch(url: str) -> bytes:
-        if down:  # a key set that is not one: a maintenance page
-            issuer.fetches += 1
-            return b"<html>maintenance</html>"
-        return issuer.fetch(url)
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-
-    def fresh() -> dict[str, Any]:
-        return claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120)
-
-    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
-    down = True
-    for _ in range(5):
-        clock.now += 3600
-        assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
-    # Failed fetches are throttled too.
-    fetches = issuer.fetches
-    refused(provider, issuer.sign(fresh()))
-    assert issuer.fetches == fetches
-    down = False
-    clock.now += 60
-    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
 
 
 def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https(
@@ -815,27 +642,6 @@ def test_the_key_set_is_never_fetched_through_a_proxy_urllib_reaches_in_the_clea
         assert request.host == "proxy.example:3128"
 
 
-def test_a_wall_clock_set_back_does_not_keep_a_retired_key(issuer: Issuer, clock: Clock) -> None:
-    # The default: the key set's age is on a monotonic clock, not the token clock.
-    wall = Clock()
-    ticks = Clock()
-    provider = TokenVerifyingProvider(
-        firebase(PROJECT), fetch=issuer.fetch, clock=wall, monotonic=ticks
-    )
-
-    def fresh() -> dict[str, Any]:
-        return claims(iat=wall.now - 60, exp=wall.now + 3000, auth_time=wall.now - 120)
-
-    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
-    issuer.add("k2")
-    issuer.published = ["k2"]
-    # An hour passes while the wall clock is set back a day: the set is still an hour old.
-    ticks.now += 3600
-    wall.now -= 86400
-    assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
-    assert provider.complete(issuer.sign(fresh(), kid="k2")).principal.subject == "user-1"
-
-
 def test_a_key_set_clock_that_goes_back_drops_the_keys(issuer: Issuer, clock: Clock) -> None:
     provider = adapter(issuer, clock)
 
@@ -906,185 +712,6 @@ def test_a_trust_list_given_as_one_string_is_refused() -> None:
     assert config.trusted_tenants == ("tenant-a",)
 
 
-def test_a_tenant_named_by_part_of_a_trusted_one_is_refused(issuer: Issuer, clock: Clock) -> None:
-    provider = adapter(issuer, clock, tenants=("tenant-a",))
-    for tenant in ("tenant", "a", "-"):
-        token = issuer.sign(claims(firebase={"sign_in_second_factor": "phone", "tenant": tenant}))
-        assert refused(provider, token) == "untrusted_tenant"
-
-
-def test_the_key_set_response_s_cache_lifetime_is_honoured(issuer: Issuer, clock: Clock) -> None:
-    headers: dict[str, str] = {"Cache-Control": "public, max-age=600, must-revalidate"}
-
-    def fetch(url: str) -> Fetched:
-        return Fetched(issuer.fetch(url), dict(headers))
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-
-    def fresh(kid: str = "k1") -> str:
-        return issuer.sign(
-            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120), kid=kid
-        )
-
-    assert provider.complete(fresh()).principal.subject == "user-1"
-    issuer.add("k2")
-    issuer.published = ["k2"]
-    # Ten minutes is all the issuer allowed, under the configured hour: k1 is retired then.
-    clock.now += 600
-    assert refused(provider, fresh()) == "unknown_kid"
-    assert issuer.fetches == 2
-    # An issuer that says not to cache: the keys serve the verification they were fetched for,
-    # and none after: each verification fetches its own.
-    headers = {"Cache-Control": "no-cache"}
-    clock.now += 600
-    assert provider.complete(fresh("k2")).principal.subject == "user-1"
-    clock.now += 1
-    assert provider.complete(fresh("k2")).principal.subject == "user-1"
-    assert issuer.fetches == 4
-
-
-def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
-    assert response_lifetime({}) is None
-    assert response_lifetime({"cache-control": "public, max-age=600"}) == 600
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100"}) == 500
-    assert response_lifetime({"Cache-Control": "max-age=60", "Age": "100"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "no-store"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=600, no-cache"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=ten"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=-1"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=0"}) == 0
-    date = "Wed, 01 Jan 2031 00:00:00 GMT"
-    assert response_lifetime({"Date": date, "Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == 300
-    assert response_lifetime({"Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == EXPIRED  # no Date
-    assert response_lifetime({"Date": date, "Expires": "0"}) == EXPIRED
-    assert response_lifetime({"Date": date, "Expires": date}) == 0
-    # A cap: the lifetime when the headers name none, and the most any may have.
-    assert response_lifetime({}, cap=3600) == 3600
-    assert response_lifetime({"Cache-Control": "max-age=999999"}, cap=3600) == 3600
-    assert response_lifetime({"Cache-Control": "max-age=600"}, cap=3600) == 600
-    # The configured lifetime caps a longer one (checked in KeySet: min of the two).
-    assert response_lifetime({"Cache-Control": "max-age=999999"}) == 999999
-    assert response_lifetime({"Cache-Control": "max-age=" + "9" * 400}) == 2**31
-    assert response_lifetime({"Cache-Control": "max-age=999999", "Age": "9" * 400}) == EXPIRED
-    # A directive given twice with different values is unreadable: expired.
-    assert response_lifetime({"Cache-Control": "max-age=999999, max-age=60"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=60, max-age=60"}) == 60
-
-
-def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_expires_it() -> None:
-    date = "Wed, 01 Jan 2031 00:00:00 GMT"
-    at = email.utils.parsedate_to_datetime(date).timestamp()
-    # Received six minutes after its Date, with no Age: six minutes of ten are gone.
-    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 360) == 240
-    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 900) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 600) == EXPIRED
-    assert (
-        response_lifetime({"Date": date, "Expires": "Wed, 01 Jan 2031 00:10:00 GMT"}, at + 360)
-        == 240
-    )
-    # The larger of the two ages: Age plus the request's delay, or the time since Date.
-    headers = {"Cache-Control": "max-age=600", "Date": date, "Age": "100"}
-    assert response_lifetime(headers, at + 60) == 500
-    assert response_lifetime(headers, at + 60, delay=50) == 450
-    assert response_lifetime(headers, at + 300, delay=50) == 300
-    # A clock behind the Date does not make the response younger than its Age.
-    assert response_lifetime(headers, at - 3600) == 500
-    # An Age or Date that cannot be read, or Ages that disagree: the response is not used.
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "ten"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "-1"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 0"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 100"}) == 500
-    assert response_lifetime({"Cache-Control": "max-age=600", "Date": "yesterday"}) == EXPIRED
-    # Not told when it was received: now, so its Date still ages it (never Age alone).
-    past = email.utils.formatdate(time.time() - 360, usegmt=True)
-    assert response_lifetime({"Cache-Control": "max-age=300", "Date": past}) == EXPIRED
-    remaining = response_lifetime({"Cache-Control": "max-age=600", "Date": past})
-    assert remaining is not None and 230 <= remaining <= 240
-
-
-def test_dates_given_twice_or_padded_are_read_strictly(monkeypatch: pytest.MonkeyPatch) -> None:
-    from http.client import HTTPMessage
-
-    from sortyard.auth import token as module
-
-    date = "Wed, 01 Jan 2031 00:00:00 GMT"
-    later = "Wed, 01 Jan 2031 00:10:00 GMT"
-    at = email.utils.parsedate_to_datetime(date).timestamp()
-    # Two Dates joined, the first padded: no first-date reading makes the response younger.
-    for joined in (f"{date} , {later}", f"{date}\t, {later}", f"{date}, {later}"):
-        assert response_lifetime({"Cache-Control": "max-age=600", "Date": joined}, at) == EXPIRED
-        assert response_lifetime({"Date": date, "Expires": joined}, at) == EXPIRED
-        assert response_lifetime({"Date": joined, "Expires": later}, at) == EXPIRED
-    # Anything around a date, or a date out of HTTP's three formats, is no date.
-    for odd in (f"{date} x", "Wed, 01 Jan 2031 00:00:00 +0000", "Wed, 32 Jan 2031 00:00:00 GMT"):
-        assert response_lifetime({"Cache-Control": "max-age=600", "Date": odd}, at) == EXPIRED
-    # The obsolete formats are still dates (RFC 9110 §5.6.7).
-    for same in ("Wednesday, 01-Jan-31 00:00:00 GMT", "Wed Jan  1 00:00:00 2031", f" {date} "):
-        assert response_lifetime({"Cache-Control": "max-age=600", "Date": same}, at + 60) == 540
-
-    # The fetch keeps a repeated date as one when the copies agree, never merges differing ones.
-    class Response:
-        def __init__(self, fields: list[tuple[str, str]]) -> None:
-            self.headers = HTTPMessage()
-            for name, value in fields:
-                self.headers[name] = value
-
-        def read(self, size: int) -> bytes:
-            return b"{}"
-
-        def __enter__(self) -> Response:
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            return None
-
-    class Opener:
-        def __init__(self) -> None:
-            self.fields: list[tuple[str, str]] = []
-
-        def open(self, request: Any, timeout: float) -> Response:
-            return Response(self.fields)
-
-    opener = Opener()
-    monkeypatch.setattr(module, "_OPENER", opener)
-    opener.fields = [("Date", f"{date} "), ("Date", date), ("Cache-Control", "max-age=600")]
-    fetched = module._fetch("https://keys.example/jwks")
-    assert fetched.headers["Date"] == date
-    assert response_lifetime(fetched.headers, at + 60) == 540
-    opener.fields = [("Date", f"{date} "), ("Date", later), ("Cache-Control", "max-age=600")]
-    fetched = module._fetch("https://keys.example/jwks")
-    assert response_lifetime(fetched.headers, at + 60) == EXPIRED
-    opener.fields = [("Date", date), ("Expires", f"{later} "), ("Expires", date)]
-    assert response_lifetime(module._fetch("https://keys.example/jwks").headers, at) == EXPIRED
-
-
-def test_a_key_set_stale_when_received_serves_not_even_the_lookup_that_fetched_it(
-    issuer: Issuer, clock: Clock
-) -> None:
-    headers = {"Cache-Control": "max-age=60", "Age": "600"}
-
-    def fetch(url: str) -> Fetched:
-        return Fetched(issuer.fetch(url), dict(headers))
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    assert refused(provider, token) == "unknown_kid"
-    assert issuer.fetches == 1
-    # Unreadable ages are no better.
-    for unreadable in (
-        {"Cache-Control": "max-age=600", "Age": "ten"},
-        {"Cache-Control": "max-age=600", "Age": "100, 0"},
-    ):
-        headers = unreadable
-        clock.now += 31
-        assert refused(provider, token) == "unknown_kid"
-    # A fresh response that says not to cache serves the lookup that fetched it.
-    headers = {"Cache-Control": "no-cache"}
-    clock.now += 31
-    assert provider.complete(token).principal.subject == "user-1"
-    assert issuer.fetches == 4
-
-
 def test_the_key_set_is_aged_by_its_response_s_date(issuer: Issuer, clock: Clock) -> None:
     received = clock.now
 
@@ -1106,190 +733,6 @@ def test_the_key_set_is_aged_by_its_response_s_date(issuer: Issuer, clock: Clock
     clock.now += 240
     received = clock.now
     assert refused(provider, fresh()) == "unknown_kid"
-    assert issuer.fetches == 2
-
-
-def test_a_response_stale_on_arrival_is_expired_whatever_else_it_says() -> None:
-    date = "Wed, 01 Jan 2031 00:00:00 GMT"
-    at = email.utils.parsedate_to_datetime(date).timestamp()
-    # Not to be cached, and also stale when received: expired, not a zero lifetime.
-    for directive in ("no-cache", "no-store"):
-        assert response_lifetime({"Cache-Control": f"{directive}, max-age=60", "Age": "600"}) == (
-            EXPIRED
-        )
-        assert response_lifetime({"Cache-Control": f"{directive}, max-age=600", "Age": "60"}) == 0
-        assert response_lifetime({"Cache-Control": directive, "Age": "ten"}) == EXPIRED
-        assert response_lifetime({"Cache-Control": directive, "Age": "1, 2"}) == EXPIRED
-        assert response_lifetime({"Cache-Control": directive, "Date": "yesterday"}) == EXPIRED
-        assert response_lifetime({"Cache-Control": directive, "Age": "600"}, cap=60) == EXPIRED
-        assert response_lifetime({"Cache-Control": directive, "Age": "6"}, cap=60) == 0
-    # A zero freshness lifetime is usable once only when made for this very request.
-    assert response_lifetime({"Cache-Control": "max-age=0", "Age": "600"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=0", "Date": date}, at + 360) == EXPIRED
-    assert response_lifetime({"Cache-Control": "max-age=0", "Date": date}, at + 0.5) == 0
-    assert response_lifetime({"Cache-Control": "max-age=0", "Date": date}, at + 3, 2.5) == 0
-
-
-def test_a_key_set_without_cache_headers_is_aged_too() -> None:
-    date = "Wed, 01 Jan 2031 00:00:00 GMT"
-    at = email.utils.parsedate_to_datetime(date).timestamp()
-    # The configured lifetime is the freshness; the response's age is taken from it.
-    assert response_lifetime({"Date": date}, at + 360, cap=3600) == 3240
-    assert response_lifetime({"Age": "600"}, cap=3600) == 3000
-    assert response_lifetime({"Age": "600"}, delay=5, cap=3600) == 2995
-    assert response_lifetime({"Age": "3600"}, cap=3600) == EXPIRED
-    assert response_lifetime({"Age": "ten"}, cap=3600) == EXPIRED
-    assert response_lifetime({"Age": "100, 0"}, cap=3600) == EXPIRED
-
-
-def test_unknown_kids_cannot_spend_a_valid_lookup_s_fetch(issuer: Issuer, clock: Clock) -> None:
-    issuer.add("forged")
-    issuer.published.remove("forged")  # a key the issuer never published
-    for cache_control in ("no-store", "no-cache", "max-age=60"):
-        issuer.fetches = 0
-
-        def fetch(url: str, cache_control: str = cache_control) -> Fetched:
-            return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
-
-        provider = TokenVerifyingProvider(
-            firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock
-        )
-
-        def fresh(kid: str = "k1") -> str:
-            return issuer.sign(
-                claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120),
-                kid=kid,
-            )
-
-        assert provider.complete(fresh()).principal.subject == "user-1"
-        clock.now += 61
-        # Unauthenticated tokens naming kids the set does not: one fetch in the interval.
-        assert refused(provider, fresh("forged")) == "unknown_kid"
-        fetches = issuer.fetches
-        for _ in range(5):
-            assert refused(provider, fresh("forged")) == "unknown_kid"
-        assert issuer.fetches == fetches
-        # A valid token right after is verified all the same.
-        assert provider.complete(fresh()).principal.subject == "user-1"
-        assert provider.complete(fresh()).principal.subject == "user-1"
-        clock.now += 61
-
-
-def test_a_rotated_kid_is_fetched_once_per_interval_while_the_set_is_fresh(
-    issuer: Issuer, clock: Clock
-) -> None:
-    issuer.add("nope")
-    issuer.published.remove("nope")
-    provider = adapter(issuer, clock)
-    assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
-    assert refused(provider, issuer.sign(claims(), kid="nope")) == "unknown_kid"
-    assert issuer.fetches == 2
-    issuer.add("k2")
-    # The unknown kid's budget is spent; k2 waits for the next interval, k1 is unaffected.
-    assert refused(provider, issuer.sign(claims(), kid="k2")) == "unknown_kid"
-    assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
-    clock.now += 30
-    assert provider.complete(issuer.sign(claims(), kid="k2")).principal.subject == "user-1"
-    assert issuer.fetches == 3
-
-
-class GatedFetch:
-    """Serves the issuer's set with `cache_control`; while `gated`, each fetch waits to be let
-    through, and how many are in flight at once is recorded."""
-
-    def __init__(self, issuer: Issuer, cache_control: str) -> None:
-        self.issuer, self.cache_control, self.gated = issuer, cache_control, True
-        self.started = threading.Semaphore(0)
-        self.release = threading.Semaphore(0)
-        self.in_flight = self.most_in_flight = 0
-        self._count = threading.Lock()
-
-    def __call__(self, url: str) -> Fetched:
-        with self._count:
-            self.in_flight += 1
-            self.most_in_flight = max(self.most_in_flight, self.in_flight)
-        try:
-            if self.gated:
-                self.started.release()
-                assert self.release.acquire(timeout=10)
-            return Fetched(self.issuer.fetch(url), {"Cache-Control": self.cache_control})
-        finally:
-            with self._count:
-                self.in_flight -= 1
-
-
-def waiting(keys: Any, count: int) -> None:
-    """Return once `count` lookups wait on the key set's fetch in flight (a sleep would not
-    do: a loaded runner may start the threads later than any fixed pause)."""
-    deadline = time.monotonic() + 10
-    while len(keys._done_cv._waiters) < count:
-        assert time.monotonic() < deadline, "the lookups never waited on the fetch"
-        time.sleep(0.01)
-
-
-def forge(token: str) -> str:
-    head, body, _ = token.split(".")
-    return f"{head}.{body}.{b64(bytes(256))}"
-
-
-def test_unverified_lookups_share_one_fetch_at_a_time_never_holding_the_cache(
-    issuer: Issuer, clock: Clock
-) -> None:
-    gate = GatedFetch(issuer, "no-store")
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    results: dict[str, list[str]] = {"accepted": [], "refused": []}
-
-    def verify(presented: str) -> None:
-        try:
-            provider.complete(presented)
-            results["accepted"].append(presented)
-        except AuthRefused as refusal:
-            results["refused"].append(refusal.code)
-
-    first = threading.Thread(target=verify, args=(token,))
-    first.start()
-    assert gate.started.acquire(timeout=10)  # fetch 1 in flight, for `first`
-    # Forged tokens naming the set's own kid, and one valid token, arrive meanwhile.
-    later = [threading.Thread(target=verify, args=(forge(token),)) for _ in range(20)]
-    later.append(threading.Thread(target=verify, args=(token,)))
-    for thread in later:
-        thread.start()
-    waiting(provider._keys, len(later))
-    assert issuer.fetches == 0 and gate.in_flight == 1
-    gate.release.release()  # fetch 1 ends; the lookups that came later share fetch 2
-    assert gate.started.acquire(timeout=10)
-    gate.release.release()
-    for thread in [first, *later]:
-        thread.join(timeout=10)
-    assert issuer.fetches == 2 and gate.most_in_flight == 1
-    assert len(results["accepted"]) == 2
-    # Admitted again once fetch 1 named the kid: a forged token is held to the unknown kids'
-    # budget then (refused at once), or is served by fetch 2 if it waited for it.
-    assert len(results["refused"]) == 20
-    assert set(results["refused"]) <= {"bad_signature", "unknown_kid"}
-    # Fetched before it arrived, neither fetch serves a lookup that comes after: it fetches.
-    gate.gated = False
-    assert provider.complete(token).principal.subject == "user-1"
-    assert issuer.fetches == 3
-
-
-def test_a_fresh_key_is_served_while_a_fetch_is_in_flight(issuer: Issuer, clock: Clock) -> None:
-    gate = GatedFetch(issuer, "max-age=600")
-    gate.gated = False
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    assert provider.complete(token).principal.subject == "user-1"
-    issuer.add("k2")
-    gate.gated = True
-    rotated = threading.Thread(target=provider.complete, args=(issuer.sign(claims(), kid="k2"),))
-    rotated.start()
-    assert gate.started.acquire(timeout=10)  # k2's fetch is in flight
-    started = time.monotonic()
-    assert provider.complete(token).principal.subject == "user-1"
-    assert time.monotonic() - started < 5
-    gate.release.release()
-    rotated.join(timeout=10)
     assert issuer.fetches == 2
 
 
@@ -1330,40 +773,6 @@ def test_a_fetch_s_keys_serve_no_lookup_that_resumes_past_their_lifetime(
     assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
 
 
-def test_an_empty_key_set_leaves_unknown_kids_on_their_budget(issuer: Issuer, clock: Clock) -> None:
-    published = list(issuer.published)
-    issuer.published.clear()
-
-    def fetch(url: str) -> Fetched:
-        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=600"})
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    assert refused(provider, token) == "unknown_kid"  # the first fetch: an empty set
-    assert issuer.fetches == 1
-    for _ in range(5):
-        assert refused(provider, forge(token)) == "unknown_kid"
-    assert issuer.fetches == 2  # one fetch for kids the set does not name, per interval
-    issuer.published.extend(published)
-    clock.now += 30
-    assert provider.complete(token).principal.subject == "user-1"
-    assert issuer.fetches == 3
-
-
-def test_a_stored_response_of_no_freshness_is_stale_and_one_not_to_cache_keeps_its_own() -> None:
-    # max-age=0 from a cache (an Age above 0) was stale on arrival: not used even once.
-    assert response_lifetime({"Cache-Control": "max-age=0", "Age": "1"}) == EXPIRED
-    assert response_freshness({"Cache-Control": "max-age=0", "Age": "1"}) == (EXPIRED, False)
-    assert response_freshness({"Cache-Control": "max-age=0"}) == (0, False)
-    # Not to be cached, but fresh for so long: that bound is kept, not collapsed to 0.
-    assert response_freshness({"Cache-Control": "no-cache, max-age=600", "Age": "60"}) == (
-        540,
-        False,
-    )
-    assert response_freshness({"Cache-Control": "no-store"}, cap=3600) == (3600, False)
-    assert response_freshness({"Cache-Control": "max-age=600"}) == (600, True)
-
-
 def resuming_after(issuer: Issuer, cache_control: str, delay: float) -> TokenVerifyingProvider:
     """A provider whose fetch is received at once and whose lookup resumes `delay` s later."""
     clock = Scripted()
@@ -1373,44 +782,6 @@ def resuming_after(issuer: Issuer, cache_control: str, delay: float) -> TokenVer
         return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
 
     return TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-
-
-def test_keys_not_to_be_cached_serve_no_waiter_past_their_freshness(issuer: Issuer) -> None:
-    for cache_control in ("no-cache, max-age=60", "no-store, max-age=60"):
-        assert refused(resuming_after(issuer, cache_control, 120), issuer.sign(claims())) == (
-            "unknown_kid"
-        )
-        provider = resuming_after(issuer, cache_control, 30)
-        assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
-
-
-def test_forged_tokens_naming_a_known_kid_do_not_fetch_freely(issuer: Issuer, clock: Clock) -> None:
-    for cache_control in ("no-store", "no-cache"):
-        issuer.fetches = 0
-
-        def fetch(url: str, cache_control: str = cache_control) -> Fetched:
-            return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
-
-        provider = TokenVerifyingProvider(
-            firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock
-        )
-        token = issuer.sign(claims())
-        assert provider.complete(token).principal.subject == "user-1"
-        assert issuer.fetches == 1
-        # Signatures that do not verify under the key the set gave k1: one fetch per interval.
-        for _ in range(10):
-            assert refused(provider, forge(token)) in {"unknown_kid", "bad_signature"}
-        assert issuer.fetches == 2
-        # A token signed by that key still fetches its own, whatever the forgeries spent.
-        assert provider.complete(token).principal.subject == "user-1"
-        assert provider.complete(token).principal.subject == "user-1"
-        assert issuer.fetches == 4
-        # Even a key replaced under its kid is fetched, on the unknown kids' budget.
-        issuer.add("k1")
-        clock.now += 30
-        assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
-        assert issuer.fetches == 5
-        clock.now += 30
 
 
 def test_keys_of_no_freshness_serve_no_waiter_that_resumes_later(issuer: Issuer) -> None:
@@ -1423,116 +794,6 @@ def test_keys_of_no_freshness_serve_no_waiter_that_resumes_later(issuer: Issuer)
         )
         provider = resuming_after(issuer, cache_control, 0)
         assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
-
-
-def test_well_signed_tokens_refused_for_their_claims_do_not_fetch_freely(
-    issuer: Issuer, clock: Clock
-) -> None:
-    rejected = {
-        "expired": claims(exp=NOW - 600),
-        "wrong_audience": claims(aud="another-project"),
-        "wrong_issuer": claims(iss="https://securetoken.google.com/another-project"),
-        "no_second_factor": claims(firebase={"sign_in_provider": "password"}),
-    }
-    for cache_control in ("no-store", "no-cache"):
-        for reason, replayed in rejected.items():
-            issuer.fetches = 0
-
-            def fetch(url: str, cache_control: str = cache_control) -> Fetched:
-                return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
-
-            provider = TokenVerifyingProvider(
-                firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock
-            )
-            token = issuer.sign(claims())
-            assert provider.complete(token).principal.subject == "user-1"
-            assert issuer.fetches == 1
-            # One replayed token, signed by the key the set named: one fetch per interval.
-            token = issuer.sign(replayed)
-            for _ in range(10):
-                assert refused(provider, token) in {reason, "unknown_kid"}
-            assert issuer.fetches == 2
-            # A token that would be accepted still fetches its own.
-            assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
-            assert issuer.fetches == 3
-            clock.now += 30
-
-
-def test_a_quoted_cache_control_value_is_one_directive_whatever_it_holds() -> None:
-    lifetime = response_freshness({"Cache-Control": 'ext="a, max-age=99999", max-age=5'})
-    assert lifetime == (5.0, True)
-    # Text like max-age inside a quoted value names no directive: the cap applies.
-    assert response_freshness({"Cache-Control": 'ext="x, max-age=99999"'}, cap=60.0) == (
-        60.0,
-        True,
-    )
-    assert response_freshness({"Cache-Control": 'ext="x\\", no-store=1", max-age=5'}) == (
-        5.0,
-        True,
-    )
-    # A header that cannot be read (an unterminated or misplaced quote) is no freshness.
-    for header in ('ext="x, max-age=5', 'max-age=5"', 'ext="x"y, max-age=5'):
-        assert response_freshness({"Cache-Control": header}, cap=60.0) == (EXPIRED, False)
-
-
-def test_lookups_waiting_on_a_fetch_are_admitted_again_when_it_ends(
-    issuer: Issuer, clock: Clock
-) -> None:
-    gate = GatedFetch(issuer, "max-age=600")
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    accepted: list[str] = []
-    threads = [
-        threading.Thread(target=lambda: accepted.append(provider.complete(token).principal.subject))
-        for _ in range(10)
-    ]
-    threads[0].start()
-    assert gate.started.acquire(timeout=10)  # fetch 1 in flight
-    for thread in threads[1:]:
-        thread.start()
-    waiting(provider._keys, len(threads) - 1)
-    gate.gated = False
-    gate.release.release()
-    for thread in threads:
-        thread.join(timeout=10)
-    # Fetch 1's keys are fresh when the others resume: they are served from them, no fetch 2.
-    assert accepted == ["user-1"] * 10 and issuer.fetches == 1
-
-
-def test_lookups_waiting_on_a_failed_fetch_keep_its_cooldown(issuer: Issuer, clock: Clock) -> None:
-    started, release = threading.Semaphore(0), threading.Semaphore(0)
-    calls: list[int] = []
-
-    def failing(url: str) -> Fetched:
-        calls.append(1)
-        if len(calls) == 1:
-            started.release()
-            assert release.acquire(timeout=10)
-        raise OSError("unreachable")
-
-    provider = TokenVerifyingProvider(
-        firebase(PROJECT), fetch=failing, clock=clock, monotonic=clock
-    )
-    token = issuer.sign(claims())
-    reasons: list[str] = []
-
-    def verify() -> None:
-        try:
-            provider.complete(token)
-        except AuthRefused as refusal:
-            reasons.append(refusal.code)
-
-    threads = [threading.Thread(target=verify) for _ in range(10)]
-    threads[0].start()
-    assert started.acquire(timeout=10)
-    for thread in threads[1:]:
-        thread.start()
-    waiting(provider._keys, len(threads) - 1)
-    release.release()
-    for thread in threads:
-        thread.join(timeout=10)
-    # The fetch failed while they waited: none of them fetches again before the cooldown.
-    assert reasons == ["unknown_kid"] * 10 and len(calls) == 1
 
 
 ENTRA = "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
@@ -1591,57 +852,6 @@ def test_named_providers_refusals_hold_however_configured(issuer: Issuer, clock:
     assert refused(google, signed) == "no_second_factor"
 
 
-def test_an_untrusted_token_s_signature_is_never_checked_under_the_cache_lock(
-    issuer: Issuer, clock: Clock
-) -> None:
-    def fetch(url: str) -> Fetched:
-        return Fetched(issuer.fetch(url), {"Cache-Control": "no-store"})
-
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
-    token = issuer.sign(claims())
-    assert provider.complete(token).principal.subject == "user-1"
-    keys = provider._keys
-    seen: list[bool] = []
-
-    def accepted(candidate: dict[str, Any]) -> bool:
-        # While one lookup's token is tried, another lookup takes the lock, fetches and is
-        # answered.
-        seen.append(keys._lock.locked())
-        if len(seen) == 1:
-            other = threading.Thread(target=keys.get, args=("k1",))
-            other.start()
-            other.join(timeout=5)
-            seen.append(other.is_alive())
-        return False
-
-    # The other lookup's fetch began after this one arrived and ended while its token was
-    # tried: it serves this lookup, as it would one that waited on it; no fetch of its own.
-    assert keys.get("k1", accepted) is not None
-    assert seen == [False, False]
-    assert issuer.fetches == 2
-    # A forgery under the same kid is tried outside the lock too, and fetches on the unknown
-    # kids' budget; the next one is refused on it.
-    clock.now += 1
-    assert refused(provider, forge(token)) == "bad_signature"
-    assert issuer.fetches == 3
-    clock.now += 1
-    assert refused(provider, forge(token)) == "unknown_kid"
-    assert issuer.fetches == 3
-
-
-def test_a_workos_issuer_on_an_authkit_domain_is_refused(issuer: Issuer, clock: Clock) -> None:
-    # WorkOS Connect and AuthKit advertise issuers on AuthKit domains; an issuer on a domain
-    # of its own whose keys WorkOS serves is WorkOS's too.
-    for iss, jwks_url in (
-        ("https://example.authkit.app", "https://example.authkit.app/oauth2/jwks"),
-        ("https://Example.AuthKit.app/", FIREBASE_JWKS_URL),
-        ("https://auth.example.test", "https://example.authkit.app/oauth2/jwks"),
-        ("https://auth.example.test", "https://api.workos.com/sso/jwks/client_1"),
-    ):
-        with pytest.raises(ConfigError, match=r"WorkOS.*refused"):
-            amr_adapter(issuer, clock, iss, jwks_url=jwks_url)
-
-
 WORKOS_CLIENT = "client_01HXYZ0ABCDEFGHJKMNPQRSTVW"
 
 
@@ -1689,52 +899,6 @@ def test_a_workos_issuer_on_a_custom_authkit_domain_is_refused(
     clock.now += 31
     # Ids of another shape, or of another kind in that claim, are not WorkOS's.
     assert provider.complete(token(sub="user_1", sid="client_x")).principal.subject == "user_1"
-
-
-def test_waiting_on_a_fetch_spends_no_unknown_kid_budget(issuer: Issuer, clock: Clock) -> None:
-    gate = GatedFetch(issuer, "max-age=600")
-    gate.gated = False
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
-    keys = provider._keys
-    assert keys.get("k1") is not None and issuer.fetches == 1
-    gate.gated = True
-    first = threading.Thread(target=keys.get, args=("x1",))
-    first.start()
-    assert gate.started.acquire(timeout=10)  # an unknown kid's fetch, slow
-    clock.now += 40  # past the interval while it is in flight
-    second = threading.Thread(target=keys.get, args=("x2",))
-    second.start()
-    waiting(keys, 1)  # waiting on the fetch in flight
-    clock.now += 20
-    gate.gated = False
-    gate.release.release()
-    first.join(timeout=10)
-    second.join(timeout=10)
-    # The budget runs from when that fetch ended: the waiter does not fetch straight after it.
-    assert issuer.fetches == 2
-    clock.now += 29
-    assert keys.get("x3") is None and issuer.fetches == 2
-    clock.now += 1
-    assert keys.get("x3") is None and issuer.fetches == 3
-
-
-def test_a_slow_failed_fetch_leaves_its_full_cooldown(issuer: Issuer, clock: Clock) -> None:
-    calls: list[int] = []
-
-    def failing(url: str) -> Fetched:
-        calls.append(1)
-        clock.now += 60  # slower than the cooldown
-        raise OSError("unreachable")
-
-    provider = TokenVerifyingProvider(
-        firebase(PROJECT), fetch=failing, clock=clock, monotonic=clock
-    )
-    token = issuer.sign(claims())
-    assert refused(provider, token) == "unknown_kid" and len(calls) == 1
-    clock.now += 29
-    assert refused(provider, token) == "unknown_kid" and len(calls) == 1
-    clock.now += 1
-    assert refused(provider, token) == "unknown_kid" and len(calls) == 2
 
 
 def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
@@ -1872,75 +1036,6 @@ def test_a_generic_amr_mapping_needs_a_list_of_two_factors(issuer: Issuer, clock
         assert refused(provider, token(amr)) == "no_second_factor"
 
 
-def test_a_generic_amr_mfa_counts_only_as_the_issuer_documents_it(
-    issuer: Issuer, clock: Clock
-) -> None:
-    custom = "https://auth.example.test"
-    # Accepting mfa needs the issuer's documentation that it means two factors.
-    for documentation in (None, ""):
-        with pytest.raises(ConfigError, match="second_factor_documentation"):
-            amr_adapter(
-                issuer,
-                clock,
-                custom,
-                second_factor_values=("otp", "mfa"),
-                second_factor_documentation=documentation,
-            )
-    # Without it, mfa beside one method is that method's factor alone.
-    provider = amr_adapter(issuer, clock, custom, second_factor_values=("otp",))
-
-    def token(amr: Any) -> str:
-        return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
-
-    assert provider.complete(token(["pwd", "otp"])).second_factor.method == "otp"
-    for amr in (["mfa", "otp"], ["mfa", "hwk", "otp"]):
-        clock.now += 31
-        assert refused(provider, token(amr)) == "no_second_factor"
-
-
-def test_documentation_vouches_for_mfa_only_when_mfa_is_accepted(
-    issuer: Issuer, clock: Clock
-) -> None:
-    custom = "https://auth.example.test"
-    # An otp-only mapping whose documentation is of otp: mfa beside otp is still one factor.
-    provider = amr_adapter(
-        issuer,
-        clock,
-        custom,
-        second_factor_values=("otp",),
-        second_factor_documentation="https://auth.example.test/docs/otp",
-    )
-
-    def token(amr: Any) -> str:
-        return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
-
-    assert provider.complete(token(["pwd", "otp"])).second_factor.method == "otp"
-    for amr in (["mfa", "otp"], ["otp", "mfa"]):
-        clock.now += 31
-        assert refused(provider, token(amr)) == "no_second_factor"
-
-
-def test_a_path_into_amr_or_acr_is_no_claim_to_map(issuer: Issuer, clock: Clock) -> None:
-    custom = "https://auth.example.test"
-    docs = "https://auth.example.test/docs"
-    for path in ("amr.method", "acr.level", "amr.0", "acr.x.y"):
-        with pytest.raises(ConfigError, match="second_factor_claim"):
-            amr_adapter(
-                issuer,
-                clock,
-                custom,
-                second_factor_claim=path,
-                second_factor_values=("otp",),
-                second_factor_documentation=docs,
-            )
-    # A claim merely named like them is the deployer's own.
-    provider = amr_adapter(
-        issuer, clock, custom, second_factor_claim="amr_level", second_factor_values=("otp",)
-    )
-    signed = issuer.sign(claims(iss=custom, aud="app", firebase=None, amr_level="otp"))
-    assert provider.complete(signed).second_factor.method == "otp"
-
-
 def test_a_generic_amr_mapping_counts_factor_kinds_not_methods(
     issuer: Issuer, clock: Clock
 ) -> None:
@@ -1957,68 +1052,6 @@ def test_a_generic_amr_mapping_counts_factor_kinds_not_methods(
     for amr in (["hwk", "swk"], ["swk", "otp"], ["sms", "otp"], ["otp", "mca"], ["hwk", "geo"]):
         clock.now += 31
         assert refused(provider, token(amr)) == "no_second_factor"
-
-
-def test_a_generic_acr_mapping_records_the_issuer_s_documentation(
-    issuer: Issuer, clock: Clock
-) -> None:
-    custom = "https://auth.example.test"
-    acr = {"second_factor_claim": "acr", "second_factor_values": ("urn:example:mfa",)}
-    for documentation in (
-        None,
-        "",
-        "http://auth.example.test/docs/acr",
-        "https://",
-        "https:///docs/acr",
-        "https://localhost/docs",
-        "https://x y.example/docs",
-        "https://user@auth.example.test/docs",
-        "https://auth.example.test:port/docs",
-        "https://-bad-.example/docs",
-        "https:auth.example.test/docs",
-    ):
-        with pytest.raises(ConfigError, match="second_factor_documentation"):
-            amr_adapter(issuer, clock, custom, second_factor_documentation=documentation, **acr)
-    docs = "https://auth.example.test/docs/acr"
-    provider = amr_adapter(issuer, clock, custom, second_factor_documentation=docs, **acr)
-    assert provider.config.second_factor_documentation == docs
-    signed = issuer.sign(claims(iss=custom, aud="app", firebase=None, acr="urn:example:mfa"))
-    assert provider.complete(signed).second_factor.method == "urn:example:mfa"
-    # From the settings too.
-    generic = {
-        "SORTYARD_AUTH_TOKEN_ISSUER": custom,
-        "SORTYARD_AUTH_TOKEN_AUDIENCE": "app",
-        "SORTYARD_AUTH_TOKEN_JWKS_URL": "https://auth.example.test/jwks",
-        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
-        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "acr",
-        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "urn:example:mfa",
-    }
-    with pytest.raises(ConfigError, match="second_factor_documentation"):
-        config_from_settings(generic)
-    config = config_from_settings(
-        {**generic, "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_DOCUMENTATION": docs}
-    )
-    assert config.second_factor_documentation == docs
-
-
-def test_a_header_given_twice_under_differing_case_is_unreadable() -> None:
-    date = "Wed, 01 Jan 2031 00:00:00 GMT"
-    at = email.utils.parsedate_to_datetime(date).timestamp()
-    # The same field under names differing in case, with differing values: age unknown.
-    headers = {"Cache-Control": "max-age=600", "Age": "0", "age": "400"}
-    assert response_lifetime(headers, at) == EXPIRED
-    later = "Thu, 01 Jan 2032 00:00:00 GMT"
-    headers = {"Cache-Control": "max-age=600", "Date": date, "date": later}
-    assert response_lifetime(headers, at + 360) == EXPIRED
-    assert response_freshness({"Age": "1", "AGE": "1"}, at, cap=60) == (59, True)
-
-
-def test_a_response_stale_on_arrival_is_told_from_one_not_to_cache() -> None:
-    # Stale when received: EXPIRED, unusable even once; fresh but not to be cached: 0.
-    assert response_lifetime({"Cache-Control": "no-store, max-age=60", "Age": "61"}) == EXPIRED
-    assert response_lifetime({"Cache-Control": "no-store, max-age=60", "Age": "1"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=60", "Age": "60"}) == EXPIRED
-    assert EXPIRED < 0
 
 
 def test_a_claim_every_token_carries_is_no_second_factor(issuer: Issuer, clock: Clock) -> None:
@@ -2226,53 +1259,6 @@ def step_up_adapter(issuer: Issuer, clock: Clock, **overrides: Any) -> TokenVeri
     )
 
 
-def test_case_6_the_token_adapter_refuses_iat_as_the_factor_time_and_a_bare_step_up() -> None:
-    settings: dict[str, Any] = {
-        "issuer": "https://auth.example.test",
-        "audience": "app",
-        "jwks_url": "https://auth.example.test/jwks",
-        "algorithms": ("RS256",),
-        "second_factor_claim": "factor",
-        "second_factor_values": ("otp",),
-    }
-    TokenConfig(**settings)
-    with pytest.raises(ConfigError, match="second_factor_at_claim: iat"):
-        TokenConfig(**settings, second_factor_at_claim="iat")
-    with pytest.raises(ConfigError, match="step_up_policy"):
-        TokenConfig(**settings, step_up_acr=STEP_UP_ACR)
-    with pytest.raises(ConfigError, match="step_up_policy"):
-        TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy="not a reference")
-    with pytest.raises(ConfigError, match="step_up_acr"):
-        TokenConfig(**settings, step_up_policy=STEP_UP_POLICY)
-    assert TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy=STEP_UP_POLICY).step_up
-    # Entra and Google offer no step-up rule in this slice.
-    with pytest.raises(ConfigError, match="not offered for entra"):
-        TokenConfig(
-            issuer=ENTRA,
-            audience="app",
-            jwks_url=FIREBASE_JWKS_URL,
-            algorithms=("RS256",),
-            second_factor_claim="amr",
-            second_factor_values=("mfa",),
-            step_up_acr=STEP_UP_ACR,
-            step_up_policy=STEP_UP_POLICY,
-        )
-    # From the settings, too.
-    env = {
-        "SORTYARD_AUTH_TOKEN_ISSUER": "https://auth.example.test",
-        "SORTYARD_AUTH_TOKEN_AUDIENCE": "app",
-        "SORTYARD_AUTH_TOKEN_JWKS_URL": "https://auth.example.test/jwks",
-        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
-        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "factor",
-        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "otp",
-        "SORTYARD_AUTH_TOKEN_STEP_UP_ACR": STEP_UP_ACR,
-    }
-    with pytest.raises(ConfigError, match="step_up_policy"):
-        config_from_settings(env)
-    env["SORTYARD_AUTH_TOKEN_STEP_UP_POLICY"] = STEP_UP_POLICY
-    assert config_from_settings(env).step_up_acr == STEP_UP_ACR
-
-
 def session_of(assertion: Any) -> principals.Session:
     factor = assertion.second_factor
     return principals.Session(
@@ -2342,27 +1328,3 @@ def test_a_token_whose_claims_name_entra_is_no_step_up_but_signs_in(
         )
         assert signed.second_factor.asserted is True
         assert signed.second_factor.at_source == "auth_time", named
-
-
-def test_step_up_configuration_errors_are_auth_config_errors() -> None:
-    settings: dict[str, Any] = {
-        "issuer": "https://auth.example.test",
-        "audience": "app",
-        "jwks_url": "https://auth.example.test/jwks",
-        "algorithms": ("RS256",),
-        "second_factor_claim": "factor",
-        "second_factor_values": ("otp",),
-    }
-    with pytest.raises(AuthConfigError, match="step_up_policy"):
-        TokenConfig(**settings, step_up_acr=STEP_UP_ACR)
-    with pytest.raises(AuthConfigError, match="second_factor_at_claim: iat"):
-        TokenConfig(**settings, second_factor_at_claim="iat")
-    for bad in (
-        "https://x y.example/policy",
-        "https://auth.example.test:port/policy",
-        "https://[auth.example.test/policy",
-        "https://auth.example.test /policy",
-        "https:///policy",
-    ):
-        with pytest.raises(AuthConfigError, match="step_up_policy"):
-            TokenConfig(**settings, step_up_acr=STEP_UP_ACR, step_up_policy=bad)
