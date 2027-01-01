@@ -620,10 +620,11 @@ def test_a_job_listing_ended_short_of_its_end_is_no_evidence_of_every_failed_tes
 
 
 def test_no_part_of_a_credential_a_cut_falls_in_is_kept_and_every_test_is_named() -> None:
-    # The error's cut falls inside a token (CASE 1); the log's kept end begins inside one (CASE 2).
-    token, keep = b"ghp_" + b"Zq9" * 12, 65_536
+    # The line read ends inside the error's token (CASE 1), the log's kept end begins inside a
+    # value that runs over lines (CASE 2).
+    token = b"eyJ" + b"Zq9" * 6_000 + b"." + b"Zq9" * 4 + b"." + b"Zq9" * 4
     log = _pytest_log(TEST_X, TEST_Y).replace(b"no\n", b"x" * 270 + b" " + token + b"\n", 1)
-    log += token + b'\npassword="' + (b"Zq9" * keep)[: keep - 41] + b'"\nthe end\n'
+    log += b'password="' + b"Zq9" * 30_000 + b'\nZq9 Zq9"\nthe end\n'
     _sharded(("pytest (2/4)", "failure", log), gate=False)
     said = json.dumps(_seen[0]["detail"]["output"])
     assert "Zq9" not in said, said

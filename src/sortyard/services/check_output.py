@@ -62,7 +62,7 @@ from sortyard.lane.github import (
     Token,
     _NoRedirect,
 )
-from sortyard.redaction import masked
+from sortyard.redaction import _CREDENTIAL_PAIR, _CREDENTIAL_TEXT, MASK, masked
 
 CAP, ENTRIES, WRAP = 100_000, 5, 500  # bytes of the field at most; entries; its wrapper
 TOTAL, REST = 150_000, 1_000  # bytes of the observation; of its detail besides names and field
@@ -374,6 +374,17 @@ def short(text: str, room: int = LINE, tail: bool = False, by: Callable[[str], i
     return text[-room:] if tail else text[:room]
 
 
+def ending(log: bytes, room: int = KEEP) -> bytes:
+    """The last `room` bytes of `log`, led by the start of the credential the cut falls in, if any:
+    what is kept of that value (it can run over lines) is then masked with it."""
+    cut, text = max(len(log) - room, 0), log.decode("latin-1")  # a character is a byte
+    for pattern in (_CREDENTIAL_PAIR, _CREDENTIAL_TEXT):
+        for found in pattern.finditer(text, 0, cut + LINE_HEAD):
+            if (start := found.start()) < cut < found.end():
+                return log[start : min(start + LINE_HEAD, cut)] + log[cut:]
+    return log[cut:]
+
+
 def clip(text: object, room: int, tail: bool = False) -> str:
     """`text` with no NUL (jsonb refuses it) in at most `room` bytes as JSON; a cut says so and
     is inside `room`. `tail`: the end is kept (a log's last lines), else the start."""
@@ -484,6 +495,10 @@ class Summaries:
         ended = total or (flush and bool(SUMMARY_END.match(line)))
         head = flush and bool(SUMMARY_HEAD.match(line))
         self._in = head or (self._in and not ended)
+        for pattern in (_CREDENTIAL_PAIR, _CREDENTIAL_TEXT) if self._cut else ():
+            # A credential the line's cut left a part of is one again with an end put to it.
+            for part in pattern.finditer(line + "A" * 36 + ".AAAAAAAAAA" * 2):
+                line = line[: part.start()] + MASK if part.end() > len(line) else line
         found = self._pattern.match(line) if flush else None
         if self._in and found and self._brief:
             if self._cut or len(self.tests) >= self._cap:
@@ -557,7 +572,7 @@ class Summaries:
         if self._open is not None:
             whole = f"{self._place} {name}" if self._place else name
             self._open["test"] = short(whole)
-            if self._open["test"] != whole:
+            if self._cut or self._open["test"] != whole:
                 self._open["inexact"] = True  # the flake registry matches no such id
 
 
@@ -1280,7 +1295,7 @@ class CheckOutput(HttpGitHub):
         each: Callable[[bytes], None] | None = None,
     ) -> tuple[bytes, int]:
         """One request (a POST of `body`, else a GET), read within `deadline` (headers and
-        chunks alike): the reply, or its last `limit` bytes when `keep` (else a longer one is an
+        chunks alike): the reply, or at least its last `limit` bytes if `keep` (else a longer is an
         error), and its length; for a redirect when `redirect`, the Location as bytes. A reply
         shorter than its Content-Length is an error. `token`: no value, no credential. `each` is
         given every chunk as it is received, before any is dropped."""
@@ -1302,7 +1317,7 @@ class CheckOutput(HttpGitHub):
                     total, chunks = total + len(chunk), chunks + chunk
                     if each is not None:
                         each(chunk)
-                    chunks = chunks[-limit:] if keep else chunks
+                    chunks = ending(chunks, limit) if keep and len(chunks) > 2 * limit else chunks
                     if total > limit and not keep:
                         raise GitHubError(0, "GET", "", "the reply is too large")
                     self._left(deadline)
@@ -1325,12 +1340,11 @@ class CheckOutput(HttpGitHub):
 
     @staticmethod
     def _tail(kept: str) -> str:
-        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut.
-        A cut stream's first line goes: it can begin in the middle of a value."""
-        cut, kept = kept.startswith(CUT), kept.removeprefix(CUT).replace("\0", "")  # text: no NUL
-        lines = str(masked(kept.partition("\n")[2] if cut else kept)).split("\n")
+        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
+        cut, kept = kept.startswith(CUT), kept.removeprefix(CUT).replace("\0", "")
+        lines = str(masked(kept)).split("\n")[cut:]  # a cut stream's first line may be a part
         cut = cut or len(lines) > LINES
-        return (CUT if cut else "") + "\n".join(lines[-LINES:])
+        return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
 
     def _log(
         self,
@@ -1352,6 +1366,6 @@ class CheckOutput(HttpGitHub):
         tail, total = self._get(
             where.decode(), NONE, deadline, KEEP, keep=True, each=summaries.feed
         )
-        kept = (CUT if total > KEEP else "") + tail.decode(errors="replace").removesuffix("\n")
+        kept = (CUT if total > KEEP else "") + ending(tail).decode(errors="replace")
         tests = summaries.close()
-        return kept, tests, summaries.total, summaries.every
+        return kept.removesuffix("\n"), tests, summaries.total, summaries.every
