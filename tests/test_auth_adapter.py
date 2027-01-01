@@ -169,6 +169,11 @@ def test_the_oidc_adapter_is_the_installed_default() -> None:
     assert resolve({}) is from_environ
 
 
+def test_oidc_refuses_two_methods_of_one_kind(issuer: Issuer) -> None:
+    error = refused(adapter(issuer, KINDS), issuer, {"amr": ["hwk", "swk"]})
+    assert error.code == "second_factor_insufficient"
+
+
 # The OIDC adapter against the local test issuer.
 
 
@@ -226,6 +231,28 @@ def test_a_claim_rule_cannot_name_an_ordinary_identity_claim(name: str, provider
     rule = {"rule": "claim", "claim": name, "values": ["true"], "provider": provider}
     with pytest.raises(AuthConfigError, match="ordinary identity or token claim"):
         EvidenceRule.parse(rule)
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        {"sub": "user_01HXYZ0123456789ABCDEFGHJK"},
+        {"sid": "session_01HXYZ0123456789ABCDEFGHJK"},
+        {"org_id": "org_01HXYZ0123456789ABCDEFGHJK"},
+    ],
+)
+@pytest.mark.parametrize("provider", ["generic"])
+def test_oidc_refuses_a_token_carrying_workos_ids_under_every_provider_label(
+    issuer: Issuer, ids: dict[str, str], provider: str
+) -> None:
+    # A WorkOS issuer behind a custom domain whose discovery document names only that domain:
+    # its tokens still carry WorkOS's own ids, and no rule accepts them.
+    claims = {"amr": ["pwd", "otp", "mfa"], "acr": "urn:example:mfa", "acme_mfa": "true", **ids}
+    claim = {"rule": "claim", "claim": "acme_mfa", "values": ["true"]}
+    for rule in (MFA, KINDS, ACR, claim):
+        error = refused(adapter(issuer, {**rule, "provider": provider}), issuer, claims)
+        assert error.code == "second_factor_missing"
+        assert "WorkOS" in error.reason
 
 
 @pytest.mark.parametrize(
@@ -339,6 +366,12 @@ def test_core_takes_no_second_factor_only_with_the_configured_waiver() -> None:
     assert accept(waived, waiver=WAIVER).second_factor == reasoned
     with pytest.raises(AuthRefused):  # a lax adapter's say-so is not the deployer's waiver
         sign_in(LaxAdapter(waived), "token")
+
+
+@pytest.mark.parametrize("waiver", ["", True])
+def test_the_waiver_must_state_its_reason(waiver: Any) -> None:
+    with pytest.raises(AuthConfigError, match="accept_without_second_factor"):
+        EvidenceRule.parse({**GOOGLE, "accept_without_second_factor": waiver})
 
 
 # The adapter verifies the token itself.
@@ -581,6 +614,17 @@ def test_oidc_assertion_in_flight_cannot_outlive_a_key_retirement(
     with pytest.raises(AuthRefused) as caught:
         provider.verify_id_token(old, nonce="n")
     assert caught.value.code == "unknown_key"
+
+
+def test_oidc_rereads_discovery_after_its_ttl(issuer: Issuer) -> None:
+    offset = [0.0]
+    provider = adapter(issuer, MFA, clock=lambda: time.time() + offset[0])
+    assert provider.discovery()["jwks_uri"] == f"{issuer.url}/jwks"
+    issuer.jwks_moved_to = "/keys/v2"
+    offset[0] = oidc.DISCOVERY_TTL - 60
+    assert provider.discovery()["jwks_uri"] == f"{issuer.url}/jwks"  # still cached
+    offset[0] = oidc.DISCOVERY_TTL + 1
+    assert provider.discovery()["jwks_uri"] == f"{issuer.url}/keys/v2"
 
 
 def test_oidc_refuses_an_insecure_redirect(issuer: Issuer) -> None:

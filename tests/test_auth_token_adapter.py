@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import email.utils
 import hmac
 import json
 import math
@@ -26,6 +27,7 @@ from sortyard.api.store import ApiError
 from sortyard.auth import AuthRefused, NotInteractive, Reauth, stepup
 from sortyard.auth.token import (
     FIREBASE_JWKS_URL,
+    FIREBASE_SECOND_FACTORS,
     ConfigError,
     Fetched,
     TokenConfig,
@@ -356,6 +358,21 @@ def test_no_configuration_accepts_anything_unnamed() -> None:
     assert firebase_settings == firebase(PROJECT, ("", "tenant-a"))
 
 
+def test_a_firebase_factor_allow_list_set_empty_allows_no_preset() -> None:
+    settings = {
+        "SORTYARD_AUTH_TOKEN_PRESET": "firebase",
+        "SORTYARD_AUTH_FIREBASE_PROJECT": PROJECT,
+        "SORTYARD_AUTH_TOKEN_TRUSTED_TENANTS": '[""]',
+    }
+    # Set but naming nothing: refused, never read as unset (both preset factors).
+    for empty in ("", ",", " , ,"):
+        with pytest.raises(ConfigError):
+            config_from_settings({**settings, "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": empty})
+    totp = config_from_settings({**settings, "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "totp"})
+    assert totp.second_factor_values == ("totp",)
+    assert config_from_settings(settings).second_factor_values == FIREBASE_SECOND_FACTORS
+
+
 def test_timing_settings_are_finite_seconds_within_bounds() -> None:
     for name in ("leeway_seconds", "jwks_max_age_seconds", "jwks_min_refetch_seconds"):
         bads: tuple[Any, ...] = (math.inf, -math.inf, math.nan, -1, 10**9, True, "60", None)
@@ -625,6 +642,20 @@ def test_the_key_set_is_never_fetched_through_a_proxy_urllib_reaches_in_the_clea
         assert request.host == "proxy.example:3128"
 
 
+def test_a_key_set_clock_that_goes_back_drops_the_keys(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock)
+
+    def fresh() -> dict[str, Any]:
+        return claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120)
+
+    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    clock.now -= 7200
+    assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
+    assert issuer.fetches == 2
+
+
 def test_an_issuer_cannot_name_another_issuer_s_tenant() -> None:
     # A tenant-qualified principal's issuer is `<issuer>#<tenant>`: an issuer with a `#` in it
     # would give its own principals that issuer, so it is refused, however configured.
@@ -679,6 +710,90 @@ def test_a_trust_list_given_as_one_string_is_refused() -> None:
     # A list is taken, and kept as a tuple of its names.
     config = TokenConfig(**{**base, "tenant_claim": "tid", "trusted_tenants": ["tenant-a"]})
     assert config.trusted_tenants == ("tenant-a",)
+
+
+def test_the_key_set_is_aged_by_its_response_s_date(issuer: Issuer, clock: Clock) -> None:
+    received = clock.now
+
+    def fetch(url: str) -> Fetched:
+        date = email.utils.formatdate(received - 360, usegmt=True)
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=600", "Date": date})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+    def fresh(kid: str = "k1") -> str:
+        return issuer.sign(
+            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120), kid=kid
+        )
+
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    # Six minutes old when received: four minutes on, k1 is retired.
+    clock.now += 240
+    received = clock.now
+    assert refused(provider, fresh()) == "unknown_kid"
+    assert issuer.fetches == 2
+
+
+class Scripted(Clock):
+    """A clock that reads `script`'s values in turn, then the last of them from then on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.script: list[float] = []
+
+    def __call__(self) -> float:
+        if self.script:
+            self.now = self.script.pop(0)
+        return self.now
+
+
+def test_a_fetch_s_keys_serve_no_lookup_that_resumes_past_their_lifetime(
+    issuer: Issuer,
+) -> None:
+    clock = Scripted()
+
+    def fetch(url: str) -> Fetched:
+        # Received at once (wall, then delay 0); the lookup resumes two minutes on.
+        clock.script = [clock.now, clock.now, clock.now + 120]
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=60"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+    assert refused(provider, issuer.sign(claims())) == "unknown_kid"
+    assert issuer.fetches == 1
+    # A lookup that resumes in time is served.
+    clock.now = NOW
+
+    def prompt(url: str) -> Fetched:
+        clock.script = [clock.now, clock.now, clock.now + 30]
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=60"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=prompt, clock=clock, monotonic=clock)
+    assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+
+
+def resuming_after(issuer: Issuer, cache_control: str, delay: float) -> TokenVerifyingProvider:
+    """A provider whose fetch is received at once and whose lookup resumes `delay` s later."""
+    clock = Scripted()
+
+    def fetch(url: str) -> Fetched:
+        clock.script = [clock.now, clock.now, clock.now + delay]
+        return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
+
+    return TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+
+def test_keys_of_no_freshness_serve_no_waiter_that_resumes_later(issuer: Issuer) -> None:
+    for cache_control in ("max-age=0", "no-store, max-age=0", "no-cache, max-age=0"):
+        assert refused(resuming_after(issuer, cache_control, 120), issuer.sign(claims())) == (
+            "unknown_kid"
+        )
+        assert refused(resuming_after(issuer, cache_control, 2), issuer.sign(claims())) == (
+            "unknown_kid"
+        )
+        provider = resuming_after(issuer, cache_control, 0)
+        assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
 
 
 ENTRA = "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
@@ -846,6 +961,27 @@ def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
     amr = amr_adapter(issuer, clock, custom, second_factor_documentation=docs)
     assert amr.complete(token(**entra, amr=["pwd", "mfa"])).second_factor.method == "mfa"
     assert refused(amr, token(**entra, amr=["mfa"])) == "no_second_factor"
+
+
+def test_a_token_signed_by_a_workos_key_is_refused(issuer: Issuer, clock: Clock) -> None:
+    custom = "https://auth.example.test"
+    provider = amr_adapter(
+        issuer, clock, custom, second_factor_claim="mfa_method", second_factor_values=("totp",)
+    )
+    signed = issuer.sign(claims(iss=custom, aud="app", firebase=None, mfa_method="totp"))
+    assert provider.complete(signed).principal.subject == "user-1"
+    _, body, signature = signed.split(".")
+    for kid in (
+        "sso_oidc_key_pair_01HXYZ0ABCDEFGHJKMNPQRSTVW",
+        "SSO_OIDC_KEY_PAIR_01HXYZ0ABCDEFGHJKMNPQRSTVW",
+    ):
+        head = b64(json.dumps({"alg": "RS256", "kid": kid, "typ": "JWT"}).encode())
+        assert refused(provider, f"{head}.{body}.{signature}") == "refused_issuer"
+    # A WorkOS machine client's token: its subject is the client id.
+    signed = issuer.sign(
+        claims(iss=custom, aud="app", firebase=None, mfa_method="totp", sub=WORKOS_CLIENT)
+    )
+    assert refused(provider, signed) == "refused_issuer"
 
 
 def test_a_github_enterprise_actions_issuer_is_refused(issuer: Issuer, clock: Clock) -> None:
@@ -1174,3 +1310,21 @@ def test_case_7_the_token_adapter_s_step_up_rule(issuer: Issuer, clock: Clock) -
         403,
         "step_up_unavailable",
     )
+
+
+def test_a_token_whose_claims_name_entra_is_no_step_up_but_signs_in(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = step_up_adapter(issuer, clock)
+    for named in ({"tid": "72f988bf-86f1-41af-91ab-2d7cd011db47"},):
+        signed = provider.complete(
+            issuer.sign(
+                {
+                    **claims(auth_time=NOW - 10, acr=STEP_UP_ACR),
+                    "amr": ["pwd", "mfa"],
+                    **named,
+                }
+            )
+        )
+        assert signed.second_factor.asserted is True
+        assert signed.second_factor.at_source == "auth_time", named

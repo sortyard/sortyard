@@ -141,6 +141,14 @@ def test_each_step_of_the_order() -> None:
     assert "claude" in got.detail
 
 
+def test_view_uses_no_credential() -> None:
+    for setting in (cp.UNSET, pin(TEAM_SUB.id), pin("byos/claude/gone")):
+        got = run(stage="view", stage_setting=setting, item_setting=setting)
+        assert (got.step, got.credential, got.reason, got.starts) == ("none", None, None, True)
+    # Even with no credential at all, and for a viewer.
+    assert run(stage="view", credentials=[], role="viewer").starts
+
+
 def test_the_stage_pin_beats_the_item_pin_and_they_are_never_merged() -> None:
     got = run(stage_setting=pin(TEAM_KEY.id), item_setting=pin(TEAM_SUB.id))
     assert (got.step, got.credential) == ("stage_pin", TEAM_KEY)
@@ -190,6 +198,14 @@ def test_an_unusable_pin_stops_the_stage_with_its_reason(
     ), got.detail
 
 
+def test_a_pin_to_ones_own_personal_credential_is_valid_for_ones_own_runs() -> None:
+    assert run(stage_setting=pin(ALICE_SUB.id)).credential == ALICE_SUB
+    assert run(stage_setting=pin(ALICE_SUB.id), principal=BOB).reason == "pin_unauthorized"
+    # An expiry still ahead does not stop it.
+    later = cred("byos/claude/later", expires=NOW + dt.timedelta(days=1))
+    assert run(stage_setting=pin(later.id), credentials=[later]).credential == later
+
+
 # --- no fall through to another principal or workspace ------------------------------------
 
 
@@ -233,6 +249,13 @@ def test_credential_kind_selects_within_each_scope() -> None:
     )
     # A pin overrides the kind entirely.
     assert run(stage_setting=Setting(TEAM_KEY.id, "subscription")).credential == TEAM_KEY
+
+
+def test_among_several_matching_names_the_store_default_rule_picks() -> None:
+    a, b = cred("byos/claude/alpha"), cred("byos/claude/beta")
+    default = cred("byos/claude/default")
+    assert run(credentials=[b, a]).credential == a
+    assert run(credentials=[b, a, default]).credential == default
 
 
 class _Listing:
@@ -931,6 +954,48 @@ def test_a_pin_to_another_workspaces_credential_is_unauthorized(
     assert cp.resolve_run(conn, build.id).reason == "no_credential"
 
 
+class _Store:
+    def __init__(self, names: dict[str, list[str]]) -> None:
+        self.names = names
+
+    def list(self, kind: str) -> list[dict[str, Any]]:
+        return [{"name": n, "set": True} for n in self.names.get(kind, [])]
+
+
+@requires_postgres
+def test_the_stores_shared_credentials_are_synced_to_the_registry(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A sign-in writes to the store, not the registry: `sync_shared` registers what the store
+    holds for the workspace, never a personal store name, and drops what it no longer holds."""
+    _, alice, _ = _seed(conn)
+    alice_sub = f"byos/claude/{personal_name(WS, alice.principal_id, 'mine')}"
+    held = _Store(
+        {
+            "byos/claude": ["signed-in", personal_name(WS, alice.principal_id, "mine")],
+            "byok/openai": ["default"],
+        }
+    )
+    found = cp.sync_shared(conn, WS, held)  # type: ignore[arg-type]
+    assert sorted(found) == ["byok/openai/default", "byos/claude/signed-in"]
+    by_id = {c.id: c for c in cp.credentials(conn, WS)}
+    shared = {i for i, c in by_id.items() if c.scope == "workspace"}
+    assert shared == {"byok/openai/default", "byos/claude/signed-in"}
+    assert (by_id["byok/openai/default"].provider, by_id["byok/openai/default"].kind) == (
+        "codex",
+        "key",
+    )
+    # The shared credentials _seed registered and the store does not hold are dropped; the
+    # personal ones stay.
+    assert "byos/claude/team" not in by_id and alice_sub in by_id
+    assert by_id[alice_sub].scope == "personal"
+    # Another workspace's registered slot is not taken over.
+    olga = join(conn, "olga", "owner", OTHER_WS)
+    put(conn, olga, scope="workspace", provider="claude", kind="key", name="elsewhere")
+    assert cp.sync_shared(conn, WS, _Store({"byok/anthropic": ["elsewhere"]})) == []  # type: ignore[arg-type]
+    assert cp.get_credential(conn, "byok/anthropic/elsewhere").workspace_id == OTHER_WS  # type: ignore[union-attr]
+
+
 # --- the fixes of the review of this entry ------------------------------------------------
 
 
@@ -1237,6 +1302,49 @@ def test_a_personal_value_is_written_only_once_its_row_is_committed(
     # Inside a caller's transaction it refuses: its first commit would be the caller's.
     with conn.transaction(), pytest.raises(RuntimeError):
         put(conn, alice, scope="personal", provider="claude", kind="key", name="mine")
+
+
+@requires_postgres
+def test_removing_a_credential_removes_its_value_or_nothing(
+    conn: psycopg.Connection[Any],
+) -> None:
+    alice = join(conn, "alice", "member")
+    secrets = FakeSecrets()
+    made, _ = put(
+        conn, alice, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
+    )
+    with pytest.raises(TypeError):  # no store: no removal that would leave the value behind
+        cp.remove_credential(conn, alice, None, made.id)  # type: ignore[call-arg]
+
+    # The removal's compare-and-set refused (the slot found held by another workspace): the
+    # row stays with the value, in the one transaction (R3).
+    conn.execute(
+        "UPDATE sortyard.credential_slot SET workspace_id = %s, revision = revision + 1"
+        " WHERE slot = %s",
+        [OTHER_WS, made.id],
+    )
+    with pytest.raises(ApiError):
+        remove(conn, alice, None, made.id, secrets=secrets)
+    assert made.id in cp.personal_slots(conn) and made.id in secrets.values
+    conn.execute(
+        "UPDATE sortyard.credential_slot SET workspace_id = %s, revision = revision + 1"
+        " WHERE slot = %s",
+        [WS, made.id],
+    )
+    remove(conn, alice, None, made.id, secrets=secrets)
+    assert made.id not in secrets.values and cp.get_credential(conn, made.id) is None
+
+
+@requires_postgres
+def test_a_shared_slot_of_another_workspace_is_not_this_ones(
+    conn: psycopg.Connection[Any],
+) -> None:
+    olga = join(conn, "olga", "owner", OTHER_WS)
+    theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="team")
+    with refused("credential_slot"):
+        cp.check_shared_slot(conn, WS, theirs.id, stored=True, revision=None)
+    cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True, revision=None)
+    cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True, revision=None)
 
 
 @requires_postgres
@@ -1902,6 +2010,29 @@ def _people(w: Any, *who: tuple[str, str]) -> People:
 
 
 @requires_postgres
+def test_case_2_a_stage_pin_beats_an_item_pin_never_merged(tmp_path: Any) -> None:
+    """CASE 2: an item pinned to one credential, its stage to another: the stage pin is used,
+    whole; the item pin is not merged into it (nor its kind)."""
+    folk: People = {}
+
+    def flow(w: Any) -> list[str]:
+        folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
+        owner = folk["olivia"][1]
+        team = _shared(w, owner, "claude", "subscription", "team")
+        spare = _shared(w, owner, "claude", "key", "spare")
+        _setting(w, owner, "/credential-settings/build", team)
+        item = _admit(w, folk["alice"][1], "CP2")
+        _setting(w, folk["alice"][1], f"/items/{item}/credential-settings", spare, "key")
+        return [item]
+
+    def check(w: Any) -> None:
+        run = _first(w, folk["alice"][1], "CP2")
+        assert _resolved(run) == ("byos/claude/team", "workspace", "stage_pin")
+
+    _flow(tmp_path, [flow], check)
+
+
+@requires_postgres
 def test_a_personal_pin_that_stops_a_stage_is_not_named_to_the_items_readers(
     tmp_path: Any,
 ) -> None:
@@ -1937,6 +2068,56 @@ def test_a_personal_pin_that_stops_a_stage_is_not_named_to_the_items_readers(
             assert "claude" in run["credential_detail"], run
 
     _flow(tmp_path, [flow], check)
+
+
+@requires_postgres
+def test_case_5_credential_kind_by_specificity_and_prefer_subscription(tmp_path: Any) -> None:
+    """CASE 5: the stage's kind if set, else the item's, else prefer_subscription, never merged;
+    prefer_subscription takes a subscription in the scope if there is one, else a key; a pin
+    overrides the kind."""
+    folk: People = {}
+
+    def unset(w: Any) -> list[str]:
+        folk.update(_people(w, ("olivia", "owner"), ("alice", "member")))
+        owner, alice_t = folk["olivia"][1], folk["alice"][1]
+        _shared(w, owner, "claude", "subscription", "team")
+        _shared(w, owner, "claude", "key", "team")
+        items = [_admit(w, alice_t, "CP5-DEFAULT"), _admit(w, alice_t, "CP5-ITEM-KEY")]
+        _setting(w, alice_t, "/items/CP5-ITEM-KEY/credential-settings", None, "key")
+        return items
+
+    def stage_kind(w: Any) -> list[str]:
+        owner, alice_t = folk["olivia"][1], folk["alice"][1]
+        _setting(w, owner, "/credential-settings/build", None, "subscription")
+        item = _admit(w, alice_t, "CP5-STAGE-SUB")
+        _setting(w, alice_t, f"/items/{item}/credential-settings", None, "key")
+        pinned = _admit(w, alice_t, "CP5-PIN")
+        _setting(w, alice_t, f"/items/{pinned}/credential-settings", "byok/anthropic/team")
+        return [item, pinned]
+
+    def only_key(w: Any) -> list[str]:
+        owner, alice_t = folk["olivia"][1], folk["alice"][1]
+        _setting(w, owner, "/credential-settings/build", None, None)
+        gone = _as(w, owner, "DELETE", _removal(w, owner, "/credentials/byos/claude/team"))
+        assert gone.status == 204, gone.body
+        return [_admit(w, alice_t, "CP5-PREFER-KEY")]
+
+    def check(w: Any) -> None:
+        token = folk["alice"][1]
+        sub = ("byos/claude/team", "workspace", "workspace")
+        key = ("byok/anthropic/team", "workspace", "workspace")
+        assert _resolved(_first(w, token, "CP5-DEFAULT")) == sub  # prefer_subscription
+        assert _resolved(_first(w, token, "CP5-ITEM-KEY")) == key  # item key, stage unset
+        assert _resolved(_first(w, token, "CP5-STAGE-SUB")) == sub  # item key, stage sub
+        # The stage asks for a subscription; the item's pin to a key overrides the kind.
+        assert _resolved(_first(w, token, "CP5-PIN")) == (
+            "byok/anthropic/team",
+            "workspace",
+            "item_pin",
+        )
+        assert _resolved(_first(w, token, "CP5-PREFER-KEY")) == key  # no subscription: a key
+
+    _flow(tmp_path, [unset, stage_kind, only_key], check)
 
 
 @requires_postgres
