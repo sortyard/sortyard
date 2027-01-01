@@ -1,106 +1,85 @@
-# Sortyard
+<p align="center">
+  <a href="https://github.com/sortyard/sortyard"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Sortyard" width="380">
+  </picture></a>
+</p>
 
-Sortyard is an open-source delivery harness: it takes a written change request for a GitHub
-repository and sees it through to a merged pull request, using AI coding agents. You write an
-item (what should be true afterwards, and the tests that show it), and Sortyard runs one agent to
-build it, waits for the repository's CI, runs a second agent to review it, has the findings fixed
-and merges. Every step, log and decision is kept, and a question the agents cannot settle comes to
-a person. It is for engineers and teams who want many agent runs going at once without losing
-control of what gets merged. It runs on your own Kubernetes cluster, with a web console for people
-and one HTTP API for everything else.
+<p align="center"><strong>Agent work, in order.</strong><br>
+The open-source delivery harness: AI coding agents take your written change
+to a merged pull request, on your own cluster.</p>
 
-<!-- Screenshot: the console's home page with two merged items. Put the image at
-     docs/images/console.png and show it here. -->
+<p align="center">
+  <a href="https://github.com/sortyard/sortyard/actions/workflows/ci.yml"><img src="https://github.com/sortyard/sortyard/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-EFA63C" alt="Licence: Apache 2.0"></a>
+  <a href="https://github.com/sortyard/sortyard/issues"><img src="https://img.shields.io/badge/report-Issues-56626A" alt="Report in Issues"></a>
+</p>
 
-## Run it
+<p align="center">
+  <a href="#try-it">Try it</a> &nbsp;•&nbsp;
+  <a href="docs/install.md">Install</a> &nbsp;•&nbsp;
+  <a href="docs/system/README.md">How it works</a> &nbsp;•&nbsp;
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-One command starts all of Sortyard on a throwaway cluster on your machine and takes two items to
-merged:
+<p align="center">
+  <a href="docs/system/README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/flow-dark.svg">
+    <img src="docs/images/flow-light.svg" alt="A change is written by you, built by an agent, checked by your CI, reviewed by a second agent and merged on GitHub. Review findings go back to be fixed." width="860">
+  </picture></a>
+</p>
+
+## Why Sortyard
+
+- **A second agent reviews the work.** The one that built a change does not review it.
+- **You settle the hard questions.** Decisions the agents hand up wait in the console.
+- **Every item has a record.** Its steps, decisions and agent logs stay with it.
+- **Restarts are safe.** The service that drives the work resumes from saved state.
+- **Your cluster, your account.** Runs on Kubernetes; a Claude subscription is enough to start.
+
+## Try it
+
+You need [Docker](https://docs.docker.com/get-docker/),
+[kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation),
+[kubectl](https://kubernetes.io/docs/tasks/tools/), [Helm](https://helm.sh/docs/intro/install/)
+and curl.
 
 ```sh
 git clone https://github.com/sortyard/sortyard.git && cd sortyard
 ./replica/replica.sh up
 ```
 
-It takes about five minutes the first time. It needs these on your `PATH`, and tells you what is
-missing before it changes anything:
+After about five minutes it prints an address and a token: open the console to see two merged
+items. `./replica/replica.sh down` deletes the demo's kind cluster, named `sortyard`.
 
-| Tool | Oldest version | Tested with |
-|---|---|---|
-| [Docker](https://docs.docker.com/get-docker/), running | | |
-| [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) | 0.20.0 | 0.25.0 |
-| [kubectl](https://kubernetes.io/docs/tasks/tools/) | 1.27.0 | 1.31.4 |
-| [Helm](https://helm.sh/docs/intro/install/) | 3.12.0 | 3.16.3 |
-| [curl](https://curl.se/download.html) | | |
+It runs on your machine with a stand-in GitHub and agent, so it needs no accounts. For real work,
+follow the [install guide](docs/install.md).
 
-**The GitHub and the agent in this replica are stand-ins.** The GitHub is a small fake inside the
-cluster and the agent is a script that commits a fixed change, so you need no GitHub account and
-no model account, and nothing leaves your machine except image and package downloads. The rest is
-the real thing: the same chart, services, database and worker Jobs as a real install.
+## Docs
 
-## What you then see
+[Install](docs/install.md) •
+[Operators](docs/operators.md) •
+[Backlog](docs/backlog.md) •
+[API](docs/api.md) •
+[Worker image](docs/worker-image.md) •
+[Kernel](docs/kernel.md) •
+[Data model](docs/data-model.md) •
+[Published images](docs/published-image.md) •
+[Development](docs/develop.md)
 
-The command ends with an address and a token:
+## Contributing
 
-```text
-==> the console, with the items the replica merged
-    address: http://127.0.0.1:8080/console/
-    token:   sy_...
-```
-
-Open the address, paste the token into "API token" and press "Sign in". The home page counts two
-merged items for the project `proj-replica`. Open it for the list, then open an item to follow it
-from admitted through building, checking and reviewing to merged, with the log of each agent run.
-The second one was merged although the service that drives it was deleted halfway through: a
-restart loses nothing.
-
-```sh
-./replica/replica.sh console   # the address again, with a new token (each lasts an hour)
-./replica/replica.sh lane      # two more items
-./replica/replica.sh logs      # follow the service that drives the items
-./replica/replica.sh down      # delete the cluster and everything in it
-```
-
-## Install it for real
-
-[`docs/install.md`](docs/install.md) installs Sortyard on a cluster you keep, with one Helm chart:
-the prerequisites, the Secrets to create, the install and a smoke test.
-
-What a real install depends on:
-
-- **GitHub.** Your repositories are there, their checks run there, and Sortyard works on them
-  through a GitHub App you create.
-- **A Kubernetes cluster**, 1.27 or newer: k3s, kind, kubeadm or a managed one. Postgres and the
-  workflow engine come with the chart.
-- **A model account of your own**, for the agents: Claude or OpenAI, by subscription or API key.
-  Sortyard includes no model access, and what the agents use is billed to that account.
-
-## Read more
-
-| Page | What it covers |
-|---|---|
-| [How Sortyard works](docs/system/README.md) | Concepts, an item's life from start to end, and each component |
-| [Install](docs/install.md) | A cluster you keep: Secrets, lanes, upgrade and removal |
-| [Operators and signing in](docs/operators.md) | The first operator, and signing in with your identity provider |
-| [Backlog](docs/backlog.md) | Writing work down, ranking it and admitting it |
-| [Kernel service](docs/kernel.md) | The service that takes items to merged, and its two helpers |
-| [Worker image](docs/worker-image.md) | Bringing your own agent, model credentials and limits |
-| [API service](docs/api.md) | The API, its tokens and who may do what |
-| [Data model](docs/data-model.md) | The schemas, the database and the event ledger |
-| [Published image](docs/published-image.md) | The container images and naming them by digest |
-| [Developing Sortyard](docs/develop.md) | Setup, tests, the install by hand and the repository's layout |
-
-## Ask, report, contribute
-
-- Questions and ideas: [GitHub Discussions](https://github.com/orgs/sortyard/discussions).
-- Bugs and concrete requests: [an issue](https://github.com/sortyard/sortyard/issues).
-- Security problems: privately, as [`SECURITY.md`](SECURITY.md) says.
-- Changes: [`CONTRIBUTING.md`](CONTRIBUTING.md), then [`AGENTS.md`](AGENTS.md), the brief for
-  anyone, person or agent, who changes this repository.
+Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md). Report security
+problems privately, as [`SECURITY.md`](SECURITY.md) says.
 
 ## Licence
 
-Sortyard is open source. Sortyard is licensed under the Apache License, Version 2.0; see
+[Apache 2.0](LICENSE).
+
+<details>
+<summary>Earlier versions and third-party files</summary>
+
+Sortyard is licensed under the Apache License, Version 2.0; see
 LICENSE. Versions of this repository from commit c68a500d up to the commit that added this
 notice were published under the Functional Source License, Version 1.1, ALv2 Future License
 (FSL-1.1-ALv2); they are now also available under the Apache License, Version 2.0. The spec/
@@ -109,4 +88,4 @@ commit c68a500d were published under the Apache License, Version 2.0 and remain 
 it. Third-party files included in the repository keep their own licences, as their provenance
 records state.
 
-The licence text is in [`LICENSE`](LICENSE), and the same statement is in [`NOTICE`](NOTICE).
+</details>

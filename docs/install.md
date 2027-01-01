@@ -5,7 +5,7 @@ schema migrations, the workflow engine on that Postgres, the kernel, and the wor
 kernel launches. Everything comes from this repository and public images; no cloud service,
 operator, external secret store or private registry is needed.
 
-The local replica (`./replica/replica.sh up`, [README](../README.md#run-it)) is the same chart on a
+The local replica (`./replica/replica.sh up`, [README](../README.md#try-it)) is the same chart on a
 throwaway kind cluster. This page is for a cluster you keep.
 
 ## What gets installed
