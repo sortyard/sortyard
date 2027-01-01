@@ -75,10 +75,10 @@ LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # failed, and the `FAILED <id> - <error>` lines of pytest's short test summary in its log (and the
 # tests of node:test's failing-tests block, `NODE_HEAD`), at most `TESTS` of them, each line at most
 # `LINE` characters (`short`; a test's id is whole), with ANSI sequences and control characters
-# removed. A failure a share cannot hold whole loses its longest tests, the last of them first. A check run's reads are kept (the last `READS` runs here;
-# every run in the database, migration 0016, when the client has one), so a run seen again, by this
-# kernel or a restarted one, is not read again; a read that failed is not kept, so the run seen
-# again is read again.
+# removed. A failure a share cannot hold whole loses its longest tests, the last of them first. A
+# check run's reads are kept (the last `READS` runs here; every run in the database, migration 0016,
+# when the client has one), so a run seen again, by this kernel or a restarted one, is not read
+# again; a read that failed is not kept, so the run seen again is read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
 # A failed check whose own log names no failed test (an aggregate job, such as one that reports
 # only whether its run's other jobs passed) has the tests the other failed jobs of its workflow
@@ -589,7 +589,7 @@ def node_mark(line: str) -> str:
 
 
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
-    """`made` (a `failure`) with its longest tests, then last steps, dropped until it fits `room` bytes."""
+    """`made` (a `failure`) in `room` bytes: its longest tests, then last steps, are dropped."""
     made = {**made, "failed_tests": list(made["failed_tests"])}
     made["failed_steps"] = list(made["failed_steps"])
     while len(json.dumps(made)) > room and (made["failed_tests"] or made["failed_steps"]):
