@@ -538,7 +538,6 @@ def build(
         fix_rounds=getattr(items, "fix_rounds", None),
         scope_growth=getattr(items, "last_scope_growth", None),
         scope_accepted=getattr(items, "scope_accepted", None),
-        redesign=getattr(items, "pending_redesign", None),
         design_revisions=getattr(items, "design_revisions", None),
         mask=mask,
         # Kept with no tracer or meter too: listItemRuns says from it which dispatches ran a Job.

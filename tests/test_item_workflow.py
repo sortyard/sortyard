@@ -1757,9 +1757,12 @@ V1_TABLE = old_table(
 
 
 @asynccontextmanager
-async def serving(engine: Engine, fakes: Fakes, code: Any) -> AsyncIterator[None]:
-    """A worker running the item workflow of `code` (a module with `register`)."""
-    states = [*verify_table().states.values(), *shipped().states.values()]
+async def serving(
+    engine: Engine, fakes: Fakes, code: Any, *tables: StateTable
+) -> AsyncIterator[None]:
+    """A worker running the item workflow of `code` (a module with `register`), with the owners
+    of the verify-round table, the shipped one and `tables`."""
+    states = [s for t in (verify_table(), shipped(), *tables) for s in t.states.values()]
     owners = {s.owner: fakes.owner for s in states if s.owner is not None}
     registry = Registry()
     code.register(registry, owners=owners, decide=fakes.decide, record=fakes.record)

@@ -29,7 +29,6 @@ from sortyard.kernel.store import Items
 from sortyard.lane.worker import DELIVERY_PERSON, outcome_of
 from sortyard.services import worker as entry
 from tests.api_harness import WS
-from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, spec, world
 
@@ -671,98 +670,6 @@ def test_the_rounds_are_counted_from_the_items_history_not_the_designs_own_round
     assert stop["outcome"] == "unagreed" and stop["detail"]["person_only"] is True
     assert stop["detail"]["person_stop"] == "design-disagreement"
     assert stop["detail"]["reason"] == "the second objection"  # the ordinary question
-
-
-def test_a_repeat_finding_on_an_item_no_design_is_for_stops_for_a_person() -> None:
-    """A finding that survived its fix rounds on an item holding only R4/R9 launches no design
-    Job: it stops for a person, person-only, with the repeated finding kept."""
-    launcher = _Launched({**spec(), "holds": ["R4", "R9"]}).launcher()
-    launcher.launch = lambda call: pytest.fail("no design Job for an R4/R9-only item")
-    found = [{"key": "k1", "kind": "other", "text": "the same finding"}]
-    detail = {"rule": "repeat-finding", "findings": found, "history": [{"key": "k1"}]}
-    stop = launcher.design({**_stay(), "detail": detail})
-    assert stop["outcome"] == "needs-direction"
-    assert stop["detail"]["person_only"] is True
-    assert stop["detail"]["person_stop"] == "repeat-finding"
-    assert stop["detail"]["findings"] == found and stop["detail"]["rule"] == "repeat-finding"
-
-
-@requires_postgres
-def test_a_finding_repeated_through_two_fix_rounds_on_an_evidence_only_item_waits_for_a_person(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1 (user flow, review run 8, finding 4): on the design workflow, an item holding only
-    R4/R9 whose security finding is raised again after two fix rounds (the first held for a
-    person, who directs the second fix) launches no design Job: it stops for a person, who sees
-    the hold and the repeated finding it kept, through the item's own API."""
-
-    async def scenario() -> None:
-        actions = {
-            "build": "commit:feature.txt",
-            "fix": "commit:fix.txt",
-            "review": "review-reraise-security",
-            "design": said({"design": DESIGN}),
-            "design-review": said(APPROVED),
-        }
-        async with world(
-            tmp_path, adopted=states.design_stage_text(before_rounds("designing")), actions=actions
-        ) as w:
-            evidence = {**spec(), "holds": ["R4", "R9"]}
-            needs = ["secret:MODEL_API_KEY"]
-            admitted = w.admit("EVID-2", needs=needs, title="Add feature", spec=evidence)
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-
-            def stopped() -> bool:
-                modes = [b["mode"] for b in w.ran]
-                return "design" in modes or (
-                    w.states().get("EVID-2") in ("escalated", "merged", "withdrawn")
-                    and modes.count("fix") == 2
-                )
-
-            try:
-                ended = {"escalated", "merged", "withdrawn"}
-                await drive(w, service, lambda: w.states().get("EVID-2") in ended, "held")
-                held = w.path("EVID-2")
-                assert held[-1] == "escalated" and held.count("fixing") == 1, held
-                sent = {"answer": "direct", "reason": "Collect every result first."}
-                reply = w.api.ws("POST", "/items/EVID-2/requests", "operator", sent)
-                assert reply.status in (200, 201, 202), reply.body
-                await drive(w, service, stopped, "the repeated finding's stop")
-                await settle(w, service)
-            finally:
-                await service.kill()
-            path = w.path("EVID-2")
-            assert path.count("fixing") == 2, path  # never a third fix round
-            after = path[path.index("fixing", path.index("fixing") + 1) :]
-            assert after[-4:] == ["designing", "decision", "escalated", "escalated"], path
-            # No design Job, nor its review: the build, and each fix with the review of its diff.
-            assert [b["mode"] for b in w.ran] == ["build", "review"] + ["fix", "review"] * 2
-            # The operator sees the hold: a person's question on the repeated finding, with the
-            # finding and its history kept (person-only: no policy answers it).
-            item = w.api.ws("GET", "/items/EVID-2", "operator")
-            assert item.status == 200, item.body
-            assert item.body["state"] == "escalated" and item.body["owner"] == "person"
-            assert item.body["question"]["cause"] == "needs-direction", item.body["question"]
-            asked = item.body["detail"]["question"]["detail"]
-            assert asked["rule"] == "repeat-finding" and asked["holds"] == ["R4", "R9"], asked
-            assert asked["person_only"] is True and asked["person_stop"] == "repeat-finding"
-            assert asked["findings"] == [{"kind": "security"}], asked
-            assert [r["round"] for r in asked["history"]] == [1, 2], asked
-            # Its run, as GET /items/{item}/runs serves it, closes naming the repeated finding
-            # it stopped on (with the finding kept), never a fault of the pipeline.
-            runs = w.api.ws("GET", "/items/EVID-2/runs", "viewer")
-            assert runs.status == 200, runs.body
-            designing = [r for r in runs.body["items"] if r["state"] == "designing"]
-            last = designing[-1]
-            assert last["from_state"] == "reviewing" and last["left_at"], last
-            assert last["detail"].get("cause") == "repeat-finding", last["detail"]
-            assert last["detail"].get("waiting") == "repeat-finding", last["detail"]
-            assert "fault" not in last["detail"] and last["detail"]["findings"], last["detail"]
-            assert all(r["detail"].get("fault") != "pipeline" for r in runs.body["items"])
-            w.verify()
-
-    asyncio.run(scenario())
 
 
 # The non-code stage (sy-noncode-delivery-jobs): a marked item's draft and delivery review Jobs

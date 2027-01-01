@@ -140,7 +140,6 @@ export const ASK_CAUSES: Readonly<Record<string, string>> = {
   "output-unavailable": "A check's output could not be read.",
   "result-unreadable": "The agent's result could not be read.",
   refused: "The reviewer refused to review this change.",
-  "repeat-finding": "The same finding came back after two fixes.",
   "blocker-withdrawn": "An item this one waits on was withdrawn.",
   "fix-rounds-spent": "It did not get through review in two fix rounds, so it was closed.",
   "needs-spec": "It needs a spec before it can be built.",
