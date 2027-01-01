@@ -344,6 +344,42 @@ def _lane_uses(connect: Any, dispatch: int) -> list[dict[str, Any]]:
 
 
 @requires_postgres
+def test_case_4_the_scope_recorded_is_the_one_captured_at_selection() -> None:
+    """CASE 4: the use records the credential id and the scope captured when the Job's
+    credential was selected, both parties and the run; the slot deleted and claimed again as
+    a personal one while the Job runs does not change the scope recorded."""
+    from tests import kernel_db
+    from tests.test_lane_worker import TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, alice, stay):
+            from sortyard.lane.worker import job_name
+
+            assert launcher.launch(stay(1)) is None
+            agent = _started(w, 1)
+            # While the Job runs, the slot is claimed again as Alice's personal credential.
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.model_credential (id, workspace_id, scope, owner_id,"
+                    " provider, kind, name, slot) VALUES (%s, %s, 'personal', %s, 'claude',"
+                    " 'key', 'team', %s)",
+                    [SLOT, TENANT, alice, SLOT],
+                )
+            name = job_name(TENANT, "ITEM-1", 1)
+            w.cluster.finish(name, result("built", pushed=None), messages={"witness": agent})
+            assert launcher.observe(stay(1)) is not None
+            (use,) = _lane_uses(connect, 1)
+            named = {"credential_id": SLOT, "credential_scope": "workspace"}
+            assert {k: use["after"][k] for k in named} == named
+            assert {k: use["event"]["facts"][k] for k in named} == named
+            run = use["run_id"]
+            both = (WORKER, _principal(alice), None, run)
+            assert _parties(use) == both and _parties(use["event"]) == both
+            assert (use["after"]["attempt"], use["after"]["job"]) == (0, name)
+            assert "sk-STORED-VALUE" not in json.dumps(use)
+
+
+@requires_postgres
 def test_case_7_a_later_dispatch_collects_the_earlier_jobs_results_before_deleting_it() -> None:
     """CASE 4c: an earlier Job whose containers have ended, though its Job-level condition has
     not been set (it still reads as running), is collected by the later dispatch that replaces
@@ -964,6 +1000,20 @@ def test_case_2_two_recorders_of_one_job_record_its_push_and_report_once() -> No
             assert len(_audited(connect, TENANT, run, ("push", "report"))) == 2
 
 
+def _kept_lines(connect: Any, dispatch: int) -> list[tuple[str, str]]:
+    """The kept log of ITEM-1's dispatch: (container, text) of each line."""
+    from sortyard.kernel.store import read_log
+    from tests.test_lane_worker import TENANT
+
+    lines: list[tuple[str, str]] = []
+    after = 0
+    with connect() as conn:
+        while page := read_log(conn, TENANT, "ITEM-1", dispatch, after).lines:
+            lines += [(str(line["container"]), str(line["text"])) for line in page]
+            after = int(page[-1]["seq"])
+    return lines
+
+
 def _with_collector(connect: Any, launcher: Any) -> Any:
     """The kernel's log collector on the lane's Jobs, and the sweep's log check on it, as the
     kernel's runtime wires them (`log_drained`: a final read of every collected pod)."""
@@ -1069,6 +1119,49 @@ def _failover_chain(w: Any, launcher: Any, stay: Any, first: str, n: int) -> lis
 
 
 @requires_postgres
+def test_case_7_a_failover_running_after_the_dispatch_log_closed_keeps_its_job_until_its_lines_are_kept() -> (  # noqa: E501
+    None
+):
+    """CASE 7 and R4: dispatch 1 handed on twice (its Job, then failovers -f1 and -f2). A later
+    dispatch's sweep deletes the first two once collected, while -f2 still runs; a log
+    collector pass then finds the dispatch's stay closed. -f2 prints its last lines and ends.
+    Its Job is deleted only once those lines are in the kept log: the dispatch's log does not
+    end while a Job of it is there, and no sweep deletes a Job whose lines the log did not
+    take."""
+    from sortyard.kernel.store import JobLogs
+    from sortyard.lane.worker import job_name
+    from tests import kernel_db
+    from tests.test_lane_worker import HEAD, TENANT, result
+
+    for connect in kernel_db.database():
+        with _lane(connect) as (w, launcher, _alice, stay):
+            collector = _with_collector(connect, launcher)
+            with connect() as conn:  # the item the kept log is of
+                conn.execute(
+                    "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                    " VALUES (%s, 'ITEM-1', 'proj-a', 't', 'medium')",
+                    [TENANT],
+                )
+            assert launcher.launch(stay(1)) is None
+            JobLogs(connect).open(TENANT, "ITEM-1", 1)  # as a collector pass opens it
+            first, f1, f2 = _failover_chain(w, launcher, stay, job_name(TENANT, "ITEM-1", 1), 2)
+            w.cluster.write(f2, "agent", "f2: working\n")
+            w.cluster.finish(f2, "", running=("agent", "push"))  # started, still running
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=True)
+            # Dispatch 2 closes dispatch 1's stay: its sweep deletes what was collected.
+            assert launcher.launch(stay(2)) is None
+            assert launcher._jobs.get(first) is None and launcher._jobs.get(f1) is None
+            assert launcher._jobs.get(f2) is not None  # still running: kept
+            collector.collect(TENANT, "ITEM-1", 1, stay_open=False)
+            w.cluster.write(f2, "agent", "f2: last line\n")
+            w.cluster.finish(f2, result("built", pushed=HEAD))
+            launcher.observe(stay(2))  # the later stay's look: -f2 is final now
+            assert launcher._jobs.get(f2) is None
+            texts = [text for _, text in _kept_lines(connect, 1)]
+            assert {"f2: working", "f2: last line"} <= set(texts), texts
+
+
+@requires_postgres
 def test_case_7_a_job_whose_lines_the_ended_log_cannot_take_is_kept() -> None:
     """R4, one rule: a final Job whose log has lines the kept log did not take (its dispatch's
     log ended before them, as a log ended before this rule could) is not deleted by any path:
@@ -1159,6 +1252,27 @@ def _left_building(w: Any, item: str) -> bool:
     return "building" in path and path.index("building") < len(path) - 1
 
 
+async def _passes(w: Any, service: Any, n: int) -> None:
+    for _ in range(n):
+        await service.run_pass()
+        await w.turn()
+
+
+def _log_texts(w: Any, token: str, item: str, dispatch: int) -> list[str]:
+    """Every line of the dispatch's kept log, read through getItemLog by ``token``'s person."""
+    from tests.test_credential_precedence import _as
+
+    texts: list[str] = []
+    after = 0
+    while True:
+        got = _as(w, token, "GET", f"/items/{item}/log?dispatch={dispatch}&after={after}")
+        assert got.status == 200, got.body
+        if not got.body["lines"]:
+            return texts
+        texts += [str(line["text"]) for line in got.body["lines"]]
+        after = int(got.body["lines"][-1]["seq"])
+
+
 @requires_postgres
 def test_case_6_flow_no_start_no_use_and_a_record_outside_the_witness_is_no_use(
     tmp_path: Any,
@@ -1210,6 +1324,69 @@ def test_case_6_flow_no_start_no_use_and_a_record_outside_the_witness_is_no_use(
         forged = _first(w, token, "TPR6-FORGED")
         (report,) = _uses(w, forged["id"], ("report",))  # its report stands, as a report
         assert _parties(report) == (WORKER, _principal(alice), None, forged["id"])
+
+    _scenario(tmp_path, body)
+
+
+@requires_postgres
+def test_case_7_flow_a_withdrawn_items_job_is_collected_from_every_pod_before_it_is_deleted(
+    tmp_path: Any,
+) -> None:
+    """CASE 7 (R4), as a user flow: Alice admits TPR7 through the API; its build Job's first
+    pod reported a failure and ended, and the Job's replacement pod is still pushing when
+    Olivia withdraws the item. The item ends withdrawn, and its Job is kept, its pods held,
+    whatever the item's state. Once the replacement has pushed, reported and printed its last
+    line, the Job is deleted, and only then: both pods' reports, the replacement's push, and
+    its last log line (read through getItemLog) were collected first."""
+    from sortyard.lane.jobs import COLLECT_FINALIZER
+    from tests.test_lane_worker import HEAD, result
+
+    async def body(w: Any, service: Any, folk: Any) -> None:
+        from tests.runtime_harness import drive
+
+        alice, token = folk["alice"]
+        w.held = {"TPR7"}
+        _admit(w, token, "TPR7")
+        await drive(w, service, lambda: _launched(w, "TPR7"), "its build Job made")
+        (name,) = _jobs_of(w, "TPR7")
+        dispatch = int(name.rsplit("-", 1)[1])
+        w.cluster.write(name, "agent", "first pod: crashed\n")
+        w.cluster.finish(name, result("failed", reason="the agent crashed"), exit_code=1)
+        first = w.cluster._pod_of(name)
+        running = {"running": {"startedAt": "2026-01-01T00:00:00Z"}}
+        second = _second_pod(w, name, "b", {"phase": "Running", **_statuses(first, push=running)})
+        # The Job controller set no condition yet: a replacement still runs.
+        w.cluster.objects[("job", name)]["status"] = {"active": 1}
+        _withdraw(w, folk["olivia"][1], "TPR7")
+        await drive(w, service, lambda: w.states()["TPR7"] == "withdrawn", "TPR7 withdrawn")
+        await _passes(w, service, 3)
+        assert _jobs_of(w, "TPR7") == [name]  # kept: its replacement has not written
+        for pod in (first, second):
+            held = w.cluster.objects[("pod", pod["metadata"]["name"])]["metadata"]
+            assert COLLECT_FINALIZER in held.get("finalizers", ())
+        # The replacement pushes, reports and prints its last line; the Job has ended.
+        w.cluster.printed[(second["metadata"]["name"], "agent")] = [
+            (time.time(), "second pod: pushed\n")
+        ]
+        done = {"terminated": {"exitCode": 0, "message": result("built", pushed=HEAD)}}
+        pod = w.cluster.objects[("pod", second["metadata"]["name"])]
+        pod["status"] = {"phase": "Succeeded", **_statuses(first, push=done)}
+        w.cluster.objects[("job", name)]["status"] = {
+            "succeeded": 1,
+            "conditions": [{"type": "Complete", "status": "True"}],
+        }
+        await drive(w, service, lambda: not _jobs_of(w, "TPR7"), "TPR7's Job collected and deleted")
+        build = _first(w, token, "TPR7")
+        reports = _uses(w, build["id"], ("report",))
+        assert sorted(r["after"]["pod"] for r in reports) == sorted(
+            [first["metadata"]["name"], second["metadata"]["name"]]
+        )
+        (push,) = _uses(w, build["id"], ("push",))
+        assert push["after"]["head"] == HEAD
+        assert push["after"]["pod"] == second["metadata"]["name"]
+        assert _parties(push) == (WORKER, _principal(alice), None, build["id"])
+        texts = _log_texts(w, token, "TPR7", dispatch)
+        assert {"first pod: crashed", "second pod: pushed"} <= set(texts), texts
 
     _scenario(tmp_path, body)
 

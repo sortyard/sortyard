@@ -199,6 +199,102 @@ def test_case_3_a_pre_run_machine_action_records_the_system_principal(api: Api) 
     assert event is not None and parties(event) == expected
 
 
+def reads(api: Api, kind: str, oid: str) -> list[dict[str, Any]]:
+    """Every ``read`` AuditLog entry for the object, whoever the actor."""
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = %s"
+            " AND doc -> 'object' ->> 'id' = %s AND doc ->> 'action' = 'read'",
+            [kind, oid],
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def all_reads(api: Api) -> int:
+    """How many ``read`` AuditLog entries the test database holds, of every object and actor."""
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'read'"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def read_once(
+    api: Api,
+    rest: str,
+    token: str,
+    kind: str,
+    oid: str,
+    expected: tuple[Any, Any, Any],
+    identity: str | None = None,
+    break_glass: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """GET ``rest`` and the one read entry for the object it added (counting every actor, and
+    every read entry in the database). The entry is exactly the audit metadata: its id and
+    time, the workspace, the two parties ``expected``, the channel, the action, the object,
+    null ``before`` and ``after`` and, for a break-glass caller, the flag; no other field (a
+    ``reason``, say) where any of the resource's content could be carried."""
+    before, total = reads(api, kind, oid), all_reads(api)
+    status, body = call(api, "GET", rest, token, None, identity)
+    assert status == 200, (rest, body)
+    after = reads(api, kind, oid)
+    kept = {e["id"] for e in before}
+    added = [e for e in after if e["id"] not in kept]
+    assert len(after) == len(before) + 1 and len(added) == 1, (rest, added)
+    assert all_reads(api) == total + 1, rest
+    entry = added[0]
+    actor, on_behalf_of, acting_identity_id = expected
+    metadata: dict[str, Any] = {
+        "id": entry["id"],
+        "workspace_id": WS,
+        "ts": entry["ts"],
+        "actor": actor,
+        "on_behalf_of": on_behalf_of,
+        "acting_identity_id": acting_identity_id,
+        "channel": "api",
+        "action": "read",
+        "object": {"kind": kind, "id": oid},
+        "before": None,
+        "after": None,
+    }
+    if break_glass:
+        metadata["break_glass"] = True
+    assert entry == metadata, (rest, entry)
+    assert isinstance(entry["id"], str) and entry["id"].startswith("audit")
+    assert isinstance(entry["ts"], str) and dt.datetime.fromisoformat(entry["ts"])
+    return body, entry
+
+
+def owner_parties(pid: str) -> tuple[Any, Any, Any]:
+    return ({"kind": "operator", "id": pid}, {"kind": "principal", "id": pid}, None)
+
+
+def test_read_case_2_get_item_log_adds_one_read_entry_holding_no_log_line(
+    api: Api, person: tuple[str, str]
+) -> None:
+    pid, token = person
+    line = "worker printed: the-secret-log-line-7f3a"
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.job_log (workspace_id, item_id, dispatch)"
+            " VALUES (%s, %s, 1) ON CONFLICT DO NOTHING",
+            [WS, ITEM],
+        )
+        conn.execute(
+            "INSERT INTO sortyard.job_log_line"
+            " (workspace_id, item_id, dispatch, seq, container, at, text)"
+            " VALUES (%s, %s, 1, 1, 'agent', now(), %s) ON CONFLICT DO NOTHING",
+            [WS, ITEM, line],
+        )
+    log, entry = read_once(
+        api, f"/items/{ITEM}/log?dispatch=1", token, "item_log", ITEM, owner_parties(pid)
+    )
+    assert [served["text"] for served in log["lines"]] == [line]  # the read served the line
+    assert parties(entry) == owner_parties(pid)
+    assert "the-secret-log-line" not in json.dumps(entry)
+
+
 def read_trail(api: Api, kind: str, oid: str, actor: str = "%") -> dict[str, Any]:
     """The latest read entry of the resource by ``actor``, checked against its one Event."""
     with api.db() as conn:

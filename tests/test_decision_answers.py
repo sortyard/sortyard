@@ -447,6 +447,47 @@ def test_direct_on_an_unresolved_question_carries_the_open_findings_to_the_fix()
     assert "carry" not in fix["detail"]
 
 
+def test_the_answers_rules_match_only_a_request_checked_against_the_question() -> None:
+    """An item whose table lists no answers (admitted before them, decided by the deployment's
+    policy) sends requests requestItemChange did not check: the rules for a person's answers do
+    not match them, so the policy decides them as it did before."""
+    shipped_policy = policies.shipped()
+    for answer in ("withdraw", "recheck", "continue", "waive"):
+        sent: dict[str, Any] = {"answer": answer, "by": {"role": "admin"}}
+        legacy: dict[str, Any] = {"state": "building", "cause": "request", "request": sent}
+        assert shipped_policy.decide(legacy) is None, answer
+        checked = {**legacy, "request": {**sent, "via": policies.CHECKED}}
+        assert shipped_policy.decide(checked) is not None, answer
+    operator = {"state": "building", "cause": "request",
+                "request": {"answer": "withdraw", "by": {"role": "operator"}}}  # fmt: skip
+    assert shipped_policy.decide(operator) is not None  # the rule it always had
+
+
+class _Drained:
+    def __init__(self, signals: list[Any]) -> None:
+        self.signals = signals
+
+    def drain_signals(self, name: str) -> list[Any]:
+        drained, self.signals = self.signals, []
+        return drained
+
+
+def test_the_workflow_takes_a_bound_answer_in_its_stay_alone() -> None:
+    """A request bound to the stay of the question it was checked against (`stay`) is taken in
+    that stay alone: once the item moved on, an answer authorized for one question (a waiver of
+    an ordinary finding) is not applied to a later one. One bound to none is taken as before."""
+    from sortyard.kernel.item import _Inputs
+
+    def request(rid: str, **more: Any) -> dict[str, Any]:
+        return {"kind": "request", "request": {"id": rid, "answer": "waive", **more}}
+
+    ctx = _Drained([request("r1", stay=4), request("r2", stay=5), request("r3")])
+    inputs = _Inputs(ctx, take_requests=True)  # type: ignore[arg-type]
+    inputs.stay = 5
+    inputs.enter(resuming=False)
+    assert [r["id"] for r in inputs.requests] == ["r2", "r3"]
+
+
 @requires_postgres
 def test_a_checked_request_names_the_stay_it_was_checked_in(api: Api) -> None:
     held(api, "bind-a", "escalated", escalated_with("outcome", "stuck"))
@@ -477,6 +518,24 @@ def test_a_checked_request_names_the_stay_it_was_checked_in(api: Api) -> None:
     assert now["input_version"] == 1
     body = {"answer": "wait", "reason": "x", "stay_entered_at": now["entered_at"]}
     assert api.ws("POST", "/items/bind-a/requests", "operator", body).status == 202
+
+
+@requires_postgres
+@pytest.mark.parametrize("closing", ["defer", "accept-out-of-scope"])
+def test_an_operators_defer_or_acceptance_of_a_security_finding_is_refused_naming_admin(
+    closing: str,
+) -> None:
+    """Audit of 2026-12-07, S4: defer and accept-out-of-scope close a finding as surely as a
+    waiver does, so an operator may not give either for a security or data-loss finding."""
+    item = f"close-{closing}"
+    ran = answered(item, ESCALATES, send(item, closing), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["reason_code"] == "decision_policy"
+    assert "security" in reply.body["detail"] and "admin" in reply.body["detail"]
+    assert reply.body["roles"] == ["admin"]
+    assert ran["path"][-1] == "escalated"  # nothing was sent: the item still waits
+    assert ran["started"][1:] == []  # no follow-up was admitted
 
 
 # --- refusals at requestItemChange, on items set in place ----------------------------------------
@@ -1205,6 +1264,112 @@ def test_flake_through_the_lane_quarantine_moves_the_item_on_once_its_ticket_is_
     asyncio.run(scenario())
 
 
+def checking_limit(seconds: int) -> str:
+    """The shipped table with its checking stay's limit `seconds` (a real deadline, soon)."""
+    text = shipped_text()
+    at = text.index("[states.checking]")
+    at = text.index('limit = "10m"', at)
+    return text[:at] + f'limit = "{seconds}s"' + text[at + len('limit = "10m"') :]
+
+
+@requires_postgres
+def test_flake_through_the_lane_a_second_failure_first_seen_at_the_checking_limit_goes_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding acceptance-not-user-flow (quarantine-does-not-unblock at the limit), through the
+    running kernel service and the shipped workflow with a real checking deadline: the item's
+    check fails on a registered flaky test and is re-run once; the re-run fails on it again,
+    and no observer pass looks before the checking stay's deadline does. That deadline's look
+    records the second strike (nothing re-run), quarantines the test, files its ticket, and the
+    item goes on to its review: never to a fix or a person. Every look the service makes is
+    recorded as it is made (finding acceptance-not-user-flow, review run 6): the look that
+    moves the item out of checking is the deadline's, and no other look saw the second failure.
+    The deadline's look may be made from STEP_TIMEOUT / 2 before the deadline (finding
+    acceptance-not-user-flow, review run 6, finding 4): the limit leaves both failures time to
+    be posted before that window opens, and the test proves they were, from the deadline the
+    look itself carries, so the look can neither find the head pending nor act on the first
+    failure.
+    """
+    from datetime import UTC, datetime
+    from datetime import timedelta as delta
+
+    from sortyard.kernel.item import LIMIT_STATUS, STEP_TIMEOUT
+    from sortyard.lane.github import CiAdapter
+    from sortyard.services import flake_registry
+
+    item = "FLAKE-3"
+    # The deadline's look becomes eligible STEP_TIMEOUT / 2 (30s) before the deadline: a limit
+    # of 30s or less makes it eligible as soon as the item enters checking, before either
+    # failure is posted. This one opens that window 30s after entry, which posting both
+    # failures (a few seconds) is well within; the test asserts it was.
+    limit = int((STEP_TIMEOUT / 2).total_seconds()) + 30
+    looks: list[tuple[str, str | None, int]] = []  # (cause, outcome, failures posted by then)
+    posted = [0]
+    second: list[datetime] = []  # when the rerun's failure was posted
+    windows: list[datetime] = []  # when each deadline look became eligible
+    real = CiAdapter.observe
+
+    def watched(self: CiAdapter, call: Any) -> Any:
+        if call.get("item") == item and call.get("cause") == LIMIT_STATUS:
+            deadline = datetime.fromisoformat(str(call["deadline"]))
+            windows.append(deadline - min(STEP_TIMEOUT / 2, delta(seconds=limit)))
+        seen = real(self, call)
+        if call.get("item") == item and call.get("state") == "checking":
+            looks.append((str(call.get("cause")), seen.outcome, posted[0]))
+        return seen
+
+    monkeypatch.setattr(CiAdapter, "observe", watched)
+
+    async def scenario() -> None:
+        async with world(tmp_path, adopted=checking_limit(limit)) as w:
+            w.fake.granted["walwarden"]["actions"] = "write"
+            w.ci_held = True
+            with w.connect() as conn:
+                assert flake_registry.register(conn, WS, "proj-a", REPO_F, FLAKE)
+            assert w.admit(item, needs=["secret:MODEL_API_KEY"]).status == 201
+            service = Service(w)
+
+            def fail() -> None:
+                (pull,) = [p for p in w.repo.pulls if p.open]
+                said = {"title": "test", "summary": "1 failed"}
+                w.fake.check(w.repo, str(pull.head), "test", "failure", output=said, log=FLAKE_LOG)
+                posted[0] += 1
+
+            try:
+                await drive(w, service, lambda: w.states()[item] == "checking", "checking")
+                fail()
+                await drive(w, service, lambda: len(w.repo.reruns) == 1, "the automatic recheck")
+                assert registry_row_w(w)[:2] == (1, False)
+                fail()  # the recheck fails on it again; only the deadline's look sees it
+                second.append(datetime.now(UTC))
+                assert not looks or looks[-1][0] != LIMIT_STATUS, looks  # not looked at yet
+                loop = asyncio.get_running_loop()
+                until = loop.time() + limit + 120
+                while w.states()[item] == "checking":
+                    assert loop.time() < until, w.path(item)
+                    await asyncio.sleep(0.2)
+                assert w.states()[item] == "reviewing", w.path(item)
+            finally:
+                await service.kill()
+            path = w.path(item)
+            assert "fixing-checks" not in path and "decision" not in path, path
+            assert len(w.repo.reruns) == 1  # nothing re-run at the deadline
+            # The rerun's failure was posted before the deadline's look could be made at all.
+            assert len(windows) == 1 and second and second[0] < windows[0], (second, windows)
+            # The deadline's look, and it alone, saw the second failure and moved the item on;
+            # no ordinary look after the second failure was posted read anything.
+            after = [look for look in looks if look[2] == 2]
+            assert after and after[-1] == (LIMIT_STATUS, "green", 2), looks
+            assert all(outcome is None for _, outcome, _ in after[:-1]), looks
+            assert [c for c, _, _ in after].count(LIMIT_STATUS) == 1, looks
+            moved = [look for look in looks if look[1] is not None]
+            assert moved == [(LIMIT_STATUS, "green", 2)], looks
+            strikes, quarantined, ticket = registry_row_w(w)
+            assert (strikes, quarantined) == (2, True) and ticket
+
+    asyncio.run(scenario())
+
+
 def registry_row_w(w: Any) -> tuple[int, bool, str | None]:
     with w.connect() as conn:
         row = conn.execute(
@@ -1245,7 +1410,7 @@ GRAVE_OPEN = {
 
 
 @requires_postgres
-@pytest.mark.parametrize("closing", ["waive"])
+@pytest.mark.parametrize("closing", ["waive", "defer", "accept-out-of-scope"])
 def test_case1_a_closing_answer_on_a_table_listing_no_answers_is_the_default_policys_too(
     api: Api, closing: str
 ) -> None:
@@ -1311,7 +1476,7 @@ def test_case1_an_admins_grave_closing_is_granted_under_a_policy_pinned_before_a
 
 
 @requires_postgres
-@pytest.mark.parametrize("closing", ["waive"])
+@pytest.mark.parametrize("closing", ["waive", "accept-out-of-scope"])
 def test_case2_an_operators_closing_of_a_cut_held_review_merges_on_a_table_listing_none(
     closing: str,
 ) -> None:
