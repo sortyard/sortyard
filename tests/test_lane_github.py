@@ -1594,6 +1594,23 @@ def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it
             assert again is not None and again["detail"]["output"] == red["detail"]["output"]
             assert w.calls("actions/download-job-logs-for-workflow-run") == 1
             assert w.calls("actions/get-job-for-workflow-run") == 1
+            # As an earlier release kept it (an error cut inside a word), its log since expired:
+            # the test is still named, without the part of a word.
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE sortyard.check_run_read SET failure ="
+                    " jsonb_set(failure - 'whole_words', '{failed_tests,0,error}',"
+                    " to_jsonb(%s::text))",
+                    ("e " * 148 + "ghp_",),
+                )
+            w.fake.short_logs = True
+            upgraded = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            old = CiAdapter(upgraded, w.target_of)(call("checking"))
+            assert old is not None
+            (entry,) = old["detail"]["output"]["checks"]
+            assert entry["failure"]["failed_tests"] == [
+                {"test": "tests/t.py::test_db", "error": ("e " * 148).strip()}
+            ]
 
 
 @requires_postgres

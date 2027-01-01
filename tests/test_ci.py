@@ -974,8 +974,9 @@ def test_ci_a_credential_cut_in_a_checks_output_leaves_no_part_and_every_test_is
     token, quoted = "ghp_" + "Zq7" * 12, 'password="' + "horse staple " * 9 + '"'
     errors = ("no", "e " * 140 + token, "e " * 120 + quoted, "no")
     log = _actions_log(*(f"FAILED t.py::test_{n} - {said}" for n, said in enumerate(errors)))
-    spread = 'password="' + "horse\nstaple\n" * 240 + '"'
-    for end in (f"{token} {'ok ' * 986}", spread):  # the kept end begins inside each
+    # Values over many lines, one longer than what is kept of a log, each with a quote after it.
+    spread = ['password="' + "horse\nstaple\n" * n + '"\nan inch is 1"' for n in (240, 6000)]
+    for end in (f"{token} {'ok ' * 986}", *spread):  # the kept end begins inside each
         with world() as w:
             ci, _ = red_world(w, ["test"], log=log + f"{end}\nlast\n".encode())
             red = ci(call("checking"))

@@ -367,17 +367,66 @@ def size(text: str) -> int:
     return len(json.dumps(text))
 
 
-def short(text: str, limit: int, tail: bool = False, more: bool = False) -> str:
+# What a value comes right after (`name=`, `name: "`, a scheme word), white space as one space.
+VALUE = re.compile(r"""(?i)(?:[:=] ?["']?|\b(?:bearer|basic|token) ?)$""")
+
+WORD = re.compile(r"\S")
+
+
+def ahead(text: str, seen: tuple[str, str] = ("", "")) -> tuple[str, str]:
+    """The quotes whose value is still open where `text`, which follows what gave `seen`, ends
+    (the last quote of its kind began a value: an apostrophe does not), and its last words."""
+    left, end = seen
+    text, at = re.sub(r"[^!-~]+", " ", end + text), len(end.rstrip())
+    for quote in "\"'":
+        if (last := text.rfind(quote, at)) >= 0:
+            opens = VALUE.search(text[max(0, last - 50) : last])
+            left = left.replace(quote, "") + (quote if opens else "")
+    return left, text[-50:]
+
+
+def short(
+    text: str, limit: int, tail: bool = False, more: bool = False, seen: tuple[str, str] = ("", "")
+) -> str:
     """`text`, or when it is over `limit` characters (or there was `more` of it) what whole words
-    of its start, or whole lines of its `tail`, fit, with no quote left open by the cut."""
+    of its start, or whole lines of its `tail`, fit, with no part of a quoted value: a start ends
+    before a quote left open, a tail begins after the value the cut fell in (`seen`: what `ahead`
+    gave for the text before this)."""
     if len(text) <= limit and not more:
         return text
-    words = re.match(r"(?s)(.*)\s", text[:limit])
-    kept = text[-limit or len(text) :].partition("\n")[2] if tail else words[1] if words else ""
-    while odd := [quote for quote in "\"'" if kept.count(quote) % 2]:
-        before, _, after = (kept.partition if tail else kept.rpartition)(odd[0])
-        kept = after.partition("\n")[2] if tail else before
-    return kept if kept.strip() else TOO_LONG
+    if not tail:
+        words = re.match(r"(?s)(.*)\s", text[:limit])
+        kept = words[1] if words else ""
+        while odd := [quote for quote in "\"'" if kept.count(quote) % 2]:
+            kept = kept.rpartition(odd[0])[0]
+        return kept if kept.strip() else TOO_LONG
+    at, to = 0, text.find("\n", max(0, len(text) - limit)) + 1 or len(text)
+    while at < to:
+        seen, at = ahead(text[at:to], seen), to
+        if seen[0] or VALUE.search(seen[1]):  # inside a value, or right before one
+            ends = [text.find(quote, at) for quote in seen[0]]
+            ends = ends or [word.start() if (word := WORD.search(text, at)) else -1]
+            to = (text.find("\n", max(ends)) + 1 or len(text)) if min(ends) >= 0 else len(text)
+    return text[at:] if text[at:].strip() else TOO_LONG
+
+
+def earlier(tail: str, read: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """A read kept by a release that cut inside words, without what its cuts may have left a part
+    of: a cut tail, and each text as long as its limit. Every test it names whole stays named."""
+
+    def whole(text: object) -> str:
+        return short(str(text), LINE, more=len(str(text)) >= LINE)
+
+    tests = [
+        {**test, "test": whole(test["test"]), "error": whole(test.get("error") or "")}
+        for test in read.get("failed_tests") or ()
+    ]
+    made = {**read, "failed_tests": tests}
+    made["failed_steps"] = [whole(step) for step in read.get("failed_steps") or ()]
+    for test, was in zip(tests, read.get("failed_tests") or (), strict=True):
+        if test["test"] != was["test"]:
+            test["inexact"], made[EVERY_TEST] = True, False
+    return CUT + TOO_LONG if tail.startswith(CUT) else tail, made
 
 
 def clip(text: object, room: int, tail: bool = False) -> str:
@@ -999,7 +1048,8 @@ class CheckOutput(HttpGitHub):
         failure does not stand for the run's output (sy-red-carries-failure). A kept read is
         private Actions output: it is given only once a token that reads Actions is had now."""
         done = self._reads.get((repository, job)) or self._kept(repository, job, deadline)
-        if done is None:
+        old = done if done and done[1] and not done[1].pop("whole_words", True) else None
+        if done is None or old:  # one an earlier release kept stands only when it can't be read
             try:
                 said = self._jobs.get((repository, job)) or self._json(
                     f"/repos/{repository}/actions/jobs/{job}", logs, deadline
@@ -1010,7 +1060,7 @@ class CheckOutput(HttpGitHub):
                 made = {**failure("", named), "failed_tests": tests, EVERY_TEST: every}
                 done = (self._tail(whole), {**made, **({"summary_line": total} if total else {})})
             except FAILED as error:
-                return why(error), None
+                return old or (why(error), None)
             self._job(repository, job, said)
             self._keep(repository, job, done, deadline)
         self._reads[(repository, job)] = done
@@ -1153,18 +1203,21 @@ class CheckOutput(HttpGitHub):
             with self._database(deadline) as conn:
                 row = conn.execute(
                     "SELECT tail, failure FROM sortyard.check_run_read"
-                    " WHERE repository = %s AND run_id = %s AND failure ? 'whole_words'",
+                    " WHERE repository = %s AND run_id = %s",
                     (repository, job),
                 ).fetchone()
         except (psycopg.Error, TimeoutError):
             return None
-        if row is None:  # or one an earlier release kept: a failed read, or one cut inside a word
+        if row is None or row[1] is None:  # a failed read kept before reads that failed weren't
             return None
-        return str(row[0]), {k: v for k, v in row[1].items() if k != "whole_words"}
+        if "whole_words" in row[1]:
+            return str(row[0]), dict(row[1])
+        tail, read = earlier(str(row[0]), dict(row[1]))
+        return tail, {**read, "whole_words": False}
 
     def _keep(self, repository: str, job: int, done: tuple[str, Read], deadline: float) -> None:
         """Keep a run's read in the database (the first one stays, unless an earlier release
-        kept it: `_kept` does not give it); a failed or late write loses it."""
+        kept it, with cuts inside words); a failed or late write loses it."""
         try:
             with self._database(deadline) as conn:
                 conn.execute(
@@ -1343,10 +1396,11 @@ class CheckOutput(HttpGitHub):
     @staticmethod
     def _tail(kept: str) -> str:
         """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
+        kept = kept.replace("\0", "")  # text: no NUL
         cut, text = kept.startswith(CUT), kept.removeprefix(CUT)
         if len(lines := text.split("\n")) > LINES:
             cut, text = True, short(text, len("\n".join(lines[-LINES:])) + 1, tail=True, more=True)
-        return ((CUT if cut else "") + text).replace("\0", "")  # text: no NUL
+        return (CUT if cut else "") + text
 
     def _log(
         self,
@@ -1365,10 +1419,17 @@ class CheckOutput(HttpGitHub):
         if redirected != -1:
             raise GitHubError(0, "GET", path, "the API gave no download URL")
         summaries = Summaries() if summaries is None else summaries
-        tail, total = self._get(
-            where.decode(), NONE, deadline, KEEP, keep=True, each=summaries.feed
-        )
+        held, seen = b"", ("", "")  # the last `KEEP` bytes, and what the bytes before them left
+
+        def each(chunk: bytes) -> None:
+            nonlocal held, seen
+            summaries.feed(chunk)
+            held += chunk
+            seen = ahead(held[:-KEEP].decode("latin-1"), seen)
+            held = held[-KEEP:]
+
+        tail, total = self._get(where.decode(), NONE, deadline, KEEP, keep=True, each=each)
         kept = tail.decode(errors="replace").removesuffix("\n")
-        kept = CUT + short(kept, KEEP, tail=True, more=True) if total > KEEP else kept
+        kept = CUT + short(kept, KEEP, tail=True, more=True, seen=seen) if total > KEEP else kept
         tests = summaries.close()
         return kept, tests, summaries.total, summaries.every
