@@ -495,11 +495,17 @@ class Summaries:
         ended = total or (flush and bool(SUMMARY_END.match(line)))
         head = flush and bool(SUMMARY_HEAD.match(line))
         self._in = head or (self._in and not ended)
-        for pattern in (_CREDENTIAL_PAIR, _CREDENTIAL_TEXT) if self._cut else ():
-            # A credential the line's cut left a part of is one again with an end put to it.
-            for part in pattern.finditer(line + "A" * 36 + ".AAAAAAAAAA" * 2):
-                line = line[: part.start()] + MASK if part.end() > len(line) else line
         found = self._pattern.match(line) if flush else None
+        if self._cut:
+            # An error part is masked on its own: a value opened in the id must not take its end.
+            at = found.end(1) if found and found[2] is not None else 0
+            named, line = line[:at], line[at:]
+            for pattern in (_CREDENTIAL_PAIR, _CREDENTIAL_TEXT):
+                # A credential the line's cut left a part of is one again with an end put to it.
+                for part in pattern.finditer(line + "A" * 36 + ".AAAAAAAAAA" * 2):
+                    line = line[: part.start()] + MASK if part.end() > len(line) else line
+            line = named + line
+            found = self._pattern.match(line) if flush else None
         if self._in and found and self._brief:
             if self._cut or len(self.tests) >= self._cap:
                 self.left_out += 1

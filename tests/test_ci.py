@@ -625,10 +625,18 @@ def test_no_part_of_a_credential_a_cut_falls_in_is_kept_and_every_test_is_named(
     token = b"eyJ" + b"Zq9" * 6_000 + b"." + b"Zq9" * 4 + b"." + b"Zq9" * 4
     log = _pytest_log(TEST_X, TEST_Y).replace(b"no\n", b"x" * 270 + b" " + token + b"\n", 1)
     log += b'password="' + b"Zq9" * 30_000 + b'\nZq9 Zq9"\nthe end\n'
-    _sharded(("pytest (2/4)", "failure", log), gate=False)
+    # An id that holds an open quote, on a line longer than is read.
+    opened = _pytest_log('t.py::a[password="]').replace(
+        b"AssertionError: no", b"Err: " + b"x" * 18_000
+    )
+    shards = (("pytest (2/4)", "failure", log), ("pytest (3/4)", "failure", opened))
+    _sharded(*shards, gate=False)
     said = json.dumps(_seen[0]["detail"]["output"])
     assert "Zq9" not in said, said
     assert TEST_X in said and TEST_Y in said and "the end" in said
+    checks = _seen[0]["detail"]["output"]["checks"]
+    tests = [test for check in checks for test in check["failure"]["failed_tests"]]
+    assert [t["inexact"] for t in tests if t["test"].startswith("t.py::a[password=")] == [True]
 
 
 # --- the fix brief carries the head's CI failures (sy-fix-brief-carries-ci-failures) -----------
