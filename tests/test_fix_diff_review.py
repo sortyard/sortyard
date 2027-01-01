@@ -1919,7 +1919,7 @@ def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_f
             assert w.admit("H").status == 201
             service = Service(w)
             try:
-                await drive(w, service, lambda: w.states()["H"] == "building", "H dispatched")
+                await drive(w, service, lambda: "building" in w.path("H"), "H dispatched")
                 assert w.admit("X").status == 201
                 await drive(w, service, lambda: _state(w) == "fixing", "the first fix")
                 assert w.path("X")[-1] == "admitted", w.path("X")
@@ -1934,7 +1934,7 @@ def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_f
                 assert w.path("ITEM-1").count("admitted") == 1, w.path("ITEM-1")
                 await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
                 assert _state(w) == "merged", w.path("ITEM-1")
-                await drive(w, service, lambda: w.states()["X"] == "building", "X dispatched")
+                await drive(w, service, lambda: "building" in w.path("X"), "X dispatched")
             finally:
                 await service.kill()
 
