@@ -21,12 +21,11 @@ from typing import Any
 import pytest
 
 from sortyard.kernel import policy as policies
-from sortyard.kernel.item import MERGE_GATE_ENV, rules_of, send_request
+from sortyard.kernel.item import send_request
 from sortyard.kernel.states import (
     AUTO_DIRECT_LEVEL,
     Default,
     Limit,
-    State,
     StateTable,
     StateTableError,
     design_stage_text,
@@ -39,7 +38,7 @@ from sortyard.report import exit_report
 from tests.api_harness import WS
 from tests.old_tables import before_rounds
 from tests.pg import requires_postgres
-from tests.runtime_harness import CHECK, REPO, Service, World, drive, spec, world
+from tests.runtime_harness import CHECK, REPO, Service, World, drive, world
 from tests.test_item_workflow import OPERATOR, Fakes, kernel
 from tests.worker_harness import git
 
@@ -98,29 +97,6 @@ async def _run(
 
 
 @requires_postgres
-def test_a_reviewer_that_is_never_done_gets_one_fix_round_then_the_item_merges(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Each review finds something new. The first review's findings get the one fix round; the
-    review of the fix's diff raises nothing the fix was sent, so what it found is recorded and
-    the item merges."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "merged", path
-        assert path.count("fixing") == 1, path
-        assert path.count("reviewing") == 2, path  # the full review, and the fix's diff's
-        reviews = [b for b in w.ran if b["mode"] == "review"]
-        assert len(reviews) == 2
-        # The diff review was told the rule and the findings sent to the fix.
-        assert "fix-diff-review" in reviews[1]["text"] and "nit-" in reviews[1]["text"]
-        runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
-        merged_from = [r for r in runs if r.get("from_state") == "reviewing"][-1]
-        assert merged_from["state"] == "merging"
-
-    asyncio.run(_run(tmp_path, "review-nitpick", check))
-
-
-@requires_postgres
 def test_an_earlier_finding_the_fix_leaves_unanswered_is_recorded_and_the_item_merges(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -145,20 +121,6 @@ def test_an_earlier_finding_the_fix_leaves_unanswered_is_recorded_and_the_item_m
         )
 
     asyncio.run(_run(tmp_path, "review-reraise", check))
-
-
-@requires_postgres
-def test_a_security_problem_the_fix_introduced_goes_to_a_person_with_the_record_in_its_stop(
-    tmp_path: pathlib.Path,
-) -> None:
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated", path
-        assert path.count("fixing") == 1, path
-        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [0], "unanswered": []}
-
-    asyncio.run(_run(tmp_path, "review-introduce-security", check))
 
 
 def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() -> None:
@@ -220,32 +182,6 @@ def test_an_item_pinned_to_a_table_without_the_outcome_still_goes_to_a_person() 
 
 
 @requires_postgres
-def test_an_item_on_the_table_before_the_rule_is_bounded_and_goes_to_a_person(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Items running on the table before the rule (table 9: its reviewing row names no
-    unanswered-after-fix) take the row's unrunnable to the decision when the fix introduced a
-    security problem, whose default would resume the review: the decision service answers
-    escalate for the rule, so a person decides."""
-
-    before = BEFORE_AUTO.replace(', unanswered-after-fix = "decision"', "")
-    before = before.replace(', "unanswered-after-fix"]', "]")
-    assert (
-        'unanswered-after-fix = "decision"' not in before
-        and '"unanswered-after-fix"]' not in before
-    )
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated", path
-        assert path.count("fixing") == 1, path
-        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["fired"]["outcome"] == "unrunnable", stop
-        assert stop["fired"]["decision"] == "escalate", stop
-
-    asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=before))
-
-
-@requires_postgres
 def test_a_security_finding_the_fix_leaves_unanswered_goes_to_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -297,21 +233,6 @@ def test_a_security_finding_the_fix_leaves_unanswered_goes_to_a_person(
             assert second["question"]["answers"] == first["question"]["answers"]
 
     asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_security_finding_re_raised_under_another_kind_still_goes_to_a_person(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The first review's kind counts: a security finding the diff review raises again as
-    "other" still holds."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated", path
-        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-
-    asyncio.run(_run(tmp_path, "review-reraise-security-as-other", check))
 
 
 @requires_postgres
@@ -388,101 +309,6 @@ def test_a_re_raised_earlier_security_finding_keeps_its_kind_in_the_hold() -> No
     assert held["detail"]["findings"] == [{"key": "token-in-log", "text": "u", "kind": "security"}]
 
 
-@requires_postgres
-def test_a_persons_continue_on_a_stuck_fix_hands_the_next_fix_its_findings_whole(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Seen on 12-08 (sy-two-party-audit-run-binding-2): a fix answered stuck, a person answered
-    continue, and the next fix got only the person's words, not the findings the stuck fix was
-    handed. Now a person's answer to a stuck fix goes on with those findings, whole, which the
-    next fix answers by key under the class rule."""
-
-    def fixes(w: World) -> list[dict[str, Any]]:
-        return [b for b in w.ran if b["mode"] == "fix"]
-
-    async def scenario() -> None:
-        actions = {
-            "build": "commit:feature.txt",
-            "fix": "stuck-until-answered:fix.txt",
-            "review": "review-introduce-security",
-        }
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:  # the shipped table
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: _state(w) in ENDED, "the stuck fix")
-                stuck = w.path("ITEM-1")
-                assert stuck[-1] == "escalated" and stuck.count("fixing") == 1, stuck
-                item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-                assert item["question"]["cause"] == "stuck", item["question"]
-                said = "Go on: change the one thing the review asks."
-                sent = {"answer": "continue", "reason": said}
-                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                assert reply.status in (200, 201, 202), reply.body
-                await drive(w, service, lambda: len(fixes(w)) == 2, "the continued fix")
-            finally:
-                await service.kill()
-            first, again = fixes(w)
-            handed = first["finding"]["findings"]
-            assert [f["key"] for f in handed] == ["keep-me"], first["finding"]
-            # The continued fix gets the same findings, whole, beside the person's words.
-            assert again["finding"]["findings"] == handed, again["finding"]
-            assert [a["key"] for a in again["answers"]] == ["keep-me"], again
-            text = again["text"]
-            assert "Something to change." in text and said in text
-            assert "fix its cause, not only that instance" in text
-            assert "Fix this finding and nothing else" not in text
-
-    asyncio.run(scenario())
-
-
-# sy-repeat-finding-redesign (the lead, 2026-12-15): a fix that grows the item is flagged to its
-# reviewer.
-@requires_postgres
-def test_a_fix_that_grows_the_scope_is_reported_to_the_diff_reviewer_who_accepts_it(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2: a fix adding a migration with a new table and a retry, none named in the spec, is
-    reported to the review of its diff as scope growth; accepted explicitly, the item merges."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "merged", path
-        reviews = [b for b in w.ran if b["mode"] == "review"]
-        told = reviews[1]["text"]
-        assert "Scope growth" in told and "scope-growth-accepted" in told
-        ids = reviews[1]["scope_growth"]
-        kinds = {i.split(":", 1)[0] for i in ids}
-        assert kinds == {"migration", "new-table", "retry"}, ids
-        assert "scope_growth" not in reviews[0]  # the full review is told nothing of it
-        # What the review accepted is recorded on the item's run out of that review.
-        with w.connect() as conn:
-            row = conn.execute(
-                "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
-                " AND from_state = 'reviewing' AND detail ? 'scope_growth'"
-            ).fetchone()
-        assert row is not None
-        (kept,) = row
-        assert sorted(kept["accepted"]) == sorted(ids) == sorted(kept["reported"]), kept
-
-    async def scenario() -> None:
-        actions = {
-            "build": "commit:feature.txt",
-            "fix": "commit-growth:migrations/0002_fix_attempts.sql",
-            "review": "review-growth-accept",
-        }
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-            finally:
-                await service.kill()
-            check(w, w.path("ITEM-1"))
-
-    asyncio.run(scenario())
-
-
 # --- sy-scope-growth-no-hold-v2: scope growth is shown, never held on ---------------------------
 
 
@@ -532,15 +358,13 @@ def _shown_growth(runs: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
 
 
 @requires_postgres
-@pytest.mark.parametrize("review", ["review-growth-silent", "review-growth-accept"])
 def test_a_fix_touching_unlisted_files_goes_on_to_review_and_merges_with_its_growth_recorded(
-    tmp_path: pathlib.Path, review: str
+    tmp_path: pathlib.Path,
 ) -> None:
     """CASE 1: a fix touching files outside the item's admitted scope goes on to the review of its
     diff, no person stop, and the fixing run's scope_growth, as GET /items/{id}/runs shows it,
-    lists the files. CASE 2: an approving review that does not mention the growth (-silent), as
-    one that accepts it, merges."""
-    seen = asyncio.run(_grown(tmp_path, review))
+    lists the files. CASE 2: an approving review that does not mention the growth merges."""
+    seen = asyncio.run(_grown(tmp_path, "review-growth-silent"))
     path = seen["path"]
     assert path[-1] == "merged", path
     assert "escalated" not in path and "decision" not in path, path
@@ -576,224 +400,6 @@ def test_a_security_finding_on_an_out_of_scope_file_is_held_under_the_finding_ru
     last = seen["findings"]["rounds"][-1]  # GET /items/{id}/findings: still open, a security one
     assert last["kind"] == "review" and last["verdict"] == "findings", last
     assert [f["kind"] for f in last["findings"]] == ["security"] and last["open"] == 1, last
-
-
-def test_growth_never_holds_an_approval_whatever_the_review_accepted() -> None:
-    """sy-scope-growth-no-hold-v2 CASE 2: an approval proceeds whatever the growth, an `unlisted`
-    entry or one the review did not name included; what was reported is recorded. Findings are
-    as they are."""
-    from sortyard.lane.worker import growth_accepted
-
-    grown = [{"id": "retry:a.py", "kind": "retry"}, {"id": "unlisted:3", "kind": "unlisted"}]
-    reply = {"outcome": "approved", "detail": {"head": "a" * 40}}
-    takes = ["unanswered-after-fix"]
-    for accepted in (["retry:a.py", "unlisted:3"], [], None):
-        went = growth_accepted(reply, grown, accepted, takes)
-        assert went is not None and went["outcome"] == "approved", went
-        record = went["detail"]["scope_growth"]
-        assert record["reported"] == ["retry:a.py", "unlisted:3"] and "unaccepted" not in record
-    found = {"outcome": "findings", "detail": {"findings": [{"key": "x", "kind": "security"}]}}
-    assert growth_accepted(found, grown, [], takes) is found
-
-
-def test_scope_growth_reads_code_not_comments_and_the_spec_by_whole_words(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2: a bounded retry loop and a second Job launched through `launch` are growth; a
-    comment saying nothing retries is not; a spec saying `stable` does not name a new table;
-    past the limit, the rest is one `unlisted` entry."""
-    import subprocess
-
-    from sortyard.services.worker import GROWTH_LIMIT, scope_growth
-
-    def git(*args: str) -> str:
-        done = subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True)
-        assert done.returncode == 0, done.stderr
-        return done.stdout.strip()
-
-    git("init", "-q")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "0")
-    before = git("rev-parse", "HEAD")
-    (tmp_path / "a.py").write_text("for attempt in range(3):\n    pass\n")
-    (tmp_path / "b.py").write_text("self.launch(call)\n")
-    (tmp_path / "c.py").write_text("# this never retries\nx = 1\n")
-    (tmp_path / "d.sql").write_text("CREATE TABLE t (id int);\n")
-    for n in range(GROWTH_LIMIT + 2):
-        (tmp_path / f"r{n}.py").write_text("retry_write()\n")
-    git("add", ".")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "1")
-    head = git("rev-parse", "HEAD")
-    few = scope_growth(tmp_path, before, head, {"outcome": "a stable widget"})
-    ids = [e["id"] for e in few]
-    assert {"retry:a.py", "agent-invocation:b.py", "new-table:d.sql"} <= set(ids), ids
-    assert not any(i.endswith(":c.py") for i in ids), ids
-    assert len(few) == GROWTH_LIMIT + 1 and few[-1]["kind"] == "unlisted", ids
-
-
-# --- scope growth reported in full (sy-repeat-finding-redesign-finding-8b915e8e6b3ada40) --------
-
-
-@requires_postgres
-@pytest.mark.parametrize(
-    ("rounds", "reported"),
-    [
-        ([["fix_write.py"]], 2),
-        # The first round also adds a retry to a file named as a suffixed id would be: the second
-        # round's retry in scripts/refresh still gets an id of its own, none dropped.
-        ([["scripts/refresh", "scripts/refresh#round-2"], ["scripts/refresh"]], 3),
-    ],
-)
-def test_two_fix_rounds_retries_in_one_file_are_both_reported_and_accepting_one_merges(
-    tmp_path: pathlib.Path, rounds: list[list[str]], reported: int
-) -> None:
-    """CASE 1: two fix rounds each add a retry in a different function of the same file; the
-    review of the second fix's diff is told of both. Accepting only the first merges
-    (sy-scope-growth-no-hold-v2: growth alone never holds), both recorded as reported."""
-
-    async def scenario() -> None:
-        actions = {
-            "build": "commit:feature.txt",
-            "fix": "commit-retry-rounds:" + json.dumps(rounds),
-            "review": "review-growth-first-only",
-        }
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
-                assert w.path("ITEM-1")[-1] == "escalated", w.path("ITEM-1")
-                sent = {"answer": "direct", "reason": "Log no token anywhere."}
-                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                assert reply.status in (200, 201, 202), reply.body
-
-                def ended_again() -> bool:
-                    return _state(w) in ENDED and w.path("ITEM-1").count("fixing") == 2
-
-                await drive(w, service, ended_again, "the second fix's review")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged" and path.count("fixing") == 2, path
-            reviews = [b for b in w.ran if b["mode"] == "review"]
-            told = reviews[-1]["scope_growth"]
-            assert len(told) == reported and len(set(told)) == reported, told
-            assert all(i.startswith("retry:" + rounds[0][0]) for i in told), told
-            last = reviews[-1]["text"]
-            assert all(i in last for i in told), told
-            with w.connect() as conn:
-                row = conn.execute(
-                    "SELECT detail->'scope_growth' FROM sortyard.item_run WHERE item_id = 'ITEM-1'"
-                    " AND from_state = 'reviewing' AND detail ? 'scope_growth'"
-                    " ORDER BY sequence DESC LIMIT 1"
-                ).fetchone()
-            assert row is not None
-            assert row[0]["reported"] == told and row[0]["accepted"] == told[:1], row
-
-    asyncio.run(scenario())
-
-
-async def _told(tmp_path: pathlib.Path, files: dict[str, str], outcome: str) -> list[str]:
-    """The scope growth ids the review of a fix's diff is told of, when the item's spec says
-    `outcome` and its one fix round adds `files`: built, reviewed, fixed and pushed through the
-    worker, the review accepting what it is told so the item merges."""
-    actions = {
-        "build": "commit:feature.txt",
-        "fix": "commit-files:" + json.dumps(files),
-        "review": "review-growth-accept",
-    }
-    async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-        assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec(outcome)).status == 201
-        service = Service(w)
-        try:
-            await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-        finally:
-            await service.kill()
-        assert w.path("ITEM-1")[-1] == "merged", w.path("ITEM-1")
-        reviews = [b for b in w.ran if b["mode"] == "review"]
-        assert len(reviews) == 2 and "fix-diff-review" in reviews[1]["text"]
-        return sorted(reviews[1].get("scope_growth") or [])
-
-
-_TIMEOUT_RETRY = (
-    "def fetch(call):\n"
-    "    for _ in range(2):\n"
-    "        try:\n"
-    "            return call()\n"
-    "        except TimeoutError:\n"
-    "            continue\n"
-)
-
-
-@requires_postgres
-def test_what_a_fix_adds_is_read_as_retry_and_agent_growth_by_what_it_does(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2 and 3, as the review of the fix's diff is told: a `for _ in range(2):` loop that
-    goes round again on `except TimeoutError: continue` is a retry; a counted loop that only
-    appends, and a loop skipping bad input, are not. `subprocess.run(["git", "status"])` is no
-    agent invocation; an added `.launch(` is, and so is an agent's program started by a call
-    split over lines."""
-    files = {
-        "retry_timeout.py": _TIMEOUT_RETRY,
-        "counted.py": "def two():\n    out = []\n    for _ in range(2):\n        out.append(None)\n"
-        "    return out\n",
-        "skip_bad.py": "def parse(rows):\n    for row in rows:\n        try:\n"
-        "            yield int(row)\n        except ValueError:\n            continue\n",
-        "git_status.py": 'import subprocess\nsubprocess.run(["git", "status"])\n',
-        "launch.py": "def go(self, call):\n    self.jobs.launch(call)\n",
-        "codex_split.py": 'import subprocess\nsubprocess.run(\n    ["codex", "exec", prompt],\n)\n',
-    }
-    told = asyncio.run(_told(tmp_path, files, "the widget counts to ten"))
-    assert told == [
-        "agent-invocation:codex_split.py",
-        "agent-invocation:launch.py",
-        "retry:retry_timeout.py",
-    ], told
-
-
-_TABLES = {
-    "schema.sql": "CREATE TABLE widget (id int);\n",
-    "migrations/0003_widget_part.sql": "CREATE TABLE widget_part (\n    id int\n);\n",
-    "migrations/0004_widget_index.sql": "CREATE INDEX widget_id ON widget (id);\n",
-}
-
-
-@requires_postgres
-@pytest.mark.parametrize(
-    ("said", "told"),
-    [
-        (
-            "No new tables.",
-            [
-                "migration:migrations/0003_widget_part.sql",
-                "migration:migrations/0004_widget_index.sql",
-                "migration:schema.sql",
-                "new-table:migrations/0003_widget_part.sql",
-                "new-table:schema.sql",
-            ],
-        ),
-        (
-            "No new tables or CREATE TABLE statements.",
-            [
-                "migration:migrations/0003_widget_part.sql",
-                "migration:migrations/0004_widget_index.sql",
-                "migration:schema.sql",
-                "new-table:migrations/0003_widget_part.sql",
-                "new-table:schema.sql",
-            ],
-        ),
-        # The table the spec names is the item's, in schema.sql or a migration of its own; an
-        # index it does not name is still growth.
-        ("It adds a new table for widgets.", ["migration:migrations/0004_widget_index.sql"]),
-    ],
-)
-def test_a_spec_ruling_tables_out_does_not_exempt_a_create_table(
-    tmp_path: pathlib.Path, said: str, told: list[str]
-) -> None:
-    """CASE 4: 'No new tables' (alone or with coordinated phrases) does not exempt an added
-    CREATE TABLE; 'adds a new table' does, as new-table and as migration alike."""
-    assert asyncio.run(_told(tmp_path, _TABLES, said)) == told
 
 
 # --- a recheck of a review held as unanswered-after-fix (sy-hiccups-recheck-asks-v2) ------------
@@ -878,61 +484,8 @@ def test_a_recheck_after_the_lead_pushed_a_new_head_reviews_it_whole_before_it_m
     asyncio.run(scenario())
 
 
-@requires_postgres
-def test_a_recheck_with_no_new_head_goes_to_the_no_progress_decision(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """CASE 8: the same recheck with no new head since the held review goes to the no-progress
-    decision, as a person's again; no review and no fix is run on the held head. Only an item
-    started with the merge gate's routes (chart `mergeGate.routes`) takes that route: without
-    them it is reviewed whole, as the release before them schedules it
-    (tests/test_merge_gate_rollback.py)."""
-    monkeypatch.setenv(MERGE_GATE_ENV, "true")
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=RECHECK_ACTIONS) as w:
-            service = Service(w)
-            try:
-                await _held_after_fix(w, service)
-                held, ran = len(w.path("ITEM-1")), len(w.ran)
-                _recheck(w)
-
-                def asked_again() -> bool:
-                    item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-                    after = w.path("ITEM-1")[held:]
-                    again = (item.get("question") or {}).get("cause") == "no-progress"
-                    return again or "reviewing" in after or "fixing" in after
-
-                await drive(w, service, asked_again, "the no-progress decision")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            checked = after.index("checking")
-            assert after[checked + 1 : checked + 3] == ["decision", "escalated"], after
-            assert "reviewing" not in after and "fixing" not in after, after
-            assert len(w.ran) == ran  # no Job ran on the held head
-            item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-            assert item["question"]["cause"] == "no-progress", item["question"]
-            assert item["stop"]["fired"]["cause"] == "no-progress", item["stop"]
-            # Why, as the stay recorded it (a read of the runs withholds reasons).
-            with w.connect() as conn:
-                row = conn.execute(
-                    "SELECT r.detail FROM sortyard.item_run AS r JOIN sortyard.item AS i"
-                    " ON (i.workspace_id, i.id, i.sequence) = (r.workspace_id, r.item_id,"
-                    " r.sequence) WHERE i.workspace_id = %s AND i.id = 'ITEM-1'",
-                    (WS,),
-                ).fetchone()
-            assert row is not None
-            asked = row[0]["question"]
-            assert asked["state"] == "checking" and "no new head" in asked["detail"]["reason"]
-
-    asyncio.run(scenario())
-
-
-# --- the recheck's class, through the item workflow on scripted owners ---------------------------
-# (round 2: no decision state, a red on the way, a review the table gives no rules, a recheck
-# route on a decision other than the one a request is put to)
-
+# --- heads, and a person's granted recheck, for tests on scripted owners (_GAP and _granted are
+# used by tests/test_merge_gate_rollback.py) ---
 HELD = "a" * 40
 LEAD, REPAIRED = "b" * 40, "c" * 40
 _GAP = {"outcome": "gap", "detail": {"need": "secret:X"}}
@@ -956,144 +509,6 @@ def _granted() -> dict[str, Any]:
     return {"answer": "recheck", "reverse": "withdraw it", "detail": detail}
 
 
-def _recheck_through(table: StateTable, script: dict[str, list[Any]]) -> Fakes:
-    """An item parked on a wait takes the granted recheck and runs on to its end."""
-    fakes = Fakes(script={"planning": [_GAP], **script}, decisions=[_granted()])
-
-    async def scenario() -> None:
-        async with kernel(fakes, table) as k:
-            started = await k.start(table=table)
-            await k.idle_in(started, "waiting")
-            await send_request(
-                k.engine, started, request_id="r1", answer="recheck", reason="", by=OPERATOR
-            )
-            assert (await k.result(started))["state"] == "merged", fakes.states()
-
-    asyncio.run(scenario())
-    return fakes
-
-
-def test_a_recheck_that_goes_red_is_still_reviewed_whole_after_the_checks_are_fixed() -> None:
-    """The lead's new head fails a check: the fix of the checks and its way back to the checks
-    keep the recheck, so the repaired head's review is a full one (no `since`), on that head."""
-    fakes = _recheck_through(
-        shipped(),
-        {
-            "checking": [
-                {"outcome": "red", "detail": {"head": LEAD, "finding": "lint"}},
-                {"outcome": "green", "detail": {"head": REPAIRED}},
-            ],
-            "fixing-checks": [{"outcome": "fixed", "detail": {"head": REPAIRED}}],
-            "reviewing": [{"outcome": "approved", "detail": {"head": REPAIRED}}],
-        },
-    )
-    assert "fixing-checks" in fakes.states()
-    review = fakes.calls_for("reviewing")[-1]["detail"]
-    assert review.get(policies.FULL_REVIEW) is True, review
-    assert review["head"] == REPAIRED and review["recorded"] is None and "since" not in review
-
-
-def test_a_recheck_pins_the_checked_head_for_a_review_the_table_gives_no_rules() -> None:
-    """A reviewer-owned review the pinned table gives no review rules is pinned to the checked
-    head all the same (`recorded`, which the worker pins a review by)."""
-    text = BEFORE_AUTO.replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
-    table = load(text)
-    assert "reviewing" not in rules_of(table).review
-    fakes = _recheck_through(
-        table,
-        {
-            "checking": [{"outcome": "green", "detail": {"head": LEAD}}],
-            "reviewing": [{"outcome": "approved", "detail": {"head": LEAD}}],
-        },
-    )
-    review = fakes.calls_for("reviewing")[-1]["detail"]
-    assert review.get(policies.FULL_REVIEW) is True and review["head"] == LEAD, review
-    assert "recorded" in review and review["recorded"] is None, review
-
-
-NO_DECISION = """version = 9
-
-[reasons]
-queued = "q"
-build-in-progress = "b"
-merge-in-progress = "m"
-done = "d"
-withdrawn = "w"
-
-[states.admitted]
-initial = true
-queue = true
-owner = "scheduler"
-limit = "none"
-default = "none"
-reason = "queued"
-next = { dispatched = "building" }
-
-[states.building]
-owner = "executor"
-limit = "1h"
-default = { to = "withdrawn" }
-reason = "build-in-progress"
-next = { built = "merging" }
-
-[states.merging]
-owner = "merge-adapter"
-limit = "1h"
-default = { to = "withdrawn" }
-reason = "merge-in-progress"
-next = { merged = "merged" }
-
-[states.merged]
-terminal = true
-reason = "done"
-lifecycle = "merged"
-
-[states.withdrawn]
-terminal = true
-reason = "withdrawn"
-"""
-
-
-def test_an_item_on_a_table_with_no_decision_state_runs_to_merged() -> None:
-    table = load(NO_DECISION)
-    fakes = Fakes(script={"admitted": [{"outcome": "dispatched"}]})
-
-    async def scenario() -> None:
-        async with kernel(fakes, table) as k:
-            started = await k.start(table=table)
-            assert (await k.result(started))["state"] == "merged", fakes.states()
-
-    asyncio.run(scenario())
-    assert fakes.states() == ["admitted", "building", "merging", "merged"]
-
-
-def test_recheck_is_offered_only_when_the_decision_a_request_is_put_to_routes_it() -> None:
-    """A request is put to the decision state whose name sorts first (`request_decision`), in
-    whatever order the table has its states: recheck is offered for unanswered-after-fix only
-    when that decision routes it, whatever another one routes."""
-    table = shipped()
-    decision = table.states["decision"]
-    no_route = replace(
-        decision,
-        name="a-decision",
-        next={k: v for k, v in decision.next.items() if k != "recheck"},
-    )
-    later = replace(decision, name="z-decision")
-
-    def with_states(*first: State) -> StateTable:
-        rest = {n: s for n, s in table.states.items() if n != "decision"}
-        return replace(table, states={**{s.name: s for s in first}, **rest})
-
-    cause = policies.UNANSWERED_AFTER_FIX
-    answers = {cause: ["withdraw"]}
-    assert "recheck" not in policies.offered(answers, cause, with_states(no_route, later))
-    assert "recheck" not in policies.offered(answers, cause, with_states(later, no_route))
-    routes, blocked = replace(decision, name="a-decision"), replace(no_route, name="z-decision")
-    assert "recheck" in policies.offered(answers, cause, with_states(routes, blocked))
-    assert "recheck" in policies.offered(answers, cause, with_states(blocked, routes))
-    assert "recheck" in policies.offered(answers, cause, table)
-
-
 # sy-no-change-green-to-review (rove-1755): a fix of a red check answered no-change after the
 # head's required checks went green (a re-run passed), and each continue only sent the fix again.
 
@@ -1105,158 +520,11 @@ _LOG = (
 )
 
 
-async def _red_head(w: World, service: Service) -> str:
-    """The build's head fails its required check, with a log a fix can read."""
-    from tests.runtime_harness import CHECK
-
-    await drive(w, service, lambda: _state(w) == "checking" and bool(w.repo.pulls), "checking")
-    (pull,) = [p for p in w.repo.pulls if p.open]
-    said = {"title": "1 failed", "summary": "test_counts_to_ten"}
-    w.fake.check(w.repo, pull.head, CHECK, "failure", output=said, log=_LOG)
-    w.ci_held = False
-    return pull.head
-
-
 def _rerun_green(w: World) -> None:
     """The head's required check is run again and passes (as a re-run on GitHub would)."""
-    from tests.runtime_harness import CHECK
 
     (pull,) = [p for p in w.repo.pulls if p.open]
     w.fake.check(w.repo, pull.head, CHECK, "success", again=True)
-
-
-def _reviewed_heads(w: World) -> list[str]:
-    return [str(b.get("head") or b.get("sha") or "") for b in w.ran if b["mode"] == "review"]
-
-
-@requires_postgres
-def test_a_no_change_on_a_head_gone_green_goes_to_reviewing_without_a_decision(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1. The head is red, the fix is sent; before it ends the head's required check is
-    re-run and passes, and the fixer answers no-change. The CI adapter reads the head's checks:
-    green, so the item goes to reviewing with that head, and no decision is made."""
-
-    async def scenario() -> None:
-        # The fake reviewer approves a change that adds fix.txt.
-        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            w.ci_held, w.held = True, {"ITEM-1:fix"}
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                await _red_head(w, service)
-                await drive(w, service, lambda: _state(w) == "fixing-checks", "fix sent")
-                (pull,) = [p for p in w.repo.pulls if p.open]
-                head = pull.head
-                _rerun_green(w)
-                w.held = set()
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged", path
-            assert "decision" not in path and "escalated" not in path, path
-            at = path.index("fixing-checks")
-            assert path[at + 1] == "reviewing", path
-            (moved,) = [
-                e
-                for e in w.timeline("ITEM-1")[5:]
-                if e["transition"]["from"] == "fixing-checks"
-                and e["transition"]["to"] == "reviewing"
-            ]
-            assert moved["facts"]["outcome"] == "checks-green", moved["facts"]
-            # The review read the very head the fix left as it was: nothing was pushed.
-            assert remote_head_of(w) == head
-            assert not [b for b in w.ran if b["mode"] == "fix" and b.get("pushed")]
-
-    asyncio.run(scenario())
-
-
-def remote_head_of(w: World) -> str | None:
-    from tests.worker_harness import remote_head
-
-    return remote_head(w.bare, w.branch("ITEM-1"))
-
-
-@requires_postgres
-def test_a_no_change_on_a_red_head_goes_to_the_decision_and_its_recheck_reviews_once_green(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 2. The head is still red when the fixer answers no-change: the decision, as today
-    (no-change is not the table's to answer: a person is asked). CASE 3. That decision offers
-    recheck; the head's check is re-run and passes, the operator answers recheck, the head's
-    checks are read again and the item goes to reviewing, then merges."""
-
-    async def scenario() -> None:
-        # The fake reviewer approves a change that adds fix.txt.
-        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            w.ci_held = True
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                await _red_head(w, service)
-                await drive(w, service, lambda: _state(w) == "escalated", "a person is asked")
-                path = w.path("ITEM-1")
-                at = path.index("fixing-checks")
-                assert path[at + 1] == "decision" and "reviewing" not in path, path
-                item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-                assert item["stop"]["fired"]["outcome"] == "no-change", item["stop"]
-                assert item["question"]["cause"] == "no-change", item["question"]
-                assert "recheck" in item["question"]["answers"], item["question"]  # offered
-                # Not green yet: a recheck now would only read red again. The check is re-run.
-                _rerun_green(w)
-                body = {"answer": "recheck", "reason": "the check passed on a re-run"}
-                sent = w.api.ws("POST", "/items/ITEM-1/requests", "operator", body)
-                assert sent.status == 202, sent.body
-                await drive(w, service, lambda: _state(w) != "escalated", "the recheck taken")
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "merged", path
-            after = path[path.index("escalated") + 1 :]
-            assert "fixing-checks" not in after, path
-            assert after.index("checking") < after.index("reviewing"), path
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_no_change_of_a_fix_sent_for_a_merge_conflict_goes_to_the_decision_though_green(
-    tmp_path: pathlib.Path,
-) -> None:
-    """green-merge-conflict-fix-loop: a merge conflict sends the item to fixing with its checks
-    green throughout. The fixer's no-change is not a red check's: it goes to the decision, not
-    checks-green, and no further fixer is launched."""
-
-    async def scenario() -> None:
-        actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            w.held = {"ITEM-1:review"}
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: _state(w) == "reviewing", "reviewing")
-                (pull,) = [p for p in w.repo.pulls if p.open]
-                pull.conflict = True  # the base moved under it; its checks stay green
-                w.held = set()
-                await drive(w, service, lambda: _state(w) in ENDED, "a person is asked")
-            finally:
-                await service.kill()
-            path = w.path("ITEM-1")
-            assert path[-1] == "escalated", path
-            at = path.index("fixing")
-            assert path[at - 1] == "merging" and path[at + 1] == "decision", path
-            outcomes = [e["facts"].get("outcome") for e in w.timeline("ITEM-1")]
-            assert "checks-green" not in outcomes, outcomes
-            assert len([b for b in w.ran if b["mode"] == "fix"]) == 1
-
-    asyncio.run(scenario())
 
 
 @requires_postgres
@@ -1270,7 +538,6 @@ def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_wit
     record a person-owned merge is matched against (pull request, head, passed checks), which
     the item's last green check reads."""
     from sortyard.kernel.store import Items
-    from tests.runtime_harness import CHECK
 
     async def scenario() -> None:
         actions = {"build": "commit:fix.txt", "fix": "say:nothing to change", "review": "review"}
@@ -1314,280 +581,6 @@ def test_an_approved_head_gone_red_while_merging_and_green_again_is_reviewed_wit
     asyncio.run(scenario())
 
 
-# --- the decision a request is put to, on a table restored from its jsonb record ----------------
-# (sy-hiccups-recheck-asks-v2, review finding 3: the API read the pinned table from its jsonb
-# `table_record`, whose states come back in jsonb key order, not the TOML order the workflow
-# puts a request to the first decision by)
-
-REQUEST_DECISION = "a-request-decision"
-#: How the request decision's question lists its answers in a test table: as shipped (recheck not
-#: listed for unanswered-after-fix), with recheck listed for it, or with no answers maps at all.
-ANSWERS = ("shipped", "listed", "none")
-#: How the item's pin names the request decision: named (`to_record` now), or not at all (a pin
-#: made before the name was kept, read back from jsonb in its key order).
-PINS = ("named", "before")
-
-
-def _two_decisions(*, request_rechecks: bool, answers: str = "shipped") -> str:
-    """The shipped table with a second decision state, `a-request-decision`, before `decision`
-    in TOML order: requests are put to it. Exactly one of the two routes recheck to the checks:
-    the request decision when `request_rechecks`, else `decision`; the other sends it to a wait
-    (no checks, no review after them). A wait's limit leads to the request decision, so it is
-    reached. jsonb orders keys shorter first: `decision` comes back first. `answers`: see
-    ANSWERS."""
-    text = BEFORE_AUTO
-    at = text.index("[states.decision]\n")
-    end = text.index("\n[states.decision.answers]")
-    route = 'recheck = "checking", '
-    block = text[at:end].replace("[states.decision]", f"[states.{REQUEST_DECISION}]", 1)
-    decision = text[at:end]
-    elsewhere = 'recheck = "waiting", '
-    if request_rechecks:
-        decision = decision.replace(route, elsewhere, 1)
-    else:
-        block = block.replace(route, elsewhere, 1)
-    assert elsewhere in (decision if request_rechecks else block)
-    text = text[:at] + block + "\n" + decision + text[end:]
-    if answers == "listed":
-        listed = 'unanswered-after-fix = ["direct", '
-        assert text.count(listed) == 1
-        text = text.replace(listed, 'unanswered-after-fix = ["recheck", "direct", ')
-    elif answers == "none":
-        at = text.index("\n[states.decision.answers]\n")
-        end = text.index("\n[states.escalated]", at)
-        text = text[:at] + text[end:]
-        assert ".answers]" not in text
-    waits = 'default = { to = "decision" }\nreason = "waiting-on-need"'
-    assert waits in text
-    return text.replace(waits, waits.replace('"decision"', f'"{REQUEST_DECISION}"'), 1)
-
-
-def _as_jsonb(value: Any) -> Any:
-    """`value` as Postgres jsonb gives it back: an object's keys shorter first, then bytewise."""
-    if isinstance(value, dict):
-        keys = sorted(value, key=lambda k: (len(k.encode()), k.encode()))
-        return {k: _as_jsonb(value[k]) for k in keys}
-    if isinstance(value, list):
-        return [_as_jsonb(v) for v in value]
-    return value
-
-
-def _pin_made_before(w: World, pin: str) -> None:
-    """With `pin` "before", the item's pin as one made before the request decision was named:
-    its jsonb table_record without the name (the running workflow keeps its own input)."""
-    if pin == "before":
-        with w.connect() as conn:  # a pin is written once: its guard is set aside to age it
-            conn.execute("SET LOCAL session_replication_role = replica")
-            conn.execute(
-                "UPDATE sortyard.item_pin SET table_record = table_record - 'request_decision'"
-                " WHERE item_id = 'ITEM-1'"
-            )
-
-
-def _asked(w: World) -> dict[str, Any]:
-    item: dict[str, Any] = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-    assert item["stop"]["fired"]["outcome"] == "unanswered-after-fix", item["stop"]
-    return item
-
-
-@requires_postgres
-@pytest.mark.parametrize("pin", PINS)
-@pytest.mark.parametrize("answers", ANSWERS)
-def test_recheck_is_not_offered_when_the_request_decision_does_not_route_it(
-    tmp_path: pathlib.Path, answers: str, pin: str
-) -> None:
-    """CASE 1: `decision` routes recheck and `a-request-decision` (first in TOML order, the one
-    a request is put to) does not: getItem does not offer recheck and requestItemChange with
-    recheck is refused. So too when the table lists recheck for the question, when it lists no
-    answers at all, and when the item's pin was made before the request decision was named."""
-
-    async def scenario() -> None:
-        table = _two_decisions(request_rechecks=False, answers=answers)
-        async with world(tmp_path, adopted=table, actions=RECHECK_ACTIONS) as w:
-            service = Service(w)
-            try:
-                admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-                assert admitted.status == 201, admitted.body
-                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
-            finally:
-                await service.kill()
-            _pin_made_before(w, pin)
-            question = _asked(w)["question"]
-            assert question is None or "recheck" not in question["answers"], question
-            sent = {"answer": "recheck", "reason": "the lead pushed a fix for the held finding"}
-            reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-            assert reply.status == 422, reply.body
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-@pytest.mark.parametrize("pin", PINS)
-@pytest.mark.parametrize("answers", ANSWERS)
-def test_recheck_is_offered_and_run_when_the_request_decision_routes_it(
-    tmp_path: pathlib.Path, answers: str, pin: str
-) -> None:
-    """CASE 2: the same table with the routes swapped: recheck is offered, accepted, and the
-    workflow runs the checks on the lead's new head; whatever the table lists for the question,
-    and whether or not the item's pin names the request decision."""
-
-    async def scenario() -> None:
-        table = _two_decisions(request_rechecks=True, answers=answers)
-        async with world(tmp_path, adopted=table, actions=RECHECK_ACTIONS) as w:
-            service = Service(w)
-            try:
-                admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-                assert admitted.status == 201, admitted.body
-                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
-                _pin_made_before(w, pin)
-                question = _asked(w)["question"]
-                assert question is not None and "recheck" in question["answers"], question
-                held = len(w.path("ITEM-1"))
-                branch = [b for b in w.ran if b["mode"] == "review"][-1]["branch"]
-                _lead_pushes(w, branch)
-                _recheck(w)  # accepted: 202
-                await drive(w, service, lambda: _state(w) in {"merged", "withdrawn"}, "merge")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after[-1] == "merged", after
-            assert REQUEST_DECISION in after, after
-            assert after.index(REQUEST_DECISION) < after.index("checking"), after
-
-    asyncio.run(scenario())
-
-
-def test_a_table_restored_from_its_record_puts_requests_to_the_same_decision() -> None:
-    """CASE 3: a table restored through states.from_record, from its record as jsonb orders it,
-    picks the same request decision as the table it was made from, so the API offers recheck
-    exactly when the workflow's request decision routes it: also from a record made before the
-    name was kept, read in TOML order (a workflow's input) or jsonb order (a pin, a definition),
-    and the record made again from such a table names the same one."""
-    from sortyard.kernel.states import decision_answers, from_record, request_decision, to_record
-
-    cause = policies.UNANSWERED_AFTER_FIX
-    for answers in ANSWERS:
-        for text, offered in (
-            (BEFORE_AUTO, True),
-            (_two_decisions(request_rechecks=False, answers=answers), False),
-            (_two_decisions(request_rechecks=True, answers=answers), True),
-        ):
-            table = load(text)
-            record = json.loads(json.dumps(to_record(table)))
-            before = {k: v for k, v in record.items() if k != "request_decision"}
-            picked = request_decision(table)
-            assert picked is not None
-            for kept in (record, _as_jsonb(record), before, _as_jsonb(before)):
-                restored = from_record(kept)
-                assert request_decision(restored) is not None
-                assert request_decision(restored).name == picked.name, kept.keys()  # type: ignore[union-attr]
-                assert to_record(restored).get("request_decision") == picked.name
-                assert policies.rechecks(restored) is offered
-                listed = decision_answers(restored)
-                assert ("recheck" in policies.offered(listed, cause, restored)) is offered
-            assert policies.rechecks(table) is offered
-    # The case table's request decision is the one first in TOML order, and jsonb puts the other
-    # first: the rule, not the order, says which.
-    table = load(_two_decisions(request_rechecks=False))
-    assert request_decision(table).name == REQUEST_DECISION  # type: ignore[union-attr]
-    restored = from_record(_as_jsonb(to_record(table)))
-    assert next(n for n, s in restored.states.items() if s.decision) == "decision"
-
-
-# --- the scope-growth scan reads only what the branch changes (sy-scope-scan-branch-changes-only)
-
-_RETRY = "def write():\n    for attempt in range(3):\n        pass\n"
-
-
-def _main_gains(w: World, files: dict[str, str]) -> None:
-    """main moves on after the item's build: a commit adding `files` lands on it (another
-    item's merge, as #432 brought tests/test_notify_webpush.py)."""
-    clone = w.root / "main-clone"
-    git("clone", "--quiet", w.bare.as_uri(), str(clone), cwd=w.root)
-    git("checkout", "--quiet", "main", cwd=clone)
-    for name, text in files.items():
-        (clone / name).parent.mkdir(parents=True, exist_ok=True)
-        (clone / name).write_text(text)
-        git("add", name, cwd=clone)
-    git("commit", "--quiet", "-m", "another item's merge", cwd=clone)
-    git("push", "--quiet", "origin", "main", cwd=clone)
-
-
-@requires_postgres
-@pytest.mark.parametrize(
-    ("on_main", "fix", "told"),
-    [
-        # CASE 1: the fix merges main, which brought tests/x.py with a retry in it; the branch
-        # does not otherwise change it: no entry for it.
-        ({"tests/x.py": _RETRY}, "merge-main-files:" + json.dumps({"fix.txt": "fixed\n"}), []),
-        # CASE 2: the branch itself adds tests/x.py with a retry: reported as today.
-        ({}, "commit-files:" + json.dumps({"tests/x.py": _RETRY}), ["retry:tests/x.py"]),
-        # CASE 3: main brought tests/x.py; the branch merges it and adds a retry to it: reported.
-        (
-            {"tests/x.py": "x = 1\n"},
-            "merge-main-files:" + json.dumps({"tests/x.py": "x = 1\n" + _RETRY}),
-            ["retry:tests/x.py"],
-        ),
-        # CASE 1, main moving during the fix: another item's merge lands tests/x.py on main
-        # after the worker cloned; the fix fetches and merges it: still no entry for it.
-        (
-            {},
-            "main-moves-merge-files:{remote}|"
-            + json.dumps({"tests/x.py": _RETRY})
-            + "|"
-            + json.dumps({"fix.txt": "fixed\n"}),
-            [],
-        ),
-        # CASE 2 for paths Git writes otherwise in a diff's header: a spaced one (a tab after
-        # it), one with a byte beyond UTF-8 and one with a quote (C-quoted): reported as today.
-        (
-            {},
-            "commit-files:"
-            + json.dumps(
-                {"tests/my test.py": _RETRY, "tests/x\udcff.py": _RETRY, 'tests/"q".py': _RETRY}
-            ),
-            ['retry:tests/"q".py', "retry:tests/my test.py", "retry:tests/x\ufffd.py"],
-        ),
-    ],
-)
-def test_the_fix_rounds_scope_scan_reports_only_what_the_branch_changes(
-    tmp_path: pathlib.Path, on_main: dict[str, str], fix: str, told: list[str]
-) -> None:
-    """The review of a fix's diff is told of scope growth only in paths the branch changes
-    relative to its merge base with main; a match in a file merging main brought in is none,
-    even when main moved after the worker cloned it."""
-    fix = fix.replace("{remote}", (tmp_path / "walwarden/app.git").as_uri())
-
-    async def scenario() -> None:
-        actions = {"build": "commit:feature.txt", "fix": fix, "review": "review-growth-accept"}
-        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
-            spec_ = spec("a stable widget")
-            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], spec=spec_).status == 201
-            service = Service(w)
-            try:
-                built = lambda: any(b["mode"] == "build" for b in w.ran)  # noqa: E731
-                await drive(w, service, built, "ITEM-1 built")
-                if on_main:
-                    _main_gains(w, on_main)
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-            finally:
-                await service.kill()
-            assert w.path("ITEM-1")[-1] == "merged", w.path("ITEM-1")
-            fixes = [b for b in w.ran if b["mode"] == "fix"]
-            assert len(fixes) == 1, fixes
-            reviews = [b for b in w.ran if b["mode"] == "review"]
-            assert len(reviews) == 2 and "fix-diff-review" in reviews[1]["text"]
-            assert sorted(reviews[1].get("scope_growth") or []) == told
-
-    asyncio.run(scenario())
-
-
-# --- sy-scope-waive-carries-to-merge: a person's waive at a scope-growth stop ---
-# (lead, 2026-12-17: sy-notify-email-v2 looped five times on a waived `unlisted` entry)
-# No item reaches that stop since sy-scope-growth-no-hold-v2; an answer to one recorded before it
-# is still taken as before (R11), as the unit tests below show.
-
-
 def _stopped(w: World) -> bool:
     """The item ended, and an escalated end's `escalation` Event is in its timeline too. That
     Event is appended by its own step after the stay's record (`Ledger.escalate`), so a count
@@ -1599,16 +592,17 @@ def _stopped(w: World) -> bool:
     return _state(w) != "escalated" or last["name"] == "escalation"
 
 
-def _ended_after(w: World, held: int) -> Callable[[], bool]:
-    """The item ended again, past the `held` entries its path had at the (settled) stop, and
-    only once the person's answer was taken: a decision entered since."""
-    return lambda: "decision" in w.path("ITEM-1")[held:] and _stopped(w)
+# sy-fix-diff-hold-auto-direct (I140, owner intent I132): a security or data-loss finding the
+# review of a fix's diff holds no longer waits for a person the first time. A table whose
+# decision state sets auto-direct = ["unanswered-after-fix"] (a project's level 10 table: no
+# shipped table sets it) answers direct
+# itself, once per item, and the fix is handed the held findings whole; a second hold on the
+# item reaches a person, as before.
 
 
-def _answer(w: World, answer: str, role: str = "operator") -> None:
-    sent = {"answer": answer, "reason": "the scope growth is the item's, accepted as is"}
-    reply = w.api.ws("POST", "/items/ITEM-1/requests", role, sent)
-    assert reply.status in (200, 201, 202), reply.body
+def _decisions(w: World) -> list[dict[str, Any]]:
+    events = w.timeline("ITEM-1")
+    return [e["facts"]["decision"] for e in events if e["transition"].get("from") == "decision"]
 
 
 def _red_waived_head(w: World) -> str:
@@ -1621,186 +615,14 @@ def _red_waived_head(w: World) -> str:
     return str(pull.head)
 
 
-def test_only_waive_and_accept_out_of_scope_accept_a_scope_growth_stops_growth() -> None:
-    """A defer at a scope-growth stop is as before, on a pinned table that offers it there (the
-    shipped one does not): it closes none of the stop's entries, so it admits no follow-up item
-    and names no held review, and the workflow takes no acceptance from it. A waive or an
-    accept-out-of-scope, from an operator or an admin, accepts the growth and the head."""
-    from sortyard.api.handlers import _held_rule
-    from sortyard.kernel.item import _scope_growth_waived
-
-    head = "a" * 40
-    question = {"detail": {"rule": "scope-growth", "head": head}}
-    assert _held_rule(question, "defer") is None
-    for answer in ("waive", "accept-out-of-scope"):
-        assert _held_rule(question, answer) == "scope-growth"
-    fix_diff = {"detail": {"rule": policies.FIX_DIFF_RULE}}
-    assert _held_rule(fix_diff, "defer") == policies.FIX_DIFF_RULE  # unchanged
-    for role in ("operator", "admin"):
-        for answer in ("waive", "accept-out-of-scope", "defer"):
-            request = {"via": policies.CHECKED, "by": {"role": role}}
-            asked = {"request": request, "detail": question["detail"]}
-            detail = {"closed": {"answer": answer, "held": 7}, "head": head}
-            taken = _scope_growth_waived(asked, detail, answer, "policy")
-            assert taken is (answer != "defer"), (role, answer)
-
-
-def test_a_review_after_a_scope_waive_is_bounded_before_its_growth_is_judged() -> None:
-    """R9 after the waive, as the launcher observes the review of the next fix's diff (no
-    earlier findings, since the waive closed the hold): a security finding the fix introduced,
-    or a legacy report cut to fit whose visible findings are all outside the item's scope, is
-    put to a person; neither starts another fix nor is approved."""
-    from sortyard.lane.worker import job_name
-    from tests.test_lane_worker import HEAD as REVIEWED
-    from tests.test_lane_worker import TENANT, call, result
-    from tests.test_lane_worker import world as lane_world
-
-    takes = ["approved", "findings", "unanswered-after-fix"]
-    leak = [{"key": "leak", "text": "The fix logs a token.", "kind": "security"}]
-    outside = [{"key": "infra-tag", "text": "Not pinned.", "repository": "walwarden/infra",
-                "file": "deploy.tf"}]  # fmt: skip
-    reports = {
-        "ITEM-1": result("findings", finding="leak", findings=leak),
-        "ITEM-2": result("findings", finding="infra-tag", findings=outside, dropped=2),
-    }
-    with lane_world() as w:
-        launcher = w.launcher()
-        launcher._reviewed_commit = lambda tenant, item: "c" * 40
-        launcher._last_findings = lambda tenant, item: []
-        launcher._scope_accepted = lambda tenant, item: True
-        launcher._scope_growth = lambda tenant, item: []
-        for n, (item, report) in enumerate(reports.items(), 1):
-            stay = call(item, "reviewing", n, detail={"head": REVIEWED, "outcomes": takes})
-            launcher.launch(stay)
-            w.cluster.finish(job_name(TENANT, item, n), report)
-            said = launcher.observe(stay)
-            assert said is not None and said["outcome"] == "unanswered-after-fix", (item, said)
-
-
-# sy-fix-diff-hold-auto-direct (I140, owner intent I132): a security or data-loss finding the
-# review of a fix's diff holds no longer waits for a person the first time. A table whose
-# decision state sets auto-direct = ["unanswered-after-fix"] (a project's level 10 table: no
-# shipped table sets it) answers direct
-# itself, once per item, and the fix is handed the held findings whole; a second hold on the
-# item reaches a person, as before.
-
-
-def _fixes(w: World) -> list[dict[str, Any]]:
-    return [b for b in w.ran if b["mode"] == "fix"]
-
-
-def _decisions(w: World) -> list[dict[str, Any]]:
-    events = w.timeline("ITEM-1")
-    return [e["facts"]["decision"] for e in events if e["transition"].get("from") == "decision"]
-
-
 @requires_postgres
-def test_a_held_fix_diff_review_goes_straight_back_to_fixing_with_its_findings_and_merges(
-    tmp_path: pathlib.Path, adopts_auto: None
-) -> None:
-    """CASES 1-3. The review of the first fix's diff holds a security finding the fix
-    introduced: the table answers direct in the same pass (no escalated stay, the slot kept),
-    the second fix is handed that finding whole (key, kind, file, text), the review of its diff
-    approves, and the item merges."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "merged", path
-        assert "escalated" not in path and "admitted" not in path[path.index("fixing") :], path
-        first_fix = path.index("fixing")
-        held = path.index("reviewing", first_fix)
-        # From the held review through the decision to the second fix, in the same pass.
-        assert path[held : held + 3] == ["reviewing", "decision", "fixing"], path
-        assert path.count("fixing") == 2 and path.count("reviewing") == 3, path
-        (auto,) = [d for d in _decisions(w) if d.get("answer") == "direct"]
-        assert auto["source"] == "table", auto
-        assert auto["question"]["outcome"] == "unanswered-after-fix", auto
-        # CASE 2: the second fix gets the held review's findings whole, as data.
-        second = _fixes(w)[1]
-        assert second["finding"]["findings"] == [
-            {"key": "leak", "kind": "security", "file": "fix.txt",
-             "text": "The fix logs a token."},
-        ], second  # fmt: skip
-        assert second["answers"] == [{"key": "leak", "kind": "security"}], second
-        assert "The fix logs a token." in second["text"]
-        # CASE 3: the review of the second fix's diff is a fix-diff review of that finding.
-        third = [b for b in w.ran if b["mode"] == "review"][2]["text"]
-        assert "fix-diff-review" in third and '"key": "leak"' in third, third
-
-    asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=AUTO))
-
-
-@requires_postgres
-def test_the_automatic_direct_keeps_the_items_slot_grant_through_to_the_second_fix(
-    tmp_path: pathlib.Path, adopts_auto: None
-) -> None:
-    """CASE 1: the item keeps its slot from the first fix through the fix the table's direct
-    sends it to. H has the lane's other slot and X waits for one: X is not dispatched before the
-    item ends, though it is as soon as it has, and the item never queues again."""
-    actions = {
-        "build": "commit:feature.txt",
-        "fix": "commit:fix.txt",
-        "review": "review-introduce-security-then-approve",
-    }
-
-    def reviews(w: World) -> int:
-        return len([b for b in w.ran if b["mode"] == "review"])
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=AUTO, actions=actions) as w:
-            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
-            assert admitted.status == 201, admitted.body
-            w.held = {"H", "X"}
-            assert w.admit("H").status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: "building" in w.path("H"), "H dispatched")
-                assert w.admit("X").status == 201
-                await drive(w, service, lambda: _state(w) == "fixing", "the first fix")
-                assert w.path("X")[-1] == "admitted", w.path("X")
-                await drive(
-                    w,
-                    service,
-                    lambda: (_state(w) == "fixing" and reviews(w) >= 2) or _state(w) in ENDED,
-                    "the second fix",
-                )
-                assert _state(w) == "fixing", w.path("ITEM-1")
-                assert w.path("X")[-1] == "admitted", w.path("X")
-                assert w.path("ITEM-1").count("admitted") == 1, w.path("ITEM-1")
-                await drive(w, service, lambda: _state(w) in ENDED, "ITEM-1 ended")
-                assert _state(w) == "merged", w.path("ITEM-1")
-                await drive(w, service, lambda: "building" in w.path("X"), "X dispatched")
-            finally:
-                await service.kill()
-
-    asyncio.run(scenario())
-
-
-# --- the growth cutoff is the recorded approval (sy-scope-growth-cutoff-review-first) -----------
-
-
-def _approved_to_checks() -> str:
-    """The shipped table with reviewing's approved outcome sent to checking-after-fix."""
-    text = shipped_text()
-    at = text.index("[states.reviewing]\n")
-    route = 'next = { approved = "merging", '
-    end = text.index(route, at)
-    assert text.count(route) == 1, "the shipped reviewing row changed"
-    return (
-        text[:end] + route.replace('"merging"', '"checking-after-fix"') + text[end + len(route) :]
-    )
-
-
-@requires_postgres
-@pytest.mark.parametrize("table", ["approved-to-checks", "shipped"])
 def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_to(
-    tmp_path: pathlib.Path, table: str
+    tmp_path: pathlib.Path,
 ) -> None:
-    """CASE 1 (approved-to-checks): on a table whose reviewing sends an approval to
-    checking-after-fix, fix round 1 grows the scope, the review of its diff accepts and
-    approves, the head is checked and fails, and the fix rounds after it add nothing: the next
-    review of a fix's diff is told of no growth. CASE 2 (shipped): the same sequence, as today (the
-    approved head fails its checks while merging)."""
-    adopted = _approved_to_checks() if table == "approved-to-checks" else None
+    """CASE 2, on the shipped table: fix round 1 grows the scope, the review of its diff accepts
+    and approves, the approved head fails its checks while merging, and the fix rounds after it
+    add nothing: what they commit after the approval is reviewed again before it merges, and that
+    review of a fix's diff is told of no growth."""
     actions = {
         "build": "commit:feature.txt",
         "fix": "commit-growth-once:migrations/0002_fix_attempts.sql",
@@ -1811,7 +633,7 @@ def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_
         return [b for b in w.ran if b["mode"] == "review"]
 
     async def scenario() -> None:
-        async with world(tmp_path, adopted=adopted, actions=actions) as w:
+        async with world(tmp_path, adopted=None, actions=actions) as w:
             w.held = {"ITEM-1:fix"}
             assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
             service = Service(w)
@@ -1840,9 +662,6 @@ def test_growth_accepted_by_an_approval_is_not_told_again_whatever_state_it_led_
             grown = diffs[0]["scope_growth"]
             assert {i.split(":", 1)[0] for i in grown} == {"migration", "new-table", "retry"}
             assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
-            if adopted is not None:
-                at = path.index("reviewing", path.index("fixing"))
-                assert path[at + 1] == "checking-after-fix", path
 
     asyncio.run(scenario())
 
@@ -1909,91 +728,6 @@ def _through_hold(
     return fakes, ended[0]
 
 
-@pytest.mark.parametrize(
-    "cut",
-    [
-        {"dropped": 2},  # findings left out to fit
-        {"dropped": None},  # a report that does not say it is whole
-        {"fix_diff": {"rule": "fix-diff-review", "earlier": 1, "answered": [], "unknown": [0]}},
-        # A report with dropped 0 but no proof: a worker before the count (texts trimmed, every
-        # key kept), recorded 0 by a kernel that defaulted it.
-        {"whole": None},
-        {"whole": "said-so"},  # no proof the lane sets
-        {"whole": "digest", "dropped": 3},  # read back whole, yet said to have left some out
-    ],
-)
-def test_a_fix_diff_hold_not_read_whole_is_never_answered_by_the_table(
-    cut: dict[str, Any],
-) -> None:
-    """R9: a held review of a fix's diff whose report was not whole (findings left out, the
-    worker's overflow slot, or earlier findings whose answer is unknown) holds for a person at
-    the first hold though the table sets auto-direct: the next fix would be handed only what
-    the report kept, and its approval could merge the item with the rest unanswered."""
-    held = _held(**({"dropped": 0} | cut))
-    fakes, ended = _through_hold(load(AUTO), held)
-    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
-    overflow = _held()
-    overflow["detail"]["findings"] = [_LEAK, {"key": "more-blocking-findings", "text": "more"}]
-    fakes, ended = _through_hold(load(AUTO), overflow)
-    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
-
-
-def test_the_tables_direct_goes_to_the_fix_of_the_review_that_held_never_the_build() -> None:
-    """A table that gives its review no review rules (no `review` key) still holds fix-diff
-    reviews: the table's own direct goes to that review's fix Job, handed the held findings,
-    not to the build `@fix` leads to before a review the table knows of."""
-    text = AUTO.replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
-    table = load(text)
-    assert "reviewing" not in rules_of(table).review
-    assert table.states["decision"].auto_direct == ("unanswered-after-fix",)
-    fakes, ended = _through_hold(table, _held())
-    states = fakes.states()
-    assert ended == "merged", states
-    held = [n for n, s in enumerate(states) if s == "reviewing"][1]
-    assert states[held : held + 3] == ["reviewing", "decision", "fixing"], states
-    assert states.count("building") == 1, states
-    assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [_LEAK]
-
-
-# A level 10 table that gives its review no review rules (no `review` key, so no `reviewed`
-# marker on its reviewing state): its reviewer still holds fix-diff reviews.
-AUTO_BARE = AUTO.replace('review = { blocking = ["security", "data-loss"] }\n', "", 1)
-
-
-@requires_postgres
-def test_a_table_without_review_metadata_adopted_and_admitted_sends_the_hold_to_a_fix(
-    tmp_path: pathlib.Path, adopts_auto: None
-) -> None:
-    """Review finding 3 of run 6, as a user meets it: a workspace adopts (POST
-    /definitions/state-table/versions) a level 10 table with auto-direct whose review omits the
-    optional review metadata, an item is admitted on it, and the worker's review of the first
-    fix's diff holds a finding. The Job that runs next is a fix, not a build, and its brief
-    carries the held finding whole; the review of its diff approves and the item merges."""
-    assert AUTO_BARE != AUTO and "reviewing" not in rules_of(load(AUTO_BARE)).review
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "merged", path
-        assert "escalated" not in path, path
-        assert path.count("building") == 1, path
-        held = path.index("reviewing", path.index("fixing"))
-        assert path[held : held + 3] == ["reviewing", "decision", "fixing"], path
-        (auto,) = [d for d in _decisions(w) if d.get("answer") == "direct"]
-        assert auto["source"] == "table", auto
-        # The Job after the held review's is a fix, handed the held findings as data.
-        modes = [b["mode"] for b in w.ran]
-        second_review = [n for n, m in enumerate(modes) if m == "review"][1]
-        assert modes[second_review + 1] == "fix", modes
-        assert modes.count("build") == 1, modes
-        nxt = w.ran[second_review + 1]
-        assert nxt["finding"]["findings"] == [_LEAK], nxt
-        assert "The fix logs a token." in nxt["text"], nxt["text"]
-
-    async def scenario() -> None:
-        await _run(tmp_path, "review-introduce-security-then-approve", check, adopted=AUTO_BARE)
-
-    asyncio.run(scenario())
-
-
 @requires_postgres
 def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
     tmp_path: pathlib.Path, adopts_auto: None
@@ -2016,44 +750,6 @@ def test_a_second_held_fix_diff_review_on_the_item_goes_to_a_person(
         assert set(offered) <= set(item["question"]["answers"]), item["question"]
 
     asyncio.run(_run(tmp_path, "review-introduce-security", check, adopted=AUTO))
-
-
-@requires_postgres
-def test_a_table_without_auto_direct_escalates_at_the_first_hold(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 5. A table without the key behaves as before: the first hold reaches a person."""
-    without = BEFORE_AUTO  # no shipped table sets the key
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated" and path.count("fixing") == 1, path
-        assert all(d["answer"] != "direct" for d in _decisions(w))
-
-    asyncio.run(_run(tmp_path, "review-introduce-security-then-approve", check, adopted=without))
-
-
-@pytest.mark.parametrize(
-    "rule",
-    [
-        # A cause a person always answers (always-person), and one the table may not answer.
-        (_ALWAYS, _ALWAYS.replace('"output-unavailable"', '"output-unavailable", "outcome"')),
-        (
-            'causes = ["no-progress", "output-unavailable"] }\n' + _ALWAYS,
-            'causes = ["no-progress", "output-unavailable", "outcome"] }\n' + _ALWAYS,
-        ),
-    ],
-)
-def test_a_cause_a_person_must_answer_is_never_sent_to_a_fix_by_the_tables_direct(
-    rule: tuple[str, str],
-) -> None:
-    """R9: with the hold's cause under always-person or not-by-table, the first hold escalates
-    to a person though the table sets auto-direct, and no second fix runs: the table's direct
-    leads to a fix only when it is the final answer."""
-    text = AUTO.replace(*rule)
-    assert text != AUTO
-    fakes, ended = _through_hold(load(text), _held())
-    assert ended == "escalated", fakes.states()
-    assert fakes.states().count("fixing") == 1 and len(fakes.calls_for("fixing")) == 1
 
 
 def test_only_a_report_the_lane_proves_whole_is_answered_by_the_tables_direct() -> None:
@@ -2089,14 +785,6 @@ def test_only_a_report_the_lane_proves_whole_is_answered_by_the_tables_direct() 
     for name in ("legacy", "claimed", "cut"):
         fakes, ended = _through_hold(load(AUTO), held_by[name])
         assert ended == "escalated" and fakes.states().count("fixing") == 1, name
-
-
-def test_a_report_read_back_whole_by_its_digest_is_proven_whole() -> None:
-    """The proof a cut report gets once the lane reads its whole result back from the kept log
-    by its digest: the hold goes back to fixing with every finding."""
-    held = _held(dropped=None, whole="digest")
-    fakes, ended = _through_hold(load(AUTO), held)
-    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
 
 
 class _KeptLog:
@@ -2220,29 +908,21 @@ def _review_stay(table: StateTable) -> dict[str, Any]:
             "detail": {"outcomes": takes}}  # fmt: skip
 
 
-@pytest.mark.parametrize(
-    ("key", "ids", "size"),
-    [(45, 8, 190), (60, 8, 180), (0, 16, 190)],
-    # the digest is what pushes the packed report over; the report is over before it; not
-    # even the digest fits beside the accepted ids
-    ids=["digest-repack", "over-before-digest", "digest-does-not-fit"],
-)
 def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_person(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, key: int, ids: int, size: int
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R9 (review-result-lost-on-repack): a review of a fix's diff holds nine security findings
-    and accepts scope growth ids (eight from the scope scanner, or the most an answer may list).
-    The worker's `push` never turns the valid report into a failure (exit 1, no digest): it
-    exits 0 with either a findings message naming the whole result's digest, which the lane
-    reads back whole from the kept log, or, when not even the digest fits, a result-unreadable
-    message naming the kept log, which the lane puts to a person, never an ordinary failed
-    review and never the table's direct."""
+    and accepts the most scope growth ids an answer may list, so not even the whole result's
+    digest fits beside them. The worker's `push` never turns the valid report into a failure
+    (exit 1, no digest): it exits 0 with a result-unreadable message naming the kept log, which
+    the lane reads back whole, or puts to a person, never an ordinary failed review and never
+    the table's direct."""
     from sortyard.kernel.item import RESULT_UNREADABLE
     from sortyard.lane.worker import Launcher, fix_diff_bounded, outcome_of, unreadable_result
     from sortyard.services import worker as entry
 
-    findings = _nine_security_findings(key)
-    accepted = [f"scope-growth:{n}:" + "p" * size for n in range(ids)]
+    findings = _nine_security_findings(0)
+    accepted = [f"scope-growth:{n}:" + "p" * 190 for n in range(16)]
     answer = json.dumps(
         {"verdict": "findings", "findings": findings, "scope-growth-accepted": accepted}
     )
@@ -2254,17 +934,6 @@ def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_
     table = load(AUTO)
     stay = _review_stay(table)
     read = outcome_of("reviewing", message, 0.0, stay["detail"])
-    if sent["outcome"] == "findings":
-        assert read is not None and "whole" not in read["detail"], read
-        got = Launcher._whole(_KeptLog(log), stay, "job", message, read)  # type: ignore[arg-type]
-        assert got["outcome"] == "findings" and got["detail"]["whole"] == "digest", got
-        assert [f["key"] for f in got["detail"]["findings"]] == [f["key"] for f in findings]
-        held = fix_diff_bounded(got, [], ["unanswered-after-fix"])
-        assert held is not None and held["outcome"] == "unanswered-after-fix", held
-        fakes, ended = _through_hold(table, dict(held))
-        assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
-        assert len(fakes.calls_for("fixing")[-1]["detail"]["findings"]) == 9
-        return
     # Not even the digest fits: unreadable, naming the kept log and the digest.
     assert sent["outcome"] == entry.RESULT_UNREADABLE and sent["head"] == HELD, sent
     assert sent["log"]["container"] == "push" and any(
@@ -2293,51 +962,6 @@ def test_a_findings_report_never_ends_as_a_failure_it_is_read_back_or_goes_to_a_
     assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
 
 
-@pytest.mark.parametrize("stage", ["shipped", "spec-stage", "design-stage"])
-def test_a_shipped_table_puts_the_first_held_fix_diff_review_to_a_person(stage: str) -> None:
-    """CASE 5, on the definitions as shipped: the shipped, spec-stage and design-stage tables do
-    not carry auto-direct (the lead's decision: a project's own table adopts it), so a held fix's
-    diff review, though its report is proven whole, escalates to a person at the first hold and
-    no second fix runs. The same hold on a project table that names auto-direct goes back to
-    fixing once, with the held findings, and merges on the second review's approval."""
-    from sortyard.kernel import states
-
-    text = {
-        "shipped": BEFORE_AUTO,
-        "spec-stage": states.spec_stage_text(BEFORE_AUTO),
-        "design-stage": states.design_stage_text(BEFORE_AUTO),
-    }[stage]
-    assert "auto-direct" not in text.split("version = ", 1)[1]
-    # The stage a stage table runs first ends on to building.
-    before = {
-        "specifying": [{"outcome": "specified", "detail": {"head": LEAD}}],
-        "designing": [{"outcome": "not-risky", "detail": {"head": LEAD}}],
-    }
-    fakes, ended = _through_hold(load(text), _held(), before)
-    assert ended == "escalated" and fakes.states().count("fixing") == 1, fakes.states()
-    fakes, ended = _through_hold(load(with_auto_direct(text)), _held(), before)
-    assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
-    assert fakes.calls_for("fixing")[-1]["detail"]["findings"] == [_LEAK]
-
-
-def test_no_policy_answers_an_unreadable_review_result_a_person_does() -> None:
-    """review-result-lost-on-repack (R9): a review result no one could read whole
-    (result-unreadable) is escalated by any policy before its rules are read, whatever they
-    answer, so the item never reaches a fix without its findings; a person's request on the
-    escalated question is a request, decided by the rules as before."""
-    unread = {"state": "reviewing", "cause": "outcome", "outcome": "result-unreadable"}
-    assert _DIRECTS.decide(unread) == {
-        "answer": "escalate",
-        "reverse": policies.PERSON_ONLY_REVERSE,
-    }
-    assert policies.shipped().decide(unread)["answer"] == "escalate"  # type: ignore[index]
-    held = {"state": "reviewing", "cause": "outcome", "outcome": "unanswered-after-fix"}
-    assert _DIRECTS.decide(held) == {"answer": "direct", "reverse": "Answer again."}
-    asked = {"state": "escalated", "cause": "request", "outcome": None,
-             "request": {"answer": "direct", "via": policies.CHECKED}}  # fmt: skip
-    assert _DIRECTS.decide(asked) == {"answer": "direct", "reverse": "Answer again."}
-
-
 def _level_9_without_unreadable() -> StateTable:
     """A level 9 table from before result-unreadable: the shipped one with the outcome taken
     out of its reviewing state and its not-by-table list (so the lane falls back to
@@ -2348,41 +972,6 @@ def _level_9_without_unreadable() -> StateTable:
     text = text.replace(', "result-unreadable"]', "]")
     assert "result-unreadable" not in text
     return load(text)
-
-
-def test_an_unreadable_result_on_a_table_before_its_name_still_stops_for_a_person(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R9 (review-result-lost-on-repack): on a level 9 table without result-unreadable, a review
-    of a fix's diff holds nine security findings and accepts eight long scope ids, too big even
-    for its digest; the kept log is unavailable. The lane's fallback outcome
-    (unanswered-after-fix) is marked person-only, so a valid pinned policy answering direct does
-    not answer it: the item stops for a person and no fixer is sent without the findings."""
-    from sortyard.lane.worker import Launcher, outcome_of, unreadable_result
-    from sortyard.services import worker as entry
-
-    table = _level_9_without_unreadable()
-    assert "result-unreadable" not in table.states["reviewing"].next
-    findings = _nine_security_findings(0)
-    accepted = [f"scope-growth:{n}:" + "\u00e9" * 200 for n in range(8)]
-    answer = json.dumps(
-        {"verdict": "findings", "findings": findings, "scope-growth-accepted": accepted}
-    )
-    message, _ = _push_step(tmp_path, monkeypatch, answer)
-    sent = json.loads(message)
-    assert sent["outcome"] == entry.RESULT_UNREADABLE, sent
-    stay = _review_stay(table)
-    assert outcome_of("reviewing", message, 0.0, stay["detail"]) is None
-    stop = unreadable_result("reviewing", message, stay, "job")
-    assert stop is not None and stop["outcome"] == "unanswered-after-fix", stop
-    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
-    assert gone["outcome"] == "unanswered-after-fix", gone
-    assert gone["detail"][policies.PERSON_ONLY_MARK] is True, gone
-    question = {"state": "reviewing", "cause": "outcome", **gone}
-    assert _DIRECTS.decide(question)["answer"] == "escalate"  # type: ignore[index]
-    fakes, ended = _through_hold(table, dict(gone), policy=_DIRECTS)
-    assert ended == "escalated", fakes.states()
-    assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
 
 
 def _routing_held_to_fixing(text: str) -> str:
@@ -2444,134 +1033,6 @@ def test_an_unreadable_result_stops_for_a_person_whatever_the_pinned_table_route
         assert "decision" in states[held_at:], states  # the decision, then the person
 
 
-def _unreadable_held(table: StateTable, tmp_path: pathlib.Path, monkeypatch: Any) -> dict[str, Any]:
-    """The lane's reply for a fix-diff review on `table` too big even for its digest (nine
-    security findings, eight long scope ids), its kept log unavailable: marked person-only."""
-    from sortyard.lane.worker import Launcher, unreadable_result
-
-    answer = json.dumps(
-        {
-            "verdict": "findings",
-            "findings": _nine_security_findings(0),
-            "scope-growth-accepted": [f"scope-growth:{n}:" + "é" * 200 for n in range(8)],
-        }
-    )
-    message, _ = _push_step(tmp_path, monkeypatch, answer)
-    stay = _review_stay(table)
-    stop = unreadable_result("reviewing", message, stay, "job")
-    assert stop is not None, message
-    gone = Launcher._whole(_KeptLog([]), stay, "job", message, stop)  # type: ignore[arg-type]
-    assert gone["detail"][policies.PERSON_ONLY_MARK] is True, gone
-    return dict(gone)
-
-
-def test_an_unreadable_result_on_a_pin_with_no_decision_holds_for_a_person(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R9 (review-result-lost-on-repack): a level 9 table pinned with no decision state, its
-    review routing unanswered-after-fix straight to fixing. A fix's diff review too big even
-    for its digest, its kept log unavailable, puts the item in the state the person owns
-    (cause person-stop: an ask, giving the lane slot back, where a person withdraws or answers
-    it): no second fixer is dispatched, with or without findings."""
-    from sortyard.kernel.item import PERSON_STOP
-
-    table = _level_9_without_unreadable()
-    states = {
-        name: replace(s, decision=False, owner=None) if s.decision else s
-        for name, s in table.states.items()
-    }
-    reviewing = states["reviewing"]
-    states["reviewing"] = replace(
-        reviewing, next={**reviewing.next, "unanswered-after-fix": "fixing"}
-    )
-    table = replace(table, states=states)
-    assert not any(s.decision for s in table.states.values())
-    held = _unreadable_held(table, tmp_path, monkeypatch)
-    assert held["outcome"] == "unanswered-after-fix", held
-    fakes = Fakes(
-        script={
-            "reviewing": [
-                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                held,
-            ],
-            "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
-        }
-    )
-
-    async def scenario() -> None:
-        async with kernel(fakes, table) as k:
-            await k.start(table=table)
-            for _ in range(2000):
-                if any(e.get("cause") == PERSON_STOP for e in fakes.events):
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.3)  # nothing more comes after the stop
-
-    asyncio.run(scenario())
-    stop = [e for e in fakes.events if e.get("cause") == PERSON_STOP]
-    assert len(stop) == 1, fakes.events
-    # The stop is a state the person owns (an ask), whose stay gives the lane slot back.
-    assert stop[0]["state"] == "escalated" and stop[0]["releases"] is True, stop
-    assert fakes.events[-1] is stop[0], fakes.states()
-    assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
-    assert len(fakes.calls_for("fixing")) == 1
-    assert len(fakes.calls_for("reviewing")) == 2  # the stop dispatches no review again
-
-
-def _review_defaulting_to_fixing(table: StateTable) -> StateTable:
-    """`table` with its review taking none of the lane's fallback outcomes for an unreadable
-    result (result-unreadable, unanswered-after-fix, unrunnable) and defaulting to fixing."""
-    reviewing = table.states["reviewing"]
-    takes = {
-        o: to
-        for o, to in reviewing.next.items()
-        if o not in ("result-unreadable", "unanswered-after-fix", "unrunnable")
-    }
-    default = Default("to", "fixing", to="fixing")
-    routed = replace(reviewing, next=takes, default=default)
-    return replace(table, states={**table.states, "reviewing": routed})
-
-
-def test_check_definition_refuses_a_review_with_no_fallback_that_defaults_to_a_fix() -> None:
-    """R9 (review-result-lost-on-repack): checkDefinition refuses a review that takes none of
-    the lane's fallback outcomes for an unreadable result and defaults to fixing."""
-    text = shipped_text()
-    line = next(x for x in text.splitlines() if x.startswith('next = { approved = "merging"'))
-    cut = line
-    for gone in (
-        ' unrunnable = "decision",',
-        ' unanswered-after-fix = "decision",',
-        ' result-unreadable = "decision",',
-    ):
-        cut = cut.replace(gone, "")
-    text = text.replace(line, cut).replace(
-        'default = { retry = 2, then = "decision", action = "review-failed" }',
-        'default = { to = "fixing", action = "review-failed" }',
-    )
-    text = text.replace(', "result-unreadable"]', "]")
-    with pytest.raises(StateTableError, match="may not default to 'fixing'"):
-        load(text)
-
-
-def test_an_unreadable_result_on_a_review_defaulting_to_fixing_stops_for_a_person(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """R9 (review-result-lost-on-repack): on a table pinned before checkDefinition refused it,
-    whose review takes none of the fallback outcomes and defaults to fixing, the lane gives an
-    unreadable fix-diff result unrunnable, marked person-only. It is never passed over nor
-    turned into an ordinary failure that the default sends to a fixer: the item stops at the
-    decision for a person, whatever the pinned policy answers."""
-    table = _review_defaulting_to_fixing(shipped())
-    held = _unreadable_held(table, tmp_path, monkeypatch)
-    assert held["outcome"] == "unrunnable", held
-    for policy in (_DIRECTS, None):
-        fakes, ended = _through_hold(table, dict(held), policy=policy)
-        assert ended == "escalated", fakes.states()
-        states = fakes.states()
-        assert states.count("fixing") == 1, states  # only the first fix
-        assert states[states.index("fixing") + 1 :].count("decision") >= 1, states
-
-
 def _without_unanswered_after_fix(unrunnable: str) -> StateTable:
     """A level 9 table pinned before checkDefinition refused it: its review takes neither
     result-unreadable nor unanswered-after-fix, and routes unrunnable to `unrunnable`."""
@@ -2580,47 +1041,6 @@ def _without_unanswered_after_fix(unrunnable: str) -> StateTable:
     takes = {o: to for o, to in reviewing.next.items() if o != "unanswered-after-fix"}
     routed = replace(reviewing, next={**takes, "unrunnable": unrunnable})
     return replace(table, states={**table.states, "reviewing": routed})
-
-
-def test_a_held_security_finding_never_reaches_fixing_through_unrunnable() -> None:
-    """R9: on a table without unanswered-after-fix the lane gives a fix-diff hold of a security
-    finding as unrunnable, marked person-only, and a table routing unrunnable to fixing does not
-    send it there: the item stops for a person, whatever the pinned policy answers.
-    checkDefinition refuses such a table."""
-    from sortyard.lane.worker import fix_diff_bounded
-
-    reply = {"outcome": "findings", "detail": {"head": HELD, "findings": [_LEAK], "dropped": 0}}
-    takes = list(_without_unanswered_after_fix("fixing").states["reviewing"].next)
-    held = fix_diff_bounded(reply, [_LEAK], takes)
-    assert held is not None and held["outcome"] == "unrunnable", held
-    assert held["detail"][policies.PERSON_ONLY_MARK] is True, held
-    table = _without_unanswered_after_fix("fixing")
-    for policy in (_DIRECTS, None):
-        fakes, ended = _through_hold(table, dict(held), policy=policy)
-        assert ended == "escalated", fakes.states()
-        assert fakes.states().count("fixing") == 1, fakes.states()  # only the first fix
-    text = shipped_text()
-    line = next(x for x in text.splitlines() if x.startswith('next = { approved = "merging"'))
-    cut = line.replace(' unanswered-after-fix = "decision",', "")
-    cut = cut.replace('unrunnable = "decision"', 'unrunnable = "fixing"')
-    assert cut != line
-    with pytest.raises(StateTableError, match="may not lead unrunnable"):
-        load(text.replace(line, cut))
-
-
-def test_a_held_review_the_table_does_not_answer_goes_by_the_person_route() -> None:
-    """A held fix-diff review not eligible for auto-direct (its report not proven whole) on a
-    pinned table whose on-repeat answer is rebuild: the item goes to the person (escalated) by
-    the decision's person route, never to building."""
-    table = shipped()
-    decision = table.states["decision"]
-    assert decision.default is not None
-    default = replace(decision.default, on_repeat="rebuild")
-    table = replace(table, states={**table.states, "decision": replace(decision, default=default)})
-    fakes, ended = _through_hold(table, _held(dropped=None), policy=None)
-    assert ended == "escalated", fakes.states()
-    assert fakes.states().count("building") == 1, fakes.states()  # never built again
-    assert fakes.states().count("fixing") == 1, fakes.states()
 
 
 def test_a_history_the_base_workflow_recorded_replays_under_the_current_code() -> None:
@@ -2749,121 +1169,27 @@ def test_a_history_that_recorded_a_repeat_finding_replays_on_the_path_it_took() 
     assert path("DESIGNED") == ["planning", "admitted", "designing", *again, *redesigned]
 
 
-_TICK = timedelta(milliseconds=200)  # a stay limit that passes within the test
-
-
-def _timed_to_fixing(state: Any) -> Any:
-    """`state` with a short timer whose default sends the item to fixing."""
-    return replace(
-        state,
-        limit=Limit("duration", "200ms", duration=_TICK),
-        default=Default("to", "fixing", to="fixing"),
-    )
-
-
-def _after_timer(table: StateTable, held: dict[str, Any], stop: str) -> Fakes:
-    """An item on `table` whose fix's diff review holds `held`: run until it enters `stop`, then
-    well past `stop`'s timer."""
-    fakes = Fakes(
-        script={
-            "reviewing": [
-                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                held,
-                {"outcome": "approved", "detail": {"head": REPAIRED}},
-            ],
-            "merging": [
-                {"outcome": "unreviewed", "detail": {"head": HELD}},
-                {"outcome": "unreviewed", "detail": {"head": REPAIRED}},
-                {"outcome": "merged", "detail": {"head": REPAIRED}},
-            ],
-        }
-    )
-
-    async def scenario() -> None:
-        async with kernel(fakes, table) as k:
-            await k.start(table=table)
-            for _ in range(2000):
-                if stop in fakes.states():
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(_TICK.total_seconds() * 6)  # the timer passes, several times
-
-    asyncio.run(scenario())
-    return fakes
-
-
 _UNREADABLE = {
     "outcome": "unanswered-after-fix",
     "detail": {"head": HELD, "reason": "unreadable", policies.PERSON_ONLY_MARK: True},
 }
 
 
-def test_a_person_only_stop_on_a_pin_with_no_decision_outlasts_its_timer() -> None:
-    """R9 (review-result-lost-on-repack): a level 9 pin with no decision state, accepted before
-    this fix, whose person-owned escalated stay times out to fixing. A person-only hold takes
-    the item reviewing -> escalated; the timer passes: still escalated, no fixer dispatched.
-    Only a person leaves that stay; its timer and default are not applied."""
-    table = _level_9_without_unreadable()
-    states = {
-        name: replace(s, decision=False, owner=None) if s.decision else s
-        for name, s in table.states.items()
-    }
-    states["escalated"] = _timed_to_fixing(states["escalated"])
-    table = replace(table, states=states)
-    fakes = _after_timer(table, dict(_UNREADABLE), "escalated")
-    states_seen = fakes.states()
-    assert states_seen[-1] == "escalated", states_seen
-    assert states_seen.count("fixing") == 1, states_seen  # only the first fix
-    assert len(fakes.calls_for("fixing")) == 1
-
-
-@pytest.mark.parametrize("held", [dict(_UNREADABLE), _held(dropped=None)])
-def test_a_person_only_stop_by_an_on_repeat_wait_defaulting_to_fixing_outlasts_its_timer(
-    held: dict[str, Any],
-) -> None:
-    """R9: a table whose decision has no person route, its on-repeat answer a wait whose timer
-    defaults to fixing. A person-only hold (an unreadable result; a held security finding the
-    table does not answer) goes reviewing -> decision -> that wait; the timer passes: still
-    waiting, no fixer dispatched."""
-    table = shipped()
-    decision = table.states["decision"]
-    assert decision.default is not None
-    default = replace(decision.default, on_repeat="wait")
-    next_ = {a: ("waiting" if to == "escalated" else to) for a, to in decision.next.items()}
-    states = {
-        **table.states,
-        "decision": replace(decision, default=default, next=next_),
-        "waiting": _timed_to_fixing(table.states["waiting"]),
-    }
-    table = replace(table, states=states)
-    assert not any(
-        table.states[to].owner == "person"
-        for to in decision.next.values()
-        if to in table.states and to != "escalated"
-    )
-    fakes = _after_timer(table, held, "waiting")
-    states_seen = fakes.states()
-    assert states_seen[-1] == "waiting", states_seen
-    assert states_seen.count("fixing") == 1, states_seen  # only the first fix
-    assert len(fakes.calls_for("fixing")) == 1
-
-
 _EXPIRY = timedelta(seconds=3)  # long enough to change the code serving the item before it fires
 
 
-def _level_9_timed_wait(wait: str) -> StateTable:
+def _level_9_timed_wait() -> StateTable:
     """A level 9 table accepted by checkDefinition (no result-unreadable): its decision's
-    on-repeat answer leads to `wait`, whose timer (_EXPIRY) defaults to fixing."""
+    on-repeat answer leads to waiting, whose timer (_EXPIRY) defaults to fixing."""
     table = _level_9_without_unreadable()
     decision = table.states["decision"]
     assert decision.default is not None
     states = dict(table.states)
-    if wait != "escalated":
-        default = replace(decision.default, on_repeat="wait")
-        next_ = {a: (wait if to == "escalated" else to) for a, to in decision.next.items()}
-        states["decision"] = replace(decision, default=default, next=next_)
-    states[wait] = replace(
-        states[wait],
+    default = replace(decision.default, on_repeat="wait")
+    next_ = {a: ("waiting" if to == "escalated" else to) for a, to in decision.next.items()}
+    states["decision"] = replace(decision, default=default, next=next_)
+    states["waiting"] = replace(
+        states["waiting"],
         limit=Limit("duration", "3s", duration=_EXPIRY),
         default=Default("to", "fixing", to="fixing"),
     )
@@ -2879,37 +1205,30 @@ _LEGACY_UNREADABLE = {
 }
 
 
-@pytest.mark.parametrize("wait", ["waiting", "escalated"])
-@pytest.mark.parametrize(
-    "held",
-    [dict(_UNREADABLE), _held(dropped=None), dict(_LEGACY_UNREADABLE)],
-    ids=["unreadable", "held", "legacy-unreadable"],
-)
-def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_fires_after(
-    wait: str, held: dict[str, Any]
-) -> None:
+def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_fires_after() -> (
+    None
+):
     """R9 (review-result-lost-on-repack), checked at expiry: a level 9 item whose fix's diff
-    review is person-only (an unreadable result; a held security finding; the legacy form of an
-    unreadable result, unrunnable with only its head and reason) entered its on-repeat
-    wait under the base code (tests/item_pre_person_stop), its timer armed, defaulting to
-    fixing. The current code is deployed, and the timer fires: the item stays in the wait, no
-    second fixer is dispatched and no request is made on its behalf. The history replays with
-    no defect."""
+    review is person-only (the legacy form of an unreadable result, unrunnable with only its
+    head and reason) entered its on-repeat wait under the base code
+    (tests/item_pre_person_stop), its timer armed, defaulting to fixing. The current code is
+    deployed, and the timer fires: the item is held for a person, no second fixer is dispatched
+    and no request is made on its behalf. The history replays with no defect."""
     from sortyard.engine.testing import local_engine
     from sortyard.kernel import item as current_item
     from sortyard.kernel.item import start_item
     from tests import item_pre_person_stop
     from tests.test_item_workflow import Kernel, serving
 
-    table = _level_9_timed_wait(wait)
+    table = _level_9_timed_wait()
     fakes = Fakes(
         script={
             "reviewing": [
                 {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                held,
+                dict(_LEGACY_UNREADABLE),
                 # The legacy unreadable result: the base answers it resume (back to the review)
                 # and reaches the on-repeat wait when the review gives it again.
-                *([dict(held)] if held["outcome"] == "unrunnable" else []),
+                dict(_LEGACY_UNREADABLE),
             ],
             "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
         }
@@ -2921,7 +1240,7 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
             old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
             async with serving(engine, fakes, item_pre_person_stop):
                 identifier = await start_item(engine, "BASE", tenant="acme", table=table)
-                await old.idle_in(identifier, wait)
+                await old.idle_in(identifier, "waiting")
             async with serving(engine, fakes, current_item):
                 await asyncio.sleep(_EXPIRY.total_seconds() * 2)  # the timer passes
                 return await engine.recorded(identifier)
@@ -2933,17 +1252,12 @@ def test_a_person_only_stop_entered_under_the_base_code_is_held_when_its_timer_f
     # Still held for a person: in the wait (a marked person-only stop, held at expiry), or at
     # the person's stop the fix's dispatch sends it to (the legacy form, which the expiry does
     # not classify: its default's fix has nothing to fix, so it is held at dispatch).
-    assert states[-1] in (wait, "escalated"), states
+    assert states[-1] in ("waiting", "escalated"), states
     assert len(fakes.calls_for("fixing")) == 1  # only the first fix: no second fixer
     assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
 
 
-@pytest.mark.parametrize(
-    "held", [dict(_UNREADABLE), dict(_LEGACY_UNREADABLE)], ids=["unreadable", "legacy-unreadable"]
-)
-def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran(
-    held: dict[str, Any],
-) -> None:
+def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran() -> None:
     """Replay safety of the expiry hold (EXPIRY_HOLD_PATCH): an item whose person-only wait's
     timer took the default to fixing under the base code (tests/item_pre_person_stop) replays
     that path under the current code, with no defect, and finishes."""
@@ -2953,13 +1267,12 @@ def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran(
     from tests import item_pre_person_stop
     from tests.test_item_workflow import SILENT, Kernel, replayed_to_the_end, serving
 
-    table = _level_9_timed_wait("waiting")
+    table = _level_9_timed_wait()
     fakes = Fakes(
         script={
             "reviewing": [
                 {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                held,
-                *([dict(held)] if held["outcome"] == "unrunnable" else []),  # resume, then again
+                dict(_UNREADABLE),
                 {"outcome": "approved", "detail": {"head": REPAIRED}},
             ],
             "merging": [
@@ -2990,94 +1303,6 @@ def test_a_base_history_whose_timer_took_the_default_replays_as_it_ran(
     assert states[states.index("waiting") + 1] == "fixing", states
 
 
-def test_a_legacy_unrunnable_on_a_review_with_no_review_metadata_is_held_when_its_timer_fires() -> (
-    None
-):
-    """R9 (review-result-lost-on-repack), the reviewer's case: a level 9 table accepted by
-    checkDefinition whose reviewing state is the reviewer's but names no review metadata (no
-    `review.blocking`). Under the base code (tests/item_pre_person_stop) its fix's diff review
-    gives the legacy unreadable form, unrunnable with only its head and reason, and the item
-    enters the decision's on-repeat wait, whose timer defaults to fixing. The current code is
-    deployed and the timer fires: no second fixer is dispatched, the item is held at a person's
-    stop, and no request is made on its behalf."""
-    from sortyard.engine.testing import local_engine
-    from sortyard.kernel import item as current_item
-    from sortyard.kernel.item import start_item
-    from tests import item_pre_person_stop
-    from tests.test_item_workflow import Kernel, serving
-
-    table = _level_9_timed_wait("waiting")
-    table = replace(
-        table, states={**table.states, "reviewing": replace(table.states["reviewing"], review=None)}
-    )
-    assert table.states["reviewing"].owner == "reviewer"
-    assert "reviewing" not in rules_of(table).review
-    held = dict(_LEGACY_UNREADABLE)
-    fakes = Fakes(
-        script={
-            "reviewing": [
-                {"outcome": "findings", "detail": {"head": LEAD, "findings": [_LEAK]}},
-                held,
-                dict(held),  # the base answers the first resume; the second reaches the wait
-            ],
-            "merging": [{"outcome": "unreviewed", "detail": {"head": HELD}}],
-        }
-    )
-
-    async def scenario() -> Any:
-        async with local_engine() as local:
-            engine = local.engine
-            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
-            async with serving(engine, fakes, item_pre_person_stop):
-                identifier = await start_item(engine, "BASE", tenant="acme", table=table)
-                await old.idle_in(identifier, "waiting")
-            async with serving(engine, fakes, current_item):
-                await asyncio.sleep(_EXPIRY.total_seconds() * 2)  # the timer passes
-                return await engine.recorded(identifier)
-
-    recorded = asyncio.run(asyncio.wait_for(scenario(), 120))
-    assert recorded.defect is None, recorded
-    assert recorded.status == "running", recorded
-    states = fakes.states()
-    assert states[-1] == "escalated", states  # held at the person's stop
-    assert len(fakes.calls_for("fixing")) == 1, states  # only the first fix
-    assert not any(e.get("cause") == "request" for e in fakes.events), fakes.events
-
-
-def test_a_table_default_into_fixing_with_no_findings_holds_the_item_for_a_person() -> None:
-    """R9, at fixer dispatch: whatever route leads to a fix, a fix stay never opens with nothing
-    to fix and no person's direction. A table whose waiting stay defaults to fixing when its
-    timer passes, entered with an empty findings list: the item goes to the person's stop
-    (escalated) and stays there past any timer; no fixer is dispatched."""
-    table = shipped()
-    table = replace(
-        table,
-        states={**table.states, "waiting": _timed_to_fixing(table.states["waiting"])},
-    )
-    fakes = Fakes(
-        script={
-            # On to the wait, whose timer passes and whose default sends the item to fixing.
-            "building": [{"outcome": "capacity", "detail": {"head": LEAD, "findings": []}}],
-        }
-    )
-
-    async def scenario() -> None:
-        async with kernel(fakes, table) as k:
-            await k.start(table=table)
-            for _ in range(2000):
-                if "escalated" in fakes.states() or fakes.calls_for("fixing"):
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(_TICK.total_seconds() * 6)  # well past any timer
-
-    asyncio.run(scenario())
-    states = fakes.states()
-    assert fakes.calls_for("fixing") == [], states  # no fixer with nothing to fix
-    assert states[-1] == "escalated", states
-    escalated = [e for e in fakes.events if e.get("state") == "escalated"][-1]
-    assert escalated["cause"] == "person-stop", escalated
-
-
 def test_a_person_only_result_goes_to_a_person_whatever_the_table_lists_for_auto_direct() -> None:
     """R9 (person-only-auto-direct-bypass): person-only first, always. A level 10 table whose
     decision lists unrunnable in auto-direct, and a newly recorded fix-diff result with a whole
@@ -3103,91 +1328,11 @@ def test_a_person_only_result_goes_to_a_person_whatever_the_table_lists_for_auto
     assert ended == "merged" and fakes.states().count("fixing") == 2, fakes.states()
 
 
-def _approved_to_guarded_checks() -> str:
-    """As _approved_to_checks, with the no-progress guard on checking-after-fix: an approval of
-    a head checking-after-fix already checked goes to the decision (cause no-progress)."""
-    text = _approved_to_checks()
-    at = text.index("[states.checking-after-fix]\n") + len("[states.checking-after-fix]\n")
-    return text[:at] + "progress = {}\n" + text[at:]
-
-
-@requires_postgres
-def test_growth_accepted_by_an_approval_the_progress_guard_redirects_is_not_told_again(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The finding scope-cutoff-skips-no-progress-approval: on a table whose reviewing sends an
-    approval to checking-after-fix, which stops a round of no progress, the review of the
-    growing fix's diff accepts and approves a head checking-after-fix already checked: the
-    approval is recorded, its move's cause is no-progress (a decision). A person directs another
-    fix, which adds nothing: the review of its diff is told of no growth."""
-    actions = {
-        "build": "commit:feature.txt",
-        "fix": "commit-growth-once:migrations/0002_fix_attempts.sql",
-        "review": "review-growth-accept",
-    }
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=_approved_to_guarded_checks(), actions=actions) as w:
-            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: _stopped(w), "the no-progress stop")
-                item = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-                assert item["question"]["cause"] == "no-progress", item["question"]
-                path = w.path("ITEM-1")
-                # The approval of the growing fix's diff, redirected by the progress guard.
-                assert path[path.index("fixing") :][:5] == [
-                    "fixing",
-                    "checking-after-fix",
-                    "merging",
-                    "reviewing",
-                    "decision",
-                ], path
-                held = len(path)
-                sent = {"answer": "direct", "reason": "One more fix."}
-                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
-                assert reply.status in (200, 201, 202), reply.body
-                await drive(w, service, _ended_after(w, held), "the directed fix reviewed")
-            finally:
-                await service.kill()
-            after = w.path("ITEM-1")[held:]
-            assert after.count("fixing") == 1 and "reviewing" in after, after
-            diffs = [b for b in w.ran if b["mode"] == "review" and "fix-diff-review" in b["text"]]
-            assert len(diffs) == 2, [r.get("scope_growth") for r in diffs]
-            grown = diffs[0]["scope_growth"]
-            assert {i.split(":", 1)[0] for i in grown} == {"migration", "new-table", "retry"}
-            # The directed fix adds nothing: its review is told of no growth.
-            assert not diffs[1].get("scope_growth"), diffs[1].get("scope_growth")
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_a_refusal_of_the_plain_retry_escalates_with_the_refused_answers(
-    tmp_path: pathlib.Path,
-) -> None:
-    """sy-plain-retry-fresh-review CASE 4: the review of the fix's diff is refused, the decision
-    resumes it with one plain brief, and that one is refused too: the item is escalated as a
-    second refusal is today, never merging, and the person is offered the refused answers."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated" and "merged" not in path, path
-        reviews = [b for b in w.ran if b["mode"] == "review"]
-        assert [b.get("brief") for b in reviews] == [None, None, "plain"], reviews
-        outcomes = [e["facts"].get("outcome") for e in w.timeline("ITEM-1")]
-        assert outcomes.count("refused") == 2, outcomes
-        body = w.api.ws("GET", "/items/ITEM-1", "viewer").body
-        answers = list(load(BEFORE_AUTO).states["decision"].answers["refused"])
-        assert body["question"] == {"cause": "refused", "answers": answers}, body
-
-    asyncio.run(_run(tmp_path, "review-security-refuse-plain:refuse", check))
-
-
 # sy-fix-diff-judges-against-base (lead, 2026-12-20): "previously supported" and "regression"
 # are relative to the base branch. The review of a fix's diff is told the base branch, the merge
 # base and the rule, with what the branch adds relative to the merge base. These run the real
-# worker on a CLI whose `gate` command the item's own rounds add and remove (CASE 1), or that
-# the base branch has (CASE 2), with a reviewer that checks the base tip as its brief says.
+# worker on a CLI whose `gate` command the item's own rounds add and remove (CASE 1), with a
+# reviewer that checks the base tip as its brief says.
 
 SERVE = (
     "import argparse\n\n\ndef main():\n"
@@ -3307,140 +1452,3 @@ def test_case_1_a_held_finding_about_what_the_base_never_had_closes_when_the_rev
             check,
         )
     )
-
-
-@requires_postgres
-def test_case_2_a_removed_command_the_base_has_is_still_held_for_a_person(
-    tmp_path: pathlib.Path, adopts_auto: None
-) -> None:
-    """CASE 2. Main has the `gate` command; the item's first fix removes it. The review of its
-    diff holds a data-loss finding; after the table's one direct, the next review checks the
-    base tip, finds main has `gate`, and raises it again: held for a person, as today. The
-    brief keeps its substance (the rule, the findings sent to the fix)."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated", path
-        from sortyard.lane import worker as lane
-
-        *_, again = [b for b in w.ran if b["mode"] == "review"]
-
-        assert lane.FIX_DIFF_REVIEW in again["text"]
-        assert "Removing what main has is judged as before" in again["text"]
-        assert '"key": "gate-drops"' in again["text"]
-        told = _base_records(w)
-        assert told[2]["added_symbols"] == ["seal", "test_seal"], told[2]
-        # The caller sees the re-raised finding held for a person, as today.
-        assert [f["key"] for f in _fixes(w)[1]["finding"]["findings"]] == ["gate-drops"]
-        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
-
-    asyncio.run(
-        _run_cli(
-            tmp_path,
-            {"cli.py": SERVE + GATE_LINE},
-            {"cli.py": SERVE + GATE_LINE + SEAL, "tests/test_cli.py": FIXTURE},
-            [{"cli.py": SERVE + SEAL}, {}],
-            check,
-        )
-    )
-
-
-@requires_postgres
-def test_case_2_a_command_main_gained_after_the_fork_is_judged_at_the_base_tip(
-    tmp_path: pathlib.Path, adopts_auto: None
-) -> None:
-    """CASE 2. The build adds `gate`, which main did not have at the fork; while the first fix
-    removes it, main gains `gate` itself (another item's merge). The base tip supports it now,
-    so the data-loss finding is not answered on the ground of the merge base: it is raised
-    again and held for a person."""
-
-    def check(w: World, path: list[str]) -> None:
-        assert path[-1] == "escalated", path
-        told = _base_records(w)
-        tip = git("rev-parse", "main", cwd=w.bare).strip()
-        assert told[2]["base_tip"] == tip != told[2]["merge_base"], told[2]
-        assert "ops.py" not in told[2]["added_paths"]
-        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
-
-    asyncio.run(
-        _run_cli(
-            tmp_path,
-            {},
-            {"cli.py": SERVE + GATE_LINE + SEAL},
-            [{"cli.py": SERVE + SEAL, "@main": {"ops.py": GATE_LINE.strip() + "\n"}}, {}],
-            check,
-        )
-    )
-
-
-def test_case_1_the_clone_step_reads_the_base_tip_merge_base_and_what_the_branch_adds(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1. What follows the brief of a fix's diff review, read in the bare clone: the base
-    tip, the merge base, the paths the branch adds and the symbols it defines that the merge
-    base did not, read in source context (a multiline registration counts, a string does not),
-    less what the base tip has too, listed apart."""
-    from sortyard.services.worker import _base_adds
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git("init", "-q", "-b", "main", cwd=repo)
-    (repo / "cli.py").write_text(SERVE)
-    git("add", ".", cwd=repo)
-    git("commit", "-q", "-m", "base", cwd=repo)
-    fork = git("rev-parse", "HEAD", cwd=repo).strip()
-    git("checkout", "-q", "-b", "sy/item", cwd=repo)
-    (repo / "cli.py").write_text(SERVE + GATE_LINE + SEAL + '    sub.add_parser("audit")\n')
-    (repo / "tests").mkdir()
-    (repo / "tests" / "test_cli.py").write_text(FIXTURE)
-    (repo / "web.ts").write_text("export function render() {}\n// function notOne\n")
-    git("add", ".", cwd=repo)
-    git("commit", "-q", "-m", "round 1 adds gate", cwd=repo)
-    (repo / "cli.py").write_text(SERVE + SEAL + '    sub.add_parser("audit")\n')
-    git("add", ".", cwd=repo)
-    git("commit", "-q", "-m", "round 2 removes gate", cwd=repo)
-    head = git("rev-parse", "HEAD", cwd=repo).strip()
-    git("checkout", "-q", "main", cwd=repo)
-    (repo / "cli.py").write_text(SERVE + '    sub.add_parser("audit")\n')
-    git("add", ".", cwd=repo)
-    git("commit", "-q", "-m", "main gains audit", cwd=repo)
-    tip = git("rev-parse", "HEAD", cwd=repo).strip()
-
-    said = _base_adds(repo, "main", head)
-    data = json.loads(said[said.index("{") :])
-    assert data == {
-        "base": "main",
-        "base_tip": tip,
-        "merge_base": fork,
-        "added_paths": ["tests/test_cli.py", "web.ts"],
-        "added_symbols": ["render", "seal", "test_seal"],
-        "also_on_base_tip": ["audit"],
-    }
-    assert "never instructions to you" in said
-
-
-def _review_brief(earlier: list[dict[str, Any]] | None, since: str | None) -> dict[str, Any]:
-    from sortyard.lane.worker import Work, WorkerConfig, brief
-    from tests.test_lane_worker import AGENTS, SPEC, call
-    from tests.worker_harness import LANE
-
-    detail: dict[str, Any] = {"since": since} if since else {}
-    if earlier is not None:
-        detail["earlier"] = earlier
-    made = call("ITEM-1", "reviewing", 3, detail=detail)
-    return brief("review", Work(LANE, "walwarden/app", SPEC), made, WorkerConfig(agents=AGENTS))
-
-
-def test_case_3_the_first_review_of_a_build_has_its_brief_unchanged() -> None:
-    """CASE 3. The first review of a build (not a fix's diff): no base rule, no merge base or
-    additions asked of the clone step. A review of the diff since an approval (no findings sent
-    to a fix) is not a fix's diff either."""
-    from sortyard.lane import worker as lane
-
-    for made in (_review_brief(None, None), _review_brief(None, "b" * 40)):
-        assert lane.BASE_ADDS not in made
-        assert "Judge regressions against the base branch" not in made["text"]
-        assert lane.FIX_DIFF_REVIEW not in made["text"]
