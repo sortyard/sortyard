@@ -62,6 +62,7 @@ from sortyard.lane.github import (
     Token,
     _NoRedirect,
 )
+from sortyard.redaction import masked
 
 CAP, ENTRIES, WRAP = 100_000, 5, 500  # bytes of the field at most; entries; its wrapper
 TOTAL, REST = 150_000, 1_000  # bytes of the observation; of its detail besides names and field
@@ -382,6 +383,12 @@ def short(text: str, limit: int, tail: bool = False, more: bool = False) -> str:
     return kept if kept.strip() else TOO_LONG
 
 
+def named(test: str) -> str:
+    """A failed test's id, never cut: one longer than `LINE` is masked here, whole, as what its
+    readers took before was never longer."""
+    return test if len(test) <= LINE else str(masked(test))
+
+
 def clip(text: object, room: int, tail: bool = False) -> str:
     """`text` with no NUL (jsonb refuses it) in at most `room` bytes as JSON; a cut says so and
     is inside `room`. `tail`: the end is kept (a log's last lines), else the start."""
@@ -410,8 +417,8 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     summaries = Summaries()
     summaries.feed(log.encode(errors="replace"))
     tests = summaries.close()
-    named = [short(clean(step), LINE) for step in steps][:STEPS]
-    return {"data": DATA, "failed_steps": named, "failed_tests": tests}
+    failed = [short(clean(step), LINE) for step in steps][:STEPS]
+    return {"data": DATA, "failed_steps": failed, "failed_tests": tests}
 
 
 class Summaries:
@@ -503,7 +510,7 @@ class Summaries:
             if len(self.tests) < TESTS:
                 part = self._cut and found[2] is None  # the id may go on past what was read
                 self.dropped = self.dropped or part
-                test: dict[str, Any] = {"test": TOO_LONG if part else found[1]}
+                test: dict[str, Any] = {"test": TOO_LONG if part else named(found[1])}
                 test["error"] = short(found[2] or "", LINE, more=self._cut)
                 if not exact(found[1], found[2], self._cut):
                     test["inexact"] = True  # the flake registry matches no such id
@@ -567,7 +574,7 @@ class Summaries:
         name = f"{took[1]}{took[2] or ''}" if took else short(said, LINE, more=self._cut)
         self._naming = self._naming and not (took or self._cut) and len(said) < LINE
         if self._open is not None:
-            self._open["test"] = f"{self._place} {name}" if self._place else name
+            self._open["test"] = named(f"{self._place} {name}" if self._place else name)
             if not took and name != said:  # not its whole name: no evidence of which test it is
                 self.dropped = self._open["inexact"] = True
 
