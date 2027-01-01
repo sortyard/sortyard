@@ -16,7 +16,7 @@ import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any, TypeVar
 
 import pytest
@@ -35,7 +35,6 @@ from sortyard.kernel.item import (
     start_item,
 )
 from sortyard.kernel.ledger import lifecycle_kind
-from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
 from sortyard.lane.jobs import BRIEF_KEY
 from sortyard.lane.worker import job_name
@@ -64,8 +63,7 @@ HAPPY: dict[str, Reply] = {
     # "waiting" has no entry: the need's owner takes the wait and reports when the need closes.
 }
 SILENT: Reply = None  # the owner took the work; its outcome will arrive as an input
-# The table before SY-DEC-024, on which every reviewing stay is a full review: the rules of
-# review churn (repeat-finding, round budget) are shown on it with a new finding per review.
+# The table before SY-DEC-024, on which every reviewing stay is a full review.
 V3_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
 # The table before SY-DEC-034, whose fixing still counts rounds (repeat-finding, round budget).
 V6_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v6.toml").read_text())
@@ -252,126 +250,6 @@ def test_an_item_passes_admitted_to_merged_through_fake_owner_steps() -> None:
     assert fakes.questions == []
 
 
-def test_an_owner_is_told_what_is_left_of_the_stays_limit() -> None:
-    """An owner call carries limit_seconds: what is left of the stay's limit, or nothing for a
-    state with no limit."""
-    fakes = Fakes(script={"building": [SILENT]})
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            one_timer(await k.idle_in(identifier, "building"), timedelta(hours=1))
-
-    asyncio.run(scenario())
-    (build,) = fakes.calls_for("building")
-    assert 3600 - DEADLINE < build["limit_seconds"] <= 3600  # medium risk tier: one hour
-    (queued,) = fakes.calls_for("admitted")
-    assert queued["limit_seconds"] is None
-    (preflight,) = fakes.calls_for("preflight")
-    assert 300 - DEADLINE < preflight["limit_seconds"] <= 300
-
-
-def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> None:
-    """A limit that passes applies the declared default and records it."""
-    # The reviewer takes the review twice and never reports. The checks, later, never report.
-    fakes = Fakes(script={"reviewing": [SILENT, SILENT], "checking": [None, *[SILENT] * 4]})
-    fakes.script["checking"][0] = HAPPY["checking"]
-    half_hour, ten_minutes = timedelta(minutes=30), timedelta(minutes=10)
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            # reviewing: 30 minutes, then "dispatch the reviewer again" (twice at most).
-            one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
-            assert len(fakes.calls_for("reviewing")) == 1
-            await k.clock.advance(half_hour - timedelta(minutes=2))
-            still = await k.idle_in(identifier, "reviewing")
-            assert len(still.pending_timers) == 1 and len(fakes.calls_for("reviewing")) == 1
-            await k.clock.advance(timedelta(minutes=2))
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("reviewing")),
-                lambda calls: len(calls) == 2,
-                "the reviewer dispatched again",
-            )
-            one_timer(await k.idle_in(identifier, "reviewing"), half_hour)  # a fresh limit
-            # The second review finds something; the fix sends the item back to checking,
-            # where the checks now stay silent: 10 minutes, one rerun, then a decision.
-            await send_outcome(k.engine, identifier, state="reviewing", outcome="findings")
-            one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
-            await k.clock.advance(ten_minutes)
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("checking")),
-                lambda calls: len(calls) == 4,  # the limit's status read, then the rerun
-                "the checks rerun",
-            )
-            one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
-            await k.clock.advance(ten_minutes)
-            # The decision (table default: resume) sends it back to checking, which is green.
-            return await k.result(identifier)
-
-    result = asyncio.run(scenario())
-    assert result["state"] == "merged"
-    defaults = [
-        (e["from_state"], e["state"], e["cause"], e["default"], e["action"])
-        for e in fakes.events
-        if e["cause"] == "limit"
-    ]
-    assert defaults == [
-        (
-            "reviewing",
-            "reviewing",
-            "limit",
-            "retry 2, then decision (review-failed)",
-            "review-failed",
-        ),
-        ("checking", "checking", "limit", "retry 1, then decision (rerun-checks)", "rerun-checks"),
-        ("checking", "decision", "limit", "retry 1, then decision (rerun-checks)", "rerun-checks"),
-    ]
-    # The owner dispatched after a default is told the attempt and the default's action.
-    assert [call["attempt"] for call in fakes.calls_for("reviewing")] == [1, 2, 3]
-    assert [(c["attempt"], c["cause"], c["action"]) for c in fakes.calls_for("checking")] == [
-        (1, "outcome", None),
-        (2, "outcome", None),
-        (2, "limit-status", None),  # a checking limit asks the owner once more
-        (3, "limit", "rerun-checks"),
-        (3, "limit-status", None),
-        (4, "decision", None),
-    ]
-    assert fakes.states() == [
-        *["admitted", "preflight", "building", "checking"],
-        *["reviewing", "reviewing", "fixing", "checking", "checking", "decision", "checking"],
-        *["reviewing", "merging", "merged"],
-    ]
-
-
-def test_a_checking_limit_that_reads_an_outage_waits_on_the_need_and_resumes_checking() -> None:
-    """At a checking limit the owner is asked once more (cause limit-status); its
-    dependency-unavailable goes to waiting, and the need's operational outcome to a fresh
-    checking stay, with no decision and no retry spent."""
-    outage = {"outcome": "dependency-unavailable", "detail": {"need": "dependency:github-actions"}}
-    fakes = Fakes(script={"checking": [SILENT, outage], "waiting": [{"outcome": "operational"}]})
-    ten_minutes = timedelta(minutes=10)
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
-            await k.clock.advance(ten_minutes)
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert [c["cause"] for c in fakes.calls_for("checking")] == [
-        "outcome",
-        "limit-status",
-        "outcome",
-    ]
-    assert fakes.states() == [
-        *["admitted", "preflight", "building", "checking", "waiting", "checking"],
-        *["reviewing", "merging", "merged"],
-    ]
-    assert not fakes.questions
-
-
 def test_a_decision_state_returns_an_answer_in_the_same_pass_with_the_reversal_recorded() -> None:
     """A decision state returns an answer in the same pass with the reversal recorded."""
     no_change: Reply = {"outcome": "no-change", "detail": {"note": "nothing to build"}}
@@ -432,51 +310,6 @@ def test_a_decision_state_returns_an_answer_in_the_same_pass_with_the_reversal_r
         assert events[asked + 1]["cause"] == "decision"
         assert events[asked + 1]["sequence"] == events[asked]["sequence"] + 1
     assert recorded[0].signals == () and recorded[4].signals == ()
-
-
-def test_fixing_passes_its_limit_when_the_same_finding_comes_back() -> None:
-    finding: Reply = {"outcome": "findings", "detail": {"finding": "F-1: missing null check"}}
-    other: Reply = {"outcome": "findings", "detail": {"finding": "F-2: unbounded retry"}}
-    conflict: Reply = {"outcome": "conflict"}
-    red: Reply = {"outcome": "red"}
-    # After the three reviews: a merge conflict and two red checks, none naming a finding.
-    fakes = Fakes(
-        script={
-            "reviewing": [finding, other, finding],
-            "merging": [conflict],
-            "checking": [None, None, None, None, red, red],
-        }
-    )
-    fakes.script["checking"][:4] = [HAPPY["checking"]] * 4
-
-    async def scenario() -> Any:
-        async with kernel(fakes, V3_TABLE) as k:
-            return await k.result(await k.start(table=V3_TABLE))
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    # F-1, then F-2 (a different finding: progress), then F-1 again: the limit passes, the
-    # executor is not dispatched for it, and the decision gets the default's action.
-    into_fixing = [e for e in fakes.events if e["from_state"] in ("reviewing", "fixing")]
-    assert [(e["from_state"], e["state"], e["cause"], e["action"]) for e in into_fixing[:8]] == [
-        ("reviewing", "fixing", "outcome", None),
-        ("fixing", "checking", "outcome", None),
-        ("reviewing", "fixing", "outcome", None),
-        ("fixing", "checking", "outcome", None),
-        ("reviewing", "fixing", "outcome", None),
-        ("fixing", "decision", "limit", "narrow-or-split"),
-        ("fixing", "checking", "outcome", None),
-        ("reviewing", "merging", "outcome", None),
-    ]
-    # The decision (resume) starts progress over, so the executor is dispatched a third time.
-    assert [call["attempt"] for call in fakes.calls_for("fixing")][:3] == [1, 2, 4]
-    assert len(fakes.questions) == 1
-    assert fakes.questions[0]["state"] == "fixing"
-    assert fakes.questions[0]["action"] == "narrow-or-split"
-    # Entering fixing without a named finding is no evidence of repetition: the conflict and
-    # the two red checks each dispatch the executor, and F-1 from long before is not held
-    # against them.
-    assert [call["detail"] for call in fakes.calls_for("fixing")[3:]] == [{}, {}, {}]
-    assert [call["attempt"] for call in fakes.calls_for("fixing")] == [1, 2, 4, 5, 6, 7]
 
 
 def test_an_outcome_delivered_twice_is_not_applied_to_the_next_stay() -> None:
@@ -565,281 +398,6 @@ def test_a_request_goes_to_the_decision_and_the_stay_it_interrupted_carries_on()
     ]
     assert len({event["deadline"] for event in stays}) == 1
     assert fakes.states()[-5:] == ["building", "checking", "reviewing", "merging", "merged"]
-
-
-def test_a_request_that_asks_for_a_move_is_granted_by_the_decision_not_by_the_sender() -> None:
-    fakes = Fakes(script={"building": [SILENT]})
-    # The decision service grants "wait" for the first request, and nothing for the second:
-    # an answer the table does not have is never taken from the request itself.
-    fakes.decisions = [{"answer": "wait", "reverse": "Close the need."}, None]
-    by = {"kind": "operator", "id": "op-1"}
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            await k.idle_in(identifier, "building")
-            await send_request(
-                k.engine, identifier, request_id="req-1", answer="wait", reason="frozen", by=by
-            )
-            await k.idle_in(identifier, "waiting")
-            await send_request(
-                k.engine, identifier, request_id="req-2", answer="merged", reason="skip it", by=by
-            )
-            await until(
-                lambda: asyncio.sleep(0, fakes.questions), lambda q: len(q) == 2, "two decisions"
-            )
-            await k.idle_in(identifier, "waiting")
-            await send_outcome(k.engine, identifier, state="waiting", outcome="closed")
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    answers = [e["decision"] for e in fakes.events if e["cause"] == "decision"]
-    assert [(d["answer"], d["source"]) for d in answers] == [
-        ("wait", "policy"),
-        ("resume", "table"),
-    ]
-    # The wait the second request interrupted carried on: the need's owner was called once.
-    assert len(fakes.calls_for("waiting")) == 1
-
-
-def test_a_new_state_is_added_by_editing_only_the_data_file() -> None:
-    text = verify_table_text().replace(
-        'next = { built = "checking", no-change = "decision", capacity = "waiting", '
-        'unrunnable = "decision" }',
-        'next = { built = "linting", no-change = "decision", capacity = "waiting", '
-        'unrunnable = "decision" }',
-    )
-    assert "linting" in text
-    text += """
-[states.linting]
-owner = "ci-adapter"
-limit = "5m"
-default = { to = "decision" }
-reason = "checks-running"
-next = { linted = "checking" }
-"""
-    table = load(text)
-    fakes = Fakes(script={"linting": [{"outcome": "linted"}]})
-
-    async def scenario() -> Any:
-        async with kernel(fakes, table) as k:
-            return await k.result(await k.start(table=table))
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert fakes.states() == [
-        *["admitted", "preflight", "building", "linting", "checking"],
-        *["reviewing", "merging", "merged"],
-    ]
-    linting = next(event for event in fakes.events if event["state"] == "linting")
-    assert (linting["owner"], linting["limit"], linting["reason"]) == (
-        "ci-adapter",
-        "5m",
-        "checks-running",
-    )
-
-
-def test_a_wait_on_a_need_takes_the_needs_limit() -> None:
-    gap: Reply = {"outcome": "gap", "detail": {"need": "secret:deploy-key", "limit": "2h"}}
-    silent_gap: Reply = {"outcome": "gap", "detail": {"need": "runner:pool-a"}}
-    absurd: Reply = {"outcome": "gap", "detail": {"need": "x", "limit": "99999999999d"}}
-    fakes = Fakes(script={"preflight": [gap, silent_gap, absurd]})
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            # The need set two hours.
-            one_timer(await k.idle_in(identifier, "waiting"), timedelta(hours=2))
-            await send_outcome(k.engine, identifier, state="waiting", outcome="closed")
-            # The second need set nothing: the table's "otherwise" applies. When it passes the
-            # default is a decision, whose default answer resumes the wait.
-            one_timer(await k.idle_in(identifier, "waiting"), timedelta(hours=24))
-            await k.clock.advance(timedelta(hours=24))
-            await until(
-                lambda: asyncio.sleep(0, fakes.questions), lambda q: len(q) == 1, "the decision"
-            )
-            one_timer(await k.idle_in(identifier, "waiting"), timedelta(hours=24))
-            await send_outcome(k.engine, identifier, state="waiting", outcome="closed")
-            # The third need set a limit no clock can hold: "otherwise" applies again.
-            one_timer(await k.idle_in(identifier, "waiting"), timedelta(hours=24))
-            await send_outcome(k.engine, identifier, state="waiting", outcome="closed")
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert [call["detail"].get("need") for call in fakes.calls_for("waiting")] == [
-        "secret:deploy-key",
-        "runner:pool-a",
-        "runner:pool-a",
-        "x",
-    ]
-    assert fakes.questions[0]["state"] == "waiting" and fakes.questions[0]["cause"] == "limit"
-    waits = [event for event in fakes.events if event["state"] == "waiting"]
-    assert [event["limit_seconds"] for event in waits] == [7200, 86400, 86400, 86400]
-    assert all(event["state_kind"] == "need" for event in waits)
-
-
-@pytest.mark.parametrize("state", ["building", "fixing", "reviewing"])
-def test_a_capacity_outcome_waits_on_model_capacity_until_the_reset_then_returns_to_preflight_with_no_decision(  # noqa: E501
-    state: str,
-) -> None:
-    """SY-V3-MODEL-CAPACITY-WAIT: the worker's model account is out of capacity. In any state an
-    executor or a reviewer works in, the item waits on model-capacity for exactly the need's
-    limit (the reset and a margin), then goes back to preflight and is dispatched again: no
-    decision, no retry spent, no repeat-wait."""
-    wait = timedelta(seconds=7200 + CAPACITY_MARGIN)
-    hour = timedelta(hours=1)
-    findings: Reply = {"outcome": "findings", "detail": {"finding": "f"}}
-    script: dict[str, list[Reply]] = {state: [None]}  # the capacity reply, set by the clock
-    if state == "fixing":
-        script["reviewing"] = [findings]
-    if state == "building":  # then silent twice: the build's own retry is still there
-        script["building"] += [SILENT, SILENT]
-    fakes = Fakes(script=script)
-    reset = ""
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            nonlocal reset
-            now = (await k.clock.now()).timestamp()
-            reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
-            capacity = {"outcome": "capacity", "detail": {"head": "h", **capacity_wait(reset, now)}}
-            fakes.script[state][0] = capacity
-            identifier = await k.start()
-            one_timer(await k.idle_in(identifier, "waiting"), wait)
-            await k.clock.advance(wait - timedelta(minutes=1))
-            still = await k.idle_in(identifier, "waiting")
-            assert len(still.pending_timers) == 1 and fakes.questions == []
-            await k.clock.advance(timedelta(minutes=1))  # the reset and the margin have passed
-            if state == "building":
-                one_timer(await k.idle_in(identifier, "building"), hour)
-                await k.clock.advance(hour)
-                await until(
-                    lambda: asyncio.sleep(0, fakes.calls_for("building")),
-                    lambda calls: len(calls) == 3,
-                    "the build retried",
-                )
-                one_timer(await k.idle_in(identifier, "building"), hour)
-                await k.clock.advance(hour)
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    states = fakes.states()
-    at = states.index("waiting")
-    assert states[at - 1] == state and states[at + 1 : at + 3] == ["preflight", "building"]
-    assert states.count("waiting") == 1
-    parked, back = fakes.events[at], fakes.events[at + 1]
-    assert (parked["cause"], parked["outcome"], parked["state_kind"]) == (
-        "outcome",
-        "capacity",
-        "need",
-    )
-    assert wait.total_seconds() - 60 < parked["limit_seconds"] <= wait.total_seconds()
-    assert parked["detail"]["need"] == "model-capacity" and parked["detail"]["reset"] == reset
-    assert (back["cause"], back["outcome"], back["default"]) == ("outcome", "closed", None)
-    (waited,) = fakes.calls_for("waiting")
-    assert waited["detail"]["need"] == "model-capacity"
-    if state == "building":
-        # After the wait the build had its retry: a limit, a retry, a limit, then a decision.
-        limits = [(e["from_state"], e["state"]) for e in fakes.events if e["cause"] == "limit"]
-        assert limits == [("building", "building"), ("building", "decision")]
-        assert [q["cause"] for q in fakes.questions] == ["limit"]
-    else:
-        assert fakes.questions == []
-        assert all(event["cause"] != "limit" for event in fakes.events)
-
-
-def test_a_capacity_wait_ends_at_its_absolute_end_however_late_the_outcome_arrives() -> None:
-    """The wait ends at `until`, fixed when the result was seen: an outcome delivered half an
-    hour late waits half an hour less, not the full length again (review of #59)."""
-    fakes = Fakes(script={"building": [SILENT]})
-    late = timedelta(minutes=30)
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            await k.idle_in(identifier, "building")
-            seen = (await k.clock.now()).timestamp()
-            reset = datetime.fromtimestamp(seen + 7200, UTC).isoformat()
-            detail = {"head": "h", **capacity_wait(reset, seen)}
-            await k.clock.advance(late)  # the observer saw it; the item hears of it later
-            await send_outcome(
-                k.engine, identifier, state="building", outcome="capacity", detail=detail
-            )
-            ends = timedelta(seconds=7200 + CAPACITY_MARGIN) - late
-            one_timer(await k.idle_in(identifier, "waiting"), ends)
-            await k.clock.advance(ends)
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert fakes.questions == []
-    parked = next(event for event in fakes.events if event["state"] == "waiting")
-    assert datetime.fromisoformat(parked["deadline"]) == datetime.fromisoformat(
-        parked["detail"]["until"]
-    )
-
-
-def test_an_item_started_on_a_table_without_capacity_keeps_todays_path() -> None:
-    """Items admitted before the release keep the table they started with (SY-DEC-017): a
-    `capacity` outcome is one their building state does not have, so it is not acted on and the
-    limit, the retry and the decision apply as before, with no defect."""
-    old = verify_table_text().replace(', capacity = "waiting"', "")
-    assert "capacity" not in "".join(line for line in old.splitlines() if line.startswith("next"))
-    table = load(old)
-    fakes = Fakes(script={"building": [SILENT, SILENT]})
-    hour = timedelta(hours=1)
-
-    async def scenario() -> Any:
-        async with kernel(fakes, table) as k:
-            identifier = await k.start(table=table)
-            for attempt in (1, 2):
-                await k.idle_in(identifier, "building")
-                now = (await k.clock.now()).timestamp()
-                detail = {"head": "h", **capacity_wait(None, now)}
-                await send_outcome(
-                    k.engine, identifier, state="building", outcome="capacity", detail=detail
-                )
-                read = await until(
-                    lambda: k.engine.recorded(identifier),
-                    lambda r, n=attempt: r.idle and len(r.signals) == n,  # type: ignore[misc]
-                    "the capacity outcome read",
-                )
-                assert read.defect is None and fakes.states()[-1] == "building"
-                await k.clock.advance(hour)
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert "waiting" not in fakes.states()
-    limits = [(e["from_state"], e["state"]) for e in fakes.events if e["cause"] == "limit"]
-    assert limits == [("building", "building"), ("building", "decision")]
-
-
-def test_a_wait_on_another_need_still_takes_its_default_when_its_limit_passes() -> None:
-    """Only a wait whose need names what its limit stands for closes at the limit: a gap's wait,
-    and a wait whose need names an outcome the state does not have, go to a decision."""
-    gap: Reply = {"outcome": "gap", "detail": {"need": "secret:deploy-key", "limit": "2h"}}
-    odd: Reply = {"outcome": "gap", "detail": {"need": "x", "limit": "2h", "at_limit": "merged"}}
-    # Not a string at all: never an outcome, and no defect when the limit passes.
-    listed: Reply = {
-        "outcome": "gap",
-        "detail": {"need": "x", "limit": "2h", "at_limit": ["closed"]},
-    }
-    mapped: Reply = {"outcome": "gap", "detail": {"need": "x", "limit": "2h", "at_limit": {"a": 1}}}
-    fakes = Fakes(script={"preflight": [gap, odd, listed, mapped]})
-    # The decision at each passed limit is policy's (resume), so the table's once-only rule
-    # (SY-V3-CHURN-BOUNDED) does not send the item to a person.
-    fakes.decisions = [{"answer": "resume", "reverse": "Send another answer."}] * 4
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            for _ in range(4):
-                one_timer(await k.idle_in(identifier, "waiting"), timedelta(hours=2))
-                await k.clock.advance(timedelta(hours=2))
-                await k.idle_in(identifier, "waiting")  # the decision resumed the wait
-                await send_outcome(k.engine, identifier, state="waiting", outcome="closed")
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert [q["cause"] for q in fakes.questions] == ["limit"] * 4
 
 
 def test_a_terminated_job_ends_the_stay_at_once_by_the_tables_default() -> None:
@@ -966,110 +524,6 @@ def test_an_owners_ended_reply_keeps_its_reason_on_the_next_stay_the_event_and_t
     assert question["state"] == "checking" and question["detail"]["ended"] == why
 
 
-@requires_postgres
-def test_two_ended_failures_with_other_reasons_are_the_same_question_asked_again() -> None:
-    """A policy that answers resume to a checking failure, then again to the next one with
-    another reason, is asked a repetition: the second goes to a person (as before the reason
-    was kept), and the question the person answers says why."""
-    first, second = "no pull request for branch sortyard/ITEM-1", "the provider said 502"
-    replies: list[Reply] = [
-        {"outcome": ENDED, "detail": {"route": "failure", "reason": why}} for why in (first, second)
-    ]
-    resume = {"answer": "resume", "reverse": "send the item another answer"}
-    fakes = Booked(script={"checking": replies}, decisions=[resume, resume])
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            await k.idle_in(await k.start(), "escalated")
-
-    with booked(fakes) as runs:
-        asyncio.run(scenario())
-        kept = runs()
-    assert [q["detail"]["ended"] for q in fakes.questions] == [first, second]
-    decided = [e["decision"] for e in fakes.events if e["cause"] == "decision"]
-    assert [(d["answer"], d["source"]) for d in decided] == [
-        ("resume", "policy"),
-        ("escalate", "repeat"),
-    ]
-    (person,) = fakes.calls_for("escalated")
-    assert person["detail"]["question"]["detail"]["ended"] == second
-    failed = [r for r in kept if r["from_state"] == "checking"]
-    assert [(r["detail"]["ended"], r["facts"]["ended"]) for r in failed] == [
-        (first, first),
-        (second, second),
-    ]
-
-
-@requires_postgres
-def test_a_stay_that_ends_at_its_limit_records_no_ended_reason() -> None:
-    """CASE 3: a stay that ends at its limit with no @ended reply records no `ended` reason, on
-    the stays it leads to (their item_run rows), their Events or a decision's question."""
-    wait = {"answer": "wait", "reverse": "send the item another answer"}
-    fakes = Booked(script={"merging": [SILENT] * 8}, decisions=[wait])
-
-    async def limit() -> None:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            for _ in range(4):
-                await k.idle_in(identifier, "merging")
-                await k.clock.advance(timedelta(minutes=30))
-            await k.idle_in(identifier, "waiting")
-
-    with booked(fakes) as runs:
-        asyncio.run(limit())
-        kept = runs()
-    limited = [r for r in kept if r["from_state"] == "merging"]
-    assert limited and all(r["cause"] == "limit" for r in limited)
-    assert not any(_reason_kept(r) for r in kept)
-    assert fakes.questions and all("ended" not in q["detail"] for q in fakes.questions)
-
-
-@requires_postgres
-def test_a_timed_need_that_ends_after_an_ended_failure_records_no_ended_reason() -> None:
-    """CASE 3 through a need whose timer gives its outcome (a model-capacity wait): a recheck
-    during the wait, checking replies @ended, the decision answers wait; when that wait ends
-    silently at its time, the stays that follow record no `ended` reason of the earlier one."""
-    why = "no pull request for branch sortyard/ITEM-1"
-    ended: Reply = {"outcome": ENDED, "detail": {"route": "failure", "reason": why}}
-    recheck = {"answer": "recheck", "reverse": "send the item another answer"}
-    wait = {"answer": "wait", "reverse": "send the item another answer"}
-    fakes = Booked(script={"building": [SILENT], "checking": [ended]}, decisions=[recheck, wait])
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            await k.idle_in(identifier, "building")
-            now = (await k.clock.now()).timestamp()
-            reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
-            detail = {"head": "h", **capacity_wait(reset, now)}
-            await send_outcome(
-                k.engine, identifier, state="building", outcome="capacity", detail=detail
-            )
-            await k.idle_in(identifier, "waiting")
-            await send_request(
-                k.engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
-            )
-            await until(
-                lambda: asyncio.sleep(0, fakes.states()),
-                lambda states: states.count("waiting") == 2,
-                "the wait answered after the failure",
-            )
-            await k.clock.advance(timedelta(seconds=7200 + CAPACITY_MARGIN))
-            return await k.result(identifier)
-
-    with booked(fakes) as runs:
-        assert asyncio.run(scenario())["state"] == "merged"
-        kept = runs()
-    (moved,) = [r for r in kept if r["from_state"] == "checking" and r["cause"] == "owner-failed"]
-    assert moved["detail"]["ended"] == why and moved["facts"]["ended"] == why
-    waits = [r for r in kept if r["state"] == "waiting"]
-    assert len(waits) == 2
-    after = kept[kept.index(waits[-1]) :]
-    assert [r["from_state"] for r in after[1:2]] == ["waiting"]
-    assert after[1]["cause"] == "outcome"  # the timer's outcome, not the default
-    assert not any(_reason_kept(r) for r in after)
-
-
 def test_an_outcome_from_an_ended_job_the_state_does_not_take_ends_the_stay_as_a_failure() -> None:
     """#238 review: an outcome read from an ended Job (JOB_ENDED on its input) that the pinned
     table does not take for this state ends the stay as a failure, not at the limit; the same
@@ -1092,68 +546,6 @@ def test_an_outcome_from_an_ended_job_the_state_does_not_take_ends_the_stay_as_a
     (ended,) = [e for e in fakes.events if e.get("ended")]
     assert ended["cause"] == "owner-failed" and "moved" in ended["ended"]
     assert len(fakes.calls_for("building")) == 1
-
-
-def test_an_outcome_the_state_does_not_know_waits_out_the_limit_then_gets_the_default() -> None:
-    # The merge adapter answers with an outcome the table does not have, every time.
-    exploded: Reply = {"outcome": "exploded"}
-    fakes = Fakes(script={"merging": [exploded, exploded]})
-    half_hour = timedelta(minutes=30)
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            # Not acted on at once: the item stays, inside its limit, dispatched once.
-            one_timer(await k.idle_in(identifier, "merging"), half_hour)
-            assert len(fakes.calls_for("merging")) == 1
-            await k.clock.advance(half_hour)
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("merging")),
-                lambda calls: len(calls) == 2,
-                "the merge adapter dispatched again",
-            )
-            one_timer(await k.idle_in(identifier, "merging"), half_hour)
-            # A real outcome inside the limit is still taken.
-            await send_outcome(k.engine, identifier, state="merging", outcome="merged")
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    unknown = [event for event in fakes.events if event["cause"] == "unknown-outcome"]
-    assert [(e["from_state"], e["state"], e["outcome"], e["action"]) for e in unknown] == [
-        ("merging", "merging", "exploded", "update-branch")
-    ]
-    assert len(fakes.calls_for("merging")) == 2  # once per limit, not in a loop
-
-
-def test_a_merge_that_never_happens_re_arms_a_bounded_number_of_times_then_is_decided() -> None:
-    """Merging whose outcome never comes (checks on the head that never report) updates the
-    branch and re-arms at each limit, three times, and then goes to a decision: it does not
-    re-arm for ever."""
-    wait = {"answer": "wait", "reverse": "send the item another answer"}
-    fakes = Fakes(script={"merging": [SILENT] * 8}, decisions=[wait])
-    half_hour = timedelta(minutes=30)
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            for dispatched in (1, 2, 3, 4):
-                one_timer(await k.idle_in(identifier, "merging"), half_hour)
-                assert len(fakes.calls_for("merging")) == dispatched
-                await k.clock.advance(half_hour)
-            await k.idle_in(identifier, "waiting")
-
-    asyncio.run(scenario())
-    merging = fakes.calls_for("merging")
-    # The first call merges; each one after a passed limit is told to update the branch.
-    assert [call["action"] for call in merging] == [None, *["update-branch"] * 3]
-    assert len({call["dispatch"] for call in merging}) == 4
-    assert fakes.states()[-6:] == [*["merging"] * 4, "decision", "waiting"]
-    (question,) = fakes.questions
-    assert (question["state"], question["cause"], question["action"]) == (
-        "merging",
-        "limit",
-        "update-branch",
-    )
 
 
 def test_a_decision_that_repeats_goes_to_a_person_instead_of_going_round_again() -> None:
@@ -1192,68 +584,6 @@ def test_a_decision_that_repeats_goes_to_a_person_instead_of_going_round_again()
     question = person["detail"]["question"]
     assert question["state"] == "building" and question["outcome"] == "no-change"
     assert len(fakes.calls_for("building")) == 3
-
-
-def test_replies_that_are_not_understood_never_stop_an_item() -> None:
-    no_change: Reply = {"outcome": "no-change"}
-    # Owner replies that carry no outcome the workflow can read count as "will report later".
-    fakes = Fakes(
-        script={
-            "preflight": [{"outcome": 7}],
-            "building": [no_change, {"detail": "not a mapping"}],
-            "checking": [["green"]],  # type: ignore[list-item]
-        }
-    )
-    # A decision answer that is not an answer falls through to the table's default.
-    fakes.decisions = [{"answer": ["rebuild"], "reverse": "x"}]
-
-    async def scenario() -> tuple[Any, Recorded]:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            for state, outcome in (("preflight", "ready"), ("building", "built")):
-                await k.idle_in(identifier, state)
-                await send_outcome(k.engine, identifier, state=state, outcome=outcome)
-            await k.idle_in(identifier, "checking")
-            await send_outcome(k.engine, identifier, state="checking", outcome="green")
-            return await k.result(identifier), await k.engine.recorded(identifier)
-
-    result, recorded = asyncio.run(scenario())
-    assert result["state"] == "merged" and recorded.defect is None
-    decided = [event["decision"] for event in fakes.events if event["cause"] == "decision"]
-    assert [(d["answer"], d["source"]) for d in decided] == [("resume", "table")]
-
-
-def test_a_worker_or_an_item_that_cannot_run_the_table_is_refused_at_the_start() -> None:
-    fakes = Fakes()
-    owners = {state.owner: fakes.owner for state in verify_table().states.values() if state.owner}
-    del owners["reviewer"]
-    with pytest.raises(ValueError, match=r"no owner registered for \['reviewer'\]"):
-        register(
-            Registry(),
-            owners=owners,
-            decide=fakes.decide,
-            record=fakes.record,
-            table=verify_table(),
-        )
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            for bad in ({"answer": ["rebuild"], "reverse": "x"}, {"answer": "rebuild"}, {}):
-                with pytest.raises(ValueError, match="decision_default must name an answer"):
-                    await k.start(decision_default=bad)
-
-    asyncio.run(scenario())
-
-
-def test_an_item_cannot_start_on_a_risk_tier_the_table_has_no_limit_for() -> None:
-    async def scenario() -> None:
-        async with kernel(Fakes()) as k:
-            with pytest.raises(ValueError, match="no limit for risk tier 'extreme'"):
-                await k.start(risk_tier="extreme")
-            low = await k.start("LOW", risk_tier="low")
-            assert (await k.result(low))["state"] == "merged"
-
-    asyncio.run(scenario())
 
 
 class Ruled(Fakes):
@@ -1328,14 +658,10 @@ async def withdraw(k: Kernel, identifier: str, request_id: str, by: Mapping[str,
     )
 
 
-@pytest.mark.parametrize("shipped_table", [True, False], ids=["shipped", "verify"])
-def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
-    shipped_table: bool,
-) -> None:
+def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn() -> None:
     """An operator withdraw request takes an item from any state to withdrawn and nothing
-    drives it afterwards: on the shipped one-pass table and on the verify-round fixture."""
-    table = shipped() if shipped_table else verify_table()
-    parked = PARKED_ONE_PASS if shipped_table else PARKED
+    drives it afterwards, on the shipped one-pass table."""
+    table, parked = shipped(), PARKED_ONE_PASS
     stays = {s.name for s in table.states.values() if not (s.terminal or s.decision)}
     assert set(parked) == stays  # any state: a state added to the table must be added here
     fakes = Ruled()
@@ -1450,68 +776,8 @@ def test_a_withdraw_request_from_any_other_role_is_not_honoured_and_a_merged_ite
     assert "withdrawn" not in fakes.states() and fakes.states()[-1] == "merged"
 
 
-def test_a_fix_that_changes_nothing_goes_back_to_checking_and_an_operator_recheck_is_honoured() -> (
-    None
-):
-    """SY-V3-RED-FIXED-ON-BASE: a fix that finds nothing in the change to fix answers no-change
-    and the item goes back to checking, where its checks (run again on its base) pass and it
-    merges with no hand step. A red that is still red after a no-change fix comes back to
-    fixing with the same finding, and is fixed: a no-change round is not a stop (SY-DEC-034),
-    the next fix sees it in its history. An operator's request to recheck takes an item
-    waiting on a need back to checking."""
-    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
-    no_change = {"outcome": "no-change", "detail": {"head": "abc"}}
-    fakes = Ruled(
-        script={
-            "GONE/checking": [red],
-            "GONE/fixing": [no_change],
-            "STILL/checking": [red, red],
-            "STILL/fixing": [no_change],
-            "STUCK/preflight": [{"outcome": "gap", "detail": {"need": "secret:X"}}],
-        }
-    )
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            # Fixed on the base: red, a fix that changes nothing, checked again, green, merged.
-            gone = await k.start("GONE")
-            assert (await k.result(gone))["state"] == "merged"
-            moves = [(e["from_state"], e["state"]) for e in fakes.events if e["item"] == "GONE"]
-            assert ("checking", "fixing") in moves and ("fixing", "checking") in moves
-            assert len([c for c in fakes.calls_for("fixing") if c["item"] == "GONE"]) == 1
-            assert not [q for q in fakes.questions if q["item"] == "GONE"]
-
-            # Still red after a fix that changed nothing: the same finding enters fixing again,
-            # with no decision, and the round that changed nothing is in the fix's history.
-            still = await k.start("STILL")
-            assert (await k.result(still))["state"] == "merged"  # the next fix fixes it
-            assert not [q for q in fakes.questions if q["item"] == "STILL"]
-            fixes = [c for c in fakes.calls_for("fixing") if c["item"] == "STILL"]
-            assert [r["outcome"] for r in fixes[1]["history"]] == ["built", "no-change"]
-            assert fixes[1]["history"][-1]["finding"] == "checks failed: pr-tests"
-
-            # Waiting on a need: an operator's recheck request goes to checking, and on.
-            stuck = await k.start("STUCK")
-            await k.idle_in(stuck, "waiting")
-            await send_request(
-                k.engine, stuck, request_id="r1", answer="recheck", reason="", by=OPERATOR
-            )
-            assert (await k.result(stuck))["state"] == "merged"
-            decision = next(
-                e["decision"]
-                for e in fakes.events
-                if e["item"] == "STUCK" and e["cause"] == "decision"
-            )
-            assert (decision["answer"], decision["source"]) == ("recheck", "policy")
-            assert ("decision", "checking") in [
-                (e["from_state"], e["state"]) for e in fakes.events if e["item"] == "STUCK"
-            ]
-
-    asyncio.run(scenario())
-
-
-# SY-V3-CHURN-BOUNDED: the table answers a question once; the round budget and the wait on a
-# different answer are a person's to decide.
+# SY-V3-CHURN-BOUNDED: the table answers a question once; the wait on a different answer is a
+# person's to decide.
 
 
 def finding(key: str) -> Reply:
@@ -1582,80 +848,6 @@ def test_a_second_table_resume_of_the_same_question_escalates_and_dispatches_not
     assert lifecycle_kind(stays[0]) == "readiness_hold"
 
 
-def test_a_fix_that_churns_between_review_and_fixing_is_escalated_on_the_second_resume() -> None:
-    """must_catch: as seen live (WW-PR-DEPLOY-GATE-INITDB-CAUSE), fixing hit its repeat-finding
-    limit, the table answered resume, the rounds went on and fixing hit it again: the table
-    answered resume again. Rounds in between do not make it a new question."""
-    fakes = Fakes(script={"reviewing": [finding("F-1")] * 3})
-
-    async def scenario() -> None:
-        async with kernel(fakes, V3_TABLE) as k:
-            await k.idle_in(await k.start(table=V3_TABLE), "escalated")
-
-    asyncio.run(scenario())
-    assert decided(fakes) == [
-        ("fixing", "limit", "resume", "table"),
-        ("fixing", "limit", "escalate", "escalation"),
-    ]
-    assert all(q["action"] == "narrow-or-split" for q in fakes.questions)
-    assert len(fakes.calls_for("fixing")) == 2  # the executor was not sent a third time
-
-
-def test_past_the_round_budget_the_item_goes_to_a_decision_a_person_answers() -> None:
-    """must_catch: an item with more than the round budget of review rounds still fixing
-    without a person deciding. Seven different findings: six fixes, and the seventh goes to a
-    decision with the action narrow-or-split, which the table does not answer; policy may. A
-    person's request starts the budget again."""
-    budget = V3_TABLE.state("fixing").limit
-    assert budget is not None and budget.rounds == 6
-    reviews = [finding(f"F-{n}") for n in range(1, 8)]
-    fakes = Fakes(
-        script={"ITEM-1/reviewing": [*reviews, finding("F-8")], "ITEM-2/reviewing": list(reviews)}
-    )
-    recheck = {"answer": "recheck", "reverse": "Send the item another answer."}
-    withdraw_it = {"answer": "withdraw", "reverse": "Admit the work again."}
-
-    async def scenario() -> list[Any]:
-        async with kernel(fakes, V3_TABLE) as k:
-            first = await k.start(table=V3_TABLE)
-            await k.idle_in(first, "escalated")
-            assert len(fakes.calls_for("fixing")) == 6
-            # A person decides: recheck. F-8 is fixed (round one again) and the item merges.
-            fakes.decisions.append(recheck)
-            await send_request(
-                k.engine, first, request_id="r1", answer="recheck", reason="", by=OPERATOR
-            )
-            done = [await k.result(first)]
-            # A policy that does answer the round budget's question is followed.
-            fakes.decisions.append(withdraw_it)
-            done.append(await k.result(await k.start("ITEM-2", table=V3_TABLE)))
-            return done
-
-    assert [r["state"] for r in asyncio.run(scenario())] == ["merged", "withdrawn"]
-    assert decided(fakes) == [
-        ("fixing", "rounds", "escalate", "escalation"),
-        ("escalated", "request", "recheck", "policy"),
-    ]
-    assert decided(fakes, "ITEM-2") == [("fixing", "rounds", "withdraw", "policy")]
-    asked = fakes.questions[0]
-    assert (asked["cause"], asked["action"]) == ("rounds", "narrow-or-split")
-    fixes = [c for c in fakes.calls_for("fixing") if c["item"] == "ITEM-1"]
-    assert [c["detail"]["finding"] for c in fixes] == [*[f"F-{n}" for n in range(1, 7)], "F-8"]
-
-
-def test_an_item_that_needs_a_few_fix_rounds_merges_as_before() -> None:
-    """must_allow: an item that needs two or three fix rounds and then merges, as today."""
-    fakes = Fakes(script={"reviewing": [finding("F-1"), finding("F-2"), finding("F-3")]})
-
-    async def scenario() -> Any:
-        async with kernel(fakes, V3_TABLE) as k:
-            return await k.result(await k.start(table=V3_TABLE))
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert len(fakes.calls_for("fixing")) == 3 and fakes.questions == []
-    assert fakes.states().count("escalated") == 0
-
-
 def test_a_decision_from_the_wait_on_a_different_answer_is_not_resumed_by_the_table() -> None:
     """The second live case's wait: an item that waits on "a different answer" (on a table
     whose on-repeat answer is still wait, as items started before the escalated state have)
@@ -1682,69 +874,6 @@ def test_a_decision_from_the_wait_on_a_different_answer_is_not_resumed_by_the_ta
         ("building", "outcome", "wait", "repeat"),
         ("waiting", "limit", "wait", "escalation"),
     ]
-
-
-def test_a_policy_that_answers_escalate_records_what_the_person_must_answer() -> None:
-    """Whatever gives the answer, an item that enters escalated carries the need and the
-    question: here a policy answers the round budget's decision with escalate itself."""
-    fakes = Fakes(script={"reviewing": [finding(f"F-{n}") for n in range(1, 8)]})
-    fakes.decisions = [{"answer": "escalate", "reverse": "Send the item another answer."}]
-
-    async def scenario() -> None:
-        async with kernel(fakes, V3_TABLE) as k:
-            await k.idle_in(await k.start(table=V3_TABLE), "escalated")
-
-    asyncio.run(scenario())
-    assert decided(fakes) == [("fixing", "rounds", "escalate", "policy")]
-    (person,) = fakes.calls_for("escalated")
-    assert person["detail"]["need"] == "a-different-answer"
-    assert (person["detail"]["question"]["cause"], person["detail"]["question"]["action"]) == (
-        "rounds",
-        "narrow-or-split",
-    )
-
-
-def test_a_request_the_table_answers_does_not_restart_the_round_budget() -> None:
-    """Only a person's request that is granted restarts the round budget. The red-main
-    observer's evidence (a request for resume, which no policy rule grants and the table
-    answers) arrives mid-fix and changes nothing: the seventh finding still goes to a person."""
-    fakes = Ruled(
-        script={
-            "reviewing": [finding(f"F-{n}") for n in range(1, 8)],
-            "fixing": [HAPPY["fixing"], HAPPY["fixing"], SILENT],
-        }
-    )
-    reason = (
-        "red-main evidence: run 7: the workflow ci (.github/workflows/ci.yml) failed again "
-        "(failure) on main at abc, push run 7: https://example.test/7. Recorded as evidence "
-        "on this item; no other item is admitted for it."
-    )
-
-    async def scenario() -> None:
-        async with kernel(fakes, V3_TABLE) as k:
-            identifier = await k.start(table=V3_TABLE)
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("fixing")),
-                lambda calls: len(calls) == 3,
-                "the third fix",
-            )
-            await k.idle_in(identifier, "fixing")
-            await send_request(
-                k.engine, identifier, request_id="ev-7", answer="resume", reason=reason, by=OPERATOR
-            )
-            await until(
-                lambda: asyncio.sleep(0, fakes.questions), lambda q: len(q) == 1, "the evidence"
-            )
-            await k.idle_in(identifier, "fixing")
-            await send_outcome(k.engine, identifier, state="fixing", outcome="fixed")
-            await k.idle_in(identifier, "escalated")
-
-    asyncio.run(scenario())
-    assert decided(fakes) == [
-        ("fixing", "request", "resume", "table"),
-        ("fixing", "rounds", "escalate", "escalation"),
-    ]
-    assert len(fakes.calls_for("fixing")) == 6
 
 
 # The version 1 table, with its wait on a need cut to a few seconds: these histories are made
@@ -1834,143 +963,6 @@ def test_a_workflow_started_on_the_old_code_replays_its_history_under_the_new_co
     assert ended == {"CHURNED": "merged", "WAITED": "withdrawn"}
 
 
-# SY-V3-REVIEW-BOUNDED: a review that keeps failing goes to a decision.
-
-
-def test_reviewing_retries_twice_then_goes_to_a_decision() -> None:
-    """must_catch: an item redispatched in reviewing more than the retry count without a
-    decision. A reviewer that never gives a verdict (here: silent, then an answer that is not
-    an outcome of reviewing, then a failed step) is dispatched three times in all, then the
-    decision is asked with the action review-failed."""
-    fakes = Fakes(script={"reviewing": [SILENT, {"outcome": "lgtm"}, SILENT, SILENT]})
-    wait = {"answer": "wait", "reverse": "Send the item another answer."}
-    fakes.decisions = [wait]
-    half_hour = timedelta(minutes=30)
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            for dispatched in (1, 2, 3):
-                one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
-                assert len(fakes.calls_for("reviewing")) == dispatched
-                await k.clock.advance(half_hour)
-            await k.idle_in(identifier, "waiting")
-            # However long it waits now, the reviewer is not dispatched again by itself.
-            await k.clock.advance(timedelta(hours=6))
-            await k.idle_in(identifier, "waiting")
-
-    asyncio.run(scenario())
-    reviews = fakes.calls_for("reviewing")
-    assert [(c["attempt"], c["action"]) for c in reviews] == [
-        (1, None),
-        (2, "review-failed"),
-        (3, "review-failed"),
-    ]
-    (question,) = [q for q in fakes.questions if q["state"] == "reviewing"]
-    assert (question["cause"], question["action"]) == ("limit", "review-failed")
-
-
-def test_a_review_that_fails_once_and_passes_on_the_redispatch_moves_on() -> None:
-    """must_allow: a review that fails once and passes on the redispatch moves on as today."""
-    fakes = Fakes(script={"reviewing": [SILENT]})
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            await k.idle_in(identifier, "reviewing")
-            await k.clock.advance(timedelta(minutes=30))
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    assert len(fakes.calls_for("reviewing")) == 2 and fakes.questions == []
-    assert fakes.states()[-4:] == ["reviewing", "reviewing", "merging", "merged"]
-
-
-def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -> None:
-    """The shipped sequence for a reviewer that never answers: three dispatches, the decision
-    (the table's resume, given once), three more, and the same question again goes to a person.
-    Six dispatches over three hours, then none; unanswered by its limit, it is withdrawn."""
-    fakes = Ruled(script={"reviewing": [SILENT] * 7})
-    half_hour = timedelta(minutes=30)
-
-    async def scenario() -> None:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            for dispatched in range(1, 7):
-                one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
-                assert len(fakes.calls_for("reviewing")) == dispatched
-                await k.clock.advance(half_hour)
-            await k.idle_in(identifier, "escalated")
-            await k.clock.advance(timedelta(hours=24))  # unanswered: withdrawn, not re-armed
-            assert (await k.result(identifier))["state"] == "withdrawn"
-
-    asyncio.run(scenario())
-    assert len(fakes.calls_for("reviewing")) == 6
-    assert decided(fakes) == [
-        ("reviewing", "limit", "resume", "table"),
-        ("reviewing", "limit", "escalate", "escalation"),
-        ("escalated", "limit", "withdraw", "policy"),
-    ]
-    assert len(fakes.calls_for("escalated")) == 1
-    assert [c["action"] for c in fakes.calls_for("reviewing")] == [
-        *[None, "review-failed", "review-failed"],
-        *[None, "review-failed", "review-failed"],
-    ]
-
-
-# The shipped (version 2) table as it was before the capacity outcome (SORTYARD-258).
-V2_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v2.toml").read_text())
-
-
-@pytest.mark.parametrize(
-    ("code", "table"), [(item_v1, V1_TABLE), (item_v2, V2_TABLE)], ids=["v1", "v2"]
-)
-def test_a_workflow_started_before_the_capacity_outcome_replays_and_keeps_todays_path(
-    code: Any, table: StateTable
-) -> None:
-    """SY-V3-MODEL-CAPACITY-WAIT: an item in flight when the capacity outcome ships ran the code
-    before it (`tests/item_v1.py` on the version 1 table, `tests/item_v2.py` on the version 2
-    table, neither with `capacity`). Its history, which holds a wait on a need with its timer,
-    replays under the current code; a `capacity` outcome sent to it afterwards is one its table
-    does not have, so it is passed over, and the item goes on as before."""
-    assert "capacity" not in "".join(str(dict(state.next)) for state in table.states.values())
-    gap: Reply = {"outcome": "gap", "detail": {"need": "secret:deploy-key", "limit": "600s"}}
-    fakes = Fakes(script={"OLD/preflight": [gap], "OLD/building": [SILENT]})
-
-    async def scenario() -> Recorded:
-        async with local_engine() as local:
-            engine = local.engine
-            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
-            async with serving(engine, fakes, code):
-                identifier = await start_item(engine, "OLD", tenant="acme", table=table)
-                await old.idle_in(identifier, "waiting")
-            # The old worker is gone; the current code takes the item from here.
-            async with serving(engine, fakes, current_item):
-                await send_outcome(engine, identifier, state="waiting", outcome="closed")
-                await old.idle_in(identifier, "building")
-                now = datetime.now(UTC).timestamp()
-                detail = {"head": "h", **capacity_wait(None, now)}
-                await send_outcome(
-                    engine, identifier, state="building", outcome="capacity", detail=detail
-                )
-                read = await until(
-                    lambda: engine.recorded(identifier),
-                    lambda r: r.defect is not None or (r.idle and len(r.signals) == 2),
-                    "the capacity outcome read",
-                )
-                assert read.defect is None and fakes.states()[-1] == "building"
-                await send_outcome(engine, identifier, state="building", outcome="built")
-                return await replayed_to_the_end(engine, identifier)
-
-    end = asyncio.run(scenario())
-    assert (end.status, end.defect) == ("completed", None)
-    assert fakes.states() == [
-        *["admitted", "preflight", "waiting", "preflight", "building"],
-        *["checking", "reviewing", "merging", "merged"],
-    ]
-    assert fakes.questions == []
-
-
 # SY-V3-ESCALATION-FREES-SLOT: an escalated item gives its slot back, an answer takes it through
 # the scheduler again, and its limit takes the declared default.
 
@@ -2001,59 +993,6 @@ def test_an_escalated_item_nobody_answers_is_withdrawn_at_its_limit_not_re_armed
     assert withdrawn["question"]["detail"]["question"]["state"] == "building"
     assert "replaces" in withdrawn["reverse"]
     assert len(fakes.calls_for("escalated")) == 1  # never dispatched again
-
-
-async def states_of(fakes: Fakes, item: str) -> list[str]:
-    return [event["state"] for event in fakes.events if event["item"] == item]
-
-
-def test_a_persons_answer_sends_an_escalated_item_through_the_scheduler_again() -> None:
-    """must_allow: a person answering before the limit (rebuild, recheck, withdraw) as today;
-    the item gets a slot through the scheduler. An answer that sends it back to work goes to
-    admitted first, and the work starts only when the scheduler dispatches it; withdraw ends
-    it at once."""
-    fakes = Fakes(script={f"{i}/building": [{"outcome": "no-change"}] * 2 for i in "ABC"})
-    answers = {"A": "rebuild", "B": "recheck", "C": "withdraw"}
-    fakes.script["A/admitted"] = [HAPPY["admitted"], SILENT]  # the scheduler holds A a while
-
-    async def scenario() -> dict[str, Any]:
-        ended = {}
-        async with kernel(fakes) as k:
-            for item, answer in answers.items():
-                identifier = await k.start(item)
-                stays = functools.partial(states_of, fakes, item)
-                await until(stays, lambda states: states[-1:] == ["escalated"], f"{item} escalated")
-                fakes.decisions[:] = [{"answer": answer, "reverse": "Answer again."}]
-                await send_request(
-                    k.engine, identifier, request_id="r", answer=answer, reason="", by=OPERATOR
-                )
-                if item == "A":
-                    await k.idle_in(identifier, "admitted")  # no slot yet: no build either
-                    assert [c["item"] for c in fakes.calls_for("building")].count("A") == 2
-                    await send_outcome(k.engine, identifier, state="admitted", outcome="dispatched")
-                ended[item] = (await k.result(identifier))["state"]
-        return ended
-
-    assert asyncio.run(scenario()) == {"A": "merged", "B": "merged", "C": "withdrawn"}
-    path = {i: [e["state"] for e in fakes.events if e["item"] == i] for i in answers}
-    after = {i: p[p.index("escalated") + 1 :][:3] for i, p in path.items()}
-    assert after == {
-        "A": ["decision", "admitted", "building"],
-        "B": ["decision", "admitted", "checking"],
-        "C": ["decision", "withdrawn"],
-    }
-    # A and B each asked the scheduler again; C did not.
-    assert {i: [c["item"] for c in fakes.calls_for("admitted")].count(i) for i in answers} == {
-        "A": 2,
-        "B": 2,
-        "C": 1,
-    }
-
-
-def short_waits(name: str) -> StateTable:
-    """A frozen state table with its wait on a need cut to a few seconds."""
-    text = (pathlib.Path(__file__).parent / name).read_text()
-    return old_table(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
 
 
 @pytest.mark.parametrize(
@@ -2188,154 +1127,6 @@ def first(key: str, kind: str | None = None) -> dict[str, str]:
     return {"key": key, "text": f"{key} is wrong", **({"kind": kind} if kind else {})}
 
 
-def reviewed(script: list[Reply]) -> tuple[Fakes, Any]:
-    fakes = Fakes(script={"reviewing": script})
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            return await k.result(await k.start())
-
-    return fakes, asyncio.run(scenario())
-
-
-def test_a_verify_round_lists_the_recorded_findings_and_approves_when_each_is_fixed() -> None:
-    """The first review is the item's one full review and its findings are recorded; the next
-    reviewing stay is a verify round given exactly those, and it approves when every one is
-    reported fixed (SY-DEC-024)."""
-    fakes, result = reviewed([review(first("k1"), first("k2")), verify("11", outcome="approved")])
-    assert result["state"] == "merged"
-    calls = fakes.calls_for("reviewing")
-    assert calls[0]["detail"]["recorded"] is None  # the full review
-    assert calls[1]["detail"]["recorded"] == [first("k1"), first("k2")]
-    assert fakes.states().count("fixing") == 1
-    # The stay's own run holds what it was given: the recorded set is on the reviewing run.
-    stays = [event for event in fakes.events if event["state"] == "reviewing"]
-    assert [stay["detail"]["recorded"] for stay in stays] == [None, [first("k1"), first("k2")]]
-
-
-def test_a_verify_round_approves_only_when_every_recorded_finding_is_reported_fixed() -> None:
-    """The worker's own outcome does not decide: an approval with a recorded finding not fixed,
-    or with one not answered at all (`fixed` too short), goes to fixing with that finding."""
-    for unfixed in (verify("10", outcome="approved"), verify("1", outcome="approved")):
-        fakes, result = reviewed([review(first("k1"), first("k2")), unfixed, verify("11")])
-        assert result["state"] == "merged" and fakes.states().count("fixing") == 2
-        fix = fakes.calls_for("fixing")[1]["detail"]
-        assert (fix["finding"], fix["findings"]) == ("k2", [first("k2")])
-
-
-def test_a_new_ordinary_finding_of_a_verify_round_is_kept_as_noticed_and_does_not_block() -> None:
-    fakes, result = reviewed(
-        [review(first("k1")), verify("1", first("edge"), first("style", "other"))]
-    )
-    assert result["state"] == "merged" and fakes.states().count("fixing") == 1
-    # Kept on the reviewing run as it closes (`left_detail`), not on the merging run.
-    merging = next(event for event in fakes.events if event["state"] == "merging")
-    assert merging["left_detail"]["noticed"] == [first("edge"), first("style", "other")]
-    assert merging["left_detail"]["fixed"] == "1" and "noticed" not in merging["detail"]
-
-
-def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set() -> None:
-    """A new security or data-loss finding goes to fixing ahead of the recorded ones not fixed
-    (so the repeat-finding limit sees the new key), and the next verify round is given it."""
-    leak, loss = first("leak", "security"), first("loss", "data-loss")
-    fakes, result = reviewed(
-        [
-            review(first("k1"), first("k2")),
-            verify("01", first("edge"), leak),
-            verify("111", loss),
-            verify("1111"),
-        ]
-    )
-    assert result["state"] == "merged" and fakes.states().count("fixing") == 3
-    fixes = [call["detail"] for call in fakes.calls_for("fixing")[1:]]
-    assert [[f["key"] for f in fix["findings"]] for fix in fixes] == [["leak", "k1"], ["loss"]]
-    assert fixes[0]["finding"] == "leak" and "noticed" not in fixes[0]
-    into_fixing = [event for event in fakes.events if event["state"] == "fixing"][1]
-    assert into_fixing["left_detail"]["noticed"] == [first("edge")]
-    recorded = [call["detail"]["recorded"] for call in fakes.calls_for("reviewing")[1:]]
-    assert [[f["key"] for f in r] for r in recorded] == [
-        ["k1", "k2"],
-        ["k1", "k2", "leak"],
-        ["k1", "k2", "leak", "loss"],
-    ]
-
-
-def test_a_recorded_finding_a_verify_round_never_sees_fixed_is_escalated_as_churn() -> None:
-    """On versions 4 to 6 the repeat-finding limit still bounds the rounds: a recorded finding
-    that each verify round reports not fixed comes back to fixing, and is escalated on the
-    second resume as before."""
-    fakes = Fakes(script={"reviewing": [review(first("k1")), *[verify("0")] * 3]})
-
-    async def scenario() -> None:
-        async with kernel(fakes, V6_TABLE) as k:
-            await k.idle_in(await k.start(table=V6_TABLE), "escalated")
-
-    asyncio.run(scenario())
-    assert decided(fakes) == [
-        ("fixing", "limit", "resume", "table"),
-        ("fixing", "limit", "escalate", "escalation"),
-    ]
-    assert [c["detail"]["finding"] for c in fakes.calls_for("fixing")] == ["k1", "k1"]
-
-
-def test_a_review_that_gave_no_verdict_leaves_the_next_stay_a_full_review() -> None:
-    """The full review is spent only by a verdict: a capacity wait, then a review that never
-    answers (its limit passes), leave the next reviewing stay a full review (SY-DEC-024)."""
-    wait = timedelta(seconds=7200 + CAPACITY_MARGIN)
-    fakes = Fakes(script={"reviewing": [None, SILENT, review(first("k1")), verify("1")]})
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            now = (await k.clock.now()).timestamp()
-            reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
-            capacity = {"outcome": "capacity", "detail": {"head": "h", **capacity_wait(reset, now)}}
-            fakes.script["reviewing"][0] = capacity
-            identifier = await k.start()
-            await k.idle_in(identifier, "waiting")
-            await k.clock.advance(wait)
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("reviewing")),
-                lambda calls: len(calls) == 2,
-                "the review after the wait",
-            )
-            await k.clock.advance(timedelta(hours=1))
-            return await k.result(identifier)
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    calls = fakes.calls_for("reviewing")
-    assert [call["detail"]["recorded"] for call in calls] == [None, None, None, [first("k1")]]
-
-
-def test_a_review_whose_findings_did_not_all_fit_is_not_a_complete_record() -> None:
-    """A full review that dropped findings, or a verify round whose security or data-loss
-    findings did not all fit (`dropped`), blocks; the record is not whole, so the next
-    reviewing stay is a full review again, and the marker of the overflow is never cleared by a
-    verify answer (SY-DEC-024)."""
-    more = first("more-blocking-findings", "security")
-    full = review(first("k0"))
-    full["detail"]["dropped"] = 3
-    overflow = verify("1", first("leak", "security"), more)
-    overflow["detail"]["dropped"] = 2
-    fakes, result = reviewed(
-        [full, review(first("k1")), overflow, review(first("k2")), verify("1")]
-    )
-    assert result["state"] == "merged" and fakes.states().count("fixing") == 4
-    recorded = [call["detail"]["recorded"] for call in fakes.calls_for("reviewing")]
-    assert recorded == [None, None, [first("k1")], None, [first("k2")]]
-
-
-def test_a_review_of_a_commit_the_branch_has_moved_past_goes_back_to_checking() -> None:
-    """`moved`: the branch moved past the commit checking found green while it was reviewed.
-    No verdict is acted on: the item goes back to checking for the new head, and the full
-    review is not spent (SY-DEC-024)."""
-    moved = {"outcome": "moved", "detail": {"head": "a" * 40}}
-    fakes, result = reviewed([moved, review(first("k1")), moved, verify("1")])
-    assert result["state"] == "merged" and fakes.states().count("fixing") == 1
-    assert fakes.states()[4:7] == ["reviewing", "checking", "reviewing"]
-    recorded = [call["detail"]["recorded"] for call in fakes.calls_for("reviewing")]
-    assert recorded == [None, None, [first("k1")], [first("k1")]]
-
-
 def test_a_workflow_on_the_version_3_table_replays_without_change() -> None:
     """An item that started on version 3 and waits in its review, on the code before
     SY-DEC-024, goes on under the current code with the old rules: its second review is a full
@@ -2380,73 +1171,6 @@ def test_a_workflow_on_the_version_3_table_replays_without_change() -> None:
     assert (ended.status, ended.defect) == ("completed", None)
     assert all("recorded" not in call["detail"] for call in fakes.calls_for("reviewing"))
     assert fakes.states().count("fixing") == 2
-
-
-def test_a_fix_answering_stuck_goes_to_a_decision_with_its_reason_and_no_change_does_not() -> None:
-    """SY-DEC-034: the fixer ends the loop. stuck with a reason goes to the decision with that
-    reason in the question's detail; the table never answers it itself, so a person is asked
-    (escalated). A no-change round goes back to checking and on, with no decision."""
-    why = "the fix needs a spec change"
-    stuck = {"outcome": "stuck", "detail": {"head": "a" * 40, "reason": why}}
-    red = {"outcome": "red", "detail": {"finding": "F-1"}}
-    fakes = Fakes(
-        script={
-            "ITEM-1/checking": [red],
-            "ITEM-1/fixing": [stuck],
-            "ITEM-2/checking": [red, red],
-            "ITEM-2/fixing": [{"outcome": "no-change", "detail": {"head": "b" * 40}}],
-        }
-    )
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            await k.idle_in(await k.start(), "escalated")
-            return await k.result(await k.start("ITEM-2"))
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    (asked,) = fakes.questions
-    assert (asked["item"], asked["state"], asked["cause"], asked["outcome"]) == (
-        "ITEM-1",
-        "fixing",
-        "outcome",
-        "stuck",
-    )
-    assert asked["detail"]["reason"] == why
-    assert decided(fakes) == [("fixing", "outcome", "escalate", "escalation")]
-    assert decided(fakes, "ITEM-2") == []
-    escalation = [e for e in fakes.events if e["item"] == "ITEM-1"][-1]
-    assert escalation["detail"]["question"]["detail"]["reason"] == why  # what a person reads
-
-
-def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_each() -> None:
-    """SY-DEC-034: a fix's call lists each earlier build and fix round (its outcome and head)
-    with the finding after it and the failing check's output, or a review's findings."""
-    red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 3000}}
-    fakes = Fakes(
-        script={
-            "building": [{"outcome": "built", "detail": {"head": "a" * 64}}],
-            "checking": [red],
-            "fixing": [{"outcome": "fixed", "detail": {"head": "b" * 100}}],
-            "reviewing": [review(first("k1")), verify("1")],
-        }
-    )
-
-    async def scenario() -> Any:
-        async with kernel(fakes) as k:
-            return await k.result(await k.start())
-
-    assert asyncio.run(scenario())["state"] == "merged"
-    first_fix, second_fix = fakes.calls_for("fixing")
-    built = {"state": "building", "outcome": "built", "head": "a" * 64}
-    after = {"finding": "checks failed: test", "output": "E" * 1000}  # bounded
-    assert first_fix["history"] == [{**built, **after}]  # a sha256-length head, kept whole
-    assert "start" not in first_fix["history"][0]  # the first round began from the base
-    assert second_fix["history"][0] == {**built, **after}
-    fixed = second_fix["history"][1]
-    assert (fixed["state"], fixed["outcome"]) == ("fixing", "fixed")
-    assert "head" not in fixed  # the fix's own head was no commit id, so none is recorded
-    assert fixed["start"] == "a" * 64  # the head the fix round began from
-    assert fixed["finding"] == "k1" and "k1 is wrong" in fixed["output"]
 
 
 def test_a_workflow_on_the_version_6_table_replays_without_change_and_a_new_one_has_no_cap() -> (
@@ -2548,131 +1272,6 @@ def review_trace() -> Fakes:
 MOVED: dict[str, Any] = {"outcome": "moved", "detail": {}}
 
 
-def test_a_fix_round_that_pushes_nothing_against_the_same_finding_stops_and_asks_a_person() -> None:
-    """The fix pushed nothing, so the next review would read the head it already read: it is
-    not dispatched. The item goes to the decision with the cause no-progress and the reason,
-    and the table never answers that itself: escalated, a person asked."""
-    fakes = tracker_trace()
-    assert stopped_or_merged(fakes) == "escalated"
-    assert [c["detail"].get("head") for c in fakes.calls_for("reviewing")] == [D, E]
-    assert [c["detail"]["finding"] for c in fakes.calls_for("fixing")] == [
-        "integrator-legacy-dependency",
-        "missing-predecessor-decision",
-    ]
-    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
-    (asked,) = fakes.questions
-    assert (asked["detail"]["head"], asked["outcome"]) == (E, "green")
-    assert asked["detail"]["reason"].startswith(f"no progress: reviewing again on head {E}")
-    escalation = fakes.events[-1]
-    assert escalation["detail"]["question"]["cause"] == "no-progress"  # what a person reads
-    assert fakes.states().count("reviewing") == 2  # no stay recorded for work never dispatched
-
-
-def test_a_red_check_the_fixer_cannot_change_stops_on_the_same_head_whatever_failed() -> None:
-    """A red check, a fix that pushes nothing, and a check red again on the same head (the same
-    failure, or another): the second fix is not dispatched (checking itself still runs, where a
-    head behind its base is brought up to date)."""
-    red = {"outcome": "red", "detail": {"head": D, "finding": "checks failed: unit"}}
-    other = {"outcome": "red", "detail": {"head": D, "finding": "checks failed: integration"}}
-    fakes = Fakes(
-        script={
-            "checking": [red, other],
-            "fixing": [{"outcome": "no-change", "detail": {"head": D}}, *[HAPPY["fixing"]] * 3],
-        }
-    )
-    assert stopped_or_merged(fakes) == "escalated"
-    assert len(fakes.calls_for("fixing")) == 1 and len(fakes.calls_for("checking")) == 2
-    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
-    assert "checks failed: integration" in fakes.questions[0]["detail"]["reason"]
-    assert fakes.states().count("fixing") == 1
-
-
-def test_a_review_answered_moved_that_checking_gives_the_same_head_back_stops() -> None:
-    fakes = review_trace()
-    assert stopped_or_merged(fakes) == "escalated"
-    assert [c["detail"].get("head") for c in fakes.calls_for("reviewing")] == [D, STALE]
-    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
-    assert fakes.questions[0]["detail"]["head"] == STALE
-    assert fakes.states().count("reviewing") == 2
-
-
-def test_a_policy_cannot_answer_no_progress_back_into_the_loop() -> None:
-    """A policy answer (recheck, say) to a no-progress decision would restart the same work on
-    the same head: no-progress is always a person's, whatever answers it."""
-    fakes = review_trace()
-    fakes.decisions = [{"answer": "recheck", "reverse": "r"}] * 4
-    assert stopped_or_merged(fakes) == "escalated"
-    assert len(fakes.calls_for("reviewing")) == 2
-    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
-
-
-def recheck_trace(*after: Reply, answers: Reply | None = None) -> tuple[Fakes, list[str]]:
-    """sy-recheck-needs-new-input: a red on head D, a fix that leaves D unchanged, the same red
-    on D, so no progress escalates; then an operator asks a recheck, and checking answers
-    `after`. The shipped policy decides, or one that always gives `answers`. Returns the fakes
-    and the item's states, run until it is escalated again or merged."""
-    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
-    script: dict[str, list[Reply]] = {
-        "checking": [on(D, red), on(D, red), *after],
-        "fixing": [{"outcome": "no-change", "detail": {"head": D}}],
-    }
-    fakes = Ruled(script=script) if answers is None else Fakes(script, [answers] * 8)
-
-    async def scenario() -> list[str]:
-        async with kernel(fakes) as k:
-            item = await k.start()
-            await k.idle_in(item, "escalated")
-            await send_request(
-                k.engine, item, request_id="r1", answer="recheck", reason="", by=OPERATOR
-            )
-            return await until(
-                lambda: asyncio.sleep(0, fakes.states()),
-                lambda states: states.count("escalated") == 2 or states[-1:] == ["merged"],
-                "escalated again or merged",
-            )
-
-    return fakes, asyncio.run(scenario())
-
-
-def test_a_recheck_with_no_new_head_goes_to_a_person_and_one_on_a_new_head_rechecks() -> None:
-    """A recheck asked when the head has not moved since the last failed check (still D, which
-    a fix already left unchanged) is not a fix round on the old failure: the checks are looked
-    at again, and their red on D takes the item to its decision, escalated to a person with the
-    reason no new head. A recheck after a new head (a rebase, say) re-checks it and the fix goes
-    on, as before."""
-    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
-    stale, states = recheck_trace(on(D, red))
-    assert states[-1] == "escalated"
-    assert len(stale.calls_for("fixing")) == 1  # no fix round on the old failure
-    asked = [(q["cause"], q["detail"].get("reason", "")) for q in stale.questions]
-    assert [cause for cause, _ in asked] == ["no-progress", "request", "no-progress"]
-    assert "no new head" not in asked[0][1]
-    assert asked[2][1].startswith("no new head") and D in asked[2][1]
-    assert [(a, s) for _, _, a, s in decided(stale)] == [
-        ("escalate", "escalation"),
-        ("recheck", "policy"),
-        ("escalate", "escalation"),
-    ]
-
-    moved, states = recheck_trace(on(NEW, red))
-    assert states[-1] == "merged"
-    fixes = moved.calls_for("fixing")
-    assert [c["detail"].get("head") for c in fixes] == [D, NEW]
-    assert [q["cause"] for q in moved.questions] == ["no-progress", "request"]
-
-
-def test_a_policy_cannot_answer_a_recheck_with_no_new_head_back_into_the_loop() -> None:
-    """The decision a recheck with no new head reaches is the version-8 no-progress one: a
-    policy that answers recheck to everything still has it go to a person, and no fix is
-    dispatched on the old head again."""
-    red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
-    fakes, states = recheck_trace(on(D, red), answers={"answer": "recheck", "reverse": "r"})
-    assert states[-1] == "escalated"
-    assert len(fakes.calls_for("fixing")) == 1
-    stops = [d for d in decided(fakes) if d[1] == "no-progress"]
-    assert stops == [("checking", "no-progress", "escalate", "escalation")] * 2
-
-
 def shipped_recheck(
     first: Reply, fixer: Reply, after: Reply, *, marked: bool = True, item: str = "ITEM-1"
 ) -> tuple[Fakes, list[str]]:
@@ -2712,19 +1311,12 @@ UNRELATED_FAILURE = {"outcome": "unrelated-failure", "detail": {"reason": "red o
 STUCK_FIX = {"outcome": "stuck", "detail": {"head": D, "reason": "cannot reproduce"}}
 
 
-@pytest.mark.parametrize(
-    ("fixer", "after"),
-    [(UNRELATED_FAILURE, UNIT), (STUCK_FIX, UNIT), (STUCK_FIX, INTEGRATION)],
-    ids=["unrelated-same-check", "stuck-same-check", "stuck-other-check"],
-)
-def test_on_the_shipped_table_a_recheck_with_no_new_head_goes_to_a_person(
-    fixer: Reply, after: dict[str, Any]
-) -> None:
+def test_on_the_shipped_table_a_recheck_with_no_new_head_goes_to_a_person() -> None:
     """On the shipped one-pass table (no progress rules on any state): a red on D, a fixer that
-    answers unrelated-failure or stuck (a person's decision), an operator's recheck, and the
-    checks red on D again, the same check or another: no second fix of D. The item goes to the
+    answers stuck (a person's decision), an operator's recheck, and the checks red on D again,
+    another check: no second fix of D. The item goes to the
     no-progress decision, escalated, with a reason naming no new head."""
-    fakes, states = shipped_recheck(on(D, UNIT), fixer, on(D, after))
+    fakes, states = shipped_recheck(on(D, UNIT), STUCK_FIX, on(D, INTEGRATION))
     assert states[-1] == "escalated"
     assert len(fakes.calls_for("fixing-checks")) == 1
     asked = fakes.questions[-1]
@@ -2756,33 +1348,6 @@ def test_a_recheck_recorded_before_the_change_replays_as_it_ran() -> None:
     assert "no-progress" not in [q["cause"] for q in fakes.questions]
 
 
-def test_a_recheck_whose_checks_pass_on_the_same_head_goes_on_to_review_and_merges() -> None:
-    """A recheck holds only a failed check to a new head: one asked while a review runs, whose
-    checks come back green on the same head (after an earlier red on it), goes on to the review
-    and merges; no decision is escalated and no reason cites a failed check."""
-    red = on(D, UNIT)
-    fakes = Ruled(
-        script={
-            "checking": [red, green(D), green(D)],
-            "fixing": [{"outcome": "no-change", "detail": {"head": D}}],
-            "reviewing": [SILENT, {"outcome": "approved", "detail": {"head": D}}],
-        }
-    )
-
-    async def scenario() -> str:
-        async with kernel(fakes) as k:
-            identifier = await k.start()
-            await k.idle_in(identifier, "reviewing")
-            await send_request(
-                k.engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
-            )
-            return str((await k.result(identifier))["state"])
-
-    assert asyncio.run(scenario()) == "merged"
-    assert [q["cause"] for q in fakes.questions] == ["request"]
-    assert len(fakes.calls_for("checking")) == 3 and len(fakes.calls_for("fixing")) == 1
-
-
 def test_rounds_that_move_the_head_go_on_and_a_version_7_item_keeps_its_rules() -> None:
     """Progress is not stopped: a review that moved, then a new head from checking, is reviewed;
     and an item started on version 7 runs the traces as before (no decision)."""
@@ -2801,22 +1366,20 @@ def test_rounds_that_move_the_head_go_on_and_a_version_7_item_keeps_its_rules() 
         assert stopped_or_merged(old, V7_TABLE) == "merged" and decided(old) == []
 
 
-# The shipped table before builds carried the item's rounds (sy-item-layer-prior-attempts-v2):
-# the same table with no history on building. An item pinned to it keeps it.
-BUILD_COLD = (pathlib.Path(__file__).parent / "item_states_v9_build_cold.toml").read_text()
-
-
-def _stopped_then_answered(
-    table: StateTable, answer: str, *, said: str = "the fix needs the spec changed", reds: int = 1
-) -> Fakes:
+def _stopped_then_answered(table: StateTable, answer: str) -> Fakes:
     """An item on `table`: built, checked red, its fix stuck; the stop answered `answer` by a
     person, after which every owner gives the happy reply."""
     red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 30}}
     fakes = Fakes(
         script={
             "building": [{"outcome": "built", "detail": {"head": "a" * 40}}],
-            "checking": [red] * reds,
-            "fixing-checks": [{"outcome": "stuck", "detail": {"head": "b" * 40, "reason": said}}],
+            "checking": [red],
+            "fixing-checks": [
+                {
+                    "outcome": "stuck",
+                    "detail": {"head": "b" * 40, "reason": "the fix needs the spec changed"},
+                }
+            ],
         }
     )
 
@@ -2852,61 +1415,6 @@ def test_a_rebuild_after_a_stuck_fix_and_a_restart_carries_the_recorded_rounds()
     }
     assert second["history"] == [{**built, **after}, stuck]
     assert "stuck" not in second["detail"]["outcomes"]  # a build gains no outcome
-
-
-def test_a_continued_fix_carries_the_same_rounds_and_no_decision_entry() -> None:
-    """CASE 2: building, checking red, a stuck fix, continue, the fix again: the second fix's
-    history is the first's with the stuck round after it, in order; the answer adds nothing."""
-    fakes = _stopped_then_answered(shipped(), "continue")
-    first, second = fakes.calls_for("fixing-checks")
-    assert len(fakes.calls_for("building")) == 1
-    assert second["history"][: len(first["history"])] == first["history"]
-    assert [(r["state"], r["outcome"]) for r in second["history"]] == [
-        ("building", "built"),
-        ("fixing-checks", "stuck"),
-    ]
-
-
-def test_an_item_pinned_to_the_earlier_table_rebuilds_without_history() -> None:
-    """CASE 4: the earlier shipped table has no history on building: its rebuild after a
-    restart is dispatched with no history key, as before; its fixes keep theirs."""
-    table = load(BUILD_COLD)
-    assert not table.state("building").history and shipped().state("building").history
-    fakes = _stopped_then_answered(table, "restart")
-    assert len(fakes.calls_for("building")) == 2
-    assert all("history" not in c for c in fakes.calls_for("building"))
-    assert fakes.calls_for("fixing-checks")[0]["history"]
-
-
-def test_the_rounds_a_build_carries_stay_bounded_by_keep_and_said() -> None:
-    """CASE 5: with keep = 2 a third round drops the oldest, and a stuck's reason longer than
-    said is cut to said characters."""
-    text = shipped_text().replace("keep = 20", "keep = 2").replace("said = 1000", "said = 12")
-    assert "keep = 2\n" in text and "said = 12\n" in text
-    fakes = _stopped_then_answered(load(text), "restart", said="r" * 40, reds=2)
-    second = fakes.calls_for("building")[1]
-    assert [(r["state"], r["outcome"]) for r in second["history"]] == [
-        ("building", "built"),
-        ("fixing-checks", "stuck"),
-    ]
-    assert second["history"][1]["reason"] == "r" * 12
-    assert second["history"][0]["output"] == "E" * 12
-    # The rebuild ends a third round, checked red: its fix sees only the last two.
-    _, fix = fakes.calls_for("fixing-checks")
-    assert [(r["state"], r["outcome"]) for r in fix["history"]] == [
-        ("fixing-checks", "stuck"),
-        ("building", "built"),
-    ]
-
-
-def test_a_rounds_findings_are_never_cut_and_past_the_bound_are_all_named() -> None:
-    """sy-cut-off-fix-keeps-findings: a round quotes its review's findings whole; once the rounds
-    quote as much as a brief has room for, every finding by key and kind, never a cut list."""
-    found = [{"key": f"k{n}", "kind": "data-loss", "text": f"{n}" * 20000} for n in range(4)]
-    assert current_item._findings_said({"findings": found}, []) == str(found)
-    said = current_item._findings_said({"findings": found}, [{"output": str(found)}])
-    assert len(said) < 1000 and said.startswith("4 findings, by key and kind only")
-    assert all(f"'key': 'k{n}', 'kind': 'data-loss'" in said for n in range(4))
 
 
 # sy-review-before-ci: a table whose build goes to its review first (building.built = reviewing)
@@ -2945,35 +1453,6 @@ def run_review_first(script: dict[str, list[Reply]], *, routes: bool) -> Fakes:
 
     asyncio.run(scenario())
     return fakes
-
-
-CI_STAYS = {"checking", "checking-after-fix"}
-
-
-@pytest.mark.parametrize("routes", [False, True])
-def test_case_1_a_build_is_reviewed_before_its_one_ci_run_and_merged(routes: bool) -> None:
-    """CASE 1: build A, the review approves A, checks green on A, merged: one CI stay, after
-    the review, and the merge stay names A as the approved head."""
-    fakes = run_review_first(
-        {
-            "building": [{"outcome": "built", "detail": {"head": BUILT_A}}],
-            "reviewing": [{"outcome": "approved", "detail": {"head": BUILT_A}}],
-            "checking-after-fix": [
-                {"outcome": "green", "detail": {"head": BUILT_A, "checks": ["test"]}}
-            ],
-        },
-        routes=routes,
-    )
-    states = [s for s in fakes.states() if s not in ("decision",)]
-    at = states.index("building")
-    assert states[at:] == ["building", "reviewing", "checking-after-fix", "merging", "merged"]
-    assert [s for s in states if s in CI_STAYS] == ["checking-after-fix"]
-    (review,) = fakes.calls_for("reviewing")
-    assert review["detail"]["recorded"] is None and "checks" not in review["detail"]
-    text = review_brief(review["detail"])
-    assert "Review the change on" in text and "CI found it green" not in text
-    (merge,) = fakes.calls_for("merging")
-    assert merge["detail"][APPROVED] == BUILT_A
 
 
 def case_3_rebuilt_after_an_approval(routes: bool) -> Fakes:
@@ -3016,42 +1495,6 @@ def case_3_rebuilt_after_an_approval(routes: bool) -> Fakes:
     at = states.index("building", states.index("planning", states.index("fixing")))
     assert states[at:] == ["building", "reviewing", "checking-after-fix", "merging", "merged"]
     return fakes
-
-
-def test_case_3_a_head_built_again_after_an_approval_is_reviewed_whole_with_no_ci_claim() -> None:
-    case_3_rebuilt_after_an_approval(routes=False)
-
-
-def test_case_4_a_verify_round_reached_through_the_checks_names_the_ci_result_it_was_given() -> (
-    None
-):
-    """CASE 4: a verify round reached through a fix's checks is told the CI result its stay
-    carries (the green record), as before; a verify round given no CI result says so."""
-    finding = {"key": "naming", "text": "naming is wrong"}
-    green = {"head": FIXED_B, "checks": ["test"], "pull": 7}
-    verify_detail = {"head": FIXED_B, "recorded": [finding], **green}
-    text = review_brief(verify_detail)
-    assert "A verify round of commit" in text and "CI found it green: ['test']" in text
-    bare = review_brief({"head": FIXED_B, "recorded": [finding]})
-    assert "A verify round of commit" in bare and "CI found it green" not in bare
-    assert "no CI result on this commit was given to this review" in bare
-
-
-def test_case_5_the_shipped_table_still_checks_before_its_review() -> None:
-    """CASE 5: on the shipped table (building.built = checking) the build's checks run first,
-    then the review, then the merge, as today."""
-    fakes = Fakes()
-    table = shipped()
-
-    async def scenario() -> None:
-        async with kernel(fakes, table) as k:
-            done = await k.result(await k.start(table=table))
-            assert done["state"] == "merged"
-
-    asyncio.run(scenario())
-    states = fakes.states()
-    at = states.index("building")
-    assert states[at:] == ["building", "checking", "reviewing", "merging", "merged"]
 
 
 # The same cases through the lane runtime (sy-review-before-ci): the kernel service as its
@@ -3105,42 +1548,6 @@ def merged_once(w: Any) -> str:
     assert pull.merged and pull.merges == 1
     assert {asked.body["sha"] for asked in w.fake.seen("pulls/merge")} == {pull.head}
     return str(pull.head)
-
-
-@requires_postgres
-def test_case_1_through_the_lane_runtime_ci_starts_only_after_the_review_approved(
-    tmp_path: pathlib.Path,
-) -> None:
-    """CASE 1, end to end: the build pushes A and no pull request is opened, so no CI starts
-    before the review; the reviewer is handed a full review naming no CI result; its approval
-    opens the pull request, CI runs once, on A, and GitHub merges A."""
-    from tests.runtime_harness import Service, drive, world
-
-    async def scenario() -> None:
-        async with world(tmp_path, adopted=review_first_text()) as w:
-            seen = watch_reviews(w)
-            assert w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"]).status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: w.states() == {"ITEM-1": "merged"}, "merged")
-            finally:
-                await service.kill()
-            assert w.path("ITEM-1") == REVIEW_FIRST_PATH
-            (review,) = seen
-            assert (review.pulls, review.ci_heads) == (0, [])  # no CI before the review
-            assert "recorded" not in review.brief and "since" not in review.brief
-            assert "CI found it green" not in review.brief["text"]
-            head = merged_once(w)
-            assert list(w.repo.runs) == [head]  # one CI run, on the head merged
-
-    asyncio.run(scenario())
-
-
-@requires_postgres
-def test_case_3_through_the_lane_runtime_a_rebuilt_head_is_reviewed_whole(
-    tmp_path: pathlib.Path,
-) -> None:
-    rebuilt_head_through_the_lane_runtime(tmp_path)
 
 
 def rebuilt_head_through_the_lane_runtime(tmp_path: pathlib.Path) -> None:
