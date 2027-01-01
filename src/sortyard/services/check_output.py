@@ -74,12 +74,12 @@ FRAME, NAME, CONCLUSION, TITLE, SUMMARY, FAILURE = 400, 1_000, 100, 1_000, 2_400
 LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # What an entry's `failure` names (sy-fix-finding-failing-tests): the steps its job's steps say
 # failed, and the `FAILED <id> - <error>` lines of pytest's short test summary in its log (and the
-# tests of node:test's failing-tests block, `NODE_HEAD`), at most `TESTS` of them, each line at most
-# `LINE` characters (`short`; a test's id is whole), with ANSI sequences and control characters
-# removed. A failure a share cannot hold whole loses its longest tests, the last of them first. A
-# check run's reads are kept (the last `READS` runs here; every run in the database, migration 0016,
-# when the client has one), so a run seen again, by this kernel or a restarted one, is not read
-# again; a read that failed is not kept, so the run seen again is read again.
+# tests of node:test's failing-tests block, `NODE_HEAD`), at most `TESTS` of them, each id whole,
+# each error `short`, with ANSI sequences and C0 and C1 control characters removed. A failure a
+# share cannot hold loses its last errors, then its longest ids. A check run's reads are kept (the
+# last `READS` runs here; every run in the database, migration 0016, when the client has one), so a
+# run seen again, by this kernel or a restarted one, is not read again; a read that failed is not
+# kept, so the run seen again is read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
 # A failed check whose own log names no failed test (an aggregate job, such as one that reports
 # only whether its run's other jobs passed) has the tests the other failed jobs of its workflow
@@ -368,25 +368,16 @@ def size(text: str) -> int:
 
 
 def short(text: str, limit: int, tail: bool = False, more: bool = False) -> str:
-    """`text` whole within `limit` characters (and no `more` of it was left unread), else cut so
-    that no part of a word is kept: at the last white space before `limit`, then before a quote
-    left open; of a log's `tail`, after the first line break. Nothing left: `TOO_LONG`."""
+    """`text`, or when it is over `limit` characters (or there was `more` of it) what whole words
+    of its start, or whole lines of its `tail`, fit, with no quote left open by the cut."""
     if len(text) <= limit and not more:
         return text
-    if tail:
-        kept = text[max(len(text) - limit, 0) :].partition("\n")[2]
-    else:
-        found = re.match(r"(.*)\s", text[:limit], re.DOTALL)
-        kept = found[1] if found else ""
-        while odd := [quote for quote in "\"'" if kept.count(quote) % 2]:
-            kept = kept[: kept.rindex(odd[0])]
+    words = re.match(r"(?s)(.*)\s", text[:limit])
+    kept = text[-limit or len(text) :].partition("\n")[2] if tail else words[1] if words else ""
+    while odd := [quote for quote in "\"'" if kept.count(quote) % 2]:
+        before, _, after = (kept.partition if tail else kept.rpartition)(odd[0])
+        kept = after.partition("\n")[2] if tail else before
     return kept if kept.strip() else TOO_LONG
-
-
-def named(test: str) -> str:
-    """A failed test's id, never cut: one longer than `LINE` is masked here, whole, as what its
-    readers took before was never longer."""
-    return test if len(test) <= LINE else str(masked(test))
 
 
 def clip(text: object, room: int, tail: bool = False) -> str:
@@ -400,8 +391,7 @@ def clip(text: object, room: int, tail: bool = False) -> str:
         keep = (low + high + 1) // 2
         cut = "[cut] " + text[len(text) - keep :] if tail else text[:keep] + " [cut]"
         low, high = (keep, high) if size(cut) <= room else (low, keep - 1)
-    if (kept := short(text, low, tail)) == TOO_LONG:
-        return kept
+    kept = short(text, low, tail)
     return "[cut] " + kept if tail else kept + " [cut]"
 
 
@@ -417,8 +407,8 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     summaries = Summaries()
     summaries.feed(log.encode(errors="replace"))
     tests = summaries.close()
-    failed = [short(clean(step), LINE) for step in steps][:STEPS]
-    return {"data": DATA, "failed_steps": failed, "failed_tests": tests}
+    named = [short(clean(step), LINE) for step in steps][:STEPS]
+    return {"data": DATA, "failed_steps": named, "failed_tests": tests}
 
 
 class Summaries:
@@ -467,6 +457,10 @@ class Summaries:
         if self._head:
             self._line(self._head)
             self._head = b""
+        for test in self.tests:  # an id past `LINE` is masked whole: then no evidence of which
+            if len(test["test"]) > LINE and (said := str(masked(test["test"]))) != test["test"]:
+                self.dropped = test["inexact"] = True
+                test["test"] = said
         return self.tests
 
     @property
@@ -508,10 +502,10 @@ class Summaries:
                 self.tests.append({"test": found[1], "error": ""})
         elif self._in and found:
             if len(self.tests) < TESTS:
-                part = self._cut and found[2] is None  # the id may go on past what was read
-                self.dropped = self.dropped or part
-                test: dict[str, Any] = {"test": TOO_LONG if part else named(found[1])}
-                test["error"] = short(found[2] or "", LINE, more=self._cut)
+                error = short(found[2] or "", LINE, more=self._cut)
+                test: dict[str, Any] = {"test": found[1], "error": error}
+                if self._cut and found[2] is None and not bare[-1:].isspace():
+                    test["test"], self.dropped = TOO_LONG, True  # the id may go on past the head
                 if not exact(found[1], found[2], self._cut):
                     test["inexact"] = True  # the flake registry matches no such id
                 self.tests.append(test)
@@ -520,10 +514,10 @@ class Summaries:
         if not self._brief:  # node:test names are clipped as read: the brief reads pytest's
             self._failing(bare, line, flush and (total or head or bool(SUMMARY_END.match(line))))
         if total:
-            self.total, self._node = short(inner, LINE), {}
+            self.total, self._node = inner[:LINE], {}
         elif count := NODE_COUNT.match(line):
             self._node[count[1]] = count[2]
-            self.total = short(", ".join(f"{k} {v}" for k, v in self._node.items()), LINE)
+            self.total = ", ".join(f"{k} {v}" for k, v in self._node.items())[:LINE]
 
     def _failing(self, bare: str, line: str, ended: bool) -> None:
         """One line read for node:test's failing-tests block: its tests and their errors. Only a
@@ -571,11 +565,12 @@ class Summaries:
         """The open entry's name, from the lines of it read so far (it ends at its duration)."""
         said = " ".join(self._said)
         took = NODE_TOOK.match(said)
-        name = f"{took[1]}{took[2] or ''}" if took else short(said, LINE, more=self._cut)
-        self._naming = self._naming and not (took or self._cut) and len(said) < LINE
+        part = not took and (self._cut or len(said) >= LINE)  # its end was not read
+        name = f"{took[1]}{took[2] or ''}" if took else short(said, LINE, more=part)
+        self._naming = self._naming and not took and not part
         if self._open is not None:
-            self._open["test"] = named(f"{self._place} {name}" if self._place else name)
-            if not took and name != said:  # not its whole name: no evidence of which test it is
+            self._open["test"] = f"{self._place} {name}" if self._place else name
+            if part:
                 self.dropped = self._open["inexact"] = True
 
 
@@ -596,13 +591,16 @@ def node_mark(line: str) -> str:
 
 
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
-    """`made` (a `failure`) in `room` bytes: its longest tests, then last steps, are dropped."""
+    """`made` (a `failure`) in `room` bytes: its tests' last errors, then longest ids, then last
+    steps, are dropped until it fits."""
     made = {**made, "failed_tests": list(made["failed_tests"])}
     made["failed_steps"] = list(made["failed_steps"])
     while len(json.dumps(made)) > room and (made["failed_tests"] or made["failed_steps"]):
-        if made["failed_tests"]:
-            sizes = [len(json.dumps(test)) for test in made["failed_tests"]]
-            del made["failed_tests"][-1 - sizes[::-1].index(max(sizes))]
+        tests = made["failed_tests"]
+        if said := [n for n, test in enumerate(tests) if test["error"]]:
+            tests[said[-1]] = {**tests[said[-1]], "error": ""}
+        elif tests:
+            tests.remove(max(tests, key=lambda test: len(test["test"])))
             made[EVERY_TEST] = False  # a test left out: the list is not every one
         else:
             made["failed_steps"].pop()
@@ -1155,26 +1153,26 @@ class CheckOutput(HttpGitHub):
             with self._database(deadline) as conn:
                 row = conn.execute(
                     "SELECT tail, failure FROM sortyard.check_run_read"
-                    " WHERE repository = %s AND run_id = %s",
+                    " WHERE repository = %s AND run_id = %s AND failure ? 'whole_words'",
                     (repository, job),
                 ).fetchone()
         except (psycopg.Error, TimeoutError):
             return None
-        if row is None or row[1] is None:  # a failed read kept before reads that failed weren't
+        if row is None:  # or one an earlier release kept: a failed read, or one cut inside a word
             return None
-        return str(row[0]), dict(row[1])
+        return str(row[0]), {k: v for k, v in row[1].items() if k != "whole_words"}
 
     def _keep(self, repository: str, job: int, done: tuple[str, Read], deadline: float) -> None:
-        """Keep a run's read in the database (the first one stays, unless it is a failed read
-        kept before failed reads were not); a failed or late write loses it."""
+        """Keep a run's read in the database (the first one stays, unless an earlier release
+        kept it: `_kept` does not give it); a failed or late write loses it."""
         try:
             with self._database(deadline) as conn:
                 conn.execute(
                     "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
                     " VALUES (%s, %s, %s, %s) ON CONFLICT (repository, run_id) DO UPDATE"
                     " SET tail = EXCLUDED.tail, failure = EXCLUDED.failure"
-                    " WHERE sortyard.check_run_read.failure = 'null'::jsonb",
-                    (repository, job, done[0], Jsonb(done[1])),
+                    " WHERE NOT sortyard.check_run_read.failure ? 'whole_words'",
+                    (repository, job, done[0], Jsonb({**(done[1] or {}), "whole_words": True})),
                 )
         except (psycopg.Error, TimeoutError):
             pass
@@ -1345,9 +1343,10 @@ class CheckOutput(HttpGitHub):
     @staticmethod
     def _tail(kept: str) -> str:
         """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
-        cut, lines = kept.startswith(CUT), kept.removeprefix(CUT).split("\n")
-        cut = cut or len(lines) > LINES
-        return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
+        cut, text = kept.startswith(CUT), kept.removeprefix(CUT)
+        if len(lines := text.split("\n")) > LINES:
+            cut, text = True, short(text, len("\n".join(lines[-LINES:])) + 1, tail=True, more=True)
+        return ((CUT if cut else "") + text).replace("\0", "")  # text: no NUL
 
     def _log(
         self,

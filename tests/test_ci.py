@@ -969,23 +969,20 @@ def test_ci_error_lines_are_read_for_the_brief_only_never_for_check_routing() ->
 
 
 def test_ci_a_credential_cut_in_a_checks_output_leaves_no_part_and_every_test_is_named() -> None:
-    from sortyard.redaction import masked
     from tests.test_lane_github import call, red_world, world
 
     token, quoted = "ghp_" + "Zq7" * 12, 'password="' + "horse staple " * 9 + '"'
     errors = ("no", "e " * 140 + token, "e " * 120 + quoted, "no")
     log = _actions_log(*(f"FAILED t.py::test_{n} - {said}" for n, said in enumerate(errors)))
-    # The kept end (3,000 bytes) begins inside the token.
-    log += f"{token} {'ok ' * 986}\nlast\n".encode()
-    with world() as w:
-        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log)
-        red = ci(call("checking"))
-    assert red is not None
-    (entry,) = masked(red["detail"]["output"])["checks"]
-    tests = entry["failure"]["failed_tests"]
-    assert [test["test"] for test in tests] == [f"t.py::test_{n}" for n in range(4)]
-    assert entry["log"].endswith("last")
-    assert [part for part in ("Zq7", "horse") if part in json.dumps(entry)] == []
+    spread = 'password="' + "horse\nstaple\n" * 240 + '"'
+    for end in (f"{token} {'ok ' * 986}", spread):  # the kept end begins inside each
+        with world() as w:
+            ci, _ = red_world(w, ["test"], log=log + f"{end}\nlast\n".encode())
+            red = ci(call("checking"))
+        assert red is not None
+        text = _fix_brief("fixing-checks", red["detail"], [])[0]["text"]  # what the fixer is given
+        assert all(f'"test": "t.py::test_{n}"' in text for n in range(4)) and "last" in text
+        assert [part for part in ("Zq7", "horse", "staple") if part in text] == []
 
 
 @requires_postgres

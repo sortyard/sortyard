@@ -1804,7 +1804,7 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
         assert max(len(json.dumps(made)), engine_bytes(made)) <= bound <= CAP < 150_000
         assert "\\u0000" not in json.dumps(made)
     # Whole texts that fit are kept as they are; a cut says so.
-    assert clip("abc", 60) == "abc" and clip("x " * 100, 60).endswith(" [cut]")
+    assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
     assert clip("a\nb" * 100, 60, tail=True).startswith("[cut] ")
 
 
