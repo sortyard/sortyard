@@ -1415,8 +1415,9 @@ def _told_rounds(text: str) -> list[dict[str, Any]] | None:
 
 
 @requires_postgres
+@pytest.mark.parametrize("state", ["fixing", "building"])
 def test_a_failover_keeps_the_rounds_when_the_history_secret_could_not_be_written(
-    capacity_db: Any,
+    capacity_db: Any, state: str
 ) -> None:
     """CASE 1 (sy-item-layer-prior-attempts-v2, finding 0): the history Secret's create answers
     503 once, at the first failover; that Job runs, and at its capacity report the second
@@ -1427,8 +1428,8 @@ def test_a_failover_keeps_the_rounds_when_the_history_secret_could_not_be_writte
     ]
     with stored_world(capacity_db) as (w, store):
         _three_credentials(w, store)
-        detail = {"finding": "f", "head": HEAD}
-        stay = call("ITEM-1", "fixing", 1, detail=detail, history=history)
+        detail = {"finding": "f", "head": HEAD} if state == "fixing" else {"restart": True}
+        stay = call("ITEM-1", state, 1, detail=detail, history=history)
         stay |= {"limit_seconds": 3600.0, "deadline": datetime.fromtimestamp(w.now + 3600, UTC)}
         first = job_name(TENANT, "ITEM-1", 1)
         assert w.launcher().launch(stay) is None
@@ -1444,6 +1445,25 @@ def test_a_failover_keeps_the_rounds_when_the_history_secret_could_not_be_writte
             assert _told_rounds(brief["text"]) == history, name
             assert "history" not in _kept(w.cluster.get("job", name))
         assert w.cluster.violations == []
+
+
+def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> None:
+    """An older worker image tags findings by its own list; the stay's table (level 9
+    `blocking`) decides which other kinds block, so a kind it does not list is no person's. A
+    security or data-loss finding keeps its kind whatever the table lists: no scope sets it
+    aside (audit of 2026-12-07, S3)."""
+    found = [
+        {"key": "a", "text": "t", "kind": "data-loss"},
+        {"key": "b", "text": "t", "kind": "security"},
+        {"key": "c", "text": "t", "kind": "performance"},
+    ]
+    stay = {"recorded": None, "blocking": ["security"]}
+    got = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, stay)
+    assert got is not None
+    assert got["detail"]["findings"] == [found[0], found[1], {"key": "c", "text": "t"}]
+    # A stay that does not say (before level 9) keeps the worker's tags.
+    old = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, {})
+    assert old is not None and old["detail"]["findings"] == found
 
 
 @requires_postgres
@@ -1682,6 +1702,16 @@ def _plain_flow(tmp_path: pathlib.Path, plain: str) -> dict[str, Any]:
                     return w.states().get("ITEM-1") in ended
 
                 await drive(w, service, done, "ITEM-1 ended")
+                if plain == "outside":  # what the plain retry noticed is filed once merged
+
+                    def filed() -> bool:
+                        listed = w.api.ws("GET", "/projects/proj-a/backlog", "viewer").body
+                        seen["filed"] = [
+                            e for e in listed["items"] if e["source"].startswith("finding:")
+                        ]
+                        return bool(seen["filed"])
+
+                    await drive(w, service, filed, "ITEM-1's noticed finding filed", 30.0)
                 seen["runs"] = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
                 seen["findings"] = w.api.ws("GET", "/items/ITEM-1/findings", "viewer").body
                 found = Items(w.connect).last_findings(WS, "ITEM-1")
@@ -1699,6 +1729,29 @@ def _plain_flow(tmp_path: pathlib.Path, plain: str) -> dict[str, Any]:
 def _plain_of(reviews: list[dict[str, Any]]) -> dict[str, Any]:
     (plain,) = [b for b in reviews if b.get("brief") == "plain"]
     return plain
+
+
+@requires_postgres
+def test_a_plain_retrys_approval_keeps_what_it_noticed_for_the_filer(
+    tmp_path: pathlib.Path,
+) -> None:
+    """plain-verify-drops-outside-followups (R9): the plain retry reports only a finding outside
+    the item's scope, which is an approval with that finding noticed. The approval is no
+    verdict, so a normal round follows and the item merges on it; the noticed finding is kept
+    on the plain round (GET /items/{id}/findings lists it) and the filer files it by
+    reference."""
+    seen = _plain_flow(tmp_path, "outside")
+    plain = _plain_of(seen["reviews"])
+    assert seen["path"][-1] == "merged", seen["path"]
+    after = seen["reviews"][seen["reviews"].index(plain) + 1 :]
+    assert after and all(b.get("brief") != "plain" for b in after), seen["reviews"]
+    rounds = seen["findings"]["rounds"]
+    noticed = [r for r in rounds if r.get("noticed")]
+    assert len(noticed) == 1 and noticed[0]["verdict"] == "approved", rounds
+    (entry,) = seen["filed"]
+    (ref,) = entry["spec"]["finding"]["findings"]
+    assert ref["recorded"] == "noticed" and ref["index"] == 0, ref
+    assert ref["review_run"] == noticed[0]["sequence"], (ref, noticed)
 
 
 @requires_postgres
@@ -1810,6 +1863,48 @@ def test_a_plain_retrys_findings_go_on_as_a_first_reviews_do_or_join_the_open_on
     assert held is not None and held["outcome"] == "unanswered-after-fix", held
     assert held["detail"]["findings"] == [*earlier, *found], held
     assert held["detail"]["cause"] == "unanswered-after-fix" and "fix_diff" not in held["detail"]
+
+
+def test_plain_verdict_holds_or_keeps_what_it_noticed() -> None:
+    """plain_verdict, each branch: an approval's noticed findings, or a report's non-blocking
+    ones while earlier findings are open, stay on the no-verdict reply (route retry) for the
+    filer; a report cut to fit while earlier findings are open is held; a table without
+    unanswered-after-fix holds it as unrunnable, marked person-only."""
+    from sortyard.kernel import policy as policies
+    from sortyard.lane.worker import plain_verdict
+
+    earlier = [{"key": "e", "kind": "data-loss", "text": "EARLIER"}]
+    out = {"key": "o", "kind": "other", "text": "outside", "repository": "a/b"}
+    nit = {"key": "n", "kind": "other", "text": "a nit"}
+    sec = {"key": "s", "kind": "security", "text": "new"}
+    takes = ["approved", "findings", "unanswered-after-fix"]
+    approved = plain_verdict({"outcome": "approved", "detail": {"noticed": [out]}}, [], takes)
+    assert approved is not None and approved["outcome"] == "@ended", approved
+    assert approved["detail"]["route"] == "retry" and approved["detail"]["noticed"] == [out]
+    bare = plain_verdict({"outcome": "approved", "detail": {}}, earlier, takes)
+    assert bare is not None and "noticed" not in bare["detail"], bare
+    report: dict[str, Any] = {
+        "outcome": "findings",
+        "detail": {"findings": [nit], "noticed": [out]},
+    }
+    minor = plain_verdict(report, earlier, takes)
+    assert minor is not None and minor["outcome"] == "@ended", minor
+    assert minor["detail"]["noticed"] == [out, nit], minor
+    cut = plain_verdict({**report, "detail": {**report["detail"], "dropped": 2}}, earlier, takes)
+    assert cut is not None and cut["outcome"] == "unanswered-after-fix", cut
+    assert cut["detail"]["findings"] == earlier and cut["detail"]["noticed"] == [out, nit]
+    report = {"outcome": "findings", "detail": {"findings": [sec, nit]}}
+    unrun = plain_verdict(report, earlier, ["approved", "findings"])
+    assert unrun is not None and unrun["outcome"] == "unrunnable", unrun
+    assert unrun["detail"]["findings"] == [*earlier, sec] and unrun["detail"]["noticed"] == [nit]
+    assert unrun["detail"][policies.PERSON_ONLY_MARK] is True, unrun
+    # plain-scope-waive-bypasses-hold (R9): after the item's fix round no finding is open when a
+    # scope-growth waiver cleared them; its security finding is still held, never a first review's.
+    waived = plain_verdict(report, [], takes, fixed=True)
+    assert waived is not None and waived["outcome"] == "unanswered-after-fix", waived
+    assert waived["detail"]["findings"] == [sec] and waived["detail"]["noticed"] == [nit]
+    first = plain_verdict(report, [], takes, fixed=False)
+    assert first is not None and first["outcome"] == "findings", first
 
 
 # --- sy-noncode-delivery-jobs, CASE 13-14: the draft and delivery review Jobs -----------------
@@ -2010,6 +2105,38 @@ def test_a_noncode_job_mounts_only_its_one_bound_model_credential() -> None:
             launcher.choice(TENANT, mode)
     assert launcher.choice(TENANT, "build")["provider"] == "claude"  # other modes as before
     assert NEEDS_DIRECTION == "needs-direction"
+
+
+def test_codex_access_token_is_one_model_credential_by_name_and_by_source() -> None:
+    """R1: the one list of model credentials (`providers.MODEL_CREDENTIAL_ENV`, which the estate
+    agent drops and reads its own from) holds CODEX_ACCESS_TOKEN, so a draft or delivery review
+    Job never gets it beside its bound credential: not under its own name, and not under a
+    generic alias of the generic Secret and key the deployment maps it to."""
+    from sortyard.lane.worker import MODEL_NAMES, STAGE_LABEL, label_check, manifest
+    from sortyard.providers import MODEL_CREDENTIAL_ENV
+
+    assert "CODEX_ACCESS_TOKEN" in MODEL_CREDENTIAL_ENV
+    assert set(MODEL_CREDENTIAL_ENV) <= MODEL_NAMES
+    lane = replace(LANE, secrets=("CODEX_ACCESS_TOKEN", "SESSION_DATA", "DEPLOY_TOKEN"))
+    config = WorkerConfig(
+        agents=AGENTS,
+        secrets={
+            "CODEX_ACCESS_TOKEN": ("shared-config", "session"),  # generic names
+            "SESSION_DATA": ("shared-config", "session"),  # an alias of the same pair
+        },
+    )
+    clean = label_check({"deploy-token": {}, "shared-config": {}, "codex-auth-json": {}}.get)
+    chosen = {"provider": "codex", "agent": ["codex"], "secrets": ["CODEX_AUTH_JSON"]}
+    for mode in ("draft", "delivery-review"):
+        job = manifest("j", lane, config, 60, {STAGE_LABEL: mode}, chosen, clean)
+        (agent,) = [
+            c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"
+        ]
+        given = {e["name"]: (e.get("valueFrom") or {}).get("secretKeyRef") for e in agent["env"]}
+        assert given["CODEX_AUTH_JSON"] == {"name": "codex-auth-json", "key": "CODEX_AUTH_JSON"}
+        assert "DEPLOY_TOKEN" in given, (mode, given)
+        assert not {"CODEX_ACCESS_TOKEN", "SESSION_DATA"} & set(given), (mode, given)
+        assert {"name": "shared-config", "key": "session"} not in given.values(), given
 
 
 @pytest.mark.parametrize("removed", ["credential-labelled", "unreadable-labels"])
