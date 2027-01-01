@@ -251,18 +251,51 @@ def test_a_security_finding_the_fix_leaves_unanswered_goes_to_a_person(
     """The lead's decision of 12-08 10:00 AM ET: any security or data-loss finding still
     unanswered after the one fix round holds for a person, whether the first review raised it
     or the fix introduced it (seen on sortyard#268: a re-raised security finding merged as
-    unanswered). The review of the fix's diff re-raises the first review's security finding."""
+    unanswered). The review of the fix's diff re-raises the first review's security finding, and
+    so does the review of the fix the person then directs: the same stop, with the same answers,
+    also on a table that names the `repeat-finding` route (sy-out-repeat-finding)."""
 
-    def check(w: World, path: list[str]) -> None:
+    def held(w: World, fixes: int) -> dict[str, Any]:
+        path = w.path("ITEM-1")
         assert path[-1] == "escalated", path
-        assert path.count("fixing") == 1 and "merged" not in path, path
-        after = path[path.index("reviewing", path.index("fixing")) :]
+        assert path.count("fixing") == fixes and "merged" not in path, path
+        last = len(path) - 1 - path[::-1].index("fixing")
+        after = path[path.index("reviewing", last) :]
         assert after[:2] == ["reviewing", "decision"], path
-        stop = w.api.ws("GET", "/items/ITEM-1", "viewer").body["stop"]
-        assert stop["fired"]["outcome"] == "unanswered-after-fix", stop
-        assert stop["fired"]["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
+        item: dict[str, Any] = w.api.ws("GET", "/items/ITEM-1", "viewer").body
+        fired = item["stop"]["fired"]
+        assert fired["outcome"] == "unanswered-after-fix", fired
+        assert fired["fix_diff"] == {"earlier": 1, "answered": [], "unanswered": [0]}
+        return item
 
-    asyncio.run(_run(tmp_path, "review-reraise-security", check))
+    async def scenario() -> None:
+        actions = {
+            "build": "commit:feature.txt",
+            "fix": "commit:fix.txt",
+            "review": "review-reraise-security",
+        }
+        async with world(tmp_path, adopted=BEFORE_AUTO, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add feature")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+
+            def held_again() -> bool:
+                return _state(w) in ENDED and w.path("ITEM-1").count("fixing") == 2
+
+            try:
+                await drive(w, service, lambda: _state(w) in ENDED, "the held review")
+                first = held(w, fixes=1)
+                sent = {"answer": "direct", "reason": "Log no token anywhere."}
+                reply = w.api.ws("POST", "/items/ITEM-1/requests", "operator", sent)
+                assert reply.status in (200, 201, 202), reply.body
+                await drive(w, service, held_again, "the second held review")
+            finally:
+                await service.kill()
+            second = held(w, fixes=2)
+            assert second["question"]["cause"] == first["question"]["cause"]
+            assert second["question"]["answers"] == first["question"]["answers"]
+
+    asyncio.run(scenario())
 
 
 @requires_postgres
